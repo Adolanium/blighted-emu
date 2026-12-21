@@ -49,6 +49,20 @@ const FIRST_GATHERING_TOOL: u64 = 0x1_467e_9870;
 /// The slot number of no slot.
 const NO_SLOT: u32 = 0x33;
 
+/// The weapon's entries `0x98` (`FUN_1436920d0`) and `0xa0` (`FUN_143692c40`): the addresses of
+/// the tag lists of its row (`MannequinTag` and `OffHandMannequinTag`). The first is the
+/// program's list `0x149f30c38`, which nothing fills, for an item the player may not have in
+/// the hand. The ctx's mana cost (`FUN_144894680`) reads the second for the off-hand aliases.
+pub(super) const TAGS: (i64, u64) = (0x98, 0x1_4369_20d0);
+pub(super) const OFF_HAND_TAGS: (i64, u64) = (0xa0, 0x1_4369_2c40);
+/// A tag list is its first and end address; a tag is a string of [`TAG_BYTES`] bytes: the
+/// address of its text, its length and its capacity (more than 15, so the text is outside).
+const LIST_END: i64 = 0x8;
+const TAG_BYTES: i64 = 0x28;
+const TAG_LENGTH: i64 = 0x10;
+const TAG_CAPACITY: i64 = 0x18;
+const OUTSIDE_CAPACITY: usize = 0x1f;
+
 /// Which use tests of the client an item passes now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ItemUse {
@@ -71,6 +85,10 @@ pub struct ItemFacts {
     pub equippable: bool,
     /// The use tests it passes.
     pub usable: ItemUse,
+    /// The tags of its row's `MannequinTag`.
+    pub tags: Vec<String>,
+    /// The tags of its row's `OffHandMannequinTag`.
+    pub off_hand_tags: Vec<String>,
     /// The name CRCs of the gathering types of a tool that is not broken.
     pub gathers: Vec<u32>,
 }
@@ -93,6 +111,9 @@ pub(super) fn answer(
                 .and_then(|item| machine.host.facts_of(item))
                 .map(|facts| truth(facts.equippable));
             return Some(equippable);
+        }
+        _ if function == TAGS.1 || function == OFF_HAND_TAGS.1 => {
+            return Some(tag_list(machine, arguments, function == OFF_HAND_TAGS.1));
         }
         FIRST_GATHERING_TOOL => return Some(first_gathering_tool(machine, arguments)),
         USABLE => |usable| usable.now,
@@ -130,6 +151,43 @@ fn weapon_of_hold(
     machine.write(out, QWORD, item)?;
     machine.write(out.at(HOLD_HOLDER), QWORD, holder)?;
     Ok(Returned::integer(Value::Address(out)))
+}
+
+/// Runs [`TAGS`] or [`OFF_HAND_TAGS`]. The host keeps each list it made for the next call.
+fn tag_list(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+    off_hand: bool,
+) -> Result<Returned, MachineError> {
+    let host = &mut machine.host;
+    let facts = host.facts_of(arguments.integers[0].address()?)?;
+    let tags = if off_hand {
+        facts.off_hand_tags.clone()
+    } else if facts.equippable {
+        facts.tags.clone()
+    } else {
+        Vec::new()
+    };
+    if let Some(list) = host.tag_lists.get(&tags) {
+        return Ok(Returned::integer(Value::Address(*list)));
+    }
+    let list = host.object();
+    let mut at = host.object();
+    host.fill(list, QWORD, Value::Address(at))?;
+    for tag in &tags {
+        let text = host.text(tag)?;
+        host.fill(at, QWORD, text)?;
+        for (field, number) in [
+            (TAG_LENGTH, tag.len()),
+            (TAG_CAPACITY, tag.len().max(OUTSIDE_CAPACITY)),
+        ] {
+            host.fill(at.at(field), QWORD, Value::Bits(number as u128))?;
+        }
+        at = at.at(TAG_BYTES);
+    }
+    host.fill(list.at(LIST_END), QWORD, Value::Address(at))?;
+    host.tag_lists.insert(tags, list);
+    Ok(Returned::integer(Value::Address(list)))
 }
 
 /// Runs [`FIRST_GATHERING_TOOL`].

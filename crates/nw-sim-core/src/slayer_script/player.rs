@@ -333,7 +333,7 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 17] = [
+pub const HOST_FUNCTIONS: [u64; 19] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -351,6 +351,8 @@ pub const HOST_FUNCTIONS: [u64; 17] = [
     super::buses::ABILITY_DISABLED,
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
+    super::components::STAT_MULTIPLIER,
+    super::components::ALC_SERVER_STATE,
 ];
 
 /// The ctx's entry `0x8f0` (`FUN_1448a4810`): (ctx, event, number, parameter); sends the event
@@ -707,6 +709,8 @@ pub struct PlayerHost {
     worn: BTreeMap<u32, WornObjects>,
     /// What the script asks of each worn item past its classes, by slot.
     pub(super) item_facts: BTreeMap<u32, ItemFacts>,
+    /// The tag lists made for the script, by their tags.
+    pub(super) tag_lists: BTreeMap<Vec<String>, Address>,
     /// The id CRCs of the status effects the script put on, in order, since the server last
     /// took them.
     status_effects: Vec<u32>,
@@ -778,6 +782,7 @@ impl PlayerHost {
             stack_config,
             components: super::components::Components::default(),
             item_facts: BTreeMap::new(),
+            tag_lists: BTreeMap::new(),
             terrain_height_m: None,
             buses: super::buses::PlayerBuses::default(),
         }
@@ -792,20 +797,6 @@ impl PlayerHost {
     pub(super) fn input_number(&self, name: u32) -> Option<u32> {
         let number = self.inputs.iter().position(|input| *input == name)?;
         u32::try_from(number).ok()
-    }
-
-    /// Gives the interface at `interface` a table of its own that holds `methods`: each the
-    /// slot of a client method and the method.
-    pub(super) fn interface(
-        &mut self,
-        interface: Address,
-        methods: &[(i64, u64)],
-    ) -> Result<(), MachineError> {
-        let table = self.object();
-        for (slot, method) in methods {
-            self.fill(table.at(*slot), QWORD, Value::Code(Code::Function(*method)))?;
-        }
-        self.fill(interface, QWORD, Value::Address(table))
     }
 
     /// Takes the id CRCs of the status effects the script put on since the last take, in order,
@@ -1324,6 +1315,13 @@ pub fn make_player(
         QWORD,
         Value::Code(Code::Function(ITEM_DEFINITION)),
     )?;
+    for (entry, tags) in [super::items::TAGS, super::items::OFF_HAND_TAGS] {
+        host.fill(
+            ITEM_TABLE.at(entry),
+            QWORD,
+            Value::Code(Code::Function(tags)),
+        )?;
+    }
     super::buses::make(host, ctx)?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
@@ -1351,7 +1349,7 @@ pub fn make_player(
     // whose id the client makes from the main entity's (Inferred).
     let inventory = host.entity ^ nw_messages::facet::component::INVENTORY_CHILD;
     let paperdoll_facet = make_faceted(host, paperdoll, inventory, INVENTORY_ENTITY_NAME)?;
-    host.interface(paperdoll_facet, &[super::items::KEEPS_OLD_STATE])?;
+    super::components::make_table(host, paperdoll_facet, &[super::items::KEEPS_OLD_STATE])?;
     make_slot_database(host, paperdoll, &script.paperdoll_slots)?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
@@ -2296,6 +2294,8 @@ mod local_data_tests {
             loot_limit: true,
         },
         gathers: Vec::new(),
+        tags: Vec::new(),
+        off_hand_tags: Vec::new(),
     };
 
     /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`

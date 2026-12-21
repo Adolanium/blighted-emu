@@ -130,7 +130,7 @@ const MANA_COST_OUT: usize = 3;
 /// `FUN_142574620`: (float in and out, entity id, method, stat): a stat's multiplier of an
 /// entity. Its one use in the ctx is the mana cost (`FUN_144894680`, ctx `0xff0`), with the
 /// entity id of the `VitalsComponent` (`+0x58`) and the stat [`STAT_MANA_COST`].
-const STAT_MULTIPLIER: u64 = 0x1_4257_4620;
+pub(super) const STAT_MULTIPLIER: u64 = 0x1_4257_4620;
 /// The stat number of the mana cost (`FUN_144894680`).
 const STAT_MANA_COST: u128 = 0x33;
 /// The multiplier's stat argument, the address of a byte (r9).
@@ -204,7 +204,7 @@ const GATHERING_ITEM_VALID: i64 = 0x98;
 /// the ALC's client facet holds at `+0x430`, of the class of its own actor state at `+0xae0`
 /// (its constructor `FUN_14482c2b0` builds both with `FUN_142a1e9c0`). The server's body is
 /// that state, so it answers with the body of [`ALC_OWN_STATE_ENTRY`].
-const ALC_SERVER_STATE: u64 = 0x1_4483_d550;
+pub(super) const ALC_SERVER_STATE: u64 = 0x1_4483_d550;
 /// The ALC interface's entry of its own actor state.
 const ALC_OWN_STATE_ENTRY: i64 = 0x50;
 
@@ -567,7 +567,7 @@ pub(super) fn make(
 }
 
 /// Gives the interface at `at` a table of the methods `methods`.
-fn make_table(
+pub(super) fn make_table(
     host: &mut PlayerHost,
     at: Address,
     methods: &[(i64, u64)],
@@ -877,6 +877,7 @@ mod local_data_tests {
     use nw_messages::SlotBits;
 
     use super::*;
+    use crate::slayer_script::items::ItemFacts;
     use crate::slayer_script::layers::call_method;
     use crate::slayer_script::layers::local_data_tests::player;
     use crate::slayer_script::{Address, PlayerGear, PlayerObjects, WornItem, set_gear};
@@ -1183,6 +1184,13 @@ mod local_data_tests {
             worn: vec![WornItem {
                 slot: MAIN_HAND_1,
                 classes: vec!["Sword".to_owned()],
+                facts: ItemFacts {
+                    weapon: true,
+                    equippable: true,
+                    tags: vec!["1H_Melee".to_owned(), "Sword".to_owned()],
+                    ..ItemFacts::default()
+                },
+                loaded_ammo: 0,
             }],
             ..PlayerGear::default()
         };
