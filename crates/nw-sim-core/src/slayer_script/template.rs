@@ -9,7 +9,7 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine};
-use super::value::{Address, QWORD, Region, Value};
+use super::value::{Address, DWORD, QWORD, Region, Value};
 
 /// The script module's static initializer (`FUN_1400b0b20`): makes the module object
 /// [`MODULE`] (`FUN_14607e4d0`, name CRC `0x98197a65`, "player") and sets its table
@@ -22,6 +22,28 @@ const MODULE: i64 = 0x1_4a32_79e0;
 const BUILDER: u64 = 0x1_4180_ebb0;
 /// Where the builder stores the template in the module object.
 const MODULE_TEMPLATE: i64 = 0x20;
+
+/// Makes a script instance of the template (`FUN_1460858a0`, the last call of the module's
+/// entry 6): (template, owner); allocates the instance from `SlayerScriptAllocator`, runs its
+/// constructor (`FUN_14607f860`: table `0x1484bb6d8`, the template at `+0x8`, the owner at
+/// `+0x10`, the owner's ctx at `+0x18`) and its set-up (`FUN_146089100`). Entry 6 first
+/// compares the version of the ctx's functions (its table's slot `0x30`) with its own
+/// (`FUN_14214f740`); the ctx table `0x148390380` has that same function at slot `0x30`.
+const INSTANCE_MAKER: u64 = 0x1_4608_58a0;
+/// The module's script name CRC.
+const MODULE_NAME: i64 = 0x10;
+
+/// The Slayer system makes an instance for a script request (`FUN_146129de0`, the handler
+/// of the request the action list component's Slayer set-up `FUN_144840e50` sends with its
+/// new ctx through `FUN_143155650`): it allocates a list node, runs the owner's constructor
+/// (`FUN_146126dd0`) at [`OWNER_IN_NODE`] of it, sets the owner's script name and ctx, and
+/// keeps the instance the module makes at [`OWNER_INSTANCE`]. The component keeps the owner;
+/// its slot `0x190` answers the owner's instance.
+const OWNER_CONSTRUCTOR: u64 = 0x1_4612_6dd0;
+const OWNER_IN_NODE: i64 = 0x10;
+const OWNER_NAME: i64 = 0x8;
+const OWNER_INSTANCE: i64 = 0x18;
+const OWNER_CTX: i64 = 0x20;
 
 /// Builds the template with the client's code on `machine`; gives its address.
 ///
@@ -38,6 +60,40 @@ pub fn build_template<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, 
     machine.read(module.at(MODULE_TEMPLATE), QWORD)?.address()
 }
 
+/// Makes the script instance for `ctx` the way the Slayer system makes it for the action list
+/// component, with the client's code on `machine` and the template the module holds
+/// ([`build_template`]); gives the instance's address.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code, a built-in it calls or the host fails.
+pub fn make_instance<H: Host>(
+    machine: &mut Machine<'_, H>,
+    ctx: Address,
+) -> Result<Address, MachineError> {
+    let module = Address {
+        region: Region::Program,
+        offset: MODULE,
+    };
+    let template = machine.read(module.at(MODULE_TEMPLATE), QWORD)?;
+    let name = machine.read(module.at(MODULE_NAME), DWORD)?;
+    let owner = machine.allocate().at(OWNER_IN_NODE);
+    machine.run(
+        OWNER_CONSTRUCTOR,
+        &Arguments::integers(&[Value::Address(owner)]),
+    )?;
+    machine.write(owner.at(OWNER_NAME), DWORD, name)?;
+    machine.write(owner.at(OWNER_CTX), QWORD, Value::Address(ctx))?;
+    let instance = machine
+        .run(
+            INSTANCE_MAKER,
+            &Arguments::integers(&[template, Value::Address(owner)]),
+        )?
+        .integer;
+    machine.write(owner.at(OWNER_INSTANCE), QWORD, instance)?;
+    instance.address()
+}
+
 #[cfg(all(test, feature = "local-data"))]
 mod tests {
     use nw_content::layout::repo_layout;
@@ -48,6 +104,27 @@ mod tests {
 
     /// The template's function table (`0x148052118`), which its constructor sets at its start.
     const TEMPLATE_TABLE: u64 = 0x1_4805_2118;
+    /// The instance's table, and its fields: the template, the owner, the ctx, the layers
+    /// (`0x2a8` bytes each) and the script's data object (findings section 3.1).
+    const RUNTIME_TABLE: u64 = 0x1_484b_b6d8;
+    const INSTANCE_TEMPLATE: i64 = 0x8;
+    const INSTANCE_OWNER: i64 = 0x10;
+    const INSTANCE_CTX: i64 = 0x18;
+    const INSTANCE_LAYERS: i64 = 0x190;
+    const INSTANCE_LAYER_BYTES: i64 = 0x2a8;
+    const INSTANCE_DATA: i64 = 0x1c0;
+    /// The data object's table (its constructor `FUN_1419250a0` sets it) and its pointer back
+    /// to the instance.
+    const DATA_TABLE: u64 = 0x1_4805_9ac0;
+    const DATA_INSTANCE: i64 = 0x10;
+    /// The template's layers (`0x28` bytes each); the player script has four.
+    const TEMPLATE_LAYERS: i64 = 0x20;
+    const TEMPLATE_LAYER_BYTES: i64 = 0x28;
+    const PLAYER_LAYERS: i64 = 4;
+    /// The end pointer after a vector's start pointer.
+    const QWORD_OFFSET: i64 = 8;
+    /// The host object the test gives as the ctx.
+    const CTX: ObjectId = 1;
 
     struct Refuses;
 
@@ -94,5 +171,74 @@ mod tests {
                 offset: TEMPLATE_TABLE as i64,
             })
         );
+    }
+
+    /// The client's code makes the instance for a ctx with no host: no read or call of the
+    /// ctx, and the instance holds what findings section 3.1 names.
+    #[test]
+    fn the_client_code_makes_the_instance() {
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let mut machine = Machine::new(&script, Refuses).unwrap();
+        let template = build_template(&mut machine).unwrap();
+        let ctx = Address {
+            region: Region::Object(CTX),
+            offset: 0,
+        };
+        let instance = make_instance(&mut machine, ctx).unwrap();
+        let mut field = |object: Address, offset: i64| machine.read(object.at(offset), QWORD);
+        assert_eq!(field(instance, 0), Ok(program(RUNTIME_TABLE)));
+        assert_eq!(
+            field(instance, INSTANCE_TEMPLATE),
+            Ok(Value::Address(template))
+        );
+        assert_eq!(field(instance, INSTANCE_CTX), Ok(Value::Address(ctx)));
+        let owner = field(instance, INSTANCE_OWNER).unwrap().address().unwrap();
+        assert_eq!(field(owner, OWNER_INSTANCE), Ok(Value::Address(instance)));
+        let data = field(instance, INSTANCE_DATA).unwrap().address().unwrap();
+        assert_eq!(field(data, 0), Ok(program(DATA_TABLE)));
+        assert_eq!(field(data, DATA_INSTANCE), Ok(Value::Address(instance)));
+        let count = |machine: &mut Machine<'_, Refuses>, object: Address, at: i64, bytes: i64| {
+            let start = machine
+                .read(object.at(at), QWORD)
+                .unwrap()
+                .address()
+                .unwrap();
+            let end = machine
+                .read(object.at(at + QWORD_OFFSET), QWORD)
+                .unwrap()
+                .address()
+                .unwrap();
+            (end.offset - start.offset) / bytes
+        };
+        assert_eq!(
+            count(
+                &mut machine,
+                instance,
+                INSTANCE_LAYERS,
+                INSTANCE_LAYER_BYTES
+            ),
+            count(
+                &mut machine,
+                template,
+                TEMPLATE_LAYERS,
+                TEMPLATE_LAYER_BYTES
+            )
+        );
+        assert_eq!(
+            count(
+                &mut machine,
+                template,
+                TEMPLATE_LAYERS,
+                TEMPLATE_LAYER_BYTES
+            ),
+            PLAYER_LAYERS
+        );
+    }
+
+    fn program(address: u64) -> Value {
+        Value::Address(Address {
+            region: Region::Program,
+            offset: address as i64,
+        })
     }
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The player's Slayer script, run as the client runs it: the machine runs the client's compiled
-//! script functions of `combat/player-script.bin` ([`nw_content::player_script`]) on values, and
-//! asks the [`Host`] for everything outside the table (the script template, the script data,
-//! the context, the other host objects, and library code).
+//! functions of `combat/player-script.bin` ([`nw_content::player_script`]) on values. With them
+//! it builds the script template and makes the script instance and its data object
+//! ([`build_template`], [`make_instance`]); it runs a few library functions itself
+//! ([`Library`]) and asks the [`Host`] for the context and the other objects of the server.
 //!
 //! Facts: research repository `notes/findings/2026-12-20-player-slayer-script.md` (the script,
 //! its context and data) and the tools repository `slayer-ctx/` (the reader that checks the
@@ -17,7 +18,7 @@ mod value;
 pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
-pub use template::build_template;
+pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
 
 /// A run of the script that cannot go on.

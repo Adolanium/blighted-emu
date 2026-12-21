@@ -583,6 +583,10 @@ pub enum Instruction {
     DivideSigned,
     /// The remainder of the signed (c:a) / b.
     DivideSignedRemainder,
+    /// The quotient of the unsigned (c:a) / b.
+    Divide,
+    /// The remainder of the unsigned (c:a) / b.
+    DivideRemainder,
     /// The number of a's lowest set bit.
     LowestBit,
     /// The number of a's highest set bit.
@@ -692,6 +696,8 @@ impl Instruction {
             "cdqe" => Self::SignExtendHalf,
             "idiv" => Self::DivideSigned,
             "idiv_high" => Self::DivideSignedRemainder,
+            "div" => Self::Divide,
+            "div_high" => Self::DivideRemainder,
             "bsf" => Self::LowestBit,
             "bsr" => Self::HighestBit,
             "rcpps" => Self::ReciprocalPacked,
@@ -895,6 +901,19 @@ impl Instruction {
                     quotient as u128
                 } else {
                     (dividend % divisor) as u128
+                }
+            }
+            Self::Divide | Self::DivideRemainder => {
+                // The processor faults on a divide by 0 or a quotient wider than `size` bytes.
+                let divisor = bits(1)? & mask(size);
+                let dividend = (bits(2)? & mask(size)) << width | (bits(0)? & mask(size));
+                if divisor == 0 || dividend / divisor > mask(size) {
+                    return Err(MachineError::Undefined(self));
+                }
+                if self == Self::Divide {
+                    dividend / divisor
+                } else {
+                    dividend % divisor
                 }
             }
             // bsf and bsr leave no defined result for 0.
@@ -1349,6 +1368,19 @@ mod tests {
         assert_eq!(
             apply(Instruction::DivideSigned, 8, [bits(1), bits(0), bits(0)]),
             Err(MachineError::Undefined(Instruction::DivideSigned))
+        );
+        let high_and_low = [bits(5), bits(4), bits(1)];
+        assert_eq!(
+            apply(Instruction::Divide, 8, high_and_low),
+            Ok(Value::Bits(1 << 62 | 1))
+        );
+        assert_eq!(
+            apply(Instruction::DivideRemainder, 8, high_and_low),
+            Ok(Value::Bits(1))
+        );
+        assert_eq!(
+            apply(Instruction::Divide, 4, [bits(0), bits(1), bits(1)]),
+            Err(MachineError::Undefined(Instruction::Divide))
         );
         assert_eq!(
             apply(
