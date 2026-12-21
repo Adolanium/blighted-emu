@@ -124,11 +124,11 @@ const LOOK_OWN_STEALTH: u128 = 2;
 pub(super) const IN_TUTORIAL: (i64, u64) = (0xf0, 0x1_4684_cd80);
 
 /// The ALC's fields the server has nothing for: the byte that makes every player a tutorial one
-/// (`FUN_144841600`), and the two animation players of the layers' weights
-/// (`FUN_14483c0c0`), which only draw.
+/// (`FUN_144841600`), and the animation player whose layers the drawn poses blend
+/// (`FUN_14483c0c0`).
 const ALC_INTERFACE: i64 = 0x98;
 const ALC_ALWAYS_TUTORIAL: i64 = ALC_INTERFACE + 0x1759;
-const ALC_ANIMATIONS: [i64; 2] = [ALC_INTERFACE + 0xa48, ALC_INTERFACE + 0x1068];
+const ALC_ANIMATIONS: i64 = ALC_INTERFACE + 0xa48;
 /// The reference of a component to its own entity, and its bytes. The `BuilderComponent` has the
 /// player's.
 const OWN_ENTITY: i64 = 0x38;
@@ -231,10 +231,7 @@ pub(super) fn connect(
         Value::Address(alc.at(ALC_INTERFACE)),
     )?;
     host.fill(alc.at(ALC_ALWAYS_TUTORIAL), BYTE, Value::Bits(0))?;
-    for field in ALC_ANIMATIONS {
-        host.fill(alc.at(field), QWORD, Value::Bits(0))?;
-    }
-    Ok(())
+    host.fill(alc.at(ALC_ANIMATIONS), QWORD, Value::Bits(0))
 }
 
 /// Writes the state of the host's player to its facets.
