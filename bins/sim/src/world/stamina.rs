@@ -94,6 +94,8 @@ pub(super) struct Stamina {
     regen_starting: bool,
     /// The block key is held: no regen.
     block_held: bool,
+    /// The script's stops of the regen that run ([`Stamina::script_regen`]).
+    regen_stops: i32,
     /// A hit reaction that started while the player blocked holds the regen until then
     /// (`DisableStaminaRegen` of the `Reaction` action, [`Stamina::hold_regen_until`]).
     regen_held_until_ms: Option<u64>,
@@ -117,6 +119,7 @@ impl Default for Stamina {
             last_tick_ms: None,
             regen_starting: false,
             block_held: false,
+            regen_stops: 0,
             regen_held_until_ms: None,
             exhausted: false,
             regen_scale: PLAIN_REGEN_SCALE,
@@ -192,6 +195,25 @@ impl Stamina {
         let broken = loss >= self.cur;
         self.spend(loss.min(self.cur), BLOCKED_DELAY_MS);
         if broken { Guard::Broken } else { Guard::Held }
+    }
+
+    /// A step of the script pays `cost`, at most all the stamina; with no stamina left it pays
+    /// nothing (`FUN_1468a2660`, `FUN_14694b160`).
+    pub(super) fn pay(&mut self, cost: f32) {
+        if self.cur > 0.0 {
+            self.spend(cost.min(self.cur), REGEN_DELAY_MS);
+        }
+    }
+
+    /// A step of the script stops the regen or lets it run again. The client counts the stops
+    /// (`FUN_14692bf70`: +1 and -1). The end of the last one starts the delay again: Inferred
+    /// from the second start of a dodge's delay and from the start at the end of a block.
+    pub(super) fn script_regen(&mut self, runs: bool) {
+        let stopped = self.regen_stops > 0;
+        self.regen_stops += if runs { -1 } else { 1 };
+        if stopped && self.regen_stops <= 0 {
+            self.block_released();
+        }
     }
 
     /// Whether the block key is held (the newest input).
@@ -279,7 +301,7 @@ impl Stamina {
             return;
         }
         self.regen_held_until_ms = None;
-        if self.cur < MAX_STAMINA && !self.block_held {
+        if self.cur < MAX_STAMINA && !self.block_held && self.regen_stops <= 0 {
             #[allow(clippy::cast_precision_loss, reason = "a tick is a few ms")]
             let step = REGEN_PER_SECOND * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
             self.cur = (self.cur + step).min(MAX_STAMINA);
@@ -351,6 +373,42 @@ mod tests {
         );
         run(&mut stamina, held_until, held_until + 10 * TICK);
         assert!(stamina.current() > held, "it grows again after the hold");
+    }
+
+    /// Two stops need two ends; the last end starts the delay again.
+    #[test]
+    fn the_script_s_stops_of_the_regen_count() {
+        const COST: f32 = 40.0;
+        let mut stamina = Stamina::default();
+        stamina.script_regen(false);
+        stamina.script_regen(false);
+        stamina.pay(COST);
+        let now = run(&mut stamina, NOW, NOW + 2 * REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST);
+        stamina.script_regen(true);
+        let now = run(&mut stamina, now, now + 2 * REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST, "one stop is left");
+        stamina.script_regen(true);
+        assert_eq!(stamina.take_change(), change(None, Some(1.0)));
+        let now = run(&mut stamina, now, now + REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST, "the delay");
+        run(&mut stamina, now, now + REGEN_DELAY_MS);
+        assert!(stamina.current() > MAX_STAMINA - COST);
+    }
+
+    /// A cost takes what is left and exhausts; an empty stamina pays nothing.
+    #[test]
+    fn a_script_cost_takes_no_more_than_there_is() {
+        const COST: f32 = 60.0;
+        let mut stamina = Stamina::default();
+        stamina.pay(COST);
+        assert!(stamina.may_dodge());
+        stamina.pay(COST);
+        assert_eq!(stamina.current(), 0.0);
+        assert!(!stamina.may_dodge(), "exhausted");
+        stamina.take_change();
+        stamina.pay(COST);
+        assert_eq!(stamina.take_change(), None);
     }
 
     /// `Exhausted` (`playeractions_global.actionlist`): from the spend that leaves no stamina

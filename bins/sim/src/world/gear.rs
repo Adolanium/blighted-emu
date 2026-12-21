@@ -952,6 +952,16 @@ impl Gear {
         true
     }
 
+    /// Takes `count` shots, or every shot, out of the weapon in the hand at `now_ms`, as a step
+    /// of the script asks (`ConsumeLoadedAmmo`).
+    pub(super) fn take_loaded(&mut self, count: Option<u32>, now_ms: u64) {
+        let Some(loaded) = self.held_loaded().filter(|loaded| *loaded > 0) else {
+            return;
+        };
+        let taken = count.map_or(loaded, |count| u8::try_from(count).unwrap_or(u8::MAX));
+        self.load_held(AmmoLoad::Count(loaded.saturating_sub(taken)), now_ms);
+    }
+
     /// Moves the hands on to `now_ms`, server time `time_ns` ([`unix_ns`]): the drawn weapon
     /// reaches the hand, the sheathe action puts it away at its marker, an empty weapon is loaded
     /// again.
@@ -2746,6 +2756,27 @@ pub(crate) mod tests {
         assert!(gear.fire(NOW + RELOAD_MS));
         gear.arm(|_| Some((SHOTS, RELOAD_MS)), TIME_NS);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS - 1));
+    }
+
+    /// A step takes some shots, never more than there are, or the whole clip; an emptied weapon
+    /// loads again after its reload.
+    #[test]
+    fn a_step_takes_shots_out_of_the_weapon_in_the_hand() {
+        const SHOTS: u8 = 5;
+        const RELOAD_MS: u64 = 1_460;
+        const NOW: u64 = 10_000;
+        const TIME_NS: u64 = 7;
+        let mut gear = gun_kit_gear(SHOTS, RELOAD_MS, TIME_NS);
+        gear.draw(0, NOW, TIME_NS);
+        gear.take_loaded(Some(2), NOW);
+        assert_eq!(gear.held_loaded(), Some(SHOTS - 2));
+        gear.take_loaded(Some(u32::from(SHOTS)), NOW);
+        assert_eq!(gear.held_loaded(), Some(0));
+        gear.take_loaded(None, NOW + RELOAD_MS - 1);
+        gear.tick_hands(NOW + RELOAD_MS, 0);
+        assert_eq!(gear.held_loaded(), Some(SHOTS), "an empty clip waits once");
+        gear.take_loaded(None, NOW + RELOAD_MS);
+        assert_eq!(gear.held_loaded(), Some(0));
     }
 
     /// An action's load passes what the weapon holds, a shot takes one of it, an emptied weapon

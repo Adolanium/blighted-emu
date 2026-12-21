@@ -276,6 +276,42 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
+/// Applies what the script asks of the stamina and the loaded ammo of `player` at `now_ms`, and
+/// gives back the other events, in order. A cost over time is its table cost a second
+/// (`FUN_1446146f0`).
+fn spend_costs(
+    player: &mut Player,
+    events: Vec<StepEvent>,
+    tables: &ComponentTables,
+    now_ms: u64,
+) -> Vec<StepEvent> {
+    /// The whole cost, paid at once.
+    const AT_ONCE: f32 = 1.0;
+    let mut others = Vec::new();
+    for event in events {
+        match event.action {
+            StepAction::PayStamina {
+                cost,
+                multiplier,
+                seconds,
+            } => {
+                if let Some(cost) = tables.stamina_costs.get(&cost) {
+                    let share = multiplier * seconds.unwrap_or(AT_ONCE);
+                    player.stamina.pay(cost * share);
+                }
+            }
+            StepAction::StaminaRegen(runs) => player.stamina.script_regen(runs),
+            StepAction::ConsumeAmmo(count) => {
+                if let Some(gear) = player.gear.as_mut() {
+                    gear.take_loaded(count, now_ms);
+                }
+            }
+            _ => others.push(event),
+        }
+    }
+    others
+}
+
 /// Runs one input record of `player` on its script, made of `template` at its first one, over
 /// the level and the characters of `ground`: the server's facts go in, and what the script did
 /// to the player's own state (mana, cooldowns, status effects, immunity, move markers, hands)
@@ -449,6 +485,7 @@ pub(super) fn run_record(
             server_ms,
         },
     );
+    let events = spend_costs(player, events, tables, now_ms);
     for id in status_effects {
         player
             .status_effects
@@ -631,6 +668,47 @@ mod tests {
         assert_eq!((hit.power_level, hit.reactions), (LEVEL, 1));
         assert!(hit.angle_deg.abs() < f32::EPSILON);
         assert!(!hit.blocked && !hit.no_reaction);
+    }
+
+    /// A cost at once is its table cost times the multiplier, a cost over time its share of the
+    /// frame; a cost with no row costs nothing, and the other events stay in order.
+    #[test]
+    fn the_script_s_costs_leave_the_stamina() {
+        const COST: u32 = 7;
+        const NO_ROW: u32 = 8;
+        const STAMINA: f32 = 20.0;
+        const HALF: f32 = 0.5;
+        const FRAME_S: f32 = 0.25;
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        let tables = ComponentTables {
+            stamina_costs: BTreeMap::from([(COST, STAMINA)]),
+            ..ComponentTables::default()
+        };
+        let pay = |cost, multiplier, seconds| StepEvent {
+            step: None,
+            action: StepAction::PayStamina {
+                cost,
+                multiplier,
+                seconds,
+            },
+        };
+        let used = StepEvent {
+            step: None,
+            action: StepAction::UseItem,
+        };
+        let full = player.stamina.current();
+        let events = vec![
+            pay(COST, HALF, None),
+            used.clone(),
+            pay(COST, 1.0, Some(FRAME_S)),
+            pay(NO_ROW, 1.0, None),
+        ];
+        assert_eq!(spend_costs(&mut player, events, &tables, 0), [used]);
+        let left = full - STAMINA * (HALF + FRAME_S);
+        assert!((player.stamina.current() - left).abs() < f32::EPSILON);
     }
 
     /// Two steps that make the player immune count as two shields, and only the one with a text

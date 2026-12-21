@@ -492,6 +492,8 @@ impl PlayerCooldowns {
 pub struct ComponentTables {
     /// The mana of each cost (`ManaCosts_Player`), by the lowercase CRC-32 of its id.
     pub mana_costs: BTreeMap<u32, f32>,
+    /// The stamina of each cost (`StaminaData`), by the lowercase CRC-32 of its id.
+    pub stamina_costs: BTreeMap<u32, f32>,
     /// The seconds of each ability's cooldown (`Cooldowns_Player`), by the lowercase CRC-32 of
     /// its id.
     pub cooldowns_s: BTreeMap<u32, f32>,
@@ -500,7 +502,8 @@ pub struct ComponentTables {
 }
 
 impl ComponentTables {
-    /// The rows of the game tables `tables`: every `ManaData` and `CooldownData` row.
+    /// The rows of the game tables `tables`: every `ManaData`, `StaminaData` and `CooldownData`
+    /// row.
     #[must_use]
     pub fn from_tables(tables: &Tables) -> Self {
         // Costs and times of some tens.
@@ -511,6 +514,12 @@ impl ComponentTables {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .map(|row| (lowercase_crc32(&row.cost_id), row.mana_cost as f32))
+                .collect(),
+            stamina_costs: tables
+                .stamina_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (lowercase_crc32(&row.cost_id), row.stamina_cost as f32))
                 .collect(),
             cooldowns_s: tables
                 .cooldown_data
