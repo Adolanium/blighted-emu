@@ -108,6 +108,10 @@
               "proof": "none"
             },
             {
+              "check": "A harvested gather node of a variant row leaves its stump as a solid (2026-12-21, tests): the game's master tree, mineral and plant slices give the stump its own rigid body. Before, the server dropped every stump, so a player walked through it.",
+              "proof": "tests"
+            },
+            {
               "check": "The player's body stops at a mob's body as the client's does (2026-12-10, tests only). The whole step is tested against the player's radius (0.41 m) plus the creature's own radius from the game data (0.5 m for most, up to 1.5 m for big ones). Before, a walk past a mob's side went 0.65 m into it, and every mob had a 0.5 m body; the client stopped at the mob and was pulled to the server's place. Retail captures (21 main-story recordings, 2,560 mobs): the nearest a player stood was most often 0.40 to 0.45 m past the creature's own radius.",
               "proof": "tests"
             }
@@ -4265,8 +4269,12 @@
               "proof": "tests"
             },
             {
-              "check": "The wall opens and closes at retail's timeline times (2.45 s and 29.8 s) and a player in the gap goes to retail's teleport point; the server opens it at the use, closes it at the regrowth (31 s) and moves the player to the nearest free place",
-              "proof": "none"
+              "check": "The wall opens and closes at retail's timeline times (2.45 s and 29.8 s after the fire, read from the cannon's timeline), and a player in the gap from 29.65 to 29.85 s goes to retail's teleport point beside the wall, read from the cannon's slice",
+              "proof": "tests"
+            },
+            {
+              "check": "No mob stands deep inside the closed wall: the mobs' walk map closes a place whose body middle is inside a closed solid",
+              "proof": "tests"
             },
             {
               "check": "A used Fire Cannon grows back in its own bundle slots",
@@ -7147,7 +7155,7 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the Fire Cannon walls (2026-12-21):** rebuild the level collision of every level (`content-tool collision`, collision file version 7), then the sim. Fire both cannons of A Most Mysterious Tablet: walk in through the north wall and out through the south wall. Stand in a gap until the cannon grows back (31 s): the player should be moved out of the wall, never held in it.",
+    "**Live test of the Fire Cannon walls (2026-12-21):** rebuild the level collision of every level (`content-tool collision`, collision file version 8), then the sim. Fire both cannons of A Most Mysterious Tablet: the walls should open about 2.5 s after the fire. Walk in through the north wall and out through the south wall. Stand in a gap until about 30 s after the fire: the player should be moved to the point beside the wall just before it closes, never held in it. Chop a tree: its stump should block the player as on retail.",
     "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool world` (world file version 11) and `content-tool design`, then `content-tool mob-prefabs` (with the captures), `content-tool creature-animations` and `content-tool ai-data` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors, the Season 2 sulfur elemental waves, the laser beams of the Holdout chamber and of Everfall, and the falling axes and fire pits of the catacombs.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
@@ -7297,7 +7305,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
-    "**Fire Cannon walls and other state solids (2026-12-21):** the walls of A Most Mysterious Tablet now open on the server after the cannon fires, so a player can walk into and out of the cave, and they close again when the cannon grows back. A wall that comes back on a player moves the player out instead of holding it. The same rule now holds for every level solid that belongs to one state of its object (gather nodes, doors, barriers, swap slices), for players and mobs. A player set down inside a solid (a respawn, a login, a script move) now lands on the nearest free place. Tests only; not played live yet.",
+    "**Fire Cannon walls and other state solids (2026-12-21):** the walls of A Most Mysterious Tablet now open on the server after the cannon fires, so a player can walk into and out of the cave, and they close again when the cannon grows back. A wall that comes back on a player moves the player out instead of holding it. The same rule now holds for every level solid that belongs to one state of its object (gather nodes, doors, barriers, swap slices), for players and mobs. A player set down inside a solid (a respawn, a login, a script move) now lands on the nearest free place. The walls now open and close at the cannon timeline's own times, and a player in the gap goes to the cannon's own teleport point. Tree, mineral and plant stumps of the game's variant rows now stand after a harvest. The mobs' walk map no longer lets a mob stand deep inside a closed wall. Tests only; not played live yet.",
     "**Mob looks from slices (2026-12-20):** a mob kind that no capture showed now gets its spawn card and members from its creature slice in the game data, so the client can show it. The rule matches retail cards on most captured kinds. Tests only; not seen live yet.",
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
     "**Trial steps and boss fight (2026-12-20):** the soul trial and raid trial tracker now shows its steps and moves like retail: walking into the right place, an encounter or stage ending, the Lost Legacy crown and the boss kill each tick off their step. A daily run ends every step but the exit at the boss kill; a story run ends up to the boss step. The boss fight flag now comes on when the boss starts its fight and goes at a wipe reset or a daily kill, as in the retail recordings.",
@@ -7697,5 +7705,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-21",
-  "lastCommit": "c2eccfe0"
+  "lastCommit": "68c0bd7c"
 }
