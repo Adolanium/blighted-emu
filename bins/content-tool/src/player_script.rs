@@ -106,12 +106,15 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// `FUN_144843d30`: the body's velocity, with a limit, and a direction at `+0x1508`), its clear
 /// (0x670, `FUN_144836fa0`), the stop (0x348, `FUN_144836ff0`: the clear, then the body's
 /// moves, `FUN_142a24260`), whether a server state with a new reset count came (0x798,
-/// `FUN_14483fd30`), and 0x1d8, 0x210, 0x3f8 and 0x400. They are build roots, so that
+/// `FUN_14483fd30`), the client facet's flag `+0x1d75` (0xd0, `0x1448348e0`), the collision
+/// ignore counts (0x320, `FUN_14484a120`, and the count of one kind it calls, 0x310,
+/// `FUN_144849dd0`), and 0x1d8, 0x210,
+/// 0x3f8 and 0x400. They are build roots, so that
 /// the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 15] = [
-    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x348, 0x3F8, 0x400, 0x410, 0x5C0, 0x640, 0x670, 0x798, 0x828,
-    0x8F0,
+const ALC_INTERFACE_ENTRIES: [u64; 18] = [
+    0x50, 0x70, 0xD0, 0x190, 0x1D8, 0x210, 0x310, 0x320, 0x348, 0x3F8, 0x400, 0x410, 0x5C0, 0x640,
+    0x670, 0x798, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions

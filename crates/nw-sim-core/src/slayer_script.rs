@@ -19,8 +19,9 @@ pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
 pub use player::{
-    HOST_FUNCTIONS, HOST_RUNS, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost, PlayerObjects,
-    StatusEffectEnd, WornItem, make_player, set_body, set_gear, set_input,
+    CollisionIgnores, HOST_FUNCTIONS, HOST_RUNS, HeldStatusEffect, PlayerBody, PlayerGear,
+    PlayerHost, PlayerObjects, StatusEffectEnd, WornItem, collision_ignores, make_player, set_body,
+    set_gear, set_input,
 };
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
@@ -149,6 +150,10 @@ pub enum MachineError {
         /// The argument, counted from 1.
         argument: u8,
     },
+    /// A stack config variable the script asks for, whose value in the server's layers is not
+    /// true or false.
+    #[error("the stack config variable {0} is not true or false")]
+    StackVariableNotFlag(String),
     /// An error inside a function of the table.
     #[error("in {function:#x} (block {block:#x}): {source}")]
     In {
