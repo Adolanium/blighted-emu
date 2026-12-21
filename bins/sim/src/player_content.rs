@@ -57,6 +57,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_login::config::ShopConfig;
 use nw_protocol::store_api::StoreTable;
 use nw_sim_core::{EquipLoad, Position};
+use nw_world::alias_spawners::SpawnLooks;
 use nw_world::camps::CampSlices;
 use nw_world::claim_plots::PlacedClaimPlot;
 use nw_world::collision::QuestVolume;
@@ -953,15 +954,27 @@ impl MobLooks {
         self
     }
 
+    /// Whether the table holds a prefab of vitals id `vitals_id` with slice asset `asset`.
+    pub fn has_prefab(&self, vitals_id: u32, asset: [u8; ASSET_ID_LEN]) -> bool {
+        self.by_key.contains_key(&(vitals_id, asset))
+    }
+
     /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
-    /// place of its first: a client shows such a mob as nothing.
+    /// place of its first: a client shows such a mob as nothing. A spawn with looks of its own
+    /// (`looks`: an alias spawner's entries, the slice of its capital) shows each of them.
     pub fn without_look<'a>(
         &self,
         spawns: impl IntoIterator<Item = &'a VitalsSpawn>,
+        looks: &SpawnLooks,
     ) -> BTreeMap<u32, (usize, nw_world::records::Position)> {
         let mut missing: BTreeMap<u32, (usize, nw_world::records::Position)> = BTreeMap::new();
         for spawn in spawns {
-            if self.look(spawn.vitals_id, None).is_none() {
+            let shown = |asset| self.look(spawn.vitals_id, asset).is_some();
+            let has_look = looks.looks(spawn).map_or_else(
+                || shown(None),
+                |own| own.iter().all(|look| shown(Some(look.asset))),
+            );
+            if !has_look {
                 missing
                     .entry(spawn.vitals_id)
                     .or_insert((0, spawn.position))
@@ -1166,7 +1179,7 @@ pub struct PlayerContent {
     pub camp_slices: CampSlices,
     /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
     /// looks; none until the sim loads their file.
-    pub spawn_looks: Arc<nw_world::alias_spawners::SpawnLooks>,
+    pub spawn_looks: Arc<SpawnLooks>,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
     pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
@@ -2986,6 +2999,43 @@ mod tests {
         );
     }
 
+    /// A kind no capture showed has the prefab the content tool made from its creature slice
+    /// (`seen` 0): its ALC is the tool's template, its vitals state is the sim's own, and it is
+    /// no kind without a look.
+    #[test]
+    fn a_kind_only_its_slice_shows_has_a_look() {
+        const SLICE: [u8; ASSET_ID_LEN] = [0x0d; ASSET_ID_LEN];
+        // The content tool's ALC template of 2026-12-20 and the retail first delayed event.
+        const ALC_TEMPLATE: &str = "01fe031c00be7fff260000ffffff6e3a0000000000000000000017460a000101000000000000000000000000000000000000000000000000000000000000d313000000f77b26fc0200000040000000";
+        const DELAYED_EVENT: &str = "0103000000";
+        let kind = nw_formats::objectstream::lowercase_crc32("test_slice_only_kind");
+        let asset: String = SLICE.iter().map(|byte| format!("{byte:02x}")).collect();
+        let text = format!(
+            r#"[{{"vitals_id":{kind},"vitals_name":null,"asset":"{asset}","sub_id":2,
+                "alc_component":4,"vitals_component":5,
+                "first_members":[{{"component":4,"class":11,"body":"{ALC_TEMPLATE}"}},
+                                 {{"component":8,"class":3139,"body":"{DELAYED_EVENT}"}}],
+                "death_members":[],"seen":0,"spawned":true}}]"#
+        );
+        let (looks, skipped) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        assert_eq!(skipped, 0);
+        let look = looks.look(kind, None).expect("a look");
+        assert_eq!((look.asset.id, look.asset.sub_id), (SLICE, 2));
+        assert!(look.alc.is_some(), "a timeline mob");
+        assert!(look.vitals.is_none(), "the sim's own vitals");
+        assert_eq!(look.first.len(), 1);
+        assert!(!look.object);
+        let spawn = VitalsSpawn {
+            vitals_id: kind,
+            ..VitalsSpawn::default()
+        };
+        assert!(
+            looks
+                .without_look(&[spawn], &SpawnLooks::default())
+                .is_empty()
+        );
+    }
+
     #[test]
     fn a_mob_without_a_prefab_shows_its_spawners_slice_else_its_base_types_look() {
         // Retail cards of `barbary_lion.dynamicslice` came with `Barbary_Lion_62`; the table has
@@ -3025,11 +3075,14 @@ mod tests {
             ..VitalsSpawn::default()
         };
         assert_eq!(
-            looks.without_look(&[
-                spawn(lion_61, 1.0),
-                spawn(stranger, 2.0),
-                spawn(stranger, 3.0)
-            ]),
+            looks.without_look(
+                &[
+                    spawn(lion_61, 1.0),
+                    spawn(stranger, 2.0),
+                    spawn(stranger, 3.0)
+                ],
+                &SpawnLooks::default()
+            ),
             BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
             "a kind without a look, counted once with its first place"
         );

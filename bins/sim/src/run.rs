@@ -569,6 +569,15 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         );
         spawn_looks.drop_spawns(on_master_places);
     }
+    let capital_looks = spawn_looks.add_capital_looks(
+        &world_file.vitals,
+        &world_file.capitals,
+        |vitals_id, asset| content.mob_looks.has_prefab(vitals_id, asset),
+    );
+    tracing::info!(
+        spawns = capital_looks,
+        "placed slices: a spawn on the capital of a slice with its own prefab shows that slice"
+    );
     content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
@@ -1026,7 +1035,11 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         left_out = level_spawns.len() - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
-    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+    for (vitals_id, (count, at)) in level
+        .content
+        .mob_looks
+        .without_look(spawns.iter(), spawn_looks)
+    {
         tracing::info!(
             vitals_id,
             spawns = count,

@@ -507,6 +507,78 @@ pub(crate) mod tests {
         (config, level, world)
     }
 
+    /// The kinds whose level spawns still get no look (370 spawns, 2026-12-20). The objects
+    /// stand inside a larger placed slice (a dungeon room, a piston rig), so no capital stands
+    /// on their spawn; the two rows have spawners only in level slices whose alias names no
+    /// creature slice with their row.
+    #[cfg(feature = "local-data")]
+    const STILL_WITHOUT_LOOK: [&str; 12] = [
+        "Catacombs_Hazard_Axe",
+        "Catacombs_Hazard_Exploding_Mushroom",
+        "Catacombs_Hazard_Fire_Pit",
+        "Catacombs_Hazard_Flamethrower",
+        "Evil_Knight_Fire_Champion_Eruption",
+        "Evil_Knight_Fire_Champion_FloorIsLava",
+        "Structure_LaserBeam",
+        "Structure_Piston",
+        "Torso_Boss_Ice_Bridge",
+        "Totem_Pirate_Cursed_59",
+        "Undead_Admiral_Brute_SiegeWeaponSmall",
+        "Underworld_Dynasty_Heavy_Named_Elite",
+    ];
+
+    /// Every vitals spawn the open world runs, and every spawn of the level of each game mode,
+    /// has a look, but for [`STILL_WITHOUT_LOOK`]: the mob prefab table holds a prefab for every
+    /// creature slice of the paks (made from the slice when no capture showed it), and a spawn
+    /// on the capital of a placed slice shows that slice, so a client sees each mob. Before
+    /// 2026-12-20 these levels had 223,282 spawns of 288 kinds without one, sent with an asset
+    /// id no client can find.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_spawn_kind_has_a_look() {
+        use std::collections::BTreeSet;
+
+        use nw_world::alias_spawners::SpawnLooks;
+
+        let (config, level, _) = retail_config_and_world("looks");
+        let (_, combat, _) = world_parts(&config, &level).expect("parts");
+        let looks = &level.content.mob_looks;
+        let mut without = looks.without_look(combat.spawns.iter(), &level.content.spawn_looks);
+        let build = load_client_build(&config.client_build_config).expect("client build");
+        let layout = ContentLayout::open(nw_content::layout::repo_layout().content_dir(), &build)
+            .expect("layout");
+        let folders: BTreeSet<&str> = level
+            .content
+            .instances
+            .modes()
+            .map(|mode| mode.map.folder.as_str())
+            .filter(|folder| *folder != config.level)
+            .collect();
+        for folder in folders {
+            let Ok(world_file) = WorldFile::load(&layout, folder) else {
+                continue;
+            };
+            let mut placed = SpawnLooks::default();
+            placed.add_capital_looks(
+                &world_file.vitals,
+                &world_file.capitals,
+                |vitals_id, asset| looks.has_prefab(vitals_id, asset),
+            );
+            for (vitals_id, (count, at)) in looks.without_look(&world_file.vitals, &placed) {
+                without.entry(vitals_id).or_insert((0, at)).0 += count;
+            }
+        }
+        let open: BTreeSet<u32> = STILL_WITHOUT_LOOK
+            .iter()
+            .map(|kind| lowercase_crc32(kind))
+            .collect();
+        let without: Vec<(u32, (usize, [f32; 3]))> = without
+            .into_iter()
+            .filter(|(vitals_id, _)| !open.contains(vitals_id))
+            .collect();
+        assert!(without.is_empty(), "kinds without a look: {without:?}");
+    }
+
     /// The quests of the 2026-12-11 recheck whose walk faults came from the walk, walked on the
     /// retail level as `quest-walk` walks them, each to its proven outcome (proof in
     /// `local-data/scratch-work/quest-recheck/groupG`): a faction rank quest stops at the
