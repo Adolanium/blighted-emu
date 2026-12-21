@@ -1705,6 +1705,9 @@ fn print_player_script(report: &PlayerScriptReport, out: &Path) {
         report.data_bytes,
         out.display()
     );
+    for address in &report.left_out {
+        println!("player-script: left out {address:#x}: it uses a value the reader cannot give");
+    }
 }
 
 fn print_player_cage(report: &PlayerCageReport, out: &Path) {

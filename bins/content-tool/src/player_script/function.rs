@@ -137,7 +137,7 @@ const SCALAR_SUFFIXES: [&str; 2] = ["ss", "sd"];
 const MULTIPLY: &str = "imul";
 const WRITE_ONLY_MULTIPLY_OPERANDS: usize = 3;
 /// The result comes from the sources only.
-const WRITE_ONLY: [&str; 19] = [
+const WRITE_ONLY: [&str; 22] = [
     "movmskps",
     "movmskpd",
     "pmovmskb",
@@ -149,6 +149,9 @@ const WRITE_ONLY: [&str; 19] = [
     "cvtdq2pd",
     "cvttps2dq",
     "cvtps2dq",
+    "cvtps2pd",
+    "cvtpd2ps",
+    "pextrd",
     "bsf",
     "bsr",
     "popcnt",
@@ -164,17 +167,23 @@ const WRITE_ONLY: [&str; 19] = [
 const LOGIC: [&str; 3] = ["and", "or", "xor"];
 const SIGN_ONLY_FLAGS: [&str; 8] = ["add", "inc", "dec", "shl", "shr", "sar", "sbb", "adc"];
 const BIT_SETTERS: [&str; 3] = ["bts", "btr", "btc"];
+/// Bit scans: they set only the zero flag, on when the source is 0.
+const BIT_SCANS: [&str; 2] = ["bsf", "bsr"];
 /// Integer results that leave the flags as they were.
-const FLAGS_KEPT: [&str; 7] = [
+const FLAGS_KEPT: [&str; 8] = [
     "movmskps",
     "movmskpd",
     "pmovmskb",
+    "pextrd",
     "cvttss2si",
     "cvtss2si",
     "cvttsd2si",
     "not",
 ];
 const CARRY_READERS: [&str; 2] = ["sbb", "adc"];
+/// Blends whose mask is `xmm0`, an operand the decoder does not list (`blendvps xmm1, xmm2,
+/// <xmm0>`): it is the third input.
+const XMM0_MASKED: [&str; 1] = ["blendvps"];
 /// Integer to float: the result needs the integer's size (its sign bit).
 const INTEGER_TO_FLOAT: [&str; 2] = ["cvtsi2ss", "cvtsi2sd"];
 const SUBTRACT: &str = "sub";
@@ -348,7 +357,7 @@ enum Operand {
     Register(Machine),
     Immediate(u128),
     Branch(u64),
-    /// A `rip`-relative memory operand: its address.
+    /// A `rip`-relative or absolute memory operand: its address.
     Absolute {
         address: u64,
         size: u32,
@@ -462,7 +471,11 @@ fn memory_operand(instruction: &Instruction) -> Operand {
         ));
     }
     if base.is_none() && index.is_none() {
-        return Operand::Other(format!("{} PTR ds:{displacement:#x}", size_word(size)));
+        // An absolute address (`ds:0x10`: the engine writes there to stop on a fatal error).
+        return Operand::Absolute {
+            address: displacement,
+            size,
+        };
     }
     Operand::Memory(Memory {
         size,
@@ -944,8 +957,8 @@ impl Reader<'_, '_> {
     }
 
     /// Merges `other` into `entry` (the state on the way into `block`): what both paths agree
-    /// on stays; a value they disagree on becomes the block's path variable. Returns whether
-    /// anything changed.
+    /// on stays; a value they disagree on, or that only one of them holds, becomes the block's
+    /// path variable. Returns whether anything changed.
     fn merge(
         &mut self,
         entry: &mut State,
@@ -958,21 +971,34 @@ impl Reader<'_, '_> {
             )));
         }
         let mut changed = false;
-        let keys: Vec<VarKey> = entry.registers.keys().copied().collect();
+        let keys: HashSet<VarKey> = entry
+            .registers
+            .keys()
+            .chain(other.registers.keys())
+            .copied()
+            .collect();
         for key in keys {
             let variable = self.add(Node::Var { block, key });
-            let held = entry.registers[&key];
-            if held != variable && other.held(key) != Some(held) {
+            let held = entry.registers.get(&key).copied();
+            if held != Some(variable) && other.held(key) != held {
                 entry.registers.insert(key, variable);
                 changed = true;
             }
         }
-        let slots: Vec<i64> = entry.stack.keys().copied().collect();
+        let slots: BTreeSet<i64> = entry
+            .stack
+            .keys()
+            .chain(other.stack.keys())
+            .copied()
+            .collect();
         for slot in slots {
             let key = VarKey::Stack(slot);
             let variable = self.add(Node::Var { block, key });
-            let (held, size) = entry.stack[&slot];
-            if held != variable && other.held(key) != Some(held) {
+            let held = entry.stack.get(&slot).copied();
+            if held.map(|(held, _)| held) != Some(variable)
+                && other.held(key) != held.map(|(held, _)| held)
+            {
+                let size = held.map_or_else(|| other.stack[&slot].1, |(_, size)| size);
                 entry.stack.insert(slot, (variable, size));
                 changed = true;
             }
@@ -1811,6 +1837,9 @@ impl Reader<'_, '_> {
             if INTEGER_TO_FLOAT.contains(&name) {
                 inputs.push(Some(self.constant(u128::from(source.size()))));
             }
+            if XMM0_MASKED.contains(&name) {
+                inputs.push(Some(self.full(state, XMM0)));
+            }
             if inputs.len() > 3 {
                 self.unsupported(name);
                 return Ok(());
@@ -1966,6 +1995,13 @@ impl Reader<'_, '_> {
                 kind: FlagKind::Bit,
                 first: input(0),
                 second: input(1),
+                size,
+            }
+        } else if BIT_SCANS.contains(&name) {
+            Node::Flags {
+                kind: FlagKind::Test,
+                first: input(0),
+                second: input(0),
                 size,
             }
         } else {

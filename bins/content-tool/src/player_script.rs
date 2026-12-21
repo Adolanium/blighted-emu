@@ -26,8 +26,10 @@
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //!
-//! The run fails while a function uses a value the reader cannot give where it matters: in a
-//! branch, an address or a callee, also through a direct call ([`needs`]).
+//! The run fails while a function the script's own roots reach uses a value the reader cannot
+//! give where it matters: in a branch, an address or a callee, also through a direct call
+//! ([`needs`]). A function only the build reaches that does so is left out of the table
+//! ([`PlayerScriptReport::left_out`]): the machine refuses a call to it.
 
 mod data;
 mod function;
@@ -82,6 +84,11 @@ const INSTANCE_ENTRY: u64 = 6;
 /// The constructor of an instance's owner (`FUN_146126dd0`), which the Slayer system's script
 /// request (`FUN_146129de0`) runs before it asks the module for the instance.
 const OWNER_CONSTRUCTOR: u64 = 0x1_4612_6DD0;
+/// The class table of the script ctx, the third argument of every script function: the ctx
+/// constructor (`FUN_144889e30`) stores it at the ctx's offset 0 (findings 2026-12-20 section
+/// 3), and the script's functions call its entries through it. Its entries and its loaders are
+/// build roots, so that the machine runs the ctx's functions as client code.
+const CTX_TABLE: u64 = 0x1_4839_0380;
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -159,8 +166,12 @@ pub enum PlayerScriptError {
 }
 
 /// What [`build_player_script`] read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerScriptReport {
+    /// The functions of the build that use a value the reader cannot give where it matters,
+    /// which the table leaves out: the machine refuses a call to one. No function the script's
+    /// own roots reach is one.
+    pub left_out: Vec<u64>,
     /// The functions the runtime calls on the script object.
     pub roots: usize,
     /// The functions read.
@@ -228,12 +239,14 @@ pub fn build_player_script(
     }
     let mut unread = Vec::new();
     let mut calls = BTreeSet::new();
+    let mut callees = BTreeMap::new();
     let mut functions = Vec::new();
     for (address, translated) in done {
         if let Some(first) = &translated.first_unread {
             unread.push(format!("{address:#x} {first}"));
         }
         calls.extend(translated.calls.iter().copied());
+        callees.insert(address, translated.calls);
         let (nodes, blocks) = translated.values.compact(translated.blocks);
         functions.push(Function {
             address,
@@ -241,13 +254,22 @@ pub fn build_player_script(
             blocks,
         });
     }
-    for (address, needed) in needs::needed_unread(&functions, |address| {
-        Library::at(address).map(Library::integer_arguments)
-    }) {
+    let library_arguments = |callee: &Node| match callee {
+        Node::Direct(address) => Library::at(*address).map(Library::integer_arguments),
+        Node::Import(name) => Library::import(texts.text(*name)).map(Library::integer_arguments),
+        _ => None,
+    };
+    let script_reach = reach(&roots, &callees);
+    let mut left_out = BTreeSet::new();
+    for (address, needed) in needs::needed_unread(&functions, &library_arguments) {
         if unread
             .iter()
             .any(|line| line.starts_with(&format!("{address:#x} ")))
         {
+            continue;
+        }
+        if !script_reach.contains(&address) {
+            left_out.insert(address);
             continue;
         }
         let needed: Vec<&str> = needed.iter().map(|text| texts.text(*text)).collect();
@@ -255,6 +277,7 @@ pub fn build_player_script(
             "{address:#x} unread values reach a branch, an address or a callee: {needed:?}"
         ));
     }
+    functions.retain(|function| !left_out.contains(&function.address));
     for address in folded_addresses_named(&functions, program.folded()) {
         unread.push(format!(
             "{address:#x} a static constant that a translated function names"
@@ -266,6 +289,7 @@ pub fn build_player_script(
     let data = data::program_data(&image, &functions);
     let thread_template = thread_template(&image)?;
     let report = PlayerScriptReport {
+        left_out: left_out.into_iter().collect(),
         data_bytes: data.iter().map(|run| run.bytes.len()).sum(),
         roots: roots.len(),
         functions: functions.len(),
@@ -545,11 +569,16 @@ fn outside_library(callee: u64) -> bool {
 
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
-/// instance and of its owner.
+/// instance and of its owner; and the ctx's class ([`CTX_TABLE`]): its table's entries and its
+/// loaders.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
 ) -> Result<BTreeSet<u64>, PlayerScriptError> {
+    let (code_start, code_bytes) = image
+        .section(program::CODE_SECTION)
+        .ok_or(PlayerScriptError::Program("no code section"))?;
+    let code = code_start..code_start + code_bytes.len() as u64;
     let loads = table_loads(image)?;
     let entry = |table: u64, number: u64| {
         image
@@ -570,7 +599,22 @@ fn build_roots(
     for table in TEMPLATE_CLASS_TABLES {
         roots.extend(loaders(&loads, unwind, table)?);
     }
+    roots.extend(table_entries(image, &code, &loads, CTX_TABLE));
+    roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     Ok(roots)
+}
+
+/// The functions `roots` reach through the direct calls of `callees` ({function: the functions
+/// it calls directly}), the roots with them.
+fn reach(roots: &BTreeSet<u64>, callees: &BTreeMap<u64, BTreeSet<u64>>) -> BTreeSet<u64> {
+    let mut reached = BTreeSet::new();
+    let mut todo: Vec<u64> = roots.iter().copied().collect();
+    while let Some(address) = todo.pop() {
+        if reached.insert(address) {
+            todo.extend(callees.get(&address).into_iter().flatten().copied());
+        }
+    }
+    reached
 }
 
 /// The functions not in `done` that the functions reached from `roots` call, except the
@@ -889,6 +933,11 @@ mod tests {
     /// `0x149e96370`).
     const DATA_BASE_CONSTRUCTOR: u64 = 0x1_4029_aa10;
     const STORED_FUNCTION_MANAGER: u64 = 0x1_424b_8690;
+    /// The ctx's constructor, and the functions of the ctx's class the table leaves out: one an
+    /// entry reaches (`0x1448a3d20`, entry 0x12d0) that reads a stack slot its other path set, and
+    /// entries 0x14f0 and 0x17c0, which pass registers a host call left to the vector sine.
+    const CTX_CONSTRUCTOR: u64 = 0x1_4488_9e30;
+    const LEFT_OUT: [u64; 3] = [0x1_416a_fc90, 0x1_4489_a7f0, 0x1_448a_99e0];
     /// The bytes of the program's thread-local template (its TLS directory: raw data
     /// `0x14977af00..0x14977e718`, no zero fill).
     const THREAD_TEMPLATE_BYTES: usize = 0x3818;
@@ -942,6 +991,23 @@ mod tests {
         let (function, callee) = NO_RETURN_CALL;
         assert!(tail_calls(&table, function, None, callee));
         assert!(report.data_bytes > 0);
+        assert_eq!(report.left_out, LEFT_OUT);
+        assert!(table.function(CTX_CONSTRUCTOR).is_some());
+        let image = ProgramImage::parse(
+            std::fs::read(nw_formats::local_data::game_dir().join(GAME_PROGRAM)).unwrap(),
+        )
+        .unwrap();
+        let (code_start, code_bytes) = image.section(program::CODE_SECTION).unwrap();
+        let code = code_start..code_start + code_bytes.len() as u64;
+        let ctx_entries = table_entries(&image, &code, &table_loads(&image).unwrap(), CTX_TABLE);
+        assert!(!ctx_entries.is_empty());
+        for entry in ctx_entries {
+            assert_eq!(
+                table.function(entry).is_some(),
+                !LEFT_OUT.contains(&entry),
+                "{entry:#x}"
+            );
+        }
         for pair in table.data.windows(2) {
             assert!(pair[0].address + pair[0].bytes.len() as u64 <= pair[1].address);
         }
