@@ -9,6 +9,7 @@ use crate::height::{
     CLIENT_DEFAULT_GROUND_NOISE_SCALE, TerrainCookie,
 };
 use crate::records::Capital;
+use crate::slice_data::GUID_LEN;
 
 /// The slice name of a capital that is a plot, not a slice (`<PLOT>`). Observed: a plot often
 /// stands on the point of an object's own capital (497 of 576 open world chest points).
@@ -23,8 +24,6 @@ const GUID_HALF_DIGITS: usize = 16;
 const HEX_RADIX: u32 = 16;
 /// The GUID separator.
 const GUID_SEPARATOR: char = '-';
-/// The bytes of a GUID.
-pub const GUID_LEN: usize = 16;
 /// The hex digits of one byte.
 const BYTE_DIGITS: usize = 2;
 

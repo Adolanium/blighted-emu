@@ -765,6 +765,11 @@ pub struct MobLooks {
     /// For a vitals id without a prefab of its own, the prefab of the creature slice its
     /// spawners spawn ([`MobLooks::with_spawned_slices`]).
     spawned: HashMap<u32, PrefabKey>,
+    /// The prefab of each slice asset that a vitals id without a prefab of that asset borrows:
+    /// the one of the lowest vitals id that is no object.
+    of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey>,
+    /// The vitals ids whose prefabs are all objects ([`MobLook::object`]).
+    object_rows: HashSet<u32>,
 }
 
 impl MobLooks {
@@ -786,7 +791,7 @@ impl MobLooks {
                 })
                 .collect()
         };
-        let by_key = prefabs
+        let by_key: HashMap<PrefabKey, MobLook> = prefabs
             .iter()
             .map(|(key, prefab)| {
                 // The ALC and vitals states of the first group are taken apart: each mob gets
@@ -828,10 +833,33 @@ impl MobLooks {
                 (key, look)
             })
             .collect();
+        let mut of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey> = HashMap::new();
+        for key in by_key
+            .iter()
+            .filter(|(_, look)| !look.object)
+            .map(|(key, _)| *key)
+        {
+            of_asset
+                .entry(key.1)
+                .and_modify(|known| *known = (*known).min(key))
+                .or_insert(key);
+        }
+        let mobs: HashSet<u32> = by_key
+            .iter()
+            .filter(|(_, look)| !look.object)
+            .map(|((vitals_id, _), _)| *vitals_id)
+            .collect();
+        let object_rows = by_key
+            .keys()
+            .map(|(vitals_id, _)| *vitals_id)
+            .filter(|vitals_id| !mobs.contains(vitals_id))
+            .collect();
         let looks = Self {
             by_key,
             default_asset: prefabs.default_assets().collect(),
             spawned: HashMap::new(),
+            of_asset,
+            object_rows,
         };
         (looks, skipped)
     }
@@ -876,7 +904,12 @@ impl MobLooks {
     }
 
     /// The look of vitals id `vitals_id` with slice asset `asset`; without an asset, or when the
-    /// table has no prefab of it, the vitals id's most seen look.
+    /// table has no prefab of it, the vitals id's most seen look, else the look of its
+    /// spawners' slice ([`MobLooks::with_spawned_slices`]), else a look of slice `asset` of
+    /// another vitals id, with its own vitals written in at its card. Observed (data): the
+    /// spawner of `Totem_Pirate_Cursed_59` spawns `totem_pirate_cursed.dynamicslice`, a slice
+    /// without animations (so no spawned slice), which retail showed 58 times with
+    /// `Totem_Pirate_Cursed_60`.
     pub fn look(&self, vitals_id: u32, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&MobLook> {
         asset
             .and_then(|asset| self.by_key.get(&(vitals_id, asset)))
@@ -885,6 +918,14 @@ impl MobLooks {
                 self.by_key.get(&(vitals_id, *asset))
             })
             .or_else(|| self.by_key.get(self.spawned.get(&vitals_id)?))
+            .or_else(|| self.by_key.get(self.of_asset.get(&asset?)?))
+    }
+
+    /// Whether vitals id `vitals_id` shows slice asset `asset` ([`MobLooks::look`]): the look of
+    /// a slice placed on its spawn ([`SpawnLooks::add_placed_looks`]).
+    pub fn shows(&self, vitals_id: u32, asset: [u8; ASSET_ID_LEN]) -> bool {
+        self.look(vitals_id, Some(asset))
+            .is_some_and(|look| look.asset.id == asset)
     }
 
     /// The look of the object with slice asset `asset` (a boss's attack object, a hazard:
@@ -911,23 +952,11 @@ impl MobLooks {
         mut self,
         spawned: impl IntoIterator<Item = (u32, [u8; ASSET_ID_LEN])>,
     ) -> Self {
-        let mut of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey> = HashMap::new();
-        for key in self
-            .by_key
-            .iter()
-            .filter(|(_, look)| !look.object)
-            .map(|(key, _)| key)
-        {
-            of_asset
-                .entry(key.1)
-                .and_modify(|known| *known = (*known).min(*key))
-                .or_insert(*key);
-        }
         for (vitals_id, asset) in spawned {
             if self.default_asset.contains_key(&vitals_id) {
                 continue;
             }
-            if let Some(key) = of_asset.get(&asset) {
+            if let Some(key) = self.of_asset.get(&asset) {
                 self.spawned.insert(vitals_id, *key);
             }
         }
@@ -954,14 +983,30 @@ impl MobLooks {
         self
     }
 
-    /// Whether the table holds a prefab of vitals id `vitals_id` with slice asset `asset`.
-    pub fn has_prefab(&self, vitals_id: u32, asset: [u8; ASSET_ID_LEN]) -> bool {
-        self.by_key.contains_key(&(vitals_id, asset))
+    /// Whether a look shows `spawn`: each of its own looks (`looks`: an alias spawner's
+    /// entries, the slice placed on it) when it has some, else its vitals id's look.
+    pub fn shows_spawn(&self, spawn: &VitalsSpawn, looks: &SpawnLooks) -> bool {
+        let shown = |asset| self.look(spawn.vitals_id, asset).is_some();
+        looks.looks(spawn).map_or_else(
+            || shown(None),
+            |own| own.iter().all(|look| shown(Some(look.asset))),
+        )
     }
 
-    /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
-    /// place of its first: a client shows such a mob as nothing. A spawn with looks of its own
-    /// (`looks`: an alias spawner's entries, the slice of its capital) shows each of them.
+    /// Whether `spawn` is an object (a vitals id whose prefabs are all objects) that no slice of
+    /// its own shows ([`MobLooks::shows_spawn`]). An object is its slice: the level lists the
+    /// slice's vitals entity as a spawn, and retail sends that slice as its card. Observed
+    /// (data and captures, build 25810808): the open world lists 60 `Structure_LaserBeam`
+    /// spawns in flat copies (`SM_Laser_*`, `FrozenWind_S4_3` to `_5`) whose source slice no pak
+    /// holds; at 47 of their places the captures hold 237 player visits within 20 m and no beam
+    /// card, while at the 32 `Holdout_Laser_Case` spawns, on `sm_laser_vis` slices the holdout
+    /// world event places, retail sent `sm_laser_vis` in 160 of 224 visits within 40 m.
+    pub fn is_lone_object(&self, spawn: &VitalsSpawn, looks: &SpawnLooks) -> bool {
+        self.object_rows.contains(&spawn.vitals_id) && !self.shows_spawn(spawn, looks)
+    }
+
+    /// The vitals ids of `spawns` that no look shows ([`MobLooks::shows_spawn`]), each with its
+    /// number of spawns and the place of its first: a client shows such a mob as nothing.
     pub fn without_look<'a>(
         &self,
         spawns: impl IntoIterator<Item = &'a VitalsSpawn>,
@@ -969,12 +1014,7 @@ impl MobLooks {
     ) -> BTreeMap<u32, (usize, nw_world::records::Position)> {
         let mut missing: BTreeMap<u32, (usize, nw_world::records::Position)> = BTreeMap::new();
         for spawn in spawns {
-            let shown = |asset| self.look(spawn.vitals_id, asset).is_some();
-            let has_look = looks.looks(spawn).map_or_else(
-                || shown(None),
-                |own| own.iter().all(|look| shown(Some(look.asset))),
-            );
-            if !has_look {
+            if !self.shows_spawn(spawn, looks) {
                 missing
                     .entry(spawn.vitals_id)
                     .or_insert((0, spawn.position))
@@ -3085,6 +3125,98 @@ mod tests {
             ),
             BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
             "a kind without a look, counted once with its first place"
+        );
+    }
+
+    #[test]
+    fn a_placed_slice_lends_its_look_to_a_kind_without_a_prefab_of_it() {
+        // Retail showed `totem_pirate_cursed.dynamicslice` with `Totem_Pirate_Cursed_60`; the
+        // spawner of `_59` spawns that slice, which has no animations. Made-up asset bytes.
+        let crc = nw_formats::objectstream::lowercase_crc32;
+        let (totem_60, totem_59) = (crc("totem_pirate_cursed_60"), crc("totem_pirate_cursed_59"));
+        let wolf = crc("test_wolf_40");
+        const TOTEM: [u8; ASSET_ID_LEN] = [0x1d; ASSET_ID_LEN];
+        const WOLF: [u8; ASSET_ID_LEN] = [0x0c; ASSET_ID_LEN];
+        const NONE: [u8; ASSET_ID_LEN] = [0x0e; ASSET_ID_LEN];
+        let row = |vitals: u32, asset: [u8; ASSET_ID_LEN]| {
+            let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
+                    "sub_id":2,"alc_component":5,"vitals_component":9,
+                    "first_members":[],"death_members":[],"seen":1}}"#
+            )
+        };
+        let text = format!("[{},{}]", row(totem_60, TOTEM), row(wolf, WOLF));
+        let (looks, _) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        let asset = |vitals, slice| looks.look(vitals, Some(slice)).map(|look| look.asset.id);
+        assert_eq!(asset(totem_59, TOTEM), Some(TOTEM), "the slice's own look");
+        assert!(looks.shows(totem_59, TOTEM));
+        assert_eq!(asset(totem_59, NONE), None, "a slice without a prefab");
+        assert_eq!(
+            asset(wolf, TOTEM),
+            Some(WOLF),
+            "a kind's own look goes first"
+        );
+        assert!(!looks.shows(wolf, TOTEM));
+        assert!(looks.look(totem_59, None).is_none(), "no slice, no look");
+    }
+
+    #[test]
+    fn an_object_stands_only_on_a_slice_of_its_own() {
+        // `Structure_LaserBeam` prefabs all stand and were never hurt: objects. Made-up asset
+        // bytes.
+        let crc = nw_formats::objectstream::lowercase_crc32;
+        let (beam, wolf, stranger) = (
+            crc("structure_laserbeam"),
+            crc("test_wolf_40"),
+            crc("ghost_9"),
+        );
+        const BEAM: [u8; ASSET_ID_LEN] = [0x03; ASSET_ID_LEN];
+        const WOLF: [u8; ASSET_ID_LEN] = [0x0c; ASSET_ID_LEN];
+        const PLACE: [f32; 3] = [1.0, 2.0, 3.0];
+        let row = |vitals: u32, asset: [u8; ASSET_ID_LEN], place: &str| {
+            let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
+                    "sub_id":2,{place},"vitals_component":9,
+                    "first_members":[],"death_members":[],"seen":1}}"#
+            )
+        };
+        let text = format!(
+            "[{},{}]",
+            row(beam, BEAM, r#""position_component":3"#),
+            row(wolf, WOLF, r#""alc_component":5"#)
+        );
+        let (looks, _) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        let spawn = |vitals_id| VitalsSpawn {
+            vitals_id,
+            position: PLACE,
+            ..VitalsSpawn::default()
+        };
+        let none = SpawnLooks::default();
+        assert!(
+            looks.is_lone_object(&spawn(beam), &none),
+            "a beam without a slice"
+        );
+        assert!(!looks.is_lone_object(&spawn(wolf), &none), "a mob");
+        assert!(
+            !looks.is_lone_object(&spawn(stranger), &none),
+            "a kind without a prefab is no object: the look check counts it"
+        );
+        let mut placed = SpawnLooks::default();
+        let slice = nw_world::records::ChildSlice {
+            slice: "slices/beam.dynamicslice".to_owned(),
+            asset: BEAM,
+            position: PLACE,
+        };
+        let shows = |vitals_id, asset| looks.shows(vitals_id, asset);
+        assert_eq!(
+            placed.add_placed_looks(&[spawn(beam)], &[], &[slice], shows),
+            1
+        );
+        assert!(
+            !looks.is_lone_object(&spawn(beam), &placed),
+            "a beam on its slice"
         );
     }
 }

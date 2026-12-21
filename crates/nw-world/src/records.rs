@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::instanced_loot::InstancedGather;
 use crate::interact_tags::InteractTagged;
-use crate::slice_data::SpawnedSlice;
+use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
 use crate::time_of_day::TimeOfDayPoints;
 use crate::travel_slices::{HousingPlot, Teleporter};
@@ -64,6 +64,8 @@ pub struct WorldFile {
     /// gatherable controller with an instanced loot entity, with the loot type and area of
     /// interest radius of their slice ([`crate::instanced_loot::instanced_object`]).
     pub instanced_gathers: Vec<InstancedGather>,
+    /// The placed slices that stand on a vitals spawn ([`ChildSlice`]).
+    pub child_slices: Vec<ChildSlice>,
 }
 
 /// What an awake mob does without a target.
@@ -298,6 +300,20 @@ pub struct Capital {
     pub variant_name: Option<String>,
     /// Slice asset id text, `{GUID}:subIdHex`.
     pub slice_asset_id: String,
+}
+
+/// A slice placed on a vitals spawn that no capital stands for: a slice that the spawners or the
+/// encounter stages of a capital's slice place (through every level of nesting), the source
+/// slice of a flat copy capital, or a slice of the level's region slice data. The level lists
+/// the vitals entity of such a slice as a vitals spawn on the slice's place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChildSlice {
+    /// The pak path of the slice.
+    pub slice: String,
+    /// Its asset GUID as stored.
+    pub asset: [u8; GUID_LEN],
+    /// Its world position.
+    pub position: Position,
 }
 
 /// Number of records of each kind in a [`WorldFile`].

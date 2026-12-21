@@ -507,38 +507,20 @@ pub(crate) mod tests {
         (config, level, world)
     }
 
-    /// The kinds whose level spawns still get no look (370 spawns, 2026-12-20). The objects
-    /// stand inside a larger placed slice (a dungeon room, a piston rig), so no capital stands
-    /// on their spawn; the two rows have spawners only in level slices whose alias names no
-    /// creature slice with their row.
-    #[cfg(feature = "local-data")]
-    const STILL_WITHOUT_LOOK: [&str; 12] = [
-        "Catacombs_Hazard_Axe",
-        "Catacombs_Hazard_Exploding_Mushroom",
-        "Catacombs_Hazard_Fire_Pit",
-        "Catacombs_Hazard_Flamethrower",
-        "Evil_Knight_Fire_Champion_Eruption",
-        "Evil_Knight_Fire_Champion_FloorIsLava",
-        "Structure_LaserBeam",
-        "Structure_Piston",
-        "Torso_Boss_Ice_Bridge",
-        "Totem_Pirate_Cursed_59",
-        "Undead_Admiral_Brute_SiegeWeaponSmall",
-        "Underworld_Dynasty_Heavy_Named_Elite",
-    ];
-
-    /// Every vitals spawn the open world runs, and every spawn of the level of each game mode,
-    /// has a look, but for [`STILL_WITHOUT_LOOK`]: the mob prefab table holds a prefab for every
-    /// creature slice of the paks (made from the slice when no capture showed it), and a spawn
-    /// on the capital of a placed slice shows that slice, so a client sees each mob. Before
-    /// 2026-12-20 these levels had 223,282 spawns of 288 kinds without one, sent with an asset
-    /// id no client can find.
+    /// Every vitals spawn the open world runs, and every spawn an instance sim of each game
+    /// mode's level stands, has a look: the mob prefab table holds a prefab for every creature
+    /// slice of the paks (made from the slice when no capture showed it), a spawn on a capital's
+    /// slice, or on a slice that it places inside it, shows that slice, and an object without a
+    /// slice of its own does not stand, so a client sees each mob. Before 2026-12-20 these
+    /// levels had 223,282 spawns of 288 kinds without one, sent with an asset id no client can
+    /// find.
     #[cfg(feature = "local-data")]
     #[test]
     fn every_spawn_kind_has_a_look() {
         use std::collections::BTreeSet;
 
-        use nw_world::alias_spawners::SpawnLooks;
+        use crate::config::SimRole;
+        use crate::run::{level_sim_spawns, level_spawn_looks, world_with_encounters};
 
         let (config, level, _) = retail_config_and_world("looks");
         let (_, combat, _) = world_parts(&config, &level).expect("parts");
@@ -555,27 +537,22 @@ pub(crate) mod tests {
             .filter(|folder| *folder != config.level)
             .collect();
         for folder in folders {
-            let Ok(world_file) = WorldFile::load(&layout, folder) else {
+            let Ok((world_file, encounters)) = world_with_encounters(&layout, folder) else {
                 continue;
             };
-            let mut placed = SpawnLooks::default();
-            placed.add_capital_looks(
-                &world_file.vitals,
-                &world_file.capitals,
-                |vitals_id, asset| looks.has_prefab(vitals_id, asset),
+            let spawn_looks = level_spawn_looks(&layout, &world_file, encounters.as_ref(), looks);
+            let (spawns, _, _) = level_sim_spawns(
+                folder,
+                SimRole::Instance,
+                &world_file,
+                &spawn_looks,
+                &level.content,
+                &vec![None; world_file.vitals.len()],
             );
-            for (vitals_id, (count, at)) in looks.without_look(&world_file.vitals, &placed) {
+            for (vitals_id, (count, at)) in looks.without_look(spawns.iter(), &spawn_looks) {
                 without.entry(vitals_id).or_insert((0, at)).0 += count;
             }
         }
-        let open: BTreeSet<u32> = STILL_WITHOUT_LOOK
-            .iter()
-            .map(|kind| lowercase_crc32(kind))
-            .collect();
-        let without: Vec<(u32, (usize, [f32; 3]))> = without
-            .into_iter()
-            .filter(|(vitals_id, _)| !open.contains(vitals_id))
-            .collect();
         assert!(without.is_empty(), "kinds without a look: {without:?}");
     }
 

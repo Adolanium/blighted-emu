@@ -8,6 +8,7 @@ pub mod alias_spawners;
 pub mod camps;
 pub mod capitals;
 pub mod catacomb_tiles;
+pub mod child_slices;
 pub mod claim_plots;
 pub mod collision;
 pub mod collision_index;

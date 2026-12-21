@@ -37,8 +37,9 @@ use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
-use crate::capitals::{GUID_LEN, capital_asset};
-use crate::records::{Capital, Position, VitalsSpawn};
+use crate::capitals::capital_asset;
+use crate::records::{Capital, ChildSlice, Position, VitalsSpawn};
+use crate::slice_data::GUID_LEN;
 
 /// The largest difference on each axis between a spawner capital and the level's vitals spawns
 /// of it, m (Observed: 0 on the beach's graze and patrol spawners and on every alias spawner of
@@ -51,7 +52,7 @@ pub struct SpawnLook {
     /// The pak path of the creature slice.
     pub slice: String,
     /// Its asset GUID: the asset of the mob's spawn card.
-    pub asset: [u8; 16],
+    pub asset: [u8; GUID_LEN],
     /// The entry's `Percent`: its weight in the pick.
     pub percent: u32,
 }
@@ -150,13 +151,47 @@ pub(crate) fn cell_of(position: &Position) -> [i32; 2] {
     [position[0].floor() as i32, position[1].floor() as i32]
 }
 
-/// The weight of the one look a capital gives the spawn on its place
-/// ([`SpawnLooks::add_capital_looks`]).
-const CAPITAL_LOOK_PERCENT: u32 = 100;
+/// The weight of the one look a placed slice gives the spawn on its place
+/// ([`SpawnLooks::add_placed_looks`]).
+const PLACED_LOOK_PERCENT: u32 = 100;
 
 /// The squares next to a square, and itself: a place within [`SPAWN_ON_CAPITAL_M`] of a spawn
 /// may lie in the next square.
 pub(crate) const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
+
+/// A placed slice: its place, pak path and asset.
+type PlacedSlice<'a> = (Position, &'a str, [u8; GUID_LEN]);
+
+/// Placed slices by the metre square of their place, in their order.
+struct PlacedSlices<'a> {
+    by_cell: HashMap<[i32; 2], Vec<PlacedSlice<'a>>>,
+}
+
+impl<'a> PlacedSlices<'a> {
+    fn of(slices: impl Iterator<Item = PlacedSlice<'a>>) -> Self {
+        let mut by_cell: HashMap<[i32; 2], Vec<PlacedSlice<'a>>> = HashMap::new();
+        for slice in slices {
+            by_cell.entry(cell_of(&slice.0)).or_default().push(slice);
+        }
+        Self { by_cell }
+    }
+
+    /// The first slice on `place` whose asset `shows` holds for.
+    fn on(
+        &self,
+        place: &Position,
+        shows: impl Fn([u8; GUID_LEN]) -> bool,
+    ) -> Option<(&'a str, [u8; GUID_LEN])> {
+        let [x, y] = cell_of(place);
+        NEXT_CELLS
+            .iter()
+            .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
+            .filter_map(|cell| self.by_cell.get(&cell))
+            .flatten()
+            .find(|(at, _, asset)| on_place(place, at) && shows(*asset))
+            .map(|(_, slice, asset)| (*slice, *asset))
+    }
+}
 
 /// A vitals spawn as a key: its vitals id and the bits of its place.
 type SpawnKey = (u32, [u32; 3]);
@@ -216,54 +251,51 @@ impl SpawnLooks {
         looks
     }
 
-    /// Gives each spawn of `vitals` that stays without a look of its own the slice of a capital
-    /// of `capitals` it stands on ([`SPAWN_ON_CAPITAL_M`]), when `has_prefab` holds for the
-    /// spawn's vitals id and that slice's asset; returns the spawns that got one. The level
-    /// lists a slice placed with its own vitals row (a hazard, a beam, a creature without a
-    /// spawner) as a vitals spawn on its capital, and the vitals id alone does not say which
-    /// slice: the open world lists `Structure_LaserBeam` 2,221 times, and the mob prefab table
-    /// holds it with several slices of its own.
-    pub fn add_capital_looks(
+    /// Gives each spawn of `vitals` that stays without a look of its own the slice placed on its
+    /// place ([`SPAWN_ON_CAPITAL_M`]) whose asset can show its vitals id (`has_look`): first the
+    /// slice of a capital of `capitals`, else a slice of `children` (a slice a capital's slice
+    /// places inside it, in their order); returns the spawns that got one. The level lists a
+    /// slice placed with its own vitals row (a hazard, a beam, a creature without a spawner) as a
+    /// vitals spawn on its place, and the vitals id alone does not say which slice. Observed
+    /// (data, build 25810808): the open world lists 126 `Structure_LaserBeam` spawns, and the mob
+    /// prefab table holds that row with 10 slices of its own.
+    pub fn add_placed_looks(
         &mut self,
         vitals: &[VitalsSpawn],
         capitals: &[Capital],
-        has_prefab: impl Fn(u32, [u8; GUID_LEN]) -> bool,
+        children: &[ChildSlice],
+        has_look: impl Fn(u32, [u8; GUID_LEN]) -> bool,
     ) -> usize {
-        let mut by_cell: HashMap<[i32; 2], Vec<(&Capital, [u8; GUID_LEN])>> = HashMap::new();
-        for capital in capitals {
-            if let Some((asset, _)) = capital_asset(&capital.slice_asset_id) {
-                by_cell
-                    .entry(cell_of(&capital.position))
-                    .or_default()
-                    .push((capital, asset));
-            }
-        }
+        let capital_slices = PlacedSlices::of(capitals.iter().filter_map(|capital| {
+            let (asset, _) = capital_asset(&capital.slice_asset_id)?;
+            Some((capital.position, capital.slice_name.as_str(), asset))
+        }));
+        let child_slices = PlacedSlices::of(
+            children
+                .iter()
+                .map(|child| (child.position, child.slice.as_str(), child.asset)),
+        );
         let mut added = 0;
         for (index, spawn) in vitals.iter().enumerate() {
             if self.dropped.contains(&index) || self.by_spawn.contains_key(&key_of(spawn)) {
                 continue;
             }
-            let [x, y] = cell_of(&spawn.position);
-            let found = NEXT_CELLS
-                .iter()
-                .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
-                .filter_map(|cell| by_cell.get(&cell))
-                .flatten()
-                .find(|(capital, asset)| {
-                    on_place(&spawn.position, &capital.position)
-                        && has_prefab(spawn.vitals_id, *asset)
-                });
-            if let Some((capital, asset)) = found {
-                self.by_spawn.insert(
-                    key_of(spawn),
-                    vec![SpawnLook {
-                        slice: capital.slice_name.clone(),
-                        asset: *asset,
-                        percent: CAPITAL_LOOK_PERCENT,
-                    }],
-                );
-                added += 1;
-            }
+            let shows = |asset| has_look(spawn.vitals_id, asset);
+            let Some((slice, asset)) = capital_slices
+                .on(&spawn.position, shows)
+                .or_else(|| child_slices.on(&spawn.position, shows))
+            else {
+                continue;
+            };
+            self.by_spawn.insert(
+                key_of(spawn),
+                vec![SpawnLook {
+                    slice: slice.to_owned(),
+                    asset,
+                    percent: PLACED_LOOK_PERCENT,
+                }],
+            );
+            added += 1;
         }
         added
     }
@@ -382,14 +414,14 @@ mod tests {
     fn look(slice: &str, asset: u8) -> SpawnLook {
         SpawnLook {
             slice: slice.to_owned(),
-            asset: [asset; 16],
+            asset: [asset; GUID_LEN],
             percent: 100,
         }
     }
 
     /// The capitals text of a slice asset whose GUID bytes are all `byte`.
     fn asset_text(byte: u8) -> String {
-        let digits: String = [byte; 16]
+        let digits: String = [byte; GUID_LEN]
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect();
@@ -411,8 +443,8 @@ mod tests {
         let vitals = vec![spawn(BEAM, PLACE), spawn(BEAM, far), spawn(ROW, PLACE)];
         let capitals = vec![capital(OTHER_ASSET, far), capital(BEAM_ASSET, PLACE)];
         let mut looks = SpawnLooks::default();
-        let added = looks.add_capital_looks(&vitals, &capitals, |vitals_id, asset| {
-            vitals_id == lowercase_crc32(BEAM) && asset == [BEAM_ASSET; 16]
+        let added = looks.add_placed_looks(&vitals, &capitals, &[], |vitals_id, asset| {
+            vitals_id == lowercase_crc32(BEAM) && asset == [BEAM_ASSET; GUID_LEN]
         });
         assert_eq!(added, 1, "the far beam's slice has no prefab of the row");
         assert_eq!(
@@ -421,6 +453,49 @@ mod tests {
         );
         assert_eq!(looks.looks(&vitals[1]), None);
         assert_eq!(looks.looks(&vitals[2]), None, "another row on the place");
+    }
+
+    #[test]
+    fn a_spawn_without_a_capital_look_shows_the_child_slice_on_its_place() {
+        const AXE: &str = "Catacombs_Hazard_Axe";
+        const RIG_ASSET: u8 = 0x21;
+        const AXE_ASSET: u8 = 0x22;
+        const CAPITAL_ASSET: u8 = 0x23;
+        let child = |slice: &str, asset: u8| ChildSlice {
+            slice: slice.to_owned(),
+            asset: [asset; GUID_LEN],
+            position: PLACE,
+        };
+        let vitals = vec![spawn(AXE, PLACE), spawn(ROW, PLACE)];
+        let children = vec![
+            child("slices/axe_rig.dynamicslice", RIG_ASSET),
+            child("slices/axe_impact.dynamicslice", AXE_ASSET),
+        ];
+        let mut looks = SpawnLooks::default();
+        let added = looks.add_placed_looks(&vitals, &[], &children, |vitals_id, asset| {
+            vitals_id == lowercase_crc32(AXE) && asset == [AXE_ASSET; GUID_LEN]
+        });
+        assert_eq!(
+            added, 1,
+            "the rig has no look of the row; the other row none"
+        );
+        assert_eq!(
+            looks.looks(&vitals[0]),
+            Some(&[look("slices/axe_impact.dynamicslice", AXE_ASSET)][..])
+        );
+        let capital = Capital {
+            position: PLACE,
+            slice_name: "slices/axe_capital.dynamicslice".to_owned(),
+            slice_asset_id: asset_text(CAPITAL_ASSET),
+            ..Capital::default()
+        };
+        let mut looks = SpawnLooks::default();
+        looks.add_placed_looks(&vitals[..1], &[capital], &children, |_, _| true);
+        assert_eq!(
+            looks.looks(&vitals[0]),
+            Some(&[look("slices/axe_capital.dynamicslice", CAPITAL_ASSET)][..]),
+            "a capital's slice goes first"
+        );
     }
 
     #[test]
@@ -434,7 +509,10 @@ mod tests {
             slice_asset_id: asset_text(9),
             ..Capital::default()
         };
-        assert_eq!(looks.add_capital_looks(&vitals, &[capital], |_, _| true), 0);
+        assert_eq!(
+            looks.add_placed_looks(&vitals, &[capital], &[], |_, _| true),
+            0
+        );
         assert_eq!(looks.looks(&vitals[0]).map(<[SpawnLook]>::to_vec), before);
     }
 
