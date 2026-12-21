@@ -129,13 +129,18 @@ pub fn layers<H: Host>(
 }
 
 #[cfg(all(test, feature = "local-data"))]
-mod local_data_tests {
+pub(super) mod local_data_tests {
+    use std::sync::OnceLock;
+
+    use nw_content::gameplay_config::KeyStack;
     use nw_content::layout::repo_layout;
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_script::PlayerScript;
 
     use super::*;
-    use crate::slayer_script::{PlayerBody, PlayerGear, PlayerHost, build_template, make_player};
+    use crate::slayer_script::{
+        PlayerBody, PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
+    };
 
     /// A player's entity id.
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
@@ -161,15 +166,32 @@ mod local_data_tests {
     /// builds holds 4).
     const PLAYER_LAYERS: usize = 4;
 
+    /// The player script, loaded once for every test.
+    static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
+    /// A machine whose template the client's code built, once for every test: each test
+    /// clones it, as the sim does per player.
+    static TEMPLATE: OnceLock<Machine<'static, PlayerHost>> = OnceLock::new();
+
+    /// A player with no gear and no remote config, at rest, made on a clone of the template.
+    pub(in crate::slayer_script) fn player() -> (Machine<'static, PlayerHost>, PlayerObjects) {
+        let template = TEMPLATE.get_or_init(|| {
+            let script = SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap());
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            let host = PlayerHost::new(PLAYER_ENTITY, &inputs, KeyStack::default());
+            let mut machine = Machine::new(script, host).unwrap();
+            build_template(&mut machine).unwrap();
+            machine
+        });
+        let mut machine = template.clone();
+        let objects = make_player(&mut machine, &BODY, &PlayerGear::default()).unwrap();
+        (machine, objects)
+    }
+
     /// Before its first update no layer of a new instance has a state or a sequence: the
     /// instance's set-up only makes the layers.
     #[test]
     fn a_new_instance_has_its_template_s_layers_at_rest() {
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-        let mut machine = Machine::new(&script, PlayerHost::new(PLAYER_ENTITY, &inputs)).unwrap();
-        build_template(&mut machine).unwrap();
-        let objects = make_player(&mut machine, &BODY, &PlayerGear::default()).unwrap();
+        let (mut machine, objects) = player();
         let read = layers(&mut machine, objects.instance, objects.ctx).unwrap();
         assert_eq!(read.len(), PLAYER_LAYERS);
         for (number, layer) in (0..).zip(&read) {
