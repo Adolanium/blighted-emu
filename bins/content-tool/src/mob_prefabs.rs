@@ -109,6 +109,12 @@ pub enum MobPrefabsError {
     /// A tally or the table cannot be written as JSON.
     #[error("mob prefab JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// The asset catalog cannot be read.
+    #[error("asset catalog: {0}")]
+    Catalog(#[from] nw_formats::asset_catalog::AssetCatalogError),
+    /// A state of a prefab made from its slice cannot be written.
+    #[error("slice prefab state: {0}")]
+    State(#[from] nw_messages::MessageError),
 }
 
 /// One ledger: a file, or an entry of a zip archive.
@@ -1094,6 +1100,12 @@ pub struct PrefabEntry {
     pub behaviour: Behaviour,
     /// Classes of the members left out of `first_members` and `death_members`.
     pub skipped_classes: Vec<u64>,
+    /// Made from its slice (`seen` 0): the vitals id's point spawners spawn the slice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spawned: bool,
+    /// Made from its slice: it stands and has no damage receiver, an object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub object: bool,
 }
 
 /// The merged tallies of every ledger.
@@ -1158,6 +1170,8 @@ impl PrefabTable {
                         .fold(0, |seen, form| seen.saturating_add(form.seen)),
                     behaviour: counts.behaviour,
                     skipped_classes: skipped,
+                    spawned: false,
+                    object: false,
                 })
             })
             .collect()
@@ -1202,7 +1216,8 @@ pub fn vitals_names(tables: &Tables) -> HashMap<u32, String> {
 /// asset no scanned ledger showed, and gives those added. The ledgers of a capture can leave the
 /// capture folders after a scan (20 vitals ids of the 2026-11-23 table, `Wolf_Black_51` seen 59
 /// times among them, are in no ledger of the capture folders of 2026-11-30, read with the miner
-/// of 2026-11-17 or of 2026-11-30), and a retail kind seen once stays a retail kind.
+/// of 2026-11-17 or of 2026-11-30), and a retail kind seen once stays a retail kind. An entry
+/// made from its slice (`seen` 0) is not kept: the slice part makes it again.
 pub fn keep_unseen(entries: &mut Vec<PrefabEntry>, earlier: Vec<PrefabEntry>) -> Vec<PrefabEntry> {
     let scanned: HashSet<(u32, String)> = entries
         .iter()
@@ -1210,6 +1225,7 @@ pub fn keep_unseen(entries: &mut Vec<PrefabEntry>, earlier: Vec<PrefabEntry>) ->
         .collect();
     let kept: Vec<PrefabEntry> = earlier
         .into_iter()
+        .filter(|entry| entry.seen > 0)
         .filter(|entry| !scanned.contains(&(entry.vitals_id, entry.asset.clone())))
         .collect();
     entries.extend(kept.iter().cloned());
@@ -1588,8 +1604,15 @@ mod tests {
         stale.seen = 99;
         let mut gone = entries[0].clone();
         gone.vitals_id = SAILOR_VITALS + 1;
-        let kept = keep_unseen(&mut entries, vec![stale, gone.clone()]);
-        assert_eq!(kept, vec![gone]);
+        let mut slice_made = entries[0].clone();
+        slice_made.vitals_id = SAILOR_VITALS + 2;
+        slice_made.seen = 0;
+        let kept = keep_unseen(&mut entries, vec![stale, gone.clone(), slice_made]);
+        assert_eq!(
+            kept,
+            vec![gone],
+            "a prefab made from its slice is made again"
+        );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].seen, 1, "the scan's entry replaces the old one");
     }
@@ -1650,6 +1673,8 @@ mod tests {
                 seen: 1,
                 behaviour: Behaviour::default(),
                 skipped_classes: Vec::new(),
+                spawned: false,
+                object: false,
             }]
         );
     }

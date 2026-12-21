@@ -9,7 +9,7 @@
 //! whose `MannequinTag` adds tags (retail: the sailor's `1H_Melee` and `Club` come from its
 //! `1hClubT2FTUE`). The controller definitions name the tag definition.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use nw_ai::data::FragmentLength;
@@ -32,6 +32,7 @@ use crate::error::ToolError;
 use crate::source::GameSource;
 use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_world::level_script::alias_slices;
+use nw_world::prefab_slices::paperdoll_items;
 use nw_world::spawner_slices::SpawnerCreature;
 
 /// The Mannequin component's fields (Observed names: their CRCs are those of these names).
@@ -47,9 +48,6 @@ const GRID_FIELD_CRC: u32 = 0x0d58_32e9;
 const ASSET_HINT_LENGTH_AT: usize = 48;
 const ASSET_HINT_AT: usize = ASSET_HINT_LENGTH_AT + size_of::<u64>();
 const GRID_SUFFIX: &str = ".grid";
-/// The paperdoll item fields: the item name, and the slot (name Unknown, CRC Observed).
-const ITEM_NAME_FIELD: &str = "m_itemname";
-const ITEM_SLOT_FIELD_CRC: u32 = 0x5cdb_aa46;
 /// The main hand's paperdoll slot (`MAIN_HAND_OPTION_1`).
 const MAIN_HAND_SLOT: u32 = 24;
 /// The off hand's paperdoll slot (Observed: the dryad soldier slices hold `Npc_Dryad_Kite_Shield`
@@ -145,60 +143,95 @@ pub struct CreatureAnimationsReport {
     pub creatures: usize,
     /// Assets with a problem, and what it was.
     pub skipped: Vec<(String, String)>,
-    /// Vitals rows whose spawners spawn one creature slice ([`spawned_vitals`]).
+    /// Vitals rows whose spawners spawn one creature slice ([`SpawnerSlices::by_vitals`]).
     pub spawned_vitals: usize,
 }
 
-/// The part of the pak path of the spawner slices [`spawned_vitals`] reads.
-const SPAWNER_PATH_PART: &str = "spawner";
 /// The extension of a dynamic slice in the paks.
 const DYNAMIC_SLICE_PAK_SUFFIX: &str = ".dynamicslice";
 
-/// The vitals rows the point spawner slices of the paks give the creature slices they spawn,
-/// by slice asset, sorted: each spawner names its row and spawns one slice, by its
-/// `m_sliceAsset` or as the entries of its `m_aliasAsset` ([`SpawnerCreature`]); a spawner
-/// whose alias holds more than one slice is left out, and a row that spawners spawn as several
-/// slices goes to the slice most of them spawn. Observed: the `Barbary_Lion_61` spawner
-/// spawns `slices/characters/barbary_lion.dynamicslice` through `alias_base_barbary_lion`, and
-/// retail sent that slice's asset (`0b7ea009...`) with `Barbary_Lion_60`, `_62`, `_63` and `_66`
-/// (mob prefab table).
-///
-/// # Errors
-///
-/// Returns [`ToolError`] when the paks cannot be read.
-pub fn spawned_vitals(source: &GameSource) -> Result<HashMap<AssetId, Vec<String>>, ToolError> {
-    let mut spawners = Vec::new();
-    source.for_each_entry(
-        |path| path.contains(SPAWNER_PATH_PART) && path.ends_with(DYNAMIC_SLICE_PAK_SUFFIX),
-        |_, bytes| {
-            if let Some(spawner) = object_root(&bytes).as_ref().and_then(SpawnerCreature::of) {
-                spawners.push(spawner);
+/// The point spawners of the dynamic slices of the paks (level spawner slices, world event and
+/// encounter slices), each with the vitals row it names, and the entries of the aliases they
+/// spawn ([`SpawnerCreature`]).
+#[derive(Debug, Clone, Default)]
+pub struct SpawnerSlices {
+    spawners: Vec<SpawnerCreature>,
+    aliases: HashMap<String, Vec<AssetId>>,
+}
+
+impl SpawnerSlices {
+    /// The point spawners of the dynamic slices of `source` and the entries of their aliases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when the paks cannot be read.
+    pub fn read(source: &GameSource) -> Result<Self, ToolError> {
+        let mut spawners = Vec::new();
+        source.for_each_entry(
+            |path| path.ends_with(DYNAMIC_SLICE_PAK_SUFFIX),
+            |_, bytes| {
+                if let Some(root) = object_root(&bytes) {
+                    spawners.extend(SpawnerCreature::all_of(&root));
+                }
+                Ok::<(), ToolError>(())
+            },
+        )?;
+        let alias_paths: HashSet<String> = spawners
+            .iter()
+            .filter(|spawner| spawner.slice.is_none())
+            .filter_map(|spawner| spawner.alias.as_ref().map(|alias| alias.path.clone()))
+            .collect();
+        let aliases = read_entries(source, &alias_paths)?
+            .into_iter()
+            .filter_map(|(path, bytes)| {
+                let entries = alias_slices(&object_root(&bytes)?).ok()?;
+                let mut slices: Vec<AssetId> =
+                    entries.iter().map(|entry| entry.slice.guid).collect();
+                slices.sort_unstable();
+                slices.dedup();
+                Some((path, slices))
+            })
+            .collect();
+        Ok(Self { spawners, aliases })
+    }
+
+    /// The vitals rows the spawners give the one creature slice each spawns, by slice asset,
+    /// sorted: by its `m_sliceAsset` or as the one entry of its `m_aliasAsset`; a spawner whose
+    /// alias holds more than one slice is left out, and a row that spawners spawn as several
+    /// slices goes to the slice most of them spawn ([`slices_by_vitals`]). Observed: the
+    /// `Barbary_Lion_61` spawner spawns `slices/characters/barbary_lion.dynamicslice` through
+    /// `alias_base_barbary_lion`, and retail sent that slice's asset (`0b7ea009...`) with
+    /// `Barbary_Lion_60`, `_62`, `_63` and `_66` (mob prefab table).
+    pub fn by_vitals(&self) -> HashMap<AssetId, Vec<String>> {
+        slices_by_vitals(&self.spawners, &self.aliases)
+    }
+
+    /// Every vitals row a spawner gives each slice it may spawn, by slice asset: its
+    /// `m_sliceAsset`, else every entry of its `m_aliasAsset`. Observed: the open world's
+    /// `Damned_Rifleman_M-F_62` spawners spawn `alias_base_damned_rifleman_m-f`, a male and a
+    /// female slice, and the alias spawner picks one of them at each spawn.
+    pub fn every_row(&self) -> HashMap<AssetId, BTreeSet<String>> {
+        let mut rows: HashMap<AssetId, BTreeSet<String>> = HashMap::new();
+        for spawner in &self.spawners {
+            let slices = match (&spawner.slice, &spawner.alias) {
+                (Some(slice), _) => vec![slice.guid],
+                (None, Some(alias)) => self.aliases.get(&alias.path).cloned().unwrap_or_default(),
+                (None, None) => Vec::new(),
+            };
+            for slice in slices {
+                rows.entry(slice)
+                    .or_default()
+                    .insert(spawner.vitals_id.clone());
             }
-            Ok::<(), ToolError>(())
-        },
-    )?;
-    let alias_paths: HashSet<String> = spawners
-        .iter()
-        .filter(|spawner| spawner.slice.is_none())
-        .filter_map(|spawner| spawner.alias.as_ref().map(|alias| alias.path.clone()))
-        .collect();
-    let aliases: HashMap<String, Vec<AssetId>> = read_entries(source, &alias_paths)?
-        .into_iter()
-        .filter_map(|(path, bytes)| {
-            let entries = alias_slices(&object_root(&bytes)?).ok()?;
-            let mut slices: Vec<AssetId> = entries.iter().map(|entry| entry.slice.guid).collect();
-            slices.sort_unstable();
-            slices.dedup();
-            Some((path, slices))
-        })
-        .collect();
-    Ok(slices_by_vitals(&spawners, &aliases))
+        }
+        rows
+    }
 }
 
 /// The vitals rows of `spawners` by the one slice each spawns (its `m_sliceAsset`, else the one
 /// entry of its alias in `aliases`, by alias path), sorted; a row goes to the slice most of its
 /// spawners spawn (on a tie the lower asset), and a spawner whose alias holds several slices is
-/// left out ([`spawned_vitals`]).
+/// left out ([`SpawnerSlices::by_vitals`]).
 fn slices_by_vitals(
     spawners: &[SpawnerCreature],
     aliases: &HashMap<String, Vec<AssetId>>,
@@ -238,7 +271,7 @@ fn slices_by_vitals(
 
 /// The ObjectStream root of pak entry `bytes` (AZCS compressed or not); `None` when it does not
 /// parse.
-fn object_root(bytes: &[u8]) -> Option<Element> {
+pub(crate) fn object_root(bytes: &[u8]) -> Option<Element> {
     let stream = if is_azcs(bytes) {
         decode_azcs(bytes).ok()?
     } else {
@@ -751,24 +784,10 @@ pub fn weapon_item(root: &Element) -> Option<String> {
 
 /// The item of paperdoll slot `hand` among the elements `all` of a slice.
 fn hand_item_in(all: &[&Element], hand: u32) -> Option<String> {
-    let item_crc = lowercase_crc32(ITEM_NAME_FIELD);
-    all.iter().find_map(|element| {
-        let slot = element
-            .children
-            .iter()
-            .find(|child| child.name_crc == Some(ITEM_SLOT_FIELD_CRC))?
-            .as_u32()
-            .ok()?;
-        (slot == hand)
-            .then(|| {
-                element
-                    .children
-                    .iter()
-                    .find(|child| child.name_crc == Some(item_crc))
-                    .and_then(string_of)
-            })
-            .flatten()
-    })
+    paperdoll_items(all)
+        .into_iter()
+        .find(|(slot, _)| *slot == hand)
+        .map(|(_, item)| item)
 }
 
 /// What a creature's main-hand weapon gives its Mannequin.
@@ -1033,7 +1052,7 @@ pub fn build_rows(
     let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
     let weapons = item_weapons(tables);
     let skeletons = character_skeletons(source, mannequins.values())?;
-    let spawned = spawned_vitals(source)?;
+    let spawned = SpawnerSlices::read(source)?.by_vitals();
     report.spawned_vitals = spawned.values().map(Vec::len).sum();
     let mut rows = Vec::new();
     for asset in &assets {
@@ -1135,6 +1154,7 @@ pub fn build_rows(
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::write_object_stream;
+    use nw_world::prefab_slices::{ITEM_NAME_FIELD, ITEM_SLOT_FIELD_CRC};
 
     use super::*;
 
@@ -1513,6 +1533,25 @@ mod tests {
         assert_eq!(found.get(&LION), Some(&vec!["Barbary_Lion_61".to_owned()]));
         assert_eq!(found.get(&CUB), Some(&vec!["Lion_Cub".to_owned()]));
         assert_eq!(found.len(), 2, "the mixed alias names no one slice");
+        let every = SpawnerSlices {
+            spawners: spawners.to_vec(),
+            aliases,
+        }
+        .every_row();
+        let rows = |asset| {
+            every
+                .get(&asset)
+                .map(|rows| rows.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            rows(LION),
+            Some(vec!["Barbary_Lion_61", "Pride"]),
+            "each entry of the mixed alias"
+        );
+        assert_eq!(
+            rows(CUB),
+            Some(vec!["Barbary_Lion_61", "Lion_Cub", "Pride"])
+        );
     }
 
     #[test]

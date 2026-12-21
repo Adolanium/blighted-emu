@@ -44,6 +44,7 @@ use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
+use content_tool::mob_prefab_slices::{SliceReport, slice_entries};
 use content_tool::mob_prefabs::{
     DEFAULT_CAPTURE_ROOTS, LedgerSource, MobPrefabsError, PrefabTable, SourceList,
     find_ledger_sources, keep_unseen, read_entries, run_workers, scan_ledger, vitals_names,
@@ -1202,13 +1203,14 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             );
         }
         Command::MobPrefabs { roots, jobs } => {
+            let dir = game_dir(cli.game_dir.as_deref())?;
             let global_args = [
                 OsString::from("--game-dir"),
-                game_dir(cli.game_dir.as_deref())?.as_os_str().to_owned(),
+                dir.as_os_str().to_owned(),
                 OsString::from("--client-build-config"),
                 cli.client_build_config.into_os_string(),
             ];
-            run_mob_prefabs(&roots, &layout, jobs, &global_args)?;
+            run_mob_prefabs(&roots, &layout, jobs, &global_args, &GameSource::open(dir)?)?;
             record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY)?;
         }
         Command::FtueEntities { ledger } => {
@@ -1716,6 +1718,7 @@ fn run_mob_prefabs(
     layout: &ContentLayout,
     jobs: Option<NonZeroUsize>,
     global_args: &[OsString],
+    source: &GameSource,
 ) -> Result<(), ToolError> {
     let out = layout.file(MOB_PREFABS);
     let list = find_ledger_sources(roots)?;
@@ -1737,12 +1740,17 @@ fn run_mob_prefabs(
             Err(error) => failures.push(error.to_string()),
         }
     }
-    let names = vitals_names(&ContentBundle::load(layout)?.tables);
-    let mut entries = table.entries(&names);
+    let tables = ContentBundle::load(layout)?.tables;
+    let mut entries = table.entries(&vitals_names(&tables));
     let kept = keep_unseen(&mut entries, read_entries(&out)?);
+    let (slice_entries, slice_report) = slice_entries(source, &tables, &entries)?;
+    entries.extend(slice_entries);
+    entries
+        .sort_by(|left, right| (left.vitals_id, &left.asset).cmp(&(right.vitals_id, &right.asset)));
     write_entries(&out, &entries)?;
     let assets: HashSet<&str> = entries.iter().map(|entry| entry.asset.as_str()).collect();
     print_mob_prefabs(&list, &table, &failures);
+    print_slice_report(&slice_report);
     println!(
         "kept from the table before, in no ledger now: {}",
         kept.iter()
@@ -1765,6 +1773,67 @@ fn run_mob_prefabs(
         out.display()
     );
     Ok(())
+}
+
+fn print_slice_report(report: &SliceReport) {
+    println!(
+        "slices: {} dynamic slices read, {} creature slices, {} shown by a capture; {} prefabs made from slices, {} vitals ids only slices show",
+        report.slices_read,
+        report.creature_slices,
+        report.captured,
+        report.entries,
+        report.new_vitals_ids
+    );
+    if !report.uncatalogued.is_empty() {
+        println!(
+            "creature slices the asset catalog does not name: {}",
+            report.uncatalogued.join(", ")
+        );
+    }
+    if !report.unindexed_items.is_empty() {
+        println!(
+            "paperdoll items without an item row, shown as item index 0: {}",
+            report
+                .unindexed_items
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let check = &report.check;
+    println!(
+        "slice path against the captures: default card equal on {} of {} kinds; components equal on {} of {} prefabs",
+        check.card_equal, check.kinds, check.components_equal, check.prefabs
+    );
+    for (class, (retail, equal, missing)) in &check.first_members {
+        println!("  first members of class {class}: {equal} of {retail} equal, {missing} not made");
+    }
+    println!(
+        "  deaths: {} of {} equal, {} came late; draws: {} of {} equal",
+        check.deaths.1, check.deaths.0, check.deaths.2, check.draws.1, check.draws.0
+    );
+    println!(
+        "  paperdoll items: {} of {} equal; ALC template children (child: equal of sent): {}",
+        check.paperdoll_items.1,
+        check.paperdoll_items.0,
+        check
+            .alc_children
+            .iter()
+            .map(|(child, (sent, equal))| format!("{child}: {equal}/{sent}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (kind, retail, ours) in &check.paperdoll_differs {
+        println!("  paperdoll items differ: {kind} retail {retail:?} slice path {ours:?}");
+    }
+    for (kind, retail, retail_row, ours) in &check.card_differs {
+        println!(
+            "  card differs: {kind} retail {retail} (slice row {}) slice path {}",
+            retail_row.as_deref().unwrap_or("none"),
+            ours.as_deref().unwrap_or("none")
+        );
+    }
 }
 
 fn print_mob_prefabs(list: &SourceList, table: &PrefabTable, failures: &[String]) {
