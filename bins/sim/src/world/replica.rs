@@ -148,6 +148,8 @@ pub(super) struct ReplicaSource {
     pub(super) looking_through_loadout: bool,
     /// It opened its inventory since it came, so its card holds `lookingThroughLoadout`.
     pub(super) loadout_looked: bool,
+    /// Its account's Steam id: its card's `platformAccountId` ([`nw_bus::Admit::steam_id`]).
+    pub(super) steam_id: Option<u64>,
     /// Its client left while its body stays (`playerConnected` 0), and its store flag
     /// (`isInStore`, once set since its login: retail cards carry it only then, 627 of 42,636).
     pub(super) presence: GhostPresence,
@@ -216,6 +218,7 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
+            steam_id: self.steam_id,
             loadout_looked: self.loadout_looked,
             loadout_swaps: self.loadout_swaps,
             presence: self.presence,
@@ -377,6 +380,7 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
+            steam_id: ghost.steam_id,
             loadout_looked: ghost.loadout_looked,
             loadout_swaps: ghost.loadout_swaps,
             presence: ghost.presence,
@@ -999,6 +1003,7 @@ impl Replica {
                 identity: Some(PlayerIdentity {
                     name: source.name.as_str(),
                     home_world,
+                    steam_id: source.steam_id,
                     life,
                     social: source.social,
                 }),
@@ -1721,6 +1726,7 @@ pub(super) mod tests {
             target: None,
             looking_through_loadout: false,
             loadout_looked: false,
+            steam_id: None,
             presence: GhostPresence::default(),
             public: PublicStates::default(),
             mount: GhostMount::default(),

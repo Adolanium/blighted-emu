@@ -248,6 +248,11 @@ pub struct Admit {
     /// (`accountInProbation`).
     #[serde(default)]
     pub account_in_probation: bool,
+    /// The account's Steam id from its first checked Steam ticket (global migration 0016):
+    /// other players see it as retail sends it (`platformAccountId`, chat and player data);
+    /// `None` without one.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     /// The store entitlements the account holds (the game data's `UniqueTagID`s): the store
     /// mounts it got.
     #[serde(default)]
@@ -530,6 +535,9 @@ pub struct HandoffOffer {
     /// Whether the account is in probation, as in [`Admit::account_in_probation`].
     #[serde(default)]
     pub account_in_probation: bool,
+    /// The account's Steam id, as in [`Admit::steam_id`].
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     /// The account's store entitlements, as in [`Admit::entitlements`].
     #[serde(default)]
     pub entitlements: Vec<String>,
@@ -1469,7 +1477,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
 /// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
 /// breaks (a `u8`), whether it is encumbered (a `bool`), its two invulnerability counts (a `u8`
-/// each), whether it is downed (a `bool`) and how long its death's door lasted (a `u64`).
+/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`) and its
+/// account's Steam id (an optional `u64`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1497,7 +1506,8 @@ pub const MAX_GHOST_BYTES: usize = 211
     + U8_BYTES
     + U8_BYTES
     + BOOL_BYTES
-    + U64_BYTES;
+    + U64_BYTES
+    + OPTION_U64_BYTES;
 /// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
 const GHOST_PRESENCE_BYTES: usize = BOOL_BYTES + OPTION_TAG_BYTES + BOOL_BYTES;
 /// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
@@ -1678,6 +1688,9 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
+    /// Its account's Steam id, as in [`Admit::steam_id`]: its card's `platformAccountId`.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     /// Its loadout swaps (3183 `loadoutSwapIncrement`).
     #[serde(default)]
     pub loadout_swaps: u8,
@@ -2180,6 +2193,9 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BusError> {
 mod tests {
     use super::*;
 
+    /// A made-up Steam id (universe 0, which no real account has).
+    const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+
     #[test]
     fn a_ghost_name_keeps_a_whole_name_and_cuts_a_long_one_at_a_character() {
         assert_eq!(GhostName::of("Testplayer").as_str(), "Testplayer");
@@ -2591,6 +2607,7 @@ mod tests {
             progression: progression(),
             game_master: false,
             account_in_probation: true,
+            steam_id: Some(MADE_UP_STEAM_ID),
             entitlements: vec!["Ent_Mount_MTX_7_bear_Ronin".to_owned()],
             balances: AccountBalances {
                 marks: 13_000,
@@ -2654,6 +2671,7 @@ mod tests {
             game_master: true,
             god_mode: true,
             account_in_probation: true,
+            steam_id: Some(MADE_UP_STEAM_ID),
             entitlements: vec!["Ent_Mount_MTX_1_wolf".to_owned()],
             balances: AccountBalances {
                 marks: 500,
@@ -2945,6 +2963,7 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
+                steam_id: Some(u64::MAX),
                 loadout_swaps: u8::MAX,
                 loadout_looked: true,
                 presence: GhostPresence {

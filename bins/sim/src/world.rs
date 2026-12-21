@@ -1275,6 +1275,8 @@ struct Player {
     game_master: bool,
     /// Whether its account is in probation: its client blocks global and trade chat.
     account_in_probation: bool,
+    /// Its account's Steam id ([`nw_bus::Admit::steam_id`]).
+    steam_id: Option<u64>,
     /// Its account.
     account: Uuid,
     /// The store entitlements its account holds (the store mounts it got).
@@ -1949,6 +1951,8 @@ struct Arrival {
     god_mode: bool,
     /// Whether its account is in probation.
     account_in_probation: bool,
+    /// Its account's Steam id.
+    steam_id: Option<u64>,
     /// Its account.
     account: Uuid,
     /// The store entitlements its account holds.
@@ -2267,6 +2271,7 @@ impl SimWorld {
             game_master: admit.game_master,
             god_mode: false,
             account_in_probation: admit.account_in_probation,
+            steam_id: admit.steam_id,
             account: admit.account,
             entitlements: admit.entitlements.iter().cloned().collect(),
             balances: admit.balances.clone(),
@@ -2434,6 +2439,7 @@ impl SimWorld {
             game_master: offer.game_master,
             god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
+            steam_id: offer.steam_id,
             account: offer.account,
             entitlements: offer.entitlements.iter().cloned().collect(),
             balances: offer.balances.clone(),
@@ -6178,6 +6184,7 @@ impl SimWorld {
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
             loadout_looked: player.loadout_looked,
+            steam_id: player.steam_id,
             presence: nw_bus::GhostPresence {
                 disconnected: player.left_ms.is_some(),
                 in_store: player.in_store,
@@ -6812,6 +6819,7 @@ impl SimWorld {
                     level_sent: None,
                     game_master: arrival.game_master,
                     account_in_probation: arrival.account_in_probation,
+                    steam_id: arrival.steam_id,
                     account: arrival.account,
                     entitlements: arrival.entitlements.clone(),
                     balances: arrival.balances.clone(),
@@ -7882,6 +7890,7 @@ impl Neighbourhood<'_> {
                     identity: card_name.as_deref().map(|name| PlayerIdentity {
                         name,
                         home_world: *self.world_id.as_bytes(),
+                        steam_id: player.steam_id,
                         life,
                         social,
                     }),
@@ -8469,6 +8478,7 @@ fn handoff_offer(
         game_master: player.game_master,
         god_mode,
         account_in_probation: player.account_in_probation,
+        steam_id: player.steam_id,
         account: player.account,
         entitlements: player.entitlements.iter().cloned().collect(),
         balances: player.balances.clone(),
@@ -8941,6 +8951,9 @@ mod tests {
         format!("Player{number}")
     }
 
+    /// A made-up Steam id (universe 0, which no real account has).
+    pub(super) const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+
     pub(super) fn admit_at(number: u64, x: f32, login: bool) -> Admit {
         Admit {
             connection: connection(number),
@@ -8964,6 +8977,7 @@ mod tests {
             progression: PlayerProgression::default(),
             game_master: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
@@ -9664,6 +9678,12 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, VIEWER, CELL_M / 2.0);
         join(&mut world, OTHER, CELL_M / 2.0 + APART_M);
+        let other = world.player_by_number(OTHER).expect("other");
+        world
+            .world
+            .get_mut::<Player>(other)
+            .expect("player")
+            .steam_id = Some(MADE_UP_STEAM_ID);
         let viewer = connection(VIEWER);
         let mut cards: Vec<BTreeSet<u64>> = Vec::new();
         let mut first_states: Vec<nw_messages::AlcState> = Vec::new();
@@ -9739,6 +9759,11 @@ mod tests {
             "its name (retail: every other player's first card)"
         );
         assert_eq!(player.home_world_id, Some(*TEST_WORLD_ID.as_bytes()));
+        assert_eq!(
+            (player.platform_account_id, player.platform_type),
+            (Some(MADE_UP_STEAM_ID), Some(1)),
+            "its Steam id (retail: 42,667 of 42,667 other players' cards)"
+        );
         assert_eq!(
             player.looking_through_loadout, None,
             "a player that never opened its inventory (14,296 of 42,636 retail cards)"
@@ -13019,6 +13044,7 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         let mut admit = admit_at(1, CELL_M / 2.0, true);
         admit.look = Some(SAVED_LOOK);
+        admit.steam_id = Some(MADE_UP_STEAM_ID);
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let max = world.combat.data.player_base_health();
         let messages = tick(&mut world, NOW + OWN_CARD_DELAY_MS).messages;
@@ -13065,6 +13091,11 @@ mod tests {
             "its name (retail: the own card)"
         );
         assert_eq!(player.home_world_id, Some(*TEST_WORLD_ID.as_bytes()));
+        assert_eq!(
+            (player.platform_account_id, player.platform_type),
+            (Some(MADE_UP_STEAM_ID), Some(1)),
+            "its Steam id (retail: 13,062 of 13,069 own cards)"
+        );
     }
 
     /// The states that `who` got of entity `entity` in every replication bundle of `outgoing`.

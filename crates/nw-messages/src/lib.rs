@@ -68,6 +68,7 @@ pub mod objectives;
 pub mod p2p_trade;
 pub mod paperdoll;
 pub mod payload;
+pub mod platform_account;
 pub mod player_components;
 pub mod player_data;
 pub mod points_client;

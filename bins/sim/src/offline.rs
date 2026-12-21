@@ -132,6 +132,7 @@ impl OfflineSim {
             progression: PlayerProgression::default(),
             game_master: true,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: AccountBalances::default(),
             holds: StaffHolds::default(),
