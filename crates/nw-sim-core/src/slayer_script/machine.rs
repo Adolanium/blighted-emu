@@ -700,13 +700,18 @@ impl<'s, H: Host> Machine<'s, H> {
 
     /// A value passed to a callee or back to the caller. A register the function never set,
     /// also through a path variable no path into the block set, is passed as such: the table's
-    /// reader checked that no function of the table uses it where it matters.
+    /// reader checked that no function of the table uses it where it matters. So is a stack
+    /// slot's piece no path into the block set: `FUN_1424896b0` writes the byte of a stack
+    /// argument at `rsp+0x20` on one path only (`0x142489e27`) and carries the slot on to its
+    /// end (`0x142489f19`), which reads it no more.
     fn passed(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Value, MachineError> {
-        match run.function.nodes[node as usize] {
+        let function = run.function;
+        match &function.nodes[node as usize] {
             Node::Unread(_) => Ok(Value::Unset),
-            Node::Var { block, key } if !run.variables.contains_key(&(block, key)) => {
+            Node::Var { block, key } if !run.variables.contains_key(&(*block, *key)) => {
                 Ok(Value::Unset)
             }
+            Node::Join(pieces) => self.join(run, pieces, Self::passed),
             _ => self.value(run, node),
         }
     }
@@ -756,10 +761,36 @@ impl<'s, H: Host> Machine<'s, H> {
     /// value: `FUN_1423f22d0` passes the eight bytes at `rsp+0x20` as a stack argument after a
     /// byte store there, where one path left a float at `rsp+0x24` and another nothing, and its
     /// callee reads the byte.
-    fn joined(&mut self, run: &mut Run<'_>, pieces: &[Piece]) -> Result<Pieces, MachineError> {
+    /// The value `pieces` make, each piece's value as `value_of` gives it.
+    fn join(
+        &mut self,
+        run: &mut Run<'_>,
+        pieces: &[Piece],
+        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+    ) -> Result<Value, MachineError> {
+        if let [only] = pieces
+            && only.offset == 0
+        {
+            return value_of(self, run, only.value)?.part(0, only.size);
+        }
+        let end = pieces
+            .iter()
+            .map(|piece| piece.offset + i64::from(piece.size))
+            .max()
+            .unwrap_or(0);
+        let size = u32::try_from(end).map_err(|_| MachineError::Offset(end))?;
+        self.joined(run, pieces, value_of)?.read(0, size)
+    }
+
+    fn joined(
+        &mut self,
+        run: &mut Run<'_>,
+        pieces: &[Piece],
+        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+    ) -> Result<Pieces, MachineError> {
         let mut joined = Pieces::default();
         for piece in pieces {
-            match self.unless_address_rest(run, piece.value, Self::value)? {
+            match self.unless_address_rest(run, piece.value, value_of)? {
                 Some(Value::Unset) if piece.size < QWORD => {}
                 Some(value) => joined.write(piece.offset, piece.size, value)?,
                 None => {}
@@ -768,7 +799,9 @@ impl<'s, H: Host> Machine<'s, H> {
         Ok(joined)
     }
 
-    /// The value of `node` as `value_of` gives it, or `None` when it is the rest of an address:
+    /// The value of `node` as `value_of` gives it (a part of a value passed as such is one
+    /// too: `FUN_1423f22d0` carries bytes 1 to 3 of a stack slot it set on one path only, at
+    /// `0x1423f249d`), or `None` when it is the rest of an address:
     /// some bytes of an address that a smaller store left in a stack slot on one path into a
     /// block (`FUN_1423f22d0` stores a pointer at `rsp+0x20`, then on one path a float there,
     /// and passes the slot's eight bytes as a stack argument whose callee reads four).
@@ -784,9 +817,12 @@ impl<'s, H: Host> Machine<'s, H> {
             size,
         } = run.function.nodes[node as usize]
         {
-            return match self.value(run, value)?.part(offset, size) {
-                Err(MachineError::PartOfAddress(_)) => Ok(None),
-                part => part.map(Some),
+            return match value_of(self, run, value)? {
+                Value::Unset => Ok(Some(Value::Unset)),
+                whole => match whole.part(offset, size) {
+                    Err(MachineError::PartOfAddress(_)) => Ok(None),
+                    part => part.map(Some),
+                },
             };
         }
         value_of(self, run, node).map(Some)
@@ -849,18 +885,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 offset,
                 size,
             } => self.value(run, *value)?.part(*offset, *size)?,
-            Node::Join(pieces) => match pieces.as_slice() {
-                [only] if only.offset == 0 => self.value(run, only.value)?.part(0, only.size)?,
-                _ => {
-                    let end = pieces
-                        .iter()
-                        .map(|piece| piece.offset + i64::from(piece.size))
-                        .max()
-                        .unwrap_or(0);
-                    let size = u32::try_from(end).map_err(|_| MachineError::Offset(end))?;
-                    self.joined(run, pieces)?.read(0, size)?
-                }
-            },
+            Node::Join(pieces) => self.join(run, pieces, Self::value)?,
             Node::Merge { old, new, size } => {
                 Value::merged(self.value(run, *old)?, self.value(run, *new)?, *size)?
             }

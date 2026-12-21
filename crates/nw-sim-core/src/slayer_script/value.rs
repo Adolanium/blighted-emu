@@ -514,6 +514,19 @@ impl Value {
     }
 }
 
+/// The largest alignment a frame pointer is aligned to: the frame's base is a multiple of it.
+const FRAME_ALIGNMENT: i64 = 64;
+/// How far past a multiple of 16 the stack pointer is at a function's entry (the return
+/// address the call pushed; the calling convention keeps the stack 16-aligned at a call).
+const ENTRY_STACK_MISALIGNMENT: i64 = 8;
+
+/// The alignment `mask` aligns down to, when it is the negative of a power of two of at most
+/// [`FRAME_ALIGNMENT`].
+fn alignment_of(mask: u128) -> Option<i64> {
+    let alignment = (mask as u64).wrapping_neg();
+    (alignment.is_power_of_two() && alignment <= FRAME_ALIGNMENT as u64).then_some(alignment as i64)
+}
+
 /// The size of an address.
 pub const QWORD: u32 = 8;
 /// The size of a dword.
@@ -1034,6 +1047,20 @@ impl Instruction {
             } else {
                 -1
             })));
+        }
+        // A frame pointer aligned down (`and rbp, -32` in `FUN_1448a4810`) stays a pointer of
+        // its frame: the frame's entry stack pointer is [`ENTRY_STACK_MISALIGNMENT`] past a
+        // multiple of [`FRAME_ALIGNMENT`], one of the places the calling convention allows.
+        if let (Self::And, QWORD) = (self, size)
+            && let (Value::Address(address), Value::Bits(by)) = (input(0)?, input(1)?)
+            && matches!(address.region, Region::Frame(_))
+            && let Some(alignment) = alignment_of(by)
+        {
+            let entry_based = address.offset.wrapping_add(ENTRY_STACK_MISALIGNMENT);
+            return Ok(Value::Address(Address {
+                region: address.region,
+                offset: (entry_based & !(alignment - 1)).wrapping_sub(ENTRY_STACK_MISALIGNMENT),
+            }));
         }
         // Address arithmetic: an address plus or minus a number stays an address; the
         // difference of two addresses of one region is a number; a number less an address is
