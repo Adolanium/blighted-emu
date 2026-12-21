@@ -7,7 +7,7 @@ use std::future::Future;
 use nw_db::{
     Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
     BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
-    Sealed, StatValues, Wallet,
+    Sealed, StatValues, SteamIdBind, Wallet,
 };
 use nw_protocol::launcher_api::LauncherSession;
 use uuid::Uuid;
@@ -202,6 +202,20 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
         account: Uuid,
         address: &BanKey,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Gives `account` the checked Steam id `steam_id` when it has none yet; its first Steam id
+    /// stays ([`nw_db::bind_steam_id`]).
+    fn bind_steam_id(
+        &self,
+        account: Uuid,
+        steam_id: u64,
+    ) -> impl Future<Output = Result<SteamIdBind, StoreError>> + Send;
+
+    /// The Steam id `account` keeps; `None` when it has none.
+    fn account_steam_id(
+        &self,
+        account: Uuid,
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
     /// Reserves the name over all worlds, then inserts the character into its world; frees the
     /// name again when the insert fails (M2 spec section 7).

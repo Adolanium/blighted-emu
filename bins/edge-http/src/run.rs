@@ -38,6 +38,7 @@ use nw_login::pg::{PgAccounts, PgCharacters};
 use nw_login::region_ping::plain_router;
 use nw_login::remote_config::{RemoteConfigError, RemoteConfigSets, remote_config_router};
 use nw_login::secrets::{SecretError, Secrets, load_database_passwords, load_secrets};
+use nw_login::steam_ticket::TicketKey;
 use nw_login::store::StoreError;
 use nw_login::valkey::Valkey;
 use nw_login::voice::VoiceConfig;
@@ -443,6 +444,7 @@ async fn serve_async(
         queue: valkey,
         signing_key: secrets.signing_key,
         contact_keys,
+        ticket_key: TicketKey::valve(),
     };
     let app = with_limits(
         edge_router(launcher, game, services),

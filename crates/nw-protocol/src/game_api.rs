@@ -90,6 +90,16 @@ pub struct PublicApi {
     pub aws_region: String,
 }
 
+/// Body of the auth stack `/steam` call (JSON note section 3): the client's Steam ticket as hex
+/// text; the app id and branch are not read.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SteamAuthRequest {
+    /// The Steam ticket text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_auth_ticket: Option<String>,
+}
+
 /// Reply of the auth stack `/steam` call (JSON note section 3). All four values are strings; the
 /// client signs later gateway calls with them, and the server ignores that signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

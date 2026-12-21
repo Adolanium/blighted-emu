@@ -35,6 +35,7 @@ pub mod secrets;
 pub mod shop;
 pub mod signature;
 pub mod stats;
+pub mod steam_ticket;
 pub mod store;
 #[cfg(test)]
 mod test_http;

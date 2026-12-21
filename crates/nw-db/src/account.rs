@@ -14,21 +14,81 @@ const DISCORD_LOGIN_PKEY: &str = "discord_login_pkey";
 /// One Discord login per account (`discord_login.account_id UNIQUE`).
 const DISCORD_LOGIN_ACCOUNT_KEY: &str = "discord_login_account_id_key";
 
-/// Columns of [`Account`], in this order, for `query_as`. An account is banned while its
-/// permanent ban is on or its temporary ban has not ended (global migration 0011).
-const ACCOUNT_COLUMNS: &str = "account.account_id, account.display_name, \
-     CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
-     (account.banned OR COALESCE(account.banned_until > now(), false))";
+/// The columns of [`Account`] but its Steam id, in this order, for `query_as`. An account is
+/// banned while its permanent ban is on or its temporary ban has not ended (global migration
+/// 0011).
+macro_rules! account_columns_but_steam_id {
+    () => {
+        "account.account_id, account.display_name, \
+         CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
+         (account.banned OR COALESCE(account.banned_until > now(), false))"
+    };
+}
 
-type AccountRow = (Uuid, String, i64, bool);
+/// Columns of [`Account`], in this order, for `query_as`.
+const ACCOUNT_COLUMNS: &str = concat!(account_columns_but_steam_id!(), ", account.steam_id");
+/// Columns of a new account: it has no Steam id yet, so its insert reads none and also runs on a
+/// schema before global migration 0016 (the contact migration tests make accounts on one).
+const NEW_ACCOUNT_COLUMNS: &str = account_columns_but_steam_id!();
 
-fn account_from_row((id, display_name, created_at_unix, banned): AccountRow) -> Account {
+type AccountRow = (Uuid, String, i64, bool, Option<i64>);
+type NewAccountRow = (Uuid, String, i64, bool);
+
+fn account_from_row((id, display_name, created_at_unix, banned, steam_id): AccountRow) -> Account {
     Account {
         id,
         display_name,
         created_at_unix,
         banned,
+        steam_id: steam_id.map(steam_id_of_column),
     }
+}
+
+/// A Steam id from its `BIGINT` column: the same 64 bits.
+fn steam_id_of_column(column: i64) -> u64 {
+    u64::from_ne_bytes(column.to_ne_bytes())
+}
+
+/// A Steam id as its `BIGINT` column: the same 64 bits.
+fn steam_id_column(steam_id: u64) -> i64 {
+    i64::from_ne_bytes(steam_id.to_ne_bytes())
+}
+
+/// What [`bind_steam_id`] did with a checked Steam id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteamIdBind {
+    /// The account had no Steam id; it now has this one.
+    First,
+    /// The account already has this Steam id.
+    Same,
+    /// The account has another Steam id, which stays (global migration 0016).
+    Refused,
+    /// No such account.
+    NoAccount,
+}
+
+/// Gives `account_id` the checked Steam id `steam_id` when it has none yet; the first id of an
+/// account stays.
+pub async fn bind_steam_id(
+    pool: &PgPool,
+    account_id: Uuid,
+    steam_id: u64,
+) -> Result<SteamIdBind, DbError> {
+    let before: Option<(Option<i64>,)> = sqlx::query_as(
+        "WITH before AS (SELECT steam_id FROM account WHERE account_id = $1 FOR UPDATE) \
+         UPDATE account SET steam_id = COALESCE(account.steam_id, $2) FROM before \
+         WHERE account.account_id = $1 RETURNING before.steam_id",
+    )
+    .bind(account_id)
+    .bind(steam_id_column(steam_id))
+    .fetch_optional(pool)
+    .await?;
+    Ok(match before {
+        None => SteamIdBind::NoAccount,
+        Some((None,)) => SteamIdBind::First,
+        Some((Some(kept),)) if steam_id_of_column(kept) == steam_id => SteamIdBind::Same,
+        Some(_) => SteamIdBind::Refused,
+    })
 }
 
 /// Creates an account with a password login. `username` must already be in lower case.
@@ -63,7 +123,7 @@ pub async fn password_login(
     pool: &PgPool,
     username: &str,
 ) -> Result<Option<(Account, String)>, DbError> {
-    let row: Option<(Uuid, String, i64, bool, String)> =
+    let row: Option<(Uuid, String, i64, bool, Option<i64>, String)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ACCOUNT_COLUMNS}, password_login.password_hash FROM password_login \
              JOIN account ON account.account_id = password_login.account_id \
@@ -72,14 +132,14 @@ pub async fn password_login(
         .bind(username)
         .fetch_optional(pool)
         .await?;
-    Ok(
-        row.map(|(id, display_name, created_at_unix, banned, hash)| {
+    Ok(row.map(
+        |(id, display_name, created_at_unix, banned, steam_id, hash)| {
             (
-                account_from_row((id, display_name, created_at_unix, banned)),
+                account_from_row((id, display_name, created_at_unix, banned, steam_id)),
                 hash,
             )
-        }),
-    )
+        },
+    ))
 }
 
 /// Finds the account of a Discord user, or creates it with the display name of `profile`. Each
@@ -263,15 +323,22 @@ async fn insert_account(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     display_name: &str,
 ) -> Result<Account, DbError> {
-    let row: AccountRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO account (account_id, display_name) VALUES ($1, $2) \
-         RETURNING {ACCOUNT_COLUMNS}"
+    let (id, display_name, created_at_unix, banned): NewAccountRow =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO account (account_id, display_name) VALUES ($1, $2) \
+             RETURNING {NEW_ACCOUNT_COLUMNS}"
+        )))
+        .bind(Uuid::new_v4())
+        .bind(display_name)
+        .fetch_one(&mut **transaction)
+        .await?;
+    Ok(account_from_row((
+        id,
+        display_name,
+        created_at_unix,
+        banned,
+        None,
     )))
-    .bind(Uuid::new_v4())
-    .bind(display_name)
-    .fetch_one(&mut **transaction)
-    .await?;
-    Ok(account_from_row(row))
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -291,6 +358,53 @@ mod tests {
     const EMAIL_KEY: &[u8] = b"email key";
     /// A Discord role id of the user in the login server (a made-up snowflake).
     const DISCORD_ROLE: &str = "1000000000000000001";
+
+    /// A made-up Steam id with the top bit set (universe 128, which no real account has), so the
+    /// `BIGINT` column holds a negative number.
+    const HIGH_STEAM_ID: u64 = 0x8010_0001_0000_0001;
+    /// Another made-up Steam id.
+    const OTHER_STEAM_ID: u64 = 0x0010_0001_0000_0002;
+
+    #[tokio::test]
+    async fn an_account_keeps_its_first_steam_id() {
+        let (binds, kept) = with_test_schema(async |pool| {
+            GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
+            let account = create_password_account(pool, USERNAME, HASH)
+                .await
+                .expect("create");
+            assert_eq!(account.steam_id, None);
+            let mut binds = Vec::new();
+            for steam_id in [HIGH_STEAM_ID, HIGH_STEAM_ID, OTHER_STEAM_ID] {
+                binds.push(
+                    bind_steam_id(pool, account.id, steam_id)
+                        .await
+                        .expect("bind"),
+                );
+            }
+            binds.push(
+                bind_steam_id(pool, Uuid::new_v4(), OTHER_STEAM_ID)
+                    .await
+                    .expect("bind"),
+            );
+            let kept = account_by_id(pool, account.id)
+                .await
+                .expect("read")
+                .expect("account")
+                .steam_id;
+            (binds, kept)
+        })
+        .await;
+        assert_eq!(
+            binds,
+            [
+                SteamIdBind::First,
+                SteamIdBind::Same,
+                SteamIdBind::Refused,
+                SteamIdBind::NoAccount
+            ]
+        );
+        assert_eq!(kept, Some(HIGH_STEAM_ID), "all 64 bits, the first id");
+    }
 
     #[tokio::test]
     async fn password_accounts_are_unique_and_found_by_username() {

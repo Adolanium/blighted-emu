@@ -6,7 +6,9 @@
 //! path form (JSON note section 7), so the client calls
 //! `https://game.<domain>/s/<session>/Prod/steam` and
 //! `https://game.<domain>/s/<session>/prod/game/...`. Every route checks the session. The Steam
-//! tickets in the request bodies are never stored or trusted.
+//! tickets of `/steam` and the queue request are checked ([`crate::steam_ticket`]); the account
+//! keeps the Steam id of its first good ticket, and no ticket is stored. A ticket gives no id or
+//! a refused id: the login goes on.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,15 +21,15 @@ use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use nw_common::time::unix_seconds;
-use nw_db::{Character, NewCharacter};
+use nw_db::{Character, NewCharacter, SteamIdBind};
 use nw_protocol::game_api::{
     AUTH_STACK_STAGE, AUTH_STACK_TAG, CHARACTER_PATH, CHARACTERS_SEGMENT, ChannelDocument,
     CharacterSummary, Cluster, CreateCharacterReply, CreateCharacterRequestBody, GATEWAY_STAGE,
     GET_LOGIN_INFO_PATH, HTTP_GATEWAY_TAG, LIST_WORLDS_PATH, LOGIN_GATEWAY_TAG, ListWorldsBody,
     ListWorldsReply, LoginInfoList, LoginInfoReply, NO_TRANSFER_REGION, NameRecord,
     PUBLIC_STATUS_OPEN, PublicApi, QUEUE_LOGIN_PATH, STEAM_AUTH_PATH, SteamAuthReply,
-    VALIDATOR_SEGMENT, ValidateCharacterRequest, WORLD_SET_LIVE, WORLD_STATUS_ACTIVE,
-    WORLD_TYPE_OPEN_WORLD, WORLD_VERSION, WORLDS_PATH, WorldModel,
+    SteamAuthRequest, VALIDATOR_SEGMENT, ValidateCharacterRequest, WORLD_SET_LIVE,
+    WORLD_STATUS_ACTIVE, WORLD_TYPE_OPEN_WORLD, WORLD_VERSION, WORLDS_PATH, WorldModel,
 };
 use nw_protocol::{LoginQueueReply, parse_login_queue_request};
 use serde::Deserialize;
@@ -39,8 +41,9 @@ use crate::error::{ApiError, parse_json};
 use crate::keys::{is_game_session_key, new_random_token};
 use crate::look;
 use crate::names::check_character_name;
-use crate::queue::{QueueAction, QueueSettings, QueueStore, QueueTime, queue_reply};
+use crate::queue::{QueueAction, QueueSettings, QueueStatus, QueueStore, QueueTime, queue_reply};
 use crate::secrets::SigningKey;
+use crate::steam_ticket::{TicketKey, TicketRefusal};
 use crate::store::{CharacterStore, GameSessionStore, RateLimiter};
 use crate::time::http_date;
 
@@ -96,6 +99,8 @@ pub struct GameState<G, C, R, Q> {
     pub signing_key: SigningKey,
     /// The machine's contact key: makes the ban key of the client address.
     pub contact_keys: ContactKeys,
+    /// The key that checks the Steam tickets ([`TicketKey::valve`]).
+    pub ticket_key: TicketKey,
 }
 
 /// The session parameter of a session route; the other path parameters are ignored here.
@@ -316,10 +321,46 @@ fn session_seconds(config: &EdgeConfig) -> i64 {
     i64::try_from(config.auth.game_session_ttl_seconds).unwrap_or(i64::MAX)
 }
 
-async fn steam_auth<G, C, R, Q>(
+/// Checks the client's Steam ticket `ticket` and gives `account` its Steam id
+/// ([`CharacterStore::bind_steam_id`]). Nothing here stops the login: a ticket with no id, an
+/// id refused for an account that has another one and a store failure are only logged, and a log
+/// line never holds a Steam id or a ticket.
+async fn take_steam_ticket<G, C: CharacterStore, R, Q>(
+    state: &GameState<G, C, R, Q>,
+    account: Uuid,
+    ticket: Option<&str>,
+) {
+    let Some(ticket) = ticket else {
+        return;
+    };
+    let steam_id = match state.ticket_key.steam_id(ticket, unix_seconds()) {
+        Ok(steam_id) => steam_id,
+        // Every client with the offline ticket patch sends no ticket.
+        Err(TicketRefusal::Empty) => return,
+        Err(refusal) => {
+            tracing::warn!(%account, %refusal, "steam ticket gives no steam id");
+            return;
+        }
+    };
+    match state.characters.bind_steam_id(account, steam_id).await {
+        Ok(SteamIdBind::First) => tracing::info!(%account, "account got its steam id"),
+        Ok(SteamIdBind::Same) => {}
+        Ok(SteamIdBind::Refused) => tracing::warn!(
+            %account,
+            "steam ticket of another steam id refused; the account keeps its first one"
+        ),
+        Ok(SteamIdBind::NoAccount) => tracing::warn!(%account, "steam id of no account"),
+        Err(error) => tracing::warn!(%account, %error, "steam id not kept"),
+    }
+}
+
+async fn steam_auth<G, C: CharacterStore, R, Q>(
     State(state): State<GameState<G, C, R, Q>>,
-    _session: SessionAccount,
+    SessionAccount(account): SessionAccount,
+    body: Bytes,
 ) -> Result<Json<SteamAuthReply>, ApiError> {
+    let request: SteamAuthRequest = serde_json::from_slice(&body).unwrap_or_default();
+    take_steam_ticket(&state, account, request.steam_auth_ticket.as_deref()).await;
     let expires_at = unix_seconds().saturating_add(session_seconds(&state.config));
     Ok(Json(SteamAuthReply {
         access_key_id: AUTH_STACK_CREDENTIAL.to_owned(),
@@ -568,8 +609,9 @@ async fn limit_queue<G, C, R: RateLimiter, Q>(
     }
 }
 
-/// Runs one queue step and builds the reply.
-async fn queue_step<G, C, R, Q: QueueStore>(
+/// Runs one queue step and builds the reply. An admitted reply's token carries the account's
+/// Steam id; a store that cannot give it leaves the id out and does not stop the login.
+async fn queue_step<G, C: CharacterStore, R, Q: QueueStore>(
     state: &GameState<G, C, R, Q>,
     world: &WorldConfig,
     account: Uuid,
@@ -585,10 +627,22 @@ async fn queue_step<G, C, R, Q: QueueStore>(
         )
         .await?
         .ok_or(ApiError::UnknownTicket)?;
+    let steam_id = match status {
+        QueueStatus::Admitted(_) => state
+            .characters
+            .account_steam_id(account)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%account, %error, "steam id not read for the queue token");
+                None
+            }),
+        QueueStatus::Waiting { .. } => None,
+    };
     Ok(Json(queue_reply(
         &status,
         world,
         &state.signing_key,
+        steam_id,
         unix_seconds(),
     )))
 }
@@ -654,6 +708,7 @@ where
             world
         }
     };
+    take_steam_ticket(&state, account, request.steam_auth_ticket.as_deref()).await;
     let action = QueueAction::Join {
         character_id,
         new_ticket_id: new_ticket_id(world.id)?,
@@ -668,6 +723,7 @@ async fn queue_refresh<G, C, R, Q>(
     Path(path): Path<TicketPath>,
 ) -> Result<Json<LoginQueueReply>, ApiError>
 where
+    C: CharacterStore,
     R: RateLimiter,
     Q: QueueStore,
 {
@@ -797,6 +853,7 @@ pub(crate) mod tests {
     use crate::keys::new_game_session_key;
     use crate::memory::{MemoryCharacters, MemoryGameSessions, MemoryQueue, MemoryRateLimiter};
     use crate::signature::verify_entry;
+    use crate::steam_ticket::test_tickets::{MADE_UP_STEAM_ID, OTHER_MADE_UP_STEAM_ID, TestSigner};
     use crate::test_http::{self, LogCapture, error_code};
 
     const CLAIM_SECONDS: u64 = 600;
@@ -825,6 +882,8 @@ pub(crate) mod tests {
         pub(crate) state: TestState,
         pub(crate) session: String,
         pub(crate) account: Uuid,
+        /// Signs the Steam tickets that `state.ticket_key` takes.
+        pub(crate) signer: TestSigner,
     }
 
     /// A live game session of a new account.
@@ -846,6 +905,7 @@ pub(crate) mod tests {
 
     async fn fixture_with(config: EdgeConfig) -> Fixture {
         let world_ids: Vec<Uuid> = config.worlds.iter().map(|world| world.id).collect();
+        let signer = TestSigner::new();
         let state = GameState {
             config: Arc::new(config),
             game_sessions: MemoryGameSessions::default(),
@@ -854,6 +914,7 @@ pub(crate) mod tests {
             queue: MemoryQueue::default(),
             signing_key: SigningKey::from_hex(KEY_HEX).expect("key"),
             contact_keys: crate::test_support::test_contact_keys(),
+            ticket_key: signer.key.clone(),
         };
         // The director reports free player slots for every world.
         for world in &world_ids {
@@ -868,6 +929,7 @@ pub(crate) mod tests {
             state,
             session,
             account,
+            signer,
         }
     }
 
@@ -1071,6 +1133,96 @@ pub(crate) mod tests {
         );
         let (status, _) = call(&app, "GET", &format!("/{}", fixture.session)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn steam_body(ticket: &str) -> String {
+        serde_json::json!({"steamAuthTicket": ticket, "steamAppId": "1063730", "branch": "public"})
+            .to_string()
+    }
+
+    fn queue_body_with_ticket(world: Uuid, character: Uuid, ticket: &str) -> String {
+        serde_json::json!({"LoginQueueRequest": {
+            "WorldId": world.to_string(),
+            "CharacterId": character.to_string(),
+            "SteamAuthTicket": ticket,
+        }})
+        .to_string()
+    }
+
+    /// The `/steam` call keeps the Steam id of a good ticket; a later ticket of another Steam id
+    /// (here in the queue request) is refused and the login still goes on; a ticket with no id
+    /// changes nothing.
+    async fn steam_id_of(fixture: &Fixture) -> Option<u64> {
+        fixture
+            .state
+            .characters
+            .account_steam_id(fixture.account)
+            .await
+            .expect("store")
+    }
+
+    #[tokio::test]
+    async fn an_account_keeps_the_steam_id_of_its_first_good_ticket() {
+        let fixture = fixture().await;
+        let app = routes(&fixture);
+        let steam = game_path(
+            &fixture.session,
+            &format!("{AUTH_STACK_STAGE}{STEAM_AUTH_PATH}"),
+        );
+        let (status, _) = post(&app, &steam, &steam_body("steam|")).await;
+        assert_eq!(status, StatusCode::OK, "the patched client's empty ticket");
+        let (status, _) = post(&app, &steam, &steam_body("not a ticket")).await;
+        assert_eq!(status, StatusCode::OK, "a bad ticket never stops the login");
+        let (status, _) = post(&app, &steam, "").await;
+        assert_eq!(status, StatusCode::OK, "no body");
+        assert_eq!(steam_id_of(&fixture).await, None);
+        let (status, _) = post(
+            &app,
+            &steam,
+            &steam_body(&fixture.signer.good_ticket(MADE_UP_STEAM_ID)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(steam_id_of(&fixture).await, Some(MADE_UP_STEAM_ID));
+        let world = fixture.state.config.worlds[0].id;
+        let character = character_of(&fixture.state, fixture.account, NAME).await;
+        let other = fixture.signer.good_ticket(OTHER_MADE_UP_STEAM_ID);
+        let (status, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body_with_ticket(world, character, &other),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(reply(&body).token.is_some(), "the join goes on");
+        assert_eq!(
+            steam_id_of(&fixture).await,
+            Some(MADE_UP_STEAM_ID),
+            "the first Steam id stays"
+        );
+    }
+
+    /// The queue request alone gives an account its Steam id, and its token carries it.
+    #[tokio::test]
+    async fn a_queue_join_with_a_good_ticket_gives_the_steam_id() {
+        let fixture = fixture().await;
+        let app = routes(&fixture);
+        let world = fixture.state.config.worlds[0].id;
+        let character = character_of(&fixture.state, fixture.account, NAME).await;
+        let ticket = fixture.signer.good_ticket(MADE_UP_STEAM_ID);
+        let (status, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body_with_ticket(world, character, &ticket),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(steam_id_of(&fixture).await, Some(MADE_UP_STEAM_ID));
+        assert_eq!(
+            reply(&body).token.and_then(|token| token.steam_user_id),
+            Some(MADE_UP_STEAM_ID.to_string()),
+            "retail: the token's SteamUserId is the player's own Steam id"
+        );
     }
 
     #[tokio::test]

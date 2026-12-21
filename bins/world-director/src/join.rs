@@ -1058,6 +1058,7 @@ mod tests {
             display_name: "Ann".to_owned(),
             created_at_unix: NOW,
             banned,
+            steam_id: None,
         };
         assert_eq!(
             standing_of(
@@ -1181,6 +1182,7 @@ mod tests {
                 display_name: "Ann".to_owned(),
                 created_at_unix: NOW,
                 banned: false,
+                steam_id: None,
             }),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),

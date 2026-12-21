@@ -103,6 +103,7 @@ pub fn edge_app(
         queue: valkey,
         signing_key: test_signing_key(),
         contact_keys: test_contact_keys(),
+        ticket_key: crate::steam_ticket::TicketKey::valve(),
     };
     edge_router(
         launcher,
