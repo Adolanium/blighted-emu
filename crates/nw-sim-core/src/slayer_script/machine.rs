@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The machine: runs a function of the table with its arguments, as the client's code runs it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nw_content::player_script::{
     Block, End, Function, Node, NodeId, Operation, Piece, PlayerScript, TempKey, VarKey,
@@ -21,6 +21,8 @@ const MAX_DEPTH: usize = 256;
 const REGISTER_ARGUMENTS: usize = 4;
 /// The first argument on the stack.
 const FIRST_STACK_ARGUMENT: u8 = 5;
+/// The bytes of a piece of the program's data the machine takes from the table at once.
+const PROGRAM_PIECE: u32 = VECTOR;
 /// The thread id the machine gives the code.
 const THREAD_ID: u128 = 1;
 
@@ -130,8 +132,11 @@ pub struct Machine<'s, H> {
     instructions: Vec<Option<Instruction>>,
     /// The host.
     pub host: H,
-    /// The program's data: the table's bytes, and what the code wrote.
+    /// The program's data: the table's bytes of each piece the code touched
+    /// ([`PROGRAM_PIECE`] bytes from a multiple of it), and what the code wrote.
     program: Pieces,
+    /// The start of each piece of the program's data the machine took from the table.
+    program_taken: HashSet<i64>,
     /// The program bytes the machine holds.
     program_held: Spans,
     /// The thread's array of thread-local blocks.
@@ -178,6 +183,7 @@ impl<'s, H: Host> Machine<'s, H> {
             host,
             program: Pieces::default(),
             program_held: Spans::default(),
+            program_taken: HashSet::new(),
             thread: Pieces::default(),
             heap: Vec::new(),
             frames: HashMap::new(),
@@ -202,7 +208,6 @@ impl<'s, H: Host> Machine<'s, H> {
         }
         for data in &script.data {
             let start = data.address as i64;
-            machine.program.write_bytes(start, &data.bytes)?;
             let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
             machine.program_held.add(start, count);
         }
@@ -357,6 +362,10 @@ impl<'s, H: Host> Machine<'s, H> {
             Region::Program if !self.program_held.holds(address.offset, size) => {
                 Err(MachineError::NoProgramBytes(address.offset as u64))
             }
+            Region::Program => {
+                self.take_program(address.offset, size)?;
+                self.program.read(address.offset, size)
+            }
             _ => self.pieces(address.region)?.read(address.offset, size),
         }
     }
@@ -372,11 +381,38 @@ impl<'s, H: Host> Machine<'s, H> {
             Region::Text(_) => Err(MachineError::ReadOnly(address)),
             region => {
                 if region == Region::Program {
+                    self.take_program(address.offset, size)?;
                     self.program_held.add(address.offset, size);
                 }
                 self.pieces(region)?.write(address.offset, size, value)
             }
         }
+    }
+
+    /// Takes the table's bytes of each piece of the program's data that `size` bytes from
+    /// `offset` touch, before the code first reads or writes there.
+    fn take_program(&mut self, offset: i64, size: u32) -> Result<(), MachineError> {
+        let piece = i64::from(PROGRAM_PIECE);
+        let first = offset.div_euclid(piece) * piece;
+        for start in (first..offset + i64::from(size)).step_by(PROGRAM_PIECE as usize) {
+            if !self.program_taken.insert(start) {
+                continue;
+            }
+            let end = start + piece;
+            let data = &self.script.data;
+            let after = data.partition_point(|run| (run.address as i64) < end);
+            for run in &data[..after] {
+                let run_start = run.address as i64;
+                let run_end = run_start + run.bytes.len() as i64;
+                if run_end <= start {
+                    continue;
+                }
+                let (from, to) = (start.max(run_start), end.min(run_end));
+                let bytes = &run.bytes[(from - run_start) as usize..(to - run_start) as usize];
+                self.program.write_bytes(from, bytes)?;
+            }
+        }
+        Ok(())
     }
 
     fn pieces(&mut self, region: Region) -> Result<&mut Pieces, MachineError> {
@@ -550,7 +586,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 scale,
                 value,
             } => {
-                let address = memory_address(self.place(run, *base, *offset, *index, *scale)?)?;
+                let address = self.place(run, *base, *offset, *index, *scale)?.memory()?;
                 let value = self.value(run, *value)?;
                 self.write(address, *size, value)?;
             }
@@ -625,7 +661,7 @@ impl<'s, H: Host> Machine<'s, H> {
     fn target(&mut self, run: &mut Run<'_>, callee: NodeId) -> Result<Target, MachineError> {
         match &run.function.nodes[callee as usize] {
             Node::Slot { table, offset } => Ok(Target::Slot {
-                table: memory_address(self.value(run, *table)?)?,
+                table: self.value(run, *table)?.memory()?,
                 slot: *offset,
             }),
             _ => Ok(Target::Code(code_of(self.value(run, callee)?)?)),
@@ -684,13 +720,16 @@ impl<'s, H: Host> Machine<'s, H> {
         let mut base = self.value(run, base)?;
         let by = match index {
             Some(index) => {
-                let mut index = self.value(run, index)?;
-                // With no scale the base and the index add alike: the address may be either.
-                if scale.unwrap_or(1) == 1 && matches!(index, Value::Address(_)) {
-                    std::mem::swap(&mut base, &mut index);
+                let index = self.value(run, index)?;
+                if scale.unwrap_or(1) == 1 && !matches!(index, Value::Bits(_)) {
+                    // With no scale the base and the index add as an add does: the address may
+                    // be either, or come of both.
+                    base = Instruction::Add.apply(QWORD, [Some(base), Some(index), None])?;
+                    offset
+                } else {
+                    let index = index.bits()? as i64;
+                    offset.wrapping_add(index.wrapping_mul(i64::from(scale.unwrap_or(1))))
                 }
-                let index = index.bits()? as i64;
-                offset.wrapping_add(index.wrapping_mul(i64::from(scale.unwrap_or(1))))
             }
             None => offset,
         };
@@ -824,7 +863,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 index,
                 scale,
             } => {
-                let address = memory_address(self.place(run, *base, *offset, *index, *scale)?)?;
+                let address = self.place(run, *base, *offset, *index, *scale)?.memory()?;
                 self.read(address, *size)?
             }
             Node::Op {
@@ -883,18 +922,6 @@ fn code_of(value: Value) -> Result<Code, MachineError> {
     }
 }
 
-/// The memory `value` points at. A number is an address of the program: the program's data
-/// holds its pointers as numbers (the file's absolute addresses, at its preferred base).
-fn memory_address(value: Value) -> Result<Address, MachineError> {
-    match value {
-        Value::Bits(address) => Ok(Address {
-            region: Region::Program,
-            offset: i64::try_from(address).map_err(|_| MachineError::NotAddress(value))?,
-        }),
-        other => other.address(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,7 +951,7 @@ mod tests {
     #[test]
     fn a_number_used_as_an_address_is_the_program_s() {
         assert_eq!(
-            memory_address(Value::Bits(u128::from(FUNCTION))),
+            Value::Bits(u128::from(FUNCTION)).memory(),
             Ok(Address {
                 region: Region::Program,
                 offset: FUNCTION as i64,

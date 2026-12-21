@@ -273,12 +273,12 @@ impl Library {
                 if argument(0) == Value::Bits(0) {
                     return Ok(done);
                 }
-                let name = machine.c_string(argument(0).address()?)?;
+                let name = machine.c_string(argument(0).memory()?)?;
                 Ok(Returned::integer(Value::Bits(u128::from(name_crc(&name)))))
             }
             Self::Environment => Ok(Returned::integer(Value::Address(environment(machine)?))),
             Self::FindVariable => {
-                let out = argument(1).address()?;
+                let out = argument(1).memory()?;
                 let answer = match holder(machine, name(argument(2))?)? {
                     Some(holder) => (VARIABLE_FOUND, Value::Address(holder)),
                     None => (VARIABLE_NOT_FOUND, Value::Bits(0)),
@@ -286,7 +286,7 @@ impl Library {
                 answer_at(machine, out, answer)
             }
             Self::AddVariable => {
-                let out = argument(1).address()?;
+                let out = argument(1).memory()?;
                 let crc = name(argument(2))?;
                 if let Some(holder) = holder(machine, crc)? {
                     return answer_at(machine, out, (VARIABLE_FOUND, Value::Address(holder)));
@@ -295,20 +295,20 @@ impl Library {
                 machine.environment.holders.insert(crc, holder);
                 let lock_out = arguments.stack.get(1).copied().unwrap_or(Value::Bits(0));
                 if lock_out != Value::Bits(0) {
-                    let lock = argument(0).address()?.at(ENVIRONMENT_LOCK);
+                    let lock = argument(0).memory()?.at(ENVIRONMENT_LOCK);
                     machine.write(lock, DWORD, Value::Bits(machine.thread_id()))?;
                     machine.write(lock.at(LOCK_COUNT), DWORD, Value::Bits(1))?;
                     machine.write(lock.at(LOCK_SLIM), QWORD, Value::Bits(LOCK_HELD))?;
-                    machine.write(lock_out.address()?, QWORD, Value::Address(lock))?;
+                    machine.write(lock_out.memory()?, QWORD, Value::Address(lock))?;
                 }
                 answer_at(machine, out, (VARIABLE_ADDED, Value::Address(holder)))
             }
             Self::AllocatorOf => {
-                let allocator = argument(0).address()?.at(ENVIRONMENT_ALLOCATOR);
+                let allocator = argument(0).memory()?.at(ENVIRONMENT_ALLOCATOR);
                 Ok(Returned::integer(machine.read(allocator, QWORD)?))
             }
             Self::SpinLock => {
-                let lock = argument(0).address()?;
+                let lock = argument(0).memory()?;
                 let owner = machine.read(lock, DWORD)?.bits()?;
                 if owner != 0 && owner != machine.thread_id() {
                     return Err(MachineError::Locked(lock));
@@ -319,7 +319,7 @@ impl Library {
                 Ok(done)
             }
             Self::ReleaseVariable => {
-                let Value::Address(holder) = machine.read(argument(0).address()?, QWORD)? else {
+                let Value::Address(holder) = machine.read(argument(0).memory()?, QWORD)? else {
                     return Ok(done);
                 };
                 let holds = machine.read(holder.at(HOLDER_HOLDS), DWORD)?.bits()?;
@@ -336,15 +336,15 @@ impl Library {
             Self::SystemResize => Ok(Returned::integer(Value::Bits(NOT_RESIZED))),
             Self::WakeAll => Ok(done),
             Self::SystemFree | Self::Free => {
-                machine.free(argument(1).address()?)?;
+                machine.free(argument(1).memory()?)?;
                 Ok(done)
             }
             Self::InitializeLock | Self::ReleaseLock => {
-                machine.write(argument(0).address()?, QWORD, Value::Bits(LOCK_FREE))?;
+                machine.write(argument(0).memory()?, QWORD, Value::Bits(LOCK_FREE))?;
                 Ok(done)
             }
             Self::AcquireLock => {
-                let lock = argument(0).address()?;
+                let lock = argument(0).memory()?;
                 if machine.read(lock, QWORD)?.bits()? != LOCK_FREE {
                     return Err(MachineError::Locked(lock));
                 }
@@ -353,10 +353,10 @@ impl Library {
             }
             Self::CompareCaseless => {
                 let first = machine
-                    .c_string(argument(0).address()?)?
+                    .c_string(argument(0).memory()?)?
                     .to_ascii_lowercase();
                 let second = machine
-                    .c_string(argument(1).address()?)?
+                    .c_string(argument(1).memory()?)?
                     .to_ascii_lowercase();
                 let difference = first
                     .iter()
@@ -388,14 +388,14 @@ impl Library {
                 Err(MachineError::Ended(self))
             }
             Self::MemorySet => {
-                let target = argument(0).address()?;
+                let target = argument(0).memory()?;
                 let byte = (argument(1).bits()? & u128::from(u8::MAX)) as u8;
                 machine.fill_bytes(target, byte, count(argument(2))?)?;
                 Ok(Returned::integer(Value::Address(target)))
             }
             Self::MemoryCopy => {
-                let target = argument(0).address()?;
-                machine.copy_bytes(target, argument(1).address()?, count(argument(2))?)?;
+                let target = argument(0).memory()?;
+                machine.copy_bytes(target, argument(1).memory()?, count(argument(2))?)?;
                 Ok(Returned::integer(Value::Address(target)))
             }
         }

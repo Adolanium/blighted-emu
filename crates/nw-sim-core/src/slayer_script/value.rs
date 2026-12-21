@@ -178,6 +178,9 @@ pub enum Value {
     /// The negative of an address: a number less an address (`mov r14d, 8; sub r14, rdi`),
     /// that an add of an address of its region turns into a number again.
     Negated(Address),
+    /// The first address less the second, of two regions (`lea rdx, [rsp + 0x20]; sub rdx,
+    /// rax`): an address of the second's region plus it is an address of the first's.
+    Difference(Address, Address),
 }
 
 /// A qword half of a [`Value::Halves`].
@@ -204,7 +207,10 @@ impl Half {
             Value::Code(code) => Self::Code(code),
             Value::Kept => Self::Kept,
             Value::Unset => Self::Unset,
-            other @ (Value::Flags(_) | Value::Halves(..) | Value::Negated(_)) => {
+            other @ (Value::Flags(_)
+            | Value::Halves(..)
+            | Value::Negated(_)
+            | Value::Difference(..)) => {
                 return Err(MachineError::PartOfAddress(other));
             }
         })
@@ -244,6 +250,22 @@ impl Value {
         match self {
             Self::Address(address) => Ok(address),
             other => Err(MachineError::NotAddress(other)),
+        }
+    }
+
+    /// The memory the value points at. A number is an address of the program: the program's
+    /// data holds its pointers as numbers (the file's absolute addresses, at its preferred base).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::NotAddress`] for a value that is neither an address nor a number.
+    pub fn memory(self) -> Result<Address, MachineError> {
+        match self {
+            Self::Bits(address) => Ok(Address {
+                region: Region::Program,
+                offset: i64::try_from(address).map_err(|_| MachineError::NotAddress(self))?,
+            }),
+            other => other.address(),
         }
     }
 
@@ -292,7 +314,8 @@ impl Value {
             | Self::Code(_)
             | Self::Kept
             | Self::Unset
-            | Self::Negated(_))
+            | Self::Negated(_)
+            | Self::Difference(..))
                 if offset == 0 && (size == QWORD || size == VECTOR) =>
             {
                 Ok(whole)
@@ -333,7 +356,9 @@ impl Value {
         }
     }
 
-    /// The vector of the qword values `low` and `high`: bits when both are bits.
+    /// The vector of the qword values `low` and `high`: bits when both are bits, and `low`
+    /// itself when it is an address, code, a kept or an unset value and `high` is 0 (as such a
+    /// value reads as a vector).
     ///
     /// # Errors
     ///
@@ -344,6 +369,10 @@ impl Value {
             (Self::Bits(low), Self::Bits(high)) => {
                 Self::Bits(low | high << (QWORD * BITS_PER_BYTE))
             }
+            (
+                whole @ (Self::Address(_) | Self::Code(_) | Self::Kept | Self::Unset),
+                Self::Bits(0),
+            ) => whole,
             (low, high) => Self::Halves(Half::of(low)?, Half::of(high)?),
         })
     }
@@ -857,6 +886,17 @@ impl Instruction {
                         first.offset.wrapping_sub(second.offset) as u128 & mask(size),
                     ));
                 }
+                (Value::Address(first), Value::Address(second)) if self == Self::Sub => {
+                    return Ok(Value::Difference(first, second));
+                }
+                (Value::Address(address), Value::Difference(first, second))
+                | (Value::Difference(first, second), Value::Address(address))
+                    if self == Self::Add && address.region == second.region =>
+                {
+                    return Ok(Value::Address(
+                        first.at(address.offset.wrapping_sub(second.offset)),
+                    ));
+                }
                 (Value::Address(address), Value::Bits(by)) => {
                     let by = signed(by, size) as i64;
                     let by = if self == Self::Sub {
@@ -870,6 +910,24 @@ impl Instruction {
                     return Ok(Value::Address(address.at(signed(by, size) as i64)));
                 }
                 _ => {}
+            }
+        }
+        // A byte shift of a vector of two halves by a whole half moves the half whole, so a
+        // pointer stays a pointer.
+        if let (Self::ShiftBytesLeft | Self::ShiftBytesRight, vector @ Value::Halves(..)) =
+            (self, input(0)?)
+        {
+            let count = bits(1)?;
+            let qword = u128::from(QWORD);
+            if count == 0 {
+                return Ok(vector);
+            }
+            if count == qword {
+                return if self == Self::ShiftBytesRight {
+                    Value::of_halves(vector.half(1)?, Value::Bits(0))
+                } else {
+                    Value::of_halves(Value::Bits(0), vector.half(0)?)
+                };
             }
         }
         let shift_count = |number: usize| -> Result<u32, MachineError> {
@@ -1386,6 +1444,29 @@ mod tests {
                 .holds(Condition::S)
                 .unwrap()
         );
+        // `source - target`, and the target stepped by 0x10 plus it: the source stepped too.
+        let source = Address {
+            region: Region::Frame(2),
+            offset: 0x20,
+        };
+        let difference = Instruction::Sub
+            .apply(
+                8,
+                [
+                    Some(Value::Address(source)),
+                    Some(Value::Address(base)),
+                    None,
+                ],
+            )
+            .unwrap();
+        assert_eq!(difference, Value::Difference(source, base));
+        assert_eq!(
+            Instruction::Add.apply(
+                8,
+                [Some(Value::Address(base.at(0x10))), Some(difference), None]
+            ),
+            Ok(Value::Address(source.at(0x10)))
+        );
     }
 
     #[test]
@@ -1689,6 +1770,28 @@ mod tests {
         assert_eq!(
             apply(Instruction::ShiftHalvesLeft, 16, [halves, bits(64), None]),
             Ok(Value::Bits(0))
+        );
+    }
+
+    #[test]
+    fn a_byte_shift_by_a_half_keeps_a_pointer_whole() {
+        let pointer = Value::Address(Address {
+            region: Region::Heap(1),
+            offset: 8,
+        });
+        let vector = Value::of_halves(Value::Bits(2), pointer).unwrap();
+        assert_eq!(
+            Instruction::ShiftBytesRight.apply(VECTOR, [Some(vector), bits(8), None]),
+            Ok(pointer)
+        );
+        assert_eq!(
+            Instruction::ShiftBytesLeft.apply(VECTOR, [Some(vector), bits(8), None]),
+            Value::of_halves(Value::Bits(0), Value::Bits(2))
+        );
+        assert!(
+            Instruction::ShiftBytesRight
+                .apply(VECTOR, [Some(vector), bits(4), None])
+                .is_err()
         );
     }
 
