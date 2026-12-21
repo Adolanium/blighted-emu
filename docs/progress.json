@@ -7135,7 +7135,7 @@
     }
   ],
   "nextSteps": [
-    "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool mob-prefabs` (with the captures) and `content-tool creature-animations` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors and the Season 2 sulfur elemental waves.",
+    "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool mob-prefabs` (with the captures), then `content-tool creature-animations` and `content-tool ai-data` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors and the Season 2 sulfur elemental waves.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
     "**Admin panel stages 2 to 4 (2026-12-19):** replay in Captures (and the Live 3D tab goes), Apply on every stack with the restart setting, Records fix, Creatures (the Studio mob page) redesign, mob behaviour from retail, and To-do as Issues and coverage. Plan: the shared notes folder, admin-tabs-review-2026-12-19.md.",
@@ -7683,5 +7683,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-20",
-  "lastCommit": "35f5c68c"
+  "lastCommit": "90efbaab"
 }
