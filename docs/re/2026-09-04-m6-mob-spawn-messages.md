@@ -43,7 +43,7 @@ Captures checked for an exact read of type 10 and type 11, with the reliable-fra
 
 **Inferred.** The `AssetId` sub-id is 2. The few other values are walk-boundary artifacts of the extended walk, because they vanish under clean alignment. This matches the packet catalog field note.
 
-**Later finding.** The packet catalog is another emulator's. Its notes are not retail data. That match is corroboration only.
+**Later finding.** The captures behind the packet catalog are retail. Its field notes are what others wrote, so that match is corroboration only.
 
 **Observed.** The same reader was run on all 695 ledgers. It accepts a type 10 member when that member is reached before any class the walk cannot read. Reached bodies: 66,223. Failures: 0. A failure means the reader ran off the end of the payload. The three fight sessions inside that total: training dummy 16, cave 52, catacombs 55.
 
