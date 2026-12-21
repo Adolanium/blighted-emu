@@ -41,7 +41,7 @@ const LAYER_RUN: i64 = 0x2a0;
 const NO_STATE: i128 = -1;
 
 /// What one layer plays.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Layer {
     /// The layer's place in the instance (0 is the full body).
     pub layer: u8,
@@ -54,6 +54,17 @@ pub struct Layer {
     /// The number of its run of a sequence: another number is another start, of the same
     /// sequence too. A loop goes on in its run.
     pub run: u32,
+}
+
+impl Layer {
+    /// Whether the layer starts anew against `before`: another state, a sequence that started
+    /// again, or a sequence against the rest. The rest has no start of its own.
+    #[must_use]
+    pub fn starts_after(&self, before: &Self) -> bool {
+        self.state != before.state
+            || self.sequence.is_some() != before.sequence.is_some()
+            || (self.sequence.is_some() && self.run != before.run)
+    }
 }
 
 /// Calls slot `slot` of the function table of `object` with `object` and `arguments`, as the

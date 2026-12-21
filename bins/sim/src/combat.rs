@@ -256,6 +256,15 @@ pub mod test_support {
         slayer: Arc<PlayerSlayer>,
     }
 
+    /// The fragment that a layer's `sequence` plays; empty for a layer at rest or a sequence of no
+    /// known fragment.
+    pub fn fragment_of(sequence: Option<u32>) -> String {
+        sequence
+            .and_then(|sequence| runner_tables().slayer.fragment_name(sequence))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     /// The runner tables of the repo layout (`player-cage`, `fragment-states`,
     /// `player-abilities`, `player-slayer`), as the sim reads them at its start.
     fn runner_tables() -> &'static RunnerTables {

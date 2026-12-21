@@ -5739,7 +5739,7 @@ mod tests {
 
     use super::*;
     use crate::combat::RespawnRefusal;
-    use crate::combat::test_support::{TEST_PLAYER_HEALTH, test_data_of};
+    use crate::combat::test_support::{TEST_PLAYER_HEALTH, fragment_of, test_data_of};
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
     use crate::mobs::{VitalsSpawn, mob_entity};
@@ -13438,7 +13438,7 @@ mod tests {
     fn a_talk_plays_its_idle_case_in_the_interaction_state() {
         const ACTION: &str = "CommittedInteraction";
         const CASE_FRAGMENT: &str = "Idle";
-        const INTERACTION_STATE: u8 = 23;
+        const INTERACTION_STATE: u32 = 23;
         const TALK_RECORDS: u16 = 4;
         for device in [InputDevice::Keys, InputDevice::Pad] {
             let (mut world, entity, _) = drawn_sword();
@@ -13461,8 +13461,8 @@ mod tests {
                     .find(|play| play.layer == 0)
                     .expect("base layer");
                 assert_eq!(
-                    (base.fragment.as_str(), base.state),
-                    (CASE_FRAGMENT, INTERACTION_STATE),
+                    (fragment_of(base.sequence), base.state),
+                    (CASE_FRAGMENT.to_owned(), Some(INTERACTION_STATE)),
                     "{device:?} record {counter}"
                 );
             }
@@ -15529,7 +15529,7 @@ mod tests {
                     .cage_plays()
                     .iter()
                     .find(|play| play.layer == UPPER_LAYER)
-                    .map(|play| play.fragment.clone())
+                    .map(|play| fragment_of(play.sequence))
                     .filter(|fragment| !fragment.is_empty());
                 if let Some(fragment) = upper
                     && started.last().is_none_or(|(_, last)| *last != fragment)

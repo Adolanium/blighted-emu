@@ -36,6 +36,9 @@ use nw_sim_core::cage_runner::{
     AbilityEffect, CageFrame, CageRunner, EffectChange, LayerPlay, MainHand, RunnerState,
     UNCHANGED_CLIENT_SETTINGS,
 };
+use nw_sim_core::slayer_script::layers::Layer;
+
+use super::script_step::ScriptTags;
 
 /// The value of a slot's state or sequence that clears it (retail `19=00 21=00`).
 /// Debug knob (env `NW_EXPLAIN_ACTIONS`, action names split by commas): before each record, log
@@ -208,11 +211,13 @@ struct CageDrive {
     /// The runner's own state.
     state: RunnerState,
     /// The layers it played after the newest record; empty before it read one.
-    plays: Vec<LayerPlay>,
+    plays: Vec<Layer>,
+    /// Its tags after the newest record.
+    tags: ScriptTags,
     /// The record counter in which each layer's fragment started.
     started: [u16; CAGE_LAYERS],
     /// What the own states sent of each layer; `None` for nothing sent.
-    sent: [Option<LayerPlay>; CAGE_LAYERS],
+    sent: [Option<Layer>; CAGE_LAYERS],
     /// Whether the own states cleared each layer's slot last: the client shows no upper action
     /// there, not the rest the spawn state gave it, so the rest starts again when it comes back.
     cleared: [bool; CAGE_LAYERS],
@@ -253,6 +258,7 @@ impl Default for CageDrive {
         Self {
             state: RunnerState::standing(),
             plays: Vec::new(),
+            tags: ScriptTags::default(),
             started: [0; CAGE_LAYERS],
             sent: Default::default(),
             cleared: [false; CAGE_LAYERS],
@@ -267,15 +273,17 @@ impl Default for CageDrive {
     }
 }
 
-/// The play of layer `layer` in `plays`: an action's fragment, or the upper layer at rest.
-fn layer_play(plays: &[LayerPlay], layer: usize) -> Option<&LayerPlay> {
-    plays.iter().find(|play| usize::from(play.layer) == layer)
+/// What layer `layer` plays in `plays`, a sequence or its rest; `None` with no state.
+fn layer_play(plays: &[Layer], layer: usize) -> Option<&Layer> {
+    plays
+        .iter()
+        .find(|play| usize::from(play.layer) == layer && play.state.is_some())
 }
 
 /// Whether `play` of layer `layer` is what the first own state gave the client, whose first
 /// slot carried the stand of [`nw_messages::AlcState::spawn`] ([`SPAWN_MOVEMENT`]): that
 /// movement, an upper slot at rest.
-fn spawn_plays(play: &LayerPlay, layer: usize) -> bool {
+fn spawn_plays(play: &Layer, layer: usize) -> bool {
     if layer == BODY_LAYER {
         (wire_state(play.state), wire_sequence(play.sequence)) == SPAWN_MOVEMENT
     } else {
@@ -284,13 +292,13 @@ fn spawn_plays(play: &LayerPlay, layer: usize) -> bool {
 }
 
 /// Whether an upper layer's `play` is the layer at rest, as every first own state shows it.
-const fn upper_at_rest(play: &LayerPlay) -> bool {
+const fn upper_at_rest(play: &Layer) -> bool {
     play.sequence.is_none()
 }
 
-/// The wire state of the runner's layer state `state`.
-fn wire_state(state: u8) -> u64 {
-    u64::from(state) + CLIENT_STATE_OFFSET
+/// The wire state of the runner's layer state `state`; the cleared slot for none.
+fn wire_state(state: Option<u32>) -> u64 {
+    state.map_or(CLEARED_SLOT, |state| u64::from(state) + CLIENT_STATE_OFFSET)
 }
 
 /// The wire sequence of the runner's layer sequence `sequence`; the cleared slot for none (the
@@ -314,42 +322,43 @@ fn holds_tag(tags: &[String], tag: &str) -> bool {
     tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
 }
 
-/// The weapon accuracy of the first-slot wire state `state` in the runner's tag state `tags`
+/// The tag bits of the named tags `tags`.
+fn named_tags(tags: &[String]) -> ScriptTags {
+    let held = |tag: &str| holds_tag(tags, tag);
+    ScriptTags {
+        wire: musket_load_flags(tags),
+        back: BACK_NAV_TAGS.iter().any(|tag| held(tag)),
+        crouch: held(CROUCH_TAG),
+        crouch_desired: held(CROUCH_DESIRED_TAG),
+        prone: held(PRONE_TAG),
+        prone_desired: held(PRONE_DESIRED_TAG),
+        mount: held(MOUNT_TAG),
+    }
+}
+
+/// The layers of the named plays `plays`: a start's run number is the time it started at.
+fn layers_of(plays: &[LayerPlay]) -> Vec<Layer> {
+    plays
+        .iter()
+        .map(|play| Layer {
+            layer: play.layer,
+            state: Some(u32::from(play.state)),
+            sequence: play.sequence,
+            time_s: 0.0,
+            run: (play.started_ms & u64::from(u32::MAX)) as u32,
+        })
+        .collect()
+}
+
+/// The weapon accuracy of the first-slot wire state `state` with the script's tags `tags`
 /// ([`RUN_ACCURACY`]); `None` for a state that keeps the last value.
-fn accuracy_of(state: u64, tags: &[String]) -> Option<f32> {
+const fn accuracy_of(state: u64, tags: ScriptTags) -> Option<f32> {
     match state {
         body_state::SPRINT => Some(RUN_ACCURACY),
-        body_state::NAV if BACK_NAV_TAGS.iter().any(|tag| holds_tag(tags, tag)) => {
-            Some(BACK_ACCURACY)
-        }
+        body_state::NAV if tags.back => Some(BACK_ACCURACY),
         body_state::NAV => Some(WALK_ACCURACY),
         body_state::IDLE | body_state::JUMP => Some(STILL_ACCURACY),
         _ => None,
-    }
-}
-
-/// How the body holds itself in the runner's tag state `tags`, for the players who see it: on a
-/// mount while the mount actions' tag is on ([`MOUNT_TAG`]), else the `Posture` group's tag.
-fn posture_of(tags: &[String]) -> AlcPosture {
-    if holds_tag(tags, MOUNT_TAG) {
-        AlcPosture::Riding
-    } else if holds_tag(tags, PRONE_TAG) {
-        AlcPosture::Prone
-    } else if holds_tag(tags, CROUCH_TAG) {
-        AlcPosture::Crouch
-    } else {
-        AlcPosture::Stand
-    }
-}
-
-/// The posture the runner's tag state `tags` asks the body for: its `DesiredPosture` tag.
-fn desired_posture_of(tags: &[String]) -> Posture {
-    if holds_tag(tags, PRONE_DESIRED_TAG) {
-        Posture::Prone
-    } else if holds_tag(tags, CROUCH_DESIRED_TAG) {
-        Posture::Crouch
-    } else {
-        Posture::Stand
     }
 }
 
@@ -477,10 +486,10 @@ impl SlayerTrack {
             own_upper: RemoteUpperClocks::after_spawn(),
             ..Self::default()
         };
-        let sent: [Option<LayerPlay>; CAGE_LAYERS] = std::array::from_fn(|layer| {
+        let sent: [Option<Layer>; CAGE_LAYERS] = std::array::from_fn(|layer| {
             layer_play(&cage.plays, layer)
                 .filter(|play| spawn_plays(play, layer))
-                .cloned()
+                .copied()
         });
         let body_s = match (layer_play(&cage.plays, BODY_LAYER), &sent[BODY_LAYER]) {
             (Some(_), None) => cage.body_s,
@@ -543,6 +552,7 @@ impl SlayerTrack {
             *layer = start;
         }
         self.cage = CageDrive {
+            tags: named_tags(motion.state.tags()),
             state: motion.state,
             plays: motion.plays,
             started,
@@ -611,13 +621,27 @@ impl SlayerTrack {
                 plays = taken;
             }
         }
-        self.took(&plays, counter, frame_s);
+        let tags = named_tags(self.cage.state.tags());
+        if self.took(&layers_of(&plays), tags, (counter, frame_s))
+            && let Some(play) = plays
+                .iter()
+                .find(|play| usize::from(play.layer) == BODY_LAYER)
+        {
+            self.cage.body_starts.push(BodyStart {
+                play: play.clone(),
+                counter,
+                frame_s,
+            });
+        }
         plays
     }
 
-    /// The runner played `plays` after record `counter` of `frame_s` seconds: a layer whose
-    /// fragment started there starts in that record, and the clocks go on by the frame.
-    fn took(&mut self, plays: &[LayerPlay], counter: u16, frame_s: f32) {
+    /// The runner played `plays` with its tags `tags` after record `counter` of `frame_s`
+    /// seconds: a layer whose sequence started there starts in that record, and the clocks go on
+    /// by the frame. Gives whether the full body started one.
+    fn took(&mut self, plays: &[Layer], tags: ScriptTags, (counter, frame_s): (u16, f32)) -> bool {
+        self.cage.tags = tags;
+        let mut body_started = false;
         self.newest_counter = counter;
         self.newest_frame_s = frame_s;
         let mut body_restarts_rest = false;
@@ -651,17 +675,12 @@ impl SlayerTrack {
                     }
                     (None, seconds) => seconds,
                 };
-                if let Some(play) = now.filter(|_| fresh) {
-                    self.cage.body_starts.push(BodyStart {
-                        play: play.clone(),
-                        counter,
-                        frame_s,
-                    });
-                }
+                body_started = fresh;
             }
         }
         self.upper_seconds.advance(frame_s);
         self.cage.plays = plays.to_vec();
+        body_started
     }
 
     /// The player took the hit `damage`: the script runner's damage tests read it in the next
@@ -737,7 +756,7 @@ impl SlayerTrack {
     /// The layers the script runner played after the newest record, for the tests that read
     /// their sequences.
     #[cfg(test)]
-    pub(super) fn cage_plays(&self) -> &[LayerPlay] {
+    pub(super) fn cage_plays(&self) -> &[Layer] {
         &self.cage.plays
     }
 
@@ -815,7 +834,7 @@ impl SlayerTrack {
                 changed = true;
             }
         }
-        self.cage.sent = std::array::from_fn(|layer| layer_play(plays, layer).cloned());
+        self.cage.sent = std::array::from_fn(|layer| layer_play(plays, layer).copied());
         let [second, third, fourth] = slots;
         let upper = changed.then_some(UpperSlots {
             second,
@@ -881,11 +900,11 @@ impl SlayerTrack {
             after_state: self.upper_after_state,
         });
         let upper_times = self.own_upper.times(self.own_upper_seconds());
-        let flags = musket_load_flags(self.cage.state.tags());
+        let flags = self.next_flags(self.cage.tags.wire);
         self.due = SlayerDue {
             state,
             time,
-            slots: with_flags(slots, self.next_flags(flags)),
+            slots: with_flags(slots, flags),
             upper_times,
         };
     }
@@ -956,7 +975,7 @@ impl SlayerTrack {
         // 25.0 or 75.0 in the blunderbuss abilities, `13=08`, whose actions set
         // `MovementBonus` 25 and 75; ledger `Amrine_Excavation` remote 55 at 230,463 ms).
         if let Some(accuracy) = played
-            .and_then(|played| accuracy_of(played, self.cage.state.tags()))
+            .and_then(|played| accuracy_of(played, self.cage.tags))
             .or(self.cage.state.weapon_accuracy().movement)
         {
             self.accuracy = accuracy;
@@ -1041,19 +1060,19 @@ impl SlayerTrack {
     }
 
     /// How its body holds itself now, for the players who see this one, by the runner's tags
-    /// ([`posture_of`]). A gather crouches by its `SetCrouch` marker, which sets `Crouch`
+    /// ([`ScriptTags::posture`]). A gather crouches by its `SetCrouch` marker, which sets `Crouch`
     /// (`playeractions_gather.actionlist`; Observed, 2026-11-19 study: child 43's crouch bit `40`
     /// set 32 ms after the start of 2,664 of the 3,095 gathers by hand `13=09 15=3832`, 872 of
     /// 967 `3812` and 516 of 573 `3811`, none of the others).
-    pub(super) fn remote_posture(&self) -> AlcPosture {
-        posture_of(self.cage.state.tags())
+    pub(super) const fn remote_posture(&self) -> AlcPosture {
+        self.cage.tags.posture()
     }
 
-    /// The posture the player's lists ask the body for ([`desired_posture_of`]): the
+    /// The posture the player's lists ask the body for ([`ScriptTags::desired_posture`]): the
     /// `ToggleCrouch` and `ToggleProne` that the record started, with their gates (no change
     /// with the inventory open, in an attack, a gather, a block or on a mount).
-    pub(super) fn desired_posture(&self) -> Posture {
-        desired_posture_of(self.cage.state.tags())
+    pub(super) const fn desired_posture(&self) -> Posture {
+        self.cage.tags.desired_posture()
     }
 
     /// The upper slots of this tick's own state, for the players who see this one: retail's
@@ -1118,27 +1137,27 @@ mod tests {
     /// The first test record.
     const FIRST: u16 = 100;
     /// Runner states and sequences of the test plays (made up, counted from 0).
-    const STAND: u8 = 30;
+    const STAND: u32 = 30;
     const STAND_SEQUENCE: u32 = 1080;
     const OTHER_RUN_SEQUENCE: u32 = 3050;
-    const RUN: u8 = 25;
+    const RUN: u32 = 25;
     const RUN_SEQUENCE: u32 = 3049;
-    const DRAW: u8 = 43;
+    const DRAW: u32 = 43;
     const DRAW_SEQUENCE: u32 = 2842;
-    const UPPER_REST: u8 = 44;
-    const AIM: u8 = 45;
+    const UPPER_REST: u32 = 44;
+    const AIM: u32 = 45;
     const AIM_SEQUENCE: u32 = 448;
     /// A body state with no upper layer (the runner's swim).
-    const SWIM: u8 = 5;
+    const SWIM: u32 = 5;
     const SWIM_SEQUENCE: u32 = 1201;
 
-    fn play(layer: u8, state: u8, sequence: Option<u32>, started_ms: u64) -> LayerPlay {
-        LayerPlay {
+    fn play(layer: u8, state: u32, sequence: Option<u32>, run: u32) -> Layer {
+        Layer {
             layer,
-            state,
+            state: Some(state),
             sequence,
-            fragment: String::new(),
-            started_ms,
+            time_s: 0.0,
+            run,
         }
     }
 
@@ -1150,8 +1169,8 @@ mod tests {
     }
 
     /// Record `counter` played `plays`; the own state `counter` goes out.
-    fn tick(track: &mut SlayerTrack, plays: &[LayerPlay], counter: u16) -> SlayerDue {
-        track.took(plays, counter, FRAME_S);
+    fn tick(track: &mut SlayerTrack, plays: &[Layer], counter: u16) -> SlayerDue {
+        track.took(plays, ScriptTags::default(), (counter, FRAME_S));
         track.advance(counter, NOW_MS + u64::from(counter - FIRST) * FRAME_MS);
         track.take_due()
     }
@@ -1226,7 +1245,7 @@ mod tests {
         let start = tick(&mut track, &stand, FIRST).state.expect("the start");
         assert_eq!(start.state, None, "the stand of the spawn's state");
         assert_eq!(start.started, Some(FIRST));
-        let run = [play(0, RUN, Some(RUN_SEQUENCE), FRAME_MS)];
+        let run = [play(0, RUN, Some(RUN_SEQUENCE), 1)];
         let moved = tick(&mut track, &run, FIRST + 1).state.expect("the run");
         assert_eq!(moved.state, Some(u64::from(RUN) + CLIENT_STATE_OFFSET));
     }
@@ -1250,7 +1269,7 @@ mod tests {
                 second: None,
             }
         );
-        let again = [play(0, RUN, Some(RUN_SEQUENCE), 3 * FRAME_MS)];
+        let again = [play(0, RUN, Some(RUN_SEQUENCE), 3)];
         let restart = tick(&mut track, &again, FIRST + 3).state.expect("again");
         assert_eq!(restart.started, Some(FIRST + 3));
         assert_eq!(restart.state, None, "the same state");
@@ -1273,11 +1292,11 @@ mod tests {
     fn the_own_upper_times_count_from_their_start_record_as_the_first_slot_s() {
         let mut track = spawned();
         let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
-        let draw = [stand.clone(), play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
+        let draw = [stand, play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
         let aimed = [
-            stand.clone(),
+            stand,
             play(1, DRAW, Some(DRAW_SEQUENCE), 0),
-            play(2, AIM, Some(AIM_SEQUENCE), FRAME_MS),
+            play(2, AIM, Some(AIM_SEQUENCE), 1),
         ];
         let _ = tick(&mut track, &draw, FIRST);
         assert_eq!(track.own_upper_seconds(), [Some(FRAME_S), None, None]);
@@ -1296,7 +1315,7 @@ mod tests {
     fn an_upper_layer_starts_rests_and_clears_from_the_runner() {
         let mut track = spawned();
         let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
-        let draw = [stand.clone(), play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
+        let draw = [stand, play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
         let started = tick(&mut track, &draw, FIRST).slots.expect("the draw");
         assert_eq!(
             started.second.state,
@@ -1310,7 +1329,7 @@ mod tests {
         assert_eq!(track.remote_upper().map(|upper| upper.slots), Some(started));
         assert!(track.remote_upper_seconds()[0].is_some());
         // The rest of the upper layer: retail's `16=2d 18=00`.
-        let rest = [stand.clone(), play(1, UPPER_REST, None, 2 * FRAME_MS)];
+        let rest = [stand, play(1, UPPER_REST, None, 2)];
         let _ = tick(&mut track, &draw, FIRST + 1);
         let ended = tick(&mut track, &rest, FIRST + 2).slots.expect("the rest");
         assert_eq!(
@@ -1319,7 +1338,7 @@ mod tests {
         );
         assert_eq!(ended.second.started, Some(FIRST + 2));
         assert_eq!(ended.second.sequence, Some(CLEARED_SLOT));
-        let rest_later = [stand.clone(), play(1, UPPER_REST, None, 3 * FRAME_MS)];
+        let rest_later = [stand, play(1, UPPER_REST, None, 3)];
         let _ = tick(&mut track, &rest_later, FIRST + 3);
         assert_eq!(
             tick(&mut track, &rest_later, FIRST + 4).slots,
@@ -1328,9 +1347,9 @@ mod tests {
         );
         assert_eq!(track.remote_upper_seconds()[0], None, "its time ended");
         let aim = [
-            stand.clone(),
-            play(1, UPPER_REST, None, 5 * FRAME_MS),
-            play(2, AIM, Some(AIM_SEQUENCE), 5 * FRAME_MS),
+            stand,
+            play(1, UPPER_REST, None, 5),
+            play(2, AIM, Some(AIM_SEQUENCE), 5),
         ];
         let aimed = tick(&mut track, &aim, FIRST + 5).slots.expect("the aim");
         assert_eq!(
@@ -1357,18 +1376,15 @@ mod tests {
     #[test]
     fn an_attack_starts_the_upper_rest_again_and_a_run_does_not() {
         /// `Attack_Heavy_Charged_1H_Melee_Axe`, in the runner's numbers.
-        const ATTACK: u8 = 9;
+        const ATTACK: u32 = 9;
         const ATTACK_SEQUENCE: u32 = 580;
-        assert_eq!(wire_state(ATTACK), body_state::ATTACK);
+        assert_eq!(wire_state(Some(ATTACK)), body_state::ATTACK);
         let mut track = spawned();
-        let rest_at = |ms: u64| play(1, UPPER_REST, None, ms);
+        let rest_at = |run: u32| play(1, UPPER_REST, None, run);
         let stand = [play(0, STAND, Some(STAND_SEQUENCE), 0), rest_at(0)];
         let _ = tick(&mut track, &stand, FIRST);
         let _ = tick(&mut track, &stand, FIRST + 1);
-        let attack = [
-            play(0, ATTACK, Some(ATTACK_SEQUENCE), 2 * FRAME_MS),
-            rest_at(2 * FRAME_MS),
-        ];
+        let attack = [play(0, ATTACK, Some(ATTACK_SEQUENCE), 2), rest_at(2)];
         let restarted = tick(&mut track, &attack, FIRST + 2)
             .slots
             .expect("the rest starts again");
@@ -1386,10 +1402,7 @@ mod tests {
             None,
             "the attack that goes on starts nothing"
         );
-        let run = [
-            play(0, RUN, Some(RUN_SEQUENCE), 5 * FRAME_MS),
-            rest_at(5 * FRAME_MS),
-        ];
+        let run = [play(0, RUN, Some(RUN_SEQUENCE), 5), rest_at(5)];
         assert_eq!(
             tick(&mut track, &run, FIRST + 5).slots,
             None,
@@ -1401,14 +1414,14 @@ mod tests {
     fn the_rest_starts_again_after_a_cleared_upper_slot() {
         let mut track = spawned();
         let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
-        let rest = [stand.clone(), play(1, UPPER_REST, None, 0)];
+        let rest = [stand, play(1, UPPER_REST, None, 0)];
         let _ = tick(&mut track, &rest, FIRST);
         assert_eq!(
             tick(&mut track, &rest, FIRST + 1).slots,
             None,
             "the spawn's rest"
         );
-        let swim = [play(0, SWIM, Some(SWIM_SEQUENCE), 2 * FRAME_MS)];
+        let swim = [play(0, SWIM, Some(SWIM_SEQUENCE), 2)];
         let cleared = tick(&mut track, &swim, FIRST + 2)
             .slots
             .expect("the cleared slot");
@@ -1426,7 +1439,7 @@ mod tests {
             None,
             "the slot stays cleared"
         );
-        let back = [stand.clone(), play(1, UPPER_REST, None, 5 * FRAME_MS)];
+        let back = [stand, play(1, UPPER_REST, None, 5)];
         let rested = tick(&mut track, &back, FIRST + 5)
             .slots
             .expect("the rest again");
@@ -1438,7 +1451,7 @@ mod tests {
                 sequence: Some(CLEARED_SLOT),
             }
         );
-        let rest_later = [stand, play(1, UPPER_REST, None, 6 * FRAME_MS)];
+        let rest_later = [stand, play(1, UPPER_REST, None, 6)];
         let _ = tick(&mut track, &rest_later, FIRST + 6);
         assert_eq!(
             tick(&mut track, &rest_later, FIRST + 7).slots,
@@ -1536,7 +1549,7 @@ mod tests {
         /// More records than any floor bit window holds.
         const MAX_RECORDS: u16 = 30;
         let mut track = spawned();
-        let jump_state = u8::try_from(body_state::JUMP - CLIENT_STATE_OFFSET).expect("state");
+        let jump_state = u32::try_from(body_state::JUMP - CLIENT_STATE_OFFSET).expect("state");
         let jump = [play(0, jump_state, Some(RUN_SEQUENCE), 0)];
         let _ = tick(&mut track, &jump, FIRST);
         assert!(track.jump_holds_floor());
@@ -1556,37 +1569,26 @@ mod tests {
 
     #[test]
     fn the_posture_and_the_accuracy_come_from_the_runner_s_tags_and_state() {
-        let tags = tag_names;
-        assert_eq!(posture_of(&tags(&["Stand"])), AlcPosture::Stand);
-        assert_eq!(posture_of(&tags(&["Crouch"])), AlcPosture::Crouch);
-        assert_eq!(posture_of(&tags(&["prone"])), AlcPosture::Prone);
-        assert_eq!(posture_of(&tags(&["Stand", "Mount"])), AlcPosture::Riding);
+        let tags = |names: &[&str]| named_tags(&tag_names(names));
+        assert_eq!(tags(&["Stand"]).posture(), AlcPosture::Stand);
+        assert_eq!(tags(&["Crouch"]).posture(), AlcPosture::Crouch);
+        assert_eq!(tags(&["prone"]).posture(), AlcPosture::Prone);
+        assert_eq!(tags(&["Stand", "Mount"]).posture(), AlcPosture::Riding);
+        assert_eq!(tags(&["Stand_Desired"]).desired_posture(), Posture::Stand);
+        assert_eq!(tags(&["crouch_desired"]).desired_posture(), Posture::Crouch);
+        assert_eq!(tags(&["Prone_Desired"]).desired_posture(), Posture::Prone);
+        let none = ScriptTags::default();
+        assert_eq!(accuracy_of(body_state::SPRINT, none), Some(RUN_ACCURACY));
         assert_eq!(
-            desired_posture_of(&tags(&["Stand_Desired"])),
-            Posture::Stand
-        );
-        assert_eq!(
-            desired_posture_of(&tags(&["crouch_desired"])),
-            Posture::Crouch
-        );
-        assert_eq!(
-            desired_posture_of(&tags(&["Prone_Desired"])),
-            Posture::Prone
-        );
-        assert_eq!(
-            accuracy_of(body_state::SPRINT, &tags(&["ForwardNav"])),
-            Some(RUN_ACCURACY)
-        );
-        assert_eq!(
-            accuracy_of(body_state::NAV, &tags(&["BackNav", "Run"])),
+            accuracy_of(body_state::NAV, tags(&["BackNav", "Run"])),
             Some(BACK_ACCURACY)
         );
         assert_eq!(
-            accuracy_of(body_state::NAV, &tags(&["LeftNav"])),
+            accuracy_of(body_state::NAV, tags(&["LeftNav"])),
             Some(WALK_ACCURACY)
         );
-        assert_eq!(accuracy_of(body_state::IDLE, &[]), Some(STILL_ACCURACY));
-        assert_eq!(accuracy_of(body_state::DODGE, &[]), None);
+        assert_eq!(accuracy_of(body_state::IDLE, none), Some(STILL_ACCURACY));
+        assert_eq!(accuracy_of(body_state::DODGE, none), None);
     }
 
     #[test]
@@ -1649,7 +1651,7 @@ mod tests {
         }
         track.pulled();
         let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
-        let body = layer_play(&plays, BODY_LAYER).expect("the body layer");
+        let body = plays.first().expect("the body layer");
         assert_eq!(body.fragment, PULLED_FRAGMENT, "{plays:?}");
         track.advance(FIRST + 2, NOW_MS);
         let state = track.take_due().state.expect("the reaction");
@@ -1717,7 +1719,7 @@ mod tests {
             ..standing_frame(&standing)
         };
         let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
-        let body = layer_play(&plays, BODY_LAYER).expect("the body layer");
+        let body = plays.first().expect("the body layer");
         assert_eq!(body.fragment, WAVE, "{plays:?}");
         track.advance(FIRST + 2, NOW_MS);
         let state = track.take_due().state.expect("the emote");

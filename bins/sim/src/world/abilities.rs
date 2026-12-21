@@ -2223,7 +2223,7 @@ mod tests {
     use nw_formats::mannequin::{AbilityUse, Condition, CooldownActivity, CooldownStart};
 
     use super::*;
-    use crate::combat::test_support::TEST_SWORD_DAMAGE;
+    use crate::combat::test_support::{TEST_SWORD_DAMAGE, fragment_of};
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
 
@@ -7842,7 +7842,7 @@ mod tests {
                 const RUN_RECORDS: usize = 30;
                 /// The records after the jump key in which the jump must play.
                 const JUMP_RECORDS: usize = 3;
-                const JUMP_STATE: u8 = 13;
+                const JUMP_STATE: Option<u32> = Some(13);
                 const JUMP_ACTIONS: [&str; 2] = ["Jump", "Jump_Diagonal"];
                 let ways: [(&[ClientKey], [f32; 2]); 3] = [
                     (&[ClientKey::Forward], [0.0, 1.0]),
@@ -7873,7 +7873,9 @@ mod tests {
                                 .cage_plays()
                                 .iter()
                                 .find(|play| play.layer == 0)
-                                .map(|play| (play.state, play.sequence, play.fragment.clone()));
+                                .map(|play| {
+                                    (play.state, play.sequence, fragment_of(play.sequence))
+                                });
                             let jumping = JUMP_ACTIONS.iter().any(|action| driven.runs(action));
                             jumped |= jumping
                                 && base.as_ref().is_some_and(|(state, sequence, _)| {
@@ -7974,8 +7976,8 @@ mod tests {
                 /// this world counted 4 and the live server held 3). On the `Land_SprintV2` row:
                 /// 5 here, retail's 4 live.
                 const LAND_RECORDS: usize = 5;
-                const LAND_STATE: u8 = 11;
-                const SPRINT_STATE: u8 = 25;
+                const LAND_STATE: Option<u32> = Some(11);
+                const SPRINT_STATE: Option<u32> = Some(25);
                 /// `Land_SprintV2_1H_Melee_ForwardNav` (`combat/player-slayer.json`).
                 const JUMP_LANDING: u32 = 4068;
                 for device in [InputDevice::Keys, InputDevice::Pad] {
@@ -8075,7 +8077,7 @@ mod tests {
                 /// The records from the jump key to the client's `AllowLand`, 500 ms, and one
                 /// for the test world's frame time.
                 const LAND_BY_RECORDS: usize = 16;
-                const LAND_STATE: u8 = 11;
+                const LAND_STATE: Option<u32> = Some(11);
                 /// The records after the landing in which the body must run on.
                 const RUN_ON_RECORDS: usize = 5;
                 /// The least the body goes in them, m: a run on (5.5 m/s gives 0.9 m), not a
@@ -8248,13 +8250,13 @@ mod tests {
                 }
 
                 /// The layer-0 state the player's body plays.
-                fn body_state(&self) -> Option<u8> {
+                fn body_state(&self) -> Option<u32> {
                     self.player()
                         .slayer
                         .cage_plays()
                         .iter()
                         .find(|play| play.layer == 0)
-                        .map(|play| play.state)
+                        .and_then(|play| play.state)
                 }
             }
 
@@ -8267,8 +8269,8 @@ mod tests {
             /// 1614) while the body stood still on the railing.
             #[test]
             fn the_live_rail_jump_lands_when_the_client_landed_and_never_jumps_again() {
-                const JUMP_STATE: u8 = 13;
-                const LAND_STATE: u8 = 11;
+                const JUMP_STATE: Option<u32> = Some(13);
+                const LAND_STATE: Option<u32> = Some(11);
                 const LANDING: &str = "Land_Sprint_Diagonal";
                 let (ground, _) = nw_sim_core::test_support::installed_player_ground(
                     nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
@@ -8323,11 +8325,11 @@ mod tests {
                         continue;
                     }
                     match landed {
-                        None if state == Some(LAND_STATE) => {
+                        None if state == LAND_STATE => {
                             assert!(driven.runs(LANDING), "{number}: {seen:?}");
                             landed = Some(number);
                         }
-                        Some(_) => assert_ne!(state, Some(JUMP_STATE), "{number}: {seen:?}"),
+                        Some(_) => assert_ne!(state, JUMP_STATE, "{number}: {seen:?}"),
                         None => {}
                     }
                 }
@@ -9904,7 +9906,7 @@ mod tests {
                                         let row = play
                                             .sequence
                                             .filter(|_| play.layer == 0)
-                                            .map(|sequence| (play.fragment.clone(), sequence));
+                                            .map(|sequence| (fragment_of(play.sequence), sequence));
                                         if let Some(row) = row.filter(|row| !played.contains(row)) {
                                             played.push(row);
                                         }
@@ -9984,7 +9986,7 @@ mod tests {
                             let mut sheathes: Vec<u32> = Vec::new();
                             for _ in 0..RECORDS {
                                 for play in driven.player().slayer.cage_plays() {
-                                    if play.fragment == SHEATHE_FRAGMENT
+                                    if fragment_of(play.sequence) == SHEATHE_FRAGMENT
                                         && let Some(sequence) = play.sequence
                                         && !sheathes.contains(&sequence)
                                     {
@@ -10050,7 +10052,7 @@ mod tests {
                             .slayer
                             .cage_plays()
                             .iter()
-                            .any(|play| play.fragment == SHEATHE_FRAGMENT)
+                            .any(|play| fragment_of(play.sequence) == SHEATHE_FRAGMENT)
                         {
                             records += 1;
                         }
@@ -10158,7 +10160,9 @@ mod tests {
                                     .slayer
                                     .cage_plays()
                                     .iter()
-                                    .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                    .filter(|play| {
+                                        fragment_of(play.sequence).starts_with(BLOCK_FRAGMENT)
+                                    })
                                     .filter_map(|play| play.sequence),
                             );
                         }
@@ -10266,7 +10270,9 @@ mod tests {
                                 .slayer
                                 .cage_plays()
                                 .iter()
-                                .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                .filter(|play| {
+                                    fragment_of(play.sequence).starts_with(BLOCK_FRAGMENT)
+                                })
                                 .filter_map(|play| play.sequence),
                         );
                     }
@@ -10637,7 +10643,7 @@ mod tests {
                         .cage_plays()
                         .iter()
                         .find(|play| play.layer == BODY_LAYER)
-                        .map(|play| play.fragment.clone())
+                        .map(|play| fragment_of(play.sequence))
                 };
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     for (key, stick) in WAYS {
@@ -10765,7 +10771,7 @@ mod tests {
             fn a_bow_aim_let_go_while_moving_sprints_again_soon_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
                 /// `Sprint` and `Sprint_Start`: the sprint states, counted from 0.
-                const SPRINT_STATE: u8 = 25;
+                const SPRINT_STATE: Option<u32> = Some(25);
                 /// Long enough for the sprint mode, then the aim.
                 const SPRINT_RECORDS: usize = 60;
                 const AIM_RECORDS: usize = 30;
@@ -10826,7 +10832,7 @@ mod tests {
             #[test]
             fn an_aimed_jump_plays_the_strafe_jump_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
-                const JUMP_STATE: u8 = 13;
+                const JUMP_STATE: Option<u32> = Some(13);
                 const AIM_RECORDS: usize = 20;
                 const WATCH_RECORDS: usize = 6;
                 /// The weapon, its strafe jump and its jump, forward.
@@ -10887,8 +10893,8 @@ mod tests {
              {
                 const BODY_LAYER: u8 = 0;
                 const UPPER_LAYER: u8 = 1;
-                const JUMP_STATE: u8 = 13;
-                const RELOAD_STATE: u8 = 38;
+                const JUMP_STATE: Option<u32> = Some(13);
+                const RELOAD_STATE: Option<u32> = Some(38);
                 const AIM_RECORDS: usize = 30;
                 const SHOT_HOLD_RECORDS: usize = 2;
                 const WATCH_RECORDS: usize = 40;
@@ -10953,8 +10959,8 @@ mod tests {
              {
                 const BODY_LAYER: u8 = 0;
                 const UPPER_LAYER: u8 = 1;
-                const SPRINT_START_STATE: u8 = 25;
-                const READY_STATE: u8 = 35;
+                const SPRINT_START_STATE: Option<u32> = Some(25);
+                const READY_STATE: Option<u32> = Some(35);
                 /// `Sprint_Start_2H_Ranged`.
                 const RANGED_SPRINT_START: u32 = 1854;
                 /// Past the sheathe's end.
@@ -11015,7 +11021,7 @@ mod tests {
             #[test]
             fn an_aimed_walk_stops_into_the_aimed_idle_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
-                const IDLE_STATE: u8 = 30;
+                const IDLE_STATE: Option<u32> = Some(30);
                 const AIM_RECORDS: usize = 40;
                 const STOP_WATCH_RECORDS: usize = 3;
                 /// The weapon and its aimed idle.
@@ -11075,8 +11081,8 @@ mod tests {
             fn a_bow_hip_shot_walks_at_the_hip_shot_speed_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
                 const UPPER_LAYER: u8 = 1;
-                const SHOT_STATE: u8 = 32;
-                const STOP_STATE: u8 = 26;
+                const SHOT_STATE: Option<u32> = Some(32);
+                const STOP_STATE: Option<u32> = Some(26);
                 /// `Nav_Stop_Bow_Stand_Run`.
                 const RUN_STOP: u32 = 1267;
                 /// The `Nav` row `Bow_Hipfire_Movespeed`, m/s.
@@ -11182,7 +11188,7 @@ mod tests {
             #[test]
             fn a_bow_hip_shot_in_a_sprint_start_keeps_the_run_stop_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
-                const STOP_STATE: u8 = 26;
+                const STOP_STATE: Option<u32> = Some(26);
                 /// `Nav_Stop_Bow_Stand_Run`.
                 const RUN_STOP: u32 = 1267;
                 /// The live sprint start before the shot (records 4575 to 4582).
@@ -11267,9 +11273,9 @@ mod tests {
              {
                 const BODY_LAYER: u8 = 0;
                 const UPPER_LAYER: u8 = 1;
-                const ROLL_STATE: u8 = 6;
-                const STOP_STATE: u8 = 26;
-                const RELOAD_STATE: u8 = 38;
+                const ROLL_STATE: Option<u32> = Some(6);
+                const STOP_STATE: Option<u32> = Some(26);
+                const RELOAD_STATE: Option<u32> = Some(38);
                 /// `Nav_Stop_2H_Ranged_Stand_Sprint`.
                 const SPRINT_STOP: u32 = 1466;
                 const RUN_RECORDS: usize = 30;
@@ -11290,7 +11296,7 @@ mod tests {
                         .find(|play| play.layer == layer)
                         .map(|play| (play.state, play.sequence))
                 };
-                let in_state = |driven: &Driven, layer: u8, wanted: u8| {
+                let in_state = |driven: &Driven, layer: u8, wanted: Option<u32>| {
                     layer_state(driven, layer).is_some_and(|(state, _)| state == wanted)
                 };
                 for device in [InputDevice::Keys, InputDevice::Pad] {
@@ -11377,8 +11383,8 @@ mod tests {
             #[test]
             fn an_aimed_jump_lands_with_the_strafe_landing_with_keyboard_and_controller() {
                 const BODY_LAYER: u8 = 0;
-                const LAND_STATE: u8 = 11;
-                const STRAFE_STATE: u8 = 26;
+                const LAND_STATE: Option<u32> = Some(11);
+                const STRAFE_STATE: Option<u32> = Some(26);
                 const AIM_RECORDS: usize = 20;
                 const WATCH_RECORDS: usize = 40;
                 /// The retail holds of `Land_Strafe`, records.
@@ -11468,10 +11474,10 @@ mod tests {
                 const BODY_LAYER: u8 = 0;
                 const UPPER_LAYER: u8 = 1;
                 const AIM_LAYER: u8 = 2;
-                const ROLL_STATE: u8 = 6;
-                const STRAFE_STATE: u8 = 26;
-                const AIM_UPPER_STATE: u8 = 35;
-                const AIM_LAYER_STATE: u8 = 45;
+                const ROLL_STATE: Option<u32> = Some(6);
+                const STRAFE_STATE: Option<u32> = Some(26);
+                const AIM_UPPER_STATE: Option<u32> = Some(35);
+                const AIM_LAYER_STATE: Option<u32> = Some(45);
                 const ROLL_RECORDS: usize = 7;
                 /// Retail's speeds from the first strafe record on, m/s.
                 const RETAIL_WALK_MPS: [f32; 4] = [0.0, 0.4, 0.8, 1.2];
@@ -11631,8 +11637,10 @@ mod tests {
                         .slayer
                         .cage_plays()
                         .iter()
-                        .find(|play| play.layer == UPPER_LAYER && play.fragment == HIP_SHOT)
-                        .map(|play| play.started_ms)
+                        .find(|play| {
+                            play.layer == UPPER_LAYER && fragment_of(play.sequence) == HIP_SHOT
+                        })
+                        .map(|play| play.run)
                 };
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
@@ -12003,7 +12011,7 @@ mod tests {
             fn a_held_staff_key_rests_a_record_after_each_heavy_cast_and_casts_no_light() {
                 const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
                 const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
-                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                const CHARGE: &str = "Attack_Start_Charge_UpperBody";
                 /// The upper layer.
                 const UPPER: u8 = 1;
                 /// Two heavy casts and their charges.
@@ -12030,7 +12038,7 @@ mod tests {
                                 .cage_plays()
                                 .iter()
                                 .find(|play| play.layer == UPPER)
-                                .map(|play| play.fragment.clone())
+                                .map(|play| fragment_of(play.sequence))
                                 .unwrap_or_default();
                             upper.push(play);
                         }
@@ -12081,7 +12089,7 @@ mod tests {
             fn a_staff_press_in_a_cast_window_starts_the_next_cast_with_its_instant_clip() {
                 const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
                 const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
-                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                const CHARGE: &str = "Attack_Start_Charge_UpperBody";
                 /// The upper layer.
                 const UPPER: u8 = 1;
                 /// The records from a cast's start to the press: inside its buffer window.
@@ -12105,7 +12113,7 @@ mod tests {
                             tap_records(device)
                         };
                         driven.press(CLICK, Some(first_hold));
-                        let mut last: Option<(String, u64)> = None;
+                        let mut last: Option<(String, u32)> = None;
                         let mut starts: Vec<(usize, String)> = Vec::new();
                         let mut pressed_for = None;
                         for record in 0..RUN_RECORDS {
@@ -12116,7 +12124,7 @@ mod tests {
                                 .cage_plays()
                                 .iter()
                                 .find(|play| play.layer == UPPER)
-                                .map(|play| (play.fragment.clone(), play.started_ms))
+                                .map(|play| (fragment_of(play.sequence), play.run))
                                 .unwrap_or_default();
                             if !play.0.is_empty() && last.as_ref() != Some(&play) {
                                 starts.push((record, play.0.clone()));
@@ -12235,7 +12243,7 @@ mod tests {
                                 .cage_plays()
                                 .iter()
                                 .find(|play| play.layer == UPPER)
-                                .map(|play| play.fragment.clone())
+                                .map(|play| fragment_of(play.sequence))
                                 .unwrap_or_default();
                             if heavy.is_none() && play == HEAVY {
                                 heavy = Some(at);
@@ -12636,7 +12644,7 @@ mod tests {
                 /// The layers compared: the body, the upper body and the aim layer.
                 const COMPARED_LAYERS: usize = 3;
                 /// The upper layer's rest state.
-                const UPPER_REST_STATE: u8 = 44;
+                const UPPER_REST_STATE: u32 = 44;
                 /// The trace's number for no state or no sequence.
                 const NONE_NUMBER: i64 = -1;
                 /// The records at rest in a row that end a stretch and start the next one.
@@ -12703,7 +12711,7 @@ mod tests {
 
                 /// A layer's play: its state and its sequence (`None` for the upper layer at
                 /// rest); `None` for a layer that plays nothing.
-                type Play = Option<(u8, Option<u32>)>;
+                type Play = Option<(u32, Option<u32>)>;
 
                 /// The retail client's own state after one record.
                 #[derive(Debug, Clone, Copy)]
@@ -12909,7 +12917,7 @@ mod tests {
                         };
                         *play = (state != NONE_NUMBER).then(|| {
                             (
-                                u8::try_from(state).expect("a state"),
+                                u32::try_from(state).expect("a state"),
                                 (sequence != NONE_NUMBER)
                                     .then(|| u32::try_from(sequence).expect("a sequence")),
                             )
@@ -13134,7 +13142,7 @@ mod tests {
                             plays
                                 .iter()
                                 .find(|play| usize::from(play.layer) == layer)
-                                .map(|play| (play.state, play.sequence))
+                                .and_then(|play| Some((play.state?, play.sequence)))
                         })
                     }
 

@@ -86,11 +86,16 @@ pub(super) struct ScriptTags {
     pub(super) wire: u64,
     /// It moves back.
     pub(super) back: bool,
-    crouch: bool,
-    crouch_desired: bool,
-    prone: bool,
-    prone_desired: bool,
-    mount: bool,
+    /// Its body crouches.
+    pub(super) crouch: bool,
+    /// Its body is asked to crouch.
+    pub(super) crouch_desired: bool,
+    /// Its body lies prone.
+    pub(super) prone: bool,
+    /// Its body is asked to lie prone.
+    pub(super) prone_desired: bool,
+    /// It rides.
+    pub(super) mount: bool,
 }
 
 impl ScriptTags {
@@ -149,8 +154,6 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
-    /// Its tags after the newest record.
-    pub(super) tags: ScriptTags,
     /// The hits in a row its abilities count, by the CRC-32 of the ability's id.
     pub(super) hits_in_a_row: BTreeMap<u32, u8>,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
@@ -209,6 +212,8 @@ pub(super) struct RecordFacts<'a> {
 pub(super) struct RecordRun {
     /// What each layer plays.
     pub(super) layers: Vec<Layer>,
+    /// Its tags.
+    pub(super) tags: ScriptTags,
     /// How the script moves and turns the body.
     pub(super) motion: ScriptMotion,
     /// What it asks of the world: its hits, shots, casts and uses, in order.
@@ -384,7 +389,7 @@ pub(super) fn run_record(
         facts.record,
         facts.frame_s,
         RunnerFacts {
-            control: control_byte(player.status_effects.control(rules)),
+            control: control_byte(player.status_effects.script_control(rules)),
             body,
             gear: &gear,
             state,
@@ -416,7 +421,6 @@ pub(super) fn run_record(
         ignores,
         shape: _,
     } = step;
-    player.script.tags = tags;
     player.gather_impacts.note(gather_impact, now_ms);
     player.abilities.set_markers(markers);
     let events = player.script.note_immunity(events);
@@ -451,6 +455,7 @@ pub(super) fn run_record(
         });
     Ok(RecordRun {
         layers,
+        tags,
         motion,
         events,
         hand_move,

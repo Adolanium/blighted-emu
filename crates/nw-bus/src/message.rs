@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
-use nw_sim_core::cage_runner::{LayerPlay, RunnerState};
+use nw_sim_core::cage_runner::RunnerState;
+use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -616,7 +617,7 @@ pub struct RunnerMotion {
     /// The runner's own state.
     pub state: RunnerState,
     /// The layers it played after the newest record.
-    pub plays: Vec<LayerPlay>,
+    pub plays: Vec<Layer>,
     /// The record counter in which each layer's fragment started, first layer first.
     pub started: Vec<u16>,
     /// Seconds into the first slot's sequence; `None` before the runner played one.
