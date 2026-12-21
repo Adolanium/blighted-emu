@@ -24,6 +24,8 @@ Each crate states its licence in its `Cargo.toml`. `cargo deny check` enforces t
 
 ## Requirements
 
+To play, you only need the launcher. Follow [docs/launcher.md](docs/launcher.md). The list below is for people who run a server or change the code.
+
 - Rust (the version in `rust-toolchain.toml` is installed automatically by rustup)
 - Docker with Compose v2
 - Node.js (`just test-web` uses its built-in test runner; no npm packages)
@@ -124,7 +126,7 @@ To stop a server, press Ctrl-C or send it SIGTERM. A sim saves its players befor
 
 ### Play
 
-Players use the launcher (see "Login server and launcher" and [docs/launcher.md](docs/launcher.md)). It starts the patched game executable (see [docs/client-patch.md](docs/client-patch.md)).
+Players use the launcher, which they build from this source code: [docs/launcher.md](docs/launcher.md) has each step for Windows and Linux. It starts the patched game executable (see [docs/client-patch.md](docs/client-patch.md)).
 
 ## Commands
 
