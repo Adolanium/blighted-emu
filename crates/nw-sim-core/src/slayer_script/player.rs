@@ -288,6 +288,39 @@ const COMPONENT_PAPERDOLL: i64 = 0x8;
 const COMPONENT_TRAVERSAL: i64 = 0x40;
 /// - the `CharacterComponent` (`FUN_141798d90`).
 const COMPONENT_CHARACTER: i64 = 0x48;
+/// - the `BuilderComponent` (`FUN_1406c1220`; type id getter `FUN_1428455c0`).
+const COMPONENT_BUILDER: i64 = 0xb8;
+/// A faceted component's reference to its own entity (a `LocalEntityRef`; the faceted base's
+/// constructor `FUN_141619050` puts its table here) and its client facet (`FUN_1447c9060`
+/// makes the `BuilderComponentClientFacet` and keeps it here). The ctx's entry `0x13c8`
+/// (`FUN_14489a040`, the same read as `ActionConditionIfStructureIsInValidLocation`,
+/// `FUN_142c4d950`) resolves the reference, asserts that the facet and the reference's name
+/// are there, and asks the facet. The ctx's constructor's step `FUN_14248e590` asks it in each
+/// update, so on retail both are always there (Observed). The reference names the component's
+/// own entity, the main entity of the player prefab (Inferred: the faceted base holds it, and
+/// the ALC's entity, which holds the component cache, is the main entity).
+const FACETED_OWN_ENTITY: i64 = 0x38;
+const FACETED_FACET: i64 = 0x80;
+/// The table of a `LocalEntityRef` and its fields (`FUN_1417db510` reads them): the entity,
+/// its name (a C string), the count of the name's holds and the entity's id. `FUN_1417db510`
+/// gives the entity at once when it and a name are there, and none when the id is
+/// [`NO_ENTITY`].
+const ENTITY_REF_TABLE: i64 = 0x1_47fc_5f90;
+const ENTITY_REF_ENTITY: i64 = 0x8;
+const ENTITY_REF_NAME: i64 = 0x10;
+const ENTITY_REF_HOLDS: i64 = 0x18;
+const ENTITY_REF_ID: i64 = 0x20;
+const NO_ENTITY: u128 = 0xffff_ffff;
+/// The name of the player prefab's main entity.
+const MAIN_ENTITY_NAME: &str = "RootPlayer";
+/// The builder's client facet's structure interface and its table (the facet's constructor
+/// `FUN_1447c5d20`), and the reference to the structure the player places (`+0x80`, the same
+/// constructor: no entity, no name, id [`NO_ENTITY`]). The interface's entry `0x70`
+/// (`FUN_1447cc2e0`) is false when the reference names no entity, so a player who places
+/// nothing has no structure in a valid place.
+const BUILDER_STRUCTURE_INTERFACE: i64 = 0x58;
+const BUILDER_STRUCTURE_TABLE: i64 = 0x1_4837_d0a8;
+const BUILDER_STRUCTURE: i64 = 0x80;
 /// The character component's shape (`m_shape`, its reflection `FUN_1417601d0`): the address of
 /// a shape configuration.
 const CHARACTER_SHAPE: i64 = 0x188;
@@ -629,6 +662,19 @@ impl PlayerHost {
         object.bytes.write(at.offset, size, value)?;
         object.filled.add(at.offset, size);
         Ok(())
+    }
+
+    /// A new object that holds `text` and the zero byte after it, as a C string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the object cannot hold it.
+    pub fn text(&mut self, text: &str) -> Result<Value, MachineError> {
+        let at = self.object();
+        for (offset, byte) in (0_i64..).zip(text.bytes().chain([0])) {
+            self.fill(at.at(offset), BYTE, Value::Bits(u128::from(byte)))?;
+        }
+        Ok(Value::Address(at))
     }
 
     /// Fills `size` bytes at `at`, an address of a host object, with zeros.
@@ -1265,6 +1311,7 @@ fn make_components(host: &mut PlayerHost, alc: Address) -> Result<Vec<Value>, Ma
     for offset in [CHARACTER_COLLIDERS_START, CHARACTER_COLLIDERS_END] {
         host.fill(character.at(offset), QWORD, Value::Bits(0))?;
     }
+    make_builder(host, component(COMPONENT_BUILDER)?)?;
     host.fill(shape.at(SHAPE_LINE), DWORD, float(PLAYER_CAPSULE_LINE_M))?;
     host.fill(shape.at(SHAPE_RADIUS), DWORD, float(PLAYER_RADIUS_M))?;
     for (resize, offset) in RESIZE_HALF_LINES {
@@ -1275,6 +1322,46 @@ fn make_components(host: &mut PlayerHost, alc: Address) -> Result<Vec<Value>, Ma
         )?;
     }
     Ok(cache)
+}
+
+/// Fills the `BuilderComponent` `builder`: its reference to the main entity, named, and its
+/// client facet with no structure to place ([`FACETED_OWN_ENTITY`], [`BUILDER_STRUCTURE`]).
+fn make_builder(host: &mut PlayerHost, builder: Address) -> Result<(), MachineError> {
+    let entity = host.object();
+    let name = host.text(MAIN_ENTITY_NAME)?;
+    let own = builder.at(FACETED_OWN_ENTITY);
+    make_entity_ref(
+        host,
+        own,
+        Value::Address(entity),
+        name,
+        u128::from(host.entity),
+    )?;
+    let facet = host.object();
+    host.fill(builder.at(FACETED_FACET), QWORD, Value::Address(facet))?;
+    host.fill(
+        facet.at(BUILDER_STRUCTURE_INTERFACE),
+        QWORD,
+        program(BUILDER_STRUCTURE_TABLE),
+    )?;
+    let structure = facet.at(BUILDER_STRUCTURE);
+    make_entity_ref(host, structure, Value::Bits(0), Value::Bits(0), NO_ENTITY)
+}
+
+/// Fills the `LocalEntityRef` at `at` with `entity`, `name` and the id `id`, its name held by
+/// nobody else ([`ENTITY_REF_TABLE`]).
+fn make_entity_ref(
+    host: &mut PlayerHost,
+    at: Address,
+    entity: Value,
+    name: Value,
+    id: u128,
+) -> Result<(), MachineError> {
+    host.fill(at, QWORD, program(ENTITY_REF_TABLE))?;
+    host.fill(at.at(ENTITY_REF_ENTITY), QWORD, entity)?;
+    host.fill(at.at(ENTITY_REF_NAME), QWORD, name)?;
+    host.fill(at.at(ENTITY_REF_HOLDS), QWORD, Value::Bits(0))?;
+    host.fill(at.at(ENTITY_REF_ID), QWORD, Value::Bits(id))
 }
 
 /// The index of the cache's field `field` in the values [`make_components`] gives.
@@ -1990,6 +2077,17 @@ mod local_data_tests {
                 PLAYER_ENTITY ^ nw_messages::facet::component::INVENTORY_CHILD
             ))
         );
+    }
+
+    /// A player who places no structure has none in a valid place (the ctx's entry `0x13c8`,
+    /// `FUN_14489a040`): the builder's facet's structure reference names no entity.
+    #[test]
+    fn a_player_who_places_nothing_has_no_structure_in_a_valid_place() {
+        const STRUCTURE_IN_VALID_PLACE: i64 = 0x13c8;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let valid = ctx_slot(&mut machine, &objects, STRUCTURE_IN_VALID_PLACE, &[]);
+        assert_eq!(low_byte(valid), 0);
     }
 
     /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status

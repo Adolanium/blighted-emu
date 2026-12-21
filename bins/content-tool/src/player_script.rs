@@ -155,16 +155,23 @@ const PAPERDOLL_INTERFACE_ENTRIES: [u64; 2] = [0x78, 0xF8];
 /// `FUN_14483d440` calls: the address of the world transform (0x48, `FUN_140ca34a0`).
 const TRANSFORM_INTERFACE_TABLE: u64 = 0x1_4803_53A8;
 const TRANSFORM_INTERFACE_ENTRIES: [u64; 1] = [0x48];
+/// The function table of the builder's client facet's structure interface at its offset 0x58
+/// (the facet's constructor `FUN_1447c5d20` stores it), and the entry of it the ctx's entry
+/// 0x13c8 (`FUN_14489a040`) calls: whether the placed structure is in a valid place (0x70,
+/// `FUN_1447cc2e0`).
+const BUILDER_STRUCTURE_TABLE: u64 = 0x1_4837_D0A8;
+const BUILDER_STRUCTURE_ENTRIES: [u64; 1] = [0x70];
 /// The client's objects the server builds, each as (its function table, the entries of it the
 /// script's code calls): build roots, so that the machine runs them as client code on the
 /// objects the server fills.
-const OBJECT_ENTRIES: [(u64, &[u64]); 6] = [
+const OBJECT_ENTRIES: [(u64, &[u64]); 7] = [
     (ALC_INTERFACE_TABLE, &ALC_INTERFACE_ENTRIES),
     (INPUT_HISTORY_TABLE, &INPUT_HISTORY_ENTRIES),
     (BODY_STATE_TABLE, &BODY_STATE_ENTRIES),
     (PAPERDOLL_TABLE, &PAPERDOLL_ENTRIES),
     (PAPERDOLL_INTERFACE_TABLE, &PAPERDOLL_INTERFACE_ENTRIES),
     (TRANSFORM_INTERFACE_TABLE, &TRANSFORM_INTERFACE_ENTRIES),
+    (BUILDER_STRUCTURE_TABLE, &BUILDER_STRUCTURE_ENTRIES),
 ];
 /// The client's container code that the runtime's functions call, outside the [`READ_AREAS`]:
 /// the clear of a hash table (`FUN_140d7e310`: it frees the nodes of its list and empties its
