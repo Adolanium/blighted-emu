@@ -154,6 +154,9 @@ pub enum Refusal {
     Closed,
     /// A solid is over the feet below the body's height.
     LowRoof,
+    /// The body's middle is inside a closed solid ([`Ground::inside_solid`]): deep in a thick
+    /// mesh, where no face of the solid is near enough for the other checks to meet it.
+    InsideSolid,
     /// The ground has no floor at a point within the body's radius.
     NoFloorBeside,
     /// The floor at a point within the body's radius is higher or lower than a step and the
@@ -170,7 +173,11 @@ pub enum Refusal {
 ///
 /// The rule, in this order:
 /// 1. a floor is within [`ON_FLOOR_M`] of the feet, and the place is not closed for a mob;
-/// 2. no solid is over the feet from the step height to the body's height;
+/// 2. no solid is over the feet from the step height to the body's height, and the body's middle
+///    is inside no closed solid (live 2026-12-21: the floor under the Fire Cannon's 8 m wall is
+///    the terrain, and the lines of the other checks run wholly inside the wall's mesh, so a
+///    mob body 1.5 m deep in it stood; retail moving mobs are deep in a solid at 43 of 1,883,119
+///    samples, all low tree parts, walk map findings sections 16 and 17);
 /// 3. at each point of [`ring`]: the ground has a floor; from the floor of the grid point one
 ///    step nearer the feet, that floor is no more than a step up or down, or the slope's rise
 ///    over that step when it is more; the point is not closed for a mob; and no solid stands on
@@ -198,6 +205,9 @@ pub fn stands(ground: &dyn Ground, feet: Position, body: &Body) -> Result<f32, R
         .is_some()
     {
         return Err(Refusal::LowRoof);
+    }
+    if ground.inside_solid(at_height(middle, body.height_m / 2.0)) {
+        return Err(Refusal::InsideSolid);
     }
     let rise_per_m = body.max_slope_deg.to_radians().tan();
     let mut floors: Vec<((i32, i32), f32)> = vec![((0, 0), floor)];
@@ -768,6 +778,27 @@ mod tests {
             BEETLE_M
         );
         assert_eq!(asset_of("0"), None);
+    }
+
+    /// A thick closed solid whose faces are all far from a body deep in it: its floor is the
+    /// ground under it, and no line of the ring meets a face.
+    #[test]
+    fn a_body_deep_inside_a_closed_solid_is_not_on_the_map() {
+        const WALL_TOP_M: f32 = 8.0;
+        struct ThickWall;
+        impl Ground for ThickWall {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+            fn inside_solid(&self, at: Position) -> bool {
+                at.x - HERE.x >= EDGE_EAST_M && at.z < GROUND_Z + WALL_TOP_M
+            }
+        }
+        assert_eq!(stands(&ThickWall, HERE, &BODY), Ok(GROUND_Z));
+        assert_eq!(
+            stands(&ThickWall, east(EDGE_EAST_M + 1.5), &BODY),
+            Err(Refusal::InsideSolid)
+        );
     }
 
     #[test]

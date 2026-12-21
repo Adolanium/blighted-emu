@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nw_formats::rigid::{Vec3, add, cross, dot, length, scale, sub};
 
 use crate::collision::{
-    Affine, Body, BodySource, Geometry, LevelCollision, NavMark, NavMarkKind, SliceState, Stands,
-    invert, transform_point, transform_vector,
+    Affine, Body, BodySource, Geometry, LevelCollision, NavMark, NavMarkKind, SliceState,
+    StateTimeline, StatedBody, invert, transform_point, transform_vector,
 };
 
 /// The highest surface above a body's feet that can be its floor, m: the highest obstacle the
@@ -246,28 +246,36 @@ enum Faces {
 /// ([`LevelCollision::stated`]), shared by the indexes over the level's bodies and by the server
 /// that changes the states ([`CollisionIndex::entity_states`]): a query leaves out a body while
 /// its entity is in the other state. Every entity is healthy as the level loads.
+///
+/// An entity's stated bodies fall in parts, each with its own state: part [`HARVEST_PART`] holds
+/// the bodies that its harvest turns at once, part `n` the bodies of [`StateTimeline::solids`]
+/// `n - 1`, which a timeline turns at its own times. It also holds those timelines
+/// ([`LevelCollision::timelines`]).
 #[derive(Debug, Default)]
 pub struct EntityStates {
-    /// The entities' GDE ids, sorted.
-    entities: Vec<u64>,
-    /// Whether each entity is depleted, by its place in `entities`.
+    /// Each entity part as its GDE id and its part number, sorted.
+    parts: Vec<(u64, u16)>,
+    /// Whether each part is depleted, by its place in `parts`.
     depleted: Vec<AtomicBool>,
-    /// The box of each entity's stated bodies, by its place in `entities`.
+    /// The box of each part's bodies, by its place in `parts`.
     areas: Vec<Bounds>,
+    /// [`LevelCollision::timelines`], sorted by entity.
+    timelines: Vec<StateTimeline>,
 }
 
 impl EntityStates {
-    /// The entities of `collision`'s stated bodies, each healthy, with the box of its bodies
+    /// The entity parts of `collision`'s stated bodies, each healthy, with the box of its bodies
     /// (shapes by `local_bounds`).
     fn of(collision: &LevelCollision, local_bounds: &[Bounds]) -> Self {
-        let mut entities: Vec<u64> = collision
+        let timelines = collision.timelines.clone();
+        let mut parts: Vec<(u64, u16)> = collision
             .stated
             .iter()
-            .map(|stated| stated.stands.entity)
+            .map(|stated| (stated.stands.entity, part_of(&timelines, stated)))
             .collect();
-        entities.sort_unstable();
-        entities.dedup();
-        let mut areas = vec![Bounds::EMPTY; entities.len()];
+        parts.sort_unstable();
+        parts.dedup();
+        let mut areas = vec![Bounds::EMPTY; parts.len()];
         for stated in &collision.stated {
             let body = match stated.body {
                 BodySource::Level(index) => collision.bodies.get(index as usize),
@@ -278,29 +286,35 @@ impl EntityStates {
                     .get(body.geometry as usize)
                     .map(|local| local.placed(&body.place))
             });
-            if let (Ok(slot), Some(bounds)) =
-                (entities.binary_search(&stated.stands.entity), bounds)
-            {
+            let part = (stated.stands.entity, part_of(&timelines, stated));
+            if let (Ok(slot), Some(bounds)) = (parts.binary_search(&part), bounds) {
                 areas[slot] = areas[slot].join(&bounds);
             }
         }
         Self {
-            depleted: entities.iter().map(|_| AtomicBool::new(false)).collect(),
-            entities,
+            depleted: parts.iter().map(|_| AtomicBool::new(false)).collect(),
+            parts,
             areas,
+            timelines,
         }
     }
 
-    /// The place of `entity` in `entities`.
-    fn slot_of(&self, entity: u64) -> Option<usize> {
-        self.entities.binary_search(&entity).ok()
+    /// The places in `parts` of the parts of `entity`.
+    fn slots_of(&self, entity: u64) -> std::ops::Range<usize> {
+        let start = self.parts.partition_point(|(id, _)| *id < entity);
+        let end = self.parts.partition_point(|(id, _)| *id <= entity);
+        start..end
     }
 
-    /// The state of level entity `entity` (by its GDE id); `None` for an entity with no stated
-    /// body.
+    /// The state of level entity `entity` (by its GDE id): depleted while one of its parts is;
+    /// `None` for an entity with no stated body.
     pub fn state_of(&self, entity: u64) -> Option<SliceState> {
-        self.slot_of(entity).map(|slot| {
-            if self.depleted[slot].load(Ordering::Relaxed) {
+        let slots = self.slots_of(entity);
+        (!slots.is_empty()).then(|| {
+            if slots
+                .into_iter()
+                .any(|slot| self.depleted[slot].load(Ordering::Relaxed))
+            {
                 SliceState::Depleted
             } else {
                 SliceState::Healthy
@@ -308,13 +322,35 @@ impl EntityStates {
         })
     }
 
-    /// Puts level entity `entity` (by its GDE id) in `state`: the box of its stated bodies when
-    /// that changed its state; `None` when it was in `state` already or has no stated body.
+    /// Puts every part of level entity `entity` (by its GDE id) in `state`: the box of the parts
+    /// that changed their state; `None` when none changed.
     pub fn set(&self, entity: u64, state: SliceState) -> Option<Bounds> {
-        let slot = self.slot_of(entity)?;
+        self.slots_of(entity)
+            .filter_map(|slot| self.set_slot(slot, state))
+            .reduce(|area, other| area.join(&other))
+    }
+
+    /// Puts part `part` of level entity `entity` in `state`: the box of its bodies when that
+    /// changed its state; `None` when it was in `state` already or the entity has no such part.
+    pub fn set_part(&self, entity: u64, part: u16, state: SliceState) -> Option<Bounds> {
+        let slot = self.parts.binary_search(&(entity, part)).ok()?;
+        self.set_slot(slot, state)
+    }
+
+    /// Puts the part at `slot` in `state`: the box of its bodies when that changed its state.
+    fn set_slot(&self, slot: usize, state: SliceState) -> Option<Bounds> {
         let depleted = state == SliceState::Depleted;
         (self.depleted[slot].swap(depleted, Ordering::Relaxed) != depleted)
             .then(|| self.areas[slot])
+    }
+
+    /// The timeline that the harvest of level entity `entity` plays, when it changes the solids
+    /// ([`LevelCollision::timeline_of`]).
+    pub fn timeline_of(&self, entity: u64) -> Option<&StateTimeline> {
+        self.timelines
+            .binary_search_by_key(&entity, |timeline| timeline.entity)
+            .ok()
+            .map(|index| &self.timelines[index])
     }
 
     /// Whether a body of `stated` stands now.
@@ -323,28 +359,51 @@ impl EntityStates {
         depleted == (stated.state == SliceState::Depleted)
     }
 
-    /// The slot of the entity of `stands`, with the state it stands in.
-    fn slot_for(&self, stands: Stands) -> Option<StatedSlot> {
+    /// The slot of the entity part of `stated`, with the state it stands in.
+    fn slot_for(&self, stated: &StatedBody) -> Option<StatedSlot> {
+        let part = (stated.stands.entity, part_of(&self.timelines, stated));
         Some(StatedSlot {
-            slot: small_index(self.slot_of(stands.entity)?),
-            state: stands.state,
+            slot: small_index(self.parts.binary_search(&part).ok()?),
+            state: stated.stands.state,
         })
     }
 }
 
-/// Two are equal when they hold the same entities in the same states.
+/// The part of an entity's stated bodies that no timeline turns ([`EntityStates`]).
+pub const HARVEST_PART: u16 = 0;
+
+/// The part of its entity that stated body `stated` falls in ([`EntityStates`]), by the
+/// entity's timeline in `timelines` (sorted by entity).
+fn part_of(timelines: &[StateTimeline], stated: &StatedBody) -> u16 {
+    timelines
+        .binary_search_by_key(&stated.stands.entity, |timeline| timeline.entity)
+        .ok()
+        .and_then(|index| {
+            timelines[index]
+                .solids
+                .iter()
+                .position(|solids| solids.bodies.contains(&stated.body))
+        })
+        .map_or(HARVEST_PART, |index| {
+            u16::try_from(index + 1).unwrap_or(u16::MAX)
+        })
+}
+
+/// Two are equal when they hold the same entity parts in the same states, with the same
+/// timelines.
 impl PartialEq for EntityStates {
     fn eq(&self, other: &Self) -> bool {
         let states = |states: &Self| {
             states
-                .entities
+                .depleted
                 .iter()
-                .map(|entity| states.state_of(*entity))
+                .map(|depleted| depleted.load(Ordering::Relaxed))
                 .collect::<Vec<_>>()
         };
-        self.entities == other.entities
+        self.parts == other.parts
             && self.areas == other.areas
             && states(self) == states(other)
+            && self.timelines == other.timelines
     }
 }
 
@@ -544,9 +603,13 @@ impl CollisionIndex {
         let stated: Vec<Option<StatedSlot>> = (0u32..)
             .take(collision.bodies.len())
             .map(|body| {
-                collision
-                    .stands_of(BodySource::Level(body))
-                    .and_then(|stands| states.slot_for(stands))
+                let source = BodySource::Level(body);
+                collision.stands_of(source).and_then(|stands| {
+                    states.slot_for(&StatedBody {
+                        body: source,
+                        stands,
+                    })
+                })
             })
             .collect();
         let LevelCollision {
@@ -642,15 +705,15 @@ impl CollisionIndex {
     /// An index over other `bodies` of this index's level (the mobs' filter,
     /// [`LevelCollision::stated_bodies_for`]), sharing its shapes and its entity states: a body
     /// with a state stands while its entity is in it.
-    pub fn with_stated_bodies(&self, bodies: Vec<(Body, Option<Stands>)>) -> Self {
+    pub fn with_stated_bodies(&self, bodies: Vec<(Body, Option<StatedBody>)>) -> Self {
         Self::over(
             Arc::clone(&self.shapes),
             Arc::clone(&self.states),
-            bodies.into_iter().map(|(body, stands)| {
+            bodies.into_iter().map(|(body, stated)| {
                 (
                     body,
                     None,
-                    stands.and_then(|stands| self.states.slot_for(stands)),
+                    stated.and_then(|stated| self.states.slot_for(&stated)),
                 )
             }),
         )
@@ -739,7 +802,7 @@ impl CollisionIndex {
             + size_of_val(self.bodies.as_slice())
             + size_of_val(self.grid.starts.as_slice())
             + size_of_val(self.grid.items.as_slice())
-            + size_of_val(self.states.entities.as_slice())
+            + size_of_val(self.states.parts.as_slice())
             + size_of_val(self.states.depleted.as_slice())
             + size_of_val(self.states.areas.as_slice())
     }
@@ -2630,6 +2693,67 @@ mod tests {
         states.set(CANNON, SliceState::Healthy);
         assert_eq!(floors(&level), [true, false], "grown back");
         assert!(level.contains([10.0, 0.0, 1.0]));
+    }
+
+    /// A gate entity whose post goes at the harvest and whose wall a timeline turns: the wall
+    /// is a part of its own ([`EntityStates::set_part`]), and the entity counts as depleted
+    /// while one of its parts is.
+    #[test]
+    fn a_timeline_turns_its_own_part_of_an_entity() {
+        use crate::collision::{SolidsTurn, Stands, StateTimeline, StatedBody, TimedSolids};
+        const GATE: u64 = 0xc45a_c78f_0000_0007;
+        const WALL_PART: u16 = 1;
+        let body_at = |x| Body {
+            geometry: 0,
+            place: moved(x, 0.0, 1.0),
+        };
+        let stated = |body| StatedBody {
+            body,
+            stands: Stands {
+                entity: GATE,
+                state: SliceState::Healthy,
+            },
+        };
+        let collision = LevelCollision {
+            level: "lv".to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: [1.0, 1.0, 1.0],
+            }],
+            bodies: vec![body_at(10.0), body_at(20.0)],
+            stated: vec![stated(BodySource::Level(0)), stated(BodySource::Level(1))],
+            timelines: vec![StateTimeline {
+                entity: GATE,
+                solids: vec![TimedSolids {
+                    bodies: vec![BodySource::Level(1)],
+                    turns: vec![SolidsTurn {
+                        at_s: 1.0,
+                        stands: false,
+                    }],
+                }],
+                teleports: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        };
+        let level = CollisionIndex::new(collision);
+        let floors =
+            |index: &CollisionIndex| [10.0, 20.0].map(|x| index.floor_at(x, 0.0, 2.5).is_some());
+        let states = level.entity_states();
+        assert!(states.timeline_of(GATE).is_some());
+        let area = states
+            .set_part(GATE, WALL_PART, SliceState::Depleted)
+            .expect("a change");
+        assert_eq!(area.min(), [19.0, -1.0, 0.0]);
+        assert_eq!(floors(&level), [true, false], "only the wall went");
+        assert_eq!(states.state_of(GATE), Some(SliceState::Depleted));
+        assert_eq!(
+            states.set_part(GATE, WALL_PART + 1, SliceState::Depleted),
+            None
+        );
+        let area = states.set(GATE, SliceState::Depleted).expect("the post");
+        assert_eq!(area.max(), [11.0, 1.0, 2.0], "only the post changed");
+        assert_eq!(floors(&level), [false, false]);
+        states.set(GATE, SliceState::Healthy);
+        assert_eq!(floors(&level), [true, true], "grown back");
     }
 
     /// The player capsule's radius ([`CollisionIndex::round_floor_at`]'s callers).

@@ -1746,6 +1746,9 @@ pub struct SimWorld {
     look_targets: HashMap<u64, u64>,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
+    /// What the timelines of harvested level entities still have to do to the solids
+    /// ([`stated_solids`]).
+    timeline_steps: stated_solids::TimelineSteps,
     /// The level's crafting stations.
     stations: crafting::Stations,
     /// The trade skill runs of the players ([`trade_plan`]).
@@ -2048,6 +2051,7 @@ impl SimWorld {
             mob_effects_shown: HashMap::new(),
             look_targets: HashMap::new(),
             nodes: Nodes::default(),
+            timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
             trade_runs: trade_plan::TradeRuns::default(),
             claim_entities,

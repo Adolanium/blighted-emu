@@ -2503,10 +2503,11 @@ fn stands_free(ground: &(impl Ground + ?Sized), feet: Position) -> bool {
 /// free of the solids where it stands, [`stands_free`]): the nearest place where it lands
 /// ([`landing_place`], with the sea at `sea_level_m`); `None` when it is free at `feet` or no
 /// place within the search has room. A body set down in a solid, or one that a solid comes back on,
-/// is not held in it. Observed (the Fire Cannon's timeline `gimmick_breakingwallscannon_01`,
-/// layer `Debris_Reset_Player_Teleport` 29.65 to 29.85 s, before the wall's collision comes
-/// back at 29.8 s): retail moves the players in the wall's gap to a point beside it (its
-/// `Player_Teleporter_Point`); the nearest free place is ours for every solid. Observed (VM
+/// is not held in it. Where a timeline moves the players out of a gap to its own point first
+/// ([`nw_world::collision::StateTimeline`], the Fire Cannon's `Teleporter_Volume`), that point is
+/// retail's; this place is ours for a solid that comes back with no such volume: a gatherable's
+/// regrowth (its master slices hold no teleport volume, Observed), a gate that closes and a body
+/// set down in a rock. What retail does with a body in such a solid is Unknown. Observed (VM
 /// 2026-12-21): a player held in the cannon's wall stood 50 s with no capsule size fitting.
 pub fn out_of_solid(
     ground: &(impl Ground + ?Sized),
@@ -10288,11 +10289,15 @@ mod tests {
     /// timeline-bound collision of its cannon's debris, which stands while the cannon is healthy
     /// and goes while it is depleted ([`nw_world::collision::StatedBody`]). The ways are the
     /// ones a player walked on the VM (2026-12-21, sim log): in through the north wall and out
-    /// through the south wall. A wall that comes back on a body in its gap (`GAP`) moves it to
-    /// the nearest place where it stands ([`out_of_solid`]), and the mobs' walk map judges the
-    /// wall's face (`FACE`) again ([`Ground::solids_changed`]). The VM body stood 50 s with no
-    /// capsule size fitting at `HELD`, in the rock beside the south wall (a solid of no entity,
-    /// there with the wall gone too): it goes out of that rock the same way.
+    /// through the south wall. Each cannon's timeline turns its wall off at 2.45 s and on at
+    /// 29.8 s, and its teleport volume, on from 29.65 to 29.85 s, holds the gap (`GAP`) and
+    /// sends a body there to a free place beside the wall
+    /// ([`nw_world::collision::StateTimeline`]). A wall that comes back on a body in its gap
+    /// with no volume on moves it to the nearest place where it stands ([`out_of_solid`]), and
+    /// the mobs' walk map judges the wall's face (`FACE`) again ([`Ground::solids_changed`]); no
+    /// mob stands deep in the wall. The VM body stood 50 s with no capsule size fitting at
+    /// `HELD`, in the rock beside the south wall (a solid of no entity, there with the wall gone
+    /// too): it goes out of that rock the same way.
     #[cfg(feature = "local-data")]
     #[test]
     fn the_fire_cannon_walls_stand_only_while_their_cannons_are_healthy() {
@@ -10352,12 +10357,56 @@ mod tests {
         };
         let (north, south) = (cannon_of(&NORTH_WAY), cannon_of(&SOUTH_WAY));
         assert_ne!(north, south, "each wall is its own cannon's");
+        let (gap, face) = (on_floor(GAP), on_floor(FACE));
+        for cannon in [north, south] {
+            let timeline = states.timeline_of(cannon).expect("the cannon's timeline");
+            let turns: Vec<(f32, bool)> = timeline
+                .solids
+                .iter()
+                .flat_map(|solids| solids.turns.iter().map(|turn| (turn.at_s, turn.stands)))
+                .collect();
+            assert_eq!(turns, [(2.45, false), (29.8, true)], "{timeline:?}");
+            let [teleport] = timeline.teleports.as_slice() else {
+                panic!("one teleport volume: {timeline:?}");
+            };
+            /// How far a time read from the asset may be from its written value, s (the asset
+            /// holds 29.650002).
+            const ASSET_TIME_S: f32 = 0.001;
+            let on_s = [29.65, 29.85];
+            assert!(
+                teleport
+                    .on_s
+                    .iter()
+                    .zip(on_s)
+                    .all(|(read, written)| (read - written).abs() < ASSET_TIME_S),
+                "{:?}",
+                teleport.on_s
+            );
+            let [x, y, z] = teleport.to;
+            let point = Position { x, y, z };
+            let landed = Position {
+                z: ground
+                    .floor_at(x, y, z + CHEST_M)
+                    .expect("a floor at the point"),
+                ..point
+            };
+            assert!(
+                stands_free(&ground, landed),
+                "the point is free: {landed:?}"
+            );
+            if cannon == south {
+                let chest = Position {
+                    z: gap.z + CHEST_M,
+                    ..gap
+                };
+                assert!(teleport.volume.contains([chest.x, chest.y, chest.z]));
+            }
+        }
         let end = |way: &[[f32; 2]]| {
             let [x, y] = way[way.len() - 1];
             let at = walk_way(&ground, sea, way, WAY_Z);
             (x - at.x).hypot(y - at.y)
         };
-        let (gap, face) = (on_floor(GAP), on_floor(FACE));
         let mob_map = WalkMapGround::new(&ground, MOB_BODY, true);
         let stale_map = WalkMapGround::new(&ground, MOB_BODY, true);
         let set = |cannon: u64, state: SliceState| {
@@ -10385,6 +10434,7 @@ mod tests {
             mob_map.no_stand(face),
             "no mob stands at the healthy wall's face"
         );
+        assert!(mob_map.no_stand(gap), "no mob stands deep in the wall");
         assert!(stale_map.no_stand(face));
 
         set(north, SliceState::Depleted);

@@ -35,7 +35,7 @@ use nw_world::dungeon_scripts::{
 use nw_world::level_script::{
     Action, AliasSlice, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX, LevelScriptError,
     ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform,
-    VitalsVariant, alias_slices, pak_path, slice_script, timeline_clip_starts,
+    VitalsVariant, alias_slices, pak_path, slice_script, timeline_asset_layers,
 };
 use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{Capital, PatrolPath};
@@ -1801,13 +1801,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 }
                 continue;
             };
-            let starts =
-                timeline_clip_starts(&root).map_err(|source| DungeonScriptsBuildError::Script {
+            let layers = timeline_asset_layers(&root).map_err(|source| {
+                DungeonScriptsBuildError::Script {
                     path: asset.clone(),
                     source,
-                })?;
+                }
+            })?;
             for (layer, entity) in &timeline.timeline_layers {
-                let Some((_, times)) = starts.iter().find(|(known, _)| known == layer) else {
+                let Some(known) = layers.iter().find(|known| known.id == *layer) else {
                     continue;
                 };
                 let Some(slice) = script
@@ -1825,7 +1826,12 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     continue;
                 };
                 let offset = position_of(&script.placement_of(*entity));
-                mobs.extend(times.iter().map(|time| (*time, offset, variant.clone())));
+                mobs.extend(
+                    known
+                        .clips
+                        .iter()
+                        .map(|clip| (clip.start_s, offset, variant.clone())),
+                );
             }
         }
         mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2655,9 +2661,10 @@ const fn event_value(event: nw_world::slice_triggers::TriggerEvent) -> u32 {
 mod tests {
     use nw_formats::objectstream::UUID_SIZE;
     use nw_world::level_script::{
-        AREA_SPAWNER_TYPE, AREA_STATUS_EFFECT_TYPE, CLIP_START_NAME, DETECTABLE_OBJECT_TYPE,
-        DETECTION_VOLUME_TYPE, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, PREFAB_SPAWN_RANDOMIZER_TYPE,
-        SPAWNER_SETTINGS_TYPE, TIMELINE_CLIPS_NAME, TIMELINE_LAYERS_NAME, TIMELINE_TYPE,
+        AREA_SPAWNER_TYPE, AREA_STATUS_EFFECT_TYPE, CLIP_END_NAME, CLIP_START_NAME,
+        DETECTABLE_OBJECT_TYPE, DETECTION_VOLUME_TYPE, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME,
+        PREFAB_SPAWN_RANDOMIZER_TYPE, SPAWNER_SETTINGS_TYPE, TIMELINE_CLIPS_NAME,
+        TIMELINE_LAYERS_NAME, TIMELINE_TYPE,
     };
     use nw_world::level_script::{
         CREATURE_VITALS_NAME, CREATURE_VITALS_TYPE, DELAYED_EVENT_TYPE, DESTROY_GDE_TYPE,
@@ -4710,10 +4717,10 @@ mod tests {
                     "element",
                     vec![named(
                         "BaseClass1",
-                        vec![Element::with_value(
-                            CLIP_START_NAME,
-                            start.to_be_bytes().to_vec(),
-                        )],
+                        vec![
+                            Element::with_value(CLIP_START_NAME, start.to_be_bytes().to_vec()),
+                            Element::with_value(CLIP_END_NAME, start.to_be_bytes().to_vec()),
+                        ],
                     )],
                 )],
             )

@@ -47,8 +47,10 @@
 //! those in its [`HEALTHY_GROUP`] and [`DEPLETED_GROUP`] apart from those of every state. A
 //! solid that one of the slice's timelines binds (`LayerEntityAssignments`), or whose parent one
 //! binds, stands where it is stored only while the slice is healthy ([`deferred_state`]): the
-//! timeline that plays when it is depleted moves it, and the server does not play timelines
-//! (the level-collision note, section 5.2).
+//! timeline that plays when it is depleted moves it or turns it off (the level-collision note,
+//! section 5.2). When its layer turns it off with a `DeactivateEntity` clip, the level's
+//! [`StateTimeline`] holds when its clips turn it from the harvest ([`solid_turns`]), and when
+//! the slice's teleport volumes are on ([`slice_teleports_on`]).
 //!
 //! Each body that a capital's slice places carries the capital's GDE id, and each body of a slice
 //! that a spawner places as the level loads that slice's own id ([`BodyEntity`]: what a shot that
@@ -56,6 +58,7 @@
 //! distribution rows' bodies carry none.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,6 +74,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::cgf::has_physics_geometry;
 use nw_formats::chunk_file::ChunkFileError;
 use nw_formats::datasheet::{DATASHEET_EXTENSION, Datasheet, DatasheetError};
+use nw_formats::objectstream::UUID_SIZE;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakEntry, PakError, find_paks};
 use nw_formats::rnr::{RNR_EXTENSION, RnrError, Shape, ShapeKind, parse_rnr};
@@ -81,8 +85,12 @@ use nw_world::collision::{
     NavMark, NavMarkKind, QuestVolume, SliceState, SolidFor, Stands, StatedBody, compose,
     hull_planes, invert, place_of,
 };
+use nw_world::collision::{GapTeleport, SolidsTurn, StateTimeline, TimedSolids};
 use nw_world::collision_index::CollisionIndex;
-use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
+use nw_world::level_script::{
+    ClipAction, DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError,
+    TIMELINE_ASSET_NAME, TIMELINE_TYPE, TimelineLayer, asset, timeline_asset_layers,
+};
 use nw_world::records::WorldFile;
 use nw_world::settlements::TRADING_POST_BUILDING;
 use nw_world::slice_data::{distribution_gde_id, spawned_gde_id};
@@ -152,6 +160,9 @@ const DEPLETED_GROUP: &str = "Depleted";
 const HEALTHY_GROUP: &str = "Healthy";
 /// The id of an entity reference that names no entity.
 const NO_ENTITY: u64 = 0xffff_ffff;
+/// The entity reference of a [`types::TELEPORT`] component that names where a player goes (name
+/// Unknown, CRC `0c30a7e9`; the component's one entity reference).
+const TELEPORT_DESTINATION_NAME: u32 = 0x0c30_a7e9;
 /// The datasheet type of the variation tables.
 const VARIATION_DATA_TYPE: &str = "VariationData";
 /// The variation tables' column of the variant id (a capital's `variantName`).
@@ -197,6 +208,12 @@ pub(crate) mod types {
     /// `FUN_1439f8530`): `m_targetTag`, the `TargetTag` of a `TaskTriggerArea`.
     pub const OBJECTIVE_DETECTION_VOLUME: [u8; 16] =
         *b"\x54\x4d\x49\x93\x2e\xc6\x4e\x33\xaa\x92\x7b\x37\x01\x98\x1a\xcd";
+    /// The teleport component (`{0F941C00-6487-4CA7-83F6-FBF40947B318}`, its type id function
+    /// `FUN_14406c770`; class name Unknown): its server part names the entity a player goes to
+    /// ([`super::TELEPORT_DESTINATION_NAME`]). Observed on the Fire Cannon's `Teleporter_Volume`,
+    /// beside a players' detection cylinder, naming `Player_Teleporter_Point`.
+    pub const TELEPORT: [u8; 16] =
+        *b"\x0f\x94\x1c\x00\x64\x87\x4c\xa7\x83\xf6\xfb\xf4\x09\x47\xb3\x18";
     /// `DetectionVolumeComponent` (`{41BC3BB3-EF30-41E4-B751-12C4EAB97C0E}`,
     /// `FUN_141581680`): its query shapes (`m_shape`).
     pub const DETECTION_VOLUME: [u8; 16] =
@@ -327,6 +344,21 @@ pub enum CollisionError {
     /// The town stations table cannot be read.
     #[error(transparent)]
     TownStations(#[from] TownStationsError),
+    /// A timeline asset cannot be read.
+    #[error("{path}: {source}")]
+    Timeline {
+        /// The entry.
+        path: String,
+        /// Why.
+        source: LevelScriptError,
+    },
+    /// A teleport volume of a gatherable slice's timeline is turned on and never off again
+    /// ([`slice_teleports_on`]).
+    #[error("{timeline}: a teleport volume stays on after its timeline")]
+    TimelineTeleport {
+        /// The timeline asset.
+        timeline: String,
+    },
 }
 
 /// Every pak entry by path.
@@ -474,8 +506,9 @@ struct SolidEntity {
     /// The gatherable state it stands in: its group ([`HEALTHY_GROUP`], [`DEPLETED_GROUP`]);
     /// `None` for every state.
     state: Option<SliceState>,
-    /// A timeline of its slice binds it or a parent of it: the timeline moves it.
-    moving: bool,
+    /// The timeline layer of its slice that binds it or its nearest parent: the timeline turns
+    /// it off or moves it.
+    layer: Option<LayerRef>,
     /// The filters it blocks (none for a mark's own volume).
     solid_for: SolidFor,
     /// The navigation mark it carries.
@@ -506,6 +539,38 @@ struct SliceSolids {
     unread_marks: usize,
     /// The slice's variation data component, when it has one.
     variation: Option<Variation>,
+    /// Its volumes that a timeline layer turns on to move the players in them.
+    teleports: Vec<TeleportRead>,
+}
+
+/// A timeline layer: the timeline asset's pak path and the layer's id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LayerRef {
+    timeline: Arc<str>,
+    layer: [u8; UUID_SIZE],
+}
+
+/// A volume of a slice that moves the players in it to a point while a timeline layer turns it
+/// on: an entity with a [`types::TELEPORT`] component and a detection volume.
+#[derive(Debug, Clone)]
+struct TeleportRead {
+    /// The detection volume's first query shape and its `m_center`.
+    shape: Element,
+    offset: [f32; AXES],
+    /// The volume entity's place in the slice.
+    place: Affine,
+    /// The place in the slice of the entity the teleport names.
+    to: Affine,
+    /// The layer that turns it on.
+    layer: LayerRef,
+}
+
+/// One timeline component of an entity: its timeline asset's pak path, and each layer's id with
+/// the entity it binds (`LayerEntityAssignments`).
+#[derive(Debug, Clone, Default)]
+struct TimelineRead {
+    asset: Option<Arc<str>>,
+    layers: Vec<([u8; UUID_SIZE], u64)>,
 }
 
 /// A slice's `VariationDataComponent`: its variation table and what each column changes.
@@ -545,12 +610,16 @@ struct SliceEntity {
     volume_tag: Option<String>,
     /// Its `DetectionVolumeComponent`'s first query shape.
     detection: Option<Element>,
+    /// Its `DetectionVolumeComponent`'s `m_center`.
+    detection_offset: [f32; AXES],
+    /// The entity its [`types::TELEPORT`] component names.
+    teleport_to: Option<u64>,
     /// Its engine collider parts.
     engine: EngineCollider,
     /// Its navigation obstacle component.
     nav_mark: Option<NavMarkRead>,
-    /// The entities its timeline components bind (`LayerEntityAssignments`).
-    timeline_bound: Vec<u64>,
+    /// Its timeline components.
+    timelines: Vec<TimelineRead>,
 }
 
 /// The engine collider components of an entity.
@@ -749,9 +818,14 @@ fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
 /// Reads the parts of `component` this build uses into `entity`.
 fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) {
     if component.type_id == TIMELINE_TYPE {
-        entity
-            .timeline_bound
-            .extend(timeline_bindings(component, names));
+        entity.timelines.push(TimelineRead {
+            asset: asset(descendant(component, TIMELINE_ASSET_NAME))
+                .ok()
+                .flatten()
+                .map(|asset| Arc::from(asset.path.as_str()))
+                .filter(|path: &Arc<str>| !path.is_empty()),
+            layers: timeline_bindings(component, names).collect(),
+        });
     }
     match component.type_id {
         types::GAME_TRANSFORM => {
@@ -773,6 +847,16 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.detection_shape)
                 .and_then(|shapes| shapes.children.first())
                 .cloned();
+            entity.detection_offset = component
+                .child(DETECTION_OFFSET_NAME)
+                .and_then(|offset| offset.as_vec3().ok())
+                .unwrap_or_default();
+        }
+        types::TELEPORT => {
+            entity.teleport_to = descendant(component, TELEPORT_DESTINATION_NAME)
+                .and_then(|reference| reference.child(names.id))
+                .and_then(|id| id.as_u64().ok())
+                .filter(|id| *id != NO_ENTITY);
         }
         types::GAME_RIGID_BODY => {
             let Some(config) = component.child(names.configuration) else {
@@ -855,22 +939,27 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
     }
 }
 
-/// The entities that timeline component `component` binds: each `LayerEntityAssignments`
-/// entry's `EntityId`.
+/// The layers that timeline component `component` binds, each with its entity: each
+/// `LayerEntityAssignments` entry's `layerId` and `EntityId`.
 fn timeline_bindings<'a>(
     component: &'a Element,
     names: &'a Names,
-) -> impl Iterator<Item = u64> + 'a {
+) -> impl Iterator<Item = ([u8; UUID_SIZE], u64)> + 'a {
     descendant(component, LAYER_ASSIGNMENTS_NAME)
         .into_iter()
         .flat_map(|list| &list.children)
         .filter_map(|entry| {
-            entry
+            let layer = entry
+                .child(LAYER_ID_NAME)
+                .and_then(|id| <[u8; UUID_SIZE]>::try_from(id.value.as_slice()).ok())
+                .unwrap_or_default();
+            let entity = entry
                 .child(names.entity_id)
                 .and_then(|holder| holder.child(names.id))
-                .and_then(|id| id.as_u64().ok())
+                .and_then(|id| id.as_u64().ok())?;
+            Some((layer, entity))
         })
-        .filter(|id| *id != NO_ENTITY)
+        .filter(|(_, entity)| *entity != NO_ENTITY)
 }
 
 /// The value of an unsigned integer element of 1, 2, 4 or 8 big-endian bytes.
@@ -951,16 +1040,26 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         .filter_map(|entity| Some((entity.id?, (entity.parent, entity.name.as_str()))))
         .collect();
     let origin = slice_origin(&entities);
-    let bound: HashSet<u64> = entities
-        .iter()
-        .flat_map(|entity| entity.timeline_bound.iter().copied())
-        .collect();
-    let mut solids = SliceSolids::default();
+    let mut layers: HashMap<u64, LayerRef> = HashMap::new();
+    for timeline in entities.iter().flat_map(|entity| &entity.timelines) {
+        for (layer, bound) in &timeline.layers {
+            layers.entry(*bound).or_insert_with(|| LayerRef {
+                timeline: timeline.asset.clone().unwrap_or_else(|| Arc::from("")),
+                layer: *layer,
+            });
+        }
+    }
+    let place_in_slice =
+        |entity: &SliceEntity| compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
+    let mut solids = SliceSolids {
+        teleports: slice_teleports(&entities, &parents, &layers, place_in_slice),
+        ..SliceSolids::default()
+    };
     for entity in &entities {
         if solids.variation.is_none() {
             solids.variation.clone_from(&entity.variation);
         }
-        let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
+        let place = place_in_slice(entity);
         solids.spawns.extend(spawn_of(entity, place));
         let state = if in_group(entity, &parents, DEPLETED_GROUP) {
             Some(SliceState::Depleted)
@@ -969,7 +1068,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         } else {
             None
         };
-        let moving = is_bound(entity, &parents, &bound);
+        let layer = bound_layer(entity, &parents, &layers);
         let nav_obstacle = entity.nav_mark.as_ref().map(|mark| NavObstacleOrigin {
             source: mark.source,
             area: mark.area,
@@ -981,7 +1080,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
             entity: entity.id,
             name: Arc::from(entity.name.as_str()),
             state,
-            moving,
+            layer: layer.clone(),
             solid_for,
             mark,
             filter: Arc::from(filter),
@@ -1125,14 +1224,46 @@ fn in_group(
     entity.name == group || ancestors(entity, parents).any(|(_, name)| name == group)
 }
 
-/// Whether a timeline of the slice binds `entity` or a parent of it (`bound`).
-fn is_bound(
+/// The timeline layer of the slice that binds `entity` or its nearest parent (`layers`: the
+/// layer of each bound entity).
+fn bound_layer(
     entity: &SliceEntity,
     parents: &HashMap<u64, (Option<u64>, &str)>,
-    bound: &HashSet<u64>,
-) -> bool {
-    entity.id.is_some_and(|id| bound.contains(&id))
-        || ancestors(entity, parents).any(|(id, _)| bound.contains(&id))
+    layers: &HashMap<u64, LayerRef>,
+) -> Option<LayerRef> {
+    entity
+        .id
+        .and_then(|id| layers.get(&id))
+        .or_else(|| ancestors(entity, parents).find_map(|(id, _)| layers.get(&id)))
+        .cloned()
+}
+
+/// The slice's volumes that a timeline layer turns on to move the players in them
+/// ([`TeleportRead`]): each entity inactive as the level loads with a teleport, a detection
+/// volume and a layer that binds it, whose teleport names an entity of the slice.
+/// `place_in_slice` gives an entity's place.
+fn slice_teleports(
+    entities: &[SliceEntity],
+    parents: &HashMap<u64, (Option<u64>, &str)>,
+    layers: &HashMap<u64, LayerRef>,
+    place_in_slice: impl Fn(&SliceEntity) -> Affine,
+) -> Vec<TeleportRead> {
+    entities
+        .iter()
+        .filter(|entity| entity.inactive)
+        .filter_map(|entity| {
+            let to = entities
+                .iter()
+                .find(|other| other.id.is_some() && other.id == entity.teleport_to)?;
+            Some(TeleportRead {
+                shape: entity.detection.clone()?,
+                offset: entity.detection_offset,
+                place: place_in_slice(entity),
+                to: place_in_slice(to),
+                layer: bound_layer(entity, parents, layers)?,
+            })
+        })
+        .collect()
 }
 
 /// A `VariationDataComponent`'s table and bindings (field names Unknown, meaning from the
@@ -1627,8 +1758,10 @@ struct PlacedSolid {
     deferred: Option<usize>,
     /// [`SolidEntity::state`].
     state: Option<SliceState>,
-    /// [`SolidEntity::moving`].
+    /// A timeline layer binds it ([`SolidEntity::layer`]).
     moving: bool,
+    /// When that layer's clips turn it ([`solid_turns`]); `None` when they do not turn it.
+    turns: Option<Arc<[SolidsTurn]>>,
     solid_for: SolidFor,
     mark: Option<NavMarkKind>,
     /// [`Pending::entity`] of the slice that places it.
@@ -2134,6 +2267,9 @@ fn collide(
     };
     let variation_tables = variation_tables(index)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
+    let mut layers_by_timeline: HashMap<Arc<str>, Vec<TimelineLayer>> = HashMap::new();
+    let mut teleports_by_slice: HashMap<AssetKey, Vec<(TeleportRead, [f32; 2])>> = HashMap::new();
+    let mut teleports: BTreeMap<u64, Vec<GapTeleport>> = BTreeMap::new();
     let mut placed_solids: Vec<PlacedSolid> = Vec::new();
     let mut placement_origins: Vec<PlacementOrigin> = Vec::new();
     let no_entity: Arc<str> = Arc::from("");
@@ -2145,6 +2281,7 @@ fn collide(
             &mut solids_by_slice,
             |root| slice_solids(root, &names, &filters),
         )?;
+        read_timelines(index, solids_by_slice.values(), &mut layers_by_timeline)?;
         for pending in std::mem::take(&mut to_read) {
             let placement = small_index(placement_origins.len());
             placement_origins.push(PlacementOrigin {
@@ -2155,6 +2292,23 @@ fn collide(
                 distribution_row: pending.distribution_row,
             });
             let solids = &solids_by_slice[&pending.slice];
+            if let (None, Some(entity)) = (pending.deferred, pending.state_entity()) {
+                let slice_teleports = match teleports_by_slice.entry(pending.slice) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        new.insert(slice_teleports_on(solids, &layers_by_timeline)?)
+                    }
+                };
+                let placed = placed_teleports(slice_teleports, &pending.place);
+                if !placed.is_empty() {
+                    teleports.entry(entity).or_default().extend(placed);
+                }
+            }
+            let turns_of = |body: &SolidEntity| {
+                body.layer
+                    .as_ref()
+                    .and_then(|layer| solid_turns(layer, &layers_by_timeline))
+            };
             report.unread_entities += solids.unread;
             report.inactive_entities += solids.inactive;
             report.triggers += solids.triggers;
@@ -2197,7 +2351,8 @@ fn collide(
                             source: source.clone(),
                             deferred: pending.deferred,
                             state: body.state,
-                            moving: body.moving,
+                            moving: body.layer.is_some(),
+                            turns: turns_of(body),
                             solid_for: body.solid_for,
                             mark: body.mark,
                             entity: pending.entity,
@@ -2217,6 +2372,7 @@ fn collide(
                             deferred: pending.deferred,
                             state: None,
                             moving: false,
+                            turns: None,
                             solid_for: slot.solid_for,
                             mark: None,
                             entity: pending.entity,
@@ -2238,13 +2394,15 @@ fn collide(
                 let Some(body) = body else {
                     continue;
                 };
+                let turns = turns_of(&body);
                 match body.source {
                     Some(source) => placed_solids.push(PlacedSolid {
                         place: compose(&pending.place, &body.place),
                         source,
                         deferred: pending.deferred,
                         state: body.state,
-                        moving: body.moving,
+                        moving: body.layer.is_some(),
+                        turns,
                         solid_for: body.solid_for,
                         mark: body.mark,
                         entity: pending.entity,
@@ -2303,7 +2461,7 @@ fn collide(
         index,
         catalog,
         level,
-        &placed_solids,
+        (&placed_solids, teleports),
         &deferred_slices,
         report,
     )?;
@@ -2391,18 +2549,18 @@ fn variation_tables(index: &PakIndex) -> Result<VariationTables, CollisionError>
     Ok(tables)
 }
 
-/// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (the
-/// depleted state, or no static collision); its mesh, collision asset, scale and translation as
-/// the variant's columns set them (`VariationDataComponent` bindings; an empty value keeps the
-/// slice's).
+/// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (no
+/// static collision); its mesh, collision asset, scale and translation as the variant's columns
+/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's). A body of the
+/// depleted state keeps it: it stands while its row is depleted ([`deferred_state`]). Observed
+/// (`slices/gatherables/master_tree.dynamicslice`): the tree's `Depleted` entity holds a mesh
+/// and a rigid body, and its `Change Mesh` binding takes the row's `DepletedMesh` (the stump);
+/// the `Depleted` mesh of `master_stones` has no rigid body.
 fn varied(
     body: &SolidEntity,
     variation: &Variation,
     row: &HashMap<String, String>,
 ) -> Option<SolidEntity> {
-    if body.state == Some(SliceState::Depleted) {
-        return None;
-    }
     let bindings = || {
         variation
             .bindings
@@ -2694,7 +2852,7 @@ fn place_solids(
     index: &PakIndex,
     catalog: &[u8],
     level: &str,
-    placed: &[PlacedSolid],
+    (placed, mut teleports): (&[PlacedSolid], BTreeMap<u64, Vec<GapTeleport>>),
     deferred: &[(AssetKey, [f32; AXES])],
     report: &mut CollisionReport,
 ) -> Result<(LevelCollision, Vec<SolidOrigin>, Vec<SolidOrigin>), CollisionError> {
@@ -2762,6 +2920,7 @@ fn place_solids(
     let mut own_shapes: HashMap<String, u32> = HashMap::new();
     let mut sorted = SortedBodies::default();
     let mut deferred_bodies: Vec<StateBodies> = vec![StateBodies::default(); deferred.len()];
+    let mut timed: BTreeMap<u64, Vec<TimedSolids>> = BTreeMap::new();
     for solid in placed {
         let PlacedSolid {
             place,
@@ -2769,6 +2928,7 @@ fn place_solids(
             deferred: group,
             state,
             moving,
+            turns,
             solid_for,
             mark,
             entity,
@@ -2801,7 +2961,10 @@ fn place_solids(
                     nav_obstacle: *nav_obstacle,
                 };
                 for body in bodies {
-                    sorted.put(body, *solid_for, (*mark, stands), *entity, &origin);
+                    let placed = sorted.put(body, *solid_for, (*mark, stands), *entity, &origin);
+                    if let (Some(placed), Some(stands), Some(turns)) = (placed, stands, turns) {
+                        timed_solids(&mut timed, stands.entity, turns).push(placed);
+                    }
                 }
             }
         };
@@ -2874,6 +3037,7 @@ fn place_solids(
         nav_marks: sorted.nav_marks,
         entities: sorted.entities,
         stated: sorted.stated,
+        timelines: state_timelines(timed, &mut teleports),
     };
     Ok((collision, sorted.origins, sorted.ai_origins))
 }
@@ -2891,6 +3055,168 @@ const fn deferred_state(state: Option<SliceState>, moving: bool) -> Option<Optio
         (None, true) => Some(Some(SliceState::Healthy)),
         (state, _) => Some(state),
     }
+}
+
+/// The teleports of `slice_teleports` (each with the seconds it is on) of a slice placed at
+/// `place`, in the world; a volume of a shape that is no detection shape is left out.
+fn placed_teleports(
+    slice_teleports: &[(TeleportRead, [f32; 2])],
+    place: &Affine,
+) -> Vec<GapTeleport> {
+    slice_teleports
+        .iter()
+        .filter_map(|(read, on_s)| {
+            let to = compose(place, &read.to);
+            Some(GapTeleport {
+                on_s: *on_s,
+                volume: detector_volume(&read.shape, read.offset, &compose(place, &read.place))?,
+                to: [to[0][AXES], to[1][AXES], to[2][AXES]],
+            })
+        })
+        .collect()
+}
+
+/// The group of `timed` of level entity `entity` whose bodies turn at `turns` (a new one when
+/// there is none).
+fn timed_solids<'a>(
+    timed: &'a mut BTreeMap<u64, Vec<TimedSolids>>,
+    entity: u64,
+    turns: &[SolidsTurn],
+) -> &'a mut Vec<BodySource> {
+    let groups = timed.entry(entity).or_default();
+    let at = match groups.iter().position(|group| group.turns == turns) {
+        Some(at) => at,
+        None => {
+            groups.push(TimedSolids {
+                bodies: Vec::new(),
+                turns: turns.to_vec(),
+            });
+            groups.len() - 1
+        }
+    };
+    &mut groups[at].bodies
+}
+
+/// The timelines of the level entities with `timed` solids or `teleports`, sorted by entity.
+fn state_timelines(
+    timed: BTreeMap<u64, Vec<TimedSolids>>,
+    teleports: &mut BTreeMap<u64, Vec<GapTeleport>>,
+) -> Vec<StateTimeline> {
+    let entities: BTreeSet<u64> = timed.keys().chain(teleports.keys()).copied().collect();
+    let mut timed = timed;
+    entities
+        .into_iter()
+        .map(|entity| StateTimeline {
+            entity,
+            solids: timed.remove(&entity).unwrap_or_default(),
+            teleports: teleports.remove(&entity).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The clips of kind `ActivateEntity` or `DeactivateEntity` of layer `layer`, by start, from
+/// `layers_by_timeline`: each as its start and whether it turns its entity on.
+fn layer_turns(
+    layer: &LayerRef,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Vec<(f32, bool)> {
+    layers_by_timeline
+        .get(&layer.timeline)
+        .and_then(|layers| layers.iter().find(|known| known.id == layer.layer))
+        .map(|known| {
+            known
+                .clips
+                .iter()
+                .filter_map(|clip| match clip.action {
+                    ClipAction::Activate => Some((clip.start_s, true)),
+                    ClipAction::Deactivate => Some((clip.start_s, false)),
+                    ClipAction::Other => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// When the clips of layer `layer` turn a solid that stands as the level loads
+/// ([`StateTimeline`]): each turn that changes it, from the first that turns it off; `None` when
+/// none turns it off (a solid the layer only moves goes at the harvest, [`deferred_state`]).
+fn solid_turns(
+    layer: &LayerRef,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Option<Arc<[SolidsTurn]>> {
+    let mut turns: Vec<SolidsTurn> = Vec::new();
+    for (at_s, on) in layer_turns(layer, layers_by_timeline) {
+        let stands = turns.last().is_none_or(|turn| turn.stands);
+        if on != stands {
+            turns.push(SolidsTurn { at_s, stands: on });
+        }
+    }
+    (!turns.is_empty()).then(|| Arc::from(turns))
+}
+
+/// Each teleport volume of the slice of `solids` with the seconds it is on, from the clips of
+/// its layer (`layers_by_timeline`): from a clip that turns it on to the next that turns it off.
+/// A volume is off as the level loads ([`slice_teleports`]).
+///
+/// # Errors
+///
+/// Returns [`CollisionError::TimelineTeleport`] for a volume that no clip turns off again.
+fn slice_teleports_on(
+    solids: &SliceSolids,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Result<Vec<(TeleportRead, [f32; 2])>, CollisionError> {
+    let mut teleports = Vec::new();
+    for read in &solids.teleports {
+        let mut on_since = None;
+        for (at_s, on) in layer_turns(&read.layer, layers_by_timeline) {
+            match (on, on_since) {
+                (true, None) => on_since = Some(at_s),
+                (false, Some(from_s)) => {
+                    teleports.push((read.clone(), [from_s, at_s]));
+                    on_since = None;
+                }
+                _ => {}
+            }
+        }
+        if on_since.is_some() {
+            return Err(CollisionError::TimelineTeleport {
+                timeline: read.layer.timeline.to_string(),
+            });
+        }
+    }
+    Ok(teleports)
+}
+
+/// Reads the layers of each timeline that a solid or a teleport of `slices` names and
+/// `layers_by_timeline` does not hold yet; a timeline that is not in the paks has no layers.
+fn read_timelines<'a>(
+    index: &PakIndex,
+    slices: impl Iterator<Item = &'a SliceSolids>,
+    layers_by_timeline: &mut HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Result<(), CollisionError> {
+    let wanted: BTreeSet<Arc<str>> = slices
+        .flat_map(|solids| {
+            let bodies = solids.bodies.iter().filter_map(|body| body.layer.as_ref());
+            let teleports = solids.teleports.iter().map(|teleport| &teleport.layer);
+            bodies.chain(teleports)
+        })
+        .map(|layer| Arc::clone(&layer.timeline))
+        .filter(|timeline| !layers_by_timeline.contains_key(timeline))
+        .collect();
+    let paths: Vec<String> = wanted.iter().map(|path| path.to_string()).collect();
+    for (path, read) in index.read_each(&paths, |path, bytes| {
+        let root = stream_of(path, &bytes)?;
+        timeline_asset_layers(&root).map_err(|source| CollisionError::Timeline {
+            path: path.to_owned(),
+            source,
+        })
+    }) {
+        layers_by_timeline.insert(Arc::from(path.as_str()), read??);
+    }
+    for timeline in wanted {
+        layers_by_timeline.entry(timeline).or_default();
+    }
+    Ok(())
 }
 
 /// The placed shapes of one deferred slice, by the gatherable state they stand in.
@@ -2935,7 +3261,8 @@ struct SortedBodies {
 impl SortedBodies {
     /// Keeps `body` for the filters `solid_for` blocks, with its origin `origin`, as a mark of
     /// `mark`, and standing in the entity state `stands` (`None`: in every state); a body that
-    /// blocks the players keeps the level entity `entity` that places it.
+    /// blocks the players keeps the level entity `entity` that places it. The kept body when it
+    /// stands in one state only.
     fn put(
         &mut self,
         body: Body,
@@ -2943,7 +3270,7 @@ impl SortedBodies {
         (mark, stands): (Option<NavMarkKind>, Option<Stands>),
         entity: Option<u64>,
         origin: &SolidOrigin,
-    ) {
+    ) -> Option<BodySource> {
         let source = if solid_for.player {
             let index = small_index(self.bodies.len());
             if !solid_for.ai {
@@ -2973,6 +3300,7 @@ impl SortedBodies {
                 place: body.place,
             });
         }
+        source.filter(|_| stands.is_some())
     }
 }
 
@@ -3713,7 +4041,7 @@ mod tests {
         let read: Vec<(Option<u64>, &str, Option<SliceState>, bool)> = solids
             .bodies
             .iter()
-            .map(|body| (body.entity, &*body.name, body.state, body.moving))
+            .map(|body| (body.entity, &*body.name, body.state, body.layer.is_some()))
             .collect();
         assert_eq!(
             read,
@@ -3850,7 +4178,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_shows_its_own_start_mesh_and_not_its_depleted_state() {
+    fn a_variant_shows_its_own_start_mesh_and_its_own_stump() {
         let names = Names::new();
         let filters = player_filters("Tree");
         let solids = slice_solids(&gatherable(), &names, &filters);
@@ -3866,10 +4194,16 @@ mod tests {
             "{:?}",
             solids.bodies
         );
-        let row: HashMap<String, String> = [(
-            "StartMesh".to_owned(),
-            r"Objects\Trees\Oak\Oak_A.cgf".to_owned(),
-        )]
+        let row: HashMap<String, String> = [
+            (
+                "StartMesh".to_owned(),
+                r"Objects\Trees\Oak\Oak_A.cgf".to_owned(),
+            ),
+            (
+                "DepletedMesh".to_owned(),
+                r"Objects\Trees\Oak\Oak_Stump_A.cgf".to_owned(),
+            ),
+        ]
         .into();
         let shown = varied(start, &variation, &row).expect("the start mesh is shown");
         assert_eq!(
@@ -3878,7 +4212,14 @@ mod tests {
                 "objects/trees/oak/oak_a.cgf".to_owned()
             ))
         );
-        assert_eq!(varied(stump, &variation, &row), None, "depleted");
+        let stump = varied(stump, &variation, &row).expect("the stump is shown");
+        assert_eq!(stump.state, Some(SliceState::Depleted));
+        assert_eq!(
+            stump.source,
+            Some(ShapeSource::MeshPath(
+                "objects/trees/oak/oak_stump_a.cgf".to_owned()
+            ))
+        );
         let empty = HashMap::new();
         assert_eq!(
             varied(start, &variation, &empty).and_then(|body| body.source),
@@ -3895,7 +4236,7 @@ mod tests {
             entity: Some(9),
             name: Arc::from("Collision"),
             state: None,
-            moving: false,
+            layer: None,
             solid_for: SolidFor {
                 player: true,
                 ai: true,
@@ -4419,6 +4760,138 @@ mod tests {
         assert!(
             has(|kind| matches!(kind, PlacementKind::Spawned { .. })),
             "slices that a spawner places"
+        );
+    }
+
+    /// The test timeline's path.
+    const TEST_TIMELINE: &str = "timelines/gimmicks/test.timeline";
+
+    /// A layer of [`TEST_TIMELINE`] with id byte `id`, holding `clips` (start, kind), with its
+    /// reference.
+    fn test_layer(id: u8, clips: &[(f32, ClipAction)]) -> (TimelineLayer, LayerRef) {
+        const CLIP_S: f32 = 0.2;
+        let layer = TimelineLayer {
+            id: [id; UUID_SIZE],
+            clips: clips
+                .iter()
+                .map(|&(start_s, action)| nw_world::level_script::TimelineClip {
+                    start_s,
+                    end_s: start_s + CLIP_S,
+                    action,
+                })
+                .collect(),
+        };
+        let reference = LayerRef {
+            timeline: Arc::from(TEST_TIMELINE),
+            layer: [id; UUID_SIZE],
+        };
+        (layer, reference)
+    }
+
+    /// The Fire Cannon's `Debris_Collision` layer: off at 2.45 s, on at 29.8 s; a layer that only
+    /// moves its solid or turns on a standing one leaves it to the harvest; a layer that turns it
+    /// off for good holds one turn.
+    #[test]
+    fn a_solid_turns_at_the_starts_of_its_layer_s_clips() {
+        let (cannon, cannon_ref) = test_layer(
+            1,
+            &[(2.45, ClipAction::Deactivate), (29.8, ClipAction::Activate)],
+        );
+        let (moves, moves_ref) = test_layer(2, &[(0.0, ClipAction::Other)]);
+        let (on, on_ref) = test_layer(3, &[(1.0, ClipAction::Activate)]);
+        let (gate, gate_ref) = test_layer(
+            4,
+            &[(1.1, ClipAction::Deactivate), (3.0, ClipAction::Other)],
+        );
+        let layers = HashMap::from([(Arc::from(TEST_TIMELINE), vec![cannon, moves, on, gate])]);
+        let turns = |layer: &LayerRef| {
+            solid_turns(layer, &layers).map(|turns| {
+                turns
+                    .iter()
+                    .map(|turn| (turn.at_s, turn.stands))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(turns(&cannon_ref), Some(vec![(2.45, false), (29.8, true)]));
+        assert_eq!(turns(&moves_ref), None);
+        assert_eq!(turns(&on_ref), None, "on already");
+        assert_eq!(turns(&gate_ref), Some(vec![(1.1, false)]));
+        let unknown = LayerRef {
+            timeline: Arc::from("timelines/none.timeline"),
+            layer: [1; UUID_SIZE],
+        };
+        assert_eq!(turns(&unknown), None);
+    }
+
+    /// The Fire Cannon's `Debris_Reset_Player_Teleport` layer turns its volume on at 29.65 s and
+    /// off at 29.85 s; a volume no clip turns off again is refused.
+    #[test]
+    fn a_teleport_volume_is_on_from_its_on_clip_to_its_off_clip() {
+        let (reset, reset_ref) = test_layer(
+            1,
+            &[
+                (29.65, ClipAction::Activate),
+                (29.85, ClipAction::Deactivate),
+            ],
+        );
+        let (stays, stays_ref) = test_layer(2, &[(5.0, ClipAction::Activate)]);
+        let layers = HashMap::from([(Arc::from(TEST_TIMELINE), vec![reset, stays])]);
+        let read = |layer: LayerRef| TeleportRead {
+            shape: raw(0, Vec::new(), Vec::new()),
+            offset: [0.0; AXES],
+            place: IDENTITY_AFFINE,
+            to: IDENTITY_AFFINE,
+            layer,
+        };
+        let solids = SliceSolids {
+            teleports: vec![read(reset_ref)],
+            ..SliceSolids::default()
+        };
+        let on: Vec<[f32; 2]> = slice_teleports_on(&solids, &layers)
+            .expect("a volume turned off again")
+            .into_iter()
+            .map(|(_, on_s)| on_s)
+            .collect();
+        assert_eq!(on, [[29.65, 29.85]]);
+        let stays_on = SliceSolids {
+            teleports: vec![read(stays_ref)],
+            ..SliceSolids::default()
+        };
+        assert!(matches!(
+            slice_teleports_on(&stays_on, &layers),
+            Err(CollisionError::TimelineTeleport { .. })
+        ));
+    }
+
+    /// Solids of one entity that turn at the same times share a group; others get their own.
+    #[test]
+    fn solids_that_turn_together_share_a_group_of_their_entity() {
+        const GATE: u64 = 7;
+        let off = |at_s| SolidsTurn {
+            at_s,
+            stands: false,
+        };
+        let mut timed = BTreeMap::new();
+        timed_solids(&mut timed, GATE, &[off(1.1)]).push(BodySource::Level(0));
+        timed_solids(&mut timed, GATE, &[off(1.1)]).push(BodySource::Level(1));
+        timed_solids(&mut timed, GATE, &[off(2.0)]).push(BodySource::AiOnly(0));
+        let mut teleports = BTreeMap::new();
+        let timelines = state_timelines(timed, &mut teleports);
+        let [timeline] = timelines.as_slice() else {
+            panic!("one entity: {timelines:?}");
+        };
+        assert_eq!(timeline.entity, GATE);
+        let groups: Vec<&[BodySource]> = timeline
+            .solids
+            .iter()
+            .map(|group| group.bodies.as_slice())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                &[BodySource::Level(0), BodySource::Level(1)][..],
+                &[BodySource::AiOnly(0)][..],
+            ]
         );
     }
 }
