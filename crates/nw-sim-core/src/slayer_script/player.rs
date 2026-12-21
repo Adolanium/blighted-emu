@@ -10,11 +10,14 @@
 //!   the client's code runs; the script owner at [`ALC_SCRIPT_OWNER`]; the current input
 //!   record at [`ALC_INPUT_RECORD`];
 //! - the script context (ctx), with the fields its constructor `FUN_144889e30` sets;
-//! - the input record ([`set_input`]), filled from the record the client sent.
+//! - the input record ([`set_input`]), filled from the record the client sent;
+//! - the input history the ALC holds at [`ALC_INPUT_HISTORY`], which [`set_input`] moves on
+//!   by one record as the client's moves on before it makes each record.
 
 use nw_messages::client_input::{Bit8, InputRecord};
 
 use super::MachineError;
+use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
@@ -34,6 +37,50 @@ const ALC_SCRIPT_OWNER: i64 = 0x1100;
 /// (`FUN_14483c4a0`: interface `+0xc40`) gives it; the client's facet sets it to its own record
 /// (`FUN_14485cc10` through `FUN_144849db0`).
 const ALC_INPUT_RECORD: i64 = 0xcd8;
+/// Where the ALC holds its input history: the interface's entry `0x410` (`FUN_14483cd20`:
+/// interface `+0x1240`) gives it, and its entry `0x828` (`FUN_14483ac10`) asks it for the
+/// number of an input's name CRC. The client's facet makes it for the local player
+/// (`FUN_14485f060`, through the input bus `FUN_144853860`) with [`HISTORY_RECORDS`] records.
+const ALC_INPUT_HISTORY: i64 = 0x12d8;
+
+/// The input history's table, which its constructor `FUN_1464d19a0` sets, and the fields its
+/// entries the ctx calls (`0x20`, `0x30`, `0x60`, `0x70` and `0x108`) read, as the constructor
+/// sets them:
+const HISTORY_TABLE: i64 = 0x1_4850_d240;
+/// - the input map (`param_1[1]`, the object the history's maker `FUN_1464f7ae0` is an entry
+///   of, with the table [`INPUT_MAP_TABLE`]), whose entry `0x30` the entry `0x20` calls;
+const HISTORY_INPUT_MAP: i64 = 0x8;
+/// - the rings: a vector (start `+0x200`, end `+0x208`) of one vector of 0x20 bytes (start,
+///   end) per input, each of [`HISTORY_RECORDS`] states of [`STATE`] bytes, the state the input
+///   was in at each record: the records it had been in that state for, and whether it was on;
+const HISTORY_RINGS_START: i64 = 0x200;
+const HISTORY_RINGS_END: i64 = 0x208;
+const RING_VECTOR_BYTES: i64 = 0x20;
+const VECTOR_END: i64 = 0x8;
+const STATE: u32 = 2;
+/// - the held-back flags (start `+0x260`, end `+0x268`), one byte per input, which the
+///   constructor sets to 0: a held-back input reads as off. The client's record leaves out a
+///   held-back input (the record writer, the history's entry `0xe8`, `FUN_14651d440`), and its
+///   setter (the entry `0xa8`, `FUN_1465017d0`) has no caller the server can follow: Unknown
+///   (searched: every reader of the ALC's `+0x12d8` and of the interface's `+0x1240`, and
+///   every caller of the interface's entry `0x410`, `FUN_142a24660`, `FUN_14486d870` and
+///   `FUN_14486f2a0`; none calls it). The server holds them at the constructor's 0;
+const HISTORY_HELD_BACK_START: i64 = 0x260;
+const HISTORY_HELD_BACK_END: i64 = 0x268;
+/// - the number of records (`+0x280`) and the index of the current record (`+0x284`), which
+///   the constructor sets to 0.
+const HISTORY_RECORDS_AT: i64 = 0x280;
+const HISTORY_INDEX: i64 = 0x284;
+const HISTORY_RECORDS: u32 = 60;
+/// The input map's table (its constructor `FUN_1464d2090` sets it), and its entry `0x30`
+/// (`FUN_1464fd630`), which the history asks for the number of an input's name CRC: the number
+/// the client's action map holds for the CRC (the input profile's actions, in input-number
+/// order), else `-1`. The server answers it from the input names.
+const INPUT_MAP_TABLE: i64 = 0x1_4850_d1e8;
+const INPUT_MAP_NUMBER: u64 = 0x1_464f_d630;
+const NO_INPUT: u128 = 0xffff_ffff;
+/// The most records a state counts (`FUN_14651c120`).
+const MOST_RECORDS: u8 = 0xfe;
 
 /// The entries of the ALC's interface that ask the engine, which the server answers (the table
 /// holds none of them):
@@ -95,20 +142,62 @@ struct Object {
     filled: Spans,
 }
 
+/// The state of an input the input history holds for the current record (the history's
+/// `+0x1c8`): the records the input has been in it for, and whether it is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InputState {
+    records: u8,
+    on: bool,
+}
+
+impl InputState {
+    /// The state after one more record, as the history's tick `FUN_14651c120` (and its entry
+    /// `0xe0`, `FUN_146516e40`, for the inputs the client adds) moves it on: an input that turns
+    /// on or off starts counting again, an input that is on counts one more record, and an input
+    /// that stays off keeps its state.
+    fn after(self, on: bool) -> Self {
+        if !on && !self.on {
+            return self;
+        }
+        let records = if on == self.on { self.records } else { 0 };
+        Self {
+            records: records.saturating_add(1).min(MOST_RECORDS),
+            on,
+        }
+    }
+
+    /// The state as the ring holds it: the records in the low byte, whether it is on in the
+    /// high byte.
+    fn bits(self) -> u128 {
+        u128::from(self.records) | u128::from(self.on) << u8::BITS
+    }
+}
+
 /// The server's objects of one player script.
 #[derive(Debug, Default)]
 pub struct PlayerHost {
     objects: Vec<Object>,
     entity: u64,
+    /// The name CRC of each input, by number.
+    inputs: Vec<u32>,
+    /// The state of each input at the current record, by number.
+    states: Vec<InputState>,
 }
 
 impl PlayerHost {
-    /// The host of the script of the player whose entity id is `entity`.
+    /// The host of the script of the player whose entity id is `entity`, whose client's input
+    /// actions are `inputs`, in input-number order
+    /// ([`nw_content::player_abilities::PlayerAbilities::inputs`]).
     #[must_use]
-    pub fn new(entity: u64) -> Self {
+    pub fn new(entity: u64, inputs: &[String]) -> Self {
         Self {
             objects: Vec::new(),
             entity,
+            inputs: inputs
+                .iter()
+                .map(|name| name_crc(name.as_bytes()))
+                .collect(),
+            states: vec![InputState::default(); inputs.len()],
         }
     }
 
@@ -134,6 +223,15 @@ impl PlayerHost {
         let object = self.object_mut(id, at.offset)?;
         object.bytes.write(at.offset, size, value)?;
         object.filled.add(at.offset, size);
+        Ok(())
+    }
+
+    /// Fills `size` bytes at `at`, an address of a host object, with zeros.
+    fn fill_zeros(&mut self, at: Address, size: u32) -> Result<(), MachineError> {
+        let Region::Object(id) = at.region else {
+            return Err(MachineError::NotAddress(Value::Address(at)));
+        };
+        self.object_mut(id, at.offset)?.filled.add(at.offset, size);
         Ok(())
     }
 
@@ -190,13 +288,23 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(ALC_LOCAL_PLAYER)) => {
                 Ok(Returned::integer(Value::Bits(TRUE)))
             }
+            Target::Code(Code::Function(INPUT_MAP_NUMBER)) => {
+                let crc = arguments.integers[1].bits()? & u128::from(u32::MAX);
+                let number = machine
+                    .host
+                    .inputs
+                    .iter()
+                    .position(|input| u128::from(*input) == crc)
+                    .map_or(NO_INPUT, |number| number as u128);
+                Ok(Returned::integer(Value::Bits(number)))
+            }
             target => Err(MachineError::NoCall(target)),
         }
     }
 }
 
-/// The objects of a player's script: its ALC, its ctx, its input record and its script
-/// instance.
+/// The objects of a player's script: its ALC, its ctx, its input record, its input history and
+/// its script instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerObjects {
     /// The ALC.
@@ -205,14 +313,19 @@ pub struct PlayerObjects {
     pub ctx: Address,
     /// The current input record.
     pub record: Address,
+    /// The input history.
+    pub history: Address,
+    /// The rings of the input history, one after another by input number.
+    rings: Address,
     /// The script instance.
     pub instance: Address,
 }
 
 /// Makes a player's objects on `machine`, whose template the client's code built
-/// ([`super::build_template`]): the ALC, the ctx its constructor sets up, the input record of
-/// no input ([`set_input`] fills it) and the script instance the Slayer
-/// system makes for the ctx ([`make_instance`]), which the ALC holds as its script owner's.
+/// ([`super::build_template`]): the ALC, the ctx its constructor sets up, the input history as
+/// its constructor sets it up, the input record of no input ([`set_input`] fills it and moves
+/// the history on) and the script instance the Slayer system makes for the ctx
+/// ([`make_instance`]), which the ALC holds as its script owner's.
 ///
 /// # Errors
 ///
@@ -239,6 +352,8 @@ pub fn make_player(machine: &mut Machine<'_, PlayerHost>) -> Result<PlayerObject
         host.fill(ctx.at(offset), QWORD, Value::Bits(NONE_INDEX))?;
     }
     host.fill(ctx.at(CTX_CLEARED_BYTE), BYTE, Value::Bits(0))?;
+    let (history, rings) = make_history(host)?;
+    host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
     let instance = make_instance(machine, ctx)?;
     let owner = machine.read(instance.at(super::template::INSTANCE_OWNER), QWORD)?;
     machine.host.fill(alc.at(ALC_SCRIPT_OWNER), QWORD, owner)?;
@@ -246,10 +361,110 @@ pub fn make_player(machine: &mut Machine<'_, PlayerHost>) -> Result<PlayerObject
         alc,
         ctx,
         record,
+        history,
+        rings,
         instance,
     };
     set_input(machine, &objects, &InputRecord::default())?;
     Ok(objects)
+}
+
+/// Makes the input history of `host`'s inputs as its constructor `FUN_1464d19a0` sets it up:
+/// its input map, its rings of states of no records off, its held-back flags of 0, its number of
+/// records and its current record 0. Gives the history and its rings.
+fn make_history(host: &mut PlayerHost) -> Result<(Address, Address), MachineError> {
+    let inputs = i64::try_from(host.inputs.len()).map_err(|_| MachineError::Size(u32::MAX))?;
+    let ring_bytes = i64::from(HISTORY_RECORDS * STATE);
+    let history = host.object();
+    let input_map = host.object();
+    let ring_vectors = host.object();
+    let rings = host.object();
+    let held_back = host.object();
+    host.fill(history, QWORD, program(HISTORY_TABLE))?;
+    host.fill(input_map, QWORD, program(INPUT_MAP_TABLE))?;
+    host.fill(
+        history.at(HISTORY_INPUT_MAP),
+        QWORD,
+        Value::Address(input_map),
+    )?;
+    for number in 0..inputs {
+        let vector = ring_vectors.at(number * RING_VECTOR_BYTES);
+        let ring = rings.at(number * ring_bytes);
+        host.fill(vector, QWORD, Value::Address(ring))?;
+        host.fill(
+            vector.at(VECTOR_END),
+            QWORD,
+            Value::Address(ring.at(ring_bytes)),
+        )?;
+    }
+    let all_rings = u32::try_from(inputs * ring_bytes).map_err(|_| MachineError::Size(u32::MAX))?;
+    host.fill_zeros(rings, all_rings)?;
+    host.fill_zeros(held_back, u32::try_from(inputs).unwrap_or(u32::MAX))?;
+    host.fill(
+        history.at(HISTORY_RINGS_START),
+        QWORD,
+        Value::Address(ring_vectors),
+    )?;
+    host.fill(
+        history.at(HISTORY_RINGS_END),
+        QWORD,
+        Value::Address(ring_vectors.at(inputs * RING_VECTOR_BYTES)),
+    )?;
+    host.fill(
+        history.at(HISTORY_HELD_BACK_START),
+        QWORD,
+        Value::Address(held_back),
+    )?;
+    host.fill(
+        history.at(HISTORY_HELD_BACK_END),
+        QWORD,
+        Value::Address(held_back.at(inputs)),
+    )?;
+    host.fill(
+        history.at(HISTORY_RECORDS_AT),
+        DWORD,
+        Value::Bits(u128::from(HISTORY_RECORDS)),
+    )?;
+    host.fill(history.at(HISTORY_INDEX), DWORD, Value::Bits(0))?;
+    Ok((history, rings))
+}
+
+/// Moves the input history of `objects` on by one record whose input words are `words`, as the
+/// client's history moves on before the client makes each record: the next record index
+/// (`FUN_146504490`: one more, 0 after the last), each input's state after the record
+/// ([`InputState::after`]), and every input's state at that index of its ring.
+fn record_history(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    words: &[u32],
+) -> Result<(), MachineError> {
+    let index = machine
+        .read(objects.history.at(HISTORY_INDEX), DWORD)?
+        .bits()?;
+    let index = (index + 1) % u128::from(HISTORY_RECORDS);
+    let index = i64::try_from(index).map_err(|_| MachineError::Size(DWORD))?;
+    let host = &mut machine.host;
+    host.fill(
+        objects.history.at(HISTORY_INDEX),
+        DWORD,
+        Value::Bits(index as u128),
+    )?;
+    let ring_bytes = i64::from(HISTORY_RECORDS * STATE);
+    let states = std::mem::take(&mut host.states);
+    let mut moved = Vec::with_capacity(states.len());
+    for (number, state) in (0..).zip(states) {
+        let on = words
+            .get(usize::try_from(number / WORD_BITS).unwrap_or(usize::MAX))
+            .is_some_and(|word| word >> (number % WORD_BITS) & 1 == 1);
+        let state = state.after(on);
+        let at = objects
+            .rings
+            .at(i64::from(number) * ring_bytes + index * i64::from(STATE));
+        host.fill(at, STATE, Value::Bits(state.bits()))?;
+        moved.push(state);
+    }
+    host.states = moved;
+    Ok(())
 }
 
 /// Fills the input record of `objects` with `record`, a record of the client's input whose
@@ -275,6 +490,7 @@ pub fn set_input(
         .flat_map(|value| [*value as u32, (*value >> WORD_BITS) as u32])
         .take(usize::from(record.slots.count))
         .collect();
+    record_history(machine, objects, &words)?;
     let host = &mut machine.host;
     let start = host.object();
     for (number, word) in (0..).zip(&words) {
@@ -340,7 +556,7 @@ mod tests {
     fn an_object_answers_only_what_was_filled_or_written() {
         const FIELD: i64 = 0x40;
         let script = nw_content::player_script::PlayerScript::default();
-        let mut machine = Machine::new(&script, PlayerHost::new(PLAYER_ENTITY)).unwrap();
+        let mut machine = Machine::new(&script, PlayerHost::new(PLAYER_ENTITY, &[])).unwrap();
         let object = machine.host.object();
         let id = object_id(object);
         assert_eq!(
@@ -372,6 +588,7 @@ mod tests {
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
     use nw_content::layout::repo_layout;
+    use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_script::PlayerScript;
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
 
@@ -397,6 +614,43 @@ mod local_data_tests {
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
     /// The slots of a client record.
     const SLOTS: u8 = 19;
+
+    /// The player's machine on the install's script and inputs, with its template built and its
+    /// objects made.
+    fn player_machine(script: &PlayerScript) -> (Machine<'_, PlayerHost>, PlayerObjects) {
+        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let mut machine = Machine::new(script, PlayerHost::new(PLAYER_ENTITY, &inputs)).unwrap();
+        build_template(&mut machine).unwrap();
+        let objects = make_player(&mut machine).unwrap();
+        (machine, objects)
+    }
+
+    /// A record of the client whose input words hold `inputs` on.
+    fn record_of(inputs: &[u32]) -> InputRecord {
+        let mut record = InputRecord::default();
+        record.slots.count = SLOTS;
+        record.slots.values = vec![0; usize::from(SLOTS).div_ceil(2)];
+        for input in inputs {
+            record.slots.set_input(*input);
+        }
+        record
+    }
+
+    /// Calls the entry `slot` of the table of `object` with `object` and `arguments`.
+    fn object_slot(
+        machine: &mut Machine<'_, PlayerHost>,
+        object: Address,
+        slot: i64,
+        arguments: &[Value],
+    ) -> Value {
+        let mut given = vec![Value::Address(object)];
+        given.extend(arguments);
+        let table = machine.read(object, QWORD).unwrap().address().unwrap();
+        machine
+            .call(Target::Slot { table, slot }, &Arguments::integers(&given))
+            .unwrap()
+            .integer
+    }
 
     fn ctx_slot(
         machine: &mut Machine<'_, PlayerHost>,
@@ -425,9 +679,7 @@ mod local_data_tests {
     #[test]
     fn the_ctx_reads_the_input_record_the_server_fills() {
         let script = PlayerScript::load(&repo_layout()).unwrap();
-        let mut machine = Machine::new(&script, PlayerHost::new(PLAYER_ENTITY)).unwrap();
-        build_template(&mut machine).unwrap();
-        let objects = make_player(&mut machine).unwrap();
+        let (mut machine, objects) = player_machine(&script);
         let input = u128::from(ATTACK_PRESS_INPUT);
         let next = input + 1;
         assert_eq!(
@@ -441,10 +693,7 @@ mod local_data_tests {
             "no input"
         );
 
-        let mut record = InputRecord::default();
-        record.slots.count = SLOTS;
-        record.slots.values = vec![0; usize::from(SLOTS).div_ceil(2)];
-        record.slots.set_input(ATTACK_PRESS_INPUT);
+        let mut record = record_of(&[ATTACK_PRESS_INPUT]);
         record.bit_1 = Some(SPRINT_CONTROL);
         record.row_15 = Some(EMOTE);
         record.bit_8 =
@@ -513,5 +762,74 @@ mod local_data_tests {
             )),
             ON
         );
+    }
+
+    /// The client's history entries read the records the server keeps: an input's number by
+    /// its name CRC (through the ALC), the records it has been held for, whether it was pressed
+    /// (turned on) in the last records, and the records since its last press.
+    #[test]
+    fn the_history_reads_the_records_the_server_keeps() {
+        /// The ALC's interface entry that gives an input's number by its name CRC.
+        const INPUT_NUMBER: i64 = 0x828;
+        /// The history's entries: pressed in the last records (`FUN_146502a00`: the current
+        /// record and the given number before it), held for (`FUN_1464fe290`), records since
+        /// the press (`FUN_14651a5f0`).
+        const PRESSED_IN_LAST: i64 = 0x30;
+        const HELD_FOR: i64 = 0x60;
+        const SINCE_PRESS: i64 = 0x70;
+        const HELD_RECORDS: u128 = 3;
+        const OFF_RECORDS: u128 = 2;
+        const ATTACK_PRESS_NAME: &[u8] = b"attack_primary";
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let input = Value::Bits(u128::from(ATTACK_PRESS_INPUT));
+        let crc = Value::Bits(u128::from(name_crc(ATTACK_PRESS_NAME)));
+        assert_eq!(
+            object_slot(
+                &mut machine,
+                objects.alc.at(ALC_INTERFACE),
+                INPUT_NUMBER,
+                &[crc]
+            )
+            .bits()
+            .unwrap()
+                & u128::from(u32::MAX),
+            u128::from(ATTACK_PRESS_INPUT)
+        );
+        let history = objects.history;
+        let pressed_in_last = |machine: &mut Machine<'_, PlayerHost>, records: u128| {
+            low_byte(object_slot(
+                machine,
+                history,
+                PRESSED_IN_LAST,
+                &[input, Value::Bits(records)],
+            ))
+        };
+        set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+        assert_eq!(pressed_in_last(&mut machine, 0), ON);
+        for _ in 1..HELD_RECORDS {
+            set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+        }
+        assert_eq!(
+            low_byte(object_slot(&mut machine, history, HELD_FOR, &[input])),
+            HELD_RECORDS
+        );
+        assert_eq!(pressed_in_last(&mut machine, 0), OFF);
+        assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 2), OFF);
+        assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 1), ON);
+        for _ in 0..OFF_RECORDS {
+            set_input(&mut machine, &objects, &record_of(&[])).unwrap();
+        }
+        let since_press = HELD_RECORDS + OFF_RECORDS - 1;
+        assert_eq!(
+            low_byte(object_slot(&mut machine, history, HELD_FOR, &[input])),
+            OFF
+        );
+        assert_eq!(
+            low_byte(object_slot(&mut machine, history, SINCE_PRESS, &[input])),
+            since_press
+        );
+        assert_eq!(pressed_in_last(&mut machine, since_press - 1), OFF);
+        assert_eq!(pressed_in_last(&mut machine, since_press), ON);
     }
 }

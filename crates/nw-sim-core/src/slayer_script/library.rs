@@ -408,7 +408,7 @@ fn count(value: Value) -> Result<u32, MachineError> {
 }
 
 /// The engine's name CRC of `name` ([`NAME_CRC`]).
-fn name_crc(name: &[u8]) -> u32 {
+pub(super) fn name_crc(name: &[u8]) -> u32 {
     crc32fast::hash(&name.to_ascii_lowercase())
 }
 
