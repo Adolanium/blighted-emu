@@ -35,7 +35,7 @@ test-group = "sim-slow"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.sim.overrides]]
-filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places/))
+filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places|fire_cannon/))
     | (package(sim) & (
         test(=world::cage::tests::the_ledges_a_player_mantled_live_while_the_server_slid_hold_a_mantle_along_the_keys)
         | test(=world::cage::tests::the_town_wall_a_player_climbed_live_holds_a_mantle)

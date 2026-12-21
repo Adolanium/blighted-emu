@@ -78,6 +78,7 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::entity_ids::facet_of_raw_id;
 use nw_messages::items::{SYNC_GATHERED, SYNC_MOVED};
 use nw_messages::player_components::{NAME_TAG_GATHERING, NAME_TAG_IDLE, name_tag_member};
 use nw_messages::timeline_state::TimelineState;
@@ -89,6 +90,7 @@ use nw_messages::{
     entity_of_raw_id,
 };
 use nw_sim_core::Position;
+use nw_world::collision::SliceState;
 
 use super::abilities::held_abilities;
 use super::crafting::unowned;
@@ -1292,7 +1294,9 @@ impl SimWorld {
     /// open-world quest, its game event goes to the quest (a quest object), and the node is
     /// depleted until its respawn (a corpse is skinned). The depleted nodes whose time came grow
     /// back, and the gathered start objects whose delayed event ended go
-    /// ([`super::encounter_roots::EncounterObjects::tick`]).
+    /// ([`super::encounter_roots::EncounterObjects::tick`]). Each node's new state goes to the
+    /// level collision last ([`SimWorld::set_entity_state`]): a node restored or grown back by
+    /// a start or an instance change goes there in the next tick.
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
         self.nodes.tick(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
@@ -1327,6 +1331,9 @@ impl SimWorld {
                 0
             };
             self.end_gather(&gather, ended_before, now_ms);
+        }
+        for (gde_ref, state) in self.nodes.take_turned() {
+            self.set_entity_state(facet_of_raw_id(&gde_ref), state, now_ms);
         }
     }
 
@@ -2491,6 +2498,9 @@ pub(super) struct Nodes {
     by_point: HashMap<usize, usize>,
     /// The instance whose nodes these are, on an instance sim ([`SimWorld::fresh_instance_nodes`]).
     instance: Option<uuid::Uuid>,
+    /// The state each node took since the level collision last took them
+    /// ([`Self::take_turned`]): its entity's solids stand in that state.
+    turned: Vec<([u8; RAW_ID_LEN], SliceState)>,
 }
 
 impl Nodes {
@@ -2626,6 +2636,7 @@ impl Nodes {
             node.version += 1;
             node.last_change = NodeChange::Harvest;
             node.unsaved = true;
+            self.turned.push((node.gde_ref, SliceState::Depleted));
             if node.layout == Some(NodeLayout::BreakingWallsCannon) {
                 node.timeline_ends_at_ms = Some(now_ms.saturating_add(CANNON_TIMELINE_MS));
                 node.timeline_version = node.version;
@@ -2681,6 +2692,7 @@ impl Nodes {
         let index = self.nodes.len() - 1;
         self.by_ref.insert(saved.gde_ref, index);
         self.by_point.insert(saved.point, index);
+        self.turned.push((saved.gde_ref, SliceState::Depleted));
     }
 
     /// Every depleted node grows back now, its work and gatherers cleared; its grown state goes
@@ -2695,8 +2707,14 @@ impl Nodes {
             if node.respawn_at_ms.take().is_some() {
                 node.version += 1;
                 node.last_change = NodeChange::States;
+                self.turned.push((node.gde_ref, SliceState::Healthy));
             }
         }
+    }
+
+    /// The states the nodes took since the last call, oldest first.
+    pub(super) fn take_turned(&mut self) -> Vec<([u8; RAW_ID_LEN], SliceState)> {
+        std::mem::take(&mut self.turned)
     }
 
     /// The depleted nodes whose time came at `now_ms` grow back, and the Fire Cannon timelines
@@ -2713,6 +2731,7 @@ impl Nodes {
                 node.respawn_at_ms = None;
                 node.version += 1;
                 node.last_change = NodeChange::States;
+                self.turned.push((node.gde_ref, SliceState::Healthy));
             }
         }
     }
@@ -5365,13 +5384,46 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The Fire Cannon's gatherable, its game event, and its `BaseGatherTime` 2 and
+    /// `MinRespawnRate` 31 (build 25810808).
+    const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
+    const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
+    const CANNON_GATHER_MS: u64 = 2_000;
+    const CANNON_RESPAWN_MS: u64 = 31_000;
+    /// The id byte of the test cannon's `GdeRef`.
+    const CANNON_REF_BYTE: u8 = 0x3c;
+
+    /// Player `entity` of `world` (as [`admitted`] makes it) fires a Fire Cannon at its feet
+    /// at [`NOW`]; the sim ms its gather ends, which the world has played.
+    fn fire_cannon(world: &mut SimWorld, entity: Entity) -> u64 {
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            gather_ms: CANNON_GATHER_MS,
+            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
+            tradeskill: Some("None".to_owned()),
+            game_event: Some(CANNON_EVENT.to_owned()),
+            ..gatherable(CANNON, true)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(world, NUMBER, &[CANNON]);
+        world.gather_open_world(
+            entity,
+            NUMBER,
+            request(1, CANNON_REF_BYTE, CANNON),
+            &[],
+            NOW,
+        );
+        let end_ms = world
+            .open_gathers
+            .first()
+            .expect("the cannon is used")
+            .end_ms;
+        world.gathers_due(end_ms);
+        end_ms
+    }
+
     #[test]
     fn a_fire_cannon_plays_its_timeline_and_grows_back_in_its_own_slots() {
-        const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
-        const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
-        /// `BaseGatherTime` 2 and `MinRespawnRate` 31 (build 25810808).
-        const CANNON_GATHER_MS: u64 = 2_000;
-        const CANNON_RESPAWN_MS: u64 = 31_000;
         // Retail `12a_msq_08_destroyrune` 93.857 s, the first card of the cannon after its use:
         // controller Depleted, interact off, projectile spawner and ownership.
         const RETAIL_CARD_STATES: [&str; 4] = [
@@ -5384,23 +5436,7 @@ pub(crate) mod tests {
         // Retail 124.840 s: grown back, the interact on.
         const RETAIL_GROWN: [&str; 2] = ["020c010104", "06b22d010101"];
         let (mut world, entity) = admitted();
-        let mut content = (*world.content).clone();
-        content.gatherables = Gatherables::build([Gatherable {
-            gather_ms: CANNON_GATHER_MS,
-            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
-            tradeskill: Some("None".to_owned()),
-            game_event: Some(CANNON_EVENT.to_owned()),
-            ..gatherable(CANNON, true)
-        }]);
-        world.content = Arc::new(content);
-        place_nodes(&mut world, NUMBER, &[CANNON]);
-        world.gather_open_world(entity, NUMBER, request(1, 0x3c, CANNON), &[], NOW);
-        let end_ms = world
-            .open_gathers
-            .first()
-            .expect("the cannon is used")
-            .end_ms;
-        world.gathers_due(end_ms);
+        let end_ms = fire_cannon(&mut world, entity);
         let at = world
             .world
             .get::<Body>(entity)
@@ -5478,6 +5514,69 @@ pub(crate) mod tests {
     /// A saved depletion of a node on an instanced capital is not held again (the shared
     /// gathers of `09A_S16_ReroutePylonA` left it depleted for its 86,400 s respawn); one of a
     /// shared node is.
+    /// The Fire Cannon's wall is a solid of its entity's healthy state
+    /// ([`super::super::stated_solids`]): the fire opens it, and when the cannon grows back the
+    /// wall stands again and moves the player who stands in it to the nearest place where it
+    /// stands.
+    #[test]
+    fn a_fire_cannon_s_wall_opens_at_the_fire_and_moves_a_player_out_when_it_comes_back() {
+        use nw_sim_core::LevelGround;
+        use nw_sim_core::test_support::FlatGround;
+        use nw_world::collision::{
+            Body as Solid, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, Stands,
+            StatedBody,
+        };
+        use nw_world::collision_index::CollisionIndex;
+        /// The half width and the half height of the test wall, m: a player's body fits in it,
+        /// and its top is too high to land on.
+        const WALL_HALF_M: f32 = 2.0;
+        const WALL_HALF_HEIGHT_M: f32 = 4.0;
+        let (mut world, entity) = admitted();
+        let stands_at = |world: &SimWorld| {
+            world
+                .world
+                .get::<Body>(entity)
+                .map(|body| body.motion.position())
+                .expect("body")
+        };
+        let at = stands_at(&world);
+        let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = at.x;
+        place[1][3] = at.y;
+        place[2][3] = at.z + WALL_HALF_HEIGHT_M;
+        let index = Arc::new(CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [WALL_HALF_M, WALL_HALF_M, WALL_HALF_HEIGHT_M],
+            }],
+            bodies: vec![Solid { geometry: 0, place }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: cannon,
+                    state: SliceState::Healthy,
+                },
+            }],
+            ..LevelCollision::default()
+        }));
+        world.ground = Arc::new(LevelGround::new(FlatGround(at.z), Arc::clone(&index)));
+        world.content = Arc::new(PlayerContent {
+            entity_states: Arc::clone(index.entity_states()),
+            ..(*world.content).clone()
+        });
+        let states = index.entity_states();
+        let end_ms = fire_cannon(&mut world, entity);
+        assert_eq!(states.state_of(cannon), Some(SliceState::Depleted));
+        assert_eq!(stands_at(&world), at, "the open wall moves no one");
+        world.gathers_due(end_ms + CANNON_RESPAWN_MS);
+        assert_eq!(states.state_of(cannon), Some(SliceState::Healthy));
+        let out = stands_at(&world);
+        assert!(
+            out.horizontal_distance(at) > WALL_HALF_M,
+            "out of the wall: {out:?}"
+        );
+    }
+
     #[test]
     fn a_saved_depletion_of_an_instanced_capital_s_node_is_not_restored() {
         const PYLON_GUID: &str = "75fe1bfe-9b34-30fb-a1d0-f73e72b0709f";

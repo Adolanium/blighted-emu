@@ -83,7 +83,7 @@ fn member(door: &LevelDoor, component: u64, kind: DoorComponentKind) -> Option<B
             MemberState::PlacementObstruction(RETAIL_OBSTRUCTION)
         }
         DoorComponentKind::Gatherable => {
-            if !door.slice.contains(SWAPPED_SLICE_PART) {
+            if !swapped(door) {
                 return None;
             }
             MemberState::GatherableController(GatherableControllerState {
@@ -92,6 +92,27 @@ fn member(door: &LevelDoor, component: u64, kind: DoorComponentKind) -> Option<B
         }
     };
     Some(BundleMember { component, state })
+}
+
+/// Whether `door` is a swapped door slice, whose gatherable goes out `Depleted`.
+fn swapped(door: &LevelDoor) -> bool {
+    door.slice.contains(SWAPPED_SLICE_PART)
+}
+
+/// The GDE ids of the door capitals of `doors` whose gatherable goes out `Depleted`: their
+/// solids stand as the depleted entity's ([`super::SimWorld::set_entity_state`]).
+pub(super) fn depleted_capitals(doors: &LevelDoors) -> impl Iterator<Item = u64> + '_ {
+    doors
+        .doors
+        .iter()
+        .filter(|door| {
+            swapped(door)
+                && door
+                    .components_of(DoorComponentKind::Gatherable)
+                    .next()
+                    .is_some()
+        })
+        .map(|door| door.capital)
 }
 
 /// The level entity of `door`: its card and its components' spawn states.

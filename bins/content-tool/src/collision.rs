@@ -77,14 +77,15 @@ use nw_formats::rnr::{RNR_EXTENSION, RnrError, Shape, ShapeKind, parse_rnr};
 use nw_oodle::KrakenDecompressor;
 use nw_world::capitals::{capital_asset, capital_id, parse_capitals};
 use nw_world::collision::{
-    Affine, Body, BodyEntity, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision, NavMark,
-    NavMarkKind, QuestVolume, SliceState, SolidFor, compose, hull_planes, invert, place_of,
+    Affine, Body, BodyEntity, BodySource, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision,
+    NavMark, NavMarkKind, QuestVolume, SliceState, SolidFor, Stands, StatedBody, compose,
+    hull_planes, invert, place_of,
 };
 use nw_world::collision_index::CollisionIndex;
 use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
 use nw_world::records::WorldFile;
 use nw_world::settlements::TRADING_POST_BUILDING;
-use nw_world::slice_data::spawned_gde_id;
+use nw_world::slice_data::{distribution_gde_id, spawned_gde_id};
 use nw_world::water::WaterMap;
 
 use crate::distribution::{
@@ -1605,6 +1606,18 @@ struct Pending {
     distribution_row: Option<DistributionRow>,
 }
 
+impl Pending {
+    /// The GDE id of the level entity whose gatherable state its solids follow: its own
+    /// ([`Self::entity`]), or a distribution row's ([`distribution_gde_id`]); `None` for a chunk
+    /// and a slice placed later.
+    fn state_entity(&self) -> Option<u64> {
+        self.entity.or_else(|| {
+            self.distribution_row
+                .map(|row| distribution_gde_id(row.region, row.row))
+        })
+    }
+}
+
 /// A solid entity placed in the world.
 #[derive(Debug, Clone)]
 struct PlacedSolid {
@@ -1620,6 +1633,8 @@ struct PlacedSolid {
     mark: Option<NavMarkKind>,
     /// [`Pending::entity`] of the slice that places it.
     entity: Option<u64>,
+    /// [`Pending::state_entity`] of the slice that places it.
+    state_entity: Option<u64>,
     /// [`SolidOrigin::placement`].
     placement: u32,
     /// [`SolidOrigin::entity`].
@@ -2186,6 +2201,7 @@ fn collide(
                             solid_for: body.solid_for,
                             mark: body.mark,
                             entity: pending.entity,
+                            state_entity: pending.state_entity(),
                             placement,
                             name: Arc::clone(&body.name),
                             filter: Arc::clone(&body.filter),
@@ -2204,6 +2220,7 @@ fn collide(
                             solid_for: slot.solid_for,
                             mark: None,
                             entity: pending.entity,
+                            state_entity: pending.state_entity(),
                             placement,
                             name: Arc::clone(&no_entity),
                             filter: Arc::clone(&slot.filter),
@@ -2231,6 +2248,7 @@ fn collide(
                         solid_for: body.solid_for,
                         mark: body.mark,
                         entity: pending.entity,
+                        state_entity: pending.state_entity(),
                         placement,
                         name: body.name,
                         filter: body.filter,
@@ -2754,20 +2772,27 @@ fn place_solids(
             solid_for,
             mark,
             entity,
+            state_entity,
             placement,
             name,
             filter,
             nav_obstacle,
         } = solid;
+        let Some(stands) = deferred_state(*state, *moving) else {
+            continue;
+        };
         let mut put = |bodies: &mut dyn Iterator<Item = Body>| match group {
             Some(group) => {
-                if solid_for.player
-                    && let Some(stands) = deferred_state(*state, *moving)
-                {
+                if solid_for.player {
                     deferred_bodies[*group].of(stands).extend(bodies);
                 }
             }
             None => {
+                let stands = match (stands, *state_entity) {
+                    (None, _) | (Some(SliceState::Healthy), None) => None,
+                    (Some(SliceState::Depleted), None) => return,
+                    (Some(state), Some(entity)) => Some(Stands { entity, state }),
+                };
                 let origin = SolidOrigin {
                     placement: *placement,
                     entity: Arc::clone(name),
@@ -2776,7 +2801,7 @@ fn place_solids(
                     nav_obstacle: *nav_obstacle,
                 };
                 for body in bodies {
-                    sorted.put(body, *solid_for, *mark, *entity, &origin);
+                    sorted.put(body, *solid_for, (*mark, stands), *entity, &origin);
                 }
             }
         };
@@ -2844,18 +2869,19 @@ fn place_solids(
         geometries,
         bodies: sorted.bodies,
         deferred,
-        volumes: Vec::new(),
         ai_bodies: sorted.ai_bodies,
         player_only: sorted.player_only,
         nav_marks: sorted.nav_marks,
         entities: sorted.entities,
+        stated: sorted.stated,
     };
     Ok((collision, sorted.origins, sorted.ai_origins))
 }
 
-/// The gatherable state a solid of a deferred slice stands in (`Some(None)`: every state): its
-/// group's ([`SolidEntity::state`]); a solid that a timeline moves stands only while healthy,
-/// as stored, and not at all in the depleted group (`None`). Observed against the retail own
+/// The gatherable state a solid stands in (`Some(None)`: every state): its group's
+/// ([`SolidEntity::state`]); a solid that a timeline moves stands only while healthy, and not at
+/// all in the depleted group (`None`). The same for a deferred slice and for the level as it
+/// loads ([`StatedBody`]). Observed against the retail own
 /// places (level-collision note section 5.2): the Edengrove natural bridge's 118 timeline-bound
 /// solids held 488 own places, all while the bridge was healthy; the Great Cleave ice door's held
 /// none and stood over 63 own places of players who walked through it, all while it was depleted.
@@ -2899,6 +2925,7 @@ struct SortedBodies {
     player_only: Vec<u32>,
     nav_marks: Vec<NavMark>,
     entities: Vec<BodyEntity>,
+    stated: Vec<StatedBody>,
     /// The origin of each of [`Self::bodies`].
     origins: Vec<SolidOrigin>,
     /// The origin of each of [`Self::ai_bodies`].
@@ -2906,17 +2933,18 @@ struct SortedBodies {
 }
 
 impl SortedBodies {
-    /// Keeps `body` for the filters `solid_for` blocks, with its origin `origin`, and as a mark
-    /// of `mark`; a body that blocks the players keeps the level entity `entity` that places it.
+    /// Keeps `body` for the filters `solid_for` blocks, with its origin `origin`, as a mark of
+    /// `mark`, and standing in the entity state `stands` (`None`: in every state); a body that
+    /// blocks the players keeps the level entity `entity` that places it.
     fn put(
         &mut self,
         body: Body,
         solid_for: SolidFor,
-        mark: Option<NavMarkKind>,
+        (mark, stands): (Option<NavMarkKind>, Option<Stands>),
         entity: Option<u64>,
         origin: &SolidOrigin,
     ) {
-        if solid_for.player {
+        let source = if solid_for.player {
             let index = small_index(self.bodies.len());
             if !solid_for.ai {
                 self.player_only.push(index);
@@ -2926,9 +2954,17 @@ impl SortedBodies {
             }
             self.bodies.push(body);
             self.origins.push(origin.clone());
+            Some(BodySource::Level(index))
         } else if solid_for.ai {
             self.ai_bodies.push(body);
             self.ai_origins.push(origin.clone());
+            Some(BodySource::AiOnly(small_index(self.ai_bodies.len() - 1)))
+        } else {
+            None
+        };
+        if let (Some(body), Some(stands)) = (source, stands) {
+            let at = self.stated.partition_point(|stated| stated.body < body);
+            self.stated.insert(at, StatedBody { body, stands });
         }
         if let Some(kind) = mark {
             self.nav_marks.push(NavMark {
@@ -3310,29 +3346,33 @@ mod tests {
             filter: Arc::from("Structure"),
             nav_obstacle: None,
         };
+        let healthy = Some(Stands {
+            entity: WATCHTOWER,
+            state: SliceState::Healthy,
+        });
         let mut sorted = SortedBodies::default();
-        sorted.put(body(0), both, None, None, &origin(0));
-        sorted.put(
-            body(1),
-            SolidFor { ai: false, ..both },
-            None,
-            Some(WATCHTOWER),
-            &origin(1),
-        );
+        sorted.put(body(0), both, (None, None), None, &origin(0));
         sorted.put(
             body(2),
             SolidFor {
                 player: false,
                 ..both
             },
-            None,
+            (None, healthy),
             Some(WATCHTOWER),
             &origin(2),
         );
         sorted.put(
+            body(1),
+            SolidFor { ai: false, ..both },
+            (None, healthy),
+            Some(WATCHTOWER),
+            &origin(1),
+        );
+        sorted.put(
             body(3),
             SolidFor::default(),
-            Some(NavMarkKind::NoFloorVolume),
+            (Some(NavMarkKind::NoFloorVolume), healthy),
             None,
             &origin(3),
         );
@@ -3351,6 +3391,57 @@ mod tests {
             }],
             "only the players' bodies keep their entity"
         );
+        assert_eq!(
+            sorted
+                .stated
+                .iter()
+                .map(|stated| stated.body)
+                .collect::<Vec<_>>(),
+            [BodySource::Level(1), BodySource::AiOnly(0)],
+            "sorted by body; a body of no filter is none"
+        );
+    }
+
+    #[test]
+    fn a_solid_stands_in_its_group_s_state_and_a_moved_one_while_healthy() {
+        use SliceState::{Depleted, Healthy};
+        assert_eq!(deferred_state(None, false), Some(None));
+        assert_eq!(deferred_state(Some(Healthy), false), Some(Some(Healthy)));
+        assert_eq!(deferred_state(Some(Depleted), false), Some(Some(Depleted)));
+        assert_eq!(
+            deferred_state(None, true),
+            Some(Some(Healthy)),
+            "the Fire Cannon's wall debris"
+        );
+        assert_eq!(deferred_state(Some(Healthy), true), Some(Some(Healthy)));
+        assert_eq!(deferred_state(Some(Depleted), true), None);
+    }
+
+    #[test]
+    fn a_distribution_row_s_solids_follow_the_row_s_own_id() {
+        const REGION: [i16; 2] = [4, 2];
+        const ROW: u32 = 77;
+        let pending = |entity, distribution_row| Pending {
+            slice: ([0; GUID_LEN], 0),
+            place: IDENTITY_AFFINE,
+            depth: 0,
+            deferred: None,
+            variant: None,
+            meta: None,
+            entity,
+            kind: PlacementKind::Distribution,
+            distribution_row,
+        };
+        let row = Some(DistributionRow {
+            region: REGION,
+            row: ROW,
+        });
+        assert_eq!(
+            pending(None, row).state_entity(),
+            Some(distribution_gde_id(REGION, ROW))
+        );
+        assert_eq!(pending(Some(7), None).state_entity(), Some(7));
+        assert_eq!(pending(None, None).state_entity(), None, "a chunk");
     }
 
     #[test]

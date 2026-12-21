@@ -404,6 +404,27 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
         self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet, radius_m)
     }
+
+    /// Forgets each kept cell that a body of the cell's radius anywhere in it reaches into the
+    /// box from `min` to `max`: the rule judges it again on the next ask, over the solids that
+    /// stand now.
+    fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
+        self.ground.solids_changed(min, max);
+        if let Ok(mut cells) = self.cells.write() {
+            cells.retain(|&(column, row, _, radius_mm), _| {
+                // Cells of a level of some kilometres; a radius of a few metres.
+                #[allow(clippy::cast_precision_loss, reason = "cells of a level")]
+                let (low, radius_m) = (
+                    [column as f32 * CELL_M, row as f32 * CELL_M],
+                    radius_mm as f32 / MM_PER_M,
+                );
+                let reaches = (0..2).all(|axis| {
+                    low[axis] - radius_m <= max[axis] && low[axis] + CELL_M + radius_m >= min[axis]
+                });
+                !reaches
+            });
+        }
+    }
 }
 
 /// A ground without the walk map's answers: the solids, the navigation marks and the water of

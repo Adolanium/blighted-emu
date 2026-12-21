@@ -347,6 +347,28 @@ pub fn spawned_gde_id(position: [f64; AXES], yaw_degrees: f64, asset: &[u8; GUID
         | (asset_bits << ASSET_SHIFT)
 }
 
+/// The low 3 bits of a distribution row's GDE id.
+pub const DISTRIBUTION_TAG: u64 = 0b001;
+/// The bit widths and shifts of a distribution row's region cell, and the shift of its row.
+const REGION_CELL_BITS: u32 = 5;
+const REGION_X_SHIFT: u32 = 3;
+const REGION_Y_SHIFT: u32 = REGION_X_SHIFT + REGION_CELL_BITS;
+const ROW_SHIFT: u32 = REGION_Y_SHIFT + REGION_CELL_BITS;
+
+/// The GDE id of row `row` of the `region.distribution` of the region cell `region` (`r_+XX_+YY`:
+/// XX and YY): tag 1, the cell's x from bit 3 and y from bit 8, the row's index from bit 13.
+/// Observed (walk map findings 2026-11-24, lead 1 of 2026-12-07): 160,727 of the 160,727 tag-1
+/// gatherable cards of 1,223 retail ledgers name a row of their level by this id.
+pub fn distribution_gde_id(region: [i16; 2], row: u32) -> u64 {
+    let cell = |value: i16, shift: u32| {
+        (u64::from(value.cast_unsigned()) & ((1 << REGION_CELL_BITS) - 1)) << shift
+    };
+    DISTRIBUTION_TAG
+        | cell(region[0], REGION_X_SHIFT)
+        | cell(region[1], REGION_Y_SHIFT)
+        | (u64::from(row) << ROW_SHIFT)
+}
+
 /// The basis of quaternion `[x, y, z, w]`, by rows.
 pub(crate) fn quaternion_basis([x, y, z, w]: [f32; 4]) -> Basis {
     let [x, y, z, w] = [x, y, z, w].map(f64::from);
@@ -461,6 +483,20 @@ mod tests {
             ..Element::default()
         };
         parse_object_stream(&write_object_stream(&root).expect("write")).expect("read")
+    }
+
+    #[test]
+    fn a_distribution_row_id_holds_its_region_cell_as_the_retail_cards() {
+        /// The low 13 bits of the retail tag-1 cards of regions (4, 2), (4, 3) and (3, 1).
+        const RETAIL_CELLS: [([i16; 2], u64); 3] =
+            [([4, 2], 0x221), ([4, 3], 0x321), ([3, 1], 0x119)];
+        const ROW: u32 = 1_234;
+        const CELL_MASK: u64 = (1 << ROW_SHIFT) - 1;
+        for (region, low_bits) in RETAIL_CELLS {
+            let id = distribution_gde_id(region, ROW);
+            assert_eq!(id & CELL_MASK, low_bits, "{region:?}");
+            assert_eq!(id >> ROW_SHIFT, u64::from(ROW));
+        }
     }
 
     #[test]

@@ -2480,17 +2480,43 @@ pub fn landing_place(
             .water_surface(x, y, sea_level_m)
             .is_none_or(|surface| floor >= surface);
         let feet = Position { x, y, z: floor };
-        let body_inside_solid = [STEP_UP_M, CapsuleShape::Default.height_m() / 2.0]
-            .into_iter()
-            .any(|over_m| {
-                ground.inside_solid(Position {
-                    z: floor + over_m,
-                    ..feet
-                })
-            });
-        (dry && !body_inside_solid && capsule_fits(ground, feet, CapsuleShape::Default))
-            .then_some(feet)
+        (dry && stands_free(ground, feet)).then_some(feet)
     })
+}
+
+/// Whether a standing body with its feet at `feet` is free of the solids of `ground`: no solid
+/// round its knee or its middle ([`Ground::inside_solid`]: a capsule wholly inside a closed
+/// solid meets none of its faces) and room for its standing capsule ([`capsule_fits`]).
+fn stands_free(ground: &(impl Ground + ?Sized), feet: Position) -> bool {
+    let inside = [STEP_UP_M, CapsuleShape::Default.height_m() / 2.0]
+        .into_iter()
+        .any(|over_m| {
+            ground.inside_solid(Position {
+                z: feet.z + over_m,
+                ..feet
+            })
+        });
+    !inside && capsule_fits(ground, feet, CapsuleShape::Default)
+}
+
+/// Where a body whose feet are at `feet` goes when it is inside a solid of `ground` there (not
+/// free of the solids where it stands, [`stands_free`]): the nearest place where it lands
+/// ([`landing_place`], with the sea at `sea_level_m`); `None` when it is free at `feet` or no
+/// place within the search has room. A body set down in a solid, or one that a solid comes back on,
+/// is not held in it. Observed (the Fire Cannon's timeline `gimmick_breakingwallscannon_01`,
+/// layer `Debris_Reset_Player_Teleport` 29.65 to 29.85 s, before the wall's collision comes
+/// back at 29.8 s): retail moves the players in the wall's gap to a point beside it (its
+/// `Player_Teleporter_Point`); the nearest free place is ours for every solid. Observed (VM
+/// 2026-12-21): a player held in the cannon's wall stood 50 s with no capsule size fitting.
+pub fn out_of_solid(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    sea_level_m: f32,
+) -> Option<Position> {
+    if stands_free(ground, feet) {
+        return None;
+    }
+    landing_place(ground, feet, sea_level_m).filter(|place| *place != feet)
 }
 
 /// Whether the middle line of the capsule of `shape` with its feet at `feet` is free of the
@@ -10224,6 +10250,173 @@ mod tests {
         const BACK: [f32; 2] = [740.0, 694.0];
         let walked = forward_walk_m(&amrine(), START, yaw_toward([START[0], START[1]], BACK));
         assert!(walked >= SLIDE_WALK_M, "walked {walked} m");
+    }
+
+    /// Where a body walking on the forward key from the first point of `way` toward each next
+    /// point in turn ends, on `ground` with the sea at `sea_level_m`, the walk starting on the
+    /// floor under `z`: it leaves a point for the next one once within [`WAY_REACHED_M`] of it,
+    /// or after [`WAY_LEG_RECORDS`] records.
+    #[cfg(feature = "local-data")]
+    fn walk_way(ground: &impl Ground, sea_level_m: f32, way: &[[f32; 2]], z: f32) -> Position {
+        let [x, y] = way[0];
+        let mut character = Character::new(Position {
+            x,
+            y,
+            z: ground.floor_at(x, y, z).expect("a floor"),
+        });
+        for target in &way[1..] {
+            for _ in 0..WAY_LEG_RECORDS {
+                let at = character.position;
+                if (target[0] - at.x).hypot(target[1] - at.y) <= WAY_REACHED_M {
+                    break;
+                }
+                let yaw = yaw_toward([at.x, at.y], *target);
+                character.step(CharacterInput { yaw, ..input(1, 0) }, ground, sea_level_m);
+            }
+        }
+        character.position
+    }
+
+    /// How near a point of a way a walk comes before it goes on to the next one, m.
+    #[cfg(feature = "local-data")]
+    const WAY_REACHED_M: f32 = 0.5;
+    /// The most records a walk takes toward one point of a way: 5 s.
+    #[cfg(feature = "local-data")]
+    const WAY_LEG_RECORDS: u32 = 150;
+
+    /// The Fire Cannon walls of `12A_MSQ_08_DestroyRune` on the open world: each is the
+    /// timeline-bound collision of its cannon's debris, which stands while the cannon is healthy
+    /// and goes while it is depleted ([`nw_world::collision::StatedBody`]). The ways are the
+    /// ones a player walked on the VM (2026-12-21, sim log): in through the north wall and out
+    /// through the south wall. A wall that comes back on a body in its gap (`GAP`) moves it to
+    /// the nearest place where it stands ([`out_of_solid`]), and the mobs' walk map judges the
+    /// wall's face (`FACE`) again ([`Ground::solids_changed`]). The VM body stood 50 s with no
+    /// capsule size fitting at `HELD`, in the rock beside the south wall (a solid of no entity,
+    /// there with the wall gone too): it goes out of that rock the same way.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_fire_cannon_walls_stand_only_while_their_cannons_are_healthy() {
+        use nw_world::collision::SliceState;
+
+        use crate::walk_map::{MOB_BODY, WalkMapGround};
+
+        const NORTH_WAY: [[f32; 2]; 4] = [
+            [7807.94, 3611.91],
+            [7812.455, 3607.355],
+            [7817.319, 3597.69],
+            [7818.746, 3592.066],
+        ];
+        const SOUTH_WAY: [[f32; 2]; 4] = [
+            [7814.715, 3571.073],
+            [7809.847, 3571.415],
+            [7800.409, 3565.863],
+            [7788.313, 3562.259],
+        ];
+        /// The height the ways start from, m.
+        const WAY_Z: f32 = 188.5;
+        const HELD: Position = Position {
+            x: 7803.275,
+            y: 3565.4575,
+            z: 187.46,
+        };
+        /// A place of the south way 1.5 m into the south wall.
+        const GAP: [f32; 2] = [7801.756, 3566.655];
+        /// A place of the south way 0.1 m before the south wall's face: a mob body there reaches
+        /// into the wall.
+        const FACE: [f32; 2] = [7803.135, 3567.467];
+        /// The height over the floor where a way meets the wall, m.
+        const CHEST_M: f32 = 1.0;
+        /// How far from where it stood the body may be moved out of the wall, m.
+        const MOVED_OUT_M: f32 = 6.0;
+        let (ground, sea) = open_world();
+        let states = std::sync::Arc::clone(ground.collision().entity_states());
+        let on_floor = |[x, y]: [f32; 2]| Position {
+            x,
+            y,
+            z: ground.floor_at(x, y, WAY_Z).expect("a floor"),
+        };
+        let cannon_of = |way: &[[f32; 2]]| {
+            way.windows(2)
+                .find_map(|leg| {
+                    let chest = |point| {
+                        let feet = on_floor(point);
+                        Position {
+                            z: feet.z + CHEST_M,
+                            ..feet
+                        }
+                    };
+                    let (_, entity) = ground.first_solid(chest(leg[0]), chest(leg[1]))?;
+                    entity.filter(|entity| states.state_of(*entity).is_some())
+                })
+                .expect("a stated wall on the way")
+        };
+        let (north, south) = (cannon_of(&NORTH_WAY), cannon_of(&SOUTH_WAY));
+        assert_ne!(north, south, "each wall is its own cannon's");
+        let end = |way: &[[f32; 2]]| {
+            let [x, y] = way[way.len() - 1];
+            let at = walk_way(&ground, sea, way, WAY_Z);
+            (x - at.x).hypot(y - at.y)
+        };
+        let (gap, face) = (on_floor(GAP), on_floor(FACE));
+        let mob_map = WalkMapGround::new(&ground, MOB_BODY, true);
+        let stale_map = WalkMapGround::new(&ground, MOB_BODY, true);
+        let set = |cannon: u64, state: SliceState| {
+            let area = states.set(cannon, state).expect("the wall changes");
+            mob_map.solids_changed(
+                [area.min()[0], area.min()[1]],
+                [area.max()[0], area.max()[1]],
+            );
+        };
+        let moved_out = |from: Position| {
+            let out = out_of_solid(&ground, from, sea).expect("a place out of the solid");
+            assert!(stands_free(&ground, out));
+            let moved_m = from.horizontal_distance(out);
+            assert!(moved_m <= MOVED_OUT_M, "moved {moved_m} m");
+        };
+        assert!(
+            end(&NORTH_WAY) > WAY_REACHED_M,
+            "the healthy north wall stops the body"
+        );
+        assert!(
+            end(&SOUTH_WAY) > WAY_REACHED_M,
+            "the healthy south wall stops the body"
+        );
+        assert!(
+            mob_map.no_stand(face),
+            "no mob stands at the healthy wall's face"
+        );
+        assert!(stale_map.no_stand(face));
+
+        set(north, SliceState::Depleted);
+        set(south, SliceState::Depleted);
+        assert!(end(&NORTH_WAY) <= WAY_REACHED_M, "in through the north gap");
+        assert!(
+            end(&SOUTH_WAY) <= WAY_REACHED_M,
+            "out through the south gap"
+        );
+        assert_eq!(
+            out_of_solid(&ground, gap, sea),
+            None,
+            "the open gap holds no one"
+        );
+        assert!(!mob_map.no_stand(face), "a mob stands where the wall was");
+        assert!(
+            stale_map.no_stand(face),
+            "a map not told keeps its old answer"
+        );
+        moved_out(HELD);
+
+        set(south, SliceState::Healthy);
+        assert!(
+            !stands_free(&ground, gap),
+            "the wall back holds the body in its gap"
+        );
+        moved_out(gap);
+        assert!(
+            mob_map.no_stand(face),
+            "the wall back closes its face to the mobs"
+        );
+        set(north, SliceState::Healthy);
     }
 
     /// A ground that counts each question asked of it and passes it on to `ground`.

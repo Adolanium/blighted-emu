@@ -10,16 +10,21 @@
 //! A convex shape and a closed mesh (each edge of its triangles shared by exactly two of them,
 //! once each way) are solid: [`CollisionIndex::contains`] holds the points inside them. An open
 //! mesh (a deck slab of one face) is only its surface.
+//!
+//! A body that stands in one state of its level entity only ([`crate::collision::StatedBody`])
+//! is in the index all the time; every query leaves it out while the entity is in the other
+//! state ([`EntityStates`]).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nw_formats::rigid::{Vec3, add, cross, dot, length, scale, sub};
 
 use crate::collision::{
-    Affine, Body, Geometry, LevelCollision, NavMark, NavMarkKind, invert, transform_point,
-    transform_vector,
+    Affine, Body, BodySource, Geometry, LevelCollision, NavMark, NavMarkKind, SliceState, Stands,
+    invert, transform_point, transform_vector,
 };
 
 /// The highest surface above a body's feet that can be its floor, m: the highest obstacle the
@@ -83,6 +88,18 @@ impl Bounds {
         min: [f32::INFINITY; AXES],
         max: [f32::NEG_INFINITY; AXES],
     };
+
+    /// Its lowest corner.
+    #[must_use]
+    pub const fn min(&self) -> Vec3 {
+        self.min
+    }
+
+    /// Its highest corner.
+    #[must_use]
+    pub const fn max(&self) -> Vec3 {
+        self.max
+    }
 
     /// Whether `point` is in the box (its faces count as in).
     #[must_use]
@@ -225,11 +242,126 @@ enum Faces {
     Both,
 }
 
+/// The gatherable state of each level entity whose bodies stand in one of its states only
+/// ([`LevelCollision::stated`]), shared by the indexes over the level's bodies and by the server
+/// that changes the states ([`CollisionIndex::entity_states`]): a query leaves out a body while
+/// its entity is in the other state. Every entity is healthy as the level loads.
+#[derive(Debug, Default)]
+pub struct EntityStates {
+    /// The entities' GDE ids, sorted.
+    entities: Vec<u64>,
+    /// Whether each entity is depleted, by its place in `entities`.
+    depleted: Vec<AtomicBool>,
+    /// The box of each entity's stated bodies, by its place in `entities`.
+    areas: Vec<Bounds>,
+}
+
+impl EntityStates {
+    /// The entities of `collision`'s stated bodies, each healthy, with the box of its bodies
+    /// (shapes by `local_bounds`).
+    fn of(collision: &LevelCollision, local_bounds: &[Bounds]) -> Self {
+        let mut entities: Vec<u64> = collision
+            .stated
+            .iter()
+            .map(|stated| stated.stands.entity)
+            .collect();
+        entities.sort_unstable();
+        entities.dedup();
+        let mut areas = vec![Bounds::EMPTY; entities.len()];
+        for stated in &collision.stated {
+            let body = match stated.body {
+                BodySource::Level(index) => collision.bodies.get(index as usize),
+                BodySource::AiOnly(index) => collision.ai_bodies.get(index as usize),
+            };
+            let bounds = body.and_then(|body| {
+                local_bounds
+                    .get(body.geometry as usize)
+                    .map(|local| local.placed(&body.place))
+            });
+            if let (Ok(slot), Some(bounds)) =
+                (entities.binary_search(&stated.stands.entity), bounds)
+            {
+                areas[slot] = areas[slot].join(&bounds);
+            }
+        }
+        Self {
+            depleted: entities.iter().map(|_| AtomicBool::new(false)).collect(),
+            entities,
+            areas,
+        }
+    }
+
+    /// The place of `entity` in `entities`.
+    fn slot_of(&self, entity: u64) -> Option<usize> {
+        self.entities.binary_search(&entity).ok()
+    }
+
+    /// The state of level entity `entity` (by its GDE id); `None` for an entity with no stated
+    /// body.
+    pub fn state_of(&self, entity: u64) -> Option<SliceState> {
+        self.slot_of(entity).map(|slot| {
+            if self.depleted[slot].load(Ordering::Relaxed) {
+                SliceState::Depleted
+            } else {
+                SliceState::Healthy
+            }
+        })
+    }
+
+    /// Puts level entity `entity` (by its GDE id) in `state`: the box of its stated bodies when
+    /// that changed its state; `None` when it was in `state` already or has no stated body.
+    pub fn set(&self, entity: u64, state: SliceState) -> Option<Bounds> {
+        let slot = self.slot_of(entity)?;
+        let depleted = state == SliceState::Depleted;
+        (self.depleted[slot].swap(depleted, Ordering::Relaxed) != depleted)
+            .then(|| self.areas[slot])
+    }
+
+    /// Whether a body of `stated` stands now.
+    fn stands(&self, stated: StatedSlot) -> bool {
+        let depleted = self.depleted[stated.slot as usize].load(Ordering::Relaxed);
+        depleted == (stated.state == SliceState::Depleted)
+    }
+
+    /// The slot of the entity of `stands`, with the state it stands in.
+    fn slot_for(&self, stands: Stands) -> Option<StatedSlot> {
+        Some(StatedSlot {
+            slot: small_index(self.slot_of(stands.entity)?),
+            state: stands.state,
+        })
+    }
+}
+
+/// Two are equal when they hold the same entities in the same states.
+impl PartialEq for EntityStates {
+    fn eq(&self, other: &Self) -> bool {
+        let states = |states: &Self| {
+            states
+                .entities
+                .iter()
+                .map(|entity| states.state_of(*entity))
+                .collect::<Vec<_>>()
+        };
+        self.entities == other.entities
+            && self.areas == other.areas
+            && states(self) == states(other)
+    }
+}
+
+/// The entity of a stated body, by its place in [`EntityStates`], and the state it stands in.
+#[derive(Debug, Clone, Copy)]
+struct StatedSlot {
+    slot: u32,
+    state: SliceState,
+}
+
 /// A body with its bounds and the level entity that places it.
 #[derive(Debug, Clone, Copy)]
 struct PlacedBody {
     body: Body,
     bounds: Bounds,
+    /// The entity state it stands in; `None` when it stands in every state.
+    stated: Option<StatedSlot>,
     entity: Option<u64>,
     /// Its index among the bodies the index was made from ([`CollisionIndex::floor_body_at`]).
     source: u32,
@@ -394,26 +526,53 @@ pub struct CollisionIndex {
     shapes: Arc<Shapes>,
     bodies: Vec<PlacedBody>,
     grid: BoxGrid,
+    states: Arc<EntityStates>,
 }
 
 impl CollisionIndex {
     /// The index of `collision`, each body with its level entity. A body whose geometry index is
     /// out of range or whose place cannot be inverted is left out.
+    /// A body that stands in one state of its entity only ([`LevelCollision::stated`]) stands
+    /// while the entity is in that state ([`Self::entity_states`]).
     pub fn new(collision: LevelCollision) -> Self {
+        let local_bounds: Vec<Bounds> = collision.geometries.iter().map(geometry_bounds).collect();
+        let states = EntityStates::of(&collision, &local_bounds);
         let entities: Vec<Option<u64>> = (0u32..)
             .take(collision.bodies.len())
             .map(|body| collision.entity_of(body))
+            .collect();
+        let stated: Vec<Option<StatedSlot>> = (0u32..)
+            .take(collision.bodies.len())
+            .map(|body| {
+                collision
+                    .stands_of(BodySource::Level(body))
+                    .and_then(|stands| states.slot_for(stands))
+            })
             .collect();
         let LevelCollision {
             geometries, bodies, ..
         } = collision;
         let shapes = Shapes {
-            local_bounds: geometries.iter().map(geometry_bounds).collect(),
+            local_bounds,
             trees: geometries.iter().map(mesh_tree).collect(),
             closed: geometries.iter().map(is_closed_mesh).collect(),
             geometries,
         };
-        Self::over(Arc::new(shapes), bodies.into_iter().zip(entities))
+        Self::over(
+            Arc::new(shapes),
+            Arc::new(states),
+            bodies
+                .into_iter()
+                .zip(entities)
+                .zip(stated)
+                .map(|((body, entity), stated)| (body, entity, stated)),
+        )
+    }
+
+    /// The states of the level entities whose bodies stand in one state only: every index made
+    /// from this one shares them ([`Self::with_stated_bodies`]).
+    pub fn entity_states(&self) -> &Arc<EntityStates> {
+        &self.states
     }
 
     /// The number of closed meshes among the shapes.
@@ -428,7 +587,9 @@ impl CollisionIndex {
             return false;
         };
         self.grid.bodies_in(column, row).iter().any(|&index| {
-            let placed = &self.bodies[index as usize];
+            let Some(placed) = self.standing(index) else {
+                return false;
+            };
             let bounds = &placed.bounds;
             (0..AXES).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
                 && self.body_contains(placed, point)
@@ -475,18 +636,37 @@ impl CollisionIndex {
     /// An index over other `bodies` of this index's level, sharing its shapes (the solids of a
     /// deferred slice the server shows).
     pub fn with_bodies(&self, bodies: Vec<Body>) -> Self {
+        self.with_stated_bodies(bodies.into_iter().map(|body| (body, None)).collect())
+    }
+
+    /// An index over other `bodies` of this index's level (the mobs' filter,
+    /// [`LevelCollision::stated_bodies_for`]), sharing its shapes and its entity states: a body
+    /// with a state stands while its entity is in it.
+    pub fn with_stated_bodies(&self, bodies: Vec<(Body, Option<Stands>)>) -> Self {
         Self::over(
             Arc::clone(&self.shapes),
-            bodies.into_iter().map(|body| (body, None)),
+            Arc::clone(&self.states),
+            bodies.into_iter().map(|(body, stands)| {
+                (
+                    body,
+                    None,
+                    stands.and_then(|stands| self.states.slot_for(stands)),
+                )
+            }),
         )
     }
 
-    /// The index of `bodies` (each with its level entity) over `shapes`.
-    fn over(shapes: Arc<Shapes>, bodies: impl Iterator<Item = (Body, Option<u64>)>) -> Self {
+    /// The index of `bodies` (each with its level entity and the entity state it stands in)
+    /// over `shapes`, with the entity states `states`.
+    fn over(
+        shapes: Arc<Shapes>,
+        states: Arc<EntityStates>,
+        bodies: impl Iterator<Item = (Body, Option<u64>, Option<StatedSlot>)>,
+    ) -> Self {
         let bodies: Vec<PlacedBody> = (0u32..)
             .zip(bodies)
-            .filter(|(_, (body, _))| invert(&body.place).is_some())
-            .filter_map(|(source, (body, entity))| {
+            .filter(|(_, (body, ..))| invert(&body.place).is_some())
+            .filter_map(|(source, (body, entity, stated))| {
                 let bounds = shapes
                     .local_bounds
                     .get(body.geometry as usize)?
@@ -494,6 +674,7 @@ impl CollisionIndex {
                 Some(PlacedBody {
                     body,
                     bounds,
+                    stated,
                     entity,
                     source,
                 })
@@ -504,7 +685,18 @@ impl CollisionIndex {
             shapes,
             bodies,
             grid,
+            states,
         }
+    }
+
+    /// The body of index `index` when it stands now: `None` while its entity is in the state it
+    /// does not stand in ([`EntityStates`]).
+    fn standing(&self, index: u32) -> Option<&PlacedBody> {
+        let placed = &self.bodies[index as usize];
+        placed
+            .stated
+            .is_none_or(|stated| self.states.stands(stated))
+            .then_some(placed)
     }
 
     /// The number of placed bodies.
@@ -547,6 +739,9 @@ impl CollisionIndex {
             + size_of_val(self.bodies.as_slice())
             + size_of_val(self.grid.starts.as_slice())
             + size_of_val(self.grid.items.as_slice())
+            + size_of_val(self.states.entities.as_slice())
+            + size_of_val(self.states.depleted.as_slice())
+            + size_of_val(self.states.areas.as_slice())
     }
 
     /// The triangles of the bodies whose ground-plane bounds meet the box from `min` to `max`
@@ -579,7 +774,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
-                    let placed = &self.bodies[index as usize];
+                    let Some(placed) = self.standing(index) else {
+                        continue;
+                    };
                     let meets = (0..2).all(|axis| {
                         placed.bounds.min[axis] <= max[axis] && placed.bounds.max[axis] >= min[axis]
                     });
@@ -653,7 +850,9 @@ impl CollisionIndex {
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
         let mut best: Option<(f32, u32)> = None;
         for &index in self.grid.bodies_in(column, row) {
-            let placed = &self.bodies[index as usize];
+            let Some(placed) = self.standing(index) else {
+                continue;
+            };
             let bounds = &placed.bounds;
             if x < bounds.min[0]
                 || x > bounds.max[0]
@@ -744,7 +943,9 @@ impl CollisionIndex {
         candidates.dedup();
         let mut best: Option<f32> = None;
         for index in candidates {
-            let placed = &self.bodies[index as usize];
+            let Some(placed) = self.standing(index) else {
+                continue;
+            };
             let bounds = &placed.bounds;
             if x + radius < bounds.min[0]
                 || x - radius > bounds.max[0]
@@ -884,7 +1085,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
-                    let placed = &self.bodies[index as usize];
+                    let Some(placed) = self.standing(index) else {
+                        continue;
+                    };
                     if !placed.bounds.meets(&around) {
                         continue;
                     }
@@ -994,7 +1197,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
-                    let placed = &self.bodies[index as usize];
+                    let Some(placed) = self.standing(index) else {
+                        continue;
+                    };
                     let reach = best.map_or(length, |(t, _, _)| t);
                     if placed.bounds.clip(from, unit, reach).is_none() {
                         continue;
@@ -2365,6 +2570,66 @@ mod tests {
             bodies,
             ..LevelCollision::default()
         })
+    }
+
+    /// A wall that stands while its entity is healthy and a ramp that stands while it is
+    /// depleted, as the Fire Cannon's wall debris and a gatherable's `Depleted` entity: the
+    /// level's index and the mobs' index made from it leave out each body in the other state,
+    /// and the state's change gives the box of the entity's bodies.
+    #[test]
+    fn a_stated_body_stands_only_while_its_entity_is_in_its_state() {
+        use crate::collision::{Stands, StatedBody};
+        const CANNON: u64 = 0xc45a_c78f_0000_0003;
+        const OTHER: u64 = 0x0000_0000_0000_0003;
+        let wall = Body {
+            geometry: 0,
+            place: moved(10.0, 0.0, 1.0),
+        };
+        let ramp = Body {
+            geometry: 0,
+            place: moved(20.0, 0.0, 1.0),
+        };
+        let stated = |body, state| StatedBody {
+            body,
+            stands: Stands {
+                entity: CANNON,
+                state,
+            },
+        };
+        let collision = LevelCollision {
+            level: "lv".to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: [1.0, 1.0, 1.0],
+            }],
+            bodies: vec![wall, ramp],
+            stated: vec![
+                stated(BodySource::Level(0), SliceState::Healthy),
+                stated(BodySource::Level(1), SliceState::Depleted),
+            ],
+            ..LevelCollision::default()
+        };
+        let mob_bodies = collision.stated_bodies_for(crate::collision::QueryFilter::Ai);
+        let level = CollisionIndex::new(collision);
+        let mobs = level.with_stated_bodies(mob_bodies);
+        let floors =
+            |index: &CollisionIndex| [10.0, 20.0].map(|x| index.floor_at(x, 0.0, 2.5).is_some());
+        assert_eq!(floors(&level), [true, false], "healthy as the level loads");
+        assert_eq!(floors(&mobs), [true, false]);
+        let states = level.entity_states();
+        assert_eq!(states.state_of(CANNON), Some(SliceState::Healthy));
+        assert_eq!(states.state_of(OTHER), None, "no stated body");
+        assert_eq!(states.set(OTHER, SliceState::Depleted), None);
+        let area = states.set(CANNON, SliceState::Depleted).expect("a change");
+        assert_eq!(area.min(), [9.0, -1.0, 0.0]);
+        assert_eq!(area.max(), [21.0, 1.0, 2.0]);
+        assert_eq!(states.set(CANNON, SliceState::Depleted), None, "no change");
+        assert_eq!(floors(&level), [false, true]);
+        assert_eq!(floors(&mobs), [false, true]);
+        assert!(level.raycast([10.0, -5.0, 1.0], [10.0, 5.0, 1.0]).is_none());
+        assert!(!level.contains([10.0, 0.0, 1.0]));
+        states.set(CANNON, SliceState::Healthy);
+        assert_eq!(floors(&level), [true, false], "grown back");
+        assert!(level.contains([10.0, 0.0, 1.0]));
     }
 
     /// The player capsule's radius ([`CollisionIndex::round_floor_at`]'s callers).
