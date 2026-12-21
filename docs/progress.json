@@ -132,8 +132,12 @@
           "proof": "live",
           "checks": [
             {
-              "check": "Cert bypass, Steam offline login.",
+              "check": "Cert bypass.",
               "proof": "live"
+            },
+            {
+              "check": "The patched copy asks Steam for a real login ticket, like retail (tests only, 2026-12-20): the offline Steam ticket change (an empty ticket) is gone from `scripts/patch-client.py` and the launcher. The launcher's patch set revision is 3, so the next Play rebuilds every player's copy. Steam must run online. An empty or unsigned ticket still logs in, with no Steam id. Not yet played live.",
+              "proof": "tests"
             },
             {
               "check": "The patch markers hold an edit set revision: a new revision, or an old marker of none, rebuilds the patched exe or pak once.",
@@ -198,7 +202,7 @@
               "proof": "tests"
             },
             {
-              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
+              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, typed chat, the Amazon account link changes and the paste filter, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
               "proof": "tests"
             },
             {
@@ -1949,7 +1953,7 @@
               "proof": "tests"
             },
             {
-              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Clients patched with the offline Steam ticket change send an empty ticket, so no id arrives from them. Not proved on a real ticket: no capture or log holds one.",
+              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Not proved on a real ticket: no capture or log holds one.",
               "proof": "tests"
             }
           ]
