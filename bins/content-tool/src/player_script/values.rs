@@ -372,11 +372,13 @@ pub(super) fn map_end(end: &End, map: &mut impl FnMut(NodeId) -> NodeId) -> End 
             arguments,
             floats,
             stack,
+            own_stack,
         } => End::Tail {
             callee: map(*callee),
             arguments: arguments.map(&mut *map),
             floats: floats.map(&mut *map),
             stack: stack.iter().map(|value| map(*value)).collect(),
+            own_stack: *own_stack,
         },
     }
 }

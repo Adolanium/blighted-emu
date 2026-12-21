@@ -1297,6 +1297,22 @@ impl Reader<'_, '_> {
         self.call_inputs(state, callee, stack_start)
     }
 
+    /// The end of a path in a call of `inputs` ([`Function::call`]) that does not come back:
+    /// a jump (`own_stack`) or a call that does not return.
+    fn tail(
+        &mut self,
+        (callee, arguments, floats, stack): (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>),
+        own_stack: bool,
+    ) -> End {
+        End::Tail {
+            callee: self.use_value(callee, "tail"),
+            arguments,
+            floats,
+            stack,
+            own_stack,
+        }
+    }
+
     /// The callee `target`, a function the reader reads next when it follows the call.
     fn direct(&mut self, target: u64) -> NodeId {
         self.calls.insert(target);
@@ -1304,7 +1320,10 @@ impl Reader<'_, '_> {
     }
 
     /// A call of `callee` from `state`, its stack arguments from `stack_start` above the stack
-    /// pointer: the callee and the integer, float and stack arguments.
+    /// pointer: the callee and the integer, float and stack arguments. A jump out of the function
+    /// with its frame gone leaves the stack as it is: the callee's stack arguments are the
+    /// function's own, with what it wrote over them, to the last byte it wrote (the machine
+    /// passes the rest of its own on).
     fn call_inputs(
         &mut self,
         state: &State,
@@ -1319,6 +1338,21 @@ impl Reader<'_, '_> {
         let floats = FLOAT_ARGUMENTS.map(|register| self.full(state, register));
         let mut stack = Vec::new();
         let mut slot = state.depth + stack_start;
+        if stack_start == STACK_ARGUMENT_START && state.depth == 0 {
+            let written_end = state
+                .stack
+                .range(slot..)
+                .map(|(start, (_, held))| start + i64::from(*held))
+                .max()
+                .unwrap_or(slot);
+            while slot < written_end {
+                let value = self.own_stack_argument(state, slot);
+                self.taken(state, value);
+                stack.push(value);
+                slot += i64::from(QWORD);
+            }
+            return (callee, arguments, floats, stack);
+        }
         while state.fresh.contains(&slot) {
             let value = self.stack_read(state, slot, QWORD);
             self.taken(state, value);
@@ -1326,6 +1360,52 @@ impl Reader<'_, '_> {
             slot += i64::from(QWORD);
         }
         (callee, arguments, floats, stack)
+    }
+
+    /// The function's own stack argument at `slot` as it is now: the caller's, with the bytes the
+    /// function wrote over it.
+    fn own_stack_argument(&mut self, state: &State, slot: i64) -> NodeId {
+        let number =
+            (slot - STACK_ARGUMENT_START) / i64::from(QWORD) + ARGUMENT_REGISTERS.len() as i64 + 1;
+        let own = self.add(Node::StackArg(
+            u8::try_from(number).expect("a stack argument number"),
+        ));
+        let end = slot + i64::from(QWORD);
+        let inside: Vec<(i64, NodeId, u32)> = state
+            .stack
+            .range(slot..end)
+            .map(|(start, (value, held))| (*start, *value, *held))
+            .collect();
+        if inside.is_empty() {
+            return own;
+        }
+        let mut pieces = Vec::new();
+        let mut at = slot;
+        for (start, value, held) in inside {
+            if start > at {
+                let size = u32::try_from(start - at).expect("a gap inside a slot");
+                pieces.push(Piece {
+                    offset: at - slot,
+                    size,
+                    value: self.values.piece(own, at - slot, size),
+                });
+            }
+            pieces.push(Piece {
+                offset: start - slot,
+                size: held,
+                value,
+            });
+            at = start + i64::from(held);
+        }
+        if at < end {
+            let size = u32::try_from(end - at).expect("a gap inside a slot");
+            pieces.push(Piece {
+                offset: at - slot,
+                size,
+                value: self.values.piece(own, at - slot, size),
+            });
+        }
+        self.add(Node::Join(pieces))
     }
 
     /// After a call of a leaf function: only the volatile registers it writes change.
@@ -1437,15 +1517,8 @@ impl Reader<'_, '_> {
             // target.
             self.at = start;
             let callee = self.direct(start);
-            let (callee, arguments, floats, stack) =
-                self.call_inputs(&state, callee, STACK_ARGUMENT_START);
-            let callee = self.use_value(callee, "tail");
-            let end = End::Tail {
-                callee,
-                arguments,
-                floats,
-                stack,
-            };
+            let inputs = self.call_inputs(&state, callee, STACK_ARGUMENT_START);
+            let end = self.tail(inputs, true);
             return Ok(self.finish(end, Vec::new()));
         };
         for place in first..self.code.len() {
@@ -1467,14 +1540,8 @@ impl Reader<'_, '_> {
                     {
                         return Ok(self.finish(End::Goto(Some(target)), vec![(target, state)]));
                     }
-                    let (callee, arguments, floats, stack) = self.call(&state, &instruction);
-                    let callee = self.use_value(callee, "tail");
-                    let end = End::Tail {
-                        callee,
-                        arguments,
-                        floats,
-                        stack,
-                    };
+                    let inputs = self.call(&state, &instruction);
+                    let end = self.tail(inputs, true);
                     return Ok(self.finish(end, Vec::new()));
                 }
                 Mnemonic::Call if direct_target(&instruction) == Some(STACK_PROBE) => continue,
@@ -1486,14 +1553,8 @@ impl Reader<'_, '_> {
                 {
                     // A call the compiler marks as one that does not return (an int3 after it):
                     // the path ends in it, as in a tail call.
-                    let (callee, arguments, floats, stack) = self.call(&state, &instruction);
-                    let callee = self.use_value(callee, "tail");
-                    let end = End::Tail {
-                        callee,
-                        arguments,
-                        floats,
-                        stack,
-                    };
+                    let inputs = self.call(&state, &instruction);
+                    let end = self.tail(inputs, false);
                     return Ok(self.finish(end, Vec::new()));
                 }
                 Mnemonic::Call => {

@@ -536,9 +536,15 @@ impl<'s, H: Host> Machine<'s, H> {
                     arguments,
                     floats,
                     stack,
+                    own_stack,
                 } => {
                     let target = self.target(run, *callee)?;
-                    let arguments = self.arguments(run, arguments, floats, stack)?;
+                    let mut arguments = self.arguments(run, arguments, floats, stack)?;
+                    if *own_stack {
+                        arguments
+                            .stack
+                            .extend(run.arguments.stack.iter().skip(stack.len()));
+                    }
                     return self.call(target, &arguments);
                 }
             };
@@ -635,14 +641,18 @@ impl<'s, H: Host> Machine<'s, H> {
             Operation::Assign(pairs) => {
                 // A path variable that no path into this block set leaves the variable it would
                 // set as it is: the code reads a variable only on the paths that set it. A value
-                // the reader cannot give is passed on as such (see `passed`).
+                // the reader cannot give is passed on as such (see `passed`), and so is the rest
+                // of an address (see `address_rest`): any use of it fails.
                 let values = pairs
                     .iter()
                     .map(|(_, value)| match run.function.nodes[*value as usize] {
                         Node::Var { block, key } if !run.variables.contains_key(&(block, key)) => {
                             Ok(None)
                         }
-                        _ => self.passed(run, *value).map(Some),
+                        _ => Ok(Some(
+                            self.unless_address_rest(run, *value, Self::passed)?
+                                .unwrap_or(Value::Unset),
+                        )),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 for ((variable, _), value) in pairs.iter().zip(values) {
@@ -741,13 +751,41 @@ impl<'s, H: Host> Machine<'s, H> {
     }
 
     /// Bytes of `pieces` as one value.
+    /// The bytes of `pieces`. The rest of an address (see `address_rest`) is gone from them, as
+    /// the rest of an address a write covers in part is gone from the machine's memory
+    /// ([`Pieces::write`]).
     fn joined(&mut self, run: &mut Run<'_>, pieces: &[Piece]) -> Result<Pieces, MachineError> {
         let mut joined = Pieces::default();
         for piece in pieces {
-            let value = self.value(run, piece.value)?;
-            joined.write(piece.offset, piece.size, value)?;
+            if let Some(value) = self.unless_address_rest(run, piece.value, Self::value)? {
+                joined.write(piece.offset, piece.size, value)?;
+            }
         }
         Ok(joined)
+    }
+
+    /// The value of `node` as `value_of` gives it, or `None` when it is the rest of an address:
+    /// some bytes of an address that a smaller store left in a stack slot on one path into a
+    /// block (`FUN_1423f22d0` stores a pointer at `rsp+0x20`, then on one path a float there,
+    /// and passes the slot's eight bytes as a stack argument whose callee reads four).
+    fn unless_address_rest(
+        &mut self,
+        run: &mut Run<'_>,
+        node: NodeId,
+        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+    ) -> Result<Option<Value>, MachineError> {
+        if let Node::Part {
+            value,
+            offset,
+            size,
+        } = run.function.nodes[node as usize]
+        {
+            return match self.value(run, value)?.part(offset, size) {
+                Err(MachineError::PartOfAddress(_)) => Ok(None),
+                part => part.map(Some),
+            };
+        }
+        value_of(self, run, node).map(Some)
     }
 
     fn value(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Value, MachineError> {

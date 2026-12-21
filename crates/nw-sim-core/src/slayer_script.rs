@@ -162,8 +162,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_content::player_script::{
-        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, PlayerScript,
-        TempKey, VarKey,
+        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, Piece,
+        PlayerScript, Register, TempKey, VarKey,
     };
 
     use super::*;
@@ -290,12 +290,12 @@ mod tests {
                 /* 9 */
                 Node::Var {
                     block: LOOP,
-                    key: VarKey::Register(nw_content::player_script::Register::General(0)),
+                    key: VarKey::Register(Register::General(0)),
                 },
                 /* 10 */
                 Node::Var {
                     block: LOOP,
-                    key: VarKey::Register(nw_content::player_script::Register::General(1)),
+                    key: VarKey::Register(Register::General(1)),
                 },
                 /* 11 */
                 Node::Op {
@@ -570,5 +570,117 @@ mod tests {
                 ..
             }
         ));
+    }
+    /// A function that jumps to another with its own stack arguments as they are
+    /// (`own_stack`), or as a call that does not return passes them (only those it lists).
+    fn jump_script(own_stack: bool) -> PlayerScript {
+        const JUMPER: u64 = 0x1418_2000;
+        const READER: u64 = 0x1418_3000;
+        let jumper = function(
+            JUMPER,
+            vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */ Node::Direct(READER),
+                /* 2 */ Node::Unset,
+            ],
+            vec![Block {
+                start: JUMPER,
+                operations: Vec::new(),
+                end: End::Tail {
+                    callee: 1,
+                    arguments: [0, 2, 2, 2],
+                    floats: [2; 4],
+                    stack: Vec::new(),
+                    own_stack,
+                },
+            }],
+        );
+        let reader = function(
+            READER,
+            vec![/* 0 */ Node::StackArg(6), /* 1 */ Node::Unset],
+            vec![Block {
+                start: READER,
+                operations: Vec::new(),
+                end: End::Return { rax: 0, xmm0: 1 },
+            }],
+        );
+        PlayerScript {
+            functions: vec![jumper, reader],
+            ..PlayerScript::default()
+        }
+    }
+
+    #[test]
+    fn a_jump_passes_the_function_s_own_stack_arguments_on() {
+        const SIXTH: u128 = 6;
+        let mut arguments = Arguments::integers(&[ctx()]);
+        arguments.stack = vec![Value::Bits(5), Value::Bits(SIXTH)];
+        let script = jump_script(true);
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let returned = machine.run(0x1418_2000, &arguments).unwrap();
+        assert_eq!(returned.integer, Value::Bits(SIXTH));
+        let script = jump_script(false);
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        assert!(machine.run(0x1418_2000, &arguments).is_err());
+    }
+
+    /// The rest of an address that a smaller store left in a stack slot: gone from the bytes it
+    /// joins, and unset in a path variable, so that any use of it fails.
+    #[test]
+    fn the_rest_of_an_address_is_gone() {
+        const REST: u64 = 0x1418_4000;
+        const NEXT: u64 = 0x1418_4010;
+        const LOW: u128 = 7;
+        let rest = function(
+            REST,
+            vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */
+                Node::Part {
+                    value: 0,
+                    offset: 4,
+                    size: 4,
+                },
+                /* 2 */ Node::Const(LOW),
+                /* 3 */
+                Node::Join(vec![
+                    Piece {
+                        offset: 0,
+                        size: 4,
+                        value: 2,
+                    },
+                    Piece {
+                        offset: 4,
+                        size: 4,
+                        value: 1,
+                    },
+                ]),
+                /* 4 */
+                Node::Var {
+                    block: NEXT,
+                    key: VarKey::Register(Register::General(0)),
+                },
+            ],
+            vec![
+                Block {
+                    start: REST,
+                    operations: vec![Operation::Assign(vec![(4, 1)])],
+                    end: End::Goto(Some(NEXT)),
+                },
+                Block {
+                    start: NEXT,
+                    operations: Vec::new(),
+                    end: End::Return { rax: 3, xmm0: 4 },
+                },
+            ],
+        );
+        let script = PlayerScript {
+            functions: vec![rest],
+            ..PlayerScript::default()
+        };
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let returned = machine.run(REST, &Arguments::integers(&[ctx()])).unwrap();
+        assert_eq!(returned.integer, Value::Bits(LOW));
+        assert_eq!(returned.float, Value::Unset);
     }
 }

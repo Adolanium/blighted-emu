@@ -986,6 +986,10 @@ mod tests {
     const CONDITIONAL_TAIL: (u64, u64) = (0x1_4461_1820, 0x1_4460_53d0);
     /// A function with a call that does not return (`std::_Xlength_error`, an int3 after it).
     const NO_RETURN_CALL: (u64, u64) = (0x1_4258_55e0, 0x1_47aa_77f5);
+    /// A ctx entry that jumps to another function with its own stack arguments, the seventh
+    /// (`rsp+0x80`) rewritten as a byte: `FUN_14316a770`.
+    const STACK_JUMP: u64 = 0x1_4316_a770;
+    const STACK_JUMP_ARGUMENTS: usize = 3;
     /// A runtime function that reads a field 0x80 bytes into a stack object a call filled.
     const FAR_OBJECT_FIELD: u64 = 0x1_4460_d5e0;
     /// Functions the making of an instance reaches: one with a `lock cmpxchg`, one with a
@@ -1011,6 +1015,28 @@ mod tests {
 
     /// Whether `function` has a block that starts at `start` (any, for `None`) and ends in a tail
     /// call of `callee`.
+    /// The stack arguments of the tail ends of `function`, with whether each passes the
+    /// function's own stack arguments on.
+    fn tail_stacks(table: &PlayerScript, function: u64) -> Vec<(Vec<Node>, bool)> {
+        let function = table.function(function).unwrap();
+        function
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.end {
+                nw_content::player_script::End::Tail {
+                    stack, own_stack, ..
+                } => Some((
+                    stack
+                        .iter()
+                        .map(|node| function.nodes[*node as usize].clone())
+                        .collect(),
+                    *own_stack,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn tail_calls(table: &PlayerScript, function: u64, start: Option<u64>, callee: u64) -> bool {
         let function = table.function(function).unwrap();
         function.blocks.iter().any(|block| {
@@ -1057,6 +1083,14 @@ mod tests {
         assert!(tail_calls(&table, function, Some(target), target));
         let (function, callee) = NO_RETURN_CALL;
         assert!(tail_calls(&table, function, None, callee));
+        assert!(tail_stacks(&table, function).iter().all(|(_, own)| !own));
+        let jumps = tail_stacks(&table, STACK_JUMP);
+        let [(stack, true)] = jumps.as_slice() else {
+            panic!("{STACK_JUMP:#x}: not one jump with its own stack");
+        };
+        assert_eq!(stack.len(), STACK_JUMP_ARGUMENTS);
+        assert_eq!(stack[..2], [Node::StackArg(5), Node::StackArg(6)]);
+        assert!(matches!(stack[2], Node::Join(_)));
         assert!(report.data_bytes > 0);
         assert_eq!(report.left_out, LEFT_OUT);
         /// The item classes of the program (research findings 2026-12-20: 162 names, from

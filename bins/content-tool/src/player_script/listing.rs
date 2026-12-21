@@ -176,6 +176,7 @@ impl Writer<'_> {
                 arguments,
                 floats,
                 stack,
+                own_stack,
             } => {
                 out.push_str("[\"tail\", ");
                 self.value(out, *callee);
@@ -185,7 +186,7 @@ impl Writer<'_> {
                 self.list(out, floats);
                 out.push_str(", ");
                 self.list(out, stack);
-                out.push(']');
+                let _ = write!(out, ", {own_stack}]");
             }
         }
     }

@@ -195,6 +195,7 @@ fn facts_of(
                 arguments,
                 floats,
                 stack,
+                ..
             } => {
                 references.of(*callee, &mut direct);
                 call_inputs(*callee, arguments, floats, stack);

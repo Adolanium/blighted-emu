@@ -24,7 +24,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 5,
+    schema_hash: 6,
 };
 
 /// A node of a function's node list.
@@ -464,6 +464,9 @@ pub enum End {
         floats: [NodeId; 4],
         /// Arguments 5 on.
         stack: Vec<NodeId>,
+        /// Whether the callee's stack arguments past `stack` are this function's own: a jump
+        /// leaves the stack as it is, a call that does not return does not.
+        own_stack: bool,
     },
 }
 

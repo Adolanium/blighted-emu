@@ -169,8 +169,8 @@ pub enum Value {
     Flags(Flags),
     /// The caller's value of a register the function keeps (it only stores and restores it).
     Kept,
-    /// An argument register the caller never set: the callee may pass it on or keep it, any
-    /// other use fails.
+    /// An argument register the caller never set, or a part of an address a path variable
+    /// holds: the code may pass it on or keep it, any other use fails.
     Unset,
     /// A vector whose two qword halves are not both bits (two pointers that one load, or a
     /// `punpcklqdq`, put together).
