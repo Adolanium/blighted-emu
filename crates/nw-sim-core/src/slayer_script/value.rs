@@ -558,6 +558,10 @@ pub enum Instruction {
     ShiftRight,
     /// a >> b, signed.
     ShiftRightSigned,
+    /// a rotated left by b bits.
+    RotateLeft,
+    /// a rotated right by b bits.
+    RotateRight,
     /// The low half of a * b (three inputs: b * c), signed.
     MultiplySigned,
     /// The high half of a * b, signed.
@@ -751,6 +755,8 @@ impl Instruction {
             "shl" => Self::ShiftLeft,
             "shr" => Self::ShiftRight,
             "sar" => Self::ShiftRightSigned,
+            "rol" => Self::RotateLeft,
+            "ror" => Self::RotateRight,
             "imul" => Self::MultiplySigned,
             "imul_high" => Self::MultiplySignedHigh,
             "mul" => Self::Multiply,
@@ -948,6 +954,20 @@ impl Instruction {
             Self::ShiftLeft => (bits(0)? & mask(size)) << shift_count(1)?,
             Self::ShiftRight => (bits(0)? & mask(size)) >> shift_count(1)?,
             Self::ShiftRightSigned => (signed(bits(0)?, size) >> shift_count(1)?) as u128,
+            Self::RotateLeft | Self::RotateRight => {
+                let count = shift_count(1)? % width;
+                let count = if self == Self::RotateLeft {
+                    count
+                } else {
+                    (width - count) % width
+                };
+                let value = bits(0)? & mask(size);
+                if count == 0 {
+                    value
+                } else {
+                    value << count | value >> (width - count)
+                }
+            }
             Self::MultiplySigned => {
                 let (first, second) = if inputs[2].is_some() { (1, 2) } else { (0, 1) };
                 signed(bits(first)?, size).wrapping_mul(signed(bits(second)?, size)) as u128
@@ -1349,6 +1369,18 @@ mod tests {
                 .apply(4, [bits(0x8000_0000), bits(4), None])
                 .unwrap(),
             Value::Bits(0xf800_0000)
+        );
+        assert_eq!(
+            Instruction::RotateLeft
+                .apply(4, [bits(0xffff_fffe), bits(33), None])
+                .unwrap(),
+            Value::Bits(0xffff_fffd)
+        );
+        assert_eq!(
+            Instruction::RotateRight
+                .apply(1, [bits(0x01), bits(1), None])
+                .unwrap(),
+            Value::Bits(0x80)
         );
         assert_eq!(
             Instruction::SignExtend
