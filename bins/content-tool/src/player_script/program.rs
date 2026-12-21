@@ -2,11 +2,14 @@
 //! What the reader learns from the game program besides the code: the imported functions, the
 //! program data that only a static initializer sets, the C strings, and the unwind table.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use nw_content::player_script::Register;
 
 use crate::slayer_recipes::ProgramImage;
 
 use super::PlayerScriptError;
+use super::function::leaf_writes;
 
 /// The data directories read: the import table and the unwind table (the exception directory).
 const IMPORT_DIRECTORY: usize = 1;
@@ -21,8 +24,8 @@ const ORDINAL_FLAG: u64 = 1 << 63;
 const ORDINAL_MASK: u64 = 0xFFFF;
 /// The hint before an imported name.
 const IMPORT_HINT_BYTES: u64 = 2;
-/// Bytes of a table entry.
-const ENTRY_BYTES: u64 = 8;
+/// Bytes of a table entry (an address).
+pub(super) const ENTRY_BYTES: u64 = 8;
 /// Bytes of a `u32` field.
 const FIELD_BYTES: u64 = 4;
 /// An unwind table entry (begin, end, unwind info), and an unwind info's header: its flags
@@ -43,6 +46,7 @@ const IMPORT_NAME_MAX: usize = 128;
 /// The sections the reader names.
 pub(super) const READ_ONLY_SECTION: &str = ".rdata";
 pub(super) const CODE_SECTION: &str = ".text";
+pub(super) const DATA_SECTION: &str = ".data";
 /// A static initializer that copies a read-only constant: `movdqa xmm0, [rip + source]`
 /// (`66 0f 6f 05`, then the 4-byte displacement) right before the store `movaps [rip +
 /// global], xmm0` (`0f 29 05`).
@@ -70,6 +74,8 @@ pub(super) struct Program<'a> {
     statics: HashMap<(u64, u32), Option<u128>>,
     /// {address: size} of every static constant read.
     folded: BTreeMap<u64, u32>,
+    /// The registers each leaf function a call names writes ([`leaf_writes`]).
+    leaves: HashMap<u64, Option<BTreeSet<Register>>>,
 }
 
 impl<'a> Program<'a> {
@@ -85,7 +91,17 @@ impl<'a> Program<'a> {
             stores: store_places(code.1),
             statics: HashMap::new(),
             folded: BTreeMap::new(),
+            leaves: HashMap::new(),
         })
+    }
+
+    /// The registers the function at `address` writes, when it is a leaf ([`leaf_writes`]).
+    pub(super) fn leaf_writes(&mut self, address: u64) -> Option<BTreeSet<Register>> {
+        let (start, code) = self.code;
+        self.leaves
+            .entry(address)
+            .or_insert_with(|| leaf_writes(start, code, address))
+            .clone()
     }
 
     /// The program.
@@ -228,6 +244,21 @@ impl<'a> Program<'a> {
 }
 
 /// {import table slot: `dll!function`} of `image`'s import directory.
+/// The function table at `address` outside the code: the run of code addresses that starts
+/// there (empty when none does).
+pub(super) fn function_table(image: &ProgramImage, address: u64) -> Vec<u64> {
+    if image.section_name(address) == Some(CODE_SECTION) {
+        return Vec::new();
+    }
+    (0..)
+        .map_while(|number| {
+            image
+                .u64_at(address + number * ENTRY_BYTES)
+                .filter(|entry| image.section_name(*entry) == Some(CODE_SECTION))
+        })
+        .collect()
+}
+
 fn imports(image: &ProgramImage) -> Result<HashMap<u64, String>, PlayerScriptError> {
     let bad = || PlayerScriptError::Program("bad import table");
     let base = image.base();

@@ -12,7 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register as Machine};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register as Machine,
+};
 use nw_content::player_script::{
     Block, Condition, End, FlagKind, Node, NodeId, Operation, Piece, Register, TempKey, VarKey,
 };
@@ -45,6 +48,7 @@ const NON_VOLATILE_VECTORS: std::ops::Range<u8> = 6..16;
 /// rax and rdx: the results of a call and of a wide multiply or divide.
 const RAX: Register = Register::General(0);
 const RDX: Register = Register::General(2);
+const RSP: Register = Register::General(4);
 const RCX: Register = Register::General(1);
 const RSI: Register = Register::General(6);
 const RDI: Register = Register::General(7);
@@ -106,6 +110,9 @@ const CONDITION_JUMPS: [Mnemonic; 14] = [
 /// Instructions that set the flags from two inputs and write nothing.
 /// The compare and exchange (`lock cmpxchg`: the lock changes nothing for one thread).
 const COMPARE_EXCHANGE: &str = "cmpxchg";
+/// The exchange of two values (`xchg`; with memory it is atomic, which changes nothing for one
+/// thread).
+const EXCHANGE: &str = "xchg";
 const SET_FLAGS: [&str; 6] = ["test", "cmp", "comiss", "ucomiss", "comisd", "ucomisd"];
 const BIT_TEST: &str = "bt";
 const MOVES: [&str; 11] = [
@@ -239,6 +246,70 @@ fn register_of(register: Machine) -> Option<Register> {
     u8::try_from(register.full_register() as u32 - Machine::RAX as u32)
         .ok()
         .map(Register::General)
+}
+
+/// The most instructions a leaf function is read for.
+const LEAF_MOST_INSTRUCTIONS: usize = 512;
+/// The bitness of the program's code.
+const CODE_BITNESS: u32 = 64;
+
+/// The registers the leaf function at `address` of `code` (from `code_start`) writes, when it
+/// is one: it calls nothing and jumps only inside itself. The stack pointer is not one: it is
+/// back at the return. Its caller's values in the other
+/// registers stay over a call of it (the compiler keeps a value in a volatile register over a
+/// call of a function it knows does not write it).
+pub(super) fn leaf_writes(
+    code_start: u64,
+    code: &[u8],
+    address: u64,
+) -> Option<BTreeSet<Register>> {
+    let start = usize::try_from(address.checked_sub(code_start)?).ok()?;
+    let mut decoder = Decoder::with_ip(
+        CODE_BITNESS,
+        code.get(start..)?,
+        address,
+        DecoderOptions::NONE,
+    );
+    let mut info = InstructionInfoFactory::new();
+    let mut writes = BTreeSet::new();
+    let mut furthest = address;
+    for instruction in decoder.iter().take(LEAF_MOST_INSTRUCTIONS) {
+        for used in info.info(&instruction).used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) && let Some(register) = register_of(used.register())
+                && register != RSP
+            {
+                writes.insert(register);
+            }
+        }
+        match instruction.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                let target = direct_target(&instruction)?;
+                if target < address {
+                    return None;
+                }
+                furthest = furthest.max(target);
+            }
+            FlowControl::Return if instruction.next_ip() > furthest => return Some(writes),
+            FlowControl::Return => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a call may change `register` (the Windows x64 convention).
+fn is_volatile(register: Register) -> bool {
+    match register {
+        Register::General(number) => VOLATILE_GENERAL.contains(&number),
+        Register::Vector(number) => number < VOLATILE_VECTORS,
+    }
 }
 
 /// The name of a machine register as written (`r8d`).
@@ -1216,6 +1287,15 @@ impl Reader<'_, '_> {
         (callee, arguments, floats, stack)
     }
 
+    /// After a call of a leaf function: only the volatile registers it writes change.
+    fn after_leaf_call(&mut self, state: &mut State, at: u64, writes: &BTreeSet<Register>) {
+        state.registers.retain(|key, _| match key {
+            VarKey::Register(register) => !(is_volatile(*register) && writes.contains(register)),
+            _ => true,
+        });
+        self.returned(state, at);
+    }
+
     fn after_call(&mut self, state: &mut State, at: u64) {
         for number in VOLATILE_GENERAL {
             state
@@ -1227,6 +1307,11 @@ impl Reader<'_, '_> {
                 .registers
                 .remove(&VarKey::Register(Register::Vector(number)));
         }
+        self.returned(state, at);
+    }
+
+    /// The call's results in rax and xmm0.
+    fn returned(&mut self, state: &mut State, at: u64) {
         let result = self.add(Node::Result(at));
         state.registers.insert(VarKey::Register(RAX), result);
         let float = self.add(Node::FloatResult(at));
@@ -1380,10 +1465,15 @@ impl Reader<'_, '_> {
                         floats,
                         stack,
                     });
-                    self.after_call(&mut state, address);
+                    match direct_target(&instruction)
+                        .and_then(|callee| self.program.leaf_writes(callee))
+                    {
+                        Some(writes) => self.after_leaf_call(&mut state, address, &writes),
+                        None => self.after_call(&mut state, address),
+                    }
                     continue;
                 }
-                Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Endbr64 => continue,
+                Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Endbr64 | Mnemonic::Pause => continue,
                 _ => {}
             }
             if let Some(condition) = jump_condition(&instruction) {
@@ -1514,6 +1604,12 @@ impl Reader<'_, '_> {
         }
         if name == COMPARE_EXCHANGE {
             return self.compare_exchange(state, &destination, &source);
+        }
+        if name == EXCHANGE {
+            let first = self.read(state, &destination);
+            let second = self.read(state, &source);
+            self.write(state, &destination, second)?;
+            return self.write(state, &source, first);
         }
         if name == "push" {
             let value = self.read(state, &destination);
@@ -1995,5 +2091,28 @@ impl Reader<'_, '_> {
             depth: 0,
             fresh: BTreeSet::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: u64 = 0x1_4141_ae90;
+
+    #[test]
+    fn a_leaf_writes_only_its_own_registers() {
+        // xor eax, eax; test r9b, r9b; je to the ret; mov al, 1; ret
+        let leaf = [0x31, 0xc0, 0x45, 0x84, 0xc9, 0x74, 0x02, 0xb0, 0x01, 0xc3];
+        assert_eq!(
+            leaf_writes(START, &leaf, START),
+            Some(BTreeSet::from([RAX]))
+        );
+        // call (the next instruction); ret
+        let caller = [0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3];
+        assert_eq!(leaf_writes(START, &caller, START), None);
+        // jmp back to the start
+        let back = [0x90, 0xeb, 0xfd];
+        assert_eq!(leaf_writes(START, &back, START), None);
     }
 }

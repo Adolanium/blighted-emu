@@ -72,10 +72,16 @@ const TEMPLATE_CLASS_TABLES: [u64; 3] = [MODULE_TABLE, TEMPLATE_TABLE, TEMPLATE_
 /// and the entries 2 to 6 it calls.
 const BUILDER_ENTRY: u64 = 1;
 const TEMPLATE_SET_UP_ENTRIES: Range<u64> = 1..7;
+/// The entry of the template's table that makes the script's data object (`FUN_141819290`),
+/// which the instance's set-up calls (`FUN_146089100`, at `0x1460892e0`).
+const DATA_MAKER_ENTRY: u64 = 7;
 /// The entry of the module's table that makes a script instance of the template
 /// (`FUN_14180ecd0`; its last call `FUN_1460858a0` allocates the instance and runs its
 /// constructor and set-up).
 const INSTANCE_ENTRY: u64 = 6;
+/// The constructor of an instance's owner (`FUN_146126dd0`), which the Slayer system's script
+/// request (`FUN_146129de0`) runs before it asks the module for the instance.
+const OWNER_CONSTRUCTOR: u64 = 0x1_4612_6DD0;
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -539,7 +545,7 @@ fn outside_library(callee: u64) -> bool {
 
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
-/// instance.
+/// instance and of its owner.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -555,6 +561,8 @@ fn build_roots(
     let mut roots = BTreeSet::from([
         entry(MODULE_TABLE, BUILDER_ENTRY)?,
         entry(MODULE_TABLE, INSTANCE_ENTRY)?,
+        entry(TEMPLATE_TABLE, DATA_MAKER_ENTRY)?,
+        OWNER_CONSTRUCTOR,
     ]);
     for number in TEMPLATE_SET_UP_ENTRIES {
         roots.insert(entry(TEMPLATE_TABLE, number)?);
@@ -566,13 +574,24 @@ fn build_roots(
 }
 
 /// The functions not in `done` that the functions reached from `roots` call, except the
-/// machine's library: their callees, and the functions whose address they take (a callback the
-/// code keeps and calls later).
+/// machine's library: their callees, the functions whose address they take (a callback the
+/// code keeps and calls later), and the entries of a function table of the program's data
+/// they name (a table the code calls through, such as the manager of a stored function; it
+/// ends where the next address a function names starts). A class table of the read-only data
+/// is not followed: its methods run only through an object.
 fn unread_callees(
     image: &ProgramImage,
     done: &BTreeMap<u64, function::Translated>,
     roots: &BTreeSet<u64>,
 ) -> BTreeSet<u64> {
+    let named: BTreeSet<u64> = done
+        .values()
+        .flat_map(|translated| translated.values.nodes())
+        .filter_map(|node| match node {
+            Node::Address(address) => Some(*address),
+            _ => None,
+        })
+        .collect();
     let mut reached = BTreeSet::new();
     let mut unread = BTreeSet::new();
     let mut todo: Vec<u64> = roots.iter().copied().collect();
@@ -588,13 +607,13 @@ fn unread_callees(
                         .values
                         .nodes()
                         .iter()
-                        .filter_map(|node| match node {
-                            Node::Address(address)
-                                if image.section_name(*address) == Some(program::CODE_SECTION) =>
-                            {
-                                Some(*address)
-                            }
-                            _ => None,
+                        .flat_map(|node| match node {
+                            Node::Address(address) => match image.section_name(*address) {
+                                Some(program::CODE_SECTION) => vec![*address],
+                                Some(program::DATA_SECTION) => data_table(image, &named, *address),
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
                         }),
                 );
             }
@@ -604,6 +623,21 @@ fn unread_callees(
         }
     }
     unread
+}
+
+/// The entries of the function table of the program's data at `address`, up to the next
+/// address in `named` (another object).
+fn data_table(image: &ProgramImage, named: &BTreeSet<u64>, address: u64) -> Vec<u64> {
+    let end = named
+        .range(address + 1..)
+        .next()
+        .copied()
+        .unwrap_or(u64::MAX);
+    let room = usize::try_from((end - address) / program::ENTRY_BYTES).unwrap_or(usize::MAX);
+    program::function_table(image, address)
+        .into_iter()
+        .take(room)
+        .collect()
 }
 
 /// Adds to `done` (address: function as read) `functions` and every function they reach that
@@ -850,6 +884,11 @@ mod tests {
     const DOUBLE_COMPARE: u64 = 0x1_4129_5480;
     const FIND_VARIABLE_WRAPPER: u64 = 0x1_4141_4ca0;
     const KEPT_CALLBACK: u64 = 0x1_4141_31a0;
+    /// Functions the making of an instance's data object reaches: the data class's base
+    /// constructor, and the manager of a stored function in the program's data (its table
+    /// `0x149e96370`).
+    const DATA_BASE_CONSTRUCTOR: u64 = 0x1_4029_aa10;
+    const STORED_FUNCTION_MANAGER: u64 = 0x1_424b_8690;
     /// The bytes of the program's thread-local template (its TLS directory: raw data
     /// `0x14977af00..0x14977e718`, no zero fill).
     const THREAD_TEMPLATE_BYTES: usize = 0x3818;
@@ -890,6 +929,9 @@ mod tests {
             DOUBLE_COMPARE,
             FIND_VARIABLE_WRAPPER,
             KEPT_CALLBACK,
+            OWNER_CONSTRUCTOR,
+            DATA_BASE_CONSTRUCTOR,
+            STORED_FUNCTION_MANAGER,
         ] {
             assert!(table.function(address).is_some(), "{address:#x}");
         }
