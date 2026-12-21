@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The game process's loopback proxy (study note `docs/re/2026-09-20-windows-launcher-network.md`,
-//! option A). Windows has no `bwrap` sandbox, so there the client must be patched for it. On Linux
-//! the launcher writes the [`crate::mirror`] files too, and runs this proxy beside them: a client
-//! patched with `--aws-proxy` uses the proxy, an unpatched one the private hosts file. Only the
-//! proxy reaches a server whose ports are not 443 and 80, because the hosts file cannot change a
-//! port.
+//! option A). Windows has no `bwrap` sandbox, so there the client must be patched for it. A Linux
+//! client cannot use the proxy (Wine's WinHTTP) and takes the private hosts file of
+//! [`crate::mirror`], which reaches only a server on ports 443 and 80.
 //!
-//! `scripts/patch-client.py --aws-proxy` points the game's four AWS SDK clients (remote-config
+//! On Windows, `scripts/patch-client.py` points the game's four AWS SDK clients (remote-config
 //! S3, Kinesis, STS and the news client) at `127.0.0.1:47443` with `verifySSL` off. Each client
 //! then sends an HTTP `CONNECT host:443` to this proxy and runs TLS inside the tunnel. The proxy:
 //!

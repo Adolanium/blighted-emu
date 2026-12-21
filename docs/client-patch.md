@@ -3,6 +3,10 @@
 This is the procedure that makes our patched client. Keep it current. The stock client cannot
 enter the emulator without it.
 
+You make the patched copy yourself, from your own copy of the game, with one command:
+`scripts/patch-client.py`. The launcher never makes it. It only checks that the copy is there and
+current, and starts it. The steps for players are in [launcher.md](launcher.md).
+
 ## What and why
 
 The real New World client trusts only a certificate that is built into `NewWorld.exe`, and we
@@ -22,9 +26,8 @@ We never change the official `NewWorld.exe`. We make a separate patched copy,
 - Our launcher runs `BlightedNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
   Anti-Cheat, so Easy Anti-Cheat never runs.
 
-The copy has six changes. A seventh change is added with `--aws-proxy`. No change alters the
-file length. The tool then runs `scripts/patch-client-lua.py` on the client's `assets/` folder
-(next to `Bin64/`) for the [Lua pop-up patch](#lua-pop-up-patch); `--skip-lua` leaves it out.
+The copy has six changes, and on Windows a seventh one. No change alters the file length. The
+paks of the game are not changed (see [No pak patch](#no-pak-patch)).
 
 ## First change: certificate bypass
 
@@ -195,16 +198,6 @@ tool finds each site by its variable creation shape (`LEA RDX,[name]` / `LEA RCX
 `CALL` / `MOV R8B,imm8` or `MOV R8D,imm32` / `LEA RDX,[RBP+var]`), with the name's one copy in
 `.rdata` as the anchor, as for the typed chat.
 
-The launcher makes the patched copy itself before each play, on Windows and on Linux
-(`bins/launcher/src/patch_client.rs`, `ensure_patched`), with no Python. It applies the same
-six exe-side changes, and the seventh (AWS proxy) on Windows only, from the official
-`NewWorld.exe` next to the Game option. Before it patches, it checks the official exe's SHA-256
-against build `25810808` and refuses with a clear message when they do not match. It skips the
-rebuild when a marker next to the copy shows the official and patched files are unchanged. Keep
-the signatures and offsets in `patch_client.rs` the same as in `scripts/patch-client.py`. The
-Python tool stays the source of truth for the signatures and still makes the copy by hand.
-After the exe copy, the launcher also makes the [Lua pop-up patch](#lua-pop-up-patch) itself.
-
 ## Sixth change: paste filter
 
 A paste (Ctrl+V) into a game text field goes in only when the whole clipboard text matches the
@@ -218,35 +211,30 @@ which reads the `\x` escapes. If the client cannot compile the new pattern, its 
 as before the change (Inferred: the paste function checks the compiled pattern first). The
 server's own checks of chat text and commands stay as they are. Retail has no such change.
 
-## Lua pop-up patch
+## No pak patch
 
-`scripts/patch-client-lua.py <assets-directory>` changes `lyshineui/main menu/landingscreenv2.luac`
-in `assets/DataStrm-part3.pak`: the bodies of the closures `TryShowAGIDLink` and
-`ShowAGIDLinkModal` become one `RETURN 0 1` instruction, so the pop-up cannot open from Lua. The
-pak is a ZIP archive. The tool writes the changed entry back stored (method 0, as hundreds of
-entries of that pak already are), so it needs no Oodle encoder; it reads the Oodle Kraken entry
-with the `oodle-tool` helper (`--oodle-tool`, else `$NW_OODLE_TOOL`, the file next to the script,
-then `~/nw-re/out-charselect/q2-icon/oodle-tool/target/release/oodle-tool`). The changed copy is
-`DataStrm-part3.blighted.pak` next to the official pak; the first run backs the official pak up
-to `DataStrm-part3.pak.orig`. The content tools read the official paks only: they leave the copy
-out (`nw_formats::pak::PATCHED_PAK_SUFFIX`). `--verify` checks the copy, `--revert` deletes it. Tests:
-`scripts/patch-client-lua.test.sh`.
+Older launchers and tools also made `assets/DataStrm-part3.blighted.pak`, a copy of
+`DataStrm-part3.pak` in which the two account link functions of the landing screen script
+(`lyshineui/main menu/landingscreenv2.luac`) did nothing. The game never used that script. In build
+25810808 (Observed in the client's code):
 
-The launcher makes the same copy before each play, on Windows and on Linux
-(`bins/launcher/src/patch_lua.rs`, `ensure_lua_patched`), with no Python and no `oodle-tool`: it
-reads the entry with the workspace pak reader (`nw-formats`) and its pure-Rust Oodle decoder
-(`nw-oodle`). It finds the `assets` folder next to the `Bin64` folder of the patched client. It
-copies the official pak up to its central directory as a stream, then adds the stored entry, the
-new central directory and the end record, and checks the written copy. A marker
-(`assets/.blighted.lua-patched`) skips the rebuild while both paks are unchanged. Keep the target
-and the signature strings in `patch_lua.rs` the same as in `scripts/patch-client-lua.py`.
+- The client opens `@assets@/*.pak` in one call. That call (`FUN_1470d6180`) makes the names lower
+  case, sorts them by their bytes, and adds each pak to the end of its list (`FUN_1470d5950`).
+- A file lookup (`FUN_1470b6c50`, `FUN_1470b6da0`, `FUN_1470ba670`) goes through that list from the
+  last pak to the first and takes the first hit.
+- `datastrm-part3.blighted.pak` sorts before `datastrm-part3.pak`, so the official pak is later in
+  the list and its script wins. No other pak holds the script.
 
-## Seventh change: AWS proxy (`--aws-proxy`)
+So the fourth and fifth changes alone keep the pop-up closed. The tool deletes the old pak copy
+(about 1 GB) and the old marker files. It keeps the old backup `DataStrm-part3.pak.orig` and tells
+you that you can delete it.
 
-This change is for Windows only. Windows has no `bwrap` sandbox to give the game process a
-private hosts file and trust file.
+## Seventh change: AWS proxy (Windows)
 
-Do not use it on Linux. Wine's WinHTTP cannot use the proxy: every call fails at once with error
+This change is for Windows only, and the tool adds it there by itself. Windows has no `bwrap`
+sandbox to give the game process a private hosts file and trust file.
+
+A Linux copy must not have it, and the launcher refuses one that has. Wine's WinHTTP cannot use the proxy: every call fails at once with error
 12007 (name not resolved), and the news client then falls back to Amazon's own bucket
 `ags-nw-cms.s3.us-west-2.amazonaws.com` (seen live 2026-11-11 in a WinHTTP trace of the game).
 The AWS SDK writes the proxy as `http://127.0.0.1:47443`; Windows reads that, and Wine most
@@ -260,8 +248,7 @@ message of the day, the news stories, the menu tiles and their images;
 builds an
 `Aws::Client::ClientConfiguration` (constructor `FUN_147467a40`) and uses the WinHTTP client
 (`FUN_147491570`). The factory `FUN_146b73730` picks WinINet only when the configuration byte
-`+0x220` is `2`, and the constructor sets it to `0`. With `--aws-proxy`, the patch sends all
-five clients through the loopback proxy of the launcher
+`+0x220` is `2`, and the constructor sets it to `0`. The patch sends all five clients through the loopback proxy of the launcher
 (`docs/re/2026-09-20-windows-launcher-network.md`).
 
 After the constructor call of each builder, the fresh config is in `RAX`. The patch replaces the
@@ -296,17 +283,8 @@ to the ping port of the server (`public_ping_port` in `config/edge.toml`, defaul
 tunnels go to the HTTPS port of the launcher API (the port typed after the server domain,
 default 443).
 
-A copy made with `--aws-proxy` before the news and region ping clients were added has fewer
-caves.
-`--verify --aws-proxy` fails on it. Run the tool with `--aws-proxy` again: it writes the copy
-again from `NewWorld.exe`.
-
-Run the tool with `--aws-proxy`:
-
-```bash
-scripts/patch-client.py "<Bin64>" --aws-proxy
-scripts/patch-client.py "<Bin64>" --verify --aws-proxy
-```
+`--aws-proxy` and `--no-aws-proxy` choose the change by hand, for example to make the Windows copy
+on a Linux PC. Give the same flag with `--verify`.
 
 The reasoning, the options and the safety analysis are in
 [docs/re/2026-09-20-windows-launcher-network.md](re/2026-09-20-windows-launcher-network.md).
@@ -359,43 +337,59 @@ is less than `CorrectionThreshold`, and past `ErrorDistanceForFullCorrection` a 
 
 ## How to make the patched copy
 
-The tool finds each patch site by byte signatures, not by fixed addresses, so it can keep
-working across game updates. Run it with the game `Bin64` directory:
+The tool needs Python 3 and nothing else. Close the game first. Run the tool in the folder with the
+source code. On Linux:
 
 ```bash
-scripts/patch-client.py "/path/to/SteamLibrary/steamapps/common/New World/Bin64"
+python3 scripts/patch-client.py
 ```
 
-It writes `NewWorld.exe.orig` (a one-time backup of the official exe) and
-`BlightedNewWorld.exe` (the patched copy). It prints the file offset of each patch site. It
-never changes `NewWorld.exe`. After it writes the copy, it checks the copy again.
+On Windows:
 
-To check an existing copy, or to revert:
+```powershell
+py scripts\patch-client.py
+```
+
+It finds the game in your Steam libraries. When it does not, give it the game folder (or its
+`Bin64` folder) in quotes:
 
 ```bash
-scripts/patch-client.py "<Bin64>" --verify   # reports OK / WRONG, writes nothing
-scripts/patch-client.py "<Bin64>" --revert   # deletes BlightedNewWorld.exe only
+python3 scripts/patch-client.py "/path/to/SteamLibrary/steamapps/common/New World"
 ```
 
-Use `--aws-proxy` with `--verify` when the copy has the AWS proxy change.
+It first compares the SHA-256 of `NewWorld.exe` with build `25810808` and refuses any other build.
+Then it writes these files in `Bin64`:
+
+- `BlightedNewWorld.exe`, the patched copy. The tool reads it back and compares it.
+- `BlightedNewWorld.patch.json`, the record that the launcher checks.
+- `NewWorld.exe.orig`, a backup of the official exe, only when there is none yet.
+
+It never changes `NewWorld.exe`. The last line is `Done.` with what to do next, or `error:` with the
+reason.
+
+To check the copy, or to delete it:
+
+```bash
+python3 scripts/patch-client.py --verify
+python3 scripts/patch-client.py --revert
+```
+
+`--verify` writes nothing. `--revert` deletes the copy, its record and the files of older tools.
 
 ## After a game update
 
-When Steam updates New World, it replaces `NewWorld.exe`, and the patched copy is then old.
-Make it again:
+When Steam updates New World, it replaces `NewWorld.exe`, and the launcher shows `game updated`. Run
+the tool again.
 
-```bash
-scripts/patch-client.py "<Bin64>"
-```
+When the tool says that your `NewWorld.exe` is not the one of build `25810808`, the emulator does
+not support the new build yet. Get the newest source code, build the launcher again and run the
+tool again.
 
-The tool reads the new official exe, finds the signatures again (a new address is fine), and
-writes a new `BlightedNewWorld.exe`. It does not refresh the `.orig` backup. When
-`NewWorld.exe.orig` already exists, the tool keeps it and prints `backup kept`. So after an
-update, the backup holds the old official exe. The tool always reads `NewWorld.exe`, not the
-backup.
-
-If the update changed a function so that its signature is gone, the tool stops with an error
-and does not patch the wrong place. Then find the signature again (below).
+For developers: `--any-build` skips the build check. The tool finds each place by byte signatures,
+not by fixed addresses, so it can work on a new build. If an update changed a function so that its
+signature is gone, the tool stops with an error and does not patch the wrong place. Then find the
+signature again (below). The tool does not refresh `NewWorld.exe.orig`, so after an update the
+backup holds the old exe. The tool always reads `NewWorld.exe`, not the backup.
 
 ## Finding a signature again after a build change
 
@@ -462,14 +456,42 @@ At start, the launcher finds the Steam install, its libraries
 (`steamapps/libraryfolders.vdf`), the game in `steamapps/common/New World/Bin64`, and the
 Proton builds in `compatibilitytools.d` and `steamapps/common`. It fills an empty Game or Steam
 option from what it finds. The Find paths button scans again. The Game path is always
-`<Bin64>/BlightedNewWorld.exe`: of the first library that has the patched copy, else of the
-first library that has `NewWorld.exe`. So a first install gets its Game path before the copy
-exists; Play makes the copy.
+`<Bin64>/BlightedNewWorld.exe`: of the first library that has the game and the patched copy, else
+of the first library that has the game. So a first install gets its Game path before the copy
+exists. `scripts/patch-client.py` picks the same library.
 
-Each path shows a state word: `found`, `missing` or `not set`. Game also shows `made at play`
-when the copy is not made yet but `NewWorld.exe` is next to it, and `not patched` when the path
-does not end in `BlightedNewWorld.exe` (Play refuses it, and never writes over another file).
-The prefix shows `default`, `found`, `new` or `retail`.
+Each path shows a state word: `found`, `missing` or `not set`. The prefix shows `default`,
+`found`, `new` or `retail`. Game shows the state of the patch:
+
+| Word | What it means | What to do |
+|---|---|---|
+| `patched` | the copy is current | play |
+| `checked at play` | a file has a new time; PLAY reads the file and decides | play |
+| `not patched` | there is no patched copy | run the tool |
+| `patch unknown` | the copy has no record: an older launcher or tool made it | run the tool |
+| `patch too old` | an older version of the tool made the copy | run the tool |
+| `game updated` | `NewWorld.exe` changed after the copy was made | run the tool |
+| `copy changed` | the copy changed after the tool made it | run the tool |
+| `patched for another system` | a Windows copy without the AWS proxy change, or a Linux copy with it | run the tool |
+| `launcher too old` | a newer version of the tool made the copy | build the launcher again |
+| `game missing` | there is no `NewWorld.exe` in the folder | install the game, press Find Paths |
+| `wrong file` | the path does not end in `BlightedNewWorld.exe` | press Find Paths, or type the path |
+
+PLAY starts the game only when the copy is current. Otherwise the launcher says what is wrong and
+shows the command to run, with your folder in it.
+
+### How the launcher checks the copy
+
+The tool writes a record next to the copy, `<Bin64>/BlightedNewWorld.patch.json`. It holds the
+revision of the change set (`patch_revision`), if the AWS proxy change is in (`aws_proxy`), and the
+size, time and SHA-256 of `NewWorld.exe` and of the copy. The launcher
+(`bins/launcher/src/patch_check.rs`) reads it and compares it with the files. A size that differs
+is a changed file. It reads a whole file for its SHA-256 only when the size is the same and the
+time is not, and only when you press PLAY. It writes nothing in the game folder.
+
+When you add, remove or change a patch, raise `PATCH_REVISION` in `scripts/patch-client.py` and in
+`patch_check.rs` together. Every older copy is then refused until its player runs the tool again. A
+launcher test compares the two files.
 
 The older environment variables still fill an option that is empty: `NW_LAUNCHER_GAME_EXE`,
 `NW_LAUNCHER_PROTON`, `NW_LAUNCHER_STEAM_COMPAT_DATA`, `NW_LAUNCHER_STEAM_CLIENT_INSTALL` and
@@ -529,14 +551,14 @@ client already takes a port in `-GatewayAddr`, so it probably does. It is not li
 ## Launching the patched client on Windows
 
 Windows has no `bwrap`, so the private hosts file and trust file are not used. Instead, the
-client is patched with `--aws-proxy` (above), and the launcher runs a loopback proxy on
+client has the AWS proxy change (above), and the launcher runs a loopback proxy on
 `127.0.0.1:47443` (`bins/launcher/src/aws_proxy.rs`). The patched client sends the calls of its
 five AWS SDK clients there. The proxy checks the mirror certificate of the server and relays the calls to the
 server.
 
 The launcher starts the patched exe directly (no Proton, no `bwrap`). It needs only the Game
 option: the path of `<Bin64>\BlightedNewWorld.exe`. The launcher finds it in the Steam
-libraries, also on a first install before the copy exists (from the `NewWorld.exe` next to it).
+libraries, also before the copy exists (from the `NewWorld.exe` next to it).
 It looks for the Steam install in the folder Steam wrote in the registry
 (`HKEY_CURRENT_USER\Software\Valve\Steam` `SteamPath`, then
 `HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam` `InstallPath`), then in
@@ -552,28 +574,27 @@ the retail client.
 You need a Windows PC with Steam and New World installed, and the project launcher built
 (see [launcher.md](launcher.md), which makes `BlightedLauncher.exe`).
 
-1. Make the patched copy with the proxy patch, then check it:
+1. In the folder with the source code, make the patched copy, then check it:
 
    ```bat
-   python scripts\patch-client.py "<Bin64>" --aws-proxy
-   python scripts\patch-client.py "<Bin64>" --verify --aws-proxy
+   py scripts\patch-client.py
+   py scripts\patch-client.py --verify
    ```
 
-   Expect `patched copy: OK`. This writes `NewWorld.exe.orig` and `BlightedNewWorld.exe`. It
-   never changes `NewWorld.exe`.
+   Expect `Done.` at the end of both. The tool must find the game folder by itself and must list
+   the proxy changes (`remote-config proxy` and the others).
 2. Start Steam and log in.
-3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `found` (or
-   `made at play` before the first play) for `<Bin64>\BlightedNewWorld.exe`. If it does not,
-   type the path or press Find paths.
+3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `patched` for
+   `<Bin64>\BlightedNewWorld.exe`. If the path is wrong, type it or press Find paths.
 4. Log in to the community server in the launcher and press play.
 5. Pass: the game gets to character select with the remote-config layers of the server (the
    same client-read values as on Linux: UI flags and feature toggles). Make sure that the
    launcher has the proxy port `47443` open (`netstat -ano | findstr 47443` shows it listening
    on `127.0.0.1`).
 6. Fail:
-   - The game asks the real Amazon bucket (the config layers are missing). The client was not
-     patched with `--aws-proxy`, or the proxy did not start. Run `--verify --aws-proxy` and
-     make sure that port `47443` is listening.
+   - The game asks the real Amazon bucket (the config layers are missing). The proxy did not
+     start, or the copy does not have the proxy change. Run the tool with `--verify` and make sure
+     that port `47443` is listening.
    - The game stays at "press any button", and `Game.log` stops at
      `Getting steam auth session ticket.`. Steam is offline: put Steam online and press play
      again.
@@ -581,24 +602,18 @@ You need a Windows PC with Steam and New World installed, and the project launch
      certificate is wrong. The launcher refuses a mirror that is not exactly one certificate,
      that is a CA, that is not valid now for each mirror name, or that has a name that is not
      a remote-config, Kinesis, STS, region ping, news or news image host.
-   - A TLS error toward the proxy. The `--aws-proxy` patch did not clear `verifySSL`. Run the
-     patch and `--verify --aws-proxy` again.
+   - A TLS error toward the proxy. The proxy change did not clear `verifySSL`. Run the tool, then
+     run it with `--verify`.
    - The retail `NewWorld.exe` starts, or anti-cheat runs. The Game option does not point at
      `BlightedNewWorld.exe`.
 
 ## Files
 
-- `scripts/patch-client.py`: makes, checks and reverts the patched copy (with `--aws-proxy`
-  for Windows).
+- `scripts/patch-client.py`: makes, checks and reverts the patched copy.
 - `scripts/patch-client.test.sh`: tests the tool on a synthetic exe (`just test-scripts`).
-- `scripts/patch-client-lua.py`: makes, checks and reverts the Lua pop-up patch of the client's
-  pak; `scripts/patch-client-lua.test.sh` tests it on a synthetic pak (`just test-scripts`).
-- `bins/launcher/src/patch_client.rs`: makes the patched copy in the launcher before each play
-  (all six exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
-- `bins/launcher/src/patch_lua.rs`: makes the Lua-patched pak copy in the launcher before each
-  play, on Windows and on Linux.
-- `bins/launcher/src/aws_proxy.rs`: the loopback proxy (Windows, and Linux with a client patched
-  with `--aws-proxy`).
+- `bins/launcher/src/patch_check.rs`: compares the copy with its record before the launcher starts
+  it.
+- `bins/launcher/src/aws_proxy.rs`: the loopback proxy that the Windows client uses.
 - `bins/launcher/testdata/proxy-tls.crt` and `proxy-tls-key.pem`: the proxy's own
   certificate toward the game (the patched client does not check it).
 - `bins/launcher/testdata/proxy-mirror.crt` and `proxy-mirror-key.pem`: a stand-in mirror
@@ -606,6 +621,4 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `<Bin64>/NewWorld.exe`: the official client, never changed.
 - `<Bin64>/NewWorld.exe.orig`: the one-time backup of the official client.
 - `<Bin64>/BlightedNewWorld.exe`: the patched client that our launcher runs.
-- `<assets>/DataStrm-part3.blighted.pak` and `DataStrm-part3.pak.orig`: the Lua-patched pak copy
-  and the one-time backup of the official pak.
-- `<assets>/.blighted.lua-patched`: the launcher's marker for the Lua-patched pak copy.
+- `<Bin64>/BlightedNewWorld.patch.json`: the record of the patched client.
