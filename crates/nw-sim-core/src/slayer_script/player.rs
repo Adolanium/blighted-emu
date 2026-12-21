@@ -12,7 +12,9 @@
 //! - the script context (ctx), with the fields its constructor `FUN_144889e30` sets;
 //! - the input record ([`set_input`]), filled from the record the client sent;
 //! - the input history the ALC holds at [`ALC_INPUT_HISTORY`], which [`set_input`] moves on
-//!   by one record as the client's moves on before it makes each record.
+//!   by one record as the client's moves on before it makes each record;
+//! - the body state the ALC holds at [`ALC_BODY_STATE`] ([`set_body`]), filled from the
+//!   server's own state of the player's body.
 
 use nw_messages::client_input::{Bit8, InputRecord};
 
@@ -21,7 +23,7 @@ use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
-use super::value::{Address, Code, DWORD, ObjectId, QWORD, Region, Value};
+use super::value::{Address, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
 
 /// Where the ALC holds its interface: the table the ALC maker `FUN_14482b130` sets at
 /// `+0x98` (`param_1[0x13]`), [`ALC_INTERFACE_TABLE`]. The ctx calls the ALC through it.
@@ -81,6 +83,43 @@ const INPUT_MAP_NUMBER: u64 = 0x1_464f_d630;
 const NO_INPUT: u128 = 0xffff_ffff;
 /// The most records a state counts (`FUN_14651c120`).
 const MOST_RECORDS: u8 = 0xfe;
+
+/// Where the ALC holds its body state: the interface's entry `0x50` (`FUN_14483c7b0`: interface
+/// `+0xc38`) gives it; the client's facet sets it to its own actor state (`FUN_14485cc10`
+/// through `FUN_144849dc0`), which the ALC's constructor `FUN_14482c2b0` builds at its `+0xae0`
+/// with `FUN_142a1e9c0` (0x6b0 bytes).
+const ALC_BODY_STATE: i64 = 0xcd0;
+/// The body state's table (its constructor `FUN_142a1e9c0` sets it), and the fields its entries
+/// the ctx calls read (findings 2026-12-10 and 2026-12-06 name the state's fields):
+const BODY_TABLE: i64 = 0x1_480f_f208;
+/// - the state's time (the entry `0x240`, `FUN_142a28240`: the anchor plus the offset times
+///   1000): the anchor, µs (`timeAnchor`), and the offset from it, ms (the replica reader
+///   `FUN_142a2bc70` sets both from the state's children);
+const BODY_TIME_ANCHOR: i64 = 0x20;
+const BODY_TIME_OFFSET: i64 = 0x28;
+const WORD: u32 = 2;
+/// - the flag word (the entry `0xe0`, `FUN_142a28ae0`, tests its bit 4): `dataBits` in the low
+///   byte, `moreDataBits` in the high byte (`FUN_142a2bc70`); the physics update
+///   `FUN_142a256a0` sets bit 4 when the ground probe finds ground;
+const BODY_FLAGS: i64 = 0x450;
+/// - the `combinedExtraNetworkData` byte (the entries `0x1c8` and `0x1d8`, `FUN_142a28b00` and
+///   `FUN_142a28af0`, test its bits 6 and 7);
+const BODY_EXTRA: i64 = 0x452;
+/// - the place (the entry `0x20`, `FUN_142a281d0`, gives its address): four floats, the last a
+///   copy of the height, as the place reader `FUN_142a28350` makes it;
+const BODY_PLACE: i64 = 0x460;
+/// - the `waterDepth` byte (the entry `0xb8`, `FUN_1406f5c60`);
+const BODY_WATER_DEPTH: i64 = 0x490;
+/// - the distance to the ground under the feet, m (the entry `0xc0`, `FUN_142a27b40`): the
+///   ground probe `FUN_141714b40` gives it, at most [`crate::footing::GROUND_DISTANCE_MAX_M`];
+const BODY_GROUND_DISTANCE: i64 = 0x5f8;
+/// - the ground's normal (the entry `0xc8`, `FUN_142a27ba0`, gives its address): four floats,
+///   the last 0, up (`0x147f41210`) when the probe finds no ground;
+const BODY_GROUND_NORMAL: i64 = 0x600;
+/// - whether the ground under the feet is a character (the entry `0xd8`, `FUN_142a28a10`): the
+///   probe sets it when the body it hits is of the type `Character`
+///   (`{962E37A1-3401-4672-B896-0A6157CFAC97}`, `FUN_140d62930`).
+const BODY_ON_CHARACTER: i64 = 0x611;
 
 /// The entries of the ALC's interface that ask the engine, which the server answers (the table
 /// holds none of them):
@@ -303,8 +342,36 @@ impl Host for PlayerHost {
     }
 }
 
-/// The objects of a player's script: its ALC, its ctx, its input record, its input history and
-/// its script instance.
+/// The server's state of a player's body that the script reads: the values the server's own
+/// state sends the client in its ALC children (`timeAnchor` and the time offsets, the place,
+/// `dataBits`, `moreDataBits`, `combinedExtraNetworkData`, `waterDepth`, `distGround`), and the
+/// ground the client's probe finds under the feet, from the server's floor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerBody {
+    /// The state's time anchor, µs.
+    pub time_anchor_us: u64,
+    /// The state's time after its anchor, ms.
+    pub time_offset_ms: u16,
+    /// The place of the feet.
+    pub place: [f32; 3],
+    /// `dataBits`.
+    pub data_bits: u8,
+    /// `moreDataBits`.
+    pub more_data_bits: u8,
+    /// `combinedExtraNetworkData`.
+    pub extra_network_data: u8,
+    /// `waterDepth`.
+    pub water_depth: u8,
+    /// The distance from the feet down to the ground, m.
+    pub ground_distance_m: f32,
+    /// The unit normal of the ground under the feet.
+    pub ground_normal: [f32; 3],
+    /// Whether the ground under the feet is a character.
+    pub on_character: bool,
+}
+
+/// The objects of a player's script: its ALC, its ctx, its input record, its input history, its
+/// body state and its script instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerObjects {
     /// The ALC.
@@ -317,6 +384,8 @@ pub struct PlayerObjects {
     pub history: Address,
     /// The rings of the input history, one after another by input number.
     rings: Address,
+    /// The body state.
+    pub body: Address,
     /// The script instance.
     pub instance: Address,
 }
@@ -324,19 +393,25 @@ pub struct PlayerObjects {
 /// Makes a player's objects on `machine`, whose template the client's code built
 /// ([`super::build_template`]): the ALC, the ctx its constructor sets up, the input history as
 /// its constructor sets it up, the input record of no input ([`set_input`] fills it and moves
-/// the history on) and the script instance the Slayer system makes for the ctx
-/// ([`make_instance`]), which the ALC holds as its script owner's.
+/// the history on), the body state of `body` ([`set_body`]) and the script instance the Slayer
+/// system makes for the ctx ([`make_instance`]), which the ALC holds as its script owner's.
 ///
 /// # Errors
 ///
 /// Returns [`MachineError`] when the client's code fails.
-pub fn make_player(machine: &mut Machine<'_, PlayerHost>) -> Result<PlayerObjects, MachineError> {
+pub fn make_player(
+    machine: &mut Machine<'_, PlayerHost>,
+    body: &PlayerBody,
+) -> Result<PlayerObjects, MachineError> {
     let alc = machine.host.object();
     let record = machine.host.object();
     let ctx = machine.host.object();
+    let body_state = machine.host.object();
     let host = &mut machine.host;
     host.fill(alc.at(ALC_INTERFACE), QWORD, program(ALC_INTERFACE_TABLE))?;
     host.fill(alc.at(ALC_INPUT_RECORD), QWORD, Value::Address(record))?;
+    host.fill(body_state, QWORD, program(BODY_TABLE))?;
+    host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
     host.fill(
         ctx.at(CTX_SECOND_TABLE_AT),
@@ -363,10 +438,78 @@ pub fn make_player(machine: &mut Machine<'_, PlayerHost>) -> Result<PlayerObject
         record,
         history,
         rings,
+        body: body_state,
         instance,
     };
+    set_body(&mut machine.host, &objects, body)?;
     set_input(machine, &objects, &InputRecord::default())?;
     Ok(objects)
+}
+
+/// Fills the body state of `objects` with `body`.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when an address is no host object's.
+pub fn set_body(
+    host: &mut PlayerHost,
+    objects: &PlayerObjects,
+    body: &PlayerBody,
+) -> Result<(), MachineError> {
+    let at = objects.body;
+    let [x, y, z] = body.place;
+    let [normal_x, normal_y, normal_z] = body.ground_normal;
+    host.fill(
+        at.at(BODY_TIME_ANCHOR),
+        QWORD,
+        Value::Bits(u128::from(body.time_anchor_us)),
+    )?;
+    host.fill(
+        at.at(BODY_TIME_OFFSET),
+        WORD,
+        Value::Bits(u128::from(body.time_offset_ms)),
+    )?;
+    host.fill(
+        at.at(BODY_FLAGS),
+        WORD,
+        Value::Bits(u128::from(u16::from_le_bytes([
+            body.data_bits,
+            body.more_data_bits,
+        ]))),
+    )?;
+    host.fill(
+        at.at(BODY_EXTRA),
+        BYTE,
+        Value::Bits(u128::from(body.extra_network_data)),
+    )?;
+    host.fill(at.at(BODY_PLACE), VECTOR, floats([x, y, z, z]))?;
+    host.fill(
+        at.at(BODY_WATER_DEPTH),
+        BYTE,
+        Value::Bits(u128::from(body.water_depth)),
+    )?;
+    host.fill(
+        at.at(BODY_GROUND_DISTANCE),
+        DWORD,
+        Value::Bits(u128::from(body.ground_distance_m.to_bits())),
+    )?;
+    host.fill(
+        at.at(BODY_GROUND_NORMAL),
+        VECTOR,
+        floats([normal_x, normal_y, normal_z, 0.0]),
+    )?;
+    host.fill(
+        at.at(BODY_ON_CHARACTER),
+        BYTE,
+        Value::Bits(u128::from(body.on_character)),
+    )
+}
+
+/// Four floats as the bits of a vector, the first in the low bytes.
+fn floats(values: [f32; 4]) -> Value {
+    Value::Bits(values.iter().rev().fold(0, |bits, value| {
+        bits << u32::BITS | u128::from(value.to_bits())
+    }))
 }
 
 /// Makes the input history of `host`'s inputs as its constructor `FUN_1464d19a0` sets it up:
@@ -615,13 +758,28 @@ mod local_data_tests {
     /// The slots of a client record.
     const SLOTS: u8 = 19;
 
+    /// A body standing on the ground at the retail own spawn state's `dataBits` (`f3`, 211 with
+    /// the throttle bit), with a set bit 7 of its extra network data.
+    const BODY: PlayerBody = PlayerBody {
+        time_anchor_us: 0x2_9a3b_4c5d_6e7f,
+        time_offset_ms: 9,
+        place: [9_481.25, 2_715.5, 83.75],
+        data_bits: 0xf3,
+        more_data_bits: 0x53,
+        extra_network_data: 0x80,
+        water_depth: 1,
+        ground_distance_m: 0.25,
+        ground_normal: [0.0, 0.6, 0.8],
+        on_character: false,
+    };
+
     /// The player's machine on the install's script and inputs, with its template built and its
     /// objects made.
     fn player_machine(script: &PlayerScript) -> (Machine<'_, PlayerHost>, PlayerObjects) {
         let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
         let mut machine = Machine::new(script, PlayerHost::new(PLAYER_ENTITY, &inputs)).unwrap();
         build_template(&mut machine).unwrap();
-        let objects = make_player(&mut machine).unwrap();
+        let objects = make_player(&mut machine, &BODY).unwrap();
         (machine, objects)
     }
 
@@ -831,5 +989,68 @@ mod local_data_tests {
         );
         assert_eq!(pressed_in_last(&mut machine, since_press - 1), OFF);
         assert_eq!(pressed_in_last(&mut machine, since_press), ON);
+    }
+
+    /// The ctx reads the body state the server fills through the client's own body entries: the
+    /// state's time, the place, the ground, the water depth and the extra network data bits.
+    #[test]
+    fn the_ctx_reads_the_body_state_the_server_fills() {
+        /// The ctx's slots (findings section 6): now, µs (`FUN_1448951b0`); the place
+        /// (`FUN_144895000`, into its argument); the ground distance (`FUN_144893680`); the
+        /// water depth (`FUN_1448952c0`); whether the ground is a character (`FUN_14489ee80`);
+        /// bits 6 and 7 of the extra network data (`FUN_14489f0c0`, `FUN_14489f120`).
+        const NOW: i64 = 0xa8;
+        const PLACE: i64 = 0x5c0;
+        const GROUND_DISTANCE: i64 = 0x11f0;
+        const WATER_DEPTH: i64 = 0x1018;
+        const ON_CHARACTER: i64 = 0x1200;
+        const EXTRA_BIT_6: i64 = 0xe90;
+        const EXTRA_BIT_7: i64 = 0xe98;
+        const US_PER_MS: u64 = 1_000;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        assert_eq!(
+            ctx_slot(&mut machine, &objects, NOW, &[]),
+            Value::Bits(u128::from(
+                BODY.time_anchor_us + u64::from(BODY.time_offset_ms) * US_PER_MS
+            ))
+        );
+        let out = machine.host.object();
+        ctx_slot(&mut machine, &objects, PLACE, &[Value::Address(out)]);
+        let [x, y, z] = BODY.place;
+        assert_eq!(machine.read(out, VECTOR), Ok(floats([x, y, z, z])));
+        let mut call = Arguments::integers(&[Value::Address(objects.ctx)]);
+        call.floats = [Value::Bits(0); 4];
+        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let distance = machine
+            .call(
+                Target::Slot {
+                    table,
+                    slot: GROUND_DISTANCE,
+                },
+                &call,
+            )
+            .unwrap()
+            .float;
+        assert_eq!(
+            distance.bits().unwrap() & u128::from(u32::MAX),
+            u128::from(BODY.ground_distance_m.to_bits())
+        );
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, WATER_DEPTH, &[])),
+            u128::from(BODY.water_depth)
+        );
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, ON_CHARACTER, &[])),
+            OFF
+        );
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_6, &[])),
+            OFF
+        );
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_7, &[])),
+            ON
+        );
     }
 }

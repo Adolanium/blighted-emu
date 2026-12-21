@@ -19,7 +19,7 @@ mod value;
 pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
-pub use player::{PlayerHost, PlayerObjects, make_player, set_input};
+pub use player::{PlayerBody, PlayerHost, PlayerObjects, make_player, set_body, set_input};
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
 
