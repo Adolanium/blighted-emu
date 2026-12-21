@@ -170,7 +170,7 @@
               "proof": "live"
             },
             {
-              "check": "Windows: a second player logged in and played from Windows on the game server (2026-11-09) with the Windows launcher and the patch script of the Windows test package of 2026-11-08 and its how-to.",
+              "check": "Windows: a second player logged in and played from Windows on the game server (2026-11-09) with the Windows launcher of 2026-11-08 and the patch script.",
               "proof": "live"
             },
             {
@@ -178,7 +178,7 @@
               "proof": "tests"
             },
             {
-              "check": "The newer launcher (saved servers, site news) is not tested on Windows; the Windows player used the package of 2026-11-08.",
+              "check": "The newer launcher (saved servers, site news) is not tested on Windows; the Windows player used the launcher of 2026-11-08.",
               "proof": "none"
             },
             {
@@ -230,11 +230,7 @@
               "proof": "tests"
             },
             {
-              "check": "Launcher self-update (tests only): at each start the launcher reads the newest GitHub Release. A newer version shows an update pop-up; **Update now** installs a signed update and opens the new launcher. It is off while the game runs, and a failed check stays quiet.",
-              "proof": "tests"
-            },
-            {
-              "check": "Launcher releases: a hand-started workflow builds the Windows setup file and the Linux AppImage and publishes the release only when both pass. It has not run yet; the first release (0.1.0) is not made.",
+              "check": "Players build the launcher from the source code on Windows and Linux (`docs/launcher.md`). Not yet tried on a clean PC.",
               "proof": "none"
             },
             {
@@ -7286,7 +7282,7 @@
     "**Store tokens and the barber (2026-11-11, tests only).** Run the global migration 0009 and `content-tool store` (the table gains the token pack), then in the game: buy a barbershop token in the store (the count shows 1), open the barber, change the face and the hair: the token count goes down, the look changes at once and after a new login, and a second player sees the new look.",
     "**Group finder and raids: what is missing.**\n\n- Capture a group finder session: make a listing, apply from a second account, accept, decline, and turn a listing into a group.\n- Capture a group that turns into a raid (the vote), then a sixth player who joins the raid: it checks the players' raid built from the client (2026-11-12, tests only).\n- Then build the listing flow from those forms.",
     "**Artifacts (2026-11-12): live check (tests only).**\n\n- Give a player an artifact (for example `Artifact_Set1_MediumFeet`) and equip it: the journal gets its artifact objective and its equip step shows done.\n- Take it off: the equip step waits again; put it back on: it shows done again.\n- Wear a weapon artifact, then try a second weapon artifact in the other weapon slot: the equip fails. An armour artifact still goes on.\n- Kill the mobs of a perk task while the item is worn: the task counts; take it off and kill more: the count stays.\n\nStill open: the perk unlock (which perk each task opens), PvP kills and fort captures for the perk tasks. Start at the client's `PerkConditionComponent::OnObjectiveTaskCompleted` and the finding `2026-11-12-artifacts-and-mob-items.md`.",
-    "Launcher 0.1.0: set the two signing secrets on GitHub, merge to `main`, run the launcher release workflow, then release 0.1.1 to see the update pop-up on 0.1.0.",
+    "**Launcher build from source:** on a clean Windows PC and a clean Linux PC, follow `docs/launcher.md` from the start, then join a server and press PLAY.",
     "**War declaration (2026-11-12): live check (tests only).**\n\n- Players of one faction finish PvP faction missions in a territory another faction's company owns: the map shows their influence rise, and fall again about one percent each 90 s.\n- At 15 minutes before the owner's siege hour the territory goes into conflict for the faction with the most influence; a consul of a company of that faction that did the missions declares war from the treasury or the wallet.\n- Ten minutes after the first declaration the lottery draws one company: the war shows for the next day's siege hour, and the other companies get their coin back.\n\n- A company that lost the lottery sees \"War Declaration Unsuccessful\" (tests only).\n\nStill open: influence from control points and towers, and the underdog bonus.",
     "**Player ability loops (2026-11-13): rebuild and live check (tests only).**\n\n- Rebuild `player-abilities` and `player-attacks` with `content-tool`, then deploy them with the new sim.\n- Fire staff Flame Thrower: it keeps going until the key is pressed again or the mana runs out.\n- Bow and musket aims, Shooter's Stance and its dry fire: the aim holds while the key is held.\n- Heart rune beast form: the start and the end play to their end.",
     "**Level doors and the holdout glyph (2026-11-13): live check (tests only).**\n\n- Near the Dunwood gates of Nighthaven, the Everfall and Reekwater main story barriers and the Varlaam door: each door shows closed.\n- In Strength of a Soul: gather the glyph; it goes 3 s later and the one-way door spawns then.",
