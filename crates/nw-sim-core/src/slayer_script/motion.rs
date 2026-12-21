@@ -88,7 +88,7 @@ pub struct ScriptMotion {
 /// Returns [`MachineError`] when a field cannot be filled.
 pub(super) fn make(host: &mut PlayerHost, objects: &PlayerObjects) -> Result<(), MachineError> {
     let alc = objects.alc;
-    host.fill(alc.at(KEPT), VECTOR, floats([0.0; 4]))?;
+    fill_floats(host, alc.at(KEPT), [0.0; 4])?;
     fill_floats(host, alc.at(KEPT_BRAKE), KEPT_BRAKE_AT_FIRST)?;
     host.fill(alc.at(GRAVITY_OFF), BYTE, Value::Bits(0))?;
     host.fill(alc.at(GRAVITY_SHARE), DWORD, Value::of_float(ALL_GRAVITY))
@@ -108,11 +108,11 @@ pub(super) fn reset(
     let PlayerObjects { alc, body, .. } = objects;
     let (sin, cos) = (yaw_rad / 2.0).sin_cos();
     fill_floats(host, body.at(BODY_ROTATION), [0.0, 0.0, sin, cos])?;
-    host.fill(body.at(BODY_ASKED), VECTOR, floats([0.0; 4]))?;
+    fill_floats(host, body.at(BODY_ASKED), [0.0; 4])?;
     host.fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(0))?;
-    host.fill(body.at(BODY_ADDED), VECTOR, floats([0.0; 4]))?;
+    fill_floats(host, body.at(BODY_ADDED), [0.0; 4])?;
     host.fill(alc.at(CLIP_ON), BYTE, Value::Bits(0))?;
-    host.fill(alc.at(CLIP_SCALE), VECTOR, floats([1.0; 4]))?;
+    fill_floats(host, alc.at(CLIP_SCALE), [1.0; 4])?;
     host.fill(alc.at(CLIP_TURN_SHARE), DWORD, Value::of_float(1.0))?;
     host.fill(alc.at(CLIP_LAYER), DWORD, Value::Bits(0))
 }
