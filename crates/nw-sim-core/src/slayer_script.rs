@@ -14,6 +14,7 @@ mod library;
 mod machine;
 mod memory;
 mod player;
+pub mod steps;
 mod template;
 mod value;
 

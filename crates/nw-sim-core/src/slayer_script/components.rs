@@ -20,6 +20,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use super::MachineError;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::PlayerHost;
+use super::steps::StepEvent;
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 
 /// The bytes of a pointer.
@@ -479,6 +480,8 @@ pub struct Components {
     cooldowns: PlayerCooldowns,
     /// The table rows ([`set_tables`]).
     tables: Arc<ComponentTables>,
+    /// What the steps asked of the server ([`super::steps::take_steps`]).
+    steps: Vec<StepEvent>,
 }
 
 /// The components of a player the server writes its values to.
@@ -722,9 +725,14 @@ pub(super) fn answer(
         _ if method == COOLDOWN_END.1 => return Some(cooldown_end(machine, arguments)),
         _ if method == COOLDOWN_KEY_RUNS.1 => return Some(cooldown_key_runs(machine, arguments)),
         _ if method == CONSUMABLE_LEFT.1 => return Some(consumable_left(machine, arguments)),
-        _ => return None,
+        _ => return super::steps::answer(machine, method, arguments),
     };
     Some(Ok(returned))
+}
+
+/// The list of what the steps asked of the server.
+pub(super) fn steps(host: &mut PlayerHost) -> &mut Vec<StepEvent> {
+    &mut host.components.steps
 }
 
 /// Answers [`ALC_SERVER_STATE`].
