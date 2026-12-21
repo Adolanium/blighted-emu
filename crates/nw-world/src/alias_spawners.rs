@@ -37,7 +37,7 @@ use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
-use crate::capitals::capital_asset;
+use crate::capitals::{GUID_LEN, capital_asset};
 use crate::records::{Capital, Position, VitalsSpawn};
 
 /// The largest difference on each axis between a spawner capital and the level's vitals spawns
@@ -227,9 +227,9 @@ impl SpawnLooks {
         &mut self,
         vitals: &[VitalsSpawn],
         capitals: &[Capital],
-        has_prefab: impl Fn(u32, [u8; 16]) -> bool,
+        has_prefab: impl Fn(u32, [u8; GUID_LEN]) -> bool,
     ) -> usize {
-        let mut by_cell: HashMap<[i32; 2], Vec<(&Capital, [u8; 16])>> = HashMap::new();
+        let mut by_cell: HashMap<[i32; 2], Vec<(&Capital, [u8; GUID_LEN])>> = HashMap::new();
         for capital in capitals {
             if let Some((asset, _)) = capital_asset(&capital.slice_asset_id) {
                 by_cell

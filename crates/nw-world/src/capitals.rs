@@ -24,7 +24,7 @@ const HEX_RADIX: u32 = 16;
 /// The GUID separator.
 const GUID_SEPARATOR: char = '-';
 /// The bytes of a GUID.
-const GUID_LEN: usize = 16;
+pub const GUID_LEN: usize = 16;
 /// The hex digits of one byte.
 const BYTE_DIGITS: usize = 2;
 
