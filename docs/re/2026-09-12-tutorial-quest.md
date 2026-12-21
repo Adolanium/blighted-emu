@@ -76,6 +76,8 @@ other slots (amulet 5, quick slots 14 to 17) are the hidden items (retail: the p
 
 **Our choice:** a handoff carries the items (`HandoffOffer.items`), so the open world keeps the
 tutorial's gear. There is no item store yet: a new login starts from the kit again.
+**Later finding.** The world database saves a character's items now (`character_item`); only a
+tutorial join starts from the kit (`2026-09-18-admin-studio-s5.md`).
 
 ## 4. Fights and moves
 
@@ -272,6 +274,8 @@ stamina is above 0.
   dodges: the retail capture moved 17.1 m in 1 s, 37.2 m in 3 s and 61.8 m in 6 s. The limit is
   now 10.4 m/s (`speed_margin` 2.2). A refused move keeps the server's position, so mobs then
   chased a stale player position.
+  **Later finding.** The move limits are the `speed_margin` and related keys of
+  `config/sim.toml` now; the numbers above are of that day.
 - **Observed.** Every tutorial creature's first hit sends its vitals with `healthChangeFlags` 3
   (`01 09 <health> 03`); retail cards send 0. Implemented.
 - **Observed.** Retail sailor 1 came 15.9 s after the player's first own state (`Wave_01`).
