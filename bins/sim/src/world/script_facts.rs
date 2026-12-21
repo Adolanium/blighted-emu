@@ -3,6 +3,8 @@
 //! part of [`RunnerFacts`](nw_sim_core::slayer_script::runner::RunnerFacts) made from the
 //! server's own state of the player. The client's word goes in only as its input record.
 
+use std::collections::BTreeMap;
+
 use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
@@ -128,14 +130,15 @@ pub(super) fn held_status_effects(
     rules: &StatusEffectRules,
 ) -> Vec<HeldStatusEffect> {
     effects
-        .rules(rules)
-        .map(|rule| HeldStatusEffect {
+        .stacked_rules(rules)
+        .map(|(rule, stacks)| HeldStatusEffect {
             id: rule.crc,
             categories: rule
                 .categories
                 .iter()
                 .map(|category| lowercase_crc32(category))
                 .collect(),
+            stacks,
         })
         .collect()
 }
@@ -244,11 +247,12 @@ pub(super) fn script_state(
 }
 
 /// The abilities of a player whose weapon in the hand is of the tree of pool `held`, with those
-/// that are `on` (ids).
+/// that are `on` (ids), and the hits in a row of each that counts them.
 pub(super) fn script_abilities(
     masteries: &Masteries,
     held: Option<u32>,
     on: &[&str],
+    hits_in_a_row: BTreeMap<u32, u8>,
 ) -> PlayerAbilities {
     PlayerAbilities {
         held: held
@@ -256,6 +260,7 @@ pub(super) fn script_abilities(
             .unwrap_or_default(),
         learned: masteries.spent_points().map(lowercase_crc32).collect(),
         on: on.iter().map(|ability| lowercase_crc32(ability)).collect(),
+        hits_in_a_row,
         mapped: masteries
             .mapped()
             .find(|(pool, _)| Some(*pool) == held)

@@ -509,6 +509,8 @@ pub enum StepAction {
     CooldownReady(u32),
     /// This emote starts, or the emote that plays ends.
     Emote(Option<u32>),
+    /// The player's stealth starts or ends.
+    Stealth(bool),
     /// A free use of the ability pays its cooldown.
     TakeFreeUse(u32),
     /// The free uses of the ability count from 0 again.

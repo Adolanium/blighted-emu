@@ -218,6 +218,8 @@ pub struct PlayerBuses {
     pub abilities: PlayerAbilities,
     /// It places a housing item.
     pub placing_housing: bool,
+    /// It is in a housing plot.
+    pub in_housing_plot: bool,
     /// Its auto traverse option is on.
     pub auto_traverse: bool,
     /// An accepted unstuck of it waits.

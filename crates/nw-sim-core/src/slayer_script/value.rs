@@ -1142,7 +1142,15 @@ impl Instruction {
         let result = match self {
             Self::Add => bits(0)?.wrapping_add(bits(1)?),
             Self::Sub => bits(0)?.wrapping_sub(bits(1)?),
-            Self::SubtractBorrow => bits(0)?.wrapping_sub(bits(1)?).wrapping_sub(bits(2)? & 1),
+            Self::SubtractBorrow => {
+                let borrow = match input(2)? {
+                    Value::Flags(flags) => flags.holds(Condition::B)?,
+                    other => return Err(MachineError::NotFlags(other)),
+                };
+                bits(0)?
+                    .wrapping_sub(bits(1)?)
+                    .wrapping_sub(u128::from(borrow))
+            }
             Self::Or => bits(0)? | bits(1)?,
             Self::And => bits(0)? & bits(1)?,
             Self::Xor => bits(0)? ^ bits(1)?,
@@ -1606,7 +1614,17 @@ mod tests {
         );
         assert_eq!(
             Instruction::SubtractBorrow
-                .apply(4, [bits(5), bits(2), bits(1)])
+                .apply(
+                    4,
+                    [
+                        bits(5),
+                        bits(2),
+                        Some(Value::Flags(Flags {
+                            carry: true,
+                            ..Flags::default()
+                        }))
+                    ]
+                )
                 .unwrap(),
             Value::Bits(2)
         );
