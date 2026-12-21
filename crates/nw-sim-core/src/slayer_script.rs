@@ -21,9 +21,9 @@ pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
 pub use player::{
-    CollisionIgnores, HOST_FUNCTIONS, HOST_RUNS, HeldStatusEffect, PlayerBody, PlayerGear,
-    PlayerHost, PlayerObjects, StatusEffectEnd, WornItem, collision_ignores, make_player, set_body,
-    set_gear, set_input,
+    CONTROL_FREE, CollisionIgnores, HOST_FUNCTIONS, HOST_RUNS, HandMaps, HeldStatusEffect,
+    PlayerBody, PlayerGear, PlayerHost, PlayerObjects, StatusEffectEnd, WornItem,
+    collision_ignores, hand_maps, make_player, marker, set_body, set_gear, set_input, tag,
 };
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
@@ -156,6 +156,9 @@ pub enum MachineError {
     /// true or false.
     #[error("the stack config variable {0} is not true or false")]
     StackVariableNotFlag(String),
+    /// A paperdoll slot map the script left names a slot past the paperdoll's slot ids.
+    #[error("the paperdoll slot map {0:#x} names a slot past the last")]
+    SlotPastLast(u64),
     /// An error inside a function of the table.
     #[error("in {function:#x} (block {block:#x}): {source}")]
     In {
