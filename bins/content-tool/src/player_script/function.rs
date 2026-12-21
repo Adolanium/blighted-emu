@@ -47,6 +47,8 @@ const RCX: Register = Register::General(1);
 const RSI: Register = Register::General(6);
 const RDI: Register = Register::General(7);
 const XMM0: Register = Register::Vector(0);
+/// The bytes of a vector register: the longest stack copy read as one value.
+const VECTOR_BYTES: u32 = 16;
 /// The caller's stack arguments start this far above the stack pointer at entry; below it is
 /// the caller's spill area.
 const STACK_ARGUMENT_START: i64 = 0x28;
@@ -1555,7 +1557,7 @@ impl Reader<'_, '_> {
         let source = self.full(state, RSI);
         let count = self.full(state, RCX);
         if self.stack_pointer_of(target).is_some() || self.stack_pointer_of(source).is_some() {
-            self.unsupported("rep movs on the stack");
+            self.stack_copy(state, element, target, source, count);
             return Ok(());
         }
         let target = self.use_value(target, "copy");
@@ -1585,6 +1587,74 @@ impl Reader<'_, '_> {
         state.registers.insert(VarKey::Register(RSI), after_source);
         state.registers.insert(VarKey::Register(RCX), zero);
         Ok(())
+    }
+
+    /// A copy to or from the stack of a constant count, at most one vector: one read and one
+    /// write of the whole run.
+    fn stack_copy(
+        &mut self,
+        state: &mut State,
+        element: u32,
+        target: NodeId,
+        source: NodeId,
+        count: NodeId,
+    ) {
+        let total = match *self.values.node(count) {
+            Node::Const(count) => u32::try_from(count)
+                .ok()
+                .and_then(|count| count.checked_mul(element))
+                .filter(|total| (1..=VECTOR_BYTES).contains(total)),
+            _ => None,
+        };
+        let Some(total) = total else {
+            self.unsupported("rep movs on the stack");
+            return;
+        };
+        let value = match self.stack_pointer_of(source) {
+            Some(slot) => self.stack_read(state, slot, total),
+            None => {
+                let base = self.use_value(source, "copy");
+                self.bind(
+                    Node::Load {
+                        base,
+                        offset: 0,
+                        size: total,
+                        index: None,
+                        scale: None,
+                    },
+                    false,
+                )
+            }
+        };
+        match self.stack_pointer_of(target) {
+            Some(slot) => self.stack_write(state, slot, total, value),
+            None => {
+                let base = self.use_value(target, "copy");
+                self.operations.push(Operation::Store {
+                    base,
+                    offset: 0,
+                    size: total,
+                    index: None,
+                    scale: None,
+                    value,
+                });
+            }
+        }
+        for (register, start) in [(RDI, target), (RSI, source)] {
+            let after = match self.stack_pointer_of(start) {
+                Some(slot) => Node::StackPointer(slot + i64::from(total)),
+                None => Node::Pointer {
+                    base: start,
+                    offset: i64::from(total),
+                    index: None,
+                    scale: None,
+                },
+            };
+            let after = self.add(after);
+            state.registers.insert(VarKey::Register(register), after);
+        }
+        let zero = self.constant(0);
+        state.registers.insert(VarKey::Register(RCX), zero);
     }
 
     /// The stack depth after an instruction that writes rsp.

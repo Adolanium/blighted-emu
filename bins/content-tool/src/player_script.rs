@@ -34,8 +34,8 @@ use nw_content::layout::write_atomic;
 use nw_content::player_script::{Function, Node, PlayerScript};
 
 use crate::slayer_recipes::{
-    GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
-    script_constructor,
+    GAME_PROGRAM, MemberKind, ProgramImage, SCRIPT_CONSTRUCTOR, SlayerRecipesError, member_code,
+    placed_objects, script_constructor,
 };
 use program::Program;
 use values::Texts;
@@ -239,7 +239,8 @@ fn object_table(code: &[Instruction]) -> Option<u64> {
         .next_back()
 }
 
-/// The functions the runtime calls on the script object.
+/// The script constructor (the server builds the script object with it, as the client does), and
+/// the functions the runtime calls on the script object.
 fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
     let mut constructors: BTreeMap<u64, u64> = BTreeMap::new();
     for placed in placed_objects(&script_constructor(image)) {
@@ -287,6 +288,7 @@ fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
             .next_back();
         functions.insert(jump.unwrap_or(wrapper));
     }
+    functions.insert(SCRIPT_CONSTRUCTOR.start);
     Ok(functions)
 }
 
