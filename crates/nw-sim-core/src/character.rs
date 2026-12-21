@@ -1580,7 +1580,7 @@ pub fn swim_floor_at(
 }
 
 /// Wraps an angle in radians into `(-PI, PI]`.
-fn wrap_angle(mut angle: f32) -> f32 {
+pub(crate) fn wrap_angle(mut angle: f32) -> f32 {
     while angle > std::f32::consts::PI {
         angle -= std::f32::consts::TAU;
     }
@@ -1645,6 +1645,28 @@ impl Sprint180Root {
             std::cmp::Ordering::Greater => None,
         }
     }
+}
+
+/// The step of a body in one record as the player's script asks for it
+/// ([`crate::slayer_script::motion::ScriptMotion::body_step`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptedStep {
+    /// The move on the ground plane, m.
+    pub move_m: [f32; 2],
+    /// The body's yaw, rad, counter-clockwise seen from above.
+    pub yaw: f32,
+}
+
+/// What moves a body in one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drive {
+    /// Its keys.
+    Keys,
+    /// The animation of an attack, an ability or a hit reaction: the move on the ground plane,
+    /// m.
+    Attack([f32; 2]),
+    /// The player's script.
+    Script(ScriptedStep),
 }
 
 /// The unit vector in the ground plane of camera yaw `yaw`: forward and right.
@@ -2729,6 +2751,14 @@ impl Character {
         matches!(self.vertical, Vertical::Grounded)
     }
 
+    /// Its velocity up, m/s: 0 on a floor and before a jump lifts.
+    pub const fn rise_mps(&self) -> f32 {
+        match self.vertical {
+            Vertical::Grounded | Vertical::WindUp { .. } => 0.0,
+            Vertical::Jumping(rise) | Vertical::Falling(rise) => rise,
+        }
+    }
+
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
     pub const fn is_lifted(&self) -> bool {
         matches!(self.vertical, Vertical::Jumping(_) | Vertical::Falling(_))
@@ -2960,7 +2990,7 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
-        self.advance(input, None, ground, sea_level_m)
+        self.advance(input, Drive::Keys, ground, sea_level_m)
     }
 
     /// An attack's, ability's or hit reaction's motion starts: the fragment the body plays in
@@ -2987,17 +3017,29 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
-        self.advance(input, Some(driven), ground, sea_level_m)
+        self.advance(input, Drive::Attack(driven), ground, sea_level_m)
     }
 
-    /// One input record: by the keys, or by `driven` when an action's animation drives it. The
-    /// body stands where its capsule's round bottom rests on the floors of `ground`
+    /// Moves it by one input record of a player whose script ran it: by the script's `step`,
+    /// over the walls and floors of `ground` as a key step goes. A jump press of `input` starts
+    /// a jump; the script started it. Gives its motion.
+    pub fn step_scripted(
+        &mut self,
+        input: CharacterInput,
+        step: ScriptedStep,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) -> [f32; 2] {
+        self.advance(input, Drive::Script(step), ground, sea_level_m)
+    }
+
+    /// One input record, moved by `drive`. The body stands where its capsule's round bottom rests on the floors of `ground`
     /// ([`RoundBottom`]): on a rim at most a plain step ([`STEP_UP_M`]) over the floor under its
     /// centre and no higher than its bottom sphere's centre; a higher rim is an obstacle's side.
     fn advance(
         &mut self,
         input: CharacterInput,
-        driven: Option<[f32; 2]>,
+        drive: Drive,
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
@@ -3008,7 +3050,15 @@ impl Character {
         } else {
             intent
         };
-        self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s);
+        let (driven, scripted) = match drive {
+            Drive::Keys => (None, None),
+            Drive::Attack(motion) => (Some(motion), None),
+            Drive::Script(step) => (None, Some(step)),
+        };
+        match scripted {
+            Some(step) => self.body_yaw = Some(step.yaw),
+            None => self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s),
+        }
         if let Some((traversal, clip)) = self.traversal_start.take() {
             self.start_traversal(traversal, clip, intent, ground);
         }
@@ -3062,7 +3112,7 @@ impl Character {
             && self.is_grounded()
             && !self.swimming
             && !wading;
-        if driven.is_none() && dodge_pressed && self.dodge.is_none() && can_dodge {
+        if matches!(drive, Drive::Keys) && dodge_pressed && self.dodge.is_none() && can_dodge {
             self.dodge = Some(Dodge {
                 is_back: false,
                 moved: false,
@@ -3071,7 +3121,10 @@ impl Character {
         // The runner's dodge action moves the dodge: where it gives no clip motion the dodge is
         // over (its `CanTransition` with a move key, or its fragment's end) or the runner did
         // not start it.
-        let dodge_step = self.action_motion.and_then(|motion| motion.driven);
+        let dodge_step = self
+            .action_motion
+            .filter(|_| scripted.is_none())
+            .and_then(|motion| motion.driven);
         if let Some(dodge) = self.dodge
             && dodge_step.is_none()
         {
@@ -3110,6 +3163,7 @@ impl Character {
         let key_hold = self
             .action_motion
             .and_then(|motion| motion.key_hold_brake_mps2)
+            .filter(|_| scripted.is_none())
             .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
         // A clip-driven step that is not root-only moves the body by its clip
         // ([`Character::kept_way`]): on a mount an action that keeps velocity, where no attack,
@@ -3129,10 +3183,11 @@ impl Character {
             holds && driven.is_none()
         });
         let by_keys = matches!(
-            (driven, self.dodge, root_step, clip_step, key_hold),
-            (None, None, None, None, None)
+            (drive, self.dodge, root_step, clip_step, key_hold),
+            (Drive::Keys, None, None, None, None)
         );
-        let distance = match (driven, self.dodge.zip(dodge_step), root_step.or(clip_step)) {
+        let moved = driven.or(scripted.map(|step| step.move_m));
+        let distance = match (moved, self.dodge.zip(dodge_step), root_step.or(clip_step)) {
             (Some(motion), _, _) => self.driven_step(motion, dt_s),
             (None, Some((dodge, step)), _) => self.dodge_step(dodge, step, dt_s),
             (None, None, Some(step)) => {
@@ -3154,7 +3209,7 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            if driven.is_some() || root_step.is_some() || clip_step.is_some() {
+            if moved.is_some() || root_step.is_some() || clip_step.is_some() {
                 self.just_dodged = false;
                 self.dodge_braking = false;
             }
@@ -4730,6 +4785,46 @@ mod tests {
         for _ in 0..records {
             character.step(input(forward, right), &Flat, SEA);
         }
+    }
+
+    /// The script's step moves and turns the body, whatever the keys and the look ask, and a
+    /// jump that the script started keeps the step's way.
+    #[test]
+    fn a_script_s_step_moves_and_turns_the_body() {
+        const STEP: ScriptedStep = ScriptedStep {
+            move_m: [0.1, 0.0],
+            yaw: 1.0,
+        };
+        let mut character = Character::new(origin());
+        let went = character.step_scripted(input(1, -1), STEP, &Flat, SEA);
+        assert!(
+            (went[0] - 0.1).abs() < 1e-5 && went[1].abs() < 1e-5,
+            "{went:?}"
+        );
+        assert_eq!(character.body_yaw(), Some(STEP.yaw));
+        assert!((character.velocity()[0] - 0.1 / DT).abs() < 1e-3);
+
+        let mut press = input(0, 0);
+        press.intent.jump = true;
+        character.step_scripted(press, STEP, &Flat, SEA);
+        assert!(character.is_jumping());
+    }
+
+    /// A dodge key starts no dodge of the body's own: the script's clip rolls it.
+    #[test]
+    fn a_dodge_key_leaves_a_scripted_body_to_its_script() {
+        let mut character = Character::new(origin());
+        let mut press = input(1, 0);
+        press.intent.dodge = true;
+        let still = ScriptedStep {
+            move_m: [0.0; 2],
+            yaw: 0.0,
+        };
+        assert_eq!(
+            character.step_scripted(press, still, &Flat, SEA),
+            [0.0, 0.0]
+        );
+        assert!(!character.is_dodging());
     }
 
     /// Flat ground at 0 m whose round bottom's rest, for the player's capsule and a plain

@@ -11,7 +11,7 @@
 //! with no pause after a spend. Inferred: the cooldown starts when its action starts (retail
 //! sends it at the cast, 160 to 935 ms after the press).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
@@ -33,6 +33,10 @@ use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
 use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
+use nw_sim_core::slayer_script::components::{
+    AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
+};
+use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
@@ -218,7 +222,7 @@ pub(super) struct AbilityRecord {
 
 /// The most heart rune charge, in points: a point is a percent of the client's `chrgPcnt` (the
 /// rune list tests `IfChargeAmount Equal 100`, a full charge).
-const MAX_CHARGE: f32 = 100.0;
+pub(super) const MAX_CHARGE: f32 = 100.0;
 
 /// A player's heart rune charge (`MB::ChargeComponentReplicatedState`, own component 48): the
 /// damage rows' `AttackRuneCharge` and `HitRuneCharge` points fill it (Observed: player attack
@@ -430,6 +434,9 @@ pub(super) struct AbilityRun {
     /// The running actions that perform abilities (`PerformActiveAbility`), with those
     /// abilities (CRC-32 of their lowercase ids).
     performing: HashMap<ActionRef, Vec<u32>>,
+    /// The free uses taken of each ability's cooldown since it last counted from 0
+    /// (`NumFreeCooldownsPerUse`), by the CRC-32 of its lowercase id.
+    free_uses_taken: BTreeMap<u32, u32>,
     /// The strikes started so far: the next strike's number.
     strikes_started: u64,
     /// The strike each running action's fragment started ([`AbilityEvent::Strike`]).
@@ -799,6 +806,17 @@ impl AbilityRun {
             time_ms,
             "ability used"
         );
+        self.begin_cooldown((ability, key), time_ms, (now_ms, server_ms));
+    }
+
+    /// Starts the cooldown of `ability` for the press key `key`, `time_ms` long (`None`: no end),
+    /// at `now_ms` and `server_ms`.
+    fn begin_cooldown(
+        &mut self,
+        (ability, key): (u32, usize),
+        time_ms: Option<u64>,
+        (now_ms, server_ms): (u64, u64),
+    ) {
         self.cooldowns
             .retain(|cooldown| cooldown.ability != ability && cooldown.end_ms > now_ms);
         let start_us = server_ms.saturating_mul(US_PER_MS);
@@ -820,6 +838,119 @@ impl AbilityRun {
                 start_us,
             },
         ));
+    }
+
+    /// Takes in what the player's script asked for in input record `record` that changes the
+    /// player's own ability state, in order: mana, cooldowns, free uses and the abilities that
+    /// start and end. `mapped` are the abilities on the keys of its weapons and `tables` the
+    /// costs and times. Gives back, in order, the events the world must do.
+    pub(super) fn apply_script(
+        &mut self,
+        events: Vec<StepEvent>,
+        (mapped, tables): (&[MappedAbility], &ComponentTables),
+        record: &AbilityRecord,
+    ) -> Vec<StepEvent> {
+        self.newest_record = Some((record.counter, record.now_ms));
+        let mut others = Vec::new();
+        for event in events {
+            match event.action {
+                StepAction::PayMana { cost, .. } => {
+                    if let Some(cost) = tables.mana_costs.get(&cost) {
+                        self.mana.add(-cost);
+                    }
+                }
+                StepAction::Cooldown { ability, endless } => {
+                    self.start_script_cooldown((ability, endless), (mapped, tables), record);
+                }
+                StepAction::CooldownReady(ability) => self.ready(ability, record),
+                StepAction::TakeFreeUse(ability) => {
+                    *self.free_uses_taken.entry(ability).or_default() += 1;
+                }
+                StepAction::FreeUsesBack(ability) => {
+                    self.free_uses_taken.remove(&ability);
+                }
+                StepAction::AbilityStarts(ability) => {
+                    self.spell_placed = false;
+                    self.events.push(AbilityEvent::Performed { ability });
+                }
+                StepAction::AbilityEnds(ability) => {
+                    self.events.push(AbilityEvent::AfterPerformed { ability });
+                }
+                _ => others.push(event),
+            }
+        }
+        others
+    }
+
+    /// Starts the cooldown the script asked for: the table time of `ability` times 1 plus the
+    /// `CooldownTimer` share of the record's stats, or no end when `endless`. The script asks for
+    /// abilities on a key only ([`nw_sim_core::slayer_script::components::PlayerCooldowns`]).
+    fn start_script_cooldown(
+        &mut self,
+        (ability, endless): (u32, bool),
+        (mapped, tables): (&[MappedAbility], &ComponentTables),
+        record: &AbilityRecord,
+    ) {
+        let on_key = |in_hand| {
+            mapped
+                .iter()
+                .find(|own| own.ability == ability && own.in_hand == in_hand)
+        };
+        let Some(key) = on_key(true).or_else(|| on_key(false)).map(|own| own.key) else {
+            return;
+        };
+        let time_ms = if endless {
+            None
+        } else {
+            let Some(seconds) = tables.cooldowns_s.get(&ability) else {
+                return;
+            };
+            let share = (1.0 + record.stats.cooldown).max(0.0);
+            // A cooldown of some seconds.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let time_ms = (f64::from(*seconds) * f64::from(MS_PER_S) * share).round() as u64;
+            Some(time_ms)
+        };
+        tracing::info!(
+            target: PLAY_TARGET,
+            player = record.player,
+            ability,
+            key,
+            time_ms,
+            "ability used"
+        );
+        self.begin_cooldown((ability, key), time_ms, (record.now_ms, record.server_ms));
+    }
+
+    /// Ends the running cooldown of `ability` at the times of `record`.
+    fn ready(&mut self, ability: u32, record: &AbilityRecord) {
+        let end_us = record.server_ms.saturating_mul(US_PER_MS);
+        let running = self
+            .cooldowns
+            .iter_mut()
+            .filter(|cooldown| cooldown.ability == ability && cooldown.end_ms > record.now_ms);
+        for cooldown in running {
+            cooldown.end_ms = record.now_ms;
+            cooldown.end_us = end_us;
+            self.cooldown_changes.push((
+                cooldown.key,
+                AbilityCooldown {
+                    ability,
+                    end_us,
+                    start_us: cooldown.start_us,
+                },
+            ));
+        }
+    }
+
+    /// Whether a use of the cooldown of `ability` is free now, where its abilities give `given`
+    /// free ones.
+    pub(super) fn free_use_left(&self, ability: u32, given: u32) -> bool {
+        self.free_uses_taken
+            .get(&ability)
+            .copied()
+            .unwrap_or_default()
+            < given
     }
 
     /// Changes the end of each running cooldown whose ability `cut` names by `share` of its
@@ -876,6 +1007,35 @@ impl AbilityRun {
                 end_us: cooldown.end_us,
             })
             .collect()
+    }
+
+    /// The cooldowns as the player's script reads them at server ms `server_ms`: on the
+    /// client's clock, `mapped` the abilities on the keys of its weapons and `free_uses` the
+    /// abilities with a free use left.
+    pub(super) fn script_cooldowns(
+        &self,
+        server_ms: u64,
+        (mapped, free_uses): (Vec<MappedAbility>, Vec<u32>),
+    ) -> PlayerCooldowns {
+        PlayerCooldowns {
+            now_us: server_ms.saturating_mul(US_PER_MS),
+            mapped,
+            started: self
+                .cooldowns
+                .iter()
+                .map(|cooldown| AbilityEnd {
+                    ability: cooldown.ability,
+                    key: cooldown.key,
+                    end_us: if cooldown.end_us == ENDLESS_END {
+                        u64::MAX
+                    } else {
+                        cooldown.end_us
+                    },
+                })
+                .collect(),
+            free_uses,
+            ..PlayerCooldowns::default()
+        }
     }
 
     /// Runs again the saved cooldowns `saved` that have not ended at sim ms `now_ms` (server
@@ -2066,6 +2226,105 @@ mod tests {
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
+
+    /// The script's asks change the player's own state in order, and what the world must do
+    /// comes back. A free use counts until the script gives the uses back.
+    #[test]
+    fn the_script_s_asks_change_mana_cooldowns_and_free_uses() {
+        const ABILITY: u32 = 11;
+        const LOADED_SHOT: u32 = 12;
+        const NO_KEY: u32 = 13;
+        const COST: u32 = 21;
+        const COST_MANA: f32 = 30.0;
+        const KEY: usize = 2;
+        const SERVER_MS: u64 = 1_000_000;
+        const SECONDS: f32 = 10.0;
+        const SHARE: f64 = -0.25;
+        const TIME_MS: u64 = 7_500;
+        let tables = ComponentTables {
+            mana_costs: BTreeMap::from([(COST, COST_MANA)]),
+            cooldowns_s: BTreeMap::from([(ABILITY, SECONDS), (NO_KEY, SECONDS)]),
+        };
+        let mapped = [ABILITY, LOADED_SHOT].map(|ability| MappedAbility {
+            ability,
+            key: KEY,
+            in_hand: true,
+        });
+        let record = AbilityRecord {
+            player: 1,
+            stats: AbilityStats {
+                cooldown: SHARE,
+                ..AbilityStats::default()
+            },
+            key: 0,
+            counter: 5,
+            now_ms: NOW,
+            server_ms: SERVER_MS,
+        };
+        let mut run = AbilityRun::default();
+        let ask = |run: &mut AbilityRun, actions: Vec<StepAction>| {
+            let events = actions
+                .into_iter()
+                .map(|action| StepEvent { step: None, action })
+                .collect();
+            run.apply_script(events, (&mapped, &tables), &record)
+        };
+        let cooldown = |ability, endless| StepAction::Cooldown { ability, endless };
+        let others = ask(
+            &mut run,
+            vec![
+                StepAction::AbilityStarts(ABILITY),
+                StepAction::PayMana {
+                    cost: COST,
+                    offhand: false,
+                },
+                cooldown(ABILITY, false),
+                StepAction::UseItem,
+                cooldown(LOADED_SHOT, true),
+                cooldown(NO_KEY, false),
+                StepAction::AbilityEnds(ABILITY),
+            ],
+        );
+        assert_eq!(
+            others,
+            [StepEvent {
+                step: None,
+                action: StepAction::UseItem
+            }]
+        );
+        assert!((run.mana.current - (MANA_MAX - COST_MANA)).abs() < f32::EPSILON);
+        let ends = |run: &AbilityRun| {
+            run.script_cooldowns(SERVER_MS, (Vec::new(), Vec::new()))
+                .started
+                .into_iter()
+                .map(|end| (end.ability, end.key, end.end_us))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ends(&run),
+            [
+                (ABILITY, KEY, (SERVER_MS + TIME_MS) * US_PER_MS),
+                (LOADED_SHOT, KEY, u64::MAX),
+            ],
+            "an ability on no key starts none"
+        );
+        assert_eq!(
+            run.take_events(),
+            [
+                AbilityEvent::Performed { ability: ABILITY },
+                AbilityEvent::AfterPerformed { ability: ABILITY },
+            ]
+        );
+        assert!(ask(&mut run, vec![StepAction::CooldownReady(ABILITY)]).is_empty());
+        assert_eq!(ends(&run)[0].2, SERVER_MS * US_PER_MS, "ready at once");
+
+        assert!(run.free_use_left(ABILITY, 1));
+        assert!(!run.free_use_left(ABILITY, 0));
+        ask(&mut run, vec![StepAction::TakeFreeUse(ABILITY)]);
+        assert!(!run.free_use_left(ABILITY, 1), "it is taken");
+        ask(&mut run, vec![StepAction::FreeUsesBack(ABILITY)]);
+        assert!(run.free_use_left(ABILITY, 1), "it is back");
+    }
 
     #[test]
     fn a_first_own_state_gets_each_keys_whole_map_with_the_running_cooldowns() {

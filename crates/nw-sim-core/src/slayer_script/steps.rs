@@ -494,13 +494,30 @@ pub enum StepAction {
     Spawn(String),
     /// The slice of the step's spawn goes.
     Despawn,
+    /// The ability (its id CRC) starts.
+    AbilityStarts(u32),
+    /// The ability ends.
+    AbilityEnds(u32),
+    /// The cooldown of an ability starts.
+    Cooldown {
+        /// The ability's id CRC.
+        ability: u32,
+        /// It has no end yet: a loaded shot's.
+        endless: bool,
+    },
+    /// The ability is ready: its cooldown is over at once.
+    CooldownReady(u32),
+    /// A free use of the ability pays its cooldown.
+    TakeFreeUse(u32),
+    /// The free uses of the ability count from 0 again.
+    FreeUsesBack(u32),
 }
 
 /// What a step asked of the server, in run order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepEvent {
-    /// The step's number.
-    pub step: u32,
+    /// The step's number; `None` for what the code around the steps asks.
+    pub step: Option<u32>,
     /// What it asks.
     pub action: StepAction,
 }
@@ -531,7 +548,8 @@ pub(super) fn answer(
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
     let Some((class, part)) = entry(function) else {
-        return super::motion::answer(function);
+        return super::motion::answer(function)
+            .or_else(|| super::abilities::answer(machine, function, arguments));
     };
     let mut answered = || {
         let step = arguments.integers[0].memory()?;
@@ -860,7 +878,10 @@ impl StepRun<'_, '_> {
 
     fn ask(&mut self, action: StepAction) -> Result<(), MachineError> {
         let step = self.dword(STEP_ID)?;
-        components::steps(&mut self.machine.host).push(StepEvent { step, action });
+        components::steps(&mut self.machine.host).push(StepEvent {
+            step: Some(step),
+            action,
+        });
         Ok(())
     }
 
@@ -990,7 +1011,7 @@ mod local_data_tests {
         take_steps(&mut machine.host)
             .into_iter()
             .map(|event| {
-                assert_eq!(event.step, STEP);
+                assert_eq!(event.step, Some(STEP));
                 event.action
             })
             .collect()
@@ -1127,7 +1148,7 @@ mod local_data_tests {
         assert_eq!(
             take_steps(&mut machine.host),
             [StepEvent {
-                step: STEP,
+                step: Some(STEP),
                 action: StepAction::Cast {
                     spell: ROW,
                     takes_durability: false,

@@ -15,6 +15,7 @@ use super::machine::{Machine, Returned};
 use super::player::{PlayerHost, PlayerObjects};
 use super::steps::low_dword;
 use super::value::{Address, BYTE, DWORD, Value};
+use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
 
 /// The body's rotation, a quaternion: the body state's entry `0x28` gives its address and
 /// `0x48` (`FUN_142a2d9f0`) turns it.
@@ -46,9 +47,11 @@ const KEPT_BRAKE: i64 = 0x15a0;
 /// script does not read.
 const TURN_TIME: u64 = 0x1_4484_3190;
 
-/// The brake of the kept velocity before the script sets one, m/s² (the ALC's constructor,
-/// `0x147f9feb0`).
-const KEPT_BRAKE_AT_FIRST: [f32; 4] = [20.0; 4];
+/// The brake of a body for which nothing asks a velocity, m/s² (`0x147f9feb0`, which
+/// `FUN_142a29f70` keeps at `0x14a33e590`).
+const REST_BRAKE_MPS2: [f32; 4] = [20.0; 4];
+/// The brake of the kept velocity before the script sets one: the same constant.
+const KEPT_BRAKE_AT_FIRST: [f32; 4] = REST_BRAKE_MPS2;
 /// Gravity as it is.
 const ALL_GRAVITY: f32 = 1.0;
 /// The bytes from one float to the next.
@@ -79,6 +82,51 @@ pub struct ScriptMotion {
     pub clip: Option<ClipScale>,
     /// The share of gravity that moves the body.
     pub gravity: f32,
+}
+
+/// What the clip a layer plays does with the body in one record.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClipStep {
+    /// The move of its root in the body's frame, right and forward, m.
+    pub local_m: [f32; 2],
+    /// The turn of its root, rad, counter-clockwise seen from above.
+    pub turn_rad: f32,
+}
+
+impl ScriptMotion {
+    /// The body's step of a record of `frame_s` seconds, of a body that went at `velocity_mps`,
+    /// with the step `clip` of the clip of [`Self::clip`]'s layer. The client's frame joins it
+    /// (`FUN_14483ed60`, `FUN_142a29f70`): the clip's root, scaled per axis and turned by the
+    /// body's yaw, moves the body in place of the keys; with neither, the body's own velocity
+    /// brakes at [`REST_BRAKE_MPS2`]; the added velocity comes on top.
+    #[must_use]
+    pub fn body_step(&self, clip: ClipStep, velocity_mps: [f32; 2], frame_s: f32) -> ScriptedStep {
+        let [added_x, added_y, _] = self.added_mps;
+        let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
+            (Some(scale), _) => {
+                let right_m = clip.local_m[0] * scale.scale[0];
+                let forward_m = clip.local_m[1] * scale.scale[1];
+                let (forward, right) = yaw_axes(self.yaw_rad);
+                (
+                    [
+                        right[0] * right_m + forward[0] * forward_m,
+                        right[1] * right_m + forward[1] * forward_m,
+                    ],
+                    clip.turn_rad * scale.turn_share,
+                )
+            }
+            (None, Some([x, y, _])) => ([x * frame_s, y * frame_s], 0.0),
+            (None, None) => {
+                let [x, y] = velocity_mps;
+                let [x, y, _] = braked([x, y, 0.0, 0.0], REST_BRAKE_MPS2, frame_s);
+                ([x * frame_s, y * frame_s], 0.0)
+            }
+        };
+        ScriptedStep {
+            move_m: [move_m[0] + added_x * frame_s, move_m[1] + added_y * frame_s],
+            yaw: wrap_angle(self.yaw_rad + turn_rad),
+        }
+    }
 }
 
 /// Fills the fields the ALC's constructor sets once.
@@ -229,5 +277,70 @@ mod tests {
     fn a_kept_velocity_stops_at_zero() {
         assert_eq!(braked([0.5, 0.0, 0.0, 0.0], BRAKE, 0.1), [0.0; 3]);
         assert_eq!(braked([0.0; 4], BRAKE, 0.1), [0.0; 3]);
+    }
+
+    const FRAME_S: f32 = 0.1;
+    const REST: ScriptMotion = ScriptMotion {
+        yaw_rad: std::f32::consts::FRAC_PI_2,
+        asked_mps: None,
+        added_mps: [0.0; 3],
+        clip: None,
+        gravity: ALL_GRAVITY,
+    };
+
+    fn near(step: ScriptedStep, move_m: [f32; 2], yaw: f32) {
+        let far = |got: f32, want: f32| (got - want).abs() > 1e-5;
+        assert!(
+            !far(step.move_m[0], move_m[0])
+                && !far(step.move_m[1], move_m[1])
+                && !far(step.yaw, yaw),
+            "{step:?}"
+        );
+    }
+
+    /// The clip's root moves the body along its facing at the asked scale and turns it by its
+    /// share, in place of the keys.
+    #[test]
+    fn a_clip_moves_the_body_in_place_of_the_keys() {
+        let clip = ClipStep {
+            local_m: [0.0, 0.5],
+            turn_rad: 0.2,
+        };
+        let motion = ScriptMotion {
+            asked_mps: Some([9.0, 9.0, 0.0]),
+            clip: Some(ClipScale {
+                scale: [1.0, 2.0, 1.0],
+                turn_share: 0.5,
+                layer: 0,
+            }),
+            ..REST
+        };
+        // Yaw a quarter turn counter-clockwise faces down x.
+        near(
+            motion.body_step(clip, [0.0; 2], FRAME_S),
+            [-1.0, 0.0],
+            REST.yaw_rad + 0.1,
+        );
+    }
+
+    /// The keys' velocity and the added velocity move the body together.
+    #[test]
+    fn the_added_velocity_comes_on_top_of_the_keys() {
+        let motion = ScriptMotion {
+            asked_mps: Some([3.0, 0.0, 0.0]),
+            added_mps: [0.0, 2.0, 0.0],
+            ..REST
+        };
+        let step = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
+        near(step, [0.3, 0.2], REST.yaw_rad);
+    }
+
+    /// A body for which nothing asks a velocity brakes at 20 m/s².
+    #[test]
+    fn a_body_with_no_motion_brakes() {
+        let step = REST.body_step(ClipStep::default(), [5.0, 0.0], FRAME_S);
+        near(step, [0.3, 0.0], REST.yaw_rad);
+        let step = REST.body_step(ClipStep::default(), [1.0, 0.0], FRAME_S);
+        near(step, [0.0, 0.0], REST.yaw_rad);
     }
 }

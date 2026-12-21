@@ -270,7 +270,7 @@ impl StatusEffects {
     }
 
     /// The rules of the effects it holds.
-    fn rules<'a>(
+    pub(super) fn rules<'a>(
         &'a self,
         rules: &'a StatusEffectRules,
     ) -> impl Iterator<Item = &'a StatusEffectRule> {

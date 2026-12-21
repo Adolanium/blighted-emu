@@ -305,7 +305,8 @@ pub struct Hands {
 
 impl Hands {
     /// The sheathed map: every weapon slot but the drawn one and the off-hand drawn with it.
-    fn sheathed(&self) -> SlotBits {
+    #[must_use]
+    pub fn sheathed(&self) -> SlotBits {
         SlotBits::of(
             std::iter::once(slot::GATHERABLE_HAND)
                 .chain(slot::MAIN_HAND_OPTION_1..=slot::OFF_HAND_OPTION_3)
@@ -314,7 +315,8 @@ impl Hands {
     }
 
     /// The attached map: the drawn weapon and the off-hand drawn with it, once in the hand.
-    fn attached(&self) -> SlotBits {
+    #[must_use]
+    pub fn attached(&self) -> SlotBits {
         SlotBits::of(
             [self.drawn, self.off_hand]
                 .into_iter()
@@ -325,7 +327,8 @@ impl Hands {
 
     /// The active map: the selected main-hand option (else the drawn one, else the first) and
     /// the first off-hand.
-    fn active(&self) -> SlotBits {
+    #[must_use]
+    pub fn active(&self) -> SlotBits {
         SlotBits::of([
             self.active
                 .or(self.drawn)
