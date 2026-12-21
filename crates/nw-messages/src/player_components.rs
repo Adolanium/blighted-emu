@@ -276,7 +276,7 @@ const CHILD_0: u8 = 0x01;
 /// The player component of `MB::InteractReplicatedState` (retail own and other players: 78).
 const INTERACT_COMPONENT: u64 = 78;
 /// Type index of `MB::AlignToTerrainComponentReplicatedState`: slot 0 child 0 `AlignmentMode`.
-const ALIGN_TO_TERRAIN_TYPE_INDEX: u64 = 2850;
+pub const ALIGN_TO_TERRAIN_TYPE_INDEX: u64 = 2850;
 /// The player component of the align-to-terrain state (retail own and other players: 30).
 const ALIGN_TO_TERRAIN_COMPONENT: u64 = 30;
 /// `AlignmentMode` of a prone body (retail: every change to 2 came while child 43 showed prone,
