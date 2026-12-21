@@ -339,7 +339,7 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 24] = [
+pub const HOST_FUNCTIONS: [u64; 31] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -360,6 +360,13 @@ pub const HOST_FUNCTIONS: [u64; 24] = [
     super::buses::STORAGE_IS_OPEN,
     super::buses::WEAPON_GLOW,
     super::buses::WEAPON_GLOWS,
+    super::extras::CAMERA_STATE,
+    super::extras::EMOTE_BARRED,
+    super::extras::ITEM_ANIMATION_PLAYS,
+    super::extras::ITEM_ANIMATION_STARTS,
+    super::extras::ITEM_ANIMATION_STOPS,
+    super::extras::RUMBLE,
+    super::extras::SET_STEALTH,
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
     super::components::STAT_MULTIPLIER,
@@ -536,6 +543,17 @@ const PAPERDOLL_ATTACHED: i64 = 0x1d8;
 /// equip-load status effects of the category. The server fills it with its own category
 /// ([`crate::EquipLoad`], in the client's order).
 const PAPERDOLL_EQUIP_LOAD: i64 = 0x2690;
+/// The scale of the body's moves that the ctx's entry `0xa00` takes from the paperdoll's entry
+/// `0x1b8` (`0x1467f7f30`), a float: the constructor `FUN_14670cb20` sets it to 1. The script
+/// (the ctx's entry `0xb50`) sets it to the scale of the equip load category and back to 1
+/// through the entries `0x1c0` and `0x1c8`.
+const PAPERDOLL_MOVE_SCALE: i64 = 0x268c;
+/// The paperdoll's copy of its `EncumbranceLimits` row (`+0x2698`, `FUN_14688dd90`): the move
+/// scale of each category, and whether the row was found. The `EquipLoadMoveSpeedMult` columns
+/// of the row `Player` are all 1 (Observed; that these four are those columns is Inferred).
+const PAPERDOLL_LOAD_MOVE_SCALES: i64 = 0x26c8;
+const PAPERDOLL_LIMITS_FOUND: i64 = 0x2820;
+const NO_MOVE_SCALE: f32 = 1.0;
 /// The paperdoll's weapon states, one for each of [`AMMO_SLOTS`] (`0x1485175a8`): the loaded
 /// ammo is the byte at a state's `+0x10` (the interface's entry `0x338`, `0x146801950`, gives
 /// it for the slot, which the ctx's entry `0x10a8` asks; `FUN_1467ad0e0` takes the ammo of a
@@ -730,7 +748,7 @@ pub struct PlayerHost {
     /// took them.
     status_effects: Vec<u32>,
     /// The status effects the player holds ([`PlayerHost::set_status_effects`]).
-    held_status_effects: Vec<HeldStatusEffect>,
+    pub(super) held_status_effects: Vec<HeldStatusEffect>,
     /// The status effect ends the script asked for, in order, since the server last took them.
     status_effect_ends: Vec<StatusEffectEnd>,
     /// The server's remote config layers, as one key stack ([`STACK_CONFIG_FLAG`]).
@@ -753,6 +771,8 @@ pub struct HeldStatusEffect {
     pub id: u32,
     /// The categories' CRCs.
     pub categories: Vec<u32>,
+    /// How many times it is stacked.
+    pub stacks: u8,
 }
 
 /// An end of a status effect the script asks for ([`STATUS_EFFECT_END`]): the server ends it
@@ -962,6 +982,7 @@ impl Host for PlayerHost {
     ) -> Result<Returned, MachineError> {
         if let Some(answered) = super::components::answer(machine, target, arguments)
             .or_else(|| super::buses::answer(machine, target, arguments))
+            .or_else(|| super::extras::answer(machine, target, arguments))
             .or_else(|| super::items::answer(machine, target, arguments))
         {
             return answered;
@@ -1352,6 +1373,9 @@ pub fn make_player(
     }
     let messages = components[cache_index(COMPONENT_OWNERSHIP_MESSAGE)].address()?;
     super::buses::make(host, ctx, messages)?;
+    super::extras::make(host, ctx, |cached| {
+        components[cache_index(cached)].address()
+    })?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
     for clear in [ALC_DIVIDES, ALC_IGNORED_BY_AI, ALC_NOT_FIRST_TIME] {
@@ -1380,6 +1404,17 @@ pub fn make_player(
     let paperdoll_facet = make_faceted(host, paperdoll, inventory, INVENTORY_ENTITY_NAME)?;
     super::components::make_table(host, paperdoll_facet, &[super::items::KEEPS_OLD_STATE])?;
     make_slot_database(host, paperdoll, &script.paperdoll_slots)?;
+    host.fill(
+        paperdoll.at(PAPERDOLL_MOVE_SCALE),
+        DWORD,
+        Value::of_float(NO_MOVE_SCALE),
+    )?;
+    host.fill(
+        paperdoll.at(PAPERDOLL_LOAD_MOVE_SCALES),
+        VECTOR,
+        floats([NO_MOVE_SCALE; 4]),
+    )?;
+    host.fill(paperdoll.at(PAPERDOLL_LIMITS_FOUND), BYTE, Value::Bits(1))?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
     let instance = make_instance(machine, ctx)?;
@@ -1777,7 +1812,7 @@ fn slot_map(map: SlotBits) -> Value {
 
 /// The id CRC of the status effect or category a status effect function is called for: the
 /// `+8` of its second argument.
-fn status_effect_crc(
+pub(super) fn status_effect_crc(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<u32, MachineError> {
@@ -1907,7 +1942,7 @@ fn float(value: f32) -> Value {
 }
 
 /// Four floats as the bits of a vector, the first in the low bytes.
-fn floats(values: [f32; 4]) -> Value {
+pub(super) fn floats(values: [f32; 4]) -> Value {
     Value::Bits(values.iter().rev().fold(0, |bits, value| {
         bits << u32::BITS | u128::from(value.to_bits())
     }))
@@ -2199,7 +2234,7 @@ fn object_id(address: Address) -> ObjectId {
     }
 }
 
-fn program(address: i64) -> Value {
+pub(super) fn program(address: i64) -> Value {
     Value::Address(Address {
         region: Region::Program,
         offset: address,
@@ -2265,6 +2300,7 @@ mod local_data_tests {
     use crate::slayer_script::build_template;
     use crate::slayer_script::buses::{self, PlayerBuses, PlayerGameModes, Warfare};
     use crate::slayer_script::items::ItemUse;
+    use crate::slayer_script::steps::{StepAction, take_steps};
 
     /// The ctx's slot that tests an input of the current input record (`FUN_144898c50`).
     const INPUT_ON: i64 = 0x770;
@@ -2272,11 +2308,9 @@ mod local_data_tests {
     /// record (findings section 6); the second takes the kind by address (`FUN_14489f2d0`).
     const CAN_SPRINT: i64 = 0x1188;
     const INTERACTION_KIND_IS: i64 = 0x1468;
-    /// The ctx's slot that gives the emote id to the emote controller (`FUN_14489c7d0`), the ctx
-    /// field of the emote controller, and the controller's field the slot reads first.
+    /// The ctx's slot that asks whether the player may play the emote of the input record
+    /// (`FUN_14489c7d0`).
     const EMOTE_ENABLED: i64 = 0x12e8;
-    const CTX_EMOTE_CONTROLLER: i64 = 0xf0;
-    const EMOTE_CONTROLLER_FIELD: i64 = 0x98;
     /// Bit 0 of the control byte: can sprint.
     const SPRINT_CONTROL: u8 = 1;
     const EMOTE: u32 = 0x1234_5678;
@@ -2517,30 +2551,12 @@ mod local_data_tests {
             machine.read(objects.record.at(RECORD_EMOTE), DWORD),
             Ok(Value::Bits(u128::from(EMOTE)))
         );
-        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
-        let controller = machine
-            .read(objects.ctx.at(CTX_EMOTE_CONTROLLER), QWORD)
-            .unwrap()
-            .address()
-            .unwrap();
-        let emote = machine.call(
-            Target::Slot {
-                table,
-                slot: EMOTE_ENABLED,
-            },
-            &Arguments::integers(&[Value::Address(objects.ctx)]),
-        );
-        assert!(
-            matches!(
-                emote,
-                Err(MachineError::In { ref source, .. }) if **source == MachineError::NoField {
-                    object: object_id(controller),
-                    offset: EMOTE_CONTROLLER_FIELD,
-                }
-            ),
-            "the emote test needs the emote controller's interface (its entry 0x18 tests the \
-             emote id), which the server does not give yet: {emote:?}"
-        );
+        let emote = |machine: &mut Machine<'_, PlayerHost>| {
+            low_byte(ctx_slot(machine, &objects, EMOTE_ENABLED, &[]))
+        };
+        assert_eq!(emote(&mut machine), OFF);
+        machine.host.components.state.emote_allowed = Some(EMOTE);
+        assert_eq!(emote(&mut machine), ON);
         let kind = machine.host.object();
         machine
             .host
@@ -2891,6 +2907,58 @@ mod local_data_tests {
         );
     }
 
+    /// The script turns its stealth on and off (the ctx's entry `0x1810`): its own questions
+    /// (`0x1818`, `0x1820`) follow at once and the server hears of each change once.
+    #[test]
+    fn the_script_sets_its_stealth() {
+        const SET_STEALTH: i64 = 0x1810;
+        const STEALTHED: i64 = 0x1818;
+        const STEALTH_LOOK: i64 = 0x1820;
+        let (mut machine, objects) = player_machine();
+        for on in [ON, ON, OFF] {
+            ctx_slot(&mut machine, &objects, SET_STEALTH, &[Value::Bits(on)]);
+            for asked in [STEALTHED, STEALTH_LOOK] {
+                assert_eq!(low_byte(ctx_slot(&mut machine, &objects, asked, &[])), on);
+            }
+        }
+        let told: Vec<StepAction> = take_steps(&mut machine.host)
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(
+            told,
+            [StepAction::Stealth(true), StepAction::Stealth(false)]
+        );
+    }
+
+    /// A barred emote ends, the server hears of it, and no emote may play until the bar is off.
+    #[test]
+    fn the_script_bars_the_emotes() {
+        const START_EMOTE: i64 = 0x1300;
+        const EMOTE_PLAYS: i64 = 0x12e0;
+        const CTX_EMOTES: i64 = 0xf0;
+        let (mut machine, objects) = player_machine();
+        let emote = Value::Bits(u128::from(EMOTE));
+        ctx_slot(&mut machine, &objects, START_EMOTE, &[emote]);
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, EMOTE_PLAYS, &[])),
+            ON
+        );
+        take_steps(&mut machine.host);
+        let emotes = machine.read(objects.ctx.at(CTX_EMOTES), QWORD).unwrap();
+        let bar = Target::Code(Code::Function(crate::slayer_script::extras::EMOTE_BARRED));
+        machine
+            .call(bar, &Arguments::integers(&[emotes, Value::Bits(ON)]))
+            .unwrap();
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, EMOTE_PLAYS, &[])),
+            OFF
+        );
+        let told = take_steps(&mut machine.host);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].action, StepAction::Emote(None));
+    }
+
     /// The ctx's entries that call its bus handlers give the server's values of the player: its
     /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
     /// (`0x1100`), the game modes (`0x15b0`), a touched character (`0x13c0`), the auto traverse
@@ -2903,6 +2971,7 @@ mod local_data_tests {
         const TOUCHES: i64 = 0x13c0;
         const AUTO_TRAVERSE: i64 = 0x1400;
         const PLACING_HOUSING: i64 = 0x1410;
+        const IN_HOUSING_PLOT: i64 = 0x13d0;
         const UNSTUCK: i64 = 0x1428;
         const HELD: &str = "Ability_Sword_Whirlwind";
         const OTHER: &str = "Ability_Bow_Multishot";
@@ -2921,6 +2990,7 @@ mod local_data_tests {
         assert_eq!(ask(&mut machine, HAS_ABILITY, HELD, &[OFF, OFF]), OFF);
         assert_eq!(ask(&mut machine, IN_GAME_MODE, "Any", &[]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
+        assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), OFF);
         machine
             .host
             .set_buses(PlayerBuses {
@@ -2932,6 +3002,7 @@ mod local_data_tests {
                     mapped: [None, Some(crc(HELD)), Some(crc(OTHER))],
                 },
                 placing_housing: true,
+                in_housing_plot: true,
                 auto_traverse: true,
                 unstuck: true,
                 ownership_messages: Vec::new(),
@@ -2976,6 +3047,7 @@ mod local_data_tests {
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), ON);
         assert_eq!(plain(&mut machine, AUTO_TRAVERSE, &[]), ON);
         assert_eq!(plain(&mut machine, PLACING_HOUSING, &[]), ON);
+        assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), ON);
         assert_eq!(plain(&mut machine, UNSTUCK, &[]), ON);
         let pressed = record_of(&[nw_messages::abilities::ABILITY_KEYS[1]]);
         give_record(&mut machine, &objects, pressed, CONTROL_FREE).unwrap();
@@ -3330,11 +3402,14 @@ mod local_data_tests {
     fn the_script_asks_the_server_s_held_status_effects() {
         const HELD: i64 = 0x1340;
         const CATEGORY_HELD: i64 = 0x1348;
+        const STACKS: i64 = 0x1358;
+        const HELD_STACKS: u8 = 3;
         const OWN: Value = Value::Bits(1);
         let (mut machine, objects) = player_machine();
         machine.host.set_status_effects(vec![HeldStatusEffect {
             id: MORTAR_EFFECT,
             categories: vec![STUN_CATEGORY],
+            stacks: HELD_STACKS,
         }]);
         let mut ask = |slot, crc| {
             low_byte(
@@ -3348,6 +3423,8 @@ mod local_data_tests {
         assert_eq!(ask(CATEGORY_HELD, STUN_CATEGORY), ON);
         assert_eq!(ask(CATEGORY_HELD, HEAVY_EFFECT), OFF);
         assert_eq!(ask(CATEGORY_HELD, NO_CATEGORY), OFF);
+        assert_eq!(ask(STACKS, MORTAR_EFFECT), u128::from(HELD_STACKS));
+        assert_eq!(ask(STACKS, HEAVY_EFFECT), OFF);
         assert!(matches!(
             named_ctx_slot(&mut machine, &objects, HELD, MORTAR_EFFECT, &[OWN]),
             Err(MachineError::Unanswered {

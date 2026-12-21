@@ -17,7 +17,7 @@ use super::steps::{StepAction, StepEvent, low_dword};
 use super::value::{Address, BYTE, DWORD, QWORD, Value};
 
 /// The client facet of a component (`FUN_141619050`).
-const FACET: i64 = 0x80;
+pub(super) const FACET: i64 = 0x80;
 
 /// The cache field of the `TraversalComponent` (ctor `FUN_14416f780`).
 pub(super) const CACHE_TRAVERSAL: i64 = 0x40;
@@ -96,9 +96,9 @@ pub(super) const EMOTES_INTERFACE: i64 = 0x98;
 /// `FUN_14489c7d0`).
 pub(super) const EMOTE_ALLOWED: (i64, u64) = (0x18, 0x1_4304_0700);
 /// Its emote that plays, 0 for none (ctx `0x12e0` `FUN_14489c840`), and its byte that blocks
-/// every emote (`FUN_14304e590`), which the server never sets: it refuses the emote itself.
-const EMOTE_PLAYS: i64 = 0xd8;
-const EMOTES_BLOCKED: i64 = 0xde;
+/// every emote, which the script sets ([`super::extras`]).
+pub(super) const EMOTE_PLAYS: i64 = 0xd8;
+pub(super) const EMOTES_BLOCKED: i64 = 0xde;
 /// The ctx's `EmoteControllerComponent`.
 const CTX_EMOTES: i64 = 0xf0;
 /// The ctx's entries that start an emote (`0x1300`; the emote) and end it (`0x1308`). Both tell
@@ -114,10 +114,10 @@ pub(super) const CACHE_STEALTH: i64 = 0x190;
 pub(super) const STEALTH_INTERFACE: i64 = 0x98;
 /// Slot `0x8`: it is stealthed (`m_isStealthed`; ctx `0x1818` `FUN_144898520`).
 pub(super) const STEALTHED: (i64, u64) = (0x8, 0x1_406d_d0d0);
-/// Its facet's look: 0, or 2 for a stealthed player on its own client (`FUN_144045970`; ctx
-/// `0x1820`).
-const STEALTH_LOOK: i64 = 0x82;
-const LOOK_OWN_STEALTH: u128 = 2;
+/// Its facet's look (`FUN_144045970`; ctx `0x1820`): 0, or 1 for a stealthed player on its own
+/// client, whose ALC says it is the local one (slot `0x1c0`); 2 is another player's.
+pub(super) const STEALTH_LOOK: i64 = 0x82;
+pub(super) const OWN_LOOK: u128 = 1;
 
 /// Slot `0xf0` of the `PlayerComponent`'s interface: the player is in the tutorial (ctx `0x1698`
 /// `FUN_144841600`).
@@ -258,7 +258,7 @@ pub(super) fn set(host: &mut PlayerHost, facets: FacetObjects) -> Result<(), Mac
         Value::Address(at),
     )?;
     components::write_flag(host, facets.housing.at(HOUSING_FAST_TRAVEL), fast_travel)?;
-    let look = if stealthed { LOOK_OWN_STEALTH } else { 0 };
+    let look = if stealthed { OWN_LOOK } else { 0 };
     host.fill(facets.stealth.at(STEALTH_LOOK), BYTE, Value::Bits(look))
 }
 
@@ -412,7 +412,7 @@ mod local_data_tests {
     #[test]
     fn a_stealthed_player_has_the_look_of_its_own_client() {
         let (mut machine, objects) = connected();
-        for (stealthed, look) in [(false, 0), (true, LOOK_OWN_STEALTH)] {
+        for (stealthed, look) in [(false, 0), (true, OWN_LOOK)] {
             let state = PlayerState {
                 stealthed,
                 ..PlayerState::default()

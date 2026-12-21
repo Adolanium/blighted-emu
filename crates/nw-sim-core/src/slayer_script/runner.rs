@@ -203,9 +203,10 @@ mod local_data_tests {
 
     use nw_content::layout::repo_layout;
     use nw_content::player_abilities::PlayerAbilities;
-    use nw_messages::client_keys::{ClientControls, InputDevice};
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
 
     use super::super::CONTROL_FREE;
+    use super::super::components::{Gauge, PlayerVitals};
     use super::super::layers::local_data_tests::BODY;
     use super::*;
 
@@ -222,37 +223,81 @@ mod local_data_tests {
         })
     }
 
-    /// A living player with no gear that presses no key runs its script record after record and
-    /// its body layer plays a sequence.
+    /// The body of a player who stands on flat ground after `motion` ran a record.
+    fn moved(body: &PlayerBody, motion: &ScriptMotion) -> PlayerBody {
+        let velocity: [f32; 3] = std::array::from_fn(|axis| {
+            motion.asked_mps.map_or(0.0, |asked| asked[axis]) + motion.added_mps[axis]
+        });
+        PlayerBody {
+            place: std::array::from_fn(|axis| body.place[axis] + velocity[axis] * FRAME_S),
+            velocity,
+            output_velocity: velocity,
+            moved_velocity: velocity,
+            yaw: motion.yaw_rad,
+            ..*body
+        }
+    }
+
+    /// A living player with full gauges and `gear` that holds each of `keys` for its records,
+    /// record after record: what each record left.
+    fn play(gear: &PlayerGear, keys: &[(u16, &[ClientKey])]) -> Vec<RunnerStep> {
+        const HEALTH: f32 = 100.0;
+        const FULL: Gauge = Gauge {
+            now: 100.0,
+            most: 100.0,
+        };
+        let mut runner = template().player(PLAYER_ENTITY, &BODY, gear).unwrap();
+        let mut body = BODY;
+        let mut before = ClientControls::new(InputDevice::Keys);
+        let records = keys
+            .iter()
+            .flat_map(|(records, held)| std::iter::repeat_n(*held, usize::from(*records)));
+        (1..)
+            .zip(records)
+            .map(|(counter, held)| {
+                let controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                let record = InputRecord::of_controls(counter, &controls, &before);
+                before = controls;
+                let facts = RunnerFacts {
+                    control: CONTROL_FREE,
+                    body,
+                    gear,
+                    state: PlayerState {
+                        vitals: PlayerVitals {
+                            health: HEALTH,
+                            max_health: HEALTH,
+                            ..PlayerVitals::default()
+                        },
+                        stamina: FULL,
+                        mana: FULL.now,
+                        ..PlayerState::default()
+                    },
+                    cooldowns: PlayerCooldowns::default(),
+                    buses: PlayerBuses::default(),
+                    status_effects: Vec::new(),
+                    hit: None,
+                    builder: nw_messages::BUILDER_IDLE,
+                };
+                let step = runner
+                    .step(&record, FRAME_S, facts)
+                    .unwrap_or_else(|error| panic!("record {counter} ({held:?}): {error}"));
+                body = moved(&body, &step.motion);
+                step
+            })
+            .collect()
+    }
+
+    /// A living player with no gear that presses no key plays the idle of a sheathed player,
+    /// record after record (Observed on the wire: `31/1081`, one more than each number).
     #[test]
     fn a_player_with_no_key_stands_record_after_record() {
         const RECORDS: u16 = 30;
-        let gear = PlayerGear::default();
-        let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
-        let rest = ClientControls::new(InputDevice::Keys);
-        let mut last = None;
-        for counter in 1..=RECORDS {
-            let record = InputRecord::of_controls(counter, &rest, &rest);
-            let mut state = PlayerState::default();
-            state.vitals.health = 1.0;
-            state.vitals.max_health = 1.0;
-            let facts = RunnerFacts {
-                control: CONTROL_FREE,
-                body: BODY,
-                gear: &gear,
-                state,
-                cooldowns: PlayerCooldowns::default(),
-                buses: PlayerBuses::default(),
-                status_effects: Vec::new(),
-                hit: None,
-                builder: nw_messages::BUILDER_IDLE,
-            };
-            let step = runner
-                .step(&record, FRAME_S, facts)
-                .unwrap_or_else(|error| panic!("record {counter}: {error}"));
-            last = Some(step);
+        const IDLE_STATE: u32 = 30;
+        const IDLE: u32 = 1080;
+        for (number, step) in (1..).zip(play(&PlayerGear::default(), &[(RECORDS, &[])])) {
+            let body = step.layers[0];
+            assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
+            assert_eq!(body.sequence, Some(IDLE), "record {number}");
         }
-        let body = last.unwrap().layers[0];
-        assert!(body.sequence.is_some(), "{body:?}");
     }
 }

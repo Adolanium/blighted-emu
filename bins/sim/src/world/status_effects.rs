@@ -274,7 +274,17 @@ impl StatusEffects {
         &'a self,
         rules: &'a StatusEffectRules,
     ) -> impl Iterator<Item = &'a StatusEffectRule> {
-        self.held.iter().filter_map(move |held| rules.get(held.crc))
+        self.stacked_rules(rules).map(|(rule, _)| rule)
+    }
+
+    /// The rules of the effects it holds, each with its stacks.
+    pub(super) fn stacked_rules<'a>(
+        &'a self,
+        rules: &'a StatusEffectRules,
+    ) -> impl Iterator<Item = (&'a StatusEffectRule, u8)> {
+        self.held
+            .iter()
+            .filter_map(move |held| Some((rules.get(held.crc)?, held.stacks)))
     }
 
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its

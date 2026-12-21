@@ -7,10 +7,10 @@
 //! `notes/findings/2026-12-20-player-slayer-script.md` section 3.1 and tools repository
 //! `slayer-ctx/slots.tsv`): the instance keeps its layers in a vector at [`LAYERS_START`],
 //! [`LAYER_BYTES`] each. The ctx answers for a layer through the instance (ctx slot `0x580`):
-//! [`LAYER_STATE`] its state record (`FUN_143163c70`, layer `+0x1f8`, the number at `+0`),
-//! [`LAYER_SEQUENCE`] the number of the sequence it plays (`FUN_143163950`, layer `+0x58`
-//! definition `+0xb0` `+0x18`; -1 at rest) and [`LAYER_TIME`] its sequence time
-//! (`FUN_143163b00`, layer `+0x24`, seconds).
+//! [`LAYER_STATE`] the number of its state (`FUN_143163c70`, machine code of `0x146087890`: the
+//! layer's `+0x1f8`, the number at `+0`; -1 with none) and [`LAYER_TIME`] its sequence time
+//! (`FUN_143163b00`, layer `+0x24`, seconds). No getter gives the sequence of any layer, so it
+//! is read where the layer keeps it ([`LAYER_SEQUENCE`]).
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
@@ -27,17 +27,15 @@ const LAYER_BYTES: i64 = 0x2a8;
 const INSTANCE_UPDATE: u64 = 0x1_4608_b2b0;
 /// The float argument that carries the update's dt.
 const DT_ARGUMENT: usize = 1;
-/// The ctx slot that gives the state record of layer (arg) (`FUN_143163c70`).
+/// The ctx slot that gives the state number of layer (arg), -1 with none (`FUN_143163c70`).
 const LAYER_STATE: i64 = 0x78;
-/// The ctx slot that gives the sequence number layer (arg) plays, -1 at rest
-/// (`FUN_143163950`).
-const LAYER_SEQUENCE: i64 = 0x1f8;
+/// The sequence a layer plays, 0 at rest, and its number (machine code of `0x146087210`).
+const LAYER_SEQUENCE: i64 = 0x58;
+const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
 const LAYER_TIME: i64 = 0x188;
-/// The state number in a state record.
-const STATE_NUMBER: i64 = 0x0;
-/// The sequence number of a layer at rest.
-const AT_REST: i128 = -1;
+/// The state number of a layer with no state.
+const NO_STATE: i128 = -1;
 
 /// What one layer plays.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,30 +100,33 @@ pub fn layers<H: Host>(
     (0..count)
         .map(|layer| {
             let number = Value::Bits(layer as u128);
-            let record = call_method(machine, ctx, LAYER_STATE, &[number])?.integer;
-            let state = match record {
-                Value::Address(record) => Some(
-                    u32::try_from(machine.read(record.at(STATE_NUMBER), DWORD)?.bits()?)
-                        .map_err(|_| MachineError::Size(DWORD))?,
-                ),
+            let state = call_method(machine, ctx, LAYER_STATE, &[number])?.integer;
+            let state_number = signed(state.bits()?, DWORD);
+            let sequence = match machine
+                .read(start.at(layer * LAYER_BYTES + LAYER_SEQUENCE), QWORD)?
+            {
+                Value::Address(sequence) => Some(number_at(machine, sequence.at(SEQUENCE_NUMBER))?),
                 _ => None,
             };
-            let sequence_value = call_method(machine, ctx, LAYER_SEQUENCE, &[number])?.integer;
-            let sequence = signed(sequence_value.bits()?, DWORD);
             let time_s = call_method(machine, ctx, LAYER_TIME, &[number])?
                 .float
                 .float()?;
             Ok(Layer {
                 layer: u8::try_from(layer).map_err(|_| MachineError::Offset(layer))?,
-                state,
-                sequence: (sequence != AT_REST)
-                    .then(|| u32::try_from(sequence))
+                state: (state_number != NO_STATE)
+                    .then(|| u32::try_from(state_number))
                     .transpose()
-                    .map_err(|_| MachineError::NotBits(sequence_value))?,
+                    .map_err(|_| MachineError::NotBits(state))?,
+                sequence,
                 time_s,
             })
         })
         .collect()
+}
+
+/// The number at `at`.
+fn number_at<H: Host>(machine: &mut Machine<'_, H>, at: Address) -> Result<u32, MachineError> {
+    u32::try_from(machine.read(at, DWORD)?.bits()?).map_err(|_| MachineError::Size(DWORD))
 }
 
 #[cfg(all(test, feature = "local-data"))]

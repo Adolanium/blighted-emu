@@ -290,6 +290,7 @@ pub(super) fn run_record(
         game_modes: facts.world.game_modes.clone(),
         interaction: facts.world.interaction,
         touches_character: ground.touches(feet),
+        in_housing_plot: player.travel.inside().is_some(),
         ..PlayerBuses::default()
     };
     let hit = player.script.hit.take();
