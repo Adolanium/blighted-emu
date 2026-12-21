@@ -202,6 +202,10 @@
               "proof": "tests"
             },
             {
+              "check": "Find paths on a first install (tests only, 2026-12-20): the Game path is `<Bin64>/BlightedNewWorld.exe` of the first Steam library that has the patched copy, else of the first one with `NewWorld.exe`, so a new PC gets its Game path before the first play. Game then shows `made at play`, and `not patched` for any other file name; the launcher never writes the copy over another file. On Windows it finds the Steam install from the folder Steam wrote in the registry, then the default folder. Not yet run on a Windows PC.",
+              "proof": "tests"
+            },
+            {
               "check": "The launcher also makes the Lua pop-up patch of the client pak before each play, with no Python and no outside helper (live on Linux, 2026-12-16): it stubs the two Amazon account link functions of the landing screen script in a copy of `DataStrm-part3.pak`, reads the Oodle entry with the server's own decoder, and skips the work while both paks are unchanged. On the real client its copy is byte for byte the copy that `scripts/patch-client-lua.py` makes. Live: with the old copy deleted, Play made the copy again, the game started from it and no account link pop-up opened at character select.",
               "proof": "live"
             },
