@@ -114,6 +114,14 @@ const INPUT_HISTORY_ENTRIES: [u64; 5] = [0x20, 0x30, 0x60, 0x70, 0x108];
 /// and the sequence markers at its `+0xc8`. The script's functions test and set their bits
 /// through these tables, so their entries are build roots.
 const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
+/// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
+/// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
+/// call: the place (0x20), the water depth (0xb8), the ground distance (0xc0), the ground
+/// normal (0xc8), whether the ground is a character (0xd8), on the ground (0xe0), two bits of
+/// the extra network data (0x1c8, 0x1d8) and the state's time (0x240). They are build roots,
+/// so that the machine runs them as client code on the body state the server fills.
+const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
+const BODY_STATE_ENTRIES: [u64; 9] = [0x20, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D8, 0x240];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -594,8 +602,9 @@ fn outside_library(callee: u64) -> bool {
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
 /// loaders; the entries of the ALC's interface the ctx calls ([`ALC_INTERFACE_ENTRIES`]); the
-/// entries of the input history the ctx calls ([`INPUT_HISTORY_ENTRIES`]); and the entries of
-/// the script data's bit sets ([`DATA_BIT_SET_TABLES`]).
+/// entries of the input history the ctx calls ([`INPUT_HISTORY_ENTRIES`]); the entries of the
+/// script data's bit sets ([`DATA_BIT_SET_TABLES`]); and the entries of the body state the ctx
+/// calls ([`BODY_STATE_ENTRIES`]).
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -633,6 +642,9 @@ fn build_roots(
     }
     for table in DATA_BIT_SET_TABLES {
         roots.extend(table_entries(image, &code, &loads, table));
+    }
+    for offset in BODY_STATE_ENTRIES {
+        roots.insert(entry(BODY_STATE_TABLE, offset / program::ENTRY_BYTES)?);
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     Ok(roots)
@@ -1046,6 +1058,10 @@ mod tests {
         }
         for offset in INPUT_HISTORY_ENTRIES {
             let entry = image.u64_at(INPUT_HISTORY_TABLE + offset).unwrap();
+            assert!(table.function(entry).is_some(), "{offset:#x}");
+        }
+        for offset in BODY_STATE_ENTRIES {
+            let entry = image.u64_at(BODY_STATE_TABLE + offset).unwrap();
             assert!(table.function(entry).is_some(), "{offset:#x}");
         }
         let loads = table_loads(&image).unwrap();
