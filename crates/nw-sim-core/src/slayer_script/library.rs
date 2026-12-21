@@ -73,6 +73,15 @@ const NOT_RESIZED: u128 = 0;
 /// The C++ `operator new` (`FUN_147aa7c50`: `malloc` until it gets memory): (size).
 const OPERATOR_NEW: u64 = 0x1_47aa_7c50;
 
+/// The C runtime's sine and cosine of a single (`0x147aa8320`, in the C runtime's code by
+/// `atexit` and `operator new`; `FUN_1413e7c20` and `FUN_1413e8150` make a rotation of an angle
+/// with it): (x in the low single of xmm0); gives sin x in the low single of xmm0 and cos x in
+/// the next (Observed: a small x gives x and `1 - x * x * c`, a larger one goes to the vector
+/// sine `0x147aa9100`, or `0x147aa9a40` on a processor with AVX, of lanes x and x + pi / 2).
+/// The machine gives sin x and cos x of the double rounded to a single: Inferred to be the
+/// client's results, as the vector sine is not read; the callers take the two low singles, and
+/// the machine's upper singles are 0.
+const SINE_COSINE: u64 = 0x1_47aa_8320;
 /// The imported functions the code calls (`dll!function`, as the table names them).
 const INITIALIZE_LOCK: &str = "KERNEL32.dll!InitializeSRWLock";
 const ACQUIRE_LOCK: &str = "KERNEL32.dll!AcquireSRWLockExclusive";
@@ -91,6 +100,11 @@ const LENGTH_ERROR: &str = "MSVCP140.dll!?_Xlength_error@std@@YAXPEBD@Z";
 const MEMORY_SET: &str = "VCRUNTIME140.dll!memset";
 const MEMORY_COPY: &str = "VCRUNTIME140.dll!memcpy";
 const MEMORY_MOVE: &str = "VCRUNTIME140.dll!memmove";
+/// `ntohs`, export 15 of `WS2_32.dll` (the program imports it by number): a 16-bit integer of
+/// the network's byte order (big-endian) in the order of the processor (little-endian).
+const NETWORK_TO_HOST_SHORT: &str = "WS2_32.dll!#15";
+/// `ntohl`, export 14 of `WS2_32.dll`: the same for a 32-bit integer.
+const NETWORK_TO_HOST_LONG: &str = "WS2_32.dll!#14";
 /// A slim reader/writer lock: a pointer-size word, 0 when free.
 const LOCK_FREE: u128 = 0;
 const LOCK_HELD: u128 = 1;
@@ -171,6 +185,12 @@ pub enum Library {
     MemorySet,
     /// [`MEMORY_COPY`] and [`MEMORY_MOVE`]: (target, source, count); gives the target.
     MemoryCopy,
+    /// [`SINE_COSINE`]: (x, a float argument); gives sin x and cos x.
+    SineCosine,
+    /// [`NETWORK_TO_HOST_SHORT`]: (a 16-bit integer); its two bytes swapped.
+    NetworkToHostShort,
+    /// [`NETWORK_TO_HOST_LONG`]: (a 32-bit integer); its four bytes in reverse order.
+    NetworkToHostLong,
 }
 
 /// The environment: its object, made the first time the code asks for it, and its variables,
@@ -187,7 +207,9 @@ impl Library {
     #[must_use]
     pub const fn integer_arguments(self) -> u8 {
         match self {
-            Self::Environment | Self::InvalidParameter | Self::ReportFailure => 0,
+            Self::Environment | Self::InvalidParameter | Self::ReportFailure | Self::SineCosine => {
+                0
+            }
             Self::AtExit
             | Self::NameCrc
             | Self::AllocatorOf
@@ -200,7 +222,9 @@ impl Library {
             | Self::WakeAll
             | Self::LengthError
             | Self::ToUpper
-            | Self::ToLower => 1,
+            | Self::ToLower
+            | Self::NetworkToHostShort
+            | Self::NetworkToHostLong => 1,
             Self::AlignedAllocate | Self::CompareCaseless => 2,
             Self::FindVariable | Self::SystemResize | Self::MemorySet | Self::MemoryCopy => 3,
             Self::AddVariable
@@ -233,6 +257,7 @@ impl Library {
             SYSTEM_FREE => Self::SystemFree,
             SYSTEM_RESIZE => Self::SystemResize,
             OPERATOR_NEW => Self::OperatorNew,
+            SINE_COSINE => Self::SineCosine,
             _ => return None,
         })
     }
@@ -254,6 +279,8 @@ impl Library {
             LENGTH_ERROR => Self::LengthError,
             MEMORY_SET => Self::MemorySet,
             MEMORY_COPY | MEMORY_MOVE => Self::MemoryCopy,
+            NETWORK_TO_HOST_SHORT => Self::NetworkToHostShort,
+            NETWORK_TO_HOST_LONG => Self::NetworkToHostLong,
             _ => return None,
         })
     }
@@ -392,6 +419,30 @@ impl Library {
             }
             Self::InvalidParameter | Self::ReportFailure | Self::LengthError => {
                 Err(MachineError::Ended(self))
+            }
+            Self::NetworkToHostShort => {
+                let short = (argument(0).bits()? & u128::from(u16::MAX)) as u16;
+                Ok(Returned::integer(Value::Bits(u128::from(
+                    short.swap_bytes(),
+                ))))
+            }
+            Self::NetworkToHostLong => {
+                let long = (argument(0).bits()? & u128::from(u32::MAX)) as u32;
+                Ok(Returned::integer(Value::Bits(u128::from(
+                    long.swap_bytes(),
+                ))))
+            }
+            Self::SineCosine => {
+                let x = f64::from(f32::from_bits(
+                    (arguments.floats[0].bits()? & u128::from(u32::MAX)) as u32,
+                ));
+                let (sine, cosine) = x.sin_cos();
+                let lanes = u128::from((sine as f32).to_bits())
+                    | u128::from((cosine as f32).to_bits()) << u32::BITS;
+                Ok(Returned {
+                    integer: Value::Bits(0),
+                    float: Value::Bits(lanes),
+                })
             }
             Self::MemorySet => {
                 let target = argument(0).memory()?;
@@ -594,6 +645,49 @@ mod tests {
             Library::ToUpper.run(&mut machine, &past_ascii),
             Err(MachineError::LocaleCharacter(0xe9))
         );
+    }
+
+    #[test]
+    fn a_network_integer_has_its_bytes_reversed() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        assert_eq!(
+            call(
+                &mut machine,
+                Library::NetworkToHostShort,
+                &[Value::Bits(0xdead_1234)],
+                Vec::new()
+            ),
+            Value::Bits(0x3412)
+        );
+        assert_eq!(
+            call(
+                &mut machine,
+                Library::NetworkToHostLong,
+                &[Value::Bits(0xdead_1234_5678_9abc)],
+                Vec::new()
+            ),
+            Value::Bits(0xbc9a_7856)
+        );
+    }
+
+    #[test]
+    fn the_sine_and_cosine_are_the_two_low_singles() {
+        const ANGLE: f32 = std::f32::consts::FRAC_PI_6;
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let mut arguments = Arguments::integers(&[]);
+        arguments.floats[0] = Value::Bits(u128::from(ANGLE.to_bits()));
+        let lanes = Library::SineCosine
+            .run(&mut machine, &arguments)
+            .unwrap()
+            .float
+            .bits()
+            .unwrap();
+        let single = |lane: u32| f32::from_bits((lanes >> (lane * u32::BITS)) as u32);
+        assert!((single(0) - 0.5).abs() <= f32::EPSILON);
+        assert!((single(1) - 3.0_f32.sqrt() / 2.0).abs() <= f32::EPSILON);
+        assert_eq!(lanes >> (2 * u32::BITS), 0);
     }
 
     #[test]

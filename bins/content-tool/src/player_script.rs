@@ -1085,11 +1085,10 @@ mod tests {
     /// `0x149e96370`).
     const DATA_BASE_CONSTRUCTOR: u64 = 0x1_4029_aa10;
     const STORED_FUNCTION_MANAGER: u64 = 0x1_424b_8690;
-    /// The ctx's constructor, and the functions of the ctx's class the table leaves out: one an
-    /// entry reaches (`0x1448a3d20`, entry 0x12d0) that reads a stack slot its other path set, and
-    /// entries 0x14f0 and 0x17c0, which pass registers a host call left to the vector sine.
+    /// The ctx's constructor, and the function of the ctx's class the table leaves out: one an
+    /// entry reaches (`0x1448a3d20`, entry 0x12d0) that reads a stack slot its other path set.
     const CTX_CONSTRUCTOR: u64 = 0x1_4488_9e30;
-    const LEFT_OUT: [u64; 3] = [0x1_416a_fc90, 0x1_4489_a7f0, 0x1_448a_99e0];
+    const LEFT_OUT: [u64; 1] = [0x1_416a_fc90];
     /// The bytes of the program's thread-local template (its TLS directory: raw data
     /// `0x14977af00..0x14977e718`, no zero fill).
     const THREAD_TEMPLATE_BYTES: usize = 0x3818;
