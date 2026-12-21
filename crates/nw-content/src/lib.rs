@@ -90,6 +90,7 @@ pub mod rested;
 pub mod rewards;
 pub mod salvage;
 pub mod schedules;
+pub mod script_hits;
 pub mod seasons;
 pub mod service_table;
 pub mod sheathe;

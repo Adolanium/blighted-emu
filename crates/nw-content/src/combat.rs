@@ -18,11 +18,12 @@ use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, S
 use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{SpellData, VitalsBaseData};
-use crate::player_abilities::{PlayerAbilities, SpellRow};
+use crate::player_abilities::{AbilityList, PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
 use crate::player_items::PlayerItems;
 use crate::player_sequences::PlayerSequences;
+use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
 /// Separates the status effects of an `AddStatusEffects` cell.
@@ -63,6 +64,11 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
             table: row.damage_table.clone(),
         })
         .collect()
+}
+
+/// The ability lists of `cage`, in its order.
+fn script_lists(cage: &PlayerCage) -> impl Iterator<Item = &AbilityList> {
+    cage.lists.iter().map(|grid| &grid.list)
 }
 
 /// The player row of `VitalsBaseData` (M6-A spec section 9).
@@ -1327,8 +1333,14 @@ pub struct CombatData {
     item_equip_abilities: HashMap<String, String>,
     /// The spells creatures cast, by lower-case spell id.
     mob_spells: HashMap<String, MobSpell>,
+    /// The lower-case id of each spell of `mob_spells`, by its CRC-32.
+    spell_names: HashMap<u32, String>,
     /// The player's damage table (lower-case unique id).
     player_table: String,
+    /// The id of each row of the player's damage table, by the CRC-32 of its lower case.
+    player_rows: HashMap<u32, String>,
+    /// What the hits, shots and casts of the players' script are.
+    script_hits: ScriptHits,
     /// The basic attacks of each weapon stance.
     player_attacks: PlayerAttacks,
     /// The client's input action names ([`PlayerAbilities::inputs`]).
@@ -1414,6 +1426,12 @@ impl CombatData {
             .map(|row| (RowKey::of(&row.table, &row.damage_id), row.rune_charge))
             .collect();
         let player_table = rows.damage_table.to_lowercase();
+        let player_rows = source
+            .attacks
+            .iter()
+            .filter(|row| row.table.eq_ignore_ascii_case(&player_table))
+            .map(|row| (lowercase_crc32(&row.damage_id), row.damage_id.clone()))
+            .collect();
         let weapons: HashMap<String, WeaponRow> = source
             .weapons
             .iter()
@@ -1587,11 +1605,19 @@ impl CombatData {
             table_attacks,
             rune_charges,
             item_equip_abilities,
+            spell_names: source
+                .mob_spells
+                .iter()
+                .map(|spell| spell.row.id.to_lowercase())
+                .map(|id| (lowercase_crc32(&id), id))
+                .collect(),
             mob_spells: source
                 .mob_spells
                 .into_iter()
                 .map(|spell| (spell.row.id.to_lowercase(), spell))
                 .collect(),
+            player_rows,
+            script_hits: ScriptHits::default(),
             player_table,
             player_attacks: PlayerAttacks::default(),
             player_abilities: PlayerAbilities::default(),
@@ -1696,6 +1722,29 @@ impl CombatData {
         &self.weapon
     }
 
+    /// The id of the row of the player's damage table whose lower case has CRC-32 `row`.
+    #[must_use]
+    pub fn player_row(&self, row: u32) -> Option<&str> {
+        self.player_rows.get(&row).map(String::as_str)
+    }
+
+    /// The spell a player's script casts, by the CRC-32 of its lower-case id: the one of the
+    /// player's own tables, else its `SpellData` row. `None` for an unknown id, and for a spell
+    /// that flies and whose flight no table has.
+    #[must_use]
+    pub fn script_spell(&self, id: u32) -> Option<&SpellRow> {
+        self.script_hits.spell(id).or_else(|| {
+            let spell = self.mob_spells.get(self.spell_names.get(&id)?)?;
+            (!spell.flies).then_some(&spell.row)
+        })
+    }
+
+    /// What the hits, shots and casts of the players' script are.
+    #[must_use]
+    pub const fn script_hits(&self) -> &ScriptHits {
+        &self.script_hits
+    }
+
     /// The player attack row `damage_id` of the player's damage table.
     pub fn attack(&self, damage_id: &str) -> Option<&AttackRow> {
         self.table_attack(&self.player_table, damage_id)
@@ -1753,8 +1802,10 @@ impl CombatData {
     /// This data with the basic attacks of the weapon stances, `attacks`.
     #[must_use]
     pub fn with_player_attacks(self, attacks: PlayerAttacks) -> Self {
+        let script_hits = ScriptHits::of(&attacks, script_lists(&self.player_cage));
         Self {
             player_attacks: attacks,
+            script_hits,
             ..self
         }
     }
@@ -1777,9 +1828,11 @@ impl CombatData {
     /// of the player script runner, shared with every holder of them.
     #[must_use]
     pub fn with_player_cage(self, cage: Arc<PlayerCage>, states: Arc<FragmentStates>) -> Self {
+        let script_hits = ScriptHits::of(&self.player_attacks, script_lists(&cage));
         Self {
             player_cage: cage,
             fragment_states: states,
+            script_hits,
             ..self
         }
     }
