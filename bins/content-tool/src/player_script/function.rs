@@ -281,7 +281,7 @@ pub(super) fn leaf_writes(
                     | OpAccess::CondWrite
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite
-            ) && let Some(register) = register_of(used.register())
+            ) && let Some(register) = full_register_of(used.register())
                 && register != RSP
             {
                 writes.insert(register);
@@ -302,6 +302,21 @@ pub(super) fn leaf_writes(
         }
     }
     None
+}
+
+/// The register that holds all of `register` (a write of `ah` or `ymm1` changes `rax` or
+/// `xmm1`).
+fn full_register_of(register: Machine) -> Option<Register> {
+    let full = register.full_register();
+    if full.is_zmm() {
+        return u8::try_from(full as u32 - Machine::ZMM0 as u32)
+            .ok()
+            .map(Register::Vector);
+    }
+    full.is_gpr64()
+        .then(|| u8::try_from(full as u32 - Machine::RAX as u32).ok())
+        .flatten()
+        .map(Register::General)
 }
 
 /// Whether a call may change `register` (the Windows x64 convention).
@@ -2099,6 +2114,7 @@ mod tests {
     use super::*;
 
     const START: u64 = 0x1_4141_ae90;
+    const PARTS_VECTOR: u8 = 2;
 
     #[test]
     fn a_leaf_writes_only_its_own_registers() {
@@ -2107,6 +2123,12 @@ mod tests {
         assert_eq!(
             leaf_writes(START, &leaf, START),
             Some(BTreeSet::from([RAX]))
+        );
+        // mov ah, 1; vxorps ymm2, ymm2, ymm2; ret: the writes change rax and xmm2
+        let parts = [0xb4, 0x01, 0xc5, 0xec, 0x57, 0xd2, 0xc3];
+        assert_eq!(
+            leaf_writes(START, &parts, START),
+            Some(BTreeSet::from([RAX, Register::Vector(PARTS_VECTOR)]))
         );
         // call (the next instruction); ret
         let caller = [0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3];

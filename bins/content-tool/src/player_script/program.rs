@@ -243,7 +243,6 @@ impl<'a> Program<'a> {
     }
 }
 
-/// {import table slot: `dll!function`} of `image`'s import directory.
 /// The function table at `address` outside the code: the run of code addresses that starts
 /// there (empty when none does).
 pub(super) fn function_table(image: &ProgramImage, address: u64) -> Vec<u64> {
@@ -259,6 +258,7 @@ pub(super) fn function_table(image: &ProgramImage, address: u64) -> Vec<u64> {
         .collect()
 }
 
+/// {import table slot: `dll!function`} of `image`'s import directory.
 fn imports(image: &ProgramImage) -> Result<HashMap<u64, String>, PlayerScriptError> {
     let bad = || PlayerScriptError::Program("bad import table");
     let base = image.base();
