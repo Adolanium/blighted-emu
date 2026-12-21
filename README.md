@@ -655,9 +655,9 @@ Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs 
 
 ### Studio
 
-The studio page (`/studio`) shows the team's design files in `content/` (see [content/README.md](content/README.md)) with their problems. **Check** runs the full check against the retail files and writes nothing. **Apply** does the check and writes the merged files into the build folder of the content folder, as `just design` does. Then it restarts the world-director, the social service and the sims through the control FIFO of `just live` (`local-data/logs/live/control`, line `restart-world`). It waits until every sim sends a heartbeat with a new start time, for at most `[studio] restart_timeout_s` (600 s), because a spinning disk with a cold cache needs minutes. A design problem stops Apply before anything is written. Without `just live` (no FIFO), Apply writes the files and tells you to restart the sims yourself. The restart disconnects the players on the local world.
+The studio page (`/studio`, labelled "Creatures" in the top bar) shows the team's design files in `content/` (see [content/README.md](content/README.md)) with their problems. **Check** runs the full check against the retail files and writes nothing. **Apply** does the check and writes the merged files into the build folder of the content folder, as `just design` does. Then it restarts the world-director, the social service and the sims through the control FIFO of `just live` (`local-data/logs/live/control`, line `restart-world`). It waits until every sim sends a heartbeat with a new start time, for at most `[studio] restart_timeout_s` (600 s), because a spinning disk with a cold cache needs minutes. A design problem stops Apply before anything is written. Without `just live` (no FIFO), Apply writes the files and tells you to restart the sims yourself. The restart disconnects the players on the local world.
 
-To find the design key of a mob spawn, turn on "Mob spawns" on the Map page and click a spawn.
+To find the design key of a mob spawn, open the studio page, zoom in and click the mob. Its card shows the key.
 
 The **Editors** on the studio page write one design file each, through `/api/studio/file`. That route runs the schema check first and refuses a file with a problem. One editor is an AI profile form. The other is a map for patrol paths and spawn groups. On that map, a right-click adds a point, the terrain gives the height of the point, and **Go** moves the map to an x, y. Click a row of the design file list to open the file again.
 
@@ -692,7 +692,7 @@ blighted-admin revoke-rank ada
 
 A server in Discord mode adds `[access.discord]` with the `client_id` of the game login's Discord app and `client_secret_env`, the variable with its secret. The login page then shows only **Log in with Discord**: a site has one login method, and name and password login is off. Add `https://<first [access] host>/login/discord/callback` as a redirect of that app. Only a Discord user who has logged in to the game, with an admin rank, gets in. The ban and rank forms of the GM page also take a Discord username or Discord user id.
 
-Five wrong passwords in 10 minutes lock a name for 15 minutes. The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and lasts 12 hours. In server mode, the site refuses the design routes (Check, Apply), the bot batches and the to-do routes. Design work happens on the PC of a team member and reaches the server through git.
+Five wrong passwords in 10 minutes lock a name for 15 minutes. The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and lasts 12 hours. In server mode, the site refuses the design routes (Check, Apply) and the bot batches. Design work happens on the PC of a team member and reaches the server through git.
 
 #### Admin site on another machine (relay)
 
