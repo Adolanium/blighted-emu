@@ -888,8 +888,15 @@ impl<'s, H: Host> Machine<'s, H> {
                 size,
             } => self.value(run, *value)?.part(*offset, *size)?,
             Node::Join(pieces) => self.join(run, pieces, Self::value)?,
+            // A small write to a register no path into the block set (`mov al, 1` at
+            // `0x1423fefa5`, after the path from `0x1423ff0f4`): the bytes it keeps are bytes
+            // never written ([`Node::Unset`]).
             Node::Merge { old, new, size } => {
-                Value::merged(self.value(run, *old)?, self.value(run, *new)?, *size)?
+                let old = match self.passed(run, *old)? {
+                    Value::Unset => Value::Bits(0),
+                    old => old,
+                };
+                Value::merged(old, self.value(run, *new)?, *size)?
             }
             Node::Unset => Value::Bits(0),
             Node::Var { block, key } => *run
