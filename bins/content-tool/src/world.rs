@@ -12,21 +12,29 @@ use nw_content::ids::{gatherable_ids, lore_ids, npc_ids, vitals_ids};
 use nw_content::layout::{ContentLayout, RETAIL_WORLD};
 use nw_content::{ContainerError, ContentBundle};
 use nw_formats::asset_catalog::{
-    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, paths_of,
+    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, paths_of, slice_assets_in,
 };
 use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
 use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
+use nw_world::child_slices::{
+    PlacedChild, SliceChildren, capital_placement, flat_copy_source_file, on_spawns,
+    placed_children,
+};
 use nw_world::height::{TerrainCookie, VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
 use nw_world::instanced_loot::{InstancedGather, instanced_object};
 use nw_world::interact_tags::{InteractTagged, TagOwner, interact_tags_of};
+use nw_world::level_script::{AssetRef, LevelScriptError, alias_slices, pak_path, slice_script};
 use nw_world::metadata::{MetadataError, MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{
-    HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi, WorldFile,
+    Capital, ChildSlice, HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi,
+    WorldFile,
 };
-use nw_world::slice_data::{SliceDataError, SliceSpawners, SpawnedSlice};
+use nw_world::slice_data::{
+    GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice,
+};
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::stations::{CraftingStation, StationSlice};
 use nw_world::time_of_day::{
@@ -37,6 +45,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::collision::{AssetKey, CHUNKS_EXTENSION, chunk_lists, chunk_placements};
+use crate::creature_animations::read_entries;
 use crate::distribution::{DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution};
 use crate::error::ToolError;
 use crate::plant_gatherables::{
@@ -79,6 +88,15 @@ struct Terrain {
 /// Error from building one world file. Paths are pak entry paths.
 #[derive(Debug, thiserror::Error)]
 pub enum WorldBuildError {
+    /// A slice or alias that a capital places does not read.
+    #[error("{path}: {source}")]
+    PlacedSlice {
+        /// Entry path.
+        path: String,
+        /// Reader error.
+        #[source]
+        source: LevelScriptError,
+    },
     /// The asset catalog cannot be read.
     #[error("asset catalog: {0}")]
     Catalog(#[from] AssetCatalogError),
@@ -600,7 +618,9 @@ pub fn run_world(
         .map(|(level, files)| level_chunks(level, files))
         .collect::<Result<Vec<_>, _>>()?;
     let timed_assets = timed_by_asset(catalog.as_deref(), &built, &chunks, &timed)?;
+    let placed = PlacedSlices::read(source, &built, catalog.as_deref())?;
     for ((world, _), chunks) in built.iter_mut().zip(&chunks) {
+        world.child_slices = placed.on_spawns_of(world);
         world.time_of_day = time_of_day_points(world, chunks, &timed_assets, &timed);
         add_spawner_paths(world, &spawners);
         world.stations = stations_of(&world.spawned, &stations);
@@ -675,6 +695,223 @@ fn add_spawner_paths(world: &mut WorldFile, spawners: &HashMap<AssetKey, Spawner
         world.vitals_ai[index].path = Some(id.clone());
         world.paths.insert(id, path);
     }
+}
+
+/// The alias asset suffix.
+const ALIAS_SUFFIX: &str = ".aliasasset";
+/// Two path separators: the slice name of an open world flat copy holds a doubled one.
+const DOUBLE_SEPARATOR: &str = "//";
+
+/// The slices the capitals of the levels place inside their own slices ([`ChildSlice`]).
+#[derive(Debug, Default)]
+struct PlacedSlices {
+    /// The pak path of each capital's slice, by its slice name and asset id text.
+    capital_paths: HashMap<(String, String), String>,
+    /// The source of each flat copy slice, by the copy's pak path.
+    sources: HashMap<String, String>,
+    /// The asset id of each slice of the catalog, by pak path.
+    assets: HashMap<String, AssetKey>,
+    /// The slices those slices place, followed down.
+    children: SliceChildren,
+}
+
+impl PlacedSlices {
+    /// The slices the capitals of `built` place, read from `source` and its asset catalog
+    /// `catalog` (none without one). A capital's slice is found by its asset id in the
+    /// catalog, else by its slice name: the catalog holds no open world flat copy.
+    fn read(
+        source: &GameSource,
+        built: &[(WorldFile, SkipCounts)],
+        catalog: Option<&[u8]>,
+    ) -> Result<Self, ToolError> {
+        let Some(catalog) = catalog else {
+            return Ok(Self::default());
+        };
+        let assets = slice_assets_in(catalog, "").map_err(WorldBuildError::from)?;
+        let by_asset = paths_of(catalog, &capital_assets(built)).map_err(WorldBuildError::from)?;
+        let pak_slices = std::sync::Mutex::new(HashSet::new());
+        source.for_each_entry(
+            |path| {
+                if path.ends_with(DYNAMIC_SLICE_EXTENSION)
+                    && let Ok(mut slices) = pak_slices.lock()
+                {
+                    slices.insert(path.to_owned());
+                }
+                false
+            },
+            |_, _| Ok::<(), ToolError>(()),
+        )?;
+        let pak_slices = pak_slices.into_inner().unwrap_or_default();
+        let mut capital_paths = HashMap::new();
+        for capital in built.iter().flat_map(|(world, _)| &world.capitals) {
+            let key = (capital.slice_name.clone(), capital.slice_asset_id.clone());
+            if capital_paths.contains_key(&key) {
+                continue;
+            }
+            if let Some(path) = capital_slice_path(capital, &by_asset, &pak_slices) {
+                capital_paths.insert(key, path);
+            }
+        }
+        let mut by_file: HashMap<&str, Vec<&str>> = HashMap::new();
+        for path in pak_slices
+            .iter()
+            .filter(|path| flat_copy_source_file(path).is_none())
+        {
+            if let Some(file) = path.rsplit(PATH_SEPARATOR).next() {
+                by_file.entry(file).or_default().push(path);
+            }
+        }
+        let sources: HashMap<String, String> = capital_paths
+            .values()
+            .filter_map(|copy| {
+                let file = flat_copy_source_file(copy)?;
+                match by_file.get(file.as_str())?.as_slice() {
+                    [only] => Some((copy.clone(), (*only).to_owned())),
+                    _ => None,
+                }
+            })
+            .collect();
+        let roots: HashSet<String> = capital_paths.values().cloned().collect();
+        let catalog_paths: HashMap<[u8; GUID_LEN], String> = assets
+            .iter()
+            .map(|(path, key)| (key.0, path.clone()))
+            .collect();
+        Ok(Self {
+            capital_paths,
+            sources,
+            assets,
+            children: slice_children(source, roots, &catalog_paths)?,
+        })
+    }
+
+    /// The placed slices of `world` that stand on one of its vitals spawns: each capital's
+    /// slices placed under it, the source of a flat copy capital on the capital's place, then
+    /// the slices of its `region.slicedata` ([`WorldFile::spawned`]).
+    fn on_spawns_of(&self, world: &WorldFile) -> Vec<ChildSlice> {
+        let mut found = Vec::new();
+        for capital in &world.capitals {
+            let key = (capital.slice_name.clone(), capital.slice_asset_id.clone());
+            let Some(path) = self.capital_paths.get(&key) else {
+                continue;
+            };
+            if let Some(source) = self.sources.get(path)
+                && let Some(asset) = self.assets.get(source)
+            {
+                found.push(ChildSlice {
+                    slice: source.clone(),
+                    asset: asset.0,
+                    position: capital.position,
+                });
+            }
+            found.extend(
+                self.children
+                    .under(path, &capital_placement(capital))
+                    .into_iter()
+                    .map(|(asset, position)| ChildSlice {
+                        slice: asset.path,
+                        asset: asset.guid,
+                        position,
+                    }),
+            );
+        }
+        found.extend(world.spawned.iter().filter_map(|spawned| {
+            let slice = slice_file(&spawned.slice);
+            let asset = self.assets.get(&slice)?.0;
+            Some(ChildSlice {
+                slice,
+                asset,
+                position: spawned.position,
+            })
+        }));
+        on_spawns(found, &world.vitals)
+    }
+}
+
+/// The pak path of the slice of `capital`: by its asset id (`by_asset`, from the catalog), else
+/// its slice name as a pak path when `pak_slices` holds it.
+fn capital_slice_path(
+    capital: &Capital,
+    by_asset: &HashMap<AssetKey, String>,
+    pak_slices: &HashSet<String>,
+) -> Option<String> {
+    if let Some(path) = capital_asset(&capital.slice_asset_id)
+        .and_then(|key| by_asset.get(&key))
+        .filter(|path| path.ends_with(DYNAMIC_SLICE_EXTENSION))
+    {
+        return Some(path.clone());
+    }
+    let mut path = pak_path(&capital.slice_name).replace(DOUBLE_SEPARATOR, "/");
+    if !path.ends_with(DYNAMIC_SLICE_EXTENSION) {
+        path.push_str(DYNAMIC_SLICE_EXTENSION);
+    }
+    pak_slices.contains(&path).then_some(path)
+}
+
+/// `asset` at its path in the catalog (`catalog_paths`, by GUID), which can differ from the
+/// path a reference carries: the spawner that places the holdout world event names
+/// `slices/pois/ancient/design/enc_worldevent_holdout_setup.dynamicslice`, a slice the paks hold
+/// under `slices/pois/ancient/design/holdout/`. An asset the catalog lacks keeps its path.
+fn at_catalog_path(asset: AssetRef, catalog_paths: &HashMap<[u8; GUID_LEN], String>) -> AssetRef {
+    match catalog_paths.get(&asset.guid) {
+        Some(path) => AssetRef {
+            path: path.clone(),
+            ..asset
+        },
+        None => asset,
+    }
+}
+
+/// The slices and aliases that the slices `roots` place, read from `source` down through
+/// [`MAX_SPAWN_DEPTH`] levels of nesting (each alias one step more), each read at its catalog
+/// path ([`at_catalog_path`]).
+fn slice_children(
+    source: &GameSource,
+    roots: HashSet<String>,
+    catalog_paths: &HashMap<[u8; GUID_LEN], String>,
+) -> Result<SliceChildren, ToolError> {
+    let at_catalog_path = |asset| at_catalog_path(asset, catalog_paths);
+    let mut children = SliceChildren::default();
+    let mut known = roots.clone();
+    let mut wanted = roots;
+    for _ in 0..=2 * MAX_SPAWN_DEPTH {
+        if wanted.is_empty() {
+            break;
+        }
+        let mut next = HashSet::new();
+        for (path, bytes) in read_entries(source, &wanted)? {
+            let root = stream_of(&path, &bytes)?;
+            let read = |source| WorldBuildError::PlacedSlice {
+                path: path.clone(),
+                source,
+            };
+            if path.ends_with(ALIAS_SUFFIX) {
+                let entries: Vec<_> = alias_slices(&root)
+                    .map_err(read)?
+                    .into_iter()
+                    .map(|entry| at_catalog_path(entry.slice))
+                    .collect();
+                next.extend(SliceChildren::named_by([], &entries, &known));
+                children.aliases.insert(path, entries);
+            } else {
+                let placed: Vec<PlacedChild> = placed_children(&slice_script(&root).map_err(read)?)
+                    .into_iter()
+                    .map(|child| PlacedChild {
+                        slice: child.slice.map(at_catalog_path),
+                        alias: child.alias.map(at_catalog_path),
+                        ..child
+                    })
+                    .collect();
+                if placed.is_empty() {
+                    continue;
+                }
+                next.extend(SliceChildren::named_by(&placed, [], &known));
+                children.children.insert(path, placed);
+            }
+        }
+        known.extend(next.iter().cloned());
+        wanted = next;
+    }
+    Ok(children)
 }
 
 /// The asset catalog of `source`; `None` when the paks hold none.
@@ -1719,5 +1956,125 @@ mod tests {
             ..KnownIds::default()
         };
         assert_eq!(known.unmatched(&world), UnmatchedIds::default());
+    }
+
+    #[test]
+    fn a_capitals_slice_is_found_by_asset_else_by_its_slice_name() {
+        const SPAWNER: &str = "coatgen/2cca4f68/pointspawner_1wp_stand_4009040866.dynamicslice";
+        const BEAM: &str = "slices/dungeon/beam.dynamicslice";
+        let asset = "{0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F}:2";
+        let key = capital_asset(asset).expect("asset id");
+        let capital = |slice_name: &str, slice_asset_id: &str| Capital {
+            slice_name: slice_name.to_owned(),
+            slice_asset_id: slice_asset_id.to_owned(),
+            ..Capital::default()
+        };
+        let by_asset = HashMap::from([(key, BEAM.to_owned())]);
+        let pak_slices = HashSet::from([SPAWNER.to_owned()]);
+        let path = |capital: &Capital| capital_slice_path(capital, &by_asset, &pak_slices);
+        assert_eq!(
+            path(&capital("Slices\\Other", asset)).as_deref(),
+            Some(BEAM)
+        );
+        assert_eq!(
+            path(&capital(
+                "CoatGen\\\\2cca4f68\\PointSpawner_1wp_Stand_4009040866",
+                "{00000000-0000-0000-0000-000000000000}:0"
+            ))
+            .as_deref(),
+            Some(SPAWNER)
+        );
+        assert_eq!(path(&capital("CoatGen\\gone", "b")), None);
+    }
+
+    #[test]
+    fn the_placed_slices_on_a_spawn_are_the_copy_source_the_children_then_the_spawned() {
+        use nw_world::child_slices::PlacedChild;
+        use nw_world::level_script::{AssetRef, Transform};
+
+        const COPY: &str = "coatgen/3f2a/fire_oilseep_sm_1234567890.dynamicslice";
+        const SOURCE: &str = "slices/hazards/fire_oilseep_sm.dynamicslice";
+        const AXE: &str = "slices/hazards/axe_impact.dynamicslice";
+        const SPAWNED: &str = "slices/pois/tower_laser";
+        const PLACE: [f32; 3] = [10.0, 20.0, 3.0];
+        const AXE_PLACE: [f32; 3] = [12.0, 20.0, 3.0];
+        let key = |byte: u8| ([byte; nw_world::slice_data::GUID_LEN], 2);
+        let capital = Capital {
+            position: PLACE,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            slice_name: "copy".to_owned(),
+            slice_asset_id: "a".to_owned(),
+            ..Capital::default()
+        };
+        let placed = PlacedSlices {
+            capital_paths: HashMap::from([(("copy".to_owned(), "a".to_owned()), COPY.to_owned())]),
+            sources: HashMap::from([(COPY.to_owned(), SOURCE.to_owned())]),
+            assets: HashMap::from([(SOURCE.to_owned(), key(1)), (slice_file(SPAWNED), key(3))]),
+            children: SliceChildren {
+                children: HashMap::from([(
+                    COPY.to_owned(),
+                    vec![PlacedChild {
+                        at: Transform {
+                            translation: [2.0, 0.0, 0.0],
+                            ..Transform::default()
+                        },
+                        slice: Some(AssetRef {
+                            guid: key(2).0,
+                            path: AXE.to_owned(),
+                        }),
+                        alias: None,
+                    }],
+                )]),
+                aliases: HashMap::new(),
+            },
+        };
+        let spawn = |position| nw_world::records::VitalsSpawn {
+            position,
+            ..nw_world::records::VitalsSpawn::default()
+        };
+        let world = WorldFile {
+            vitals: vec![spawn(PLACE), spawn(AXE_PLACE)],
+            capitals: vec![capital],
+            spawned: vec![SpawnedSlice {
+                slice: SPAWNED.to_owned(),
+                position: PLACE,
+                ..SpawnedSlice::default()
+            }],
+            ..WorldFile::default()
+        };
+        let child = |slice: String, byte: u8, position| ChildSlice {
+            slice,
+            asset: key(byte).0,
+            position,
+        };
+        assert_eq!(
+            placed.on_spawns_of(&world),
+            vec![
+                child(SOURCE.to_owned(), 1, PLACE),
+                child(AXE.to_owned(), 2, AXE_PLACE),
+                child(slice_file(SPAWNED), 3, PLACE),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_placed_slice_is_read_at_its_catalog_path() {
+        const MOVED: &str =
+            "slices/pois/ancient/design/holdout/enc_worldevent_holdout_setup.dynamicslice";
+        let reference = |path: &str, byte: u8| AssetRef {
+            guid: [byte; GUID_LEN],
+            path: path.to_owned(),
+        };
+        let catalog_paths = HashMap::from([([1; GUID_LEN], MOVED.to_owned())]);
+        let named = "slices/pois/ancient/design/enc_worldevent_holdout_setup.dynamicslice";
+        assert_eq!(
+            at_catalog_path(reference(named, 1), &catalog_paths),
+            reference(MOVED, 1)
+        );
+        assert_eq!(
+            at_catalog_path(reference(named, 2), &catalog_paths),
+            reference(named, 2),
+            "an asset the catalog lacks"
+        );
     }
 }
