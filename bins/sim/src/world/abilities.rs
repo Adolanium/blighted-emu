@@ -2223,7 +2223,9 @@ mod tests {
     use nw_formats::mannequin::{AbilityUse, Condition, CooldownActivity, CooldownStart};
 
     use super::*;
-    use crate::combat::test_support::{TEST_SWORD_DAMAGE, fragment_of};
+    use crate::combat::test_support::TEST_SWORD_DAMAGE;
+    #[cfg(feature = "local-data")]
+    use crate::combat::test_support::fragment_of;
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
 

@@ -2533,6 +2533,8 @@ mod tests {
                 TOWER_SHIELD_STATS.to_owned(),
                 TOWER_SHIELD_OFF_HAND.to_owned(),
             )],
+            weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
+            gathering_types: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,
