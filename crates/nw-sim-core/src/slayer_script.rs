@@ -15,6 +15,7 @@ pub mod layers;
 mod library;
 mod machine;
 mod memory;
+pub mod motion;
 mod player;
 pub mod runner;
 pub mod steps;

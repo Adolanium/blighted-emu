@@ -524,13 +524,15 @@ pub fn take_steps(host: &mut PlayerHost) -> Vec<StepEvent> {
     std::mem::take(components::steps(host))
 }
 
-/// The answer to the step entry `function`; `None` for any other function.
+/// The answer to the step entry `function`, or what [`super::motion`] answers to any other.
 pub(super) fn answer(
     machine: &mut Machine<'_, PlayerHost>,
     function: u64,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
-    let (class, part) = entry(function)?;
+    let Some((class, part)) = entry(function) else {
+        return super::motion::answer(function);
+    };
     let mut answered = || {
         let step = arguments.integers[0].memory()?;
         let mut run = StepRun { machine, step };
@@ -916,7 +918,7 @@ const fn option(number: u32) -> Option<bool> {
     }
 }
 
-fn low_dword(value: Value) -> Result<u32, MachineError> {
+pub(super) fn low_dword(value: Value) -> Result<u32, MachineError> {
     Ok(value.bits()? as u32)
 }
 

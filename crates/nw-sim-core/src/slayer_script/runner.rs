@@ -20,6 +20,7 @@ use super::components::{
 };
 use super::layers::{Layer, layers, update};
 use super::machine::Machine;
+use super::motion::{self, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
     PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
@@ -81,6 +82,7 @@ impl RunnerTemplate {
         machine.host = PlayerHost::new(entity, &self.inputs, self.stack_config.clone());
         set_tables(&mut machine.host, Arc::clone(&self.tables));
         let objects = make_player(&mut machine, body, gear)?;
+        motion::make(&mut machine.host, &objects)?;
         Ok(PlayerRunner { machine, objects })
     }
 }
@@ -113,6 +115,8 @@ pub struct RunnerFacts<'a> {
 pub struct RunnerStep {
     /// What each layer plays.
     pub layers: Vec<Layer>,
+    /// How the script moves and turns the body.
+    pub motion: ScriptMotion,
     /// What the steps of the sequences asked of the server, in order.
     pub events: Vec<StepEvent>,
     /// The CRC-32 of the id of each status effect the script put on, in order.
@@ -149,6 +153,7 @@ impl PlayerRunner {
     ) -> Result<RunnerStep, MachineError> {
         let Self { machine, objects } = self;
         set_body(&mut machine.host, objects, &facts.body)?;
+        motion::reset(&mut machine.host, objects, facts.body.yaw)?;
         set_gear(machine, objects, facts.gear)?;
         set_builder(&mut machine.host, objects, facts.builder)?;
         set_state(&mut machine.host, &objects.components, facts.state)?;
@@ -161,6 +166,7 @@ impl PlayerRunner {
         update(machine, objects.instance, frame_s)?;
         Ok(RunnerStep {
             layers: layers(machine, objects.instance, objects.ctx)?,
+            motion: take_motion(machine, objects, frame_s)?,
             events: take_steps(&mut machine.host),
             status_effects: machine.host.take_status_effects(),
             status_effect_ends: machine.host.take_status_effect_ends(),
