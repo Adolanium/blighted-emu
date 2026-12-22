@@ -31,7 +31,9 @@
 //! [`crate::player_raids`]; a plain group refuses the raid calls. The raids of wars and matches
 //! are [`crate::raids`].
 
-use nw_bus::GroupAnswer;
+use std::collections::BTreeMap;
+
+use nw_bus::{Companions, GroupAnswer, LayerCount, LayerId};
 use nw_db::SocialGroup;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
@@ -90,6 +92,41 @@ impl SocialWorld {
                 leader: group.leader,
                 members: group.members.clone(),
             })
+    }
+
+    /// On which layers the online members of `character`'s group and its online friends play, for
+    /// the director's choice of its layer ([`nw_bus::CompanionsQuery`]).
+    #[must_use]
+    pub fn companions_of(&self, character: Uuid) -> Companions {
+        let group = match self.group_of(character) {
+            GroupAnswer::Group { members, .. } => members,
+            GroupAnswer::Alone => Vec::new(),
+        };
+        let friends = self
+            .people
+            .get(&character)
+            .map(|person| person.friends.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        Companions {
+            group: self.layers_of(character, &group),
+            friends: self.layers_of(character, &friends),
+        }
+    }
+
+    /// The layers of the online characters of `others`, without `character` itself.
+    fn layers_of(&self, character: Uuid, others: &[Uuid]) -> Vec<LayerCount> {
+        let mut players: BTreeMap<LayerId, u32> = BTreeMap::new();
+        for online in others
+            .iter()
+            .filter(|other| **other != character)
+            .filter_map(|other| self.people.get(other)?.online.as_ref())
+        {
+            *players.entry(online.layer).or_default() += 1;
+        }
+        players
+            .into_iter()
+            .map(|(layer, players)| LayerCount { layer, players })
+            .collect()
     }
 
     pub(crate) fn group_call(&mut self, character: Uuid, call: GroupCall, now_ms: u64) {
@@ -482,12 +519,38 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::Effect;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, text, world};
+    use crate::world::tests::{
+        NOW_MS, call, character, join, join_layer, layer, pushes, text, world,
+    };
 
     pub(crate) fn invite_args(number: u128) -> Vec<u8> {
         let mut args = text(&character(number).hyphenated().to_string());
         args.extend([0; 17]);
         args
+    }
+
+    #[test]
+    fn the_companions_of_a_player_are_counted_per_layer_and_offline_ones_are_not() {
+        let mut world = world();
+        world
+            .people
+            .get_mut(&character(1))
+            .expect("Ann")
+            .friends
+            .extend([character(2), character(3)]);
+        assert_eq!(world.companions_of(character(1)), Companions::default());
+        join_layer(&mut world, (1, "Ann"), "sim-a", layer(1));
+        join_layer(&mut world, (2, "Bob"), "sim-b", layer(2));
+        assert_eq!(
+            world.companions_of(character(1)),
+            Companions {
+                group: Vec::new(),
+                friends: vec![LayerCount {
+                    layer: layer(2),
+                    players: 1
+                }],
+            }
+        );
     }
 
     #[test]

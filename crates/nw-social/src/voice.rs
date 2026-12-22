@@ -29,6 +29,7 @@
 
 use data_encoding::BASE64URL_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
+use nw_bus::{LayerId, SocialPlayer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -46,8 +47,6 @@ const ACTION_TRANSCRIPTION: &str = "trxn";
 const KIND_POSITIONAL: &str = "d";
 /// The kind letter of a group channel address.
 const KIND_GROUP: &str = "g";
-/// The layer of an open-world positional channel (every retail open-world name ends `_0`).
-const OPEN_WORLD_LAYER: &str = "0";
 /// Bytes of an instance's layer id: 8, which hex makes the retail 16 digits.
 const INSTANCE_LAYER_BYTES: usize = 8;
 /// Random bytes of a group channel id: 32, which base64url makes 43 characters.
@@ -70,13 +69,14 @@ fn place_channel(east: i64, north: i64, layer: &str) -> String {
     format!("{east:0PLACE_DIGITS$}{north:0PLACE_DIGITS$}_{layer}")
 }
 
-/// The layer of the positional channels of a player on sim `sim`, `instanced` or not: `0` in
-/// the open world, else an id of the sim (an instance runs on a sim of its own), 16 hex digits.
-pub fn channel_layer(instanced: bool, sim: &str) -> String {
-    if !instanced {
-        return OPEN_WORLD_LAYER.to_owned();
+/// The layer name of the positional channels of `player`. In the open world its layer from 0:
+/// every retail open-world name ends `_0`. In an instance an id of the sim (an instance runs on
+/// a sim of its own), 16 hex digits.
+pub fn channel_layer(player: &SocialPlayer) -> String {
+    if !player.instanced {
+        return (player.layer.number() - LayerId::FIRST.number()).to_string();
     }
-    Sha256::digest(sim.as_bytes())
+    Sha256::digest(player.sim.as_str().as_bytes())
         .iter()
         .take(INSTANCE_LAYER_BYTES)
         .map(|byte| format!("{byte:02x}"))
@@ -319,6 +319,10 @@ pub fn new_group_channel() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::tests::player;
+
+    /// The layer name of the open world with one layer (every retail open-world name ends `_0`).
+    const OPEN_WORLD_LAYER: &str = "0";
 
     fn service() -> VoiceService {
         VoiceService {
@@ -384,13 +388,26 @@ mod tests {
     }
 
     #[test]
-    fn the_open_world_is_layer_0_and_an_instance_has_its_own() {
-        assert_eq!(channel_layer(false, "sim-1"), OPEN_WORLD_LAYER);
-        let dungeon = channel_layer(true, "instance-1");
+    fn a_layer_and_an_instance_have_their_own_channels() {
+        let on = |sim, instanced, layer: u16| {
+            channel_layer(&SocialPlayer {
+                instanced,
+                layer: LayerId::try_from(layer).expect("a layer"),
+                ..player(1, "Ann", sim)
+            })
+        };
+        assert_eq!(on("sim-1", false, 1), OPEN_WORLD_LAYER);
+        assert_eq!(
+            on("sim-2", false, 1),
+            OPEN_WORLD_LAYER,
+            "two sims of a layer"
+        );
+        assert_eq!(on("sim-1", false, 2), "1", "the next layer");
+        let dungeon = on("instance-1", true, 1);
         assert_eq!(dungeon.len(), 2 * INSTANCE_LAYER_BYTES);
         assert!(dungeon.chars().all(|digit| digit.is_ascii_hexdigit()));
-        assert_ne!(dungeon, channel_layer(true, "instance-2"));
-        assert_eq!(dungeon, channel_layer(true, "instance-1"));
+        assert_ne!(dungeon, on("instance-2", true, 1));
+        assert_eq!(dungeon, on("instance-1", true, 2), "players of two layers");
     }
 
     #[test]
