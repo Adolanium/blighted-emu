@@ -1063,7 +1063,7 @@ impl SimWorld {
                 .map(|timer| RunningTimer::of(timer, now_ms))
                 .collect(),
         };
-        self.give_area_effects(&run, now_ms);
+        self.give_area_effects(&run);
         if self.tick_area(&mut run, now_ms, outcomes) {
             uses.areas.push(run);
         }
@@ -1151,10 +1151,11 @@ impl SimWorld {
     }
 
     /// The status effects of `run` on the living players of its side in its radius.
-    fn give_area_effects(&mut self, run: &AreaRun, now_ms: u64) {
+    fn give_area_effects(&mut self, run: &AreaRun) {
         if run.area.effects.is_empty() {
             return;
         }
+        let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         for entity in self.players_within(run.centre, run.area.radius_m) {
             if self.turret_side(entity) != Some(run.source.side) {
@@ -1167,7 +1168,7 @@ impl SimWorld {
                         id,
                         EFFECT_POTENCY,
                         run.source.number,
-                        now_ms,
+                        server_ms,
                     );
                 }
             }
@@ -1334,6 +1335,8 @@ mod tests {
     const HORN_AREA_MS: u64 = 1_000;
     /// `BaseDuration` of `HornOfResilience_T2`.
     const HORN_EFFECT_S: f64 = 10.0;
+    const HORN_EFFECT_MS: u64 = 10_000;
+    const LIVE_SERVER_MS: u64 = 849_398_400_000;
 
     fn structures() -> serde_json::Value {
         serde_json::json!([
@@ -1699,7 +1702,8 @@ mod tests {
     #[test]
     fn a_horn_blow_gives_its_side_the_effect_and_waits_for_its_longest_timer() {
         let (mut world, entity) = use_world();
-        let server_ms = world.server_ms;
+        let server_ms = LIVE_SERVER_MS;
+        world.server_ms = server_ms;
         // The player stands 5 m from the horn, within its area's 40 m.
         let near = Position {
             x: 13_675.0,
@@ -1739,6 +1743,8 @@ mod tests {
         );
         assert!(content_holds_effect(&world), "the data has the effect");
         let effect = lowercase_crc32(HORN_EFFECT);
+        world.server_ms = server_ms + HORN_EFFECT_MS - 1;
+        world.tick_status_effects(NOW + 1);
         assert!(
             world
                 .world

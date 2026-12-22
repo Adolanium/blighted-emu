@@ -80,6 +80,9 @@ const NO_END_LEAD_TICKS: u64 = 30;
 const TICK_WRAP: u64 = 1 << 16;
 /// Milliseconds per second.
 const MS_PER_SECOND: u64 = 1_000;
+/// A PC that slept or a clock set forward skips hours of server time in one tick. Effects pay
+/// only the ticks of its newest part. Retail's own limit: Unknown.
+const LONGEST_PAID_STANDSTILL_MS: u64 = 10 * MS_PER_SECOND;
 /// The version of the state a player gets before the first change.
 const FIRST_VERSION: u64 = 1;
 /// The potency of an effect that nothing scales.
@@ -872,6 +875,10 @@ impl StatusEffects {
             let potency = self.potency(rules, held, rule);
             let ends_ms = held.ends_ms;
             let (source, origin, hit_amount) = (held.source, held.origin, held.hit_amount);
+            let unpaid_ms = now_ms
+                .saturating_sub(LONGEST_PAID_STANDSTILL_MS)
+                .saturating_sub(next_ms);
+            next_ms += unpaid_ms.div_ceil(every_ms) * every_ms;
             while next_ms <= now_ms && ends_ms.is_none_or(|ends| next_ms <= ends) {
                 if origin == Origin::World && rule.changes_vitals() {
                     let health = (rule.health
@@ -2009,6 +2016,8 @@ mod tests {
     const BUFF: &str = "Status_Passive_Lifestaff_Healing_HealingBuffonBasic";
     const SPRINT: &str = "Sprint_Delay_Timer";
     const LOAD: &str = "EquipLoad_CCDurReduction_Heavy";
+    const RESET: &str = "ResetAI";
+    const RESET_TICK_MS: u64 = 150;
     const MOB: u64 = (1 << 34) + 7;
     const PLAYER: u64 = 3;
     const START_MS: u64 = 1_000_000;
@@ -2105,6 +2114,63 @@ mod tests {
             hit_amount: HIT,
             ..Application::plain(source)
         }
+    }
+
+    /// The retail `ResetAI` row (build 25810808): no end, a third of the health each 0.15 s. A
+    /// mob's tree puts it on while the mob walks home.
+    fn reset_rules() -> StatusEffectRules {
+        StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                base_duration_s: Some(-1.0),
+                tick_s: Some(0.15),
+                health_share: Some(0.33),
+                ..row(RESET)
+            }],
+            ..StatusEffectSource::default()
+        })
+    }
+
+    /// A mob that walks home in the first tick of a new sim got `ResetAI` at server time 0, and
+    /// the same tick paid it 5.6 billion ticks (34 GB).
+    #[test]
+    fn a_mob_that_walks_home_in_the_first_tick_owes_no_old_ticks() {
+        use crate::mob_ai::test_support::TEST_LEASH_M;
+        use crate::world::tests::{NOW, join, table, test_spawn, world_with_spawns};
+
+        const FIRST_SERVER_MS: u64 = 849_398_400_034;
+        const PAST_LEASH_M: f32 = TEST_LEASH_M + 5.0;
+        let mut world = world_with_spawns(vec![test_spawn(0.0)]);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        std::sync::Arc::make_mut(&mut world.content).status_effects = reset_rules();
+        join(&mut world, PLAYER, PAST_LEASH_M + 1.0);
+        let mob = crate::mobs::mob_entity(0);
+        world.mobs.get_mut(mob).expect("mob").position.x += PAST_LEASH_M;
+        world.tick(NOW, FIRST_SERVER_MS).expect("tick");
+        let held = &world.mob_effects.get(&mob).expect("effects").held[0];
+        assert_eq!(
+            (held.added_ms, held.next_tick_ms),
+            (FIRST_SERVER_MS, Some(FIRST_SERVER_MS + RESET_TICK_MS))
+        );
+    }
+
+    #[test]
+    fn a_night_of_sleep_pays_only_its_newest_ticks() {
+        const NIGHT_MS: u64 = 8 * 3_600 * MS_PER_SECOND;
+        let rules = reset_rules();
+        let mut mob = StatusEffects::default();
+        mob.add(
+            &rules,
+            crc(&rules, RESET),
+            Application::plain(MOB),
+            START_MS,
+        );
+        let paid = mob.tick(&rules, START_MS + NIGHT_MS, MAX_HEALTH).len() as u64;
+        assert_eq!(paid, LONGEST_PAID_STANDSTILL_MS.div_ceil(RESET_TICK_MS));
+        assert_eq!(
+            mob.held[0].next_tick_ms,
+            Some(START_MS + NIGHT_MS + RESET_TICK_MS),
+            "its beat goes on"
+        );
     }
 
     /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test

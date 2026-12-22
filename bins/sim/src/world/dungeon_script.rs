@@ -205,16 +205,16 @@ pub(super) trait ScriptHost {
     /// Removes encounter mob or start object `entity`.
     fn remove(&mut self, entity: u64);
     /// Gives status effects `effects`, from `source`, to the living players within `radius_m`
-    /// of `at` but those of `skip`, at server time `now_ms`; the players it gave them to.
+    /// of `at` but those of `skip`, now; the players it gave them to.
     fn afflict(
         &mut self,
         sphere: ([f32; 3], f32),
         effects: &[String],
-        source_at: (u64, u64),
+        source: u64,
         skip: &[u64],
     ) -> Vec<u64>;
-    /// Ends status effects `effects` of `source` on `players` at server time `now_ms`.
-    fn end_effects(&mut self, players: &[u64], effects: &[String], source: u64, now_ms: u64);
+    /// Ends status effects `effects` of `source` on `players` now.
+    fn end_effects(&mut self, players: &[u64], effects: &[String], source: u64);
     /// The health of mob `entity` (a standing start object has [`OBJECT_HEALTH`]); `None` when
     /// it is gone.
     fn health(&self, entity: u64) -> Option<u32>;
@@ -1463,7 +1463,7 @@ impl DungeonRun {
                 sync_own_areas(encounter, run, host, shown, now_ms);
                 if !shown {
                     if run.status != EncounterStatus::Idle {
-                        reset(run, host, now_ms);
+                        reset(run, host);
                     }
                     break 'tick;
                 }
@@ -1666,7 +1666,7 @@ fn open_world_step(
             bury(run, host, now_ms);
             let done = *run.done_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(done) >= respawn_ms(encounter, rules, done) {
-                reset(run, host, now_ms);
+                reset(run, host);
             }
             false
         }
@@ -1678,7 +1678,7 @@ fn open_world_step(
                 .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms)
                 && !only_timed_stages_left(encounter, run);
             if left {
-                reset(run, host, now_ms);
+                reset(run, host);
             }
             !left
         }
@@ -1892,7 +1892,7 @@ fn tick_encounter(
         .wiped_since_ms
         .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
     if wipe_over || reset_asked {
-        reset(run, host, now_ms);
+        reset(run, host);
         return;
     }
     run_tops(encounter, run, host, now_ms);
@@ -1942,14 +1942,14 @@ fn hazard_areas_due(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: 
     let mut kept = Vec::with_capacity(run.hazard_areas.len());
     for mut area in std::mem::take(&mut run.hazard_areas) {
         if now_ms >= area.off_ms {
-            host.end_effects(&area.given, &area.effects, area.object, now_ms);
+            host.end_effects(&area.given, &area.effects, area.object);
             continue;
         }
         if now_ms >= area.on_ms {
             let given = host.afflict(
                 (area.at, area.radius_m),
                 &area.effects,
-                (area.object, now_ms),
+                area.object,
                 &area.given,
             );
             area.given.extend(given);
@@ -2012,7 +2012,7 @@ fn run_tops(
         match step_stage(encounter, run, host, stage, now_ms) {
             StageStatus::Done => run.top += 1,
             StageStatus::Failed => {
-                reset(run, host, now_ms);
+                reset(run, host);
                 return;
             }
             StageStatus::Pending | StageStatus::Running => return,
@@ -2107,13 +2107,13 @@ pub(super) fn start_object_slice(encounter: &Encounter) -> Option<&str> {
 }
 
 /// The encounter starts again: its mobs go, its stages wait, it is idle.
-fn reset(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
+fn reset(run: &mut EncounterRun, host: &mut impl ScriptHost) {
     for mob in run.mobs.iter_mut().filter(|mob| !mob.gone) {
         host.remove(mob.entity);
         mob.gone = true;
     }
     for area in &run.hazard_areas {
-        host.end_effects(&area.given, &area.effects, area.object, now_ms);
+        host.end_effects(&area.given, &area.effects, area.object);
     }
     for handle in std::mem::take(&mut run.spawn_areas) {
         host.close_slice_areas(handle);
@@ -3720,9 +3720,10 @@ impl ScriptHost for SimHost<'_> {
         &mut self,
         (at, radius_m): ([f32; 3], f32),
         effects: &[String],
-        (source, now_ms): (u64, u64),
+        source: u64,
         skip: &[u64],
     ) -> Vec<u64> {
+        let server_ms = self.world.server_ms;
         let content = std::sync::Arc::clone(&self.world.content);
         let [x, y, z] = at;
         let mut given = Vec::new();
@@ -3740,7 +3741,7 @@ impl ScriptHost for SimHost<'_> {
                     effect,
                     HAZARD_EFFECT_POTENCY,
                     source,
-                    now_ms,
+                    server_ms,
                 );
             }
             given.push(number);
@@ -3748,7 +3749,8 @@ impl ScriptHost for SimHost<'_> {
         given
     }
 
-    fn end_effects(&mut self, players: &[u64], effects: &[String], source: u64, now_ms: u64) {
+    fn end_effects(&mut self, players: &[u64], effects: &[String], source: u64) {
+        let server_ms = self.world.server_ms;
         let content = std::sync::Arc::clone(&self.world.content);
         for number in players {
             let Some(mut player) = self
@@ -3763,7 +3765,7 @@ impl ScriptHost for SimHost<'_> {
                     &content.status_effects,
                     nw_formats::objectstream::lowercase_crc32(effect),
                     source,
-                    now_ms,
+                    server_ms,
                 );
             }
         }
@@ -4295,10 +4297,10 @@ mod tests {
         rolls: std::collections::VecDeque<u32>,
         /// The living players and their places, for `afflict`.
         players: Vec<(u64, [f32; 3])>,
-        /// Each player `afflict` gave effects to, with the time.
-        afflicted: Vec<(u64, u64)>,
-        /// Each player whose effects `end_effects` ended, with the time.
-        ended: Vec<(u64, u64)>,
+        /// Each player `afflict` gave effects to.
+        afflicted: Vec<u64>,
+        /// Each player whose effects `end_effects` ended.
+        ended: Vec<u64>,
         /// The start objects a player gathers now.
         gathered: std::collections::HashSet<u64>,
         /// The slices that have effect areas ([`ScriptHost::open_slice_areas`]).
@@ -4352,7 +4354,7 @@ mod tests {
             &mut self,
             (at, radius_m): ([f32; 3], f32),
             _effects: &[String],
-            (_source, now_ms): (u64, u64),
+            _source: u64,
             skip: &[u64],
         ) -> Vec<u64> {
             let given: Vec<u64> = self
@@ -4363,13 +4365,11 @@ mod tests {
                 })
                 .map(|(player, _)| *player)
                 .collect();
-            self.afflicted
-                .extend(given.iter().map(|player| (*player, now_ms)));
+            self.afflicted.extend(&given);
             given
         }
-        fn end_effects(&mut self, players: &[u64], _effects: &[String], _source: u64, now_ms: u64) {
-            self.ended
-                .extend(players.iter().map(|player| (*player, now_ms)));
+        fn end_effects(&mut self, players: &[u64], _effects: &[String], _source: u64) {
+            self.ended.extend(players);
         }
         fn health(&self, entity: u64) -> Option<u32> {
             self.health.get(&entity).copied()
@@ -4876,7 +4876,7 @@ mod tests {
         );
         run.note_event_players(|_, _| Vec::new(), T0 + 1);
         assert_eq!(run.took_part(0), [PLAYER], "it stays after the player left");
-        reset(&mut run.encounters[0], &mut host, T0 + 2);
+        reset(&mut run.encounters[0], &mut host);
         assert!(run.took_part(0).is_empty());
     }
 
@@ -6126,18 +6126,16 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], at(ON_MS - 1));
         assert!(host.afflicted.is_empty(), "not before the area is on");
         run.tick(&mut host, &view(&[PLACE]), &[], at(ON_MS));
-        run.tick(&mut host, &view(&[PLACE]), &[], at(ON_MS + 300));
         assert_eq!(
             host.afflicted,
-            [(PLAYER, at(ON_MS))],
-            "once, by the one debris over the player"
+            [PLAYER],
+            "by the one debris over the player"
         );
+        run.tick(&mut host, &view(&[PLACE]), &[], at(ON_MS + 300));
+        assert_eq!(host.afflicted, [PLAYER], "once");
+        assert!(host.ended.is_empty(), "not before the area is off");
         run.tick(&mut host, &view(&[PLACE]), &[], at(OFF_MS));
-        assert_eq!(
-            host.ended,
-            [(PLAYER, at(OFF_MS))],
-            "the stun ends with the area"
-        );
+        assert_eq!(host.ended, [PLAYER], "the stun ends with the area");
         run.tick(&mut host, &view(&[PLACE]), &[], at(LIFE_MS));
         assert_eq!(
             host.removed.len(),
