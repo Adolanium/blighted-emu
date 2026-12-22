@@ -142,26 +142,6 @@ const CONDITION_ENTRY: i64 = 0x8;
 /// The float argument that carries an update's seconds.
 const SECONDS_ARGUMENT: usize = 1;
 
-/// What the `HitStun` step (`FUN_14460f4b0`) asks before it sets the pace of the reaction so
-/// that it ends with the stun: the character's asset, from the ALC's reference to its entity
-/// (the interface's entry `0x8a0`). `FUN_1416b0170` goes through the entity's components to the
-/// one with the type id of `FUN_141048e00`, whose entry `0x20` (`0x1414d3690`) gives its object;
-/// the hold there leads to the asset. The step does nothing for a character with no asset; a
-/// player always has one (Inferred).
-const ALC_OWN_ENTITY: u64 = 0x1_435c_9bd0;
-const ENTITY_COMPONENTS: i64 = 0x10;
-const ENTITY_COMPONENTS_END: i64 = 0x18;
-const COMPONENT_METHODS: &[(i64, u64)] = &[(0x0, 0x1_4104_8e00), (0x20, COMPONENT_OBJECT)];
-const COMPONENT_OBJECT: u64 = 0x1_414d_3690;
-const COMPONENT_HOLD: i64 = 0x58;
-const CHARACTER_HOLD: i64 = 0xc8;
-/// A hold: what it holds, the name of it, its count of owners and its id.
-const HOLD_DATA: i64 = 0x8;
-const HOLD_NAME: i64 = 0x10;
-const HOLD_OWNERS: i64 = 0x18;
-const HOLD_ID: i64 = 0x20;
-const PLAYER_ASSET: &str = "player";
-
 /// The options of `m_optionOnEnter`, `m_optionOnExit` and the like: on, off; any other value
 /// changes nothing.
 const OPTION_ON: u32 = 0;
@@ -536,6 +516,10 @@ pub enum StepAction {
     InstrumentAway,
     /// The music's own event (`FUN_143943880`), whose use is Unknown.
     MusicEvent,
+    /// The player leaves the crafting station it has open.
+    LeaveCrafting,
+    /// The player ends the interaction it has.
+    LeaveInteraction,
     /// The player takes the tool for the thing it gathers in its hands.
     ToolOut,
     /// The player puts the tool in its hands away.
@@ -639,51 +623,12 @@ pub fn take_steps(host: &mut PlayerHost) -> Vec<StepEvent> {
     std::mem::take(components::steps(host))
 }
 
-/// The reference to the player's entity, with the one component a step asks of it.
-fn own_entity(machine: &mut Machine<'_, PlayerHost>) -> Result<Returned, MachineError> {
-    let host = &mut machine.host;
-    let [entity, components, component, character, asset] = [(); 5].map(|()| host.object());
-    fill_hold(host, character.at(CHARACTER_HOLD), asset)?;
-    components::make_table(host, component, COMPONENT_METHODS)?;
-    fill_hold(host, component.at(COMPONENT_HOLD), character)?;
-    host.fill(components, QWORD, Value::Address(component))?;
-    for (at, value) in [
-        (ENTITY_COMPONENTS, components),
-        (ENTITY_COMPONENTS_END, components.at(i64::from(QWORD))),
-    ] {
-        host.fill(entity.at(at), QWORD, Value::Address(value))?;
-    }
-    let reference = host.object();
-    fill_hold(host, reference, entity)?;
-    Ok(Returned::integer(Value::Address(reference)))
-}
-
-/// Makes the hold at `at` hold `data`.
-fn fill_hold(host: &mut PlayerHost, at: Address, data: Address) -> Result<(), MachineError> {
-    let name = host.text(PLAYER_ASSET)?;
-    for (field, value) in [
-        (HOLD_DATA, Value::Address(data)),
-        (HOLD_NAME, name),
-        (HOLD_OWNERS, Value::Bits(0)),
-        (HOLD_ID, Value::Bits(0)),
-    ] {
-        host.fill(at.at(field), QWORD, value)?;
-    }
-    Ok(())
-}
-
 /// The answer to the step entry `function`, or what [`super::motion`] answers to any other.
 pub(super) fn answer(
     machine: &mut Machine<'_, PlayerHost>,
     function: u64,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
-    if function == ALC_OWN_ENTITY {
-        return Some(own_entity(machine));
-    }
-    if function == COMPONENT_OBJECT {
-        return Some(Ok(Returned::integer(arguments.integers[0])));
-    }
     let Some((class, part)) = entry(function) else {
         return super::motion::answer(machine, function, arguments)
             .or_else(|| super::abilities::answer(machine, function, arguments));

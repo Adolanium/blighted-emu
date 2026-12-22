@@ -33,10 +33,11 @@ const FREE_USES_BACK: (i64, u64) = (0x60, 0x1_467a_6660);
 /// ability ledger times its cooldowns, so the script gets none.
 const COOLDOWN_SHARE: (i64, u64) = (0x70, 0x1_467f_4b70);
 /// Whether an ability that holds its condition while its spell lives (`IceMagic_IcePylon` alone,
-/// by `EnableHoldConditionIfTrackedSpellExistsOfType`) has one. The client asks it behind the
-/// switch `javelin.enable-hold-conditions-for-abilities`, which is off until a config sets it;
-/// no retail config we have does.
+/// by `EnableHoldConditionIfTrackedSpellExistsOfType`) has one
+/// ([`super::buses::PlayerAbilities::tracked_spell_lives`]). The client asks it behind
+/// [`HOLD_CONDITIONS`].
 const TRACKED_SPELL_LIVES: (i64, u64) = (0x2f0, 0x1_4684_d570);
+const HOLD_CONDITIONS: &str = "javelin.enable-hold-conditions-for-abilities";
 /// The ability starts, and ends.
 const ABILITY_STARTS: (i64, u64) = (0x150, 0x1_468a_26d0);
 const ABILITY_ENDS: (i64, u64) = (0x158, 0x1_467e_6fd0);
@@ -142,7 +143,11 @@ pub(super) fn answer(
         _ if function == FREE_USE_TAKEN.1 => ask(machine, arguments, StepAction::TakeFreeUse),
         _ if function == FREE_USES_BACK.1 => ask(machine, arguments, StepAction::FreeUsesBack),
         _ if function == COOLDOWN_SHARE.1 => Ok(components::float(0.0)),
-        _ if function == TRACKED_SPELL_LIVES.1 => Ok(components::flag(false)),
+        _ if function == TRACKED_SPELL_LIVES.1 => {
+            let lives = machine.host.buses.abilities.tracked_spell_lives;
+            let holds = machine.host.switch(HOLD_CONDITIONS);
+            holds.map(|holds| components::flag(holds && lives))
+        }
         _ if function == ABILITY_STARTS.1 => ask(machine, arguments, StepAction::AbilityStarts),
         _ if function == ABILITY_ENDS.1 => ask(machine, arguments, StepAction::AbilityEnds),
         _ if function == COOLDOWN_LENGTH.1 => length(machine, arguments),
@@ -372,6 +377,21 @@ mod local_data_tests {
             cooldown(&mut machine, ctx, ready),
             [StepAction::CooldownReady(ABILITY_ID)]
         );
+    }
+
+    /// An ability holds its condition while the spell it tracks lives (the ctx's entry `0x1108`
+    /// `FUN_144898790`).
+    #[test]
+    fn an_ability_holds_its_condition_while_its_spell_lives() {
+        const CTX_HOLDS_CONDITION: i64 = 0x1108;
+        let (mut machine, objects) = ready_player(Vec::new());
+        let name = name_of(&mut machine, ABILITY_ID);
+        for lives in [false, true] {
+            machine.host.buses.abilities.tracked_spell_lives = lives;
+            let ctx = objects.ctx;
+            let holds = call(&mut machine, ctx, CTX_HOLDS_CONDITION, &[(1, name)], &[]);
+            assert_eq!(holds.integer, components::flag(lives).integer);
+        }
     }
 
     /// A free use pays the cooldown when the call lets it, and no cooldown starts.

@@ -280,6 +280,8 @@ pub(super) fn script_abilities(
             .mapped()
             .find(|(pool, _)| Some(*pool) == held)
             .map_or([None; MAX_MAPPED_SLOTS], |(_, slots)| slots),
+        // no spell of ours is a thing that lives on its own yet
+        tracked_spell_lives: false,
     }
 }
 

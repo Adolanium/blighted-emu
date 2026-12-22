@@ -191,6 +191,10 @@ pub struct PlayerAbilities {
     pub hits_in_a_row: BTreeMap<u32, u8>,
     /// The ability mapped to each ability key of the held weapon's table.
     pub mapped: [Option<u32>; MAX_MAPPED_SLOTS],
+    /// A spell of the player lives that one of its abilities holds its condition for (the
+    /// column `EnableHoldConditionIfTrackedSpellExistsOfType`: the pylon of `IceMagic_IcePylon`
+    /// alone).
+    pub tracked_spell_lives: bool,
 }
 
 impl PlayerAbilities {

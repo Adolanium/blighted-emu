@@ -7,6 +7,7 @@
 //! **Observed** (build 25810808, C text of the named functions) unless an item says otherwise.
 
 use super::MachineError;
+use super::buses::Interaction;
 use super::components::{self, CACHE_MOUNT, MOUNT_INTERFACE, flag};
 use super::facets::{CACHE_HOUSING, EMOTE_PLAYS, EMOTES_BLOCKED, FACET, OWN_LOOK, STEALTH_LOOK};
 use super::machine::{Arguments, Machine, Returned, Target};
@@ -131,10 +132,29 @@ const MUSIC_INSTRUMENT_AWAY: u32 = 4;
 /// The ctx's entry `0x16d0` (`FUN_1448acfa0`): (ctx); the tool in the hands goes away
 /// ([`super::hands::tool_away`]).
 pub(super) const TOOL_AWAY: u64 = 0x1_448a_cfa0;
+/// The ctx's entry `0x16b0` (`FUN_144892850`): (ctx); a gathering that stops puts its tool away.
+/// `FUN_1448fe440` keeps the tool while the player holds a status effect of the category
+/// `AzothStaff`: it asks the entity's bus `FUN_14265fdd0` with the entry `0x20`, as the ctx's
+/// entry `0x1348` asks the `StatusEffectsComponent` (Inferred: the bus is that component's; the
+/// effect rules' own category test `FUN_1467a1400` asks it the same way).
+pub(super) const GATHERING_TOOL_AWAY: u64 = 0x1_4489_2850;
+const KEEPS_TOOL_CATEGORY: &str = "AzothStaff";
+/// The ctx's entry `0xf20` (`FUN_14488c9c0`): (ctx, cost id, 1); pays the mana of the cost row
+/// (`FUN_1468029a0`, table `ManaCosts_Player`) at once (`FUN_1468a2610`). The third argument is
+/// not read.
+pub(super) const PAY_MANA: u64 = 0x1_4488_c9c0;
 /// The ctx's entry `0x12b0` (`FUN_144893f60`): (ctx, name out); the name of the open crafting
 /// station's animation tag ([`components::PlayerState::crafting_tag`]), its CRC alone; gives the
 /// name's address.
 pub(super) const CRAFTING_TAG: u64 = 0x1_4489_3f60;
+/// The ctx's entry `0x16c8` (`FUN_144893ac0`): (ctx, name out); the name of the animation tag
+/// of the gathering ([`components::PlayerState::gathering_tag`]). `FUN_1448fee10` picks it from
+/// the `GatheringComponent`: the row's `GatheringFragment` (`+0xd8`) when one player is enough
+/// or as many gather (`+0xe0`) as it needs (`+0xe4`), else its `IdleFragment` (`+0xdc`).
+pub(super) const GATHERING_TAG: u64 = 0x1_4489_3ac0;
+/// The ctx's entry `0x12a0` (`FUN_144891130`): (ctx); closes the crafting station that is open
+/// (the byte `+0x2ed` of the `CraftingComponent`, which `FUN_142e6b210` clears).
+pub(super) const LEAVE_CRAFTING: u64 = 0x1_4489_1130;
 const NAME_TABLE: i64 = 0x1_47ef_9d90;
 const NAME_TEXT_AT: i64 = 0xc;
 const NAME_TEXT_BYTES: u32 = 0xb;
@@ -170,6 +190,10 @@ pub(super) const HITS_FORGOTTEN: u64 = 0x1_4489_0ba0;
 /// them go on: the `InteractorComponent`'s entry `0x108` (`FUN_144917c90`) sets
 /// [`INTERACTOR_FREE`] to the opposite.
 pub(super) const INTERACTION_BARRED: u64 = 0x1_4489_1720;
+/// The ctx's entry `0x1268` (`FUN_144890d10`): (ctx); the local player ends its interaction: the
+/// entry `0x28` (`FUN_14490ff60`) of the `InteractorComponent`'s interface at `+0x98` (table
+/// `0x148399098`) clears it, or does nothing with none.
+pub(super) const LEAVE_INTERACTION: u64 = 0x1_4489_0d10;
 /// The ctx's entry `0xb08` (`0x1448919f0`): (ctx, on); stops the stamina's return, or lets it go
 /// on: one more or one less in the `StaminaComponent`'s count of stops (its entry `0x118`,
 /// `0x14692bf70`), the same count as the step `DisableStaminaRegen`'s.
@@ -308,7 +332,36 @@ pub(super) fn answer(
         }
         TOOL_AWAY => super::hands::tool_away(machine, arguments)
             .map(|()| tell(machine, StepAction::ToolAway)),
-        CRAFTING_TAG => crafting_tag(machine, arguments),
+        LEAVE_INTERACTION => {
+            if machine.host.buses.interaction != Interaction::None {
+                tell(machine, StepAction::LeaveInteraction);
+            }
+            Ok(Returned::integer(Value::Bits(0)))
+        }
+        GATHERING_TOOL_AWAY => {
+            let keeps = lowercase_crc32(KEEPS_TOOL_CATEGORY);
+            if machine.host.holds_effect_of(keeps) {
+                Ok(Returned::integer(Value::Bits(0)))
+            } else {
+                super::hands::tool_away(machine, arguments)
+                    .map(|()| tell(machine, StepAction::ToolAway))
+            }
+        }
+        PAY_MANA => pay_mana(machine, arguments),
+        CRAFTING_TAG => {
+            let tag = machine.host.components.state.crafting_tag;
+            give_name(machine, arguments, tag.map(lowercase_crc32))
+        }
+        GATHERING_TAG => {
+            let tag = machine.host.components.state.gathering_tag;
+            give_name(machine, arguments, tag)
+        }
+        LEAVE_CRAFTING => {
+            if machine.host.components.state.crafting_tag.is_some() {
+                tell(machine, StepAction::LeaveCrafting);
+            }
+            Ok(Returned::integer(Value::Bits(0)))
+        }
         LOAD_AMMO => load_ammo(machine, arguments),
         MANA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::ManaRegen(!on))),
         HITS_FORGOTTEN => named(machine, arguments.integers[ASKED])
@@ -526,6 +579,19 @@ fn set_stealth(
     Ok(Returned::integer(Value::Bits(0)))
 }
 
+/// Runs [`PAY_MANA`].
+fn pay_mana(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let id = machine.c_string(arguments.integers[ASKED].memory()?)?;
+    let action = StepAction::PayMana {
+        cost: lowercase_crc32(&String::from_utf8_lossy(&id)),
+        offhand: false,
+    };
+    Ok(tell(machine, action))
+}
+
 /// Runs [`MUSIC`].
 fn music(
     machine: &mut Machine<'_, PlayerHost>,
@@ -546,14 +612,14 @@ fn music(
     Ok(tell(machine, action))
 }
 
-/// Runs [`CRAFTING_TAG`].
-fn crafting_tag(
+/// Writes the name of `crc` alone where the second argument says, and gives that address.
+fn give_name(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
+    crc: Option<u32>,
 ) -> Result<Returned, MachineError> {
     let name = arguments.integers[ASKED].memory()?;
-    let tag = machine.host.components.state.crafting_tag;
-    let crc = tag.map_or(0, lowercase_crc32);
+    let crc = crc.unwrap_or_default();
     let table = Address {
         region: Region::Program,
         offset: NAME_TABLE,
@@ -572,9 +638,10 @@ pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) ->
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use super::super::buses::PlayerBuses;
     use super::super::components::local_data_tests::{call, holds};
     use super::super::layers::local_data_tests::player;
-    use super::super::player::{ALC_INTERFACE, collision_ignores};
+    use super::super::player::{ALC_INTERFACE, HeldStatusEffect, collision_ignores};
     use super::super::steps::take_steps;
     use super::*;
 
@@ -591,6 +658,114 @@ mod local_data_tests {
     const OFF_HAND: u32 = 0x37;
     const ON: Value = Value::Bits(1);
     const OFF: Value = Value::Bits(0);
+
+    /// A gathering that stops puts the tool away, but not while an azoth staff effect holds it.
+    #[test]
+    fn a_stopped_gathering_puts_the_tool_away() {
+        const CTX_TOOL_OUT: i64 = 0x16a8;
+        const CTX_GATHERING_TOOL_AWAY: i64 = 0x16b0;
+        const EFFECT: u32 = 0x5678;
+        let (mut machine, objects) = player();
+        let mut told = |entry, categories: Vec<u32>| {
+            machine.host.set_status_effects(vec![HeldStatusEffect {
+                id: EFFECT,
+                categories,
+                stacks: 1,
+            }]);
+            call(&mut machine, objects.ctx, entry, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            events.map(|event| event.action).collect::<Vec<_>>()
+        };
+        let staff = lowercase_crc32(KEEPS_TOOL_CATEGORY);
+        assert_eq!(told(CTX_TOOL_OUT, vec![]), [StepAction::ToolOut]);
+        assert_eq!(told(CTX_GATHERING_TOOL_AWAY, vec![staff]), []);
+        assert_eq!(
+            told(CTX_GATHERING_TOOL_AWAY, vec![]),
+            [StepAction::ToolAway]
+        );
+    }
+
+    /// The end of an interaction goes to the server, but not with none.
+    #[test]
+    fn the_script_ends_the_interaction() {
+        const CTX_LEAVE_INTERACTION: i64 = 0x1268;
+        let (mut machine, objects) = player();
+        for (interaction, asked) in [
+            (Interaction::None, vec![]),
+            (Interaction::Entity, vec![StepAction::LeaveInteraction]),
+        ] {
+            let buses = PlayerBuses {
+                interaction,
+                ..PlayerBuses::default()
+            };
+            machine.host.set_buses(buses).unwrap();
+            call(&mut machine, objects.ctx, CTX_LEAVE_INTERACTION, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            assert_eq!(events.map(|event| event.action).collect::<Vec<_>>(), asked);
+        }
+    }
+
+    /// The mana of a cost row goes at once to the server, by the row's id.
+    #[test]
+    fn the_script_pays_the_mana_of_a_cost_row() {
+        const CTX_PAY_MANA: i64 = 0xf20;
+        const COST: &str = "IceMagic_IcePylon";
+        let (mut machine, objects) = player();
+        let id = machine.host.text(COST).unwrap();
+        call(&mut machine, objects.ctx, CTX_PAY_MANA, &[(ASKED, id)], &[]);
+        let events = take_steps(&mut machine.host);
+        let cost = lowercase_crc32(COST);
+        let offhand = false;
+        assert_eq!(events[0].action, StepAction::PayMana { cost, offhand });
+    }
+
+    /// The end of a grapple finds a body that hangs on none.
+    #[test]
+    fn a_grapple_ends_for_a_player_on_none() {
+        const CTX_GRAPPLE_ENDS: i64 = 0x1290;
+        let (mut machine, objects) = player();
+        super::super::motion::reset(&mut machine.host, &objects, 0.0).unwrap();
+        call(&mut machine, objects.ctx, CTX_GRAPPLE_ENDS, &[], &[]);
+        assert!(take_steps(&mut machine.host).is_empty());
+    }
+
+    /// The script reads the animation tags of the crafting station and of the gathering, and
+    /// closes the station only while one is open.
+    #[test]
+    fn the_script_reads_the_work_tags_and_leaves_the_station() {
+        const CTX_LEAVE_CRAFTING: i64 = 0x12a0;
+        const CTX_CRAFTING_TAG: i64 = 0x12b0;
+        const CTX_GATHERING_TAG: i64 = 0x16c8;
+        const STATION: &str = "Smelter";
+        const GATHERS: u32 = 0x1234;
+        const NONE: u32 = 0;
+        let (mut machine, objects) = player();
+        let ctx = objects.ctx;
+        let states = [
+            (None, None, [NONE, NONE], vec![]),
+            (
+                Some(STATION),
+                Some(GATHERS),
+                [lowercase_crc32(STATION), GATHERS],
+                vec![StepAction::LeaveCrafting],
+            ),
+        ];
+        for (crafting_tag, gathering_tag, tags, asked) in states {
+            let state = &mut machine.host.components.state;
+            (state.crafting_tag, state.gathering_tag) = (crafting_tag, gathering_tag);
+            for (slot, crc) in [CTX_CRAFTING_TAG, CTX_GATHERING_TAG].into_iter().zip(tags) {
+                let name = Value::Address(machine.host.object());
+                let given = call(&mut machine, ctx, slot, &[(1, name)], &[]);
+                assert_eq!(given.integer, name);
+                let at = name.memory().unwrap().at(NAME_CRC_AT);
+                let read = machine.read(at, DWORD).unwrap();
+                assert_eq!(read, Value::Bits(u128::from(crc)), "slot {slot:#x}");
+            }
+            call(&mut machine, ctx, CTX_LEAVE_CRAFTING, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            assert_eq!(events.map(|event| event.action).collect::<Vec<_>>(), asked);
+        }
+    }
 
     /// The script bars the interactions, and lets them go on.
     #[test]
