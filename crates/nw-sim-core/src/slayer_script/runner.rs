@@ -5,6 +5,8 @@
 //! player go in ([`RunnerFacts`]); what the layers play and what the script asked of the server
 //! come out ([`RunnerStep`]).
 
+pub mod calls;
+
 use std::sync::Arc;
 
 use nw_content::gameplay_config::KeyStack;
@@ -17,8 +19,8 @@ use super::abilities;
 use super::animations::clip_step;
 use super::buses::PlayerBuses;
 use super::components::{
-    ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace, set_cooldowns,
-    set_gathering_type, set_hit, set_state, set_tables,
+    ComponentTables, GatheringWork, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace,
+    set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
 use super::layers::{Layer, layers, update};
 use super::machine::Machine;
@@ -108,8 +110,8 @@ pub struct RunnerFacts<'a> {
     /// The answer to the raycast the script asked for since the last record
     /// ([`super::steps::StepAction::AimSpell`], [`super::steps::StepAction::PlaceSpell`]).
     pub spell_place: Option<SpellPlace>,
-    /// The gathering type of the thing it gathers, `""` for none.
-    pub gathering_type: &'a str,
+    /// The work of the thing it gathers.
+    pub gathering: GatheringWork,
     /// Its cooldowns.
     pub cooldowns: PlayerCooldowns,
     /// Its abilities, modes and options.
@@ -171,7 +173,7 @@ impl PlayerRunner {
         set_gear(machine, objects, facts.gear)?;
         set_builder(&mut machine.host, objects, facts.builder)?;
         set_state(&mut machine.host, &objects.components, facts.state)?;
-        set_gathering_type(&mut machine.host, &objects.components, facts.gathering_type)?;
+        set_gathering(&mut machine.host, &objects.components, facts.gathering)?;
         if let Some(place) = facts.spell_place {
             set_spell_place(&mut machine.host, place);
         }
@@ -221,35 +223,39 @@ impl PlayerRunner {
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use std::collections::BTreeSet;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use nw_content::ContentBundle;
     use nw_content::combat::CombatSource;
+    use nw_content::gathering::Gatherables;
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_items::PlayerItems;
     use nw_content::status_effects::StatusEffectRules;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::player_builds::PlayerBuilds;
+    use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
-    use nw_messages::client_input::InputPosition;
+    use nw_messages::client_input::{Bit8, GATHER_KIND, InputPosition, InteractionRequest};
     use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
     use nw_messages::paperdoll::SlotBits;
+    use nw_messages::wire::RAW_ID_LEN;
 
     use super::super::CONTROL_FREE;
-    use super::super::buses::PlayerAbilities as AbilitiesOfPlayer;
+    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer};
     use super::super::components::{ComponentTables, Gauge, PlayerVitals};
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
-    use super::super::machine::Arguments;
     use super::super::motion::BodyStep;
     use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
     use super::super::player::{PAPERDOLL_SWAPS_BARRED, WornItem};
     use super::super::steps::StepAction;
-    use super::super::value::{Address, BYTE, QWORD, Value};
+    use super::super::value::{BYTE, DWORD, QWORD, Value};
+    use super::calls::{self, Start};
     use super::*;
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
@@ -330,6 +336,14 @@ mod local_data_tests {
         effects: Option<&'static StatusEffectRules>,
         /// What a spell it casts tells it in the next record.
         spell_says: Option<u32>,
+        /// The work of the thing it gathers from its first record.
+        gathering: Option<GatheringWork>,
+        /// The kind of the interaction it has from its first record.
+        interacts: Option<u8>,
+        /// The record in which it presses an input besides its keys, and the input's number.
+        presses: Option<(u16, u32)>,
+        /// The place its camera is locked on.
+        locked_on: Option<InputPosition>,
     }
 
     /// The effects a player of a scene holds, with the record each ends before.
@@ -403,69 +417,18 @@ mod local_data_tests {
                 },
                 hit: None,
                 start: None,
+                gathering: None,
+                interacts: None,
+                presses: None,
+                locked_on: None,
                 effects: None,
                 spell_says: None,
             }
         }
     }
 
-    /// A state or a sequence of the script, by its number.
-    #[derive(Debug, Clone, Copy)]
-    enum Start {
-        State(u32),
-        Sequence(u32),
-    }
-
-    impl Start {
-        /// Starts it on the base layer of `runner` with the functions the client's own code
-        /// starts them with: `FUN_14608c480` (instance, layer, state, again) and
-        /// `FUN_14608d770` (instance, layer, sequence, blend, first frame).
-        fn on(self, runner: &mut PlayerRunner) -> Result<(), MachineError> {
-            const START_STATE: u64 = 0x1_4608_c480;
-            const START_SEQUENCE: u64 = 0x1_4608_d770;
-            const BASE_LAYER: Value = Value::Bits(0);
-            const AGAIN: Value = Value::Bits(1);
-            /// The sequence's own blend.
-            const OWN_BLEND: f32 = -1.0;
-            const BLEND_ARGUMENT: usize = 3;
-            let instance = Value::Address(runner.objects.instance);
-            let number = |number: u32| Value::Bits(u128::from(number));
-            let (function, arguments) = match self {
-                Self::State(state) => (
-                    START_STATE,
-                    Arguments::integers(&[instance, BASE_LAYER, number(state), AGAIN]),
-                ),
-                Self::Sequence(sequence) => {
-                    let mut arguments =
-                        Arguments::integers(&[instance, BASE_LAYER, number(sequence)]);
-                    arguments.floats[BLEND_ARGUMENT] = Value::of_float(OWN_BLEND);
-                    arguments.stack = vec![Value::of_float(0.0)];
-                    (START_SEQUENCE, arguments)
-                }
-            };
-            runner.machine.run(function, &arguments).map(drop)
-        }
-    }
-
-    /// How many states and sequences the script of `template` has: the lists `+0xd0` and
-    /// `+0x180` of its template.
-    fn counts(template: &'static RunnerTemplate) -> [u32; 2] {
-        const TEMPLATE: i64 = 0x8;
-        const LISTS: [i64; 2] = [0xd0, 0x180];
-        let mut runner = template
-            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
-            .unwrap();
-        let mut at = |place: Address| {
-            let value = runner.machine.read(place, QWORD).unwrap();
-            value.address().unwrap()
-        };
-        let instance = runner.objects.instance;
-        let list = at(instance.at(TEMPLATE));
-        LISTS.map(|field| {
-            let (start, end) = (at(list.at(field)), at(list.at(field + i64::from(QWORD))));
-            u32::try_from((end.offset - start.offset) / i64::from(QWORD)).unwrap()
-        })
-    }
+    /// Each byte of the id of the thing a player of a scene gathers.
+    const GATHERED: u8 = 0x5b;
 
     /// A living player with full gauges and `gear` that holds each of `keys` for its records,
     /// record after record: what each record left.
@@ -500,22 +463,54 @@ mod local_data_tests {
         (1..)
             .zip(records)
             .map(|(counter, held)| {
-                let controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                let mut controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                if scene.gathering.is_some() {
+                    controls = controls.with_activity(if counter == 1 {
+                        ClientActivity::Interaction
+                    } else {
+                        ClientActivity::Gathering
+                    });
+                }
                 let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
-                let record =
+                let mut record =
                     InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
+                if let Some(kind) = scene.interacts {
+                    let request = InteractionRequest {
+                        target: [GATHERED; RAW_ID_LEN],
+                        target_entity: u64::from(GATHERED),
+                        interaction: u64::from(GATHERED),
+                        kind,
+                        gatherable: None,
+                    };
+                    record.bit_8 = Some(Bit8::of_interaction(request, &[]).unwrap());
+                }
+                if let Some((_, input)) = scene.presses.filter(|(from, _)| *from == counter) {
+                    record.slots.set_input(input);
+                }
+                if let Some(target) = scene.locked_on {
+                    record.bit_0 = record.bit_0.map(|flags| flags | CAMERA_LOCKED);
+                    record.row_3_position = Some(target);
+                }
                 before = controls;
                 let facts = RunnerFacts {
                     control: CONTROL_FREE,
-                    body,
+                    body: PlayerBody {
+                        state_number: counter,
+                        ..body
+                    },
                     gear: &gear,
                     state: scene.state,
                     spell_place: asks_for_ray.then_some(SpellPlace::Passed),
-                    gathering_type: "",
+                    gathering: scene.gathering.unwrap_or_default(),
                     cooldowns: PlayerCooldowns::default(),
                     buses: PlayerBuses {
                         abilities: scene.abilities.clone(),
                         ownership_messages: std::mem::take(&mut messages),
+                        interaction: if scene.interacts.is_some() {
+                            Interaction::Entity
+                        } else {
+                            Interaction::None
+                        },
                         ..PlayerBuses::default()
                     },
                     status_effects: effects.at(counter),
@@ -568,6 +563,19 @@ mod local_data_tests {
         played
     }
 
+    /// The base layer's sequence at each of its starts, as the server sends them.
+    fn starts(records: &[Record]) -> Vec<u32> {
+        let layers: Vec<Layer> = records.iter().map(|record| record.step.layers[0]).collect();
+        let first = layers.first().and_then(|layer| layer.sequence);
+        let again = layers
+            .windows(2)
+            .filter(|pair| pair[1].starts_after(&pair[0]));
+        first
+            .into_iter()
+            .chain(again.filter_map(|pair| pair[1].sequence))
+            .collect()
+    }
+
     /// The base layer's sequences, each once in the order they came.
     fn base(records: &[Record]) -> Vec<u32> {
         sequences(records, 0)
@@ -613,6 +621,142 @@ mod local_data_tests {
     const SPRINT_START: u32 = 2793;
     /// The records before a key goes down.
     const REST: (u16, &[ClientKey]) = (5, &[]);
+
+    /// The record flag of a camera that is locked on a target (the ctx's entry `0x1150`,
+    /// `FUN_144896610`), whose place row 3 of the record then has.
+    const CAMERA_LOCKED: u64 = 1 << 8;
+
+    /// A player with a locked camera plays on, also once the target is behind it for longer than
+    /// the lock keeps one (`FUN_1424889f0`: past 90 degrees for 1 s).
+    #[test]
+    fn a_player_with_a_locked_camera_plays_on() {
+        const TARGETS_M: [[f32; 2]; 2] = [[0.0, 5.0], [0.0, -5.0]];
+        const RECORDS: u16 = 60;
+        for [x, y] in TARGETS_M {
+            let scene = Scene {
+                locked_on: InputPosition::from_metres(x, y, 0.0),
+                ..Scene::default()
+            };
+            assert!(scene.locked_on.is_some());
+            let keys: [(u16, &[ClientKey]); 2] = [
+                (RECORDS, &[ClientKey::Forward]),
+                (RECORDS, &[ClientKey::Attack]),
+            ];
+            play_scene(template(), &scene, &keys).unwrap();
+        }
+    }
+
+    /// Each gatherable of the game plays the sequence of `Gather` that has the tag of its action,
+    /// with the tool of its type in the gather hand, and one with no such sequence plays the bare
+    /// one (`FUN_1423f19f0`).
+    #[test]
+    fn each_gather_plays_the_animation_of_its_action() {
+        const RECORDS: u16 = 90;
+        const GATHER_HAND: u32 = 9;
+        const TOOL: &str = "EquippableTool";
+        const BY_HAND: &str = "None";
+        const BARE: u32 = 3832;
+        /// The animations that ask for the tool's class in the hand (`FUN_1423f19f0`).
+        const WITH_A_TOOL: [(&str, u32); 6] = [
+            ("Mining", 2161),
+            ("Mining_Gleamite", 2886),
+            ("Chopping", 3825),
+            ("Chopping_Vertical", 3824),
+            ("Cutting", 3812),
+            ("Dressing", 3811),
+        ];
+        /// What such an action plays with no tool, where it is not [`BARE`].
+        const NO_TOOL: [(&str, u32); 1] = [("Chopping_Vertical", 3829)];
+        const WITH_ANY: [(&str, u32); 8] = [
+            ("AzothStaff_Low", 3636),
+            ("AzothStaff_High", 1732),
+            ("AzothStaffCreate", 3285),
+            ("Handcrafting", 3810),
+            ("Welling", 3103),
+            ("Etching", 1021),
+            ("Kicking", 3807),
+            ("MSQTheRitual", 3107),
+        ];
+        let bundle = ContentBundle::load(&repo_layout()).unwrap();
+        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
+        let gatherables = Gatherables::from_tables(&bundle.tables);
+        let works: BTreeSet<(&str, u32, u8)> = gatherables
+            .iter()
+            .map(|row| {
+                let kind = row.gathering_type.as_deref().unwrap_or_default();
+                let restriction = gatherables.restriction(row);
+                (row.action_tag(), lowercase_crc32(kind), restriction)
+            })
+            .collect();
+        let mut wrong = Vec::new();
+        for (action_tag, kind, restriction) in works {
+            let tool = items.iter().map(|(_, item)| item).find(|item| {
+                kind != lowercase_crc32(BY_HAND)
+                    && item.gathers.contains(&kind)
+                    && item.classes.iter().any(|class| class == TOOL)
+            });
+            let in_hand = SlotBits::of(tool.map(|_| GATHER_HAND));
+            let gear = PlayerGear {
+                active: in_hand,
+                attached: in_hand,
+                worn: tool
+                    .map(|tool| WornItem {
+                        slot: GATHER_HAND,
+                        classes: tool.classes.clone(),
+                        facts: ItemFacts {
+                            weapon: tool.weapon,
+                            equippable: true,
+                            tags: tool.tags.clone(),
+                            gathers: tool.gathers.clone(),
+                            ..ItemFacts::default()
+                        },
+                        loaded_ammo: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PlayerGear::default()
+            };
+            let scene = Scene {
+                gear,
+                gathering: Some(GatheringWork {
+                    action_tag,
+                    kind,
+                    restriction,
+                }),
+                interacts: Some(GATHER_KIND),
+                state: PlayerState {
+                    gathering_item_valid: true,
+                    ..Scene::default().state
+                },
+                ..Scene::default()
+            };
+            let played: Result<Vec<u32>, String> =
+                play_scene(template(), &scene, &[(RECORDS, &[])]).map(|records| {
+                    starts(&records)
+                        .iter()
+                        .map(|sequence| sequence + 1)
+                        .collect()
+                });
+            let sequence_of = |actions: &[(&str, u32)]| {
+                actions
+                    .iter()
+                    .find(|(tag, _)| *tag == action_tag)
+                    .map(|(_, sequence)| *sequence)
+            };
+            let by_tool = sequence_of(&WITH_A_TOOL);
+            let retail = match tool {
+                Some(_) => by_tool,
+                None if by_tool.is_some() => sequence_of(&NO_TOOL),
+                None => None,
+            }
+            .or_else(|| sequence_of(&WITH_ANY))
+            .unwrap_or(BARE);
+            if played != Ok(vec![retail]) {
+                wrong.push((action_tag, kind, restriction, retail, played));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// A held move key runs the player up to the retail sprint speed, and the stop after it
     /// brakes to a stand.
@@ -869,7 +1013,7 @@ mod local_data_tests {
                     ..Scene::default().state
                 },
                 spell_place: None,
-                gathering_type: "",
+                gathering: GatheringWork::default(),
                 cooldowns: PlayerCooldowns::default(),
                 buses: PlayerBuses::default(),
                 status_effects: Vec::new(),
@@ -896,11 +1040,10 @@ mod local_data_tests {
             (20, &[]),
         ];
         let template = template();
-        let [states, sequences] = counts(template);
-        let starts: Vec<Start> = (0..states)
-            .map(Start::State)
-            .chain((0..sequences).map(Start::Sequence))
-            .collect();
+        let mut player = template
+            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
+            .unwrap();
+        let starts = Start::all(&mut player).unwrap();
         let wrong = errors_of(&starts, |start| {
             let scene = Scene {
                 gear: gear(MAIN_HAND_1),
@@ -920,6 +1063,128 @@ mod local_data_tests {
             starts.len(),
             wrong.join("\n")
         );
+    }
+
+    /// The server has an answer to every call the table says the script can make.
+    #[test]
+    fn the_server_answers_every_call_of_the_script() {
+        let calls = &script().host_calls;
+        assert!(!calls.is_empty());
+        calls::check(template(), calls).unwrap();
+    }
+
+    /// The inputs the script asks for by name in the object of its template
+    /// (`FUN_14238ae70`, in its first step): the place of each name, whose number stands before it.
+    const INPUT_NAMES: [std::ops::RangeInclusive<i64>; 2] =
+        [0x2_4e38..=0x2_4e38, 0x2_4e58..=0x2_6458];
+    const INPUT_NAME_BYTES: usize = 0x20;
+    const FIRST_INPUT_NUMBER: i64 = 0x2_4e34;
+    const NUMBER_BEFORE_NAME: i64 = 0x8;
+
+    /// The numbers of the inputs the script asks for.
+    fn script_inputs(runner: &mut PlayerRunner) -> Vec<(u32, u32)> {
+        const TEMPLATE: i64 = 0x8;
+        const CRC: i64 = 0x8;
+        let instance = runner.objects.instance;
+        let template = runner.machine.read(instance.at(TEMPLATE), QWORD).unwrap();
+        let template = template.address().unwrap();
+        let mut at = |place: i64| {
+            let value = runner.machine.read(template.at(place), DWORD).unwrap();
+            u32::try_from(value.bits().unwrap()).unwrap()
+        };
+        let [first, rest] = INPUT_NAMES;
+        let first = first.map(|name| (name, FIRST_INPUT_NUMBER));
+        let rest = rest
+            .step_by(INPUT_NAME_BYTES)
+            .map(|name| (name, name - NUMBER_BEFORE_NAME));
+        first
+            .chain(rest)
+            .map(|(name, number)| (at(name + CRC), at(number)))
+            .collect()
+    }
+
+    /// Every input the script asks for is one of the client's, and each plays with no error. The
+    /// inventory's key opens the inventory in its own record: layer 1 of the client went from
+    /// state 38 to 34 in the record that held it (the owner's client trace of 2026-12-22, record
+    /// 3558).
+    #[test]
+    fn every_input_of_the_script_is_the_client_s() {
+        const PRESSED: u16 = 5;
+        const AFTER: u16 = 20;
+        const SCREEN_LAYER: usize = 1;
+        const INVENTORY_STATE: u32 = 34;
+        const INVENTORY: &str = "toggleInventoryWindow";
+        let names = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let gear = PlayerGear::default();
+        let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+        runner
+            .step(&calls::record(false), FRAME_S, calls::facts(&gear, false))
+            .unwrap();
+        let mut wrong = Vec::new();
+        for (name, number) in script_inputs(&mut runner) {
+            let Some(input) = names.get(number as usize) else {
+                wrong.push(format!("no input has the name {name:#010x}"));
+                continue;
+            };
+            let scene = Scene {
+                presses: Some((PRESSED, number)),
+                ..Scene::default()
+            };
+            let records = match play_scene(template(), &scene, &[(PRESSED + AFTER, &[])]) {
+                Ok(records) => records,
+                Err(error) => {
+                    wrong.push(format!("{input}: {error}"));
+                    continue;
+                }
+            };
+            let layers = 0..records[0].step.layers.len();
+            let changed: Vec<String> = layers
+                .map(|layer| (layer, sequences(&records, layer)))
+                .filter(|(_, played)| played.len() > 1)
+                .map(|(layer, played)| format!("layer {layer} {played:?}"))
+                .collect();
+            println!("{number} {input}: {}", changed.join("; "));
+            let pressed = &records[usize::from(PRESSED) - 1].step;
+            if input == INVENTORY && pressed.layers[SCREEN_LAYER].state != Some(INVENTORY_STATE) {
+                wrong.push(format!("{input}: {:?}", pressed.layers[SCREEN_LAYER]));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The script plays with every kind of interaction, the values of `InteractionUIActions`
+    /// (registered by `FUN_1435eaa20`).
+    #[test]
+    fn every_interaction_kind_plays() {
+        const KINDS: std::ops::RangeInclusive<u8> = 1..=87;
+        const RECORDS: u16 = 60;
+        let mut wrong = Vec::new();
+        for kind in KINDS {
+            let scene = Scene {
+                interacts: Some(kind),
+                ..Scene::default()
+            };
+            match play_scene(template(), &scene, &[(RECORDS, &[])]) {
+                Err(error) => wrong.push(format!("{kind}: {error}")),
+                Ok(records) => println!("{kind}: {:?}", sequences(&records, 0)),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whether an ability sent `step` to the world: a hit, a shot, a spell, an effect or a move.
+    fn reaches_the_world(step: &RunnerStep) -> bool {
+        !step.status_effects.is_empty()
+            || step.events.iter().any(|event| {
+                matches!(
+                    event.action,
+                    StepAction::Hit { .. }
+                        | StepAction::Shoot(_)
+                        | StepAction::Cast { .. }
+                        | StepAction::Spawn(_)
+                        | StepAction::Homing(_)
+                )
+            })
     }
 
     /// A name, and the keys held one after another with their count of records.
@@ -1143,7 +1408,15 @@ mod local_data_tests {
                 .iter()
                 .map(|node| lowercase_crc32(&node.id))
                 .collect();
-            for node in weapon.nodes.iter().filter(|node| node.active) {
+            let active = weapon.nodes.iter().filter(|node| node.active);
+            let with_upgrades = active.flat_map(|node| {
+                let alone = vec![lowercase_crc32(&node.id)];
+                [
+                    (node, "all upgrades", learned.clone()),
+                    (node, "no upgrade", alone),
+                ]
+            });
+            for (node, upgrades, learned) in with_upgrades {
                 let mut mapped = [None; MAX_MAPPED_SLOTS];
                 mapped[0] = Some(lowercase_crc32(&node.id));
                 let scene = Scene {
@@ -1156,12 +1429,12 @@ mod local_data_tests {
                     spell_says: (node.id == PYLON).then(|| lowercase_crc32(PYLON_STANDS)),
                     ..scene.clone()
                 };
-                let mut starts = false;
+                let (mut starts, mut reaches) = (false, false);
                 let mut played = Vec::new();
                 for (name, keys) in &casts {
                     match play_scene(template, &scene, keys) {
                         Err(error) => {
-                            wrong.push(format!("{} {name}: {error}", node.id));
+                            wrong.push(format!("{} {upgrades} {name}: {error}", node.id));
                         }
                         Ok(records) => {
                             starts |= asked(&records, |action| match action {
@@ -1169,12 +1442,16 @@ mod local_data_tests {
                                 _ => None,
                             })
                             .contains(&lowercase_crc32(&node.id));
+                            reaches |= records.iter().any(|record| reaches_the_world(&record.step));
                             played.push(base(&records));
                         }
                     }
                 }
                 if !starts {
-                    wrong.push(format!("{} does not start, plays {played:?}", node.id));
+                    let id = &node.id;
+                    wrong.push(format!("{id} {upgrades} does not start, plays {played:?}"));
+                } else if !reaches {
+                    wrong.push(format!("{} {upgrades} sends nothing", node.id));
                 }
             }
             wrong

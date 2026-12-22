@@ -498,6 +498,8 @@ pub enum StepAction {
     },
     /// The heart rune's charge changes by this.
     AddCharge(f32),
+    /// The heart rune's charge gains this, as from a hit.
+    GainCharge(f32),
     /// The heart rune's charge changes over time by this share of its most (Inferred: the client
     /// keeps the amount, clears a count beside it and starts a timer).
     ChargeOverTime(f32),
@@ -507,6 +509,13 @@ pub enum StepAction {
         points: f32,
         /// The time they clear after starts again (Inferred).
         restarts: bool,
+    },
+    /// The mount's stamina changes by this, and comes back after the delay.
+    MountStamina {
+        /// The change.
+        change: f32,
+        /// The seconds.
+        delay_s: f32,
     },
     /// The loadout window opens (true) or closes.
     ShowLoadout(bool),

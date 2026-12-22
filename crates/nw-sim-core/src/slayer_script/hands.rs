@@ -285,9 +285,8 @@ fn set_active(
 /// server's.
 pub(super) fn tool_out(
     machine: &mut Machine<'_, PlayerHost>,
-    arguments: &Arguments,
+    paperdoll: Address,
 ) -> Result<(), MachineError> {
-    let paperdoll = paperdoll_of(machine, arguments)?;
     if is_set(machine.read(paperdoll.at(TOOL_IS_OUT), BYTE)?)? {
         return Ok(());
     }
@@ -332,7 +331,7 @@ pub(super) fn tool_away(
 }
 
 /// The paperdoll of the ctx a call names.
-fn paperdoll_of(
+pub(super) fn paperdoll_of(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<Address, MachineError> {

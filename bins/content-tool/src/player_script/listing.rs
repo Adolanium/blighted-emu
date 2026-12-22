@@ -446,6 +446,7 @@ mod tests {
             paperdoll_slots: Vec::new(),
             animations: Vec::new(),
             step_classes: Vec::new(),
+            host_calls: Vec::new(),
             functions: vec![Function {
                 address: 0x10,
                 nodes: vec![

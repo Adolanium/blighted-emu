@@ -219,6 +219,7 @@ mod tests {
     /// The host object the test gives as the ctx.
     const CTX: ObjectId = 1;
 
+    #[derive(Clone)]
     struct Refuses;
 
     impl Host for Refuses {

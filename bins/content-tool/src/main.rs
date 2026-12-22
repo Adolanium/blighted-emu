@@ -54,7 +54,9 @@ use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
-use content_tool::player_script::{PlayerScriptReport, build_player_script, write_listing};
+use content_tool::player_script::{
+    PlayerScriptReport, build_player_script, host_calls, write_listing,
+};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -94,10 +96,12 @@ use nw_content::layout::{
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::write_stances;
 use nw_content::player_script::PlayerScript;
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
+use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_world::WorldFile;
 use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
@@ -800,7 +804,10 @@ fn run_step(
         }
         Step::PlayerScript => {
             let out = layout.file(PLAYER_SCRIPT);
-            let (table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let (mut table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let inputs = PlayerAbilities::load(layout)?.inputs;
+            let tables = ComponentTables::from_tables(&ContentBundle::load(layout)?.tables);
+            table.host_calls = host_calls(&table, inputs, tables)?;
             table.write(layout.client_build(), &out)?;
             print_player_script(&report, &out);
             vec![FileRef::build(PLAYER_SCRIPT)]

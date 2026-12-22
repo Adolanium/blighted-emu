@@ -39,6 +39,9 @@
 //! give where it matters: in a branch, an address or a callee, also through a direct call
 //! ([`needs`]). A function only the build reaches that does so is left out of the table
 //! ([`PlayerScriptReport::left_out`]): the machine refuses a call to it.
+//!
+//! Then the server's machine runs the script through ([`host_calls`]): a table with a call the
+//! server does not answer is not written.
 
 mod animations;
 mod data;
@@ -53,12 +56,19 @@ mod values;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use nw_content::gameplay_config::KeyStack;
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript, StepClass};
+use nw_content::player_script::{
+    Function, HostCall, Node, NodeId, Operation, PlayerScript, StepClass,
+};
+use nw_sim_core::slayer_script::components::ComponentTables;
+use nw_sim_core::slayer_script::runner::RunnerTemplate;
+use nw_sim_core::slayer_script::runner::calls::{CallsError, calls_of};
 use nw_sim_core::slayer_script::steps::is_host_step;
-use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
+use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library, MachineError};
 
 use crate::slayer_recipes::{
     GAME_PROGRAM, ProgramImage, SlayerRecipesError, member_code, placed_objects, script_constructor,
@@ -111,7 +121,7 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// `FUN_144843d30`: the body's velocity, with a limit, and a direction at `+0x1508`), its clear
 /// (0x670, `FUN_144836fa0`), the stop (0x348, `FUN_144836ff0`: the clear, then the body's
 /// moves, `FUN_142a24260`), whether a server state with a new reset count came (0x798,
-/// `FUN_14483fd30`), the client facet's flag `+0x1d75` (0xd0, `0x1448348e0`), the collision
+/// `FUN_14483fd30`), the added move (0x328, `0x144834870`), the collision
 /// ignore counts (0x320, `FUN_14484a120`; the server answers the count of one kind it calls,
 /// 0x310), whether the transition steps are barred and its setter (0x538, 0x540), and 0x1d8,
 /// 0x210, 0x3f8 and 0x400. The entries of the body motion: the asked velocity (0x330 to 0x340), the
@@ -122,7 +132,7 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// roots, so that the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
 const ALC_INTERFACE_ENTRIES: [u64; 49] = [
-    0x538, 0x540, 0x50, 0x70, 0x90, 0xD0, 0x190, 0x1D8, 0x210, 0x320, 0x330, 0x338, 0x340, 0x348,
+    0x538, 0x540, 0x50, 0x70, 0x90, 0x190, 0x1D8, 0x210, 0x320, 0x328, 0x330, 0x338, 0x340, 0x348,
     0x350, 0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x448, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0,
     0x5D0, 0x5F8, 0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658,
     0x660, 0x668, 0x670, 0x680, 0x6F0, 0x798, 0x828, 0x8A0, 0x8F0,
@@ -131,26 +141,30 @@ const ALC_INTERFACE_ENTRIES: [u64; 49] = [
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
 /// call: the number of an input's name CRC (0x20, through the ALC's entry 0x828), whether an
 /// input was pressed in the last records (0x30), the records an input has been held for (0x60),
-/// the records since an input was pressed (0x70), the clear of an input's rings (0x98,
+/// the records since an input was pressed (0x70), whether an input is pressed in the record
+/// (0xb0, `FUN_146502980`), the test of an input that is let go or was in one of the records
+/// back (0x38, `FUN_146502b30`), the clear of an input's rings (0x98,
 /// `FUN_1464f2020`), the setter that holds an input back until it is
 /// let go (0xa8), and the record index those take (0x108). They
 /// are build roots, so that the machine runs them as client code on the history the server
 /// keeps.
 const INPUT_HISTORY_TABLE: u64 = 0x1_4850_D240;
-const INPUT_HISTORY_ENTRIES: [u64; 7] = [0x20, 0x30, 0x60, 0x70, 0x98, 0xA8, 0x108];
+const INPUT_HISTORY_ENTRIES: [u64; 9] = [0x20, 0x30, 0x38, 0x60, 0x70, 0x98, 0xA8, 0xB0, 0x108];
 /// The tables of the parts of the script's data (`PlayerState`, which the template's entry
 /// [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7) that the script's functions call:
 /// the bit sets of the tags at its `+0xa8` and of the sequence markers at its `+0xc8`, the list
 /// of the inputs that wait for a release at its `+0xf8` (the ctx's entry `0x790` walks it), and the
 /// part at its `+0x100` (its entry 0x48, `FUN_142399cb0`, keeps 16 bytes at the part's
-/// `+0xd0`), and the part the move to an interaction uses (the ctx's entry `0x1280`,
-/// `FUN_14489bc00`). Their entries are build roots.
-const DATA_PART_TABLES: [u64; 5] = [
+/// `+0xd0`), the part the move to an interaction uses (the ctx's entry `0x1280`,
+/// `FUN_14489bc00`), and the members that give one field each (`0x14214f870`, `0x1421742b0`).
+/// Their entries are build roots.
+const DATA_PART_TABLES: [u64; 6] = [
     0x1_4805_9B08,
     0x1_4805_9B88,
     0x1_4805_9BE0,
     0x1_4805_9C18,
     0x1_4805_9C88,
+    0x1_4805_9DD0,
 ];
 /// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
@@ -159,13 +173,14 @@ const DATA_PART_TABLES: [u64; 5] = [
 /// (0xb8), the ground distance (0xc0), the ground normal (0xc8), whether the ground is a
 /// character (0xd8), on the ground (0xe0), three bits of the extra network data (0x1c8, 0x1d8, 0x1e8),
 /// the state's time (0x240), the rotation and its turn
-/// (0x28, 0x48), the added and the asked velocity (0x70, 0x98, 0xa0), and the setters of three bits of the extra network data the ALC's
+/// (0x28, 0x48) and its setter (0x40), the added move (0x68), the added and the asked velocity
+/// (0x70, 0x98, 0xa0), the clear of the last velocity (0xb0, `0x142a24240`), and the setters of three bits of the extra network data the ALC's
 /// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
 /// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 23] = [
-    0x18, 0x8, 0x20, 0x28, 0x30, 0x38, 0x48, 0x70, 0x98, 0xA0, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0,
-    0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x240,
+const BODY_STATE_ENTRIES: [u64; 26] = [
+    0x18, 0x8, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x68, 0x70, 0x98, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0,
+    0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,
@@ -213,9 +228,11 @@ const OBJECT_ENTRIES: [(u64, &[u64]); 7] = [
 /// (`FUN_1431b65e0`: it frees its nodes), the end of a list of vectors (`FUN_144885870`), the
 /// room of a vector (`FUN_145a747c0`) and the insert into the ordered tree that keeps the timed
 /// steps of a sequence (`FUN_14087da20`), the fill of a vector (`FUN_140f21a30`), the insert
-/// into a list (`FUN_1412d07f0`), the growth of a hash table (`FUN_1437fcf40`) and the ALC's interface of a ctx (`0x144892d80`). They are build roots, so that the machine runs them
+/// into a list (`FUN_1412d07f0`), the growth of a hash table (`FUN_1437fcf40`), the ALC's interface of a ctx (`0x144892d80`) and
+/// the next node of an ordered tree (`FUN_1408843b0`). They are build roots, so that the machine runs them
 /// as client code.
-const RUNTIME_CONTAINER_CODE: [u64; 11] = [
+const RUNTIME_CONTAINER_CODE: [u64; 12] = [
+    0x1_4088_43B0,
     0x1_437F_CF40,
     0x1_40AD_45F0,
     0x1_40D7_E310,
@@ -228,10 +245,9 @@ const RUNTIME_CONTAINER_CODE: [u64; 11] = [
     0x1_412D_07F0,
     0x1_4489_2D80,
 ];
-/// Three readers of the script's records that only the records' own tables name: the address of
-/// a field at `+0x15c` (`0x14214f870`), whether the float at `+0x158` is set (`0x1421742b0`),
-/// and the address of a field at `+0x14c` (`0x142150f30`). They are build roots.
-const RECORD_READERS: [u64; 3] = [0x1_4214_F870, 0x1_4217_42B0, 0x1_4215_0F30];
+/// The reader of the script's records that only the records' own tables name: the address of the
+/// field at `+0x14c` (`0x142150f30`). It is a build root.
+const RECORD_READER: u64 = 0x1_4215_0F30;
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -304,6 +320,12 @@ pub enum PlayerScriptError {
     /// Functions use values the reader cannot give.
     #[error("{} functions with an unread use:\n{}", .0.len(), .0.join("\n"))]
     Unread(Vec<String>),
+    /// The template of the script cannot be built.
+    #[error("player script template: {0}")]
+    Template(MachineError),
+    /// The script makes a call of the server it does not answer.
+    #[error(transparent)]
+    Calls(#[from] CallsError),
     /// The table cannot be written.
     #[error(transparent)]
     Table(#[from] nw_content::player_script::PlayerScriptError),
@@ -335,6 +357,32 @@ pub struct PlayerScriptReport {
     pub data_bytes: usize,
     /// The player's animations the functions name.
     pub animations: usize,
+}
+
+/// Every call the script of `table` can make of the server ([`PlayerScript::host_calls`]), for a
+/// client with the input actions `inputs` and the rows `tables`. It prints how far it is.
+///
+/// # Errors
+///
+/// Returns [`PlayerScriptError`] when the script cannot run through, or makes a call the server
+/// does not answer.
+pub fn host_calls(
+    table: &PlayerScript,
+    inputs: Vec<String>,
+    tables: ComponentTables,
+) -> Result<Vec<HostCall>, PlayerScriptError> {
+    /// A line for each state, and for one sequence of so many.
+    const SEQUENCES_PER_LINE: usize = 100;
+    // The runner keeps its script for the life of the process.
+    let script = Box::leak(Box::new(table.clone()));
+    let template = RunnerTemplate::new(script, inputs, KeyStack::default(), Arc::new(tables))
+        .map_err(PlayerScriptError::Template)?;
+    let calls = calls_of(&template, &|start, number, all| {
+        if start.starts_with("State") || number % SEQUENCES_PER_LINE == 0 {
+            println!("player-script: run through {number} of {all}: {start}");
+        }
+    })?;
+    Ok(calls)
 }
 
 /// Reads the table out of the game program and the paks of the install at `game_dir`.
@@ -483,6 +531,7 @@ pub fn build_player_script(
             paperdoll_slots: paperdoll_slots::paperdoll_slots(&source)?,
             animations,
             step_classes,
+            host_calls: Vec::new(),
             functions,
         },
         report,
@@ -747,7 +796,7 @@ fn host_answers(function: u64) -> bool {
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
 /// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
 /// the entries of the script data's parts ([`DATA_PART_TABLES`]); and the runtime's container
-/// code ([`RUNTIME_CONTAINER_CODE`]); the readers of the script's records ([`RECORD_READERS`]);
+/// code ([`RUNTIME_CONTAINER_CODE`]); the reader of the script's records ([`RECORD_READER`]);
 /// and the client functions the host runs
 /// ([`HOST_RUNS`]). What the server's host answers ([`host_answers`]) is none of them.
 fn build_roots(
@@ -787,7 +836,7 @@ fn build_roots(
     roots.extend(loaders(loads, unwind, CTX_TABLE)?);
     roots.extend(RUNTIME_CONTAINER_CODE);
     roots.extend(STEP_CLASS_CODE);
-    roots.extend(RECORD_READERS);
+    roots.insert(RECORD_READER);
     roots.extend(HOST_RUNS);
     roots.retain(|root| !host_answers(*root));
     Ok(roots)
@@ -1411,7 +1460,7 @@ mod tests {
         /// The item class names of the program (`FUN_145cb58a0`), and some with their numbers:
         /// the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
         const ITEM_CLASSES: usize = 181;
-        const NAMED: [(&str, u32); 9] = [
+        const NAMED: [(&str, u32); 11] = [
             ("invalid", 0),
             ("equippabletwohand", 8),
             ("equippablemainhand", 9),
@@ -1504,7 +1553,7 @@ mod tests {
         }
         for function in RUNTIME_CONTAINER_CODE
             .into_iter()
-            .chain(RECORD_READERS)
+            .chain([RECORD_READER])
             .chain(HOST_RUNS)
         {
             assert!(table.function(function).is_some(), "{function:#x}");

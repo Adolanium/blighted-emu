@@ -548,6 +548,7 @@ mod tests {
             sequence: Some(sequence),
             time_s: 1.0,
             run,
+            started: 1,
         };
         let (old, new) = (layer(10, 1), layer(11, 2));
         let moved = Layer {

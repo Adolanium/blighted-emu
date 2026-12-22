@@ -107,6 +107,11 @@ const CTX_EMOTES: i64 = 0xf0;
 /// the emote's own components and the network, so the server answers them.
 const EMOTE_STARTS: u64 = 0x1_448a_0550;
 const EMOTE_ENDS: u64 = 0x1_448a_0680;
+/// The ctx's entry `0x12f8` (`FUN_144891b90`): (ctx, name out, emote); the name of the emote's
+/// `FragmentName` (`FUN_1430396a0`: the row's text `+0x30`), which picks its sequence.
+const EMOTE_NAME: u64 = 0x1_4489_1b90;
+/// The emote of [`EMOTE_NAME`].
+const NAMED_EMOTE: usize = 2;
 /// The emote's argument.
 const EMOTE: usize = 1;
 
@@ -213,13 +218,14 @@ pub(super) fn connect(
     };
     let traversal = component(CACHE_TRAVERSAL)?;
     let music = component(CACHE_MUSIC)?;
+    let homing = component(components::CACHE_HOMING)?;
     let builder = component(CACHE_BUILDER)?;
     let entity = machine
         .read(builder.at(OWN_ENTITY_POINTER), QWORD)?
         .address()?;
     for field in (OWN_ENTITY..OWN_ENTITY + OWN_ENTITY_BYTES).step_by(QWORD as usize) {
         let value = machine.read(builder.at(field), QWORD)?;
-        for component in [alc, music] {
+        for component in [alc, music, homing] {
             machine.host.fill(component.at(field), QWORD, value)?;
         }
     }
@@ -276,7 +282,7 @@ fn set_emote(
 /// Whether the server answers the client function `address` of this module: the table leaves it
 /// out.
 pub(super) const fn is_host_entry(address: u64) -> bool {
-    matches!(address, EMOTE_STARTS | EMOTE_ENDS)
+    matches!(address, EMOTE_STARTS | EMOTE_ENDS | EMOTE_NAME)
 }
 
 /// The answer to a call of this module; `None` for any other function.
@@ -303,6 +309,15 @@ pub(super) fn answer(
             );
         }
         EMOTE_ENDS => return Some(play_emote(machine, arguments, None)),
+        EMOTE_NAME => {
+            return Some(
+                low_dword(arguments.integers[NAMED_EMOTE]).and_then(|emote| {
+                    let fragments = &machine.host.components.tables.emote_fragments;
+                    let fragment = fragments.get(&emote).copied();
+                    super::extras::give_name(machine, arguments, fragment)
+                }),
+            );
+        }
         _ => return None,
     };
     Some(answered)

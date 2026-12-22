@@ -13,9 +13,9 @@
 use super::MachineError;
 use super::components;
 use super::machine::{Arguments, Machine, Returned};
-use super::player::{ALC_BODY_STATE, ALC_INTERFACE, PlayerHost, PlayerObjects};
+use super::player::{PlayerHost, PlayerObjects};
 use super::steps::low_dword;
-use super::value::{Address, BYTE, DWORD, QWORD, Value};
+use super::value::{Address, BYTE, DWORD, Value};
 use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
 
 /// The body's rotation, a quaternion: the body state's entry `0x28` gives its address and
@@ -55,9 +55,6 @@ const TURN_TIME: u64 = 0x1_4484_3190;
 /// ctx out of the ALC's list at `+0x16e0`; the start of one (`FUN_1448a17d0`) calls it too, and
 /// it does nothing then. The script does not read the list.
 const PUSH_LIST: u64 = 0x1_4483_9ef0;
-/// The interface's entry `0x328` (`0x144834870`): (interface, move, label); adds a move in the
-/// world, m, to the body, by the body state's entry `0x68` ([`BODY_ADDED_MOVE`]).
-const ADD_MOVE: u64 = 0x1_4483_4870;
 /// The body state's entry `0x88`: (body, out); gives the velocity the script added so far in the
 /// record ([`BODY_ADDED`]). The air control of a jump reads it (the ctx's entry `FUN_144892f30`).
 const ADDED_NOW: u64 = 0x1_42a2_7aa0;
@@ -259,15 +256,13 @@ pub(super) fn take_motion(
 }
 
 /// The answer to a function the table leaves out: nothing for [`TURN_TIME`] and [`PUSH_LIST`],
-/// the player's size for [`CHARACTER_SIZE`], the move for [`ADD_MOVE`], the added velocity
-/// for [`ADDED_NOW`]; `None` for any other function.
+/// the player's size for [`CHARACTER_SIZE`], the added velocity for [`ADDED_NOW`]; `None` for any other function.
 pub(super) fn answer(
     machine: &mut Machine<'_, PlayerHost>,
     function: u64,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
     match function {
-        ADD_MOVE => Some(add_move(machine, arguments)),
         ADDED_NOW => Some(added_now(machine, arguments)),
         TURN_TIME | PUSH_LIST => Some(Ok(Returned::integer(Value::Bits(0)))),
         CHARACTER_SIZE => Some(Ok(components::float(PLAYER_SIZE))),
@@ -303,25 +298,6 @@ fn fill_floats(host: &mut PlayerHost, at: Address, values: [f32; 4]) -> Result<(
         host.fill(at.at(number * FLOAT_BYTES), DWORD, Value::of_float(value))?;
     }
     Ok(())
-}
-
-/// Adds the move the call gives to the body's ([`ADD_MOVE`]).
-fn add_move(
-    machine: &mut Machine<'_, PlayerHost>,
-    arguments: &Arguments,
-) -> Result<Returned, MachineError> {
-    let alc = arguments.integers[0].address()?.at(-ALC_INTERFACE);
-    let body = machine.read(alc.at(ALC_BODY_STATE), QWORD)?.address()?;
-    let moved = read_floats(machine, arguments.integers[1].address()?)?;
-    let mut sum = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
-    for (sum, part) in sum.iter_mut().zip(moved) {
-        *sum += part;
-    }
-    fill_floats(&mut machine.host, body.at(BODY_ADDED_MOVE), sum)?;
-    machine
-        .host
-        .fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(1))?;
-    Ok(Returned::integer(Value::Bits(0)))
 }
 
 /// Writes the added velocity where the call asks for it ([`ADDED_NOW`]).

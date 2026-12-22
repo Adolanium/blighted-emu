@@ -9,10 +9,10 @@
 //! **Observed** (build 25810808, C text of the named functions) unless an item says otherwise.
 
 use super::MachineError;
-use super::components::SpellPlace;
+use super::components::{SpellPlace, flag};
 use super::extras::{named, tell, truth_of};
 use super::machine::{Arguments, Machine, Returned};
-use super::player::PlayerHost;
+use super::player::{PlayerHost, input_record, own_place, vector};
 use super::steps::StepAction;
 use super::value::Value;
 
@@ -42,6 +42,17 @@ pub(super) const PLACE: u64 = 0x1_4488_ea20;
 /// spell now and pays its whole mana cost, the same call of the `MagicComponent` (its slot
 /// `0x108`) as the step `CastSpell`.
 pub(super) const CAST: u64 = 0x1_4488_c690;
+
+/// The ctx's entry `0x1450` (`FUN_1448968c0`): (ctx, spell); whether the target the camera is
+/// locked on is within the spell's `CastDistance` (row `+0x34`). The distance runs from the
+/// camera or, as here with none, from [`EYES_M`] over the feet (`FUN_142c8f870`).
+pub(super) const LOCKED_IN_REACH: u64 = 0x1_4489_68c0;
+/// The record's place and id of the locked target, no id for none (`FUN_1407f7f20`).
+const RECORD_LOCKED_PLACE: i64 = 0x3c0;
+const RECORD_LOCKED_ID: i64 = 0x3d0;
+const LOCKED_ID_BYTES: u32 = 0x10;
+/// The place of the eyes over the feet (`DAT_148133f30`).
+const EYES_M: f32 = 1.8;
 
 /// The spell argument, a name object, and the durability flag.
 const SPELL: usize = 1;
@@ -78,6 +89,7 @@ pub(super) fn answer(
             Ok(tell(machine, StepAction::AimEnds))
         }
         CAST => cast(machine, arguments),
+        LOCKED_IN_REACH => locked_in_reach(machine, arguments).map(flag),
         _ => return None,
     })
 }
@@ -90,6 +102,30 @@ fn ask_for_ray(
     let spell = named(machine, arguments.integers[SPELL])?;
     machine.host.components.spell_place = SpellPlace::Pending;
     Ok(tell(machine, action(spell)))
+}
+
+fn locked_in_reach(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<bool, MachineError> {
+    let spell = named(machine, arguments.integers[SPELL])?;
+    let record = input_record(machine, arguments)?;
+    let locked = machine.read(record.at(RECORD_LOCKED_ID), LOCKED_ID_BYTES)?;
+    if locked.bits()? == 0 {
+        return Ok(false);
+    }
+    let distances = &machine.host.components.tables.cast_distances_m;
+    let Some(reach_m) = distances.get(&spell).copied() else {
+        return Ok(false);
+    };
+    let [x, y, z] = own_place(machine, arguments)?;
+    let target = vector(machine, record.at(RECORD_LOCKED_PLACE))?;
+    let square: f32 = [x, y, z + EYES_M]
+        .iter()
+        .zip(target)
+        .map(|(own, target)| (own - target).powi(2))
+        .sum();
+    Ok(square <= reach_m * reach_m)
 }
 
 fn cast(
