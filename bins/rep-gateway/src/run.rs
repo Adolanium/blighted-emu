@@ -10,6 +10,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use nw_bus::{Bus, BusError};
 use nw_common::logging::{LoggingError, init_logging};
 use nw_dtls::{COOKIE_SECRET_LEN, DtlsError, DtlsServerConfig, self_signed_identity};
+use nw_login::region_ping::serve_region_ping;
 use nw_login::secrets::{SIGNING_KEY_ENV, SecretError, SigningKey};
 use nw_login::store::StoreError;
 use nw_login::valkey::Valkey;
@@ -62,6 +63,9 @@ pub enum RunError {
     /// The UDP socket failed.
     #[error("UDP socket failed")]
     Socket(#[source] std::io::Error),
+    /// The ping listener could not start.
+    #[error("ping listener failed")]
+    Ping(#[source] std::io::Error),
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
@@ -123,6 +127,17 @@ async fn serve_async(config: GatewayConfig, key: SigningKey) -> Result<(), RunEr
         .and_then(PrometheusBuilder::install)
         .map_err(|error| RunError::Metrics(error.to_string()))?;
     tracing::info!(address = %config.metrics_listen, "serving metrics");
+    if let Some(address) = config.ping_listen {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(RunError::Ping)?;
+        tokio::spawn(async move {
+            if let Err(error) = serve_region_ping(listener).await {
+                tracing::error!(%error, "ping listener stopped");
+            }
+        });
+        tracing::info!(%address, "serving the ping");
+    }
     let sockets = bind_workers(config.udp_listen, config.workers, config.udp_buffer_bytes)
         .map_err(RunError::Socket)?;
     tracing::info!(

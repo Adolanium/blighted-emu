@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nw_bus::{BusId, CellTable};
+use nw_bus::{BusId, CellTable, LayerPing};
 use nw_login::queue::EntryRecord;
 use uuid::Uuid;
 
@@ -57,6 +57,8 @@ struct Route {
     sequence: u64,
     account: Uuid,
     character: Uuid,
+    /// The measured times to the layers: a player of a lost layer goes to the next closest one.
+    pings: Vec<LayerPing>,
     entity: u64,
     bundles_sent: u64,
     resuming: bool,
@@ -74,6 +76,8 @@ pub struct Resume {
     pub account: Uuid,
     /// The character.
     pub character: Uuid,
+    /// The measured times to the layers.
+    pub pings: Vec<LayerPing>,
     /// The entity number it keeps.
     pub entity: u64,
     /// The handoff sequence it continues from.
@@ -90,11 +94,13 @@ pub struct Routes {
 }
 
 impl Routes {
-    /// The director put the character of `record` on `sim` with `entity`.
+    /// The director put the character of `record`, with the measured times `pings` to the layers,
+    /// on `sim` with `entity`.
     pub fn joined(
         &mut self,
         connection: u64,
         record: &EntryRecord,
+        pings: Vec<LayerPing>,
         sim: BusId,
         generation: u64,
         entity: u64,
@@ -107,6 +113,7 @@ impl Routes {
                 sequence: 0,
                 account: record.account_id,
                 character: record.character_id,
+                pings,
                 entity,
                 bundles_sent: 0,
                 resuming: false,
@@ -179,6 +186,7 @@ impl Routes {
                     connection: *connection,
                     account: route.account,
                     character: route.character,
+                    pings: route.pings.clone(),
                     entity: route.entity,
                     handoffs: route.sequence.saturating_add(RESUME_SEQUENCE_STEP),
                     bundles_sent: route.bundles_sent,
@@ -235,7 +243,7 @@ impl Routes {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use nw_bus::{CellTable, SimSlot};
+    use nw_bus::{LayerId, SimSlot};
 
     use super::*;
 
@@ -257,12 +265,14 @@ mod tests {
         }
     }
 
+    /// A table of the sims `slots`; the routes look at nothing else in it.
     fn table(slots: &[(&str, u64)]) -> CellTable {
         CellTable {
             version: 1,
             cell_size_m: 2048.0,
             columns: 0,
             rows: 0,
+            blocks: Vec::new(),
             sims: slots
                 .iter()
                 .map(|(name, generation)| SimSlot {
@@ -270,7 +280,8 @@ mod tests {
                     generation: *generation,
                 })
                 .collect(),
-            owners: Vec::new(),
+            layers: Vec::new(),
+            switch_wait_ms: 0,
             maintenance_left_ms: None,
         }
     }
@@ -278,7 +289,7 @@ mod tests {
     #[test]
     fn an_older_route_is_ignored() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         assert_eq!(routes.target(1), Some(&sim("sim-a")));
         assert!(routes.apply_route(1, sim("sim-b"), GENERATION, 2));
         assert!(!routes.apply_route(1, sim("sim-a"), GENERATION, 1));
@@ -291,8 +302,19 @@ mod tests {
     fn connections_of_a_missing_sim_are_resumed_once() {
         let mut routes = Routes::default();
         let first = record();
-        routes.joined(1, &first, sim("sim-a"), GENERATION, ENTITY);
-        routes.joined(2, &record(), sim("sim-b"), GENERATION, ENTITY + 1);
+        let pings = vec![LayerPing {
+            layer: LayerId::FIRST,
+            ping_ms: 20,
+        }];
+        routes.joined(1, &first, pings.clone(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(
+            2,
+            &record(),
+            Vec::new(),
+            sim("sim-b"),
+            GENERATION,
+            ENTITY + 1,
+        );
         let jobs = routes.lost(&table(&[("sim-a", GENERATION + 1), ("sim-b", GENERATION)]));
         assert_eq!(
             jobs,
@@ -300,6 +322,7 @@ mod tests {
                 connection: 1,
                 account: first.account_id,
                 character: first.character_id,
+                pings,
                 entity: ENTITY,
                 handoffs: RESUME_SEQUENCE_STEP,
                 bundles_sent: 0,
@@ -312,7 +335,7 @@ mod tests {
     #[test]
     fn reliable_inputs_during_a_resume_wait_and_a_late_route_of_the_lost_sim_loses() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         routes.apply_route(1, sim("sim-a"), GENERATION, 3);
         let jobs = routes.lost(&table(&[]));
         assert_eq!(jobs[0].handoffs, 3 + RESUME_SEQUENCE_STEP);
@@ -339,7 +362,7 @@ mod tests {
     #[test]
     fn a_resuming_connection_holds_a_bounded_number_of_bytes() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         routes.lost(&table(&[]));
         assert_eq!(routes.hold(1, vec![0; MAX_HELD_INPUT_BYTES]), Hold::Held);
         assert_eq!(routes.hold(1, vec![0]), Hold::Full);
@@ -349,7 +372,7 @@ mod tests {
     fn a_resume_carries_the_bundle_count() {
         const BUNDLES: u64 = 5;
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         for _ in 0..BUNDLES {
             routes.bundle_sent(1);
         }
@@ -362,7 +385,7 @@ mod tests {
     fn a_stray_sim_is_told_to_drop_the_player_after_the_grace() {
         let start = Instant::now();
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         assert_eq!(routes.stray(1, &sim("sim-a"), start), Stray::No);
         assert_eq!(routes.stray(9, &sim("sim-a"), start), Stray::No, "unknown");
         assert_eq!(routes.stray(1, &sim("sim-b"), start), Stray::Waiting);

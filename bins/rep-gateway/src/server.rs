@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
+use nw_bus::LayerWish;
 use nw_common::time::unix_seconds;
 use nw_dtls::{DtlsServerConfig, FirstDatagram};
 use nw_login::queue::{EntryRecord, QueueStore};
@@ -350,10 +351,19 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         let results = self.results.clone();
         tokio::spawn(async move {
             let result = match check_ticket(&store, &key, world_id, &claims, unix_seconds()).await {
-                Ok(record) => world
-                    .join(connection, &record)
-                    .await
-                    .map(|admission| (record, admission)),
+                Ok(record) => {
+                    let wish = store
+                        .take_wish(world_id, record.account_id)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "layer wish not read; the world chooses");
+                            LayerWish::default()
+                        });
+                    world
+                        .join(connection, &record, wish)
+                        .await
+                        .map(|admission| (record, admission))
+                }
                 Err(refusal) => Err(refusal),
             };
             match &result {

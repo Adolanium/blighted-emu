@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use nw_bus::{
     Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, Heartbeat, InputBatch, Join,
-    JoinCancel, JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
+    JoinCancel, JoinReply, LayerWish, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
     Subscription, split_batches, subject,
 };
 use nw_common::time::unix_ms;
@@ -92,8 +92,8 @@ pub enum WorldEvent {
 
 /// The world as the server loop sees it.
 pub trait World: Clone + Send + Sync + 'static {
-    /// Asks the world to take the character of `record` on `connection`; what it said about the
-    /// account.
+    /// Asks the world to take the character of `record` on `connection`, on the layer its player
+    /// wants (`wish`); what it said about the account.
     ///
     /// # Errors
     ///
@@ -102,6 +102,7 @@ pub trait World: Clone + Send + Sync + 'static {
         &self,
         connection: u64,
         record: &EntryRecord,
+        wish: LayerWish,
     ) -> impl Future<Output = Result<Admission, Refusal>> + Send;
 
     /// Forwards one client message envelope, unchanged, without waiting; `reliable` when the
@@ -366,12 +367,14 @@ impl BusWorld {
         connection: u64,
         account: Uuid,
         character: Uuid,
+        wish: LayerWish,
         resume: Option<ResumeOf>,
     ) -> Result<JoinReply, BusError> {
         let join = Join {
             connection: self.connection(connection),
             account,
             character,
+            wish,
             resume,
         };
         self.bus
@@ -481,10 +484,20 @@ impl BusWorld {
             handoffs: job.handoffs,
             bundles_sent: job.bundles_sent,
         };
+        let wish = LayerWish {
+            layer: None,
+            pings: job.pings.clone(),
+        };
         let mut reply = Err(BusError::NoReplySubject);
         for _ in 0..RESUME_ATTEMPTS {
             reply = self
-                .ask_director(job.connection, job.account, job.character, Some(resume))
+                .ask_director(
+                    job.connection,
+                    job.account,
+                    job.character,
+                    wish.clone(),
+                    Some(resume),
+                )
                 .await;
             if reply.is_ok() {
                 break;
@@ -531,19 +544,33 @@ impl BusWorld {
 }
 
 impl World for BusWorld {
-    async fn join(&self, connection: u64, record: &EntryRecord) -> Result<Admission, Refusal> {
+    async fn join(
+        &self,
+        connection: u64,
+        record: &EntryRecord,
+        wish: LayerWish,
+    ) -> Result<Admission, Refusal> {
+        let pings = wish.pings.clone();
         let reply = self
-            .ask_director(connection, record.account_id, record.character_id, None)
+            .ask_director(
+                connection,
+                record.account_id,
+                record.character_id,
+                wish,
+                None,
+            )
             .await;
         match reply {
             Ok(JoinReply::Joined {
                 sim,
                 generation,
+                layer,
                 entity,
                 game_master,
             }) => {
+                tracing::info!(connection, %sim, %layer, "player joined the world");
                 self.routes()
-                    .joined(connection, record, sim, generation, entity);
+                    .joined(connection, record, pings, sim, generation, entity);
                 Ok(Admission { game_master })
             }
             Ok(JoinReply::Refused { reason }) => {
@@ -711,7 +738,12 @@ pub(crate) mod tests {
     }
 
     impl World for TestWorld {
-        async fn join(&self, connection: u64, _: &EntryRecord) -> Result<Admission, Refusal> {
+        async fn join(
+            &self,
+            connection: u64,
+            _: &EntryRecord,
+            _: LayerWish,
+        ) -> Result<Admission, Refusal> {
             self.joins.lock().expect("lock").push(connection);
             if self.hold {
                 std::future::pending::<()>().await;
@@ -784,8 +816,8 @@ pub(crate) mod tests {
 
 #[cfg(all(test, feature = "infra"))]
 mod bus_tests {
-    use nw_bus::SimSlot;
     use nw_bus::test_support::test_bus;
+    use nw_bus::{LayerId, SimSlot};
 
     use super::*;
     use crate::workers::first_connection;
@@ -829,6 +861,7 @@ mod bus_tests {
         JoinReply::Joined {
             sim: sim.clone(),
             generation: GENERATION,
+            layer: LayerId::FIRST,
             entity: ENTITY,
             game_master: false,
         }
@@ -1016,6 +1049,7 @@ mod bus_tests {
             cell_size_m: 2048.0,
             columns: 0,
             rows: 0,
+            blocks: Vec::new(),
             sims: sims
                 .iter()
                 .map(|sim| SimSlot {
@@ -1023,7 +1057,8 @@ mod bus_tests {
                     generation: GENERATION,
                 })
                 .collect(),
-            owners: Vec::new(),
+            layers: Vec::new(),
+            switch_wait_ms: 0,
             maintenance_left_ms: None,
         }
     }
