@@ -64,6 +64,7 @@ use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods};
 use super::projectile::{Shot, ShotHit};
 use super::script_step::ScriptTags;
+use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
@@ -1035,8 +1036,8 @@ impl SimWorld {
 
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
     /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
-    /// other side ([`SimWorld::structure_places`]), and the PvP camps of its PvP foes
-    /// ([`SimWorld::camp_places`]). A mob with a hit box (a damageable
+    /// other side ([`SimWorld::structure_places`]), and the PvP camps
+    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes. A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
@@ -1058,6 +1059,7 @@ impl SimWorld {
         places.extend(self.object_places());
         places.extend(self.quest_object_places(entity));
         places.extend(self.camp_places(entity));
+        places.extend(self.pylon_places(entity));
         places
     }
 
@@ -1355,6 +1357,10 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.camp_hit((entity, number, attacker), target, damage_id, now_ms)
+        {
+            return outcome;
+        }
+        if let Some(outcome) = self.pylon_hit((entity, number, attacker), target, damage_id, now_ms)
         {
             return outcome;
         }
@@ -3200,7 +3206,7 @@ impl SimWorld {
     /// `GearScore` (`VitalsLevelData`), a player's weapon in the hand; else (a player of another
     /// sim, a player with no weapon) the weakest weapon gear score, `Min Possible Weapon Gear
     /// Score` (Inferred).
-    fn attacker_gear_score(&mut self, attacker: u64) -> u32 {
+    pub(super) fn attacker_gear_score(&mut self, attacker: u64) -> u32 {
         let mob = self
             .mobs
             .level(attacker)
@@ -3646,6 +3652,9 @@ impl SimWorld {
                     self.fire_mob_shot(&intent, clip, amount, style, at, now_ms);
                     return None;
                 }
+                if waits_since_ms.is_none() {
+                    self.mob_swing_on_pylons(&intent, &style, at, now_ms);
+                }
                 if let Some(entity) = defender {
                     // A swing at a player who moved away misses: retail sends no hit message.
                     let body = self.world.get::<Body>(entity)?.motion.position();
@@ -3675,17 +3684,7 @@ impl SimWorld {
                     }
                 }
                 // The other windows of a key that hit already are the same hit.
-                let first = intent
-                    .strike
-                    .as_ref()
-                    .and_then(|strike| strike.hit.as_ref())
-                    .is_none_or(|hit| {
-                        self.swing_hits
-                            .entry(intent.mob)
-                            .or_default()
-                            .first(hit, intent.target)
-                    });
-                if !first {
+                if !self.first_swing_hit(&intent, intent.target) {
                     return None;
                 }
                 self.land_mob_hit(intent.target, intent.mob, amount, style, now_ms)
@@ -3731,6 +3730,40 @@ impl SimWorld {
             f64::from(hit.amount) * style.damage_scale * self.mob_hit_scale(intent.mob, style.tag);
         // A hit of a few hundred points.
         Some((scaled.round() as u32, at))
+    }
+
+    /// Whether the swing `intent` meets `target` for the first time under its damage key.
+    fn first_swing_hit(&mut self, intent: &MobAttackIntent, target: u64) -> bool {
+        intent
+            .strike
+            .as_ref()
+            .and_then(|strike| strike.hit.as_ref())
+            .is_none_or(|hit| {
+                self.swing_hits
+                    .entry(intent.mob)
+                    .or_default()
+                    .first(hit, target)
+            })
+    }
+
+    /// The swing `intent` of a mob at `at` in `style` also lands on each pylon it reaches
+    /// ([`super::ice_pylons`]), once as it starts to hit (Observed: a retail pylon lost health
+    /// among the mobs of an expedition).
+    fn mob_swing_on_pylons(
+        &mut self,
+        intent: &MobAttackIntent,
+        style: &MobHitStyle,
+        at: Position,
+        now_ms: u64,
+    ) {
+        for (pylon, place) in self.standing_pylons() {
+            if self.mob_swing_reaches(intent, at, place)
+                && self.first_swing_hit(intent, pylon)
+                && let Some((amount, _)) = self.mob_hit_through(intent, style, NO_ARMOR_SHARE)
+            {
+                self.mob_hits_pylon(intent.mob, pylon, amount, now_ms);
+            }
+        }
     }
 
     /// The hit of `intent` on the defended start object it targets

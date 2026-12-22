@@ -512,6 +512,8 @@ pub struct PlayerState {
     pub combo_points: u32,
     /// The tag of the open crafting station's animation (`Blacksmithing_Craft`), if one is open.
     pub crafting_tag: Option<&'static str>,
+    /// It has a crafting station open.
+    pub at_station: bool,
     /// The lowercase CRC-32 of the animation tag of its gathering: the `GatheringFragment` of the
     /// thing's row once enough players gather it, else its `IdleFragment`.
     pub gathering_tag: Option<u32>,
@@ -549,6 +551,7 @@ impl Default for PlayerState {
             homing: false,
             combo_points: 0,
             crafting_tag: None,
+            at_station: false,
             gathering_tag: None,
             interaction: None,
             road: RoadUnder::default(),

@@ -66,13 +66,15 @@ pub(super) const INSTANCE_OWNER: i64 = 0x10;
 /// input record from what the client's screen shows. The server has no screen, and a player's
 /// records come with these inputs, so it must leave: the first holds and the second does not
 /// (Inferred). `0xa58` asks for the road under the player, which the server's own map answers
-/// ([`super::components::ON_ROAD`]).
-const SERVER_ANSWERS: [(i64, u64); 5] = [
+/// ([`super::components::ON_ROAD`]). `0xb40` sends a named message to the spells the player
+/// placed; the client's own (`0x140294a00`) is empty, as the server sends it.
+const SERVER_ANSWERS: [(i64, u64); 6] = [
     (0x318, YES),
     (0x320, NO),
     (0x820, YES),
     (0x838, NO),
     (0xa58, super::components::ON_ROAD),
+    (0xb40, super::extras::TELL_SPELLS),
 ];
 /// The client's functions that only answer yes and no.
 const YES: u64 = 0x1_4029_fa20;
