@@ -96,6 +96,84 @@ pub(super) const NO_RAID: u64 = 0;
 pub(super) const NO_FACTION: u8 = 0;
 pub(super) const NO_PERMISSION_OPTIONS: u8 = 0;
 
+/// The tag of the animation a player plays at each crafting station of the game
+/// (`sharedassets/genericassets/craftingstations.craftstationdb`, `MannequinTag`), by station
+/// name. Observed: the client reads the tag of the open station's row there (`FUN_142e54150`),
+/// and none for a name without a row.
+const STATION_TAGS: [(&str, &[&str]); 10] = [
+    (
+        "Hand_Craft",
+        &[
+            "95_S04_Q2_Buildfire_A",
+            "Alchemy1",
+            "Alchemy2",
+            "Alchemy3",
+            "Alchemy4",
+            "Alchemy5",
+            "Camp1_Standing",
+            "Crude Crafting",
+            "Engineering1",
+            "Engineering2",
+            "Engineering3",
+            "Engineering4",
+            "Engineering5",
+            "FlameCore_Forge",
+            "GypsumStation1",
+            "Lightshield_AlchemyT1",
+            "Milling2",
+            "RuneglassStation1",
+            "Specialty_DoubloonShop1",
+            "Specialty_ReekwaterShop1",
+            "Springtide_DepositBox1",
+            "Springtide_WispySpritzStation1",
+            "SummerMedley_DepositBox1",
+            "SummerMedley_TrophyStation1",
+            "wcStation1",
+        ],
+    ),
+    (
+        "Blacksmithing_Craft",
+        &[
+            "Blacksmith1",
+            "Blacksmith2",
+            "Blacksmith3",
+            "Blacksmith4",
+            "Blacksmith5",
+        ],
+    ),
+    (
+        "Carpentry_Craft",
+        &["Carpentry1", "Carpentry3", "Carpentry4", "Carpentry5"],
+    ),
+    ("Hand_Craft_Low", &["Cooking1"]),
+    (
+        "CookFire_Craft",
+        &["Cooking2", "Cooking3", "Cooking4", "Cooking5"],
+    ),
+    (
+        "Masonry_Craft",
+        &["Masonry1", "Masonry3", "Masonry4", "Masonry5"],
+    ),
+    (
+        "Outfitting_Craft",
+        &["Outfitting2", "Outfitting3", "Outfitting4", "Outfitting5"],
+    ),
+    (
+        "Smelting_Craft",
+        &["Dev", "Smelting1", "Smelting3", "Smelting4", "Smelting5"],
+    ),
+    ("Leather_Craft", &["Tanning3", "Tanning4", "Tanning5"]),
+    ("Weaving_Craft", &["Weaving3", "Weaving4", "Weaving5"]),
+];
+
+/// The animation tag of the crafting station `station` ([`STATION_TAGS`]).
+pub(super) fn crafting_tag(station: &str) -> Option<&'static str> {
+    STATION_TAGS
+        .iter()
+        .find(|(_, stations)| stations.contains(&station))
+        .map(|(tag, _)| *tag)
+}
+
 /// A crafting station: one of the level's, or a player's camp.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Station {
@@ -1085,6 +1163,19 @@ impl SimWorld {
         {
             player.station = None;
             player.station_interaction = None;
+        }
+    }
+
+    /// The script of player `entity` closes the crafting station it has open (`FUN_144891130`:
+    /// the client's `CraftingComponent` clears its open flag and station, and its interaction
+    /// goes on until its own end).
+    pub(super) fn close_station(&mut self, entity: Entity) {
+        let opened_by = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.station_interaction);
+        if let Some(interaction) = opened_by {
+            self.leave_station(entity, interaction);
         }
     }
 

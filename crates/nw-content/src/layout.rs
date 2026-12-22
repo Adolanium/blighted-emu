@@ -229,7 +229,7 @@ pub enum Source {
     Retail,
     /// Made by `content-tool` from the install (`NW_GAME_DIR`).
     Install,
-    /// Capture-made: the realm data pack (`just realm-data`).
+    /// Capture-made: recorded retail play, no install holds this data.
     Pack,
     /// Made from other content files (and the install; the AI data also reads `Server.pak`).
     Derived,
@@ -238,12 +238,12 @@ pub enum Source {
 }
 
 impl Source {
-    /// The name the manifest and the status table show.
+    /// The name the status table and the folder's guide show.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Retail => "retail",
             Self::Install => "install",
-            Self::Pack => "pack",
+            Self::Pack => "capture",
             Self::Derived => "derived",
             Self::Merged => "merged",
         }
@@ -356,10 +356,10 @@ content_files! {
     SLAYER_RECIPES: BuildFile = "slayer-recipes", Combat, "slayer-recipes.json", Scope::Build, Install;
     /// The player's Slayer sequence of each fragment and tag state.
     PLAYER_SLAYER: BuildFile = "player-slayer", Combat, "player-slayer.json", Scope::Build, Install;
+    /// The player Slayer script as programs (`content-tool player-script`).
+    PLAYER_SCRIPT: BuildFile = "player-script", Combat, "player-script.bin", Scope::Build, Install;
     /// The Slayer layer and state of each player fragment, measured in the retail captures.
     FRAGMENT_STATES: BuildFile = "fragment-states", Combat, "fragment-states.json", Scope::Build, Pack;
-    /// Every action list of the player grid, its aliases and its transition rules.
-    PLAYER_CAGE: BuildFile = "player-cage", Combat, "player-cage.json", Scope::Build, Install;
     /// The instance type of every ability instance slice.
     ABILITY_INSTANCES: BuildFile = "ability-instances", Combat, "ability-instances.json", Scope::Build, Install;
     /// The entities a cast spell shows.
@@ -495,8 +495,8 @@ pub enum Step {
     SlayerRecipes,
     /// `player-slayer`.
     PlayerSlayer,
-    /// `player-cage`.
-    PlayerCage,
+    /// `player-script`.
+    PlayerScript,
     /// `dungeon-gates`.
     DungeonGates,
     /// `ability-instances`.
@@ -734,11 +734,11 @@ pub const STEPS: [StepSpec; 37] = [
         &[StepFile::Build(BUNDLE), StepFile::Build(SLAYER_RECIPES)],
     ),
     install_step(
-        Step::PlayerCage,
-        "player-cage",
+        Step::PlayerScript,
+        "player-script",
         StepLevels::None,
-        &[StepFile::Build(PLAYER_CAGE)],
-        &[StepFile::Build(BUNDLE)],
+        &[StepFile::Build(PLAYER_SCRIPT)],
+        &[],
     ),
     install_step(
         Step::DungeonGates,

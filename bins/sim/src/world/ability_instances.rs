@@ -82,6 +82,13 @@ impl AbilityInstances {
         Some(Placed { evicted })
     }
 
+    /// An instance of type `instance_type` is in the world.
+    pub(super) fn holds(&self, instance_type: u8) -> bool {
+        self.rows
+            .get(usize::from(instance_type))
+            .is_some_and(|row| row.iter().any(Option::is_some))
+    }
+
     /// Empties the slot of the spell entity `entity`, when one holds it.
     pub(super) fn gone(&mut self, entity: u64) {
         let found = self.rows.iter().enumerate().find_map(|(row, slots)| {

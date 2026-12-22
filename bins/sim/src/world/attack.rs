@@ -33,45 +33,39 @@ use nw_content::combat::{
     RangedBlock, WeaponRow,
 };
 use nw_content::passive_abilities::Trigger;
-use nw_content::player_attacks::{
-    AttackHit, AttackKind, AttackMotion, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
-};
+use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Homing, Stance};
 use nw_content::player_sequences::{PlayerSequences, StanceSequences};
 use nw_content::respawn_points::respawn_point;
-use nw_content::status_effects::{Control, RowKey};
+use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
-    AdjustFxScriptsMsg, AttackKeyBits, CombatEffectMsg, DamageDealtMsg, DamageItem, DeathRecapMsg,
-    FacetHeader, HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
+    AdjustFxScriptsMsg, CombatEffectMsg, DamageDealtMsg, DamageItem, DeathRecapMsg, FacetHeader,
+    HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
     SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
-use nw_sim_core::cage_runner::{clock_ms, frame_us, hit_start_ms, record_target_lock};
-use nw_sim_core::character::swim_floor;
-use nw_sim_core::tracking::DODGE_BUFFER_MS;
+use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
-    AmongCharacters, CharacterBody, Damage, Ground, Health, LevelGround, PlayerAttack,
-    TUTORIAL_START, TrackedBody, armor_rating, armor_share, mob_hit, player_hit,
-    weapon_damage_scale,
+    CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, TrackedBody, armor_rating,
+    armor_share, mob_hit, player_hit, weapon_damage_scale,
 };
 
-use crate::camera::RightClick;
-
-use super::abilities::fresh_aim;
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
-use super::hit_reaction::{Grit, PlayerReaction, ReactionCount};
+use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, Wedge,
-    bodies_overlap, body_frame, homing_score, nearest_volume, placed_volumes, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, homing_score,
+    nearest_volume, placed_volumes, turn,
 };
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods};
 use super::projectile::{Shot, ShotHit};
-use super::stamina::{Dodge, Guard};
+use super::script_step::ScriptTags;
+use super::spell_areas::NO_ARMOR_SHARE;
+use super::stamina::Guard;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
@@ -83,9 +77,6 @@ use crate::objectives::Event;
 
 /// The game event a player's kill of another player fires for the killer.
 pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
-/// How high above the sea a player still swims (Inferred: retail swam at 0.0 to 1.55 m above the
-/// tutorial's sea and walked onto the beach at 3.5 m).
-const SWIM_HEIGHT_M: f32 = 1.6;
 /// How far from its death place an open-world player may come back at a public respawn point (a
 /// shrine, a settlement or outpost, a permanent camp, a war camp), across the ground. Observed
 /// (probe `respawnstore` of the tools repository, 2026-11-28): 108 retail requests (1938) of 137
@@ -134,11 +125,6 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
 
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
-/// When a mount food takes effect after its quick slot press (its `MannequinTag` `MountItem` is
-/// no use of a weapon stance). Observed: retail's press record of
-/// `9401_tutorialfood-Hungry-as-a-horse` at 67.12 s, the emptied quick slot and the done quest
-/// step at 67.81 s.
-pub(super) const MOUNT_FOOD_USE_MS: u64 = 690;
 /// A blocked hit that breaks the guard takes half its health (newchar-retail 422387: 17.025 of
 /// the same attack's 34.05 unblocked).
 const BROKEN_GUARD_DAMAGE_DIVISOR: u32 = 2;
@@ -155,59 +141,6 @@ const CHARACTER_SEARCH_M: f32 = 10.0;
 // The search reads the mobs' place grid, which gives every mob within its reach.
 const _: () = assert!(CHARACTER_SEARCH_M <= crate::mobs::NEAR_REACH_M);
 
-/// A basic attack a player's client plays: when it started and its dodge cancel windows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlayingAttack {
-    started_ms: u64,
-    length_ms: u64,
-    /// [`BasicAttack::dodge_cancel_ms`].
-    dodge_cancel_ms: Option<Vec<[u64; 2]>>,
-    /// [`BasicAttack::block_disabled_ms`].
-    block_disabled_ms: Vec<[u64; 2]>,
-    /// [`BasicAttack::grit`].
-    grit: Vec<GritWindow>,
-}
-
-impl PlayingAttack {
-    /// The attack `attack` started at `started_ms`.
-    pub(super) fn of(attack: &BasicAttack, started_ms: u64) -> Self {
-        Self {
-            started_ms,
-            length_ms: attack.length_ms,
-            dodge_cancel_ms: attack.dodge_cancel_ms.clone(),
-            block_disabled_ms: attack.block_disabled_ms.clone(),
-            grit: attack.grit.clone(),
-        }
-    }
-
-    /// Whether its grit is on at `now_ms` ([`BasicAttack::grit`], its conditions read at its
-    /// start).
-    pub(super) fn grit_on(&self, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.started_ms);
-        self.grit.iter().any(|grit| grit.on(elapsed))
-    }
-
-    /// Whether the attack holds the block down at `now_ms` (`BlockDisabled`).
-    pub(super) fn block_disabled(&self, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.started_ms);
-        self.block_disabled_ms
-            .iter()
-            .any(|[from, until]| (*from..*until).contains(&elapsed))
-    }
-
-    /// Whether a dodge may start at `now_ms` (`IfCanDodge`): after the attack, or in one of its
-    /// cancel windows, or always for an attack without them.
-    pub(super) fn dodge_free(&self, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.started_ms);
-        elapsed >= self.length_ms
-            || self.dodge_cancel_ms.as_ref().is_none_or(|windows| {
-                windows
-                    .iter()
-                    .any(|[from, until]| (*from..*until).contains(&elapsed))
-            })
-    }
-}
-
 /// A player's health and attack times.
 #[derive(Component, Debug, Clone, Copy)]
 pub(super) struct Vitals {
@@ -220,10 +153,6 @@ pub(super) struct Vitals {
     /// `true`.
     pub(super) spawned: bool,
     last_attack_ms: Option<u64>,
-    /// The attack key as the server reads it.
-    keys: AttackKeys,
-    /// The counter (`u16` after the mask) of the newest input record read.
-    input_counter: Option<u16>,
     /// The mob the player locked on in its newest input.
     lock_target: Option<u64>,
     /// The newest input record holds the compiled target lock ([`record_target_lock`]): the
@@ -237,25 +166,15 @@ pub(super) struct Vitals {
     /// ([`SimWorld::start_ability_strike`]), while it was not cut and did not fire: the player's
     /// next spread shot is the blast's, the shot of the clip its strike picked.
     shrapnel_blast: Option<ShrapnelBlast>,
-    /// The player holds the block key in the newest input record ([`InputRecord::block_held`]).
-    pub(super) block_key: bool,
-    /// A blocked hit took the last stamina: the block stays down until the key is let go.
+    /// The player's script has its guard up after the newest input record.
+    pub(super) guards: bool,
+    /// A blocked hit took the last stamina: the block stays down until the script ends it.
     guard_broken: bool,
-    /// The player held the dodge key in the newest input record.
-    dodge_held: bool,
-    /// When the dodge press that waits for a cancel window of the playing attack or reaction
-    /// was pressed: it waits while the key stays held, and up to [`DODGE_BUFFER_MS`] after the
-    /// press once the key is let go.
-    dodge_waiting: Option<u64>,
-    /// The quick slot key (0 to 3) the player pressed in the newest input record.
-    quick_slot_held: Option<usize>,
     /// It went down to death's door then ([`nw_content::deaths_door`]): at 0 health, not dead
     /// yet.
     pub(super) deaths_door_since_ms: Option<u64>,
     /// How long its last death's door lasted, for its dead block.
     pub(super) deaths_door_ms: Option<u64>,
-    /// The hit reaction that holds it ([`super::hit_reaction`]).
-    pub(super) reaction: Option<PlayerReaction>,
     /// Its grit ([`super::hit_reaction::Grit`]).
     pub(super) grit: Grit,
     /// Its reaction count: the `StunBreakoutIncrement` of the hits that shook it since its last
@@ -264,10 +183,10 @@ pub(super) struct Vitals {
 }
 
 impl Vitals {
-    /// Whether the player's block is up: it holds the key (its newest input) and its guard did
-    /// not break since it pressed it.
+    /// Whether the player's block is up: its script guards it and its guard did not break since
+    /// the block went up.
     pub(super) const fn blocking(&self) -> bool {
-        self.block_key && !self.guard_broken
+        self.guards && !self.guard_broken
     }
 
     /// The entity the player locks on or homes to in its newest input.
@@ -287,36 +206,17 @@ impl Vitals {
             dead_since_ms: None,
             spawned,
             last_attack_ms: None,
-            keys: AttackKeys::NONE,
-            input_counter: None,
             lock_target: None,
             target_locked: false,
             last_shot_frame: None,
             shrapnel_blast: None,
-            block_key: false,
+            guards: false,
             guard_broken: false,
-            dodge_held: false,
-            dodge_waiting: None,
-            quick_slot_held: None,
             deaths_door_since_ms: None,
             deaths_door_ms: None,
-            reaction: None,
             grit: Grit::FULL,
             reaction_count: ReactionCount::NONE,
         }
-    }
-
-    /// A hit reaction cleared its inputs (`ClearInput`): the attack key's charge, its combo and
-    /// its buffered step are dropped, a waiting dodge too; whether the key is down stays, so a key
-    /// held through the reaction is no new press after it.
-    pub(super) const fn drop_attack_keys(&mut self) {
-        self.keys = AttackKeys {
-            down: self.keys.down,
-            block_down: self.keys.block_down,
-            aim_down: self.keys.aim_down,
-            ..AttackKeys::NONE
-        };
-        self.dodge_waiting = None;
     }
 
     /// It is down at death's door.
@@ -330,82 +230,6 @@ impl Vitals {
         self.deaths_door_ms = Some(door_ms);
         self.dead_since_ms = Some(now_ms);
     }
-}
-
-/// A combo step whose charge runs ([`nw_content::player_attacks::Schedule`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Charge {
-    /// The step: 0 for the stance's own.
-    step: usize,
-    /// The counter of the last record read since the press (at first the press record's).
-    counter: u16,
-    /// The frame time of the records since the press, in [`record_share`] units.
-    since_press: u64,
-    /// How long after the press the step's charge starts: 0, or until the instant clip after a
-    /// buffered press.
-    from_ms: u64,
-    /// The record its step starts in: the press record, or the record after a buffered link's
-    /// instant clip ([`next_charge`]).
-    starts_in: u16,
-    /// The key held to the charge started the charged attack; the release starts nothing more.
-    charged: bool,
-    /// The client named this charge in its input (row 1) and the server answers it with its
-    /// charged attack at once ([`AttackKeys::name_charge`]): that attack starts in the next
-    /// record.
-    named: bool,
-}
-
-impl Charge {
-    /// The charge of a press in the record `counter`, whose step starts in that record.
-    const fn pressed(step: usize, counter: u16) -> Self {
-        Self {
-            step,
-            counter,
-            since_press: 0,
-            from_ms: 0,
-            starts_in: counter,
-            charged: false,
-            named: false,
-        }
-    }
-
-    /// The charge after the record `counter` of frame time `share` ([`record_share`]): each
-    /// record since the last one read counts that frame time.
-    fn after_record(self, counter: u16, share: u32) -> Self {
-        let records = u64::from(counter.wrapping_sub(self.counter));
-        Self {
-            counter,
-            since_press: self
-                .since_press
-                .saturating_add(records.saturating_mul(u64::from(share))),
-            ..self
-        }
-    }
-
-    /// How long ago the press was, ms ([`share_ms`]).
-    fn since_press_ms(self) -> u64 {
-        share_ms(self.since_press)
-    }
-}
-
-/// The last basic attack of a player: its step, kind, start and the input record it started
-/// in. Its combo links count from that record ([`next_charge`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ComboState {
-    step: usize,
-    kind: AttackKind,
-    started_ms: u64,
-    record: u16,
-}
-
-/// A buffered step whose press was let go before its start ([`AttackKeys::queued_due`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct QueuedStep {
-    attack: KeyAttack,
-    /// The input record it is due in.
-    due: u16,
-    /// It continues the combo.
-    continues_combo: bool,
 }
 
 /// One attack the attack key starts: its combo step and kind, its start, and the press it came
@@ -439,452 +263,6 @@ pub enum ChargePlay {
     Waits,
 }
 
-/// One player's attack key as the server reads it: the combo step whose charge waits for the
-/// key's release, and the last basic attack, for the press that continues its combo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttackKeys {
-    /// Whether a charge plays after the last record read ([`AttackKeys::read`]).
-    charge_play: ChargePlay,
-    charge: Option<Charge>,
-    combo: Option<ComboState>,
-    /// A buffered step whose press was let go before its start: it starts in its due record, or
-    /// at the key's next release when a new press holds the key down then
-    /// ([`AttackKeys::queued_due`]).
-    queued: Option<QueuedStep>,
-    /// The attack key is down: pressed or held since its last release.
-    down: bool,
-    /// The last record held the block key ([`InputRecord::block_held`]).
-    block_down: bool,
-    /// The last record held the aim key ([`InputRecord::aim_held`]).
-    aim_down: bool,
-    /// The key went down while the last attack played, before that attack's combo links, and is
-    /// still down: it presses again when the link's instant clip comes ([`AttackKeys::record`]).
-    early: bool,
-    /// The next record read names a charge the server answers at once ([`Self::name_charge`]).
-    named_charge: bool,
-}
-
-impl AttackKeys {
-    /// No press read yet.
-    pub const NONE: Self = Self {
-        charge_play: ChargePlay::None,
-        charge: None,
-        combo: None,
-        queued: None,
-        down: false,
-        block_down: false,
-        aim_down: false,
-        early: false,
-        named_charge: false,
-    };
-
-    /// The next record read names, in its input row 1, a charge whose retail follow-up is its
-    /// charged attack at once ([`nw_content::player_sequences::FollowUp`], not at the release):
-    /// the charge that plays then starts that charged attack in the record after it. Observed
-    /// (retail follow-ups: the great sword's client `1659` answered by `3995` 773 times, `3047` by
-    /// `3492` 461 times, `4120` by `57` 194 times, 0 to 132 ms after it with no key; live
-    /// 2026-12-03 17:19:27 UTC: the client named `1659` in record 1985, the server's own state
-    /// sent `3995` one record later, the client took it over (`REPL` at 17:19:27.442) and lunged
-    /// 1.6 m while the server body, whose keys waited the charge's hold, stood still).
-    pub const fn name_charge(&mut self) {
-        self.named_charge = true;
-    }
-
-    /// Whether `record` presses the attack key ([`nw_messages::AttackKeyBits::goes_down`]).
-    pub fn pressed_in(&self, record: &InputRecord) -> bool {
-        record.attack_key().goes_down(self.down)
-    }
-
-    /// Reads `record` at `record_ms`, of frame time `share` ([`record_share`]), as the sim does
-    /// for a player whose key fires as `fire` says, with `stance`: a key that fires seen shots
-    /// ([`KeyFire::SeenShots`]) starts no attack, and only its state is noted; else
-    /// [`AttackKeys::record`].
-    pub fn read(
-        &mut self,
-        fire: KeyFire,
-        stance: Option<&Stance>,
-        record: &InputRecord,
-        (record_ms, share): (u64, u32),
-        continues_combo: bool,
-    ) -> Option<KeyAttack> {
-        if fire == KeyFire::SeenShots {
-            self.note_down(record);
-            self.charge_play = ChargePlay::None;
-            return None;
-        }
-        let attack = self.record(stance, record, (record_ms, share), continues_combo);
-        // A melee stance's charge is a full-body action; a stance that aims draws with the
-        // same key, and a magic weapon attacks on the upper body (Inferred from the client's
-        // `UseUpperBodyAttacks`: the stances whose basic attack is no melee swing).
-        let holds = stance.is_some_and(|stance| {
-            SimWorld::swings(stance) && !(stance.aimed.is_some() && record.aim_held())
-        });
-        self.charge_play = match (self.charge, self.queued) {
-            (Some(charge), _)
-                if holds && !charge.charged && charge.since_press_ms() >= charge.from_ms =>
-            {
-                ChargePlay::Plays {
-                    played_ms: charge.since_press_ms() - charge.from_ms,
-                    step: charge.step,
-                }
-            }
-            (None, Some(_)) => ChargePlay::Waits,
-            _ => ChargePlay::None,
-        };
-        attack
-    }
-
-    /// Whether the charge of a combo step plays after the last record read: the body's keys
-    /// hold while it does ([`TrackedBody::start_charge`]).
-    pub const fn charge_play(&self) -> ChargePlay {
-        self.charge_play
-    }
-
-    /// Notes the key's state after `record` ([`nw_messages::AttackKeyBits::down_after`]).
-    fn note_down(&mut self, record: &InputRecord) {
-        self.down = record.attack_key().down_after(self.down);
-        self.block_down = record.block_held();
-        self.aim_down = record.aim_held();
-        self.early &= self.down;
-    }
-
-    /// Whether `record` presses the key of `right_click`: it holds the key, and the record before
-    /// it did not.
-    fn right_click_pressed_in(&self, record: &InputRecord, right_click: RightClick) -> bool {
-        let was_down = match right_click {
-            RightClick::Blocks => self.block_down,
-            RightClick::Aims => self.aim_down,
-        };
-        right_click.held(record) && !was_down
-    }
-
-    /// The buffered step that starts in `record` at `record_ms`: at its start when the key is
-    /// up, else at the release of the press that holds it down (Observed, retail newchar
-    /// 2026-09-18, the tutorial sword: the second step buffered by the press of record 2156 was
-    /// due in record 2163, where a new press (2162) held the key; the client named its charge
-    /// start `5051` in 2163 and the server started its light `484` at the release in 2165; the
-    /// third step's link counted from that light). `None` while it waits.
-    ///
-    /// It is due by the record count, not by the time the records come in. Observed (VM
-    /// 2026-12-10 12:47:34, hatchet lights, the records came 10 to 40 ms late): the client and
-    /// the runner started `Attack_Primary_C3` in record 5962; ours waited for the arrival time,
-    /// the press of record 5963 then held the step to its release in 5966, and the press of 5968
-    /// (200 ms into the third step, inside its 167 to 400 ms link) read as 67 ms in and started
-    /// nothing. A step is due [`records_in`] its link's instant clip plus one record after the
-    /// last attack's record: 10 records for 300 ms, 13 for 400, 15 for 467 (client traces), 14
-    /// for 433, 17 for 533, 22 for 700, 24 for 767 and 28 for 900 (retail own ledgers).
-    fn queued_due(&mut self, record: &InputRecord, record_ms: u64) -> Option<KeyAttack> {
-        let queued = self.queued?;
-        let counter = record.u16_after_mask;
-        if counter != queued.due && !counter_is_newer(counter, queued.due) {
-            return None;
-        }
-        let held = record.attack_held() || record.attack_pressed();
-        if held && !record.attack_released() {
-            return None;
-        }
-        self.queued = None;
-        let attack = KeyAttack {
-            started_ms: record_ms,
-            ..queued.attack
-        };
-        if queued.continues_combo {
-            self.combo = Some(ComboState {
-                step: attack.step,
-                kind: attack.kind,
-                started_ms: attack.started_ms,
-                record: counter,
-            });
-        }
-        Some(attack)
-    }
-
-    /// The player's action lists started the basic attack `kind` of combo step `step` in input
-    /// record `record` (read at `record_ms`), from `started_ms` on ([`RunnerAttack`]): the keys go
-    /// on from that attack as from one they started. Its links count from that record, no
-    /// buffered step waits, no charge plays, and a key held to a charged attack starts nothing
-    /// at its release ([`AttackKeys::record`]). Gives when the key of the charge it ends was
-    /// pressed: `started_ms` when no charge played.
-    fn runner_started(
-        &mut self,
-        (step, kind): (usize, AttackKind),
-        (record, record_ms): (u16, u64),
-        started_ms: u64,
-    ) -> u64 {
-        let pressed_ms = self.charge.map_or(started_ms, |charge| {
-            record_ms.saturating_sub(charge.since_press_ms())
-        });
-        self.combo = Some(ComboState {
-            step,
-            kind,
-            started_ms,
-            record,
-        });
-        self.queued = None;
-        self.early = false;
-        self.charge = (kind == AttackKind::Charged && self.down).then(|| Charge {
-            charged: true,
-            ..self.charge.unwrap_or(Charge::pressed(step, record))
-        });
-        self.charge_play = ChargePlay::None;
-        pressed_ms
-    }
-
-    /// Reads `record` at `record_ms`, of frame time `share` ([`record_share`]), with `stance`,
-    /// the stance of the weapon the attack key uses (`None`: no attack): a press starts its
-    /// step's charge ([`next_charge`]), a release picks the light or heavy attack by the hold, a
-    /// hold to the charge starts the charged attack ([`Stance::released`]); the hold is the frame
-    /// time of the records since the press. A buffered light whose press was let go waits for
-    /// the record of its start ([`AttackKeys::queued_due`]); a stance that aims, aimed in
-    /// `record`, draws and shoots ([`AttackKeys::aimed_record`]). Gives the attack it starts;
-    /// that attack continues the combo when `continues_combo` (the first attack of an input
-    /// message: the others of it cannot hit).
-    pub fn record(
-        &mut self,
-        stance: Option<&Stance>,
-        record: &InputRecord,
-        (record_ms, share): (u64, u32),
-        continues_combo: bool,
-    ) -> Option<KeyAttack> {
-        let pressed = self.pressed_in(record);
-        self.note_down(record);
-        let counter = record.u16_after_mask;
-        let Some(stance) = stance else {
-            if record.attack_released() {
-                self.charge = None;
-            }
-            self.queued = None;
-            return None;
-        };
-        if stance.aimed.is_some() && record.aim_held() {
-            return self.aimed_record(pressed, record, (record_ms, share), continues_combo);
-        }
-        if self.queued.is_some() {
-            // A press while a buffered step waits for its start joins that step.
-            return self.queued_due(record, record_ms);
-        }
-        // A key held down since its charged attack started presses again in that attack's
-        // first combo link: the next step charges as a buffered press's would, and its own hold
-        // starts its charged attack (Observed, held key study 2026-11-29, retail own slayer
-        // states: a great sword held 6.1 s from `mb-brigands` 67.809 s started the charges and
-        // charged attacks 4120, 57, 1659, 3995, 3047, 3492 and again 4120, 57, 1659, 3995, each
-        // charge at its charged attack's link start plus the buffered step's delay, 1416 ms
-        // after the press for 683 + 700 + 33, each charged attack 633 ms after its charge; a
-        // charge the client names starts it in the next record, [`AttackKeys::name_charge`]).
-        let held_past_charged = self.charge.is_some_and(|charge| charge.charged)
-            && self
-                .combo
-                .is_some_and(|combo| combo.kind == AttackKind::Charged);
-        // A key that went down before the links of the attack that plays, and stays down,
-        // presses again in the same way (Observed, attack motion study 2026-12-01, retail
-        // `12a_msq_13_stormbeach` own slayer states, a great sword: a tap started the light
-        // `4510` at 85.974 s; the key went down again 215 ms later, before the light's first
-        // link at 433 ms, and stayed down for 2.67 s; the charge `1659` came 749 ms after the
-        // light, at its link's instant clip of 700 ms, then the charged attacks `3995` and
-        // `3492` with the charge `3047` between them, each as in the hold above. A key let go
-        // before the link starts nothing ([`next_charge`]), and so does one let go in the record
-        // of the instant clip: the early key presses again one record after it, as a buffered
-        // step starts ([`BUFFERED_STEP_DELAY_MS`]; retail newchar 2026-09-18, the great sword
-        // taps from 224.62 s: no attack came at a tap let go 718 ms after the light).
-        // A key held through the attack its press started (its light let go by the hold input's
-        // gap, [`lets_go`]) presses again in the same way (Observed, live 2026-12-03 17:19:26 UTC,
-        // client trace of a great sword, records 1962 to 1986: the press started the charge
-        // `4120` and the light `4510` in the next record, where the hold input was off; it was
-        // on again from record 1965, and the client itself played the charge `1659` at the
-        // light's link instant clip plus one record, 1985, and named it in that record).
-        let held_through =
-            self.charge.is_none() && self.combo.is_some() && record.attack_key().held_now();
-        let held_on = !pressed && self.down && (held_past_charged || self.early || held_through);
-        let link_record = if self.early {
-            counter.wrapping_sub(BUFFERED_STEP_DELAY_RECORDS)
-        } else {
-            counter
-        };
-        // The held key presses again only once the link's instant clip has come (a charge with
-        // no buffered start): a release before it ends the hold with the charged attack alone
-        // (Observed, retail sequence mining 2026-11-17, own war hammer charged attacks `587`:
-        // every key let go 450 to 966 ms after the charged start was followed by no attack; a
-        // key still held at the link's instant clip (1000 ms) started the next charge `5055` at
-        // 998 to 1052 ms, and its release then started the light `4603`. Live 2026-11-30: a
-        // release 270 ms after a war hammer's charged start queued that light and it hit 1 s
-        // after the charged hit with no second press).
-        let named = std::mem::take(&mut self.named_charge);
-        let next = if pressed {
-            next_charge(stance, self.combo, counter, counter)
-        } else if held_on {
-            next_charge(stance, self.combo, counter, link_record).filter(|next| next.from_ms == 0)
-        } else {
-            None
-        };
-        // A charge the client names starts in its record, as the client started it, when the
-        // keys started none: the link's step inside a link, else the first. Observed (live
-        // 2026-12-03 18:48:26 UTC, a great sword, record 8436): a press during the second step
-        // before its links, which the keys refused; the client named the charge `55`, the own
-        // state answered with the first step's charged attack `57` and the client played it, while
-        // the keys started the light `Attack_Primary_C1` 9 records later: heavy on screen, a
-        // light's hit and lunge on the server.
-        let next = next.or_else(|| {
-            (named && self.charge.is_none_or(|charge| charge.charged)).then(|| {
-                next_charge(stance, self.combo, counter, counter).map_or(
-                    Charge::pressed(0, counter),
-                    |charge| Charge {
-                        from_ms: 0,
-                        starts_in: counter,
-                        ..charge
-                    },
-                )
-            })
-        });
-        // The early key waits only while the attack it came in plays.
-        let playing = self.combo.is_some_and(|last| {
-            stance
-                .schedule(last.step)
-                .and_then(|schedule| schedule.attack(last.kind))
-                .is_some_and(|attack| {
-                    records_ms(counter.wrapping_sub(last.record)) < attack.length_ms
-                })
-        });
-        self.early = self.down
-            && playing
-            && match (pressed, next) {
-                (true, None) => true,
-                (_, Some(_)) => false,
-                (false, None) => self.early,
-            };
-        self.charge = match next {
-            Some(next) => Some(next),
-            None if pressed => None,
-            None => self
-                .charge
-                .map(|charge| charge.after_record(counter, share)),
-        };
-        if named {
-            self.charge = self.charge.map(|charge| Charge {
-                named: !charge.charged,
-                ..charge
-            });
-        }
-        let charge = self.charge?;
-        let Some(schedule) = stance.schedule(charge.step) else {
-            self.charge = None;
-            return None;
-        };
-        // The hold counts from the step's start, in the frame time of the records since the
-        // press.
-        let since_press_ms = charge.since_press_ms();
-        let held_ms = since_press_ms.saturating_sub(charge.from_ms);
-        let pressed_ms = record_ms.saturating_sub(since_press_ms);
-        // A buffered step starts after the press, maybe after this record.
-        let step_ms = pressed_ms.saturating_add(charge.from_ms);
-        let in_light = schedule
-            .released(held_ms)
-            .is_some_and(|(kind, _)| kind == AttackKind::Light);
-        let (kind, after_ms) = if lets_go(stance.light_when_not_held, record.attack_key(), in_light)
-        {
-            self.charge = None;
-            if charge.charged {
-                return None;
-            }
-            schedule.released(held_ms)?
-        } else if let Some(charged_at_ms) = schedule.charged_at_ms
-            && !charge.charged
-            && since_press_ms >= charge.from_ms
-            && (held_ms >= charged_at_ms || (charge.named && held_ms > 0))
-            && schedule.charged.is_some()
-        {
-            // The charged attack starts while the key is held (retail newchar capture: the
-            // greatsword's 2071 came 998 and 1110 ms after the press, before the releases at
-            // 1181 and 1633 ms), or in the record after a charge the client named
-            // ([`AttackKeys::name_charge`]).
-            self.charge = Some(Charge {
-                charged: true,
-                ..charge
-            });
-            let after_ms = if charge.named { held_ms } else { charged_at_ms };
-            (AttackKind::Charged, after_ms)
-        } else {
-            return None;
-        };
-        let started_ms = step_ms.saturating_add(after_ms);
-        let attack = KeyAttack {
-            step: charge.step,
-            kind,
-            started_ms,
-            pressed_ms,
-        };
-        let due = charge.starts_in.wrapping_add(records_in(after_ms));
-        if kind == AttackKind::Light && counter_is_newer(due, counter) {
-            self.queued = Some(QueuedStep {
-                attack,
-                due,
-                continues_combo,
-            });
-            return self.queued_due(record, record_ms);
-        }
-        if continues_combo {
-            self.combo = Some(ComboState {
-                step: charge.step,
-                kind,
-                started_ms,
-                record: counter,
-            });
-        }
-        Some(attack)
-    }
-
-    /// Reads `record` at `record_ms` for a stance that aims, aimed in it, whose shots the
-    /// player sequence table does not have (a bow and a gun fire the shots their slayer state
-    /// shows: [`SimWorld::attack_input`]): a press (`pressed`, [`AttackKeys::pressed_in`])
-    /// draws, and the release shoots the aimed shot at once, or when [`AIMED_SHOT_GAP_MS`] after
-    /// the last shot ends; holding the key shoots nothing.
-    ///
-    /// Observed (4,885 retail bow shots of 42 ledgers, 2026-11-17): the arrow spawned a median
-    /// 77 ms after the key's release (p10 27, p90 152 ms), a tap of 50 ms fired too, and no
-    /// arrow came on a hold without a release. Live 2026-11-17: the hold's charged attack shot
-    /// 0.23 s after the press with the aim then, and its 1.8 s `Bow_Gunbutt` held off the next
-    /// presses, so the arrows the client showed at its releases did not exist or missed. The
-    /// drawn shot of a long hold (retail: 125 m/s after 700 ms, its own damage row) is not built:
-    /// the aim's charged shot reads as its plain one here (Unknown: its damage).
-    fn aimed_record(
-        &mut self,
-        pressed: bool,
-        record: &InputRecord,
-        (record_ms, share): (u64, u32),
-        continues_combo: bool,
-    ) -> Option<KeyAttack> {
-        let counter = record.u16_after_mask;
-        self.charge = if pressed {
-            Some(Charge::pressed(0, counter))
-        } else {
-            self.charge
-                .map(|charge| charge.after_record(counter, share))
-        };
-        self.queued = None;
-        if !record.attack_released() {
-            return None;
-        }
-        let since_press_ms = self.charge.take()?.since_press_ms();
-        let ready_ms = self
-            .combo
-            .map_or(0, |last| last.started_ms.saturating_add(AIMED_SHOT_GAP_MS));
-        let attack = KeyAttack {
-            step: 0,
-            kind: AttackKind::Light,
-            started_ms: record_ms.max(ready_ms),
-            pressed_ms: record_ms.saturating_sub(since_press_ms),
-        };
-        if continues_combo {
-            self.combo = Some(ComboState {
-                step: attack.step,
-                kind: attack.kind,
-                started_ms: attack.started_ms,
-                record: counter,
-            });
-        }
-        Some(attack)
-    }
-}
-
 /// How the attack key of a player starts its attacks, by the weapon in its hand
 /// ([`SimWorld::attack_input`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -899,10 +277,9 @@ pub enum KeyFire {
     /// sword in hand while the client held the blunderbuss).
     SpreadShot,
     /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
-    /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
-    /// the key starts no attack of its own. A staff's cast is its spell's, which the runner casts.
-    /// A magic weapon also lands the melee swings its runner plays
-    /// ([`super::abilities::AbilityRun::take_swings`]): the void blade's light and heavy attacks.
+    /// fires the shots its script fires ([`super::script_events`]): the key starts no attack of
+    /// its own. A staff's cast is its spell's, which the runner casts.
+    /// A magic weapon also lands the melee swings its script plays: the void blade's light and heavy attacks.
     SeenShots,
 }
 
@@ -939,54 +316,6 @@ impl KeyFire {
             && !SimWorld::swings(stance)
     }
 }
-
-/// A basic attack of the stance that the player's action lists started: the full-body layer of
-/// the script runner plays the attack's fragment ([`Stance::attack_of_fragment`]) from the input
-/// record it started in. For a melee stance whose key starts its attacks ([`KeyFire::Attacks`])
-/// the attack, its swing and its lunge start in that record, as the client's own does.
-///
-/// Observed (live 2026-12-11 21:34:20.69 UTC, a sword's held charge, client trace
-/// `ownaction-body-20261211b` and the sim's `runner layers` lines): the client (own layers
-/// `9:61362:593`) and the runner (plays `(0, 9, Some(593), "Attack_Heavy_Charged")`) started the
-/// charged attack in record 61362; the attack keys' own timer started it in record 61368. The
-/// lunge came six records late, the client's 2.27 m lunge passed the 1 m full correction and
-/// snapped back. Over the play the keys' charged attacks came 2 records after the runner's in 25
-/// of 33 starts and up to 6 in held chains; the client's came in the runner's record in 37 of 38
-/// (`local-data/scratch-work/attack-start-lag-20261211`).
-///
-/// Each record is its own: every start of one message makes its own attack in its own record,
-/// and the second of them is too fast ([`AttackRefusal::TooFast`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct RunnerAttack {
-    /// The input record it started in.
-    record: u16,
-    /// The frame time of `record`, s: its fragment counts that whole frame ([`hit_start_ms`]).
-    frame_s: f32,
-    /// Its combo step.
-    step: usize,
-    /// Its kind.
-    kind: AttackKind,
-}
-
-impl RunnerAttack {
-    /// The basic attack of `stance` whose fragment the full-body layer started in `start`;
-    /// `None` for a fragment of no basic attack.
-    fn of(start: &super::slayer::BodyStart, stance: &Stance, lead: u16) -> Option<Self> {
-        let (step, kind) = stance.attack_of_fragment(&start.play.fragment)?;
-        Some(Self {
-            record: start.counter.wrapping_sub(lead),
-            frame_s: start.frame_s,
-            step,
-            kind,
-        })
-    }
-}
-
-/// The kind of a shot that the script runner fired for a key that fires seen shots
-/// ([`KeyFire::SeenShots`]): the swing's kind marks an attack key's attack, whose first hit keeps
-/// the attack interval ([`PlayerSwing::kind`]). The shot plays the stance's shot of the fragment
-/// that fired it ([`Stance::fired_shot`]), with or without the right-click.
-const RUNNER_SHOT_KIND: AttackKind = AttackKind::Light;
 
 /// The root motion of the basic attack `attack` (its action's `AnimationDrivenMotion`,
 /// [`BasicAttack::motion`]) moves `body` from `since_ms` after its start on (below 0: it starts
@@ -1026,20 +355,6 @@ pub fn start_attack_motion(
         ground,
         sea_level_m,
     ))
-}
-
-/// How long before `now_ms` a motion that starts at `started_ms` started, ms (below 0: it starts
-/// that much later).
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "a motion starts within seconds of its message"
-)]
-fn since_start_ms(started_ms: u64, now_ms: u64) -> f32 {
-    if now_ms >= started_ms {
-        (now_ms - started_ms) as f32
-    } else {
-        -((started_ms - now_ms) as f32)
-    }
 }
 
 /// The body that the `Homing` clip of the melee attack `attack` takes a player at `from` to,
@@ -1090,21 +405,6 @@ pub fn homing_body_among(
     homing_body(attack, from, aim, &places)
 }
 
-/// The least time between two aimed shots: a release before it shoots when it ends (Observed,
-/// retail bow shots of 42 ledgers: shot to shot p5 531 ms, a sharp peak at 520 to 540 ms; 498
-/// arrows came 250 to 700 ms after their release and about 532 ms after the shot before).
-const AIMED_SHOT_GAP_MS: u64 = 530;
-
-/// A buffered combo step starts this long after its link's instant clip: in the input record
-/// after the one that reaches it (Observed, retail newchar 2026-09-18, the own slayer starts by
-/// record counter: the tutorial sword's second step 17 records after the first's light, its
-/// link at 533 ms = 16 records; its third 14 after the second, link 433 ms = 13; the next chain
-/// 28 after the ender, link 900 ms = 27; the great sword's second step 22 records after the
-/// first's light, link 700 ms = 21; its next chain 24 after the ender, link 767 ms = 23).
-const BUFFERED_STEP_DELAY_MS: u16 = INPUT_RECORD_MS;
-/// [`BUFFERED_STEP_DELAY_MS`] in input records.
-const BUFFERED_STEP_DELAY_RECORDS: u16 = 1;
-
 /// Whether `record` names, in its input row 1, a sequence whose retail follow-up the server
 /// starts at once, not at the release ([`PlayerSequences::follow_up`]): a chained charge whose
 /// charged attack starts in the next record ([`AttackKeys::name_charge`]).
@@ -1113,80 +413,6 @@ pub fn names_answered_charge(sequences: &PlayerSequences, record: &InputRecord) 
         .slayer_input()
         .and_then(|input| sequences.follow_up(input.sequence))
         .is_some_and(|follow_up| !follow_up.at_release)
-}
-
-/// Whether a record with the attack key bits `key` lets a charge go: the key's release, or,
-/// while the charge would give its light (`in_light`) and its stance's lights come on a "not
-/// held" test (`light_when_not_held`, [`Stance::light_when_not_held`]), a record that holds
-/// neither the press nor the hold input ([`AttackKeyBits::held_now`]), as the client's charge
-/// fragment tests it. A heavy attack waits for the release (the sword's `Attack_Heavy` comes on
-/// `Attack_Primary_Released`, `player_sword.adb`).
-///
-/// Observed (live 2026-12-03 00:23:41 to 00:23:51 UTC, a life staff, client trace): presses
-/// held 5 and 39 records whose hold input went off in the record after the press; the client
-/// played its light cast (`139`) in that record each time, ours at the release input, and the
-/// client took our press sequence (`933`) back and played both again at each own state.
-pub(super) const fn lets_go(light_when_not_held: bool, key: AttackKeyBits, in_light: bool) -> bool {
-    key.released || (light_when_not_held && in_light && !key.held_now())
-}
-
-/// The charge a press of the attack key read in the record `pressed_at` starts in `stance` after
-/// the attack `combo`, the press counted in the record `link_record` (the record before
-/// `pressed_at` for an early key, [`AttackKeys::record`]): while that attack plays, a press in
-/// one of its links starts the link's step (at the press, or in the record after the link's
-/// instant clip when buffered), and a press before its links starts nothing (retail newchar
-/// capture, 2026-09-18: every light attack of a greatsword chain started at least 706 ms after
-/// the one before, the instant clip of `Attack_Primary` at 700 ms, though the player pressed
-/// every 170 ms); after it, or without one, the stance's first step starts at the press. The
-/// time in the attack counts the records since its own ([`AttackKeys::queued_due`]), not the
-/// time they came in.
-fn next_charge(
-    stance: &Stance,
-    combo: Option<ComboState>,
-    pressed_at: u16,
-    link_record: u16,
-) -> Option<Charge> {
-    let first = Charge::pressed(0, pressed_at);
-    let Some(last) = combo else {
-        return Some(first);
-    };
-    let Some(attack) = stance
-        .schedule(last.step)
-        .and_then(|schedule| schedule.attack(last.kind))
-    else {
-        return Some(first);
-    };
-    let since_ms = records_ms(link_record.wrapping_sub(last.record));
-    if since_ms >= attack.length_ms {
-        return Some(first);
-    }
-    attack
-        .links
-        .iter()
-        .find(|link| link.from_ms <= since_ms && since_ms < link.until_ms)
-        .map(|link| {
-            let pressed = Charge::pressed(link.step, pressed_at);
-            link.starts_at_ms.map_or(pressed, |at| Charge {
-                from_ms: (at + u64::from(BUFFERED_STEP_DELAY_MS)).saturating_sub(since_ms),
-                starts_in: last
-                    .record
-                    .wrapping_add(records_in(at))
-                    .wrapping_add(BUFFERED_STEP_DELAY_RECORDS),
-                ..pressed
-            })
-        })
-}
-
-/// The 30 Hz input records in `ms`, to the nearest record (a step's due record,
-/// [`AttackKeys::queued_due`]).
-fn records_in(ms: u64) -> u16 {
-    let records = (ms * u64::from(RECORDS_PER_SECOND) + MS_PER_SECOND / 2) / MS_PER_SECOND;
-    u16::try_from(records).unwrap_or(u16::MAX)
-}
-
-/// The time of `records` 30 Hz input records, ms.
-fn records_ms(records: u16) -> u64 {
-    u64::from(records) * MS_PER_SECOND / u64::from(RECORDS_PER_SECOND)
 }
 
 /// A health amount as the `f32` of the wire (hit messages, the vitals block).
@@ -1201,31 +427,18 @@ pub(super) const fn amount_of(amount: u32) -> f32 {
 /// 1.5 m, inside every creature's reach).
 const LUNGE_GAP_M: f32 = 0.4;
 
-/// Where the motion `motion` of an attack carries a player's body that started it at `start`,
-/// `since_ms` after its start, facing `facing`: its offset (right and forward) turned to that
-/// facing, the forward travel stopped where the body would touch the homing target's (`target`,
-/// its place and body), as the client's capsule stops at a mob's.
-fn lunge_place(
-    motion: &AttackMotion,
-    start: Position,
-    facing: f32,
-    since_ms: u64,
-    target: Option<(Position, Capsule)>,
-) -> Position {
-    // An attack of a few seconds.
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let [right, forward] = motion.offset_at(since_ms as f32);
-    let forward = target.map_or(forward, |(at, body)| {
-        let stop_m = PLAYER_CAPSULE.radius_m + body.radius_m;
-        forward.min((start.horizontal_distance(body.nearest(at, start)) - stop_m).max(0.0))
-    });
-    // Yaw 0 faces +y; yaw grows toward -x (see `yaw_toward`).
-    let (sin, cos) = facing.sin_cos();
-    Position {
-        x: start.x - sin * forward + cos * right,
-        y: start.y + cos * forward + sin * right,
-        z: start.z,
-    }
+/// The record flags of the compiled target lock (Observed: the character method `FUN_1448969f0`
+/// tests `(flags & 0x800000100) == 0x800000100`): the camera lock (bit 8, `IfCameraLockActive`,
+/// `FUN_142bf58d0`) and the lock target flag (bit 35).
+const TARGET_LOCK_FLAGS: u64 = 0x8_0000_0100;
+/// The record flag the target lock needs off (Observed: `FUN_1448969f0` gives false while
+/// `flags & 0x400000000` is set).
+const LOCK_COMPONENT_FLAG: u64 = 0x4_0000_0000;
+
+/// Whether the input record flags `record_flags` hold the compiled target lock
+/// ([`TARGET_LOCK_FLAGS`], [`LOCK_COMPONENT_FLAG`]).
+const fn record_target_lock(record_flags: u64) -> bool {
+    record_flags & TARGET_LOCK_FLAGS == TARGET_LOCK_FLAGS && record_flags & LOCK_COMPONENT_FLAG == 0
 }
 
 /// The fewest input records between two spread shots of the shot attack `attack` for a client
@@ -1246,7 +459,7 @@ fn lunge_place(
 /// takes it; a client whose frames run ahead of the server's clock counts for the anti-cheat
 /// score ([`super::InputTime`], [`super::anti_cheat::Suspect::ClockAhead`]).
 fn shot_records(attack: &BasicAttack, frame_s: f32) -> u64 {
-    attack.next_attack_from_ms() / clock_ms(frame_us(frame_s)).max(u64::from(INPUT_RECORD_MS))
+    attack.next_attack_from_ms() / nearest_ms(f64::from(frame_s)).max(u64::from(INPUT_RECORD_MS))
 }
 
 /// The pellets of a shot with the Nine effect (`Blunderbuss_Nine`): its radb shots have 2
@@ -1272,22 +485,19 @@ const NINE_EFFECT: &str = "Blunderbuss_Nine";
 /// the aim tag and the target lock. The eight shots differ in their disc radius and sectors only:
 /// all have a 14 m range. Retail captures: the shooter's answers named 230, 233, 231 and 234;
 /// other players' locked shots 239 and 232.
-struct PrimaryShotFacts<'a> {
-    /// The script runner's Mannequin tags. The aim key's `Firearm_ReadyWeapon` sets
-    /// `AimDownSights` as it starts and clears it as it stops
-    /// (`playeractions_firearms.actionlist`, Observed; the compiled shot conditions read it as
-    /// tag 3), and the server's runner runs the client's firearms list, so its tags are the
-    /// client's (Inferred).
-    tags: &'a [String],
+struct PrimaryShotFacts {
+    /// The tags of the player's script (the compiled shot conditions read `AimDownSights` as
+    /// tag 3, Observed).
+    tags: ScriptTags,
     /// The shot has [`EIGHT_PELLETS`]: the Nine effect.
     nine: bool,
     /// The newest input record holds the compiled target lock ([`record_target_lock`]).
     lock: bool,
 }
 
-impl CageWorld for PrimaryShotFacts<'_> {
+impl CageWorld for PrimaryShotFacts {
     fn tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
+        self.tags.holds(tag)
     }
 
     fn marker(&self, _marker: &str) -> bool {
@@ -1311,7 +521,7 @@ impl CageWorld for PrimaryShotFacts<'_> {
     }
 }
 
-impl PrimaryShotFacts<'_> {
+impl PrimaryShotFacts {
     /// The primary shot of `stance` that these facts fire: the hip fire ([`AttackKind::Light`])
     /// or the aimed fire ([`Stance::aimed_attack`]), with the row, the hit and the shot of its
     /// first clip whose condition holds ([`BasicAttack::pick_case`]); `None` when no clip of
@@ -1355,8 +565,6 @@ const SHRAPNEL_DAMAGE_ROW: &str = "Blunderbuss_Azoth_Shrapnel";
 /// answer named 225.
 #[derive(Debug, Clone, Copy)]
 struct ShrapnelBlast {
-    /// The strike's number in the player's ability run ([`SimWorld::cut_ability_strike`]).
-    strike: u64,
     /// How far its shot reaches (the radb shot's `m_maxRange`), m.
     range_m: f32,
     /// Its radb shot: the answer's config.
@@ -1392,12 +600,16 @@ pub(super) struct MobHitStyle {
     stagger: f32,
     /// What it adds to the reaction count of a player it shakes ([`AttackRow::stun_breakout`]).
     breakout: f32,
+    /// It is forced ([`AttackRow::forced`]).
+    forced: bool,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
 /// player ([`super::hit_reaction`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Blow {
+    /// Its damage row, which says how it moves the player ([`nw_content::combat::ImpactRow`]).
+    pub row: Option<RowKey>,
     /// The stamina its block takes.
     pub stamina: f32,
     /// A projectile's hit: only a weapon with `CanBlockRanged` blocks it.
@@ -1412,6 +624,8 @@ pub struct Blow {
     pub stagger: f32,
     /// What it adds to the reaction count ([`MobHitStyle::breakout`]).
     pub breakout: f32,
+    /// It is forced ([`AttackRow::forced`]).
+    pub forced: bool,
     /// It was a critical hit: a player's hit that rolled a crit (a mob's hit never rolls one).
     pub critical: bool,
 }
@@ -1432,6 +646,7 @@ impl MobHitStyle {
         hit_stun: 0,
         stagger: 0.0,
         breakout: 0.0,
+        forced: false,
     };
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
@@ -1452,6 +667,7 @@ impl MobHitStyle {
     /// What a block does with the hit.
     pub(super) const fn blow(self) -> Blow {
         Blow {
+            row: self.row,
             stamina: self.block_stamina,
             ranged: self.ranged,
             blockable: self.blockable,
@@ -1459,6 +675,7 @@ impl MobHitStyle {
             hit_stun: self.hit_stun,
             stagger: self.stagger,
             breakout: self.breakout,
+            forced: self.forced,
             critical: false,
         }
     }
@@ -1517,73 +734,15 @@ pub struct Aim {
     pub camera: Option<Position>,
 }
 
-/// A player's basic attack, or the hit of an ability's fragment, that has not landed yet.
+/// A shot of a player's script.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerSwing {
-    attacker: ConnectionRef,
-    aim: Aim,
-    /// The attack key's attack; `None` for an ability's hit
-    /// ([`SimWorld::start_ability_strike`]).
-    kind: Option<AttackKind>,
-    /// An ability's hit: its number in the player's ability run, which cuts it
-    /// ([`super::abilities::AbilityEvent::StrikeCut`]).
-    strike: Option<u64>,
-    /// When its action stopped: it strikes nothing after this ([`SimWorld::cut_ability_strike`]).
-    cut_ms: Option<u64>,
+    /// Who fires.
+    pub(super) attacker: ConnectionRef,
+    /// Its aim.
+    pub(super) aim: Aim,
+    /// The shot.
     pub(super) attack: BasicAttack,
-    /// When the attack started.
-    pub(super) started_ms: u64,
-    /// The earliest time it lands.
-    not_before_ms: u64,
-    /// The targets its shapes hit, each with the damage key of the hit
-    /// ([`MeleeShape::same_hit`]): a target takes one hit per key.
-    hits: Vec<(String, u64)>,
-    /// When its shapes were last swept.
-    swept_ms: Option<u64>,
-    /// Where the attacker's body stood when it started: the attack's own motion carries the
-    /// swing from there ([`lunge_place`]); `None` when the body was not known.
-    start: Option<Position>,
-}
-
-impl PlayerSwing {
-    /// When it lands first: its damage window opens, its projectile or hit scan fires.
-    fn due_ms(&self) -> u64 {
-        let after_ms = match self.attack.hit {
-            AttackHit::Melee { window_ms, .. } => window_ms[0],
-            AttackHit::Projectile { fire_ms, .. } | AttackHit::HitScan { fire_ms, .. } => fire_ms,
-        };
-        self.started_ms
-            .saturating_add(after_ms)
-            .max(self.not_before_ms)
-    }
-
-    /// When its damage window closes (its fire time for a shot), or its action stopped.
-    fn closes_ms(&self) -> u64 {
-        let closes_ms = match self.attack.hit {
-            AttackHit::Melee { window_ms, .. } => self
-                .started_ms
-                .saturating_add(window_ms[1])
-                .max(self.not_before_ms),
-            AttackHit::Projectile { .. } | AttackHit::HitScan { .. } => self.due_ms(),
-        };
-        self.cut_ms
-            .map_or(closes_ms, |cut_ms| closes_ms.min(cut_ms))
-    }
-
-    /// Whether its action stopped before it landed first: it lands no more.
-    fn cut_before_due(&self) -> bool {
-        self.cut_ms.is_some_and(|cut_ms| cut_ms < self.due_ms())
-    }
-
-    /// Whether it is the swing of the player of `connection`.
-    pub(super) fn is_of(&self, connection: &ConnectionRef) -> bool {
-        self.attacker == *connection
-    }
-
-    /// Whether it began to land by `now_ms`: a hit reaction then stops it no more.
-    pub(super) fn opened(&self, now_ms: u64) -> bool {
-        now_ms >= self.due_ms()
-    }
 }
 
 /// What a hit for another sim carries besides its amount and threat.
@@ -1598,14 +757,6 @@ enum RemoteBlow {
     },
 }
 
-/// What a due swing did.
-enum Landing {
-    /// It landed or missed: its results.
-    Done(Vec<Result<AttackOutcome, AttackRefusal>>),
-    /// Its damage window is still open: the hits of this tick.
-    Waiting(Vec<Result<AttackOutcome, AttackRefusal>>),
-}
-
 /// Milliseconds per client input record (retail: 34 ms apart, median; input note).
 pub const INPUT_RECORD_MS: u16 = 33;
 
@@ -1613,8 +764,6 @@ pub const INPUT_RECORD_MS: u16 = 33;
 const RECORDS_PER_SECOND: u16 = 30;
 /// [`RECORDS_PER_SECOND`] as a rate.
 const RECORDS_PER_S: f32 = RECORDS_PER_SECOND as f32;
-/// Milliseconds in a second.
-const MS_PER_SECOND: u64 = 1_000;
 /// A 30 Hz input record in [`record_share`] units.
 pub const ONE_RECORD_SHARE: u32 = 1_000;
 /// The longest frame time a record counts, in [`record_share`] units: a record of the client's
@@ -1643,12 +792,6 @@ pub fn record_share(frame_s: f32) -> u32 {
     share.clamp(0.0, THROTTLED_RECORD_SHARE as f32) as u32
 }
 
-/// The time on the hold of `share` ([`record_share`] units), ms: a 30 Hz record counts
-/// [`INPUT_RECORD_MS`].
-pub(super) fn share_ms(share: u64) -> u64 {
-    share.saturating_mul(u64::from(INPUT_RECORD_MS)) / u64::from(ONE_RECORD_SHARE)
-}
-
 /// How far behind the last record a record may come and still be an older copy; a record
 /// further behind is the client's new count. The client starts its record counter again at 1
 /// when it loads a level (live 2026-09-18, our run-9 capture: 11336, then 1 at the open-world
@@ -1662,14 +805,6 @@ const COUNTER_RESTART_GAP: i16 = 512;
 pub(super) const fn counter_is_newer(counter: u16, last: u16) -> bool {
     let ahead = counter.wrapping_sub(last) as i16;
     ahead > 0 || ahead < -COUNTER_RESTART_GAP
-}
-
-/// The time of input record `counter` of a message read at `now_ms` whose newest record is
-/// `newest`: one record time ([`INPUT_RECORD_MS`]) before the newer one. The client sends the
-/// newest record first, then older copies (swing note: counters 7290, 7289, 7288).
-pub(super) fn record_ms(now_ms: u64, newest: Option<u16>, counter: u16) -> u64 {
-    let behind = newest.map_or(0, |newest| newest.wrapping_sub(counter));
-    now_ms.saturating_sub(u64::from(behind.saturating_mul(INPUT_RECORD_MS)))
 }
 
 /// One attack of a player on another player.
@@ -1901,8 +1036,8 @@ impl SimWorld {
 
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
     /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
-    /// other side ([`SimWorld::structure_places`]), and the PvP camps of its PvP foes
-    /// ([`SimWorld::camp_places`]). A mob with a hit box (a damageable
+    /// other side ([`SimWorld::structure_places`]), and the PvP camps
+    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes. A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
@@ -1924,6 +1059,7 @@ impl SimWorld {
         places.extend(self.object_places());
         places.extend(self.quest_object_places(entity));
         places.extend(self.camp_places(entity));
+        places.extend(self.pylon_places(entity));
         places
     }
 
@@ -2108,6 +1244,7 @@ impl SimWorld {
             hit_stun: row.hit_stun,
             stagger: row.stagger(&weapon) as f32,
             breakout: row.stun_breakout as f32,
+            forced: row.forced,
         };
         let Some((amount, guard)) = self.defend(
             target_entity,
@@ -2220,6 +1357,10 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.camp_hit((entity, number, attacker), target, damage_id, now_ms)
+        {
+            return outcome;
+        }
+        if let Some(outcome) = self.pylon_hit((entity, number, attacker), target, damage_id, now_ms)
         {
             return outcome;
         }
@@ -2543,7 +1684,7 @@ impl SimWorld {
                 self.player_hit_effects(target, number, row_key, hit.amount);
             }
             if view.owner.is_none() {
-                let pull_m = row.pull.of_hit(block.is_some(), hit.crit);
+                let pull_m = row.impact.of_hit(block.is_some(), hit.crit).pull_m();
                 self.pull_mob(entity, target, pull_m, pull_to);
             }
         }
@@ -2596,7 +1737,7 @@ impl SimWorld {
     /// Mob `mob` of this sim goes up to `metres` over the floor toward `centre`, the centre of
     /// the spell area that pulled it, and stops there; with no `centre`, toward player `entity`
     /// that pulled it, and stops where its body meets the player's
-    /// ([`nw_content::combat::PullRow`]). Inferred: a pull does not carry a mob through its
+    /// ([`nw_content::combat::ImpactRow`]). Inferred: a pull does not carry a mob through its
     /// puller (Reap's pulls end a metre or less in front of the player from the far end of its
     /// pull capsule), and an area's pull gathers its mobs at its centre (the Gravity Well
     /// vortex's `GreatAxe_GravityWell_Vortex`, 7 m in a 4 m area).
@@ -2729,7 +1870,7 @@ impl SimWorld {
                 .map(|row| (row, blast.range_m, blast.config, None)),
             None => data.stance(held.0.stance).and_then(|stance| {
                 let facts = PrimaryShotFacts {
-                    tags: player.slayer.cage_tags(),
+                    tags: player.slayer.script_tags(),
                     nine: request.pellets.len() == EIGHT_PELLETS,
                     lock: target_locked,
                 };
@@ -2863,18 +2004,6 @@ impl SimWorld {
         }
     }
 
-    /// Uses the quick slot items whose press is due at `now_ms`, at server time `server_ms` (ms
-    /// since 2000-01-01).
-    pub(super) fn drink_due(&mut self, now_ms: u64, server_ms: u64) {
-        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.drinks)
-            .into_iter()
-            .partition(|(_, _, at)| now_ms >= *at);
-        self.drinks = later;
-        for (number, quick_slot, _) in due {
-            self.drink(number, quick_slot, now_ms, server_ms);
-        }
-    }
-
     /// The player `number` uses the item of its quick slot `quick_slot` (a paperdoll slot,
     /// [`slot::QUICK_SLOTS`]) at `now_ms`. A healing potion is
     /// drunk unless the slot is empty, holds a disabled item (`javelin.disabled-item-classes`),
@@ -2885,7 +2014,7 @@ impl SimWorld {
     /// 4298 tells a healer of another player). Another consumable (food: live 2026-10-29, the
     /// light ration gave no buff from the quick slot) is used as from the bag
     /// ([`SimWorld::consume`]).
-    fn drink(&mut self, number: u64, quick_slot: u32, now_ms: u64, server_ms: u64) {
+    pub(super) fn drink(&mut self, number: u64, quick_slot: u32, now_ms: u64, server_ms: u64) {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
@@ -3079,572 +2208,41 @@ impl SimWorld {
         Ok(to)
     }
 
-    /// Keeps whether the player holds block, starts a dodge roll on a new press of the dodge key
-    /// and a quick slot use on a new press of a quick slot key (the first, newest record), then
-    /// reads the attacks (a press and its release) in the records of `records` not read before,
-    /// oldest first, with the stance of the weapon the attack key uses: a release picks the light or
-    /// heavy attack by the hold, a hold to the charge starts the charged attack
-    /// ([`Stance::released`]); a bow or a gun fires the shots its script runner fired
-    /// ([`super::abilities::AbilityRun::take_shots`]), not attacks of its keys. The first
-    /// attack starts ([`SimWorld::player_swings_due`] lands it; the script runner's cast lands
-    /// a shot that the spell of its action is:
-    /// [`nw_sim_core::cage_runner::CageRunner::is_spell_shot`]); the others of the same message
-    /// are [`AttackRefusal::TooFast`], which this returns.
-    /// The counter of the newest record carries over to the next message. Nothing for a
-    /// connection without a player. A charge that plays after the newest record holds the
-    /// body's movement keys ([`SimWorld::hold_body_in_charge`]).
-    pub fn attack_input(
-        &mut self,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let outcomes = self.read_attack_input(connection, records, now_ms);
-        self.hold_body_in_charge(connection, now_ms);
-        outcomes
-    }
-
-    /// The body of the player of `connection` stands in the charge its attack key plays
-    /// ([`AttackKeys::charge_play`], [`TrackedBody::start_charge`]) from the charge's start on,
-    /// and its keys move it again once no charge plays.
-    fn hold_body_in_charge(&mut self, connection: &ConnectionRef, now_ms: u64) {
+    /// Notes what the input records `records` (the newest first) of the player of `connection`
+    /// leave for the fights: the target it locks, and whether its script guards it after them. Its
+    /// attacks, dodges, blocks and item uses are the script's own ([`super::script_step`]).
+    pub fn attack_input(&mut self, connection: &ConnectionRef, records: &[InputRecord]) {
         let Some(entity) = self.by_connection.get(connection).copied() else {
             return;
         };
-        let Some(charge_play) = self
-            .world
-            .get::<Vitals>(entity)
-            .map(|vitals| vitals.keys.charge_play())
-        else {
-            return;
-        };
-        let Some(at) = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-        else {
-            return;
-        };
-        let root = match charge_play {
-            ChargePlay::Plays { step, .. } => {
-                let data = Arc::clone(&self.combat.data);
-                let (_, stance) = self.key_stance(&data, entity);
-                stance
-                    .and_then(|stance| stance.step_charge_motion(step))
-                    .cloned()
-            }
-            ChargePlay::None | ChargePlay::Waits => None,
-        };
-        let characters = self.character_bodies_near(at);
-        let level = Arc::clone(&self.ground);
-        let sea_level_m = self.settings.ocean_level_m;
-        let moved_to = {
-            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                return;
-            };
-            match charge_play {
-                ChargePlay::None => player.tracked.end_charge(),
-                ChargePlay::Waits => {}
-                ChargePlay::Plays { played_ms, .. } => {
-                    let with_solids = player
-                        .solids
-                        .clone()
-                        .map(|solids| LevelGround::new(&*level, solids));
-                    let level: &dyn Ground = match &with_solids {
-                        Some(ground) => ground,
-                        None => &*level,
-                    };
-                    let ground = AmongCharacters {
-                        ground: level,
-                        characters: &characters,
-                        player_height_m: player.tracked.capsule_shape().height_m(),
-                    };
-                    #[allow(clippy::cast_precision_loss, reason = "a charge of a few seconds")]
-                    let since_ms = played_ms as f32;
-                    player
-                        .tracked
-                        .start_charge(root.as_ref(), since_ms, &ground, sea_level_m);
-                }
-            }
-            player.tracked.position()
-        };
-        if moved_to != at
-            && let Err(refusal) = self.move_to(connection, moved_to, now_ms)
-        {
-            tracing::debug!(?refusal, "charge hold move refused");
-        }
-    }
-    /// How the attack key of `entity` fires and the stance it attacks with: the stance of the
-    /// weapon in the hand (none for a spread-shot weapon, whose shots come through their own
-    /// request, [`KeyFire::SpreadShot`]), else of the bare hands; the stance's variant of a
-    /// stance effect the player holds.
-    fn key_stance<'d>(
-        &self,
-        data: &'d CombatData,
-        entity: Entity,
-    ) -> (KeyFire, Option<&'d Stance>) {
-        let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
-        let fire = KeyFire::of(data, held.as_ref());
-        let stance = if fire == KeyFire::SpreadShot {
-            None
-        } else {
-            held.map_or_else(
-                || self.bare_stance(data, entity),
-                |weapon| data.stance(weapon.stance),
-            )
-        };
-        // A stance effect the player holds (the great sword's `Greatsword_Stance_Offense`)
-        // gives the stance's variant: its own attacks and charge times.
-        let stance = stance.map(|stance| {
-            let effects = self
-                .world
-                .get::<Player>(entity)
-                .map(|player| &player.status_effects);
-            stance.with_effects(|effect| {
-                effects.is_some_and(|effects| effects.holds(lowercase_crc32(effect)))
-            })
-        });
-        (fire, stance)
-    }
-
-    /// Reads the attack keys of one input message ([`SimWorld::attack_input`]).
-    fn read_attack_input(
-        &mut self,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let Some(entity) = self.by_connection.get(connection).copied() else {
-            return Vec::new();
-        };
-        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
-            return Vec::new();
-        };
-        // The shots and swings the runner fired since the last message
-        // ([`super::abilities::FiredShot`]) and the fragments its full-body layer started
-        // ([`RunnerAttack`]), taken every message: a start whose record this message does not
-        // read (an attack key held by the fishing pole or a song) makes no attack later.
-        let (fired, swung, body_starts) = self
-            .world
-            .get_mut::<Player>(entity)
-            .map(|mut player| {
-                (
-                    player.abilities.take_shots(),
-                    player.abilities.take_swings(),
-                    player.slayer.take_body_starts(),
-                )
-            })
-            .unwrap_or_default();
-        let swimming = self.world.get::<Body>(entity).is_some_and(|body| {
-            body.motion.position().z <= self.settings.ocean_level_m + SWIM_HEIGHT_M
-        });
-        self.end_free_reaction(entity, now_ms);
-        if let Some(newest) = records.first() {
-            self.stamina_input(entity, number, newest, swimming, now_ms);
-        }
-        if !self.player_control(entity).may_fight() {
-            tracing::debug!(player = number, "attack keys while stunned");
-            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-                && vitals.reaction.is_some()
-            {
-                // A hit reaction's records start nothing, and they are not read again once it
-                // lets the keys go (Observed, newchar 2026-09-18: the presses of records 7688
-                // and 7693 in the great sword's `2960` started nothing; the press in its end
-                // record 7699 started the press start).
-                for record in records.iter().rev() {
-                    vitals.keys.note_down(record);
-                }
-                vitals.input_counter = records
-                    .first()
-                    .map(|newest| newest.u16_after_mask)
-                    .or(vitals.input_counter);
-                vitals.drop_attack_keys();
-            }
-            return Vec::new();
-        }
-        let data = Arc::clone(&self.combat.data);
-        let (fire, stance) = self.key_stance(&data, entity);
-        let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
-        let spread = fire == KeyFire::SpreadShot;
-        let shoots_as_seen = fire == KeyFire::SeenShots;
-        let right_click = RightClick::of(self.hand_stance(entity));
-        let ability_owns_attack = self
+        let Some((number, blocking)) = self
             .world
             .get::<Player>(entity)
-            .is_some_and(|player| player.slayer.cage_state().plays_ability_step());
-        // A melee stance's basic attacks start where the action lists started them
-        // ([`RunnerAttack`]). A stance that shoots its basic attacks keeps the keys' start
-        // ([`AttackKeys::record`]): the pistol's attacks name no fragment
-        // ([`Stance::attack_of_fragment`]), and no lunge waits on a shot.
-        let runner_starts = fire == KeyFire::Attacks && stance.is_some_and(Self::swings);
-        // The basic attacks the action lists started: the records of this message ran them
-        // ([`SimWorld::move_from_input`]).
-        let lead = self.settings.own_state_lead;
-        let runner_attacks: Vec<RunnerAttack> = stance
-            .filter(|_| runner_starts)
-            .map(|stance| {
-                body_starts
-                    .iter()
-                    .filter_map(|start| RunnerAttack::of(start, stance, lead))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
-            return Vec::new();
+            .map(|player| (player.number, player.script.guards))
+        else {
+            return;
         };
-        // The client sends the newest record first, then older copies with fewer fields (swing
-        // note: counters 7290, 7289, 7288); each record counts once, oldest first, at its own
-        // time: one record time before the newer one. An attack is a press and its release, or a
-        // hold to the charge, of a combo step.
-        let mut attacks: Vec<KeyAttack> = Vec::new();
-        // A new press of the attack key, which draws a sheathed weapon (`Gear::draw_to_attack`).
-        let mut attack_pressed = false;
-        // A new press of the right-click of the weapon to draw (the block key, or the aim key of
-        // a weapon that aims: [`RightClick::of`]), which draws a sheathed weapon as the attack key
-        // does. Observed in 400 retail ledgers: of 1,052 block presses with every main-hand
-        // option sheathed, 487 started the weapon's block or aim within 0.8 s (median 36 ms), and
-        // the aims drew the weapon (median 34 ms). Ours started nothing, and the other players
-        // saw no block (live 2026-11-18). The other key draws nothing: live 2026-12-16, with
-        // block bound apart from aim, the aim key drew a sheathed sword and shield with no
-        // block action, so the hand held no weapon stance and the next block played the wrong
-        // animation.
-        let mut right_click_pressed = false;
-        let newest_counter = records.first().map(|record| record.u16_after_mask);
-        let record_ms_of = |counter: u16| record_ms(now_ms, newest_counter, counter);
-        // A record without a frame time has the newer record's ([`crate::camera::record_views`]).
-        let views = crate::camera::record_views(records);
-        for (record, view) in records.iter().zip(views).rev() {
-            let counter = record.u16_after_mask;
-            if vitals
-                .input_counter
-                .is_some_and(|last| !counter_is_newer(counter, last))
-            {
-                continue;
-            }
-            vitals.input_counter = Some(counter);
-            let pressed = vitals.keys.pressed_in(record);
-            attack_pressed |= pressed;
-            right_click_pressed |= vitals.keys.right_click_pressed_in(record, right_click);
-            let record_ms = record_ms_of(counter);
-            let share = record_share(view.frame_s());
-            if ability_owns_attack {
-                // An active weapon ability owns the attack key (e.g. left-click confirming
-                // Sacred Ground, Light's Embrace, or Ice Storm): do not start a basic attack
-                // charge from the confirm click (live 2026-12-04 `live-20261204h` 22:11:06 and
-                // 22:11:31 UTC: confirm clicks also fired `LifeStaff_PrimaryAttackC1` / `L1=933`).
-                vitals.keys.note_down(record);
-                vitals.drop_attack_keys();
-                continue;
-            }
-            if names_answered_charge(data.player_sequences(), record) {
-                vitals.keys.name_charge();
-            }
-            let key_attack =
-                vitals
-                    .keys
-                    .read(fire, stance, record, (record_ms, share), attacks.is_empty());
-            // A stance that aims, aimed in the record, shoots its aimed shot by the keys
-            // ([`AttackKeys::aimed_record`]): no fragment of the lists names an aimed shot
-            // ([`Stance::attack_of_fragment`]).
-            let aimed = stance.is_some_and(|stance| stance.aimed.is_some()) && record.aim_held();
-            let attack = if runner_starts && !aimed {
-                // The stance's attack starts in the record its action lists started it in, and
-                // counts that record's whole frame ([`RunnerAttack`], [`hit_start_ms`]).
-                runner_attacks
-                    .iter()
-                    .find(|attack| attack.record == counter)
-                    .map(|attack| {
-                        let started_ms =
-                            hit_start_ms(record_ms, clock_ms(frame_us(attack.frame_s)));
-                        let pressed_ms = vitals.keys.runner_started(
-                            (attack.step, attack.kind),
-                            (counter, record_ms),
-                            started_ms,
-                        );
-                        tracing::debug!(
-                            player = number,
-                            counter,
-                            step = attack.step,
-                            kind = ?attack.kind,
-                            started_ms,
-                            "runner starts attack"
-                        );
-                        KeyAttack {
-                            step: attack.step,
-                            kind: attack.kind,
-                            started_ms,
-                            pressed_ms,
-                        }
-                    })
-            } else {
-                // A key attack's fragment starts in this record (an aimed shot that waits for its
-                // gap, [`AIMED_SHOT_GAP_MS`], at its own later start) and counts the whole frame
-                // of its start record, as the runner's fragments do: its windows count from the
-                // start of that frame ([`hit_start_ms`]; retail basic melee hits, findings 6.17
-                // of `2026-12-03-cage-engine.md`).
-                key_attack.map(|attack| KeyAttack {
-                    started_ms: hit_start_ms(
-                        attack.started_ms.max(record_ms),
-                        clock_ms(frame_us(view.frame_s())),
-                    ),
-                    ..attack
-                })
-            };
-            match attack {
-                Some(attack) => attacks.push(attack),
-                // A press or release that starts nothing: a press before the links of the attack
-                // that plays, or a release with no charge (live 2026-11-12: light attacks of some
-                // players started no swing, and the log could not show why).
-                None if !shoots_as_seen && (pressed || record.attack_released()) => {
-                    tracing::debug!(
-                        player = number,
-                        counter,
-                        pressed,
-                        released = record.attack_released(),
-                        stance = stance.is_some(),
-                        keys = ?vitals.keys,
-                        "attack key starts no attack"
-                    )
-                }
-                None => {}
-            }
-        }
-        // The shots the runner fired start at their fragment's start: the time of the record
-        // whose fragment fired them less the fragment's own time then ([`hit_start_ms`]). Each
-        // plays the stance's shot of the fragment that fired it ([`Stance::fired_shot`]), else
-        // that fragment's own hit ([`super::abilities::FiredShot::attack`]). A magic weapon's
-        // stance has no melee row, so the melee swings its runner plays land here too (a Discord
-        // report: only the void blade's first light attack hit). A bow's or a gun's melee swing
-        // (`Bow_Gunbutt`, `Firearm_Gunbutt`) is left out: retail plays neither. The bow's action
-        // never activates (`Not True`), the gun's only with no ammo while weapons need ammo
-        // (`javelin.enable-ammoless-weapons` is on, [`super::abilities::CLIENT_SETTINGS_ON`]),
-        // and no player of 1,252 retail ledgers started either sequence (2502, 3522, 4984) in
-        // any slayer slot (sweep 2026-12-17).
-        let fired = match fire {
-            KeyFire::SeenShots if stance.is_some_and(KeyFire::casts_only) => {
-                fired.into_iter().chain(swung).collect()
-            }
-            KeyFire::SeenShots => fired,
-            KeyFire::Attacks | KeyFire::SpreadShot => Vec::new(),
+        let (Some(newest), Some(mut vitals)) =
+            (records.first(), self.world.get_mut::<Vitals>(entity))
+        else {
+            return;
         };
-        for shot in &fired {
-            let started_ms = hit_start_ms(
-                record_ms_of(shot.record.wrapping_sub(self.settings.own_state_lead)),
-                shot.fragment_elapsed_ms,
-            );
-            attacks.push(KeyAttack {
-                step: 0,
-                kind: RUNNER_SHOT_KIND,
-                started_ms,
-                pressed_ms: started_ms,
-            });
+        let was_blocking = std::mem::replace(&mut vitals.guards, blocking);
+        if was_blocking != blocking {
+            tracing::debug!(player = number, blocking, "block");
+            vitals.guard_broken &= blocking;
         }
-        let fired_attack = fired.into_iter().next().map(|shot| {
-            stance
-                .and_then(|stance| stance.fired_shot(&shot.attack))
-                .unwrap_or(*shot.attack)
-        });
-        let lock_target = records.first().and_then(InputRecord::lock_target);
+        let lock_target = newest.lock_target();
         if std::mem::replace(&mut vitals.lock_target, lock_target) != lock_target {
             tracing::info!(player = number, target = ?lock_target, "lock target");
         }
-        // The runner reads the newest record's flags so too (`super::cage`: a left-out field of
-        // the first record holds the cleared record's zero).
-        vitals.target_locked = records
-            .first()
-            .is_some_and(|newest| record_target_lock(newest.bit_0.unwrap_or_default()));
-        let time_ns = unix_ns(self.server_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && let Some(gear) = player.gear.as_mut()
+        vitals.target_locked = record_target_lock(newest.bit_0.unwrap_or_default());
+        if was_blocking
+            && !blocking
+            && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
-            if attack_pressed && gear.draw_to_attack(time_ns) {
-                tracing::debug!(player = number, "weapon drawn to attack");
-            } else if right_click_pressed && gear.draw_to_attack(time_ns) {
-                tracing::debug!(player = number, "weapon drawn to block or aim");
-            }
+            player.stamina.block_released();
         }
-        // Every attack of one message has the same receive time, so only the first can hit: the
-        // others are too fast, and a client cannot make the loop search for targets per record.
-        let Some(&KeyAttack {
-            step,
-            kind,
-            started_ms,
-            ..
-        }) = attacks.first()
-        else {
-            return Vec::new();
-        };
-        if spread {
-            // A spread-shot weapon's key fires through the shot request alone
-            // ([`KeyFire::SpreadShot`]); the hand keeps the weapon.
-            return Vec::new();
-        }
-        // With the aim key held, a stance that aims plays its aimed shot
-        // ([`Stance::played`]); a seen shot ([`KeyFire::SeenShots`]) is the one its runner fired.
-        let aiming = records.first().is_some_and(InputRecord::aim_held);
-        let Some(attack) = fired_attack.or_else(|| {
-            stance
-                .and_then(|stance| stance.played(step, kind, aiming))
-                .cloned()
-        }) else {
-            tracing::debug!(
-                player = number,
-                step,
-                ?kind,
-                "attack of a stance without it"
-            );
-            return vec![Err(AttackRefusal::NotWeaponAttack)];
-        };
-        if !spread && held.is_some_and(|weapon| weapon.max_loaded_ammo > 0) {
-            // A weapon with loaded shots that fires through the server's attack (`MaxLoadedAmmo`
-            // of a musket) takes one; with none loaded the attack is the client's reload, as
-            // the spread-shot weapon's above.
-            let fired = self
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
-                .unwrap_or(false);
-            if !fired {
-                tracing::debug!(player = number, "attack with an empty weapon");
-                return Vec::new();
-            }
-        }
-        let (view, point, camera) = self
-            .world
-            .get::<Player>(entity)
-            .map_or((None, None, None), |player| {
-                (player.view, fresh_aim(player.aim, now_ms), player.camera)
-            });
-        let newest_view = records.first().and_then(|newest| newest.bit_6);
-        let mut attack = attack;
-        self.keep_held_shapes(entity, &mut attack);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.attack_playing = Some(PlayingAttack::of(&attack, started_ms));
-        }
-        // The attack's root motion moves the body; its swing sweeps from where it started.
-        let aim = Aim {
-            facing: newest_view
-                .map(|[yaw, _]| yaw)
-                .or(view.map(|view| view.yaw)),
-            pitch: newest_view
-                .map(|[_, pitch]| pitch)
-                .or(view.map(|view| view.pitch)),
-            lock_target,
-            point,
-            camera,
-        };
-        let moved_from =
-            self.start_body_attack(connection, entity, (&attack, aim), started_ms, now_ms);
-        let start = moved_from.or_else(|| {
-            self.world
-                .get::<Body>(entity)
-                .map(|body| body.motion.position())
-        });
-        let swing = PlayerSwing {
-            attacker: connection.clone(),
-            aim,
-            kind: Some(kind),
-            attack,
-            started_ms,
-            not_before_ms: now_ms,
-            hits: Vec::new(),
-            swept_ms: None,
-            strike: None,
-            cut_ms: None,
-            start,
-        };
-        // The shot of a staff's cast is its spell's: the script runner casts the spell and the
-        // spell's flight lands the hit. Observed (retail, own casts): one damaging hit per cast
-        // on a target for 155 of 158 fire staff light casts, 199 of 230 heavy casts and 1,850 of
-        // 1,927 life staff light casts. Ours landed this shot and the spell's; the pacing refused
-        // the second as too fast and noted the player as an `AttackTooFast` suspect at every
-        // cast (a false suspect: [`Suspect::AttackTooFast`]).
-        if !self.cage_runner.is_spell_shot(&swing.attack) {
-            self.player_swings.push(swing);
-        }
-        attacks[1..]
-            .iter()
-            .map(|_| Err(AttackRefusal::TooFast))
-            .collect()
-    }
-
-    /// The root motion of the basic attack `attack`, started at `started_ms`, moves the body of
-    /// player `entity` of `connection` from the records of the input message read at `now_ms` on
-    /// ([`start_attack_motion`]): its moves of that message are taken again with the motion,
-    /// over the ground its body moves on (the level with the solids shown to it, the mobs'
-    /// capsules), and the server's place takes the body's new place. With the aim `aim`, the
-    /// attack's `Homing` clip takes the body to its target instead
-    /// ([`homing_body`], [`nw_sim_core::TrackedBody::start_attack`]). Gives where the attack
-    /// started; `None` for an attack that leaves the motion to the keys.
-    ///
-    /// Observed (attack motion study 2026-11-21, fresh 1 s key-only windows of the retail
-    /// newchar tutorial and 11 open world ledgers): retail's place went a median 0.84 m in a
-    /// standing swing's second, where the keys alone left the body standing; with the motion
-    /// the keys-only body erred by 0.55/1.90 m (median/90th percentile) in the tutorial's
-    /// standing swings against 0.72/2.08 m, by 0.77/2.29 against 1.25/3.68 m in its moving
-    /// ones, and in the open world by 0.72/1.81 against 0.80/2.23 and 0.55/1.31 against
-    /// 0.56/1.61 m.
-    fn start_body_attack(
-        &mut self,
-        connection: &ConnectionRef,
-        entity: Entity,
-        (attack, aim): (&BasicAttack, Aim),
-        started_ms: u64,
-        now_ms: u64,
-    ) -> Option<Position> {
-        attack.motion.as_ref()?;
-        let at = self.world.get::<Body>(entity)?.motion.position();
-        let target = homing_body(attack, at, aim, &self.attack_places(entity));
-        let since_ms = since_start_ms(started_ms, now_ms);
-        self.start_tracked_motion(
-            connection,
-            entity,
-            now_ms,
-            |tracked, ground, sea_level_m| {
-                start_attack_motion(tracked, attack, target, since_ms, ground, sea_level_m)
-            },
-        )
-    }
-
-    /// Starts a motion of player `entity`'s tracked body with `start`, over its ground (the
-    /// level with the player's solids, among the characters near it) with the sea's level, then
-    /// moves the player to where the body went at `now_ms`. Gives what `start` gives: where the
-    /// motion started.
-    fn start_tracked_motion(
-        &mut self,
-        connection: &ConnectionRef,
-        entity: Entity,
-        now_ms: u64,
-        start: impl FnOnce(&mut TrackedBody, &dyn Ground, f32) -> Option<Position>,
-    ) -> Option<Position> {
-        let at = self.world.get::<Body>(entity)?.motion.position();
-        let characters = self.character_bodies_near(at);
-        let level = Arc::clone(&self.ground);
-        let sea_level_m = self.settings.ocean_level_m;
-        let (started, moved_to) = {
-            let mut player = self.world.get_mut::<Player>(entity)?;
-            let with_solids = player
-                .solids
-                .clone()
-                .map(|solids| LevelGround::new(&*level, solids));
-            let level: &dyn Ground = match &with_solids {
-                Some(ground) => ground,
-                None => &*level,
-            };
-            let ground = AmongCharacters {
-                ground: level,
-                characters: &characters,
-                player_height_m: player.tracked.capsule_shape().height_m(),
-            };
-            let started = start(&mut player.tracked, &ground, sea_level_m)?;
-            (started, player.tracked.position())
-        };
-        if moved_to != at
-            && let Err(refusal) = self.move_to(connection, moved_to, now_ms)
-        {
-            tracing::debug!(?refusal, "attack motion move refused");
-        }
-        Some(started)
     }
 
     /// Whether `stance` has a melee basic attack.
@@ -3662,213 +2260,38 @@ impl SimWorld {
         &mut self,
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let mut results = Vec::new();
-        let mut later = Vec::new();
-        for mut swing in std::mem::take(&mut self.player_swings) {
-            if swing.cut_before_due() {
-                continue;
-            }
-            if now_ms < swing.due_ms() {
-                later.push(swing);
-                continue;
-            }
-            match self.land(&mut swing, now_ms) {
-                Landing::Done(landed) => results.extend(landed),
-                Landing::Waiting(landed) => {
-                    results.extend(landed);
-                    later.push(swing);
-                }
-            }
-        }
-        self.player_swings = later;
+        let mut results = self.script_batches_due(now_ms);
         self.tick_shot_entities(now_ms);
         results.extend(self.projectile_flights_due(now_ms));
         results
     }
 
-    /// The hit `attack` of the fragment of an ability action that player `entity` started at
-    /// `started_ms` (its fragment's start, [`nw_sim_core::cage_runner::hit_start_ms`];
-    /// [`super::abilities::AbilityEvent::Strike`]) lands as a basic attack's does
-    /// ([`SimWorld::player_swings_due`]): its shapes sweep through its damage window on the
-    /// player's body, turned by its homing toward a target in reach, else along the player's
-    /// view; a shot fires along the view at its fire time. The fragment's root motion moves the
-    /// player's body from the next input record on (an ability's dash or leap carried the client
-    /// metres with no movement key, and a body of the keys alone stayed behind). `strike` is its
-    /// number in the player's ability run, which cuts it when its action stops
-    /// ([`SimWorld::cut_ability_strike`]). The client fires an Azoth Shrapnel Blast's clip as a
-    /// spread shot request: the blast's strike makes the player's next spread shot the blast's,
-    /// the shot of the clip it picked, its radb shot and its range ([`Vitals::shrapnel_blast`]),
-    /// and lands no hit of its own. Observed (the shooter's own 2071 hits within 1 s of 738
-    /// retail blasts, 21 ledgers): pellet hits (flag `0x0001`), as many as the pellets that hit
-    /// on 450 blasts; of the others, status effect ticks (flag `0x0200`) and 10 hits, fewer per
-    /// shot than the 65 after 3,189 primary shots. The client sends the
-    /// shot of an ability's hit scan as a primary spread shot request too, and its strike lands
-    /// no hit either: `Ability_Blunderbuss_ClawShot_Attack`, the cage's only ability hit scan,
-    /// which the Splitting Grenade and the Net Shot go on to. Observed (the shooter's own 2071
-    /// hits within 1 s of the 346 primary shots after a grenade or a net shot, 27 retail
-    /// ledgers): pellet hits and status effect ticks, and 9 other hits after 6 shots, as few as
-    /// the 59 after 25 of the 2,843 other primary shots.
-    ///
-    /// The strike frees the player's next primary shot from the primary fire's gap
-    /// ([`shot_records`]): the ability's fragment takes the weapon from the primary fire (the
-    /// blunderbuss's hip and aimed fire go on to its abilities at 100 ms), and the next primary
-    /// shot is its follow-up's (`Ability_Blunderbuss_SplittingGrenade` and
-    /// `Ability_Blunderbuss_NetShot` go on to `Ability_Blunderbuss_ClawShot_Attack` at 500 ms,
-    /// whose shot the client sends as a primary spread shot request). Observed (the own primary
-    /// shots of 27 retail ledgers): of the 26 answered shots less than 23 records after a primary
-    /// shot, 20 had a Splitting Grenade between, the soonest 19 records (633 ms) after it; none
-    /// of the 5 short ones that retail did not answer had an ability between.
-    pub(super) fn start_ability_strike(
-        &mut self,
-        entity: Entity,
-        (strike, attack, steer_until_ms): (u64, BasicAttack, f32),
-        started_ms: u64,
-        now_ms: u64,
-    ) {
+    /// The script of player `entity` fires `attack` with a spread-shot weapon: whether the shot
+    /// request of its client lands it. A blast makes that request the blast's
+    /// ([`Vitals::shrapnel_blast`]) until the next other shot, and a shot of an ability frees the
+    /// request from the primary fire's gap.
+    pub(super) fn expect_spread_shot(&mut self, entity: Entity, attack: &BasicAttack) -> bool {
+        let primary = self
+            .hand_stance(entity)
+            .is_some_and(|stance| stance.fired_shot(attack).is_some());
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
+            return false;
+        };
         let blast = attack.action.eq_ignore_ascii_case(SHRAPNEL_BLAST_ACTION);
-        // The client sends the shot of the strike as a spread shot request: its pellets hit.
-        let spread_shot = blast || matches!(attack.hit, AttackHit::HitScan { .. });
-        if !spread_shot && self.spread_weapon_shot(entity, &attack) {
-            self.take_projectile_shot(entity, now_ms);
-        }
-        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
-            if blast
-                && let AttackHit::Projectile { range_m, .. } | AttackHit::HitScan { range_m, .. } =
-                    attack.hit
-                && let Some(config) = attack.ranged_attack
-            {
-                vitals.shrapnel_blast = Some(ShrapnelBlast {
-                    strike,
-                    range_m,
-                    config,
-                });
-            }
+        vitals.shrapnel_blast = match (&attack.hit, attack.ranged_attack) {
+            (
+                AttackHit::Projectile { range_m, .. } | AttackHit::HitScan { range_m, .. },
+                Some(config),
+            ) if blast => Some(ShrapnelBlast {
+                range_m: *range_m,
+                config,
+            }),
+            _ => None,
+        };
+        if !primary {
             vitals.last_shot_frame = None;
         }
-        let lock_target = self
-            .world
-            .get::<Vitals>(entity)
-            .and_then(Vitals::lock_target);
-        let start = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position());
-        let Some(player) = self.world.get::<Player>(entity) else {
-            return;
-        };
-        let swing = PlayerSwing {
-            attacker: player.connection.clone(),
-            aim: Aim {
-                facing: player.view.map(|view| view.yaw),
-                pitch: player.view.map(|view| view.pitch),
-                lock_target,
-                point: fresh_aim(player.aim, started_ms),
-                camera: player.camera,
-            },
-            kind: None,
-            attack,
-            started_ms,
-            not_before_ms: started_ms,
-            hits: Vec::new(),
-            swept_ms: None,
-            strike: Some(strike),
-            cut_ms: None,
-            start,
-        };
-        tracing::info!(
-            target: PLAY_TARGET,
-            player = player.number,
-            action = swing.attack.action,
-            damage_row = swing.attack.damage_row,
-            "ability strike"
-        );
-        let motion = swing.attack.motion.clone().map(Arc::new);
-        // An attack's time is a few seconds of milliseconds.
-        #[allow(clippy::cast_precision_loss)]
-        let keys_from_ms = swing.attack.next_attack_from_ms() as f32;
-        let connection = swing.attacker.clone();
-        if !spread_shot {
-            self.player_swings.push(swing);
-        }
-        // The fragment's root motion moves the body from the fragment's start, with the records
-        // since then taken again ([`nw_sim_core::TrackedBody::start_steered_motion`]).
-        if let Some(motion) = motion {
-            let since_ms = since_start_ms(started_ms, now_ms);
-            self.start_tracked_motion(&connection, entity, now_ms, |tracked, ground, sea| {
-                Some(tracked.start_steered_motion(
-                    motion,
-                    (keys_from_ms, steer_until_ms),
-                    since_ms,
-                    ground,
-                    sea,
-                ))
-            });
-        }
-    }
-
-    /// Whether `attack` is a shot of the stance of the spread-shot weapon in the hand of player
-    /// `entity` ([`Stance::fired_shot`]) that its client fires as a projectile, not as a spread
-    /// shot request: the Mortar Shot's aimed fire (`Firearm_Shoot_Primary_UpperBody` under
-    /// `TEMP_WeaponMaster`, row `Blunderbuss_ZeroDamage_Mortar`).
-    fn spread_weapon_shot(&self, entity: Entity, attack: &BasicAttack) -> bool {
-        self.held_weapon(entity)
-            .is_some_and(|(weapon, _)| weapon.spread_shot)
-            && self
-                .hand_stance(entity)
-                .is_some_and(|stance| stance.fired_shot(attack).is_some())
-            && matches!(attack.hit, AttackHit::Projectile { .. })
-    }
-
-    /// The projectile shot of the spread-shot weapon in the hand of player `entity` takes one of
-    /// its loaded shots at `now_ms`, as the shot of a spread shot request does
-    /// ([`SimWorld::spreadshot`]). Its key path fires nothing for such a weapon. Observed
-    /// (`playeractions_ability_blunderbuss.actionlist`, build 25810808): the Mortar Shot loads 3
-    /// shots and its mode `Ability_Blunderbuss_MortarShot_Active` ends at `IfAmmoLoaded` 0;
-    /// live 2026-12-13 04:21:03 to 04:21:17, the client left the mode after its third shot
-    /// while the server, whose mortar shots took none, kept it to its 15 s timer.
-    fn take_projectile_shot(&mut self, entity: Entity, now_ms: u64) {
-        let fired = self
-            .world
-            .get_mut::<Player>(entity)
-            .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
-            .unwrap_or(false);
-        if !fired {
-            tracing::debug!(?entity, "projectile shot of an empty weapon");
-        }
-    }
-
-    /// The ability strike `strike` of player `entity` (every one of the player's ability strikes
-    /// when `None`) stops at `now_ms`: its windows that open later strike nothing, and one that is
-    /// open sweeps up to `now_ms` only. Its action stopped or moved on to another fragment
-    /// ([`super::abilities::AbilityEvent::StrikeCut`]: the channel's end, its key, too little
-    /// mana), or the player dodged or took a hit reaction (Inferred: the client's dodge and
-    /// reaction actions take the full body from the ability's action, as they take it from an
-    /// attack). Observed (capture `20261003-132318-223`, Flame Thrower pressed at 254.015 s):
-    /// seven hits from 254.7 to 257.7 s and none after, while the fragment's damage clips go on
-    /// to 24.8 s. A cut Azoth Shrapnel Blast fires no blast clip ([`Vitals::shrapnel_blast`]).
-    pub(super) fn cut_ability_strike(&mut self, entity: Entity, strike: Option<u64>, now_ms: u64) {
-        let Some(connection) = self
-            .world
-            .get::<Player>(entity)
-            .map(|player| player.connection.clone())
-        else {
-            return;
-        };
-        for swing in &mut self.player_swings {
-            if swing.is_of(&connection)
-                && swing.strike.is_some()
-                && strike.is_none_or(|strike| swing.strike == Some(strike))
-            {
-                swing.cut_ms = Some(swing.cut_ms.map_or(now_ms, |cut_ms| cut_ms.min(now_ms)));
-            }
-        }
-        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-            && vitals
-                .shrapnel_blast
-                .is_some_and(|blast| strike.is_none_or(|strike| strike == blast.strike))
-        {
-            vitals.shrapnel_blast = None;
-        }
+        blast || matches!(attack.hit, AttackHit::HitScan { .. })
     }
 
     /// The stance of the weapon in the hand of player `entity`, else of its bare hands
@@ -3879,145 +2302,6 @@ impl SimWorld {
             || self.bare_stance(data, entity),
             |(weapon, _)| data.stance(weapon.stance),
         )
-    }
-
-    /// When the use of the item in quick slot `quick_slot` of player `entity` takes effect after
-    /// its press: at the use of the item's `MannequinTag` in `stance` (a potion at `Potion`, 333
-    /// ms; food at `Eat`, 1,000 ms), a mount food at [`MOUNT_FOOD_USE_MS`]. `None` for an empty
-    /// slot or an item that no use plays.
-    fn quick_slot_use_ms(
-        &self,
-        entity: Entity,
-        quick_slot: u32,
-        stance: Option<&Stance>,
-    ) -> Option<u64> {
-        let player = self.world.get::<Player>(entity)?;
-        let item = player.gear.as_ref()?.worn_item(quick_slot)?;
-        let consumable = self.content.item_rules.consumable(item)?;
-        if consumable.mount_only {
-            return Some(MOUNT_FOOD_USE_MS);
-        }
-        stance?.use_effect_ms(consumable.use_tag.as_deref()?)
-    }
-
-    /// The block, dodge and quick slot keys of the newest input record `newest` of player
-    /// `number`: a release of block starts its stamina's regen delay again; a new press of dodge
-    /// starts a roll, or a dash when `swimming`, if its stamina allows it, and a roll keeps mob
-    /// hits off in its stance's invulnerability window; a new press of a quick slot key uses the
-    /// slot's item when its use takes effect ([`SimWorld::quick_slot_use_ms`]).
-    fn stamina_input(
-        &mut self,
-        entity: Entity,
-        number: u64,
-        newest: &InputRecord,
-        swimming: bool,
-        now_ms: u64,
-    ) {
-        let stance = self.hand_stance(entity).cloned();
-        let dodge_free = self
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.attack_playing.as_ref())
-            .is_none_or(|playing| playing.dodge_free(now_ms));
-        let quick_key = newest.quick_slot_key();
-        let quick_use = quick_key.and_then(|key| {
-            let quick_slot = slot::QUICK_SLOTS[key];
-            Some((
-                quick_slot,
-                self.quick_slot_use_ms(entity, quick_slot, stance.as_ref())?,
-            ))
-        });
-        // A stun keeps the block down and the dodge back; a root or tether only the dodge.
-        let control = self.player_control(entity);
-        let effect_control = self.effect_control(entity);
-        let may_block = self
-            .world
-            .get::<Player>(entity)
-            .is_some_and(|player| player.stamina.may_block());
-        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
-            return;
-        };
-        // The right-click of a weapon that aims (a bow, a gun) is its aim, no block (Observed: in
-        // 398 retail ledgers other players' aim starts came with the block flag in 380 of 20,372,
-        // their block starts in 14,914 of 21,959; live 2026-11-17 a bow's aim sent the block and
-        // the other player saw no aim). A drawn blunderbuss's own aim key (27 retail ledgers):
-        // 1,046 of 1,118 downs started its aim within 1 s, 70 nothing and 2 a block (a swap to a
-        // staff); no block started with it drawn.
-        let aims = stance.as_ref().is_some_and(|stance| stance.aimed.is_some());
-        let block_key = newest.block_held() && control.may_fight() && !aims && may_block;
-        let block_released = vitals.block_key && !block_key;
-        if block_key != vitals.block_key {
-            tracing::debug!(player = number, block_key, "block key");
-        }
-        vitals.block_key = block_key;
-        if block_released {
-            vitals.guard_broken = false;
-        }
-        let dodge = newest.dodging();
-        vitals.dodge_waiting = if dodge && !vitals.dodge_held {
-            Some(now_ms)
-        } else {
-            vitals
-                .dodge_waiting
-                .filter(|pressed_ms| dodge || now_ms <= pressed_ms.saturating_add(DODGE_BUFFER_MS))
-        };
-        vitals.dodge_held = dodge;
-        // `Dodge_Stunlock`: a hit reaction lets the dodge go once the reaction count reached its
-        // breakout, unless an effect keeps the dodge back.
-        let breaks_out = vitals.reaction.is_some()
-            && vitals.reaction_count.dodge_breaks_out()
-            && effect_control.may_dodge();
-        let dodge_pressed =
-            vitals.dodge_waiting.is_some() && dodge_free && (control.may_dodge() || breaks_out);
-        if dodge_pressed {
-            vitals.dodge_waiting = None;
-            // The dodge's `ResetReactionCount`.
-            vitals.reaction_count = ReactionCount::NONE;
-            if breaks_out {
-                vitals.reaction = None;
-            }
-        } else if vitals.dodge_waiting.is_some() {
-            tracing::debug!(player = number, "dodge waits for a cancel window");
-        }
-        // A hit reaction clears the quick slot inputs (`ClearInput` `Use_Quickslot_1` to 4).
-        if quick_key != vitals.quick_slot_held
-            && vitals.reaction.is_none()
-            && let Some((quick_slot, use_ms)) = quick_use
-        {
-            self.drinks
-                .push((number, quick_slot, now_ms.saturating_add(use_ms)));
-        }
-        vitals.quick_slot_held = quick_key;
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        if breaks_out && dodge_pressed {
-            player.tracked.break_reaction();
-            tracing::debug!(player = number, "dodge broke the hit reaction out");
-        }
-        player.stamina.hold_block(block_key);
-        if block_released {
-            player.stamina.block_released();
-        }
-        let kind = if swimming {
-            Dodge::SwimDash
-        } else {
-            Dodge::Roll
-        };
-        let dodged = dodge_pressed && player.stamina.dodge(kind, now_ms);
-        if dodged {
-            // The dodge takes the body from an ability's action: its strike stops.
-            self.cut_ability_strike(entity, None, now_ms);
-            // The dodge clears the attack inputs (`Dodge`'s `ClearInput` of `attack_primary` and
-            // `attack_primary_hold` on enter, `playeractions_dodge.actionlist`): a buffered step
-            // does not start after it. Observed (live 2026-12-03 17:23:49 UTC, a sword, record
-            // 9842): the light that presses during `Attack_Primary_C3` buffered started three
-            // records into a back dodge; its lunge took the body 1.5 m forward of the client's,
-            // which rolled back.
-            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
-                vitals.drop_attack_keys();
-            }
-        }
     }
 
     /// Runs the stamina of every player one tick at `now_ms`.
@@ -4045,36 +2329,6 @@ impl SimWorld {
                 gear.arm(weapon_of, unix_ns(server_ms));
                 gear.tick_hands(now_ms, unix_ns(server_ms));
             }
-        }
-    }
-
-    /// How long the sheathe action of the weapon in the hand of player `entity` takes to put it
-    /// away ([`Stance::sheathe_ms`]); `None` when the weapon or its stance's marker is not known.
-    fn sheathe_ms(&self, entity: Entity) -> Option<u64> {
-        let (weapon, _) = self.held_weapon(entity)?;
-        self.combat.data.stance(weapon.stance)?.sheathe_ms
-    }
-
-    /// Player `entity` stands at `at` at `now_ms`: in deep water (its body at the swim floor, as
-    /// [`nw_sim_core::character`] swims) the sheathe action starts and puts the drawn weapon away
-    /// (`playeractions_sheathe.actionlist`: `Sheathe_MainHand_*_UB` starts on `IfWaterDepth`
-    /// `Deep`, the depth at which `playeractions_swim.actionlist` starts the swim).
-    pub(super) fn sheathe_in_deep_water(&mut self, entity: Entity, at: Position, now_ms: u64) {
-        if at.z > swim_floor(self.settings.ocean_level_m) {
-            return;
-        }
-        let Some(after_ms) = self.sheathe_ms(entity) else {
-            return;
-        };
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && let Some(gear) = player.gear.as_mut()
-            && gear.sheathe(now_ms, after_ms)
-        {
-            tracing::debug!(
-                player = player.number,
-                after_ms,
-                "weapon sheathed in deep water"
-            );
         }
     }
 
@@ -4168,7 +2422,7 @@ impl SimWorld {
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
     /// swings along the client's view swept the air behind the mob.
-    pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<CharacterBody> {
+    pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<(u64, CharacterBody)> {
         // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
         // `at` from the place grid (not every awake mob).
         let mut living: Vec<(u64, Position)> = self
@@ -4181,9 +2435,11 @@ impl SimWorld {
             .into_iter()
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
-                self.mobs
+                let body = self
+                    .mobs
                     .capsule(mob)
-                    .body_at(self.mobs.body_centre(mob, place))
+                    .body_at(self.mobs.body_centre(mob, place));
+                (mob, body)
             })
             .collect()
     }
@@ -4212,11 +2468,14 @@ impl SimWorld {
             .or_else(|| best(Some(aim.facing?), None))
     }
 
-    /// Lands `swing` at `now_ms`, when it is due. A melee attack sweeps its shapes from their
-    /// poses of its last sweep to their poses now ([`SimWorld::sweep`]); it misses when its window
-    /// closes without a hit. A shot flies, or hits at once, along the aim ([`SimWorld::cast`]).
-    fn land(&mut self, swing: &mut PlayerSwing, now_ms: u64) -> Landing {
-        let done = |refusal| Landing::Done(vec![Err(refusal)]);
+    /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
+    /// ([`SimWorld::cast`]).
+    pub(super) fn land(
+        &mut self,
+        swing: &PlayerSwing,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let done = |refusal| vec![Err(refusal)];
         let Some(entity) = self.by_connection.get(&swing.attacker).copied() else {
             return done(AttackRefusal::NotInWorld);
         };
@@ -4236,16 +2495,8 @@ impl SimWorld {
         };
         let places = self.attack_places(entity);
         match swing.attack.hit.clone() {
-            AttackHit::Melee { homing, shapes, .. } => {
-                let landed = self.sweep(swing, homing.as_ref(), &shapes, position, &places, now_ms);
-                if now_ms < swing.closes_ms() {
-                    Landing::Waiting(landed)
-                } else if swing.hits.is_empty() {
-                    Landing::Done(vec![Ok(AttackOutcome::Missed)])
-                } else {
-                    Landing::Done(landed)
-                }
-            }
+            // A melee hit lands by the script's hit events.
+            AttackHit::Melee { .. } => vec![Err(AttackRefusal::NotWeaponAttack)],
             AttackHit::Projectile {
                 range_m,
                 radius_m,
@@ -4284,135 +2535,6 @@ impl SimWorld {
             .map(|facing| (facing, target))
     }
 
-    /// Sweeps the shapes of `swing` (a melee attack of homing `homing`) at `now_ms`: each shape
-    /// whose window meets the time since the last sweep goes from its pose then to its pose now,
-    /// facing [`SimWorld::melee_facing`], on the body at `position` and at the place the attack's
-    /// own motion carried the body to from its start ([`lunge_place`]), and hits every target of
-    /// `places` it touches that no shape of the same damage key hit yet ([`MeleeShape::same_hit`]:
-    /// one hit per key and target, so a dagger's or the rapier's two-key light attack hits twice,
-    /// Flame Thrower each 0.5 s and Wind Chill each 0.2 s); while a window is open, a target whose
-    /// body overlaps the attacker's at either place is touched whatever the facing. The first hit
-    /// of a swing keeps the attack interval; the others of the same swing do not. A cut swing
-    /// sweeps up to its cut only ([`SimWorld::cut_ability_strike`]).
-    ///
-    /// Observed (retail melee hits of 1,195 ledgers, 2026-11-17): sword light hits landed a
-    /// median 1.14 m from the mob, after the lunge moved the body 1.5 to 2.9 m in from up to
-    /// 4.6 m; 38 of 539 sword light hits within 1 m had the mob more than 90° off the server's
-    /// facing. The server's body here does not play the attack's root motion: a swing on it
-    /// alone missed mobs 2.2 to 3.7 m straight ahead (live 2026-11-17).
-    fn sweep(
-        &mut self,
-        swing: &mut PlayerSwing,
-        homing: Option<&Homing>,
-        shapes: &[MeleeShape],
-        position: Position,
-        places: &[(u64, Position, Capsule)],
-        now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let to_ms = swing
-            .cut_ms
-            .map_or(now_ms, |cut_ms| now_ms.min(cut_ms))
-            .saturating_sub(swing.started_ms);
-        let from_ms = swing
-            .swept_ms
-            .map_or(0, |swept| swept.saturating_sub(swing.started_ms));
-        swing.swept_ms = Some(now_ms);
-        let Some((facing, target)) = Self::melee_facing(homing, position, swing.aim, places) else {
-            tracing::debug!(
-                attacker = ?swing.attacker,
-                action = swing.attack.action,
-                lock = ?swing.aim.lock_target,
-                "player swing without a facing: no homing target and no view yaw"
-            );
-            return Vec::new();
-        };
-        let lunged = swing
-            .start
-            .zip(swing.attack.motion.as_ref())
-            .map(|(start, motion)| lunge_place(motion, start, facing, to_ms, target));
-        let bodies: Vec<Position> = std::iter::once(position).chain(lunged).collect();
-        // Each mob touched, with the damage key and the row of the first shape of that key that
-        // touched it: a clip's own row, else the attack's.
-        let mut touched: Vec<(u64, &str, &str, Option<MetVolume>)> = Vec::new();
-        for shape in shapes {
-            let [open_ms, close_ms] = shape.window_ms;
-            if to_ms < open_ms || from_ms > close_ms {
-                continue;
-            }
-            let (Some(from), Some(to)) = (
-                shape.pose_at(from_ms.max(open_ms)),
-                shape.pose_at(to_ms.min(close_ms)),
-            ) else {
-                continue;
-            };
-            let row = shape
-                .damage_row
-                .as_deref()
-                .unwrap_or(&swing.attack.damage_row);
-            for own in &bodies {
-                let frame = body_frame(*own, facing);
-                let swept = SweptShape {
-                    shape: shape.shape,
-                    from: frame.then_local(&from),
-                    to: frame.then_local(&to),
-                };
-                for (mob, at, body) in places {
-                    if !swing
-                        .hits
-                        .iter()
-                        .any(|(key, hit)| hit == mob && shape.same_hit(key))
-                        && !touched
-                            .iter()
-                            .any(|(hit, key, _, _)| hit == mob && shape.same_hit(key))
-                        && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
-                            || self.mobs.hit_box(*mob).map_or_else(
-                                || swept.touches(*at, *body),
-                                |hit_box| swept.touches_box(&hit_box),
-                            ))
-                    {
-                        let volume = self.met_volume(*mob, *at, |volume| swept.gap_to(volume));
-                        touched.push((*mob, &shape.damage_key, row, volume));
-                    }
-                }
-            }
-        }
-        tracing::debug!(
-            attacker = ?swing.attacker,
-            x = position.x,
-            y = position.y,
-            z = position.z,
-            lunged = ?lunged.map(|at| (at.x, at.y)),
-            facing,
-            kind = ?swing.kind,
-            action = swing.attack.action,
-            ?touched,
-            targets = places.len(),
-            "player swing"
-        );
-        let touched: Vec<(u64, String, String, Option<MetVolume>)> = touched
-            .into_iter()
-            .map(|(mob, key, row, volume)| (mob, key.to_owned(), row.to_owned(), volume))
-            .collect();
-        touched
-            .into_iter()
-            .map(|(target, key, damage_id, volume)| {
-                // A swing keeps no attack interval: the script runner started its attack at
-                // the time the lists allow, and an ability's action passed the ability engine's
-                // tests. The sword's light combo hits 367 ms apart (C1 hits at 333 ms, links to
-                // C2 at 533 ms, C2 hits 167 ms in); the interval refused its C2.
-                swing.hits.push((key, target));
-                self.hit_paced(
-                    &swing.attacker,
-                    target,
-                    &damage_id,
-                    None,
-                    Pace::of(false).on(volume),
-                    now_ms,
-                )
-            })
-            .collect()
-    }
-
     /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
     /// ([`nearest_volume`]); `None` for a mob without hit volumes.
     pub(super) fn met_volume(
@@ -4436,9 +2558,9 @@ impl SimWorld {
         position: Position,
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
-    ) -> Landing {
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let Some((position, line)) = self.launch_aim(&shot, (position, swing.aim), places) else {
-            return Landing::Done(vec![Err(AttackRefusal::NoAim)]);
+            return vec![Err(AttackRefusal::NoAim)];
         };
         let spell = swing.attack.spell.as_deref().and_then(|spell| {
             let shooter = self.by_connection.get(&swing.attacker).copied()?;
@@ -4462,7 +2584,7 @@ impl SimWorld {
         if let Some((spell, caster)) = spell {
             self.open_inner_spells(&caster, spell, (&shot, line), (end, None), now_ms);
         }
-        Landing::Done(outcomes)
+        outcomes
     }
 
     /// Why mob `target` here took no hit ([`SimWorld::apply_hit`] gave none): it takes no hits
@@ -4533,6 +2655,10 @@ impl SimWorld {
                 hit_stun: mob_blow.map_or(0, |blow| blow.hit_stun),
                 stagger_milli: Hit::milli_of(mob_blow.map_or(player_stagger, |blow| blow.stagger)),
                 breakout_milli: mob_blow.map_or(0, |blow| Hit::milli_of(blow.breakout)),
+                forced: mob_blow.is_some_and(|blow| blow.forced),
+                row: mob_blow
+                    .and_then(|blow| blow.row)
+                    .map(|row| (row.table, row.row)),
             },
         }
     }
@@ -4985,31 +3111,6 @@ impl SimWorld {
         .touches(body, PLAYER_CAPSULE)
     }
 
-    /// What the held effects of player `entity` keep it from doing (`Stunned`, `NoDodge`,
-    /// `Silenced`), and its hit reaction: until the reaction's free point it can neither
-    /// attack, block, dodge nor use an ability (`player.grid`, `From="Reaction"`: the attacks,
-    /// the dodge, the block and the uses start at `CanTransition`).
-    pub(super) fn player_control(&self, entity: Entity) -> Control {
-        let effects = self.effect_control(entity);
-        let reacting = self
-            .world
-            .get::<Vitals>(entity)
-            .is_some_and(|vitals| vitals.reaction.is_some());
-        effects.with(Control {
-            stunned: reacting,
-            ..Control::default()
-        })
-    }
-
-    /// What the held effects of player `entity` alone keep it from doing.
-    fn effect_control(&self, entity: Entity) -> Control {
-        self.world
-            .get::<Player>(entity)
-            .map_or_else(Control::default, |player| {
-                player.status_effects.control(&self.content.status_effects)
-            })
-    }
-
     /// The crit chance and multiplier of player `entity`'s hits with `weapon`: the weapon's, plus
     /// its held effects' `CritChanceModifier` and `CritDamageModifier`.
     fn player_crit(&self, entity: Entity, weapon: &WeaponRow) -> (f64, f64) {
@@ -5105,7 +3206,7 @@ impl SimWorld {
     /// `GearScore` (`VitalsLevelData`), a player's weapon in the hand; else (a player of another
     /// sim, a player with no weapon) the weakest weapon gear score, `Min Possible Weapon Gear
     /// Score` (Inferred).
-    fn attacker_gear_score(&mut self, attacker: u64) -> u32 {
+    pub(super) fn attacker_gear_score(&mut self, attacker: u64) -> u32 {
         let mob = self
             .mobs
             .level(attacker)
@@ -5235,6 +3336,7 @@ impl SimWorld {
                 stagger: weapon.map_or(0.0, |weapon| row.stagger(weapon) as f32),
                 // A count of a few hits.
                 breakout: row.stun_breakout as f32,
+                forced: row.forced,
             };
         }
         let mob = intent.mob;
@@ -5272,6 +3374,7 @@ impl SimWorld {
             stagger: row.stagger(weapon) as f32,
             // A count of a few hits.
             breakout: row.stun_breakout as f32,
+            forced: row.forced,
         }
     }
 
@@ -5372,10 +3475,7 @@ impl SimWorld {
             ),
         };
         let mut player = self.world.get_mut::<Player>(entity)?;
-        let block_up = !player
-            .attack_playing
-            .as_ref()
-            .is_some_and(|playing| playing.block_disabled(now_ms));
+        let block_up = !player.script.block_disabled;
         let guard = (can_block && vitals.blocking() && block_up && player.stamina.current() > 0.0)
             .then(|| player.stamina.blocked_hit(block_stamina));
         let stamina = player.stamina.current();
@@ -5383,7 +3483,7 @@ impl SimWorld {
         tracing::debug!(
             attacker,
             target,
-            block_key = vitals.block_key,
+            guards = vitals.guards,
             guard_broken = vitals.guard_broken,
             ?guard,
             stamina,
@@ -5552,6 +3652,9 @@ impl SimWorld {
                     self.fire_mob_shot(&intent, clip, amount, style, at, now_ms);
                     return None;
                 }
+                if waits_since_ms.is_none() {
+                    self.mob_swing_on_pylons(&intent, &style, at, now_ms);
+                }
                 if let Some(entity) = defender {
                     // A swing at a player who moved away misses: retail sends no hit message.
                     let body = self.world.get::<Body>(entity)?.motion.position();
@@ -5581,17 +3684,7 @@ impl SimWorld {
                     }
                 }
                 // The other windows of a key that hit already are the same hit.
-                let first = intent
-                    .strike
-                    .as_ref()
-                    .and_then(|strike| strike.hit.as_ref())
-                    .is_none_or(|hit| {
-                        self.swing_hits
-                            .entry(intent.mob)
-                            .or_default()
-                            .first(hit, intent.target)
-                    });
-                if !first {
+                if !self.first_swing_hit(&intent, intent.target) {
                     return None;
                 }
                 self.land_mob_hit(intent.target, intent.mob, amount, style, now_ms)
@@ -5637,6 +3730,40 @@ impl SimWorld {
             f64::from(hit.amount) * style.damage_scale * self.mob_hit_scale(intent.mob, style.tag);
         // A hit of a few hundred points.
         Some((scaled.round() as u32, at))
+    }
+
+    /// Whether the swing `intent` meets `target` for the first time under its damage key.
+    fn first_swing_hit(&mut self, intent: &MobAttackIntent, target: u64) -> bool {
+        intent
+            .strike
+            .as_ref()
+            .and_then(|strike| strike.hit.as_ref())
+            .is_none_or(|hit| {
+                self.swing_hits
+                    .entry(intent.mob)
+                    .or_default()
+                    .first(hit, target)
+            })
+    }
+
+    /// The swing `intent` of a mob at `at` in `style` also lands on each pylon it reaches
+    /// ([`super::ice_pylons`]), once as it starts to hit (Observed: a retail pylon lost health
+    /// among the mobs of an expedition).
+    fn mob_swing_on_pylons(
+        &mut self,
+        intent: &MobAttackIntent,
+        style: &MobHitStyle,
+        at: Position,
+        now_ms: u64,
+    ) {
+        for (pylon, place) in self.standing_pylons() {
+            if self.mob_swing_reaches(intent, at, place)
+                && self.first_swing_hit(intent, pylon)
+                && let Some((amount, _)) = self.mob_hit_through(intent, style, NO_ARMOR_SHARE)
+            {
+                self.mob_hits_pylon(intent.mob, pylon, amount, now_ms);
+            }
+        }
     }
 
     /// The hit of `intent` on the defended start object it targets
@@ -5735,7 +3862,6 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_sim_core::MobState;
-    use nw_sim_core::cage_runner::{LOCK_COMPONENT_FLAG, TARGET_LOCK_FLAGS};
 
     use super::*;
     use crate::combat::RespawnRefusal;
@@ -5747,10 +3873,9 @@ mod tests {
     use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
     use crate::world::tests::{
-        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, RUN_DONE_MS, SERVER_TIME, admit_at,
-        camera_record, connection, join, messages_to, replace_combat, replace_combat_data,
-        run_at_a_mob, settings, slot, standing, states_of, table, test_spawn, tick,
-        world_for_a_run, world_with_spawns, world_with_spawns_in,
+        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, camera_record, connection,
+        hold_block, join, messages_to, settings, slot, standing, states_of, table, test_spawn,
+        tick, world_with_spawns, world_with_spawns_in,
     };
     use crate::world::{MAX_INPUT_FRAME_S, MoveError, TickOutput, WorldSettings};
     use nw_bus::{Ghost, MobGhost, Point};
@@ -5759,15 +3884,12 @@ mod tests {
     use nw_content::respawn_points::nearest_respawn_point;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
-        BodyCodec, ClientControls, ClientKey, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg,
-        FacetHeader, InputDevice, RAW_ID_LEN, ServerMessage, SlotBits, SpreadHit,
+        BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
+        ServerMessage, SpreadHit,
     };
     use nw_sim_core::StartBeach;
 
     const LIGHT: &str = "1H_Sword_Attack1";
-    /// Yaw toward -x: player 1 of [`fight`] stands east of the mob and faces it.
-    const FACING_WEST: f32 = std::f32::consts::FRAC_PI_2;
-    const FACING_EAST: f32 = -std::f32::consts::FRAC_PI_2;
     const MOB_X: f32 = CELL_M / 2.0;
     /// 64 x 1.0 x (1 - 0.35), rounded.
     const SWORD_HIT: u32 = 42;
@@ -5780,10 +3902,6 @@ mod tests {
     /// Far beyond any wait.
     const LONG_AFTER_MS: u64 = 60_000;
     const LETHAL: u32 = 100_000;
-    /// A distance from the mob's middle that the sword's light swing reaches: its capsule's
-    /// middle passes 1.06 m ahead of the root, 0.3 m long each way and 0.3 m round, and the test
-    /// mob is 0.5 m round (`player-attacks-25810808.json`).
-    const SWORD_REACH_M: f32 = 1.2;
 
     fn mob() -> u64 {
         mob_entity(0)
@@ -5823,1004 +3941,6 @@ mod tests {
 
     fn mob_health(world: &mut SimWorld) -> Health {
         world.mobs.get_mut(mob()).expect("mob").health
-    }
-
-    /// A record read at `ms` with the frame time of the client's 30 Hz input.
-    const fn at_30_hz(ms: u64) -> (u64, u32) {
-        (ms, ONE_RECORD_SHARE)
-    }
-
-    /// What one input record of a test does with a key (the attack key unless named), by the
-    /// client's sets of the key on the record's device ([`ClientKey::sets`]).
-    #[derive(Clone, Copy)]
-    enum Key {
-        /// The key goes down: its press set (each device's attack press holds the attack press
-        /// input, `attack_primary` 555, and no hold input).
-        Press,
-        /// No attack input in the record: a key that is up, or one whose hold input the client
-        /// cleared.
-        Hold,
-        /// The key goes up: its release set.
-        Release,
-        /// The key stays down: its hold set, with the hold input (`attack_primary_hold`, 191):
-        /// each record of a held mouse key after its press (live 2026-12-02 23:03:47 UTC, a
-        /// life staff: in 23 records of 23), and of a held pad trigger.
-        Held,
-    }
-
-    impl Key {
-        /// The controls of the record of `key` on `device`, and of the record before it.
-        fn controls(self, key: ClientKey, device: InputDevice) -> (ClientControls, ClientControls) {
-            let up = ClientControls::new(device);
-            let down = up.clone().with_keys(&[key]);
-            match self {
-                Self::Press => (down, up),
-                Self::Hold => (up.clone(), up),
-                Self::Release => (up, down),
-                Self::Held => (down.clone(), down),
-            }
-        }
-    }
-
-    /// Live 2026-12-03 00:23:41 UTC, a life staff: the hold input went off in the record after
-    /// the press while the button stayed down; the client cast its light there. A stance whose
-    /// lights come on a "not held" test starts the light in that record and nothing at the
-    /// release input; a stance that waits for the release input starts it at the release.
-    #[test]
-    fn a_record_without_the_hold_input_lets_a_not_held_charge_go() {
-        let keys_of = |light_when_not_held: bool| {
-            let stance = Stance {
-                light_when_not_held,
-                ..sword()
-            };
-            let mut keys = AttackKeys::NONE;
-            let ms = |counter: u16| NOW + u64::from(counter.saturating_mul(INPUT_RECORD_MS));
-            let records = [
-                Key::Press,
-                Key::Held,
-                Key::Hold,
-                Key::Held,
-                Key::Hold,
-                Key::Release,
-            ];
-            (1..)
-                .zip(records)
-                .flat_map(|(counter, key)| {
-                    let record = message(counter, &[key]).remove(0);
-                    keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true)
-                        .map(|attack| (counter, attack.kind))
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(keys_of(true), [(3, AttackKind::Light)]);
-        assert_eq!(keys_of(false), [(6, AttackKind::Light)]);
-    }
-
-    /// Live 2026-11-17: a controller's attacks started nothing (94 releases, 5 presses): its
-    /// trigger's press holds no `musicnote_chord_1` (168), the input the press reader read then.
-    /// Its press holds `attack_primary` as a mouse press does
-    /// ([`nw_messages::client_keys::ATTACK_PRESS_INPUT`]): a tap of the trigger is one attack.
-    #[test]
-    fn a_controller_trigger_tap_is_one_attack() {
-        const HELD_RECORDS: u16 = 3;
-        let stance = sword();
-        let mut keys = AttackKeys::NONE;
-        let ms = |counter: u16| NOW + u64::from(counter.saturating_mul(INPUT_RECORD_MS));
-        let pad = |counter: u16, key: Key| {
-            held_message(InputDevice::Pad, (ClientKey::Attack, &[]), counter, &[key]).remove(0)
-        };
-        let mut started = Vec::new();
-        for counter in 1..=HELD_RECORDS {
-            let key = if counter == 1 { Key::Press } else { Key::Held };
-            let record = pad(counter, key);
-            started.extend(keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true));
-        }
-        let release = pad(HELD_RECORDS + 1, Key::Release);
-        started.extend(keys.record(
-            Some(&stance),
-            &release,
-            at_30_hz(ms(HELD_RECORDS + 1)),
-            true,
-        ));
-        assert_eq!(
-            started.iter().map(|attack| attack.kind).collect::<Vec<_>>(),
-            [AttackKind::Light],
-            "one tap of the trigger: one light attack"
-        );
-        let mouse = |counter: u16, key: Key| message(counter, &[key]).remove(0);
-        let mut mouse_keys = AttackKeys::NONE;
-        assert!(mouse_keys.pressed_in(&mouse(1, Key::Press)));
-        mouse_keys.note_down(&mouse(1, Key::Press));
-        assert!(
-            !mouse_keys.pressed_in(&mouse(2, Key::Held)),
-            "a key already down is no new press"
-        );
-    }
-
-    /// Fix plan 2026-12-10 step 10 (VM 12:47:34, hatchet lights): records that come in 10 to
-    /// 40 ms late or early do not move a buffered step from its due record, and a press inside
-    /// the new step's link counts from that record ([`AttackKeys::queued_due`]).
-    #[test]
-    fn a_queued_step_comes_due_in_its_record_however_late_the_records_arrive() {
-        const ARRIVAL_JITTER_MS: [u64; 3] = [0, 20, 10];
-        const JITTER_BASE_MS: u64 = 10;
-        const ONE_RECORD: u16 = 1;
-        const LAST_RECORD: u16 = 200;
-        let stance = sword();
-        let light = |step: usize| {
-            stance
-                .schedule(step)
-                .and_then(|schedule| schedule.attack(AttackKind::Light))
-                .expect("light")
-        };
-        let buffered = |attack: &BasicAttack| {
-            *attack
-                .links
-                .iter()
-                .find(|link| link.starts_at_ms.is_some())
-                .expect("a buffered link")
-        };
-        let first_link = buffered(light(0));
-        let second_link = buffered(light(first_link.step));
-        // The records come in with jitter, and the clock of a 30 Hz record drifts from 33 ms.
-        let ms = |counter: u16| {
-            NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
-                + ARRIVAL_JITTER_MS[usize::from(counter) % ARRIVAL_JITTER_MS.len()]
-                - JITTER_BASE_MS
-        };
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut keys = AttackKeys::NONE;
-            let mut started: Vec<(u16, usize)> = Vec::new();
-            let mut tap_at = vec![1];
-            for counter in 1..=LAST_RECORD {
-                let key = if tap_at.contains(&counter) {
-                    Key::Press
-                } else if tap_at.contains(&counter.wrapping_sub(ONE_RECORD)) {
-                    Key::Release
-                } else {
-                    Key::Hold
-                };
-                let record =
-                    held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0);
-                if let Some(attack) =
-                    keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true)
-                {
-                    started.push((counter, attack.step));
-                    // The next press comes one record into the link of the step that started.
-                    let link = if attack.step == 0 {
-                        first_link
-                    } else {
-                        second_link
-                    };
-                    tap_at.push(counter + records_in(link.from_ms) + ONE_RECORD);
-                }
-            }
-            let [
-                (first_at, 0),
-                (second_at, second_step),
-                (third_at, third_step),
-                ..,
-            ] = started[..]
-            else {
-                panic!("{device:?}: {started:?}");
-            };
-            let due = |from: u16, link: nw_content::player_attacks::ComboLink| {
-                from + records_in(link.starts_at_ms.expect("buffered"))
-                    + BUFFERED_STEP_DELAY_RECORDS
-            };
-            assert_eq!(
-                (second_at, second_step),
-                (due(first_at, first_link), first_link.step),
-                "{device:?}: {started:?}"
-            );
-            assert_eq!(
-                (third_at, third_step),
-                (due(second_at, second_link), second_link.step),
-                "{device:?}: the press in the second step's link: {started:?}"
-            );
-        }
-    }
-
-    /// Held key study 2026-11-29: a retail key held after its charged attack charged the next
-    /// step from the charged attack's first combo link, and charged again.
-    #[test]
-    fn a_key_held_past_its_charged_attack_charges_the_next_step_with_keyboard_and_pad() {
-        const HOLD_RECORDS: u16 = 120;
-        let stance = sword();
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut keys = AttackKeys::NONE;
-            let mut started = Vec::new();
-            for counter in 1..=HOLD_RECORDS {
-                let key = if counter == 1 { Key::Press } else { Key::Held };
-                let record =
-                    held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0);
-                started.extend(keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true));
-            }
-            assert!(started.len() >= 2, "{device:?}: {started:?}");
-            assert!(
-                started
-                    .iter()
-                    .all(|attack| attack.kind == AttackKind::Charged),
-                "{started:?}"
-            );
-            let charged = stance
-                .schedule(started[0].step)
-                .and_then(|schedule| schedule.charged)
-                .expect("charged attack");
-            let link = charged.links[0];
-            let next_charged_at = stance
-                .schedule(link.step)
-                .and_then(|schedule| schedule.charged_at_ms)
-                .expect("charge");
-            let due = started[0].started_ms
-                + link.starts_at_ms.expect("buffered link")
-                + u64::from(BUFFERED_STEP_DELAY_MS)
-                + next_charged_at;
-            assert_eq!(started[1].step, link.step);
-            assert!(
-                started[1].started_ms.abs_diff(due) <= u64::from(INPUT_RECORD_MS),
-                "{} against {due}",
-                started[1].started_ms
-            );
-        }
-        // A release after the charged attack starts nothing; a new hold starts over.
-        let mut keys = AttackKeys::NONE;
-        let charged_records = u16::try_from(
-            stance
-                .charged_at_ms
-                .expect("charge")
-                .div_ceil(u64::from(INPUT_RECORD_MS)),
-        )
-        .expect("records");
-        let mut started = Vec::new();
-        for counter in 1..=charged_records + 2 {
-            let key = if counter == 1 { Key::Press } else { Key::Held };
-            let record = message(counter, &[key]).remove(0);
-            started.extend(keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true));
-        }
-        let release = message(charged_records + 3, &[Key::Release]).remove(0);
-        started.extend(keys.record(
-            Some(&stance),
-            &release,
-            at_30_hz(ms(charged_records + 3)),
-            true,
-        ));
-        assert_eq!(started.len(), 1, "{started:?}");
-    }
-
-    /// Attack motion study 2026-12-01: a retail key that went down before the light's links
-    /// and stayed down charged the next step from the link's instant clip; one let go before
-    /// the link started nothing.
-    #[test]
-    fn a_key_held_from_before_the_link_charges_the_next_step_with_keyboard_and_pad() {
-        const EARLY_PRESS_RECORD: u16 = 8;
-        const HOLD_RECORDS: u16 = 70;
-        let stance = sword();
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        let light = stance.light.as_ref().expect("light attack");
-        let link = light.links[0];
-        let early_ms = u64::from(EARLY_PRESS_RECORD - 2) * u64::from(INPUT_RECORD_MS);
-        assert!(
-            early_ms < link.from_ms,
-            "the second press comes before the first link"
-        );
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            for let_go in [false, true] {
-                let mut keys = AttackKeys::NONE;
-                let mut started = Vec::new();
-                for counter in 1..=HOLD_RECORDS {
-                    // A tap, then the key down again before the link: held, or let go at once.
-                    // `Key::Hold` carries no bit: with the key up it is a record without it.
-                    let key = match counter {
-                        1 | EARLY_PRESS_RECORD => Key::Press,
-                        2 => Key::Release,
-                        after if let_go && after == EARLY_PRESS_RECORD + 1 => Key::Release,
-                        after if !let_go && after > EARLY_PRESS_RECORD => Key::Held,
-                        _ => Key::Hold,
-                    };
-                    let record =
-                        held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0);
-                    started.extend(keys.record(
-                        Some(&stance),
-                        &record,
-                        at_30_hz(ms(counter)),
-                        true,
-                    ));
-                }
-                if let_go {
-                    assert_eq!(started.len(), 1, "a tap before the link: {started:?}");
-                    continue;
-                }
-                assert!(started.len() >= 2, "{started:?}");
-                assert_eq!(started[0].kind, AttackKind::Light);
-                assert_eq!(started[1].kind, AttackKind::Charged);
-                assert_eq!(started[1].step, link.step);
-                let next_charged_at = stance
-                    .schedule(link.step)
-                    .and_then(|schedule| schedule.charged_at_ms)
-                    .expect("charge");
-                let due = started[0].started_ms
-                    + link.starts_at_ms.expect("buffered link")
-                    + next_charged_at;
-                assert!(
-                    started[1].started_ms.abs_diff(due) <= 2 * u64::from(INPUT_RECORD_MS),
-                    "{} against {due}",
-                    started[1].started_ms
-                );
-            }
-        }
-    }
-
-    /// Live 2026-12-03 17:19:26 UTC (client trace, a great sword, records 1962 to 1986): a press
-    /// whose hold input went off in the next record started the light there; the button stayed
-    /// down, the hold input came on again, and the client charged the next step at the light's
-    /// link instant clip plus one record and named that charge. A named charge starts its
-    /// charged attack in the next record ([`AttackKeys::name_charge`]); one the client does not
-    /// name waits its hold.
-    #[test]
-    fn a_key_held_through_its_light_charges_the_next_step_at_the_link() {
-        const HOLD_RECORDS: u16 = 60;
-        const HOLD_INPUT_BACK: u16 = 4;
-        const LIGHT_RECORD: u16 = 2;
-        let stance = Stance {
-            light_when_not_held: true,
-            ..sword()
-        };
-        let link = stance.light.as_ref().expect("light attack").links[0];
-        let charge_record = LIGHT_RECORD
-            + records_in(link.starts_at_ms.expect("buffered link"))
-            + BUFFERED_STEP_DELAY_RECORDS;
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        let run = |named: bool| {
-            let mut keys = AttackKeys::NONE;
-            let mut started = Vec::new();
-            for counter in 1..=HOLD_RECORDS {
-                let key = match counter {
-                    1 => Key::Press,
-                    before if before < HOLD_INPUT_BACK => Key::Hold,
-                    _ => Key::Held,
-                };
-                if named && counter == charge_record {
-                    keys.name_charge();
-                }
-                let record = message(counter, &[key]).remove(0);
-                started.extend(keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true));
-            }
-            started
-        };
-        for named in [true, false] {
-            let started = run(named);
-            assert!(started.len() >= 2, "{started:?}");
-            assert_eq!(started[0].kind, AttackKind::Light);
-            assert_eq!(
-                started[0].started_ms,
-                ms(LIGHT_RECORD),
-                "the light at the hold input's gap"
-            );
-            assert_eq!(started[1].kind, AttackKind::Charged);
-            assert_eq!(started[1].step, link.step);
-            let due = if named {
-                ms(charge_record + 1)
-            } else {
-                ms(charge_record)
-                    + stance
-                        .schedule(link.step)
-                        .and_then(|schedule| schedule.charged_at_ms)
-                        .expect("charge")
-            };
-            assert!(
-                started[1].started_ms.abs_diff(due) <= u64::from(INPUT_RECORD_MS),
-                "named {named}: {} against {due}",
-                started[1].started_ms
-            );
-        }
-    }
-
-    /// Live 2026-12-03 18:48:26 UTC, a great sword: a press before the light's links that the
-    /// client named as its charge (and played the charged attack of) starts that charge on the
-    /// server too; an unnamed one starts nothing.
-    #[test]
-    fn a_named_press_before_the_links_starts_the_first_step_s_charge() {
-        const RELEASE_RECORD: u16 = 2;
-        const PRESS_RECORD: u16 = 4;
-        const HOLD_RECORDS: u16 = 8;
-        let stance = sword();
-        let link = stance.light.as_ref().expect("light attack").links[0];
-        assert!(
-            u64::from(PRESS_RECORD) * u64::from(INPUT_RECORD_MS) < link.from_ms,
-            "the press comes before the first link"
-        );
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        for named in [true, false] {
-            let mut keys = AttackKeys::NONE;
-            let mut started = Vec::new();
-            for counter in 1..=PRESS_RECORD + HOLD_RECORDS {
-                let key = match counter {
-                    1 | PRESS_RECORD => Key::Press,
-                    RELEASE_RECORD => Key::Release,
-                    after if after > PRESS_RECORD => Key::Held,
-                    _ => Key::Hold,
-                };
-                if named && counter == PRESS_RECORD {
-                    keys.name_charge();
-                }
-                let record = message(counter, &[key]).remove(0);
-                started.extend(
-                    keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true)
-                        .map(|attack| (counter, attack.step, attack.kind)),
-                );
-            }
-            let expected = if named {
-                vec![
-                    (RELEASE_RECORD, 0, AttackKind::Light),
-                    (PRESS_RECORD + 1, 0, AttackKind::Charged),
-                ]
-            } else {
-                vec![(RELEASE_RECORD, 0, AttackKind::Light)]
-            };
-            assert_eq!(started, expected, "named {named}");
-        }
-    }
-
-    /// A melee stance's charge plays from the press until its attack starts, with a keyboard
-    /// and a controller; a key that fires seen shots plays none.
-    #[test]
-    fn a_melee_charge_plays_from_the_press_until_its_attack_with_keyboard_and_pad() {
-        const HELD_RECORDS: u16 = 6;
-        let stance = sword();
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut keys = AttackKeys::NONE;
-            assert_eq!(keys.charge_play(), ChargePlay::None);
-            let mut last_played = None;
-            for counter in 1..=HELD_RECORDS {
-                let key = if counter == 1 { Key::Press } else { Key::Held };
-                let record =
-                    held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0);
-                let attack = keys.read(
-                    KeyFire::Attacks,
-                    Some(&stance),
-                    &record,
-                    at_30_hz(ms(counter)),
-                    true,
-                );
-                assert_eq!(attack, None, "the hold is shorter than the charge");
-                let ChargePlay::Plays { played_ms, .. } = keys.charge_play() else {
-                    panic!("{device:?} record {counter}: {:?}", keys.charge_play());
-                };
-                assert!(last_played.is_none_or(|last| played_ms > last));
-                last_played = Some(played_ms);
-            }
-            let release = held_message(
-                device,
-                (ClientKey::Attack, &[]),
-                HELD_RECORDS + 1,
-                &[Key::Release],
-            )
-            .remove(0);
-            keys.read(
-                KeyFire::Attacks,
-                Some(&stance),
-                &release,
-                at_30_hz(ms(HELD_RECORDS + 1)),
-                true,
-            );
-            assert!(
-                !matches!(keys.charge_play(), ChargePlay::Plays { .. }),
-                "the release ends the charge: {:?}",
-                keys.charge_play()
-            );
-            let mut shots = AttackKeys::NONE;
-            let press = held_message(device, (ClientKey::Attack, &[]), 1, &[Key::Press]).remove(0);
-            shots.read(
-                KeyFire::SeenShots,
-                Some(&stance),
-                &press,
-                at_30_hz(ms(1)),
-                true,
-            );
-            assert_eq!(shots.charge_play(), ChargePlay::None);
-        }
-    }
-
-    /// The attacks of one hold of the attack key over `hold_records` records from its press,
-    /// then its release, on `device`.
-    fn hold_then_release(
-        stance: &Stance,
-        hold_records: u16,
-        device: InputDevice,
-    ) -> Vec<KeyAttack> {
-        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        let record_of = |counter: u16, key: Key| {
-            held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0)
-        };
-        let mut keys = AttackKeys::NONE;
-        let mut started = Vec::new();
-        for counter in 1..=hold_records {
-            let key = if counter == 1 { Key::Press } else { Key::Held };
-            let record = record_of(counter, key);
-            started.extend(keys.record(Some(stance), &record, at_30_hz(ms(counter)), true));
-        }
-        let release_counter = hold_records + 1;
-        let release = record_of(release_counter, Key::Release);
-        started.extend(keys.record(Some(stance), &release, at_30_hz(ms(release_counter)), true));
-        // The records after the release (no key bit), until any buffered step is due.
-        for counter in release_counter + 1..release_counter + HOLD_AFTER_RELEASE_RECORDS {
-            let idle = record_of(counter, Key::Hold);
-            started.extend(keys.record(Some(stance), &idle, at_30_hz(ms(counter)), true));
-        }
-        started
-    }
-
-    /// Records read after a release in [`hold_then_release`]: past any buffered step.
-    const HOLD_AFTER_RELEASE_RECORDS: u16 = 90;
-
-    /// Live 2026-11-30: a heavy swing of a war hammer and of a great axe landed twice: the key let
-    /// go after the charged attack started queued the next step's light, which hit about 1 s
-    /// later with no second press. Retail (sequence mining 2026-11-17, own war hammer charged
-    /// attacks): a release before the charged attack's link instant clip starts nothing; a key
-    /// still held then charges the next step, and its release starts that step's light.
-    #[test]
-    fn a_release_before_the_charged_attack_s_link_starts_nothing_with_keyboard_and_pad() {
-        let stance = sword();
-        let charged_at_ms = stance.charged_at_ms.expect("charge");
-        let charged = stance
-            .schedule(0)
-            .and_then(|schedule| schedule.charged)
-            .expect("charged attack");
-        let link = charged.links[0];
-        let instant_clip_ms = link.starts_at_ms.expect("buffered link");
-        let records_of =
-            |ms: u64| u16::try_from(ms.div_ceil(u64::from(INPUT_RECORD_MS))).expect("records");
-        let charged_records = records_of(charged_at_ms);
-        let before_clip = charged_records + records_of(link.from_ms) + 1;
-        let after_clip = charged_records + records_of(instant_clip_ms) + 2;
-        assert!(
-            before_clip < charged_records + records_of(instant_clip_ms),
-            "the early release lies inside the buffered link"
-        );
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let early = hold_then_release(&stance, before_clip, device);
-            assert_eq!(
-                early.iter().map(|attack| attack.kind).collect::<Vec<_>>(),
-                [AttackKind::Charged],
-                "{device:?}: one charged attack and nothing at its release: {early:?}"
-            );
-            let late = hold_then_release(&stance, after_clip, device);
-            assert_eq!(
-                late.iter()
-                    .map(|attack| (attack.step, attack.kind))
-                    .collect::<Vec<_>>(),
-                [(0, AttackKind::Charged), (link.step, AttackKind::Light)],
-                "{device:?}: the key held past the link's instant clip charges the next step and \
-                 its release starts that step's light: {late:?}"
-            );
-        }
-    }
-
-    /// Live 2026-11-17: a controller player's block button started a charged heavy attack in
-    /// the block: the pad's block press holds `musicnote_chord_1` (168), which the attack press
-    /// reader read then. The reader reads `attack_primary`
-    /// ([`nw_messages::client_keys::ATTACK_PRESS_INPUT`]), which no block press sets; an attack
-    /// press in a held block is a press, with each device.
-    #[test]
-    fn a_block_start_is_no_attack_press_and_an_attack_in_a_held_block_is() {
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut keys = AttackKeys::NONE;
-            let start = block_key(1, device, Key::Press);
-            assert!(!start.attack_pressed(), "{device:?}: the block button");
-            assert!(!keys.pressed_in(&start), "{device:?}: the block button");
-            keys.note_down(&start);
-            keys.note_down(&block_key(2, device, Key::Held));
-            let attack = held_message(
-                device,
-                (ClientKey::Attack, &[ClientKey::Block]),
-                3,
-                &[Key::Press],
-            )
-            .remove(0);
-            assert!(
-                keys.pressed_in(&attack),
-                "{device:?}: an attack from the held block"
-            );
-        }
-    }
-
-    /// The record of `key` in the message of counter `counter`, with the right-click held (the
-    /// default key of block and aim: both inputs on).
-    fn aimed_key(counter: u16, key: Key) -> InputRecord {
-        aimed_message(counter, &[key]).remove(0)
-    }
-
-    /// The records of [`message`] with the right-click held in each (block and aim on).
-    fn aimed_message(first_counter: u16, keys: &[Key]) -> Vec<InputRecord> {
-        held_message(
-            InputDevice::Keys,
-            (ClientKey::Attack, &[ClientKey::Block]),
-            first_counter,
-            keys,
-        )
-    }
-
-    /// Retail bow shots (4,885 of 42 ledgers): the arrow came after the release, never on a
-    /// hold, and a release before the 530 ms after a shot shot when they ended. Live
-    /// 2026-11-17: the hold shot 0.23 s after the press and the next presses were dropped.
-    #[test]
-    fn an_aimed_shot_draws_on_the_press_and_shoots_on_the_release() {
-        const HOLD_RECORDS: u16 = 30;
-        const SECOND_PRESS_MS: u64 = 200;
-        const SECOND_RELEASE_MS: u64 = 300;
-        let mut stance = sword();
-        stance.aimed = sword().attack(AttackKind::Light).cloned();
-        let mut keys = AttackKeys::NONE;
-        let ms = |counter: u16| NOW + u64::from(counter.saturating_mul(INPUT_RECORD_MS));
-        // The aim is held from the record before the press.
-        keys.note_down(&aimed_key(0, Key::Hold));
-        assert_eq!(
-            keys.record(
-                Some(&stance),
-                &aimed_key(1, Key::Press),
-                at_30_hz(ms(1)),
-                true
-            ),
-            None,
-            "the press draws"
-        );
-        for counter in 2..HOLD_RECORDS {
-            assert_eq!(
-                keys.record(
-                    Some(&stance),
-                    &aimed_key(counter, Key::Hold),
-                    at_30_hz(ms(counter)),
-                    true
-                ),
-                None,
-                "a hold shoots nothing"
-            );
-        }
-        let released_ms = ms(HOLD_RECORDS);
-        let shot = keys
-            .record(
-                Some(&stance),
-                &aimed_key(HOLD_RECORDS, Key::Release),
-                at_30_hz(released_ms),
-                true,
-            )
-            .expect("the release shoots");
-        assert_eq!(
-            (shot.kind, shot.started_ms),
-            (AttackKind::Light, released_ms)
-        );
-        assert_eq!(
-            keys.record(
-                Some(&stance),
-                &aimed_key(HOLD_RECORDS + 1, Key::Press),
-                at_30_hz(released_ms + SECOND_PRESS_MS),
-                true,
-            ),
-            None
-        );
-        let second = keys
-            .record(
-                Some(&stance),
-                &aimed_key(HOLD_RECORDS + 2, Key::Release),
-                at_30_hz(released_ms + SECOND_RELEASE_MS),
-                true,
-            )
-            .expect("an early release shoots too");
-        assert_eq!(
-            second.started_ms,
-            released_ms + AIMED_SHOT_GAP_MS,
-            "when the last shot's time ends"
-        );
-    }
-
-    /// A stance that aims draws by the aim key's `aim_draw`
-    /// ([`nw_messages::client_keys::AIM_HELD_INPUT`]), not by the block key's
-    /// `block_depressed`: with the two bound to two keys, the aim key alone shoots the aimed shot
-    /// and the block key alone does not.
-    #[test]
-    fn an_aimed_shot_draws_by_the_aim_key_alone() {
-        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
-        const HOLD_RECORDS: u16 = 30;
-        let mut stance = sword();
-        stance.aimed = sword().attack(AttackKind::Light).cloned();
-        let ms = |counter: u16| NOW + u64::from(counter.saturating_mul(INPUT_RECORD_MS));
-        let released_ms = ms(HOLD_RECORDS);
-        let shot_with = |let_go: u32| {
-            let key = |counter, phase| without_input(aimed_key(counter, phase), let_go);
-            let mut keys = AttackKeys::NONE;
-            keys.note_down(&key(0, Key::Hold));
-            let mut shot = keys.record(Some(&stance), &key(1, Key::Press), at_30_hz(ms(1)), true);
-            for counter in 2..=HOLD_RECORDS {
-                let phase = if counter == HOLD_RECORDS {
-                    Key::Release
-                } else {
-                    Key::Hold
-                };
-                shot = shot.or(keys.record(
-                    Some(&stance),
-                    &key(counter, phase),
-                    at_30_hz(ms(counter)),
-                    true,
-                ));
-            }
-            shot.map(|shot| (shot.kind, shot.started_ms))
-        };
-        assert_eq!(
-            shot_with(BLOCK_HELD_INPUT),
-            Some((AttackKind::Light, released_ms)),
-            "the aim key alone shoots the aimed shot"
-        );
-        assert_ne!(
-            shot_with(AIM_HELD_INPUT),
-            Some((AttackKind::Light, released_ms)),
-            "the block key alone draws no aim"
-        );
-    }
-
-    /// The records of one message of a keyboard client in the client's order, newest first,
-    /// from `keys` oldest first, with counters from `first_counter` up.
-    fn message(first_counter: u16, keys: &[Key]) -> Vec<InputRecord> {
-        held_message(
-            InputDevice::Keys,
-            (ClientKey::Attack, &[]),
-            first_counter,
-            keys,
-        )
-    }
-
-    /// The records of one message of a `device` client in the client's order, newest first,
-    /// from `keys` (what each record does with `key`) oldest first, with counters from
-    /// `first_counter` up, facing west, with `held` down in each.
-    fn held_message(
-        device: InputDevice,
-        (key, held): (ClientKey, &[ClientKey]),
-        first_counter: u16,
-        keys: &[Key],
-    ) -> Vec<InputRecord> {
-        let mut records: Vec<InputRecord> = keys
-            .iter()
-            .zip(first_counter..)
-            .map(|(phase, counter)| {
-                let (mut controls, mut before) = phase.controls(key, device);
-                controls.keys.extend(held);
-                before.keys.extend(held);
-                InputRecord {
-                    bit_6: Some([FACING_WEST, 0.0]),
-                    ..InputRecord::of_controls(counter, &controls, &before)
-                }
-            })
-            .collect();
-        records.reverse();
-        records
-    }
-
-    /// The test sword's stance ([`crate::combat::test_support::TEST_SWORD_STANCE`]).
-    fn sword() -> Stance {
-        crate::combat::test_support::test_player_attacks()
-            .stance(nw_content::player_attacks::stance_key(
-                crate::combat::test_support::TEST_SWORD_STANCE,
-            ))
-            .cloned()
-            .expect("sword stance")
-    }
-
-    /// The damage window of the sword's attack `kind`.
-    fn window(kind: AttackKind) -> [u64; 2] {
-        match sword().attack(kind).expect("attack").hit {
-            AttackHit::Melee { window_ms, .. } => window_ms,
-            AttackHit::Projectile { .. } | AttackHit::HitScan { .. } => panic!("a melee attack"),
-        }
-    }
-
-    /// When a sword light attack's damage window opens after its start.
-    fn light_hit_ms() -> u64 {
-        window(AttackKind::Light)[0]
-    }
-
-    /// The frame of a test record, ms: the test records leave their frame time out, so it is the
-    /// client's 30 Hz one ([`INPUT_FRAME_S`]).
-    fn test_frame_ms() -> u64 {
-        clock_ms(frame_us(INPUT_FRAME_S))
-    }
-
-    /// The start of the frame of a test record read at `record_ms`: a key swing that starts in
-    /// that record counts its windows from there ([`hit_start_ms`]).
-    fn frame_start_ms(record_ms: u64) -> u64 {
-        hit_start_ms(record_ms, test_frame_ms())
-    }
-
-    /// The record after a press (the press record is record 0) in whose frame a fragment that
-    /// started in the press record reaches `ms`, with frames of `frame_s`: a fragment counts its
-    /// start record's whole frame, so record `k` ends `k + 1` frames after its start, at the
-    /// runner's nearest ms ([`clock_ms`]).
-    fn runner_record_at(ms: u64, frame_s: f32) -> u64 {
-        (0..)
-            .find(|record| clock_ms((record + 1) * frame_us(frame_s)) >= ms)
-            .expect("a record")
-    }
-
-    /// The record of a tapped light's start: `message(1, &[Key::Press, Key::Release])` starts
-    /// the light at its release, record 2.
-    const TAP_LIGHT_RECORD: u16 = 2;
-
-    /// Plays a tap whose light starts in [`TAP_LIGHT_RECORD`], a press 2 records into the
-    /// buffered window of `link` ([`runner_record_at`]) let go at once, and holds, one record a
-    /// message, each read at `read_ms(counter)`, until the action lists start the next combo
-    /// step: gives that step's record. The step waits for its start after the press.
-    fn tap_then_buffered_press(
-        world: &mut SimWorld,
-        link: &nw_content::player_attacks::ComboLink,
-        read_ms: impl Fn(u16) -> u64,
-    ) -> u16 {
-        /// The press's records past the window's first record.
-        const INTO_WINDOW_RECORDS: u16 = 2;
-        let window = u16::try_from(runner_record_at(link.from_ms, INPUT_FRAME_S)).expect("record");
-        let press = TAP_LIGHT_RECORD + window + INTO_WINDOW_RECORDS;
-        let light_ms = sword().light.expect("light").length_ms;
-        for counter in 1..TAP_LIGHT_RECORD + records_in(light_ms) {
-            let key = match counter {
-                1 => Key::Press,
-                TAP_LIGHT_RECORD => Key::Release,
-                _ if counter == press => Key::Press,
-                _ if counter == press + 1 => Key::Release,
-                _ => Key::Hold,
-            };
-            key_input(
-                world,
-                &connection(1),
-                &message(counter, &[key]),
-                read_ms(counter),
-            );
-            match world.player_swings.len() {
-                0 if counter < TAP_LIGHT_RECORD => {}
-                1 => {}
-                2 => {
-                    assert!(counter > press + 1, "the step waits for its start");
-                    return counter;
-                }
-                swings => panic!("{swings} swings in record {counter}"),
-            }
-        }
-        panic!("no next combo step")
-    }
-
-    /// Reads the input message `records` of `connection` at `now_ms` as the sim does
-    /// ([`SimWorld::client_input`]): the records move the body and run the player's action lists
-    /// ([`SimWorld::move_from_input`]), then the attack input starts the attacks the lists
-    /// started ([`RunnerAttack`]).
-    fn key_input(
-        world: &mut SimWorld,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let _ = world.move_from_input(connection, records, now_ms);
-        world.attack_input(connection, records, now_ms)
-    }
-
-    /// The results of the player attacks due at each tick from `from` to `to`.
-    fn through(
-        world: &mut SimWorld,
-        from: u64,
-        to: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let mut results = Vec::new();
-        let mut now = from;
-        loop {
-            results.extend(world.player_swings_due(now));
-            if now >= to {
-                return results;
-            }
-            now = (now + TICK_MS).min(to);
-        }
-    }
-
-    /// The results of the sword's light attack started at `start`, through its window.
-    fn light_through(
-        world: &mut SimWorld,
-        start: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let [open, close] = window(AttackKind::Light);
-        through(world, start + open, start + close)
-    }
-
-    /// A fight after one tick with player 1 [`SWORD_REACH_M`] east of the mob.
-    fn close_fight() -> SimWorld {
-        let mut world = fight_at(MOB_X + SWORD_REACH_M);
-        tick(&mut world, NOW);
-        world
-    }
-
-    /// The sword attack `kind` of player `number` with `aim`, started at `now`: its results
-    /// through its window.
-    fn swing(
-        world: &mut SimWorld,
-        number: u64,
-        aim: Aim,
-        kind: AttackKind,
-        now: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let attack = sword().attack(kind).cloned().expect("attack");
-        swing_attack(world, (number, aim), kind, attack, now)
-    }
-
-    /// The attack `attack` of key attack `kind` of player `number` with `aim`, started at
-    /// `now`: its results through its window.
-    fn swing_attack(
-        world: &mut SimWorld,
-        (number, aim): (u64, Aim),
-        kind: AttackKind,
-        attack: BasicAttack,
-        now: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let [open, close] = melee_window(&attack);
-        world.player_swings.push(PlayerSwing {
-            attacker: connection(number),
-            aim,
-            kind: Some(kind),
-            attack,
-            started_ms: now,
-            not_before_ms: now,
-            hits: Vec::new(),
-            swept_ms: None,
-            strike: None,
-            cut_ms: None,
-            start: None,
-        });
-        through(world, now + open, now + close)
-    }
-
-    /// The damage window of the melee attack `attack`.
-    fn melee_window(attack: &BasicAttack) -> [u64; 2] {
-        match attack.hit {
-            AttackHit::Melee { window_ms, .. } => window_ms,
-            AttackHit::Projectile { .. } | AttackHit::HitScan { .. } => panic!("a melee attack"),
-        }
-    }
-
-    /// The sword's light attack as two hits: its shapes as key `atk1`, each twice (the second
-    /// copy writes the key `Atk1`), and again as key `atk2` in a window [`SECOND_HIT_GAP_MS`]
-    /// after the first closes (the dagger's light attack: `atk1` from 133 to 300 ms, `atk2` from
-    /// 367 to 567 ms, `player_dagger.adb`).
-    fn two_key_light() -> BasicAttack {
-        let mut attack = sword().attack(AttackKind::Light).cloned().expect("attack");
-        let AttackHit::Melee {
-            window_ms, shapes, ..
-        } = &mut attack.hit
-        else {
-            panic!("a melee attack");
-        };
-        let [open, close] = *window_ms;
-        let second_open = close + SECOND_HIT_GAP_MS;
-        let keyed = |key: &str, shift_ms: u64| {
-            shapes
-                .iter()
-                .map(|shape| MeleeShape {
-                    window_ms: shape.window_ms.map(|ms| ms + shift_ms),
-                    damage_key: key.to_owned(),
-                    ..shape.clone()
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut keyed_shapes = keyed("atk1", 0);
-        keyed_shapes.extend(keyed("Atk1", 0));
-        keyed_shapes.extend(keyed("atk2", second_open - open));
-        *shapes = keyed_shapes;
-        *window_ms = [open, second_open + (close - open)];
-        attack
-    }
-
-    fn facing(yaw: f32) -> Aim {
-        Aim {
-            facing: Some(yaw),
-            pitch: Some(0.0),
-            lock_target: None,
-            point: None,
-            camera: None,
-        }
     }
 
     /// The Demon Storm veil of the live run of 2026-11-30, put next to player 1 at (`x`, 10,
@@ -6884,76 +4004,6 @@ mod tests {
         world
     }
 
-    /// Live 2026-11-30 17:15:20 to 17:16:07: at the veil's face the warhammer's swings touched it
-    /// 4 times in 165 (each time a lunge's end reached the 0.5 m capsule on its spawn point), and
-    /// it never broke. Every swing toward the face hits its box now; a swing 3 m behind its back
-    /// face or 3 m beside its side does not.
-    #[test]
-    fn a_swing_at_the_veil_s_face_hits_its_box_and_none_from_behind_or_beside() {
-        const LIVE_FACINGS: [f32; 3] = [-0.53, -0.30, -0.80];
-        const AWAY_M: f32 = 3.0;
-        let face = [MOB_X, 10.0];
-        for yaw in LIVE_FACINGS {
-            let mut world = veil_fight(face);
-            let landed = swing(&mut world, 1, facing(yaw), AttackKind::Light, NOW);
-            assert!(
-                matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-                "a swing at yaw {yaw} hits the veil: {landed:?}"
-            );
-        }
-        // The slice's frame: its x axis is turned 60 degrees; the back face is its x 0 (on the
-        // spawn point), the sides its y -2 and 3.
-        let (sin, cos) = 60.0_f32.to_radians().sin_cos();
-        let spawn = [face[0] + 1.64, face[1] + 2.79];
-        let slice_point =
-            |x: f32, y: f32| [spawn[0] + x * cos - y * sin, spawn[1] + x * sin + y * cos];
-        // A metre off its face, out of the bodies' touch: the swing's shape reaches the box.
-        let off_face = slice_point(-4.2, 0.5);
-        let mut world = veil_fight(off_face);
-        let toward_box = yaw_toward(
-            Position {
-                x: off_face[0],
-                y: off_face[1],
-                z: 0.0,
-            },
-            Position {
-                x: spawn[0],
-                y: spawn[1],
-                z: 0.0,
-            },
-        );
-        let landed = swing(&mut world, 1, facing(toward_box), AttackKind::Light, NOW);
-        assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
-            "a swing a metre off the face hits: {landed:?}"
-        );
-        for (name, at) in [
-            ("behind", slice_point(AWAY_M, 0.5)),
-            ("beside", slice_point(-1.6, 3.0 + AWAY_M)),
-        ] {
-            let mut world = veil_fight(at);
-            let toward_box = yaw_toward(
-                Position {
-                    x: at[0],
-                    y: at[1],
-                    z: 0.0,
-                },
-                Position {
-                    x: spawn[0],
-                    y: spawn[1],
-                    z: 0.0,
-                },
-            );
-            let landed = swing(&mut world, 1, facing(toward_box), AttackKind::Light, NOW);
-            assert!(
-                !landed
-                    .iter()
-                    .any(|result| matches!(result, Ok(AttackOutcome::Hit { .. }))),
-                "a swing from {name} misses: {landed:?}"
-            );
-        }
-    }
-
     /// A shot along the face of the veil's box, or at its middle from in front of it, meets the
     /// box; a shot past its side does not.
     #[test]
@@ -7005,560 +4055,11 @@ mod tests {
         );
     }
 
-    /// A fight after one tick, which wakes the mob.
-    fn awake_fight() -> SimWorld {
-        awake_fight_at(MOB_X + 2.0)
-    }
-
     /// [`awake_fight`] with player 1 at `x`.
     fn awake_fight_at(x: f32) -> SimWorld {
         let mut world = fight_at(x);
         tick(&mut world, NOW);
         world
-    }
-
-    /// [`awake_fight`] with player 1 wearing the starter kit's sword: its actions run the rows
-    /// of the sword (with no weapon they run the untagged rows, whose press start takes the
-    /// heavy from 167 ms).
-    fn sword_fight() -> SimWorld {
-        sword_fight_at(MOB_X + 2.0)
-    }
-
-    /// [`sword_fight`] with player 1 at `x`.
-    fn sword_fight_at(x: f32) -> SimWorld {
-        let mut world = awake_fight_at(x);
-        let entity = world.player_by_number(1).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
-        world
-    }
-
-    /// The basic attack the attack key starts moves the body by its root motion, along the
-    /// view, with no movement key (retail great sword swings in the open of
-    /// `12-5_survivors-Amidst-the-Wreckage`: 1.30 to 1.97 m in 1 s, the motion 1.32 m; the
-    /// server's body of the keys alone stood still).
-    #[test]
-    fn the_attack_key_s_swing_moves_the_body_by_its_root_motion() {
-        /// Far from the mob: its capsule does not stop the lunge.
-        const AWAY_M: f32 = 12.0;
-        /// The still records after the swing: over the light attack's 1.42 s.
-        const STILL_RECORDS: u16 = 50;
-        /// The test sword's light attack goes 2.13 m forward (`player-attacks-25810808.json`).
-        const LUNGE_M: f32 = 2.13;
-        const CLOSE_M: f32 = 0.05;
-        let mut world = fight_at(MOB_X + AWAY_M);
-        tick(&mut world, NOW);
-        let at = |world: &mut SimWorld| {
-            let entity = world.player_by_number(1).expect("player");
-            world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position()
-        };
-        let start = at(&mut world);
-        let swing = message(1, &[Key::Press, Key::Release]);
-        let _ = world.move_from_input(&connection(1), &swing, NOW);
-        world.attack_input(&connection(1), &swing, NOW);
-        for counter in 3..3 + STILL_RECORDS {
-            let now = NOW + u64::from(counter - 2) * u64::from(INPUT_RECORD_MS);
-            let _ = world.move_from_input(&connection(1), &message(counter, &[Key::Hold]), now);
-        }
-        let end = at(&mut world);
-        // The view faces west (-x).
-        assert!(
-            (start.x - end.x - LUNGE_M).abs() < CLOSE_M && (end.y - start.y).abs() < CLOSE_M,
-            "from {start:?} to {end:?}"
-        );
-    }
-
-    /// One basic attack the action lists started in [`runner_play`]: its record, step and kind,
-    /// the swing (kind and start) the attack input made in the message of that record, and how
-    /// far the body went from its place before that record until [`LUNGE_CHECK_RECORDS`] after.
-    #[derive(Debug)]
-    struct RunnerStart {
-        record: u16,
-        step: usize,
-        kind: AttackKind,
-        swing: Option<(Option<AttackKind>, u64)>,
-        lunge_m: Option<f32>,
-    }
-
-    /// The records after an attack's start record at which [`runner_play`] measures its lunge.
-    const LUNGE_CHECK_RECORDS: u16 = 12;
-
-    /// When the message of record `counter` comes in [`runner_play`]: one record a message.
-    fn play_record_ms(counter: u16) -> u64 {
-        NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
-    }
-
-    /// Plays `keys` of a `device` attack key, one record a message from record 1, through the
-    /// movement and the attack input of a player far from the mob (its capsule stops no lunge,
-    /// its body is no homing target), facing west: the basic attacks the action lists started,
-    /// each with the swing of its message. A swing in a message without a start fails.
-    fn runner_play(device: InputDevice, keys: &[Key]) -> Vec<RunnerStart> {
-        const AWAY_M: f32 = 12.0;
-        let stance = sword();
-        let mut world = sword_fight_at(MOB_X + AWAY_M);
-        let entity = world.player_by_number(1).expect("player");
-        let at = |world: &SimWorld| {
-            world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position()
-        };
-        let mut starts: Vec<(RunnerStart, Position)> = Vec::new();
-        for (counter, key) in (1..).zip(keys) {
-            let before = at(&world);
-            let records = held_message(device, (ClientKey::Attack, &[]), counter, &[*key]);
-            let _ = world.move_from_input(&connection(1), &records, play_record_ms(counter));
-            let runner = world.world.get::<Player>(entity).and_then(|player| {
-                player.slayer.body_starts().iter().find_map(|start| {
-                    RunnerAttack::of(start, &stance, crate::world::tests::TEST_OWN_STATE_LEAD)
-                })
-            });
-            let _ = world.attack_input(&connection(1), &records, play_record_ms(counter));
-            let swing = world
-                .player_swings
-                .drain(..)
-                .next()
-                .map(|swing| (swing.kind, swing.started_ms));
-            match runner {
-                Some(runner) => {
-                    let start = RunnerStart {
-                        record: runner.record,
-                        step: runner.step,
-                        kind: runner.kind,
-                        swing,
-                        lunge_m: None,
-                    };
-                    starts.push((start, before));
-                }
-                None => assert_eq!(swing, None, "{device:?}: a swing in record {counter}"),
-            }
-            for (start, from) in &mut starts {
-                if counter == start.record + LUNGE_CHECK_RECORDS {
-                    start.lunge_m = Some(from.horizontal_distance(at(&world)));
-                }
-            }
-        }
-        starts.into_iter().map(|(start, _)| start).collect()
-    }
-
-    /// Each of `starts` started in the record it was read in, its swing of its kind from the
-    /// start of that record's frame, and its body went its attack's lunge from there: the lunge
-    /// at [`LUNGE_CHECK_RECORDS`] after the record lies between the attack motion's one record
-    /// before and one record after that time. A lunge that started records late falls short.
-    fn assert_starts_in_runner_records(device: InputDevice, starts: &[RunnerStart]) {
-        let stance = sword();
-        let record_ms = u64::from(INPUT_RECORD_MS);
-        for start in starts {
-            assert_eq!(
-                start.swing,
-                Some((
-                    Some(start.kind),
-                    frame_start_ms(play_record_ms(start.record))
-                )),
-                "{device:?}: {start:?}"
-            );
-            let motion = stance
-                .played(start.step, start.kind, false)
-                .and_then(|attack| attack.motion.as_ref())
-                .expect("attack motion");
-            let since_ms = u64::from(LUNGE_CHECK_RECORDS) * record_ms + test_frame_ms();
-            let lunge = |ms: u64| {
-                #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-                let [right, forward] = motion.offset_at(ms as f32);
-                right.hypot(forward)
-            };
-            let (least, most) = (lunge(since_ms - record_ms), lunge(since_ms + record_ms));
-            let moved = start.lunge_m.expect("lunge measured");
-            assert!(
-                (least.min(most)..=least.max(most)).contains(&moved),
-                "{device:?}: {start:?} went {moved} m, the motion {least} to {most} m"
-            );
-        }
-    }
-
-    /// `count` records of `key`.
-    fn keys_of(key: Key, count: usize) -> Vec<Key> {
-        vec![key; count]
-    }
-
-    /// A press, `held` held records and the release.
-    fn hold_keys(held: usize) -> Vec<Key> {
-        [
-            vec![Key::Press],
-            keys_of(Key::Held, held),
-            vec![Key::Release],
-        ]
-        .concat()
-    }
-
-    /// The records after an attack in [`runner_play`]: past its lunge check.
-    const AFTER_RECORDS: usize = 40;
-
-    /// A held sword charge from rest: the action lists start the charged attack while the key
-    /// is held, and the attack, its swing and its lunge start in that record, with the keyboard
-    /// and the pad (live 2026-12-11 21:34:20.69 UTC: the keys' own timer started it records
-    /// after the client and the runner, [`RunnerAttack`]).
-    #[test]
-    fn a_held_sword_charge_from_rest_attacks_and_lunges_in_the_runner_s_record_with_keyboard_and_pad()
-     {
-        /// Past the charged attack's start, before its link's next charge.
-        const HELD_RECORDS: usize = 24;
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let keys = [hold_keys(HELD_RECORDS), keys_of(Key::Hold, AFTER_RECORDS)].concat();
-            let starts = runner_play(device, &keys);
-            assert_eq!(
-                starts.iter().map(|start| start.kind).collect::<Vec<_>>(),
-                [AttackKind::Charged],
-                "{device:?}: {starts:?}"
-            );
-            assert_starts_in_runner_records(device, &starts);
-        }
-    }
-
-    /// A sword charge held on past its charged attack: the action lists charge again from the
-    /// charged attack's link and start the next charged attack; each one, its swing and its
-    /// lunge start in the runner's record, with the keyboard and the pad (live 2026-12-11
-    /// 21:34:15 to 21:35:55 UTC: the keys' charged attacks of such holds came 3 to 6 records
-    /// after the client's and the runner's).
-    #[test]
-    fn a_held_sword_charge_after_a_charged_attack_attacks_and_lunges_in_the_runner_s_record_with_keyboard_and_pad()
-     {
-        /// Two charged attacks and the charge between them.
-        const HELD_RECORDS: usize = 70;
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let keys = [hold_keys(HELD_RECORDS), keys_of(Key::Hold, AFTER_RECORDS)].concat();
-            let starts = runner_play(device, &keys);
-            assert!(starts.len() >= 2, "{device:?}: {starts:?}");
-            assert!(
-                starts.iter().all(|start| start.kind == AttackKind::Charged),
-                "{device:?}: {starts:?}"
-            );
-            assert_starts_in_runner_records(device, &starts);
-        }
-    }
-
-    /// Three sword taps, each in the link of the light before: the action lists start the
-    /// combo's three lights, and each, its swing and its lunge start in the runner's record,
-    /// with the keyboard and the pad.
-    #[test]
-    fn a_sword_light_chain_attacks_and_lunges_in_the_runner_s_records_with_keyboard_and_pad() {
-        /// A tap and the records until the next: inside the light's 533 to 1,420 ms link.
-        const TAP_RECORDS: usize = 20;
-        const STEPS: [usize; 3] = [0, 1, 2];
-        let tap = [
-            vec![Key::Press, Key::Release],
-            keys_of(Key::Hold, TAP_RECORDS - 2),
-        ]
-        .concat();
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let keys = [
-                tap.clone(),
-                tap.clone(),
-                tap.clone(),
-                keys_of(Key::Hold, AFTER_RECORDS),
-            ]
-            .concat();
-            let starts = runner_play(device, &keys);
-            assert_eq!(
-                starts
-                    .iter()
-                    .map(|start| (start.step, start.kind))
-                    .collect::<Vec<_>>(),
-                STEPS.map(|step| (step, AttackKind::Light)),
-                "{device:?}: {starts:?}"
-            );
-            assert_starts_in_runner_records(device, &starts);
-        }
-    }
-
-    /// A sword key held past the heavy hold and let go before the charge: the action lists start
-    /// the heavy attack at the release, and the attack, its swing and its lunge start in that
-    /// record, with the keyboard and the pad.
-    #[test]
-    fn a_sword_heavy_on_release_attacks_and_lunges_in_the_runner_s_record_with_keyboard_and_pad() {
-        /// Past the heavy hold (333 ms), before the charge (667 ms).
-        const HELD_RECORDS: usize = 13;
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let keys = [hold_keys(HELD_RECORDS), keys_of(Key::Hold, AFTER_RECORDS)].concat();
-            let starts = runner_play(device, &keys);
-            assert_eq!(
-                starts.iter().map(|start| start.kind).collect::<Vec<_>>(),
-                [AttackKind::Heavy],
-                "{device:?}: {starts:?}"
-            );
-            let release = u16::try_from(HELD_RECORDS + 2).expect("record");
-            assert_eq!(starts[0].record, release, "{device:?}: at the release");
-            assert_starts_in_runner_records(device, &starts);
-        }
-    }
-
-    #[test]
-    fn a_tap_is_one_light_attack_that_hits_in_its_damage_window() {
-        let mut world = close_fight();
-        let refused = key_input(
-            &mut world,
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        assert!(refused.is_empty());
-        // The light attack starts at the release (`Attack_Heavy_NotHeld` of the sword's
-        // `Attack_Start_Charge`), which is the newest record of the message: its window counts
-        // from the start of that record's frame.
-        let started = frame_start_ms(NOW);
-        assert!(
-            world
-                .player_swings_due(started + light_hit_ms() - 1)
-                .is_empty(),
-            "still swinging"
-        );
-        assert_eq!(
-            light_through(&mut world, started),
-            vec![Ok(AttackOutcome::Hit {
-                target: mob(),
-                amount: SWORD_HIT
-            })]
-        );
-        assert!(
-            through(&mut world, NOW, NOW + LONG_AFTER_MS).is_empty(),
-            "it hits once"
-        );
-    }
-
-    /// A key swing's damage window counts from the start of the frame of the record it starts
-    /// in, as the runner's fragments count ([`hit_start_ms`]). Observed (findings 6.17 of
-    /// `2026-12-03-cage-engine.md`, 1,393 basic melee hits of 36 own retail ledgers): 923 hits
-    /// came exactly in the record S + k - 1 (S the start record, k the window's open in frames),
-    /// and the rapier's third strike (window open 231 ms) hit in S + 6 after 33 of 38 releases
-    /// and never in S + 7.
-    #[test]
-    fn a_key_swing_s_window_counts_from_its_start_record_s_frame() {
-        let mut world = close_fight();
-        let tap = message(1, &[Key::Press, Key::Release]);
-        assert!(key_input(&mut world, &connection(1), &tap, NOW).is_empty());
-        let swing = world.player_swings.first().expect("the light swing");
-        assert_eq!(swing.started_ms, frame_start_ms(NOW));
-        assert_eq!(swing.due_ms(), frame_start_ms(NOW) + light_hit_ms());
-    }
-
-    /// A buffered combo step whose start time the keys put inside a record's frame starts in
-    /// that record and counts the whole frame, as a fragment the runner starts in a record does
-    /// (`RunnerState::record_start_ms`).
-    #[test]
-    fn a_buffered_step_due_inside_a_frame_counts_its_whole_start_record_s_frame() {
-        /// About half a 30 Hz frame: each record is read this long after its time.
-        const INSIDE_FRAME_MS: u64 = 16;
-        let buffered = sword().light.expect("light").links[0];
-        let mut world = sword_fight();
-        let read_ms = |counter: u16| play_record_ms(counter) + INSIDE_FRAME_MS;
-        let due = tap_then_buffered_press(&mut world, &buffered, read_ms);
-        let step = world.player_swings.last().expect("second swing");
-        assert_eq!(step.started_ms, frame_start_ms(read_ms(due)));
-    }
-
-    /// A player who runs up to a mob's side and stops there, as a client stops at the mob's
-    /// capsule, hits it with a light swing along its view. The players' report of the warp: after
-    /// the body slipped through a mob's side, the mob took no hit and went on fighting.
-    #[test]
-    fn a_light_swing_after_a_run_at_a_mob_s_side_hits_it() {
-        const SIDE_M: f32 = 0.6;
-        /// About the client's run to the mob's capsule.
-        const RECORDS: u16 = 25;
-        let mut world = world_for_a_run(SIDE_M);
-        let (closest, gap) = run_at_a_mob(&mut world, RECORDS);
-        let landed = swing(
-            &mut world,
-            1,
-            facing(FACING_WEST),
-            AttackKind::Light,
-            RUN_DONE_MS,
-        );
-        assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-            "closest {closest} m, gap {gap} m: {landed:?}"
-        );
-    }
-
-    /// An ability's hit (a flail's Trip, `1h_Flail_Ability_Trip`) sweeps as a swing of its own,
-    /// right after a light attack hit: the attack interval of the attack key does not hold it
-    /// back (live 2026-11-12: the abilities' hits were never swept, so they did no damage).
-    #[test]
-    fn an_ability_strike_lands_as_a_swing_without_the_attack_interval() {
-        let mut world = close_fight();
-        let light = swing(&mut world, 1, facing(FACING_WEST), AttackKind::Light, NOW);
-        assert_eq!(light.len(), 1, "the light attack hits");
-        let entity = world.player_by_number(1).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
-            yaw: FACING_WEST,
-            pitch: 0.0,
-        });
-        let attack = sword().attack(AttackKind::Light).cloned().expect("attack");
-        let [open, close] = window(AttackKind::Light);
-        let started = NOW + close;
-        world.start_ability_strike(entity, (0, attack, 0.0), started, started);
-        assert_eq!(world.player_swings[0].kind, None, "an ability's hit");
-        let landed = through(&mut world, started + open, started + close);
-        assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-            "the strike hits: {landed:?}"
-        );
-    }
-
-    /// How long after the first key's window the [`two_key_light`] second key's opens.
-    const SECOND_HIT_GAP_MS: u64 = 67;
-
-    /// A target takes one hit per damage key of an attack: two shapes of key `atk1` (one written
-    /// `Atk1`) at the same time are one hit, the `atk2` shapes after them another (retail: the
-    /// rapier's second light attack hit one target twice in 108 of 171 starts, its flail
-    /// one-key light attacks once; see [`MeleeShape::same_hit`]).
-    #[test]
-    fn a_target_takes_one_hit_per_damage_key() {
-        let mut world = close_fight();
-        let landed = swing_attack(
-            &mut world,
-            (1, facing(FACING_WEST)),
-            AttackKind::Light,
-            two_key_light(),
-            NOW,
-        );
-        let hits = landed
-            .iter()
-            .filter(|result| matches!(result, Ok(AttackOutcome::Hit { target, .. }) if *target == mob()))
-            .count();
-        assert_eq!(hits, 2, "{landed:?}");
-    }
-
-    /// An ability's strike cut between its two keys' windows lands the first hit only; one cut
-    /// before its first window lands nothing ([`SimWorld::cut_ability_strike`]); a cut of
-    /// another strike number leaves it.
-    #[test]
-    fn a_cut_ability_strike_strikes_nothing_after_its_cut() {
-        const STRIKE: u64 = 7;
-        const OTHER_STRIKE: u64 = 8;
-        let mut world = close_fight();
-        let entity = world.player_by_number(1).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
-            yaw: FACING_WEST,
-            pitch: 0.0,
-        });
-        let attack = two_key_light();
-        let open = melee_window(&attack)[0];
-        // The first key's window is the sword light attack's own.
-        let first_close = window(AttackKind::Light)[1];
-        world.start_ability_strike(entity, (STRIKE, attack.clone(), 0.0), NOW, NOW);
-        world.cut_ability_strike(entity, Some(OTHER_STRIKE), NOW);
-        let mut landed = through(&mut world, NOW + open, NOW + first_close);
-        world.cut_ability_strike(entity, Some(STRIKE), NOW + first_close);
-        landed.extend(through(&mut world, NOW + first_close, NOW + LONG_AFTER_MS));
-        assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-            "the first key's hit only: {landed:?}"
-        );
-        let later = NOW + LONG_AFTER_MS;
-        world.start_ability_strike(entity, (OTHER_STRIKE, attack, 0.0), later, later);
-        world.cut_ability_strike(entity, None, later);
-        assert!(
-            through(&mut world, later, later + LONG_AFTER_MS).is_empty(),
-            "cut before its window: nothing"
-        );
-        assert!(world.player_swings.is_empty());
-    }
-
-    /// Retail `12a_msq_15_defeatnavigator` from 182.13 s: the great sword's Dash Attack
-    /// (`Ability_Greatsword_DashAttack`, ability key 1, no movement key) carried the own place
-    /// 6.2 m along the camera's forward in about a second, where the fragment's root motion goes
-    /// 6.1 m; the server's body of the keys alone stood still (key physics study 2026-11-19:
-    /// 6 m off in the fresh-start replay).
-    #[test]
-    fn an_ability_s_root_motion_carries_the_body_with_no_movement_key() {
-        /// The Dash Attack's root motion, cut to its start-up and its dash: still to 550 ms,
-        /// 6.1 m forward at 1,100 ms (the table's dash is still to 400 ms, 6.1 m at 1,100 ms).
-        const STEP_MS: f32 = 550.0;
-        const DASH_M: f32 = 6.1;
-        /// No mob within the character search of the body on its way.
-        const CLEAR_OF_MOB_M: f32 = 30.0;
-        /// Input records past the dash's 1.1 s, in messages of three.
-        const MESSAGES: u16 = 14;
-        const RECORDS_PER_MESSAGE: u16 = 3;
-        /// How far the body may end from the dash's end, m: one record's step.
-        const ENDS_WITHIN_M: f32 = 0.4;
-        /// How far it may go off the dash's line, m.
-        const CLOSE_M: f32 = 0.01;
-        let mut world = fight_at(MOB_X + CLEAR_OF_MOB_M);
-        tick(&mut world, NOW);
-        let entity = world.player_by_number(1).expect("player");
-        let body_at = |world: &SimWorld| {
-            world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position()
-        };
-        let start = body_at(&world);
-        let mut attack = sword().attack(AttackKind::Light).cloned().expect("attack");
-        attack.motion = Some(AttackMotion {
-            step_ms: STEP_MS,
-            offsets: vec![[0.0, 0.0], [0.0, 0.0], [0.0, DASH_M]],
-            inherit_velocity: false,
-            inherit_max_mps: None,
-            decel_mps2: [0.0; 2],
-        });
-        world.start_ability_strike(entity, (0, attack, 0.0), NOW, NOW);
-        for index in 0..MESSAGES {
-            let first = 1 + index * RECORDS_PER_MESSAGE;
-            let records = message(first, &[Key::Hold; RECORDS_PER_MESSAGE as usize]);
-            let at = NOW + u64::from(first + RECORDS_PER_MESSAGE) * u64::from(INPUT_RECORD_MS);
-            let _ = world.move_from_input(&connection(1), &records, at);
-        }
-        let end = body_at(&world);
-        // The records face west (-x): the dash goes along the camera's forward.
-        assert!(
-            (start.x - end.x - DASH_M).abs() < ENDS_WITHIN_M && (end.y - start.y).abs() < CLOSE_M,
-            "the dash carries the body {DASH_M} m west: from {start:?} to {end:?}"
-        );
-    }
-
-    #[test]
-    fn a_hold_to_the_charge_starts_the_charged_attack_while_the_key_is_held() {
-        // Retail newchar capture: the greatsword's charged hit (2071) came 998 ms after the
-        // press, before the release at 1181 ms. The tutorial sword's own states started the
-        // charged attack (`2922`) in the 19th record after the press: presses 1863 and 2441,
-        // charged attacks 1882 and 2460 (`seqmine-2026-11-17/attackseq3`).
-        const RETAIL_CHARGED_RECORD: u64 = 19;
-        let charged_at = sword().charged_at_ms.expect("charge");
-        let hold_records = runner_record_at(charged_at, INPUT_FRAME_S);
-        assert_eq!(hold_records, RETAIL_CHARGED_RECORD);
-        let mut world = sword_fight();
-        let mut keys = vec![Key::Press];
-        keys.extend(std::iter::repeat_n(
-            Key::Held,
-            usize::try_from(hold_records).expect("records"),
-        ));
-        key_input(&mut world, &connection(1), &message(1, &keys), NOW);
-        assert_eq!(world.player_swings[0].kind, Some(AttackKind::Charged));
-        // It starts in the record whose hold reaches the charge, the newest, and counts from the
-        // start of that record's frame.
-        let due = frame_start_ms(NOW) + window(AttackKind::Charged)[0];
-        assert!(world.player_swings_due(due - 1).is_empty());
-        assert_eq!(world.player_swings_due(due).len(), 1, "before the release");
-        let next = u16::try_from(hold_records).expect("counter") + 2;
-        key_input(
-            &mut world,
-            &connection(1),
-            &message(next, &[Key::Release]),
-            NOW + INTERVAL_MS,
-        );
-        assert!(
-            world.player_swings_due(NOW + LONG_AFTER_MS).is_empty(),
-            "the release starts nothing more"
-        );
     }
 
     /// Heavy hold study 2026-11-29: every retail record's frame time is 0.0333 or 0.05 s, and a
@@ -7580,1008 +4081,6 @@ mod tests {
             ONE_RECORD_SHARE,
             "a record without a frame time"
         );
-    }
-
-    /// Heavy hold study 2026-11-29: a throttled 20 Hz client's records are 50 ms; counted by
-    /// records, its holds took 1.5 times as long and its charged attacks stopped.
-    #[test]
-    fn a_throttled_client_s_hold_starts_the_charged_attack_by_its_time_with_keyboard_and_pad() {
-        const THROTTLED_FRAME_S: f32 = 0.05;
-        let charged_at = sword().charged_at_ms.expect("charge");
-        let throttled = runner_record_at(charged_at, THROTTLED_FRAME_S);
-        assert!(
-            throttled < runner_record_at(charged_at, INPUT_FRAME_S),
-            "fewer 50 ms records"
-        );
-        let kind_after = |device: InputDevice, records: u64| {
-            let mut world = sword_fight();
-            let mut keys = vec![Key::Press];
-            keys.extend(std::iter::repeat_n(
-                Key::Held,
-                usize::try_from(records).expect("records"),
-            ));
-            let mut message = held_message(device, (ClientKey::Attack, &[]), 1, &keys);
-            for record in &mut message {
-                record.bit_5 = Some(THROTTLED_FRAME_S);
-            }
-            key_input(&mut world, &connection(1), &message, NOW);
-            world.player_swings.first().and_then(|swing| swing.kind)
-        };
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            assert_eq!(
-                kind_after(device, throttled - 1),
-                None,
-                "{device:?}: before the charge"
-            );
-            assert_eq!(
-                kind_after(device, throttled),
-                Some(AttackKind::Charged),
-                "{device:?}: at the charge's time"
-            );
-        }
-    }
-
-    #[test]
-    fn the_hold_picks_the_light_or_the_heavy_attack() {
-        // The sword's `Attack_Start_Charge`: a release before 333 ms is the light attack, from
-        // 333 ms the heavy one. Retail own states (`seqmine-2026-11-17/attackseq3`): a great
-        // sword key let go in the 8th record after its press started the light (5 of 5), in
-        // the 9th the heavy (4 of 4); a war hammer's the same (1 and 1).
-        const RETAIL_HEAVY_RELEASE_RECORD: u64 = 9;
-        let heavy_from = sword().heavy_from_ms.expect("heavy");
-        let heavy_record = runner_record_at(heavy_from, INPUT_FRAME_S);
-        assert_eq!(heavy_record, RETAIL_HEAVY_RELEASE_RECORD);
-        let kind_of = |release_record: u64| {
-            let mut world = sword_fight();
-            let mut keys = vec![Key::Press];
-            keys.extend(std::iter::repeat_n(
-                Key::Held,
-                usize::try_from(release_record).expect("records") - 1,
-            ));
-            keys.push(Key::Release);
-            key_input(&mut world, &connection(1), &message(1, &keys), NOW);
-            world.player_swings[0].kind
-        };
-        assert_eq!(kind_of(heavy_record - 1), Some(AttackKind::Light));
-        assert_eq!(kind_of(heavy_record), Some(AttackKind::Heavy));
-    }
-
-    #[test]
-    fn a_press_attacks_at_its_release_in_a_later_message() {
-        let mut world = close_fight();
-        let pressed = message(1, &[Key::Press, Key::Held]);
-        key_input(&mut world, &connection(1), &pressed, NOW);
-        assert!(light_through(&mut world, NOW).is_empty());
-        let released = message(3, &[Key::Release]);
-        key_input(&mut world, &connection(1), &released, NOW + INTERVAL_MS);
-        assert_eq!(light_through(&mut world, NOW + INTERVAL_MS).len(), 1);
-    }
-
-    /// The retail tutorial's attack key messages of the sword and of the great sword
-    /// ([`retail_swings`]).
-    const RETAIL_TUTORIAL_SWORD_KEYS: &str =
-        include_str!("testdata/tutorial-sword-keys-2026-09-18.txt");
-    const RETAIL_TUTORIAL_GREATSWORD_KEYS: &str =
-        include_str!("testdata/tutorial-greatsword-keys-2026-09-18.txt");
-    /// Row 1 of the retail records of [`RETAIL_TUTORIAL_SWORD_KEYS`] and of
-    /// [`RETAIL_TUTORIAL_GREATSWORD_KEYS`] that carry one: the client's proposals, which the
-    /// server follows ([`retail_swings`]).
-    const RETAIL_TUTORIAL_SWORD_PROPOSALS: &str =
-        include_str!("testdata/tutorial-sword-proposals-2026-09-18.txt");
-    const RETAIL_TUTORIAL_GREATSWORD_PROPOSALS: &str =
-        include_str!("testdata/tutorial-greatsword-proposals-2026-09-18.txt");
-    /// The great sword's retail `MannequinTag`.
-    const GREATSWORD_STANCE: &str = "2H_Melee,GreatSword";
-
-    /// The kind and start record (the time of the record its fragment started in, ms after
-    /// [`NOW`]: its windows count from the start of that record's frame, [`frame_start_ms`]) of
-    /// every swing that the retail messages `keys` start with the weapon of stance `stance` in
-    /// the hand, each message read at its own time after [`NOW`], with the attack and sequence
-    /// tables that `tables` puts on the test data. Each record carries its retail row 1 from
-    /// `proposals` (a counter and three values a line): in a light chain the client named the
-    /// next light there, some in records with no attack key bit (sword records 1785, 2146, 2179
-    /// and 2542), and the retail server started it in that record. The records of the messages
-    /// that `keys` leaves out (those without an attack key bit) are read before the next
-    /// message as holds, each one 30 Hz frame ([`INPUT_FRAME_S`]) after the record before it and
-    /// no later than the next message's time less the frames to its newest record (the
-    /// client's frames are longer at times: the great sword's gap from 6,179 to 82,428 ms holds
-    /// 2,193 records, 34.8 ms each). A buffered step starts in the first record after its start
-    /// time, as in the client's whole stream.
-    fn retail_swings(
-        keys: &str,
-        proposals: &str,
-        stance: &str,
-        hits: &[RetailHit],
-        tables: impl FnOnce(CombatData) -> CombatData,
-    ) -> Vec<(AttackKind, u64)> {
-        /// The flags of a record of the retail messages: the attack key's press, release and
-        /// hold bits; a record with none is a [`Key::Hold`]. Each record holds the keyboard's
-        /// whole set of its phase ([`Key`]).
-        const PRESS: &str = "P";
-        const RELEASE: &str = "R";
-        const HELD: &str = "H";
-        let mut source = crate::combat::test_support::test_source();
-        for (_, weapon) in &mut source.weapons {
-            weapon.stance = nw_content::player_attacks::stance_key(stance);
-        }
-        // The starter kit's sword is of the weapon row whose stance is `stance`.
-        let mut world = sword_fight();
-        replace_combat_data(&mut world, Arc::new(tables(test_data_of(source))));
-        let entity = world.player_by_number(1).expect("player");
-        let mut hits = hits.iter().peekable();
-        let mut swings = Vec::new();
-        let frames_ms = |records: u16| clock_ms(u64::from(records) * frame_us(INPUT_FRAME_S));
-        let mut last_read: Option<(u16, u64)> = None;
-        let proposals: std::collections::HashMap<u16, [u64; 3]> = proposals
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                let values: Vec<u64> = line
-                    .split(' ')
-                    .map(|value| value.parse().expect("row 1 value"))
-                    .collect();
-                let [counter, sequence, states, second_sequence] = values[..] else {
-                    panic!("a counter and three row 1 values: {line}");
-                };
-                (
-                    u16::try_from(counter).expect("counter"),
-                    [sequence, states, second_sequence],
-                )
-            })
-            .collect();
-        let retail_record = |counter: u16, key: Key| {
-            let mut record = message(counter, &[key]).remove(0);
-            record.row_1 = proposals.get(&counter).copied();
-            record
-        };
-        for line in keys.lines().filter(|line| !line.starts_with('#')) {
-            let mut fields = line.split(' ');
-            let after_ms: u64 = fields.next().and_then(|ms| ms.parse().ok()).expect("time");
-            let records: Vec<InputRecord> = fields
-                .map(|record| {
-                    let (counter, flags) = record.split_once(':').expect("counter:flags");
-                    let key = match flags {
-                        PRESS => Key::Press,
-                        RELEASE => Key::Release,
-                        HELD => Key::Held,
-                        _ => Key::Hold,
-                    };
-                    retail_record(counter.parse().expect("counter"), key)
-                })
-                .collect();
-            let newest = records.first().expect("a record").u16_after_mask;
-            let oldest = records.last().expect("a record").u16_after_mask;
-            let mut reads: Vec<(u64, Vec<InputRecord>)> = Vec::new();
-            if let Some((last, last_ms)) = last_read {
-                for counter in last + 1..oldest {
-                    let read_ms = (last_ms + frames_ms(counter - last))
-                        .min(after_ms - frames_ms(newest - counter));
-                    reads.push((read_ms, vec![retail_record(counter, Key::Hold)]));
-                }
-            }
-            reads.push((after_ms, records));
-            last_read = Some((newest, after_ms));
-            for (read_ms, records) in reads {
-                // A hit lands before the first read of the record that started its reaction,
-                // at its 2218 time or that read's, the earlier.
-                let read_newest = records.first().expect("a record").u16_after_mask;
-                while let Some(hit) = hits.next_if(|hit| !counter_is_newer(hit.record, read_newest))
-                {
-                    world.react_to_hit(
-                        entity,
-                        mob(),
-                        shaking(hit.power_level, hit.hit_stun),
-                        hit.guard,
-                        NOW + hit.at_ms.min(read_ms),
-                    );
-                }
-                key_input(&mut world, &connection(1), &records, NOW + read_ms);
-                swings.extend(world.player_swings.drain(..).filter_map(|swing| {
-                    Some((swing.kind?, swing.started_ms + test_frame_ms() - NOW))
-                }));
-            }
-        }
-        swings
-    }
-
-    /// The retail attacks of [`RETAIL_TUTORIAL_SWORD_KEYS`]: the own slayer starts of the sword's
-    /// lights (`463`, `484`, `2030`), its charged attack (`2922`, 19 records into the hold) and
-    /// its heavy attack (`549`, at the release 18 records after the press), in ms after the
-    /// first message (Observed, newchar 2026-09-18 from 1792695769613 ms).
-    const RETAIL_TUTORIAL_SWORD_ATTACKS: [(AttackKind, u64); 22] = [
-        (AttackKind::Light, 132),
-        (AttackKind::Light, 700),
-        (AttackKind::Light, 1_215),
-        (AttackKind::Light, 2_116),
-        (AttackKind::Charged, 5_366),
-        (AttackKind::Light, 6_233),
-        (AttackKind::Light, 6_798),
-        (AttackKind::Light, 7_266),
-        (AttackKind::Heavy, 13_432),
-        (AttackKind::Light, 14_167),
-        (AttackKind::Light, 14_799),
-        (AttackKind::Light, 15_265),
-        (AttackKind::Light, 16_300),
-        (AttackKind::Light, 17_015),
-        (AttackKind::Light, 17_530),
-        (AttackKind::Light, 18_532),
-        (AttackKind::Charged, 24_648),
-        (AttackKind::Light, 25_348),
-        (AttackKind::Light, 25_949),
-        (AttackKind::Light, 26_432),
-        (AttackKind::Light, 27_367),
-        (AttackKind::Light, 28_248),
-    ];
-    /// The same of [`RETAIL_TUTORIAL_GREATSWORD_KEYS`]: the lights `4510`, `486` and `494` and
-    /// the charged attack `57` (Observed, from 1792695887395 ms), with the hit reactions of
-    /// [`RETAIL_TUTORIAL_GREATSWORD_HITS`] between them.
-    const RETAIL_TUTORIAL_GREATSWORD_ATTACKS: [(AttackKind, u64); 23] = [
-        (AttackKind::Charged, 614),
-        (AttackKind::Light, 1_365),
-        (AttackKind::Light, 2_213),
-        (AttackKind::Light, 3_095),
-        (AttackKind::Light, 3_830),
-        (AttackKind::Light, 4_613),
-        (AttackKind::Light, 5_497),
-        (AttackKind::Light, 6_214),
-        (AttackKind::Light, 82_727),
-        (AttackKind::Light, 83_545),
-        (AttackKind::Light, 84_295),
-        (AttackKind::Light, 85_212),
-        (AttackKind::Light, 85_927),
-        (AttackKind::Light, 86_661),
-        (AttackKind::Light, 88_045),
-        (AttackKind::Light, 88_776),
-        (AttackKind::Light, 224_620),
-        (AttackKind::Light, 225_555),
-        (AttackKind::Light, 226_287),
-        (AttackKind::Light, 227_140),
-        (AttackKind::Light, 227_855),
-        (AttackKind::Charged, 231_410),
-        (AttackKind::Light, 233_004),
-    ];
-    /// A mob's hit of the retail tutorial that shook the player.
-    struct RetailHit {
-        /// Its 2218, ms after the first message.
-        at_ms: u64,
-        /// The record whose own state started its reaction (`14=`): the server took the hit
-        /// before it read that record, and the 2218 went out after.
-        record: u16,
-        power_level: u32,
-        /// Frames.
-        hit_stun: u32,
-        guard: Option<Guard>,
-    }
-
-    /// The hits of [`RETAIL_TUTORIAL_GREATSWORD_KEYS`] that shook the player (Observed, newchar
-    /// 2026-09-18, the 2218 times and the own reaction states' start records; front hits, the levels and stuns of the reactions the
-    /// player played: `2960` (`r_R2_F`, level 2) ended 17 and 15 records after its start
-    /// (`HitStun` 18 of `Attack_Stretch_Smash`, 16 of `Attack_SwipeR_01`), `3446` (`r_R1_F`) 12
-    /// twice, `3528` (`r_R3_F`) 24; the guard break `2125` (`r_B0_Break`) after a blocked
-    /// 2218 that took the last stamina).
-    const RETAIL_TUTORIAL_GREATSWORD_HITS: [RetailHit; 6] = [
-        RetailHit {
-            at_ms: 87_406,
-            record: 7682,
-            power_level: 2,
-            hit_stun: 18,
-            guard: None,
-        },
-        RetailHit {
-            at_ms: 223_969,
-            record: 11780,
-            power_level: 0,
-            hit_stun: 0,
-            guard: Some(Guard::Broken),
-        },
-        RetailHit {
-            at_ms: 228_869,
-            record: 11927,
-            power_level: 2,
-            hit_stun: 16,
-            guard: None,
-        },
-        RetailHit {
-            at_ms: 231_969,
-            record: 12020,
-            power_level: 1,
-            hit_stun: 13,
-            guard: None,
-        },
-        RetailHit {
-            at_ms: 232_436,
-            record: 12034,
-            power_level: 1,
-            hit_stun: 13,
-            guard: None,
-        },
-        RetailHit {
-            at_ms: 233_104,
-            record: 12054,
-            power_level: 3,
-            hit_stun: 25,
-            guard: None,
-        },
-    ];
-
-    /// How far one of our swings may start from the retail attack it stands for: six input
-    /// records (Observed: at most 191 ms in these captures; the retail times are the times of
-    /// the server's answers in the capture, ours the times of the swings' start records).
-    const RETAIL_ATTACK_MATCH_MS: u64 = 200;
-
-    /// `ours` are the attacks of `retail`, one for one and in order: of the same kind, each
-    /// within [`RETAIL_ATTACK_MATCH_MS`].
-    fn assert_retail_attacks(ours: &[(AttackKind, u64)], retail: &[(AttackKind, u64)]) {
-        assert_retail_attacks_but(ours, retail, &[]);
-    }
-
-    /// A retail attack whose start retail itself decides two ways, and the time our swing for it
-    /// starts: [`assert_retail_attacks_but`] holds that swing to this time exactly, so any
-    /// change to it shows.
-    struct SplitStart {
-        retail_ms: u64,
-        ours_ms: u64,
-    }
-
-    /// The light of the retail sword tutorial whose press came 33.7 ms after its link's buffer
-    /// start (ledger `c2/297`, record 2542, the key let go at 433 ms of the light before):
-    /// retail started it only at the next press, 316 ms after our swing. Over 209 retail
-    /// ledgers retail took 494 of 507 such edge presses at once, and no recorded fact (frame
-    /// time, hits, status effects, target lock, keys, stamina-free actions, the transition's
-    /// input) splits the 13 it did not (study 2026-12-11): the runner takes it at once.
-    const RETAIL_SPLIT_SWORD_LIGHT: SplitStart = SplitStart {
-        retail_ms: 28_248,
-        ours_ms: 27_932,
-    };
-
-    /// `ours` are the attacks of `retail` as [`assert_retail_attacks`] holds them, but for the
-    /// attacks of `splits`, whose swings start at their own time.
-    fn assert_retail_attacks_but(
-        ours: &[(AttackKind, u64)],
-        retail: &[(AttackKind, u64)],
-        splits: &[SplitStart],
-    ) {
-        assert_eq!(ours.len(), retail.len(), "retail's attack count: {ours:?}");
-        for ((our, ms), (kind, at_ms)) in ours.iter().zip(retail) {
-            let split = splits.iter().find(|split| split.retail_ms == *at_ms);
-            let matches = match split {
-                Some(split) => *ms == split.ours_ms,
-                None => ms.abs_diff(*at_ms) <= RETAIL_ATTACK_MATCH_MS,
-            };
-            assert!(
-                our == kind && matches,
-                "the retail {kind:?} at {at_ms} ms: our {our:?} at {ms} ms"
-            );
-        }
-    }
-
-    #[test]
-    fn the_retail_tutorial_taps_start_light_attacks() {
-        // Live 2026-11-12 (tutorial): light presses that started no light swing. The retail
-        // tutorial's own presses, message by message, through the attack key code.
-        let with_reactions = crate::world::hit_reaction::test_support::with_reactions;
-        assert_retail_attacks_but(
-            &retail_swings(
-                RETAIL_TUTORIAL_SWORD_KEYS,
-                RETAIL_TUTORIAL_SWORD_PROPOSALS,
-                crate::combat::test_support::TEST_SWORD_STANCE,
-                &[],
-                with_reactions,
-            ),
-            &RETAIL_TUTORIAL_SWORD_ATTACKS,
-            &[RETAIL_SPLIT_SWORD_LIGHT],
-        );
-        assert_retail_attacks(
-            &retail_swings(
-                RETAIL_TUTORIAL_GREATSWORD_KEYS,
-                RETAIL_TUTORIAL_GREATSWORD_PROPOSALS,
-                GREATSWORD_STANCE,
-                &RETAIL_TUTORIAL_GREATSWORD_HITS,
-                with_reactions,
-            ),
-            &RETAIL_TUTORIAL_GREATSWORD_ATTACKS,
-        );
-    }
-
-    /// `data` with the attack and sequence tables of the repository's content layout.
-    fn with_built_tables(data: CombatData) -> CombatData {
-        let layout = nw_content::layout::repo_layout();
-        crate::combat::test_support::with_runner_tables(
-            data.with_player_attacks(
-                nw_content::player_attacks::PlayerAttacks::load(&layout)
-                    .expect("player attack table"),
-            )
-            .with_player_sequences(
-                nw_content::player_sequences::PlayerSequences::load(&layout)
-                    .expect("player sequence table"),
-            ),
-        )
-    }
-
-    #[test]
-    #[ignore = "needs the build 25810808 content in NW_CONTENT_DIR"]
-    fn the_built_tables_start_the_retail_tutorial_sword_attacks() {
-        // The table `content-tool player-attacks` builds from the paks: the retail tutorial's
-        // sword attacks.
-        assert_retail_attacks_but(
-            &retail_swings(
-                RETAIL_TUTORIAL_SWORD_KEYS,
-                RETAIL_TUTORIAL_SWORD_PROPOSALS,
-                crate::combat::test_support::TEST_SWORD_STANCE,
-                &[],
-                with_built_tables,
-            ),
-            &RETAIL_TUTORIAL_SWORD_ATTACKS,
-            &[RETAIL_SPLIT_SWORD_LIGHT],
-        );
-    }
-
-    #[test]
-    #[ignore = "needs the build 25810808 content in NW_CONTENT_DIR"]
-    fn the_built_tables_start_the_retail_tutorial_great_sword_attacks_with_its_reactions() {
-        // The tables `content-tool player-attacks` builds from the paks (with the chained clips
-        // timed, 2026-11-12) and the mined sequences: the great sword's attacks with the six
-        // retail hits played by the built reaction rows.
-        assert_retail_attacks(
-            &retail_swings(
-                RETAIL_TUTORIAL_GREATSWORD_KEYS,
-                RETAIL_TUTORIAL_GREATSWORD_PROPOSALS,
-                GREATSWORD_STANCE,
-                &RETAIL_TUTORIAL_GREATSWORD_HITS,
-                with_built_tables,
-            ),
-            &RETAIL_TUTORIAL_GREATSWORD_ATTACKS,
-        );
-    }
-
-    #[test]
-    fn a_counter_that_starts_again_after_a_level_load_is_read() {
-        /// The client's count before the open-world load (run-9 capture: 11336), then 1.
-        const BEFORE_LOAD: u16 = 11_336;
-        assert!(counter_is_newer(1, BEFORE_LOAD), "the count starts again");
-        assert!(
-            !counter_is_newer(BEFORE_LOAD - 3, BEFORE_LOAD),
-            "an older copy"
-        );
-        assert!(counter_is_newer(0, u16::MAX), "the count wraps");
-        let mut world = close_fight();
-        key_input(
-            &mut world,
-            &connection(1),
-            &message(BEFORE_LOAD, &[Key::Hold]),
-            NOW,
-        );
-        let restarted = message(1, &[Key::Press, Key::Release]);
-        key_input(&mut world, &connection(1), &restarted, NOW + INTERVAL_MS);
-        assert_eq!(
-            light_through(&mut world, NOW + INTERVAL_MS).len(),
-            1,
-            "the attack after the load swings"
-        );
-    }
-
-    #[test]
-    fn an_older_copy_is_not_read_again() {
-        let mut world = close_fight();
-        let tap = message(5, &[Key::Press, Key::Release]);
-        key_input(&mut world, &connection(1), &tap, NOW);
-        assert_eq!(light_through(&mut world, NOW).len(), 1);
-        // The next message repeats records 5 and 6 after the new record 7.
-        let mut next = message(7, &[Key::Hold]);
-        next.extend(tap);
-        key_input(&mut world, &connection(1), &next, NOW + INTERVAL_MS);
-        assert!(light_through(&mut world, NOW + INTERVAL_MS).is_empty());
-    }
-
-    #[test]
-    fn presses_before_the_attacks_links_start_nothing_and_a_swing_out_of_reach_misses() {
-        let mut world = awake_fight();
-        join(&mut world, 2, MOB_X + 10.0);
-        let records = message(
-            1,
-            &[
-                Key::Press,
-                Key::Release,
-                Key::Press,
-                Key::Release,
-                Key::Press,
-                Key::Release,
-            ],
-        );
-        assert!(key_input(&mut world, &connection(2), &records, NOW).is_empty());
-        assert_eq!(
-            world.player_swings.len(),
-            1,
-            "one attack: the others came too soon"
-        );
-        // The first release, four records before the newest, starts it: from the start of that
-        // record's frame.
-        let start = frame_start_ms(NOW - 4 * u64::from(INPUT_RECORD_MS));
-        assert_eq!(world.player_swings[0].started_ms, start);
-        let opened = world.player_swings_due(start + light_hit_ms());
-        assert!(opened.is_empty(), "it waits through its window: {opened:?}");
-        assert_eq!(
-            world.player_swings_due(start + window(AttackKind::Light)[1]),
-            vec![Ok(AttackOutcome::Missed)],
-            "and misses when it closes"
-        );
-    }
-
-    /// The records of one message: a tap, holds up to `link_ms` after its release, and another
-    /// tap.
-    fn tap_then_tap(link_ms: u64) -> Vec<InputRecord> {
-        let holds = usize::try_from(link_ms.div_ceil(u64::from(INPUT_RECORD_MS))).expect("records");
-        let mut keys = vec![Key::Press, Key::Release];
-        keys.extend(std::iter::repeat_n(Key::Hold, holds));
-        keys.extend([Key::Press, Key::Release]);
-        message(1, &keys)
-    }
-
-    #[test]
-    fn a_second_attack_in_one_message_is_too_fast() {
-        let link = sword().light.expect("light").links[1];
-        let mut world = sword_fight();
-        let records = tap_then_tap(link.from_ms);
-        assert_eq!(
-            key_input(&mut world, &connection(1), &records, NOW),
-            vec![Err(AttackRefusal::TooFast)],
-            "the second light attack of the combo came in the same message"
-        );
-        assert_eq!(world.player_swings.len(), 1);
-    }
-
-    /// A swing's hit keeps no attack interval: the script runner starts each combo step at its
-    /// link (the retail sword's C2 hits 367 ms after its C1: `player-attacks.json`, C1 window
-    /// from 333 ms, link start 533 ms, C2 window from 167 ms). With an interval longer than the
-    /// whole combo, both steps of a linked combo land on the mob.
-    #[test]
-    fn both_steps_of_a_linked_combo_land_whatever_the_attack_interval() {
-        /// Longer than the two steps together.
-        const LONG_INTERVAL_MS: u64 = 60_000;
-        let buffered = sword().light.expect("light").links[0];
-        let mut world = sword_fight();
-        world.combat.min_attack_interval_ms = LONG_INTERVAL_MS;
-        tap_then_buffered_press(&mut world, &buffered, play_record_ms);
-        let second = world.player_swings.last().expect("second swing");
-        let end_ms = second.started_ms + second.attack.length_ms;
-        let results = through(&mut world, NOW, end_ms);
-        let hits = results
-            .iter()
-            .filter(|result| matches!(result, Ok(AttackOutcome::Hit { .. })))
-            .count();
-        assert_eq!(hits, 2, "{results:?}");
-    }
-
-    #[test]
-    fn a_press_in_a_link_starts_the_next_combo_step_and_after_the_attack_the_first() {
-        let sword = sword();
-        let light = sword.light.clone().expect("light");
-        let buffered = light.links[0];
-        let second = sword.combo[buffered.step - 1]
-            .light
-            .clone()
-            .expect("second light");
-        let mut world = sword_fight();
-        let due = tap_then_buffered_press(&mut world, &buffered, play_record_ms);
-        let swing = world.player_swings.last().expect("second swing");
-        assert_eq!(swing.attack.action, second.action);
-        // It starts in its record, read at its time, and counts that record's frame.
-        assert_eq!(swing.started_ms, frame_start_ms(play_record_ms(due)));
-        // A tap before the second attack's links starts nothing...
-        let after_record = due + records_in(second.length_ms) + 1;
-        for counter in due + 1..after_record {
-            let key = match counter - due {
-                1 => Key::Press,
-                2 => Key::Release,
-                _ => Key::Hold,
-            };
-            key_input(
-                &mut world,
-                &connection(1),
-                &message(counter, &[key]),
-                play_record_ms(counter),
-            );
-        }
-        assert_eq!(world.player_swings.len(), 2);
-        // ...and one after it starts the stance's first step at its release.
-        for (counter, key) in [(after_record, Key::Press), (after_record + 1, Key::Release)] {
-            key_input(
-                &mut world,
-                &connection(1),
-                &message(counter, &[key]),
-                play_record_ms(counter),
-            );
-        }
-        let third = world.player_swings.last().expect("third swing");
-        assert_eq!(third.attack.action, light.action);
-        assert_eq!(
-            third.started_ms,
-            frame_start_ms(play_record_ms(after_record + 1))
-        );
-    }
-
-    #[test]
-    fn a_swing_with_no_mob_in_reach_still_swings_and_misses() {
-        let mut world = awake_fight();
-        join(&mut world, 2, MOB_X + 10.0);
-        assert_eq!(
-            swing(&mut world, 2, facing(FACING_WEST), AttackKind::Light, NOW),
-            vec![Ok(AttackOutcome::Missed)]
-        );
-        assert_eq!(
-            swing(&mut world, 7, facing(FACING_WEST), AttackKind::Light, NOW),
-            vec![Err(AttackRefusal::NotInWorld)]
-        );
-    }
-
-    #[test]
-    fn a_swing_at_nothing_is_still_a_swing() {
-        // Run 13: 34 swings at nothing went to the log as refused. The client plays them: its
-        // action goes to its own state and the other players' views, attacks cost no stamina,
-        // and only the hit is absent.
-        /// The sword's first light attack from the stand (`1H_Melee`, `Sword`) in the build's
-        /// sequence table: the own slayer start of each retail tutorial light
-        /// ([`RETAIL_TUTORIAL_SWORD_ATTACKS`]). The press record starts the press start
-        /// `Attack_Start_Charge` (1221); the release record starts the light, and the own state
-        /// of the tick sends the newest start.
-        const LIGHT_SEQUENCE: u64 = 463;
-        let mut world = awake_fight();
-        join(&mut world, 2, MOB_X + 10.0);
-        let entity = world.player_by_number(2).expect("player");
-        // The player's own actions swing the weapon it wears: the starter kit's sword.
-        world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
-        let records = message(1, &[Key::Press, Key::Release]);
-        let release_counter = records.first().expect("the release, newest").u16_after_mask;
-        let _ = world.move_from_input(&connection(2), &records, NOW);
-        assert!(world.attack_input(&connection(2), &records, NOW).is_empty());
-        let started = world.player_swings.first().expect("a swing").started_ms;
-        assert_eq!(
-            world.player_swings_due(started + window(AttackKind::Light)[1]),
-            vec![Ok(AttackOutcome::Missed)]
-        );
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let released_in = crate::world::members::own_state_counter(
-            crate::world::tests::TEST_OWN_STATE_LEAD,
-            release_counter,
-        );
-        player.slayer.advance(released_in, NOW);
-        let due = player.slayer.take_due().state.expect("the action goes out");
-        assert_eq!(due.sequence, LIGHT_SEQUENCE);
-        assert_eq!(due.started, Some(released_in));
-        assert!(player.stamina.take_change().is_none(), "no stamina spent");
-    }
-
-    #[test]
-    fn a_swing_turns_to_its_homing_target_and_misses_what_its_shape_does_not_reach() {
-        /// 50 degrees off the facing: inside the sword homing's 60 degrees.
-        const OFF_DEG: f32 = 50.0;
-        let mut world = close_fight();
-        assert!(matches!(
-            swing(&mut world, 1, facing(FACING_WEST - OFF_DEG.to_radians()), AttackKind::Light, NOW).as_slice(),
-            [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()
-        ));
-        assert_eq!(
-            swing(
-                &mut world,
-                1,
-                facing(FACING_EAST),
-                AttackKind::Light,
-                NOW + LONG_AFTER_MS
-            ),
-            vec![Ok(AttackOutcome::Missed)],
-            "no homing to a mob behind, and the swing is in front"
-        );
-        // Inside the homing's 3.75 m radius, beyond the blade.
-        let mut far = fight_at(MOB_X + 3.0);
-        tick(&mut far, NOW);
-        assert_eq!(
-            swing(&mut far, 1, facing(FACING_WEST), AttackKind::Light, NOW),
-            vec![Ok(AttackOutcome::Missed)],
-            "the homing turns, the client moves the body: the shape does not reach"
-        );
-    }
-
-    /// A swing names the hit volume of the mob that it meets (retail: the 2071 hits on the damned
-    /// name their slice's volumes); a mob without volumes keeps the torso.
-    #[test]
-    fn a_swing_names_the_hit_volume_of_the_mob_it_meets() {
-        let dealt = |world: &mut SimWorld| {
-            world.take_messages();
-            assert!(matches!(
-                swing(world, 1, facing(FACING_WEST), AttackKind::Light, NOW).as_slice(),
-                [Ok(AttackOutcome::Hit { .. })]
-            ));
-            messages_to(&world.take_messages(), 1)
-                .into_iter()
-                .find_map(|message| match message {
-                    ServerMessage::DamageDealt(dealt) => Some(dealt),
-                    _ => None,
-                })
-                .expect("a 2071")
-        };
-        let mut plain = close_fight();
-        assert_eq!(dealt(&mut plain), light_hit_dealt(&plain), "the torso");
-        let shin = nw_content::creature_animations::HitVolume {
-            name: "Leg_L_Shin".to_owned(),
-            from_mm: [0, 0, 0],
-            to_mm: [0, 0, 2_000],
-            radius_mm: 1_000,
-            headshot: false,
-        };
-        let mut world = close_fight();
-        world.mobs.set_bodies(Arc::new(
-            crate::mobs::MobBodies::default().with_hit_volumes(
-                [],
-                [(
-                    nw_formats::objectstream::lowercase_crc32(
-                        crate::combat::test_support::TEST_MOB,
-                    ),
-                    Arc::from([shin]),
-                )],
-            ),
-        ));
-        assert_eq!(
-            dealt(&mut world).u32_d,
-            nw_formats::objectstream::lowercase_crc32("leg_l_shin")
-        );
-    }
-
-    /// A world after a tick at `NOW` with the mob, at first 1 m west of player 1, lunged 4 m away
-    /// behind it on the server, and where it stands now; the client still shows it in front.
-    fn lunged_away() -> (SimWorld, Position) {
-        const LUNGE_M: f32 = 4.0;
-        let mut world = fight_at(MOB_X + 1.0);
-        tick(&mut world, NOW);
-        let entity = world.by_connection[&connection(1)];
-        let from = world
-            .world
-            .get::<Body>(entity)
-            .expect("body")
-            .motion
-            .position();
-        let away = Position {
-            x: MOB_X - LUNGE_M,
-            ..from
-        };
-        let away = world.mobs.lunge(mob(), away, LUNGE_M).expect("lunged");
-        (world, away)
-    }
-
-    #[test]
-    fn a_swing_finds_a_mob_where_it_stood_in_the_look_back() {
-        // Retail confirms a melee hit up to 0.2 s back
-        // (`javelin.server-melee-hit-confirmation-max-lookback-time-sec`).
-        let (mut world, _) = lunged_away();
-        let window = window(AttackKind::Light);
-        let start = NOW - window[0];
-        assert!(matches!(
-            swing(&mut world, 1, facing(FACING_WEST), AttackKind::Light, start).as_slice(),
-            [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()
-        ));
-        // Past the look-back the old place is gone.
-        let (mut world, away) = lunged_away();
-        let late_ms = NOW + 7 * TICK_MS;
-        world
-            .mob_trails
-            .record(late_ms, [(mob(), away)].into_iter());
-        let late = late_ms - window[0];
-        assert_eq!(
-            swing(&mut world, 1, facing(FACING_WEST), AttackKind::Light, late),
-            vec![Ok(AttackOutcome::Missed)]
-        );
-    }
-
-    /// Two mobs, at `MOB_X` and 2 m east, and player 1 between them; the targets of a light swing
-    /// with the aim `aim`.
-    fn two_mobs_aside(aim: Aim) -> Vec<u64> {
-        let mut world = world_with_spawns(vec![test_spawn(MOB_X), test_spawn(MOB_X + 2.0)]);
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, MOB_X + 1.0);
-        tick(&mut world, NOW);
-        swing(&mut world, 1, aim, AttackKind::Light, NOW)
-            .into_iter()
-            .filter_map(|result| match result {
-                Ok(AttackOutcome::Hit { target, .. }) => Some(target),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn one_swing_hits_every_mob_its_shape_passes() {
-        // Two mobs side by side, 0.9 m apart, in front of player 1 (retail: 4 of the 84 melee
-        // hits of 2026-09-18 were second targets of one swing).
-        let beside = |dy: f32| VitalsSpawn {
-            position: [MOB_X, 10.0 + dy, 50.0],
-            ..test_spawn(MOB_X)
-        };
-        let mut world = world_with_spawns(vec![beside(-0.45), beside(0.45)]);
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, MOB_X + SWORD_REACH_M);
-        tick(&mut world, NOW);
-        let mut hit: Vec<u64> = swing(&mut world, 1, facing(FACING_WEST), AttackKind::Light, NOW)
-            .into_iter()
-            .filter_map(|result| match result {
-                Ok(AttackOutcome::Hit { target, .. }) => Some(target),
-                _ => None,
-            })
-            .collect();
-        hit.sort_unstable();
-        assert_eq!(
-            hit,
-            vec![mob_entity(0), mob_entity(1)],
-            "the second is no second attack"
-        );
-    }
-
-    /// Live 2026-11-17: light swings missed mobs 2.2 to 3.7 m straight ahead; retail's lunge
-    /// moved the body 1.5 to 2.9 m in and the hits landed a median 1.14 m from the mob.
-    #[test]
-    fn a_swing_lunges_by_its_attack_motion_from_where_it_started() {
-        const START_M: f32 = 3.0;
-        const LUNGE_M: f32 = 2.0;
-        const LUNGE_STEP_MS: f32 = 100.0;
-        let swing_with = |motion: Option<AttackMotion>| {
-            let mut world = fight_at(MOB_X + START_M);
-            tick(&mut world, NOW);
-            let mut attack = sword().attack(AttackKind::Light).cloned().expect("attack");
-            attack.motion = motion;
-            let start = world
-                .player_by_number(1)
-                .and_then(|entity| world.world.get::<Body>(entity))
-                .map(|body| body.motion.position());
-            world.player_swings.push(PlayerSwing {
-                attacker: connection(1),
-                aim: facing(FACING_WEST),
-                kind: Some(AttackKind::Light),
-                attack,
-                started_ms: NOW,
-                not_before_ms: NOW,
-                hits: Vec::new(),
-                swept_ms: None,
-                strike: None,
-                cut_ms: None,
-                start,
-            });
-            light_through(&mut world, NOW)
-        };
-        assert_eq!(
-            swing_with(None),
-            vec![Ok(AttackOutcome::Missed)],
-            "the body alone stands out of reach"
-        );
-        let lunge = AttackMotion {
-            step_ms: LUNGE_STEP_MS,
-            offsets: vec![[0.0, 0.0], [0.0, LUNGE_M]],
-            inherit_velocity: false,
-            inherit_max_mps: None,
-            decel_mps2: [0.0; 2],
-        };
-        assert!(
-            matches!(
-                swing_with(Some(lunge)).as_slice(),
-                [Ok(AttackOutcome::Hit { .. })]
-            ),
-            "the lunge carries the swing in"
-        );
-    }
-
-    /// Retail: 38 of 539 sword light hits within 1 m had the mob more than 90° off the server's
-    /// facing (live 2026-11-17: swings at mobs 0.4 to 0.8 m away missed with the mob behind).
-    #[test]
-    fn a_mob_overlapping_the_player_is_hit_whatever_the_facing() {
-        const OVERLAP_M: f32 = 0.3;
-        let mut world = fight_at(MOB_X + OVERLAP_M);
-        tick(&mut world, NOW);
-        let away = swing(&mut world, 1, facing(-FACING_WEST), AttackKind::Light, NOW);
-        assert!(
-            away.iter()
-                .any(|result| matches!(result, Ok(AttackOutcome::Hit { .. }))),
-            "{away:?}"
-        );
-    }
-
-    /// A shape whose clip names its own `DamageTableRow` hits with that row, not the attack's
-    /// (Observed: the flail slam's `1H_Flail_Ability_Slam_Stagger` clip,
-    /// `playermaleanims_1h_meleeattach.adb`).
-    #[test]
-    fn a_shape_with_its_own_damage_row_hits_with_that_row() {
-        /// The shape's own row in the test player table.
-        const CLIP_ROW: &str = "1H_Sword_Attack1_Clip";
-        /// The coefficient of [`CLIP_ROW`]: twice the attack's row.
-        const CLIP_FACTOR: f64 = 2.0;
-        /// 64 x 2.0 x (1 - 0.35), rounded.
-        const CLIP_HIT: u32 = 83;
-        let mut world = close_fight();
-        let mut source = crate::combat::test_support::test_source();
-        let mut clip_row = source
-            .attacks
-            .iter()
-            .find(|row| row.damage_id == LIGHT)
-            .cloned()
-            .expect("the light row");
-        clip_row.damage_id = CLIP_ROW.to_owned();
-        clip_row.coefficient = CLIP_FACTOR;
-        source.attacks.push(clip_row);
-        replace_combat_data(&mut world, Arc::new(test_data_of(source)));
-        let mut attack = sword().attack(AttackKind::Light).cloned().expect("attack");
-        let AttackHit::Melee { shapes, .. } = &mut attack.hit else {
-            panic!("a melee attack");
-        };
-        for shape in shapes.iter_mut() {
-            shape.damage_row = Some(CLIP_ROW.to_owned());
-        }
-        assert_eq!(attack.damage_row, LIGHT, "the attack keeps its own row");
-        world.player_swings.push(PlayerSwing {
-            attacker: connection(1),
-            aim: facing(FACING_WEST),
-            kind: Some(AttackKind::Light),
-            attack,
-            started_ms: NOW,
-            not_before_ms: NOW,
-            hits: Vec::new(),
-            swept_ms: None,
-            strike: None,
-            cut_ms: None,
-            start: None,
-        });
-        assert_eq!(
-            light_through(&mut world, NOW),
-            vec![Ok(AttackOutcome::Hit {
-                target: mob(),
-                amount: CLIP_HIT
-            })]
-        );
-    }
-
-    #[test]
-    fn the_client_names_a_target_only_by_its_lock_and_the_server_checks_it() {
-        // Retail 2026-09-18: around 84 melee hits the client sent nothing but inputs and time
-        // syncs; row 3 of the input named the hit's target on the 49 hits during a lock, from
-        // 734 to 799 ms before them. A lock turns the swing to its target at any angle...
-        let locked = |target: u64| Aim {
-            lock_target: Some(target),
-            ..facing(FACING_EAST)
-        };
-        assert_eq!(two_mobs_aside(locked(mob_entity(0))), vec![mob_entity(0)]);
-        // ...but its target must be in the homing reach.
-        let mut world = world_with_spawns(vec![test_spawn(MOB_X), test_spawn(MOB_X - 6.0)]);
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, MOB_X + 1.0);
-        tick(&mut world, NOW);
-        let far_locked = Aim {
-            lock_target: Some(mob_entity(1)),
-            ..facing(FACING_WEST)
-        };
-        assert!(
-            matches!(
-                swing(&mut world, 1, far_locked, AttackKind::Light, NOW).as_slice(),
-                [Ok(AttackOutcome::Hit { target, .. })] if *target == mob_entity(0)
-            ),
-            "the far locked mob is out of reach: the homing takes the near one"
-        );
-        // Without a yaw, only the lock aims.
-        let no_yaw = Aim::default();
-        assert_eq!(two_mobs_aside(no_yaw), Vec::<u64>::new());
-    }
-
-    #[test]
-    fn a_ghost_mob_in_reach_is_a_target() {
-        /// In the sword's reach east of player 1 of [`border`].
-        const GHOST_X: f32 = BORDER_X - 1.5 + SWORD_REACH_M;
-        let mut world = border();
-        world.set_ghosts(&sim_b(), vec![mob_ghost(GHOST_X, MOB_HEALTH, true)], NOW);
-        assert_eq!(
-            swing(&mut world, 1, facing(FACING_EAST), AttackKind::Light, NOW),
-            vec![Ok(AttackOutcome::Missed)],
-            "a returning mob is no target"
-        );
-        world.set_ghosts(&sim_b(), vec![mob_ghost(GHOST_X, MOB_HEALTH, false)], NOW);
-        let results = swing(&mut world, 1, facing(FACING_EAST), AttackKind::Light, NOW);
-        let [Ok(AttackOutcome::Remote(remote))] = results.as_slice() else {
-            panic!("a remote hit");
-        };
-        assert_eq!(remote.hit.target, mob());
     }
 
     fn amount(hit: u32) -> f32 {
@@ -8614,7 +4113,7 @@ mod tests {
             let mut source = crate::combat::test_support::test_source();
             source.base_types[0].1.taken_by_type = vec![(HIT_TAG, added)];
             let mut world = fight();
-            replace_combat_data(&mut world, Arc::new(test_data_of(source)));
+            world.combat.data = Arc::new(test_data_of(source));
             tick(&mut world, NOW);
             world.take_messages();
             world
@@ -8821,13 +4320,11 @@ mod tests {
             }
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world.mobs.set_guard(mob(), knight);
         tick(&mut world, NOW);
@@ -8879,10 +4376,17 @@ mod tests {
             hit_stun: 0,
             stagger_milli: Hit::milli_of(stagger),
             breakout_milli: 0,
+            forced: false,
+            row: None,
         };
         // The world's mobs think with the AI of its combat settings.
         let hit_bar = |ai, remote: bool| {
-            let mut combat = committed().combat_settings(Arc::clone(&data), Arc::from([]), ai);
+            let mut combat = committed().combat_settings(
+                Arc::clone(&data),
+                Arc::from([]),
+                ai,
+                crate::combat::test_support::test_scripts(),
+            );
             combat.spawns = vec![test_spawn(MOB_X)].into();
             let mut world = fight_in(
                 SimWorld::new(
@@ -8970,13 +4474,11 @@ mod tests {
             }
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world.mobs.set_guard(mob(), PISTOLEER_GUARD);
         tick(&mut world, NOW);
@@ -9195,13 +4697,11 @@ mod tests {
         source.attacks.push(blast_row);
         let data = test_data_of(source);
         let mut world = fight_at(x);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(data),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
@@ -9234,13 +4734,11 @@ mod tests {
             .push((gear::tests::STAFF.to_owned(), blade));
         let data = test_data_of(source);
         let mut world = fight_at(x);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(data),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         let mut gear = gear::tests::starter_gear().expect("gear");
@@ -9272,182 +4770,6 @@ mod tests {
         world.world.get::<Player>(entity)?.gear.as_ref()?.drawn()
     }
 
-    #[test]
-    fn a_tap_with_every_weapon_sheathed_draws_the_weapon_and_the_client_is_told() {
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        let gear_change = |world: &mut SimWorld| {
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| player.gear.as_mut()?.take_change())
-        };
-        gear_change(&mut world);
-        assert_eq!(drawn(&world), None, "every weapon sheathed at login");
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_1));
-        let hands = gear_change(&mut world)
-            .and_then(|states| states.paperdoll.public)
-            .and_then(|public| public.attached);
-        assert_eq!(
-            hands,
-            Some(SlotBits::of([slot::MAIN_HAND_OPTION_1])),
-            "the client is told the weapon is in the hand"
-        );
-    }
-
-    /// Live 2026-12-12: a blunderbuss tap whose shot request came late (a held key, or a shot
-    /// refused as too fast) was taken as a swing of the back-bar sword, and the server's hand
-    /// took the sword while the client held the blunderbuss. The key of a spread-shot weapon
-    /// starts no attack: a late shot fires, no swing lands, and the hand keeps the blunderbuss
-    /// with nothing sent to the client.
-    #[test]
-    fn a_blunderbuss_tap_with_a_late_shot_keeps_the_blunderbuss_in_hand() {
-        /// Later than any shot request after its press (live: 0.2 to 0.5 s).
-        const LATE_SHOT_MS: u64 = 900;
-        let mut world = gun_and_blade_at(MOB_X + 2.0);
-        let entity = world.by_connection[&connection(1)];
-        let held = |world: &SimWorld| {
-            world
-                .held_weapon(entity)
-                .map(|(weapon, _)| weapon.spread_shot)
-        };
-        assert_eq!(held(&world), Some(true), "the blunderbuss in hand");
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        assert!(
-            world.player_swings_due(NOW + LATE_SHOT_MS).is_empty(),
-            "the key swings nothing"
-        );
-        let results = world.spreadshot(&connection(1), &shot(2), NOW + LATE_SHOT_MS);
-        assert!(
-            matches!(results.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
-            "the late shot fires: {results:?}"
-        );
-        assert_eq!(held(&world), Some(true), "the hand keeps the blunderbuss");
-        assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
-    }
-
-    /// The attack key of a spread-shot weapon reads its melee option's stance
-    /// ([`SimWorld::attack_input`]): the blunderbuss's aimed shot (`Firearm_AimShoot_SubState`,
-    /// [`Stance::aimed`]) starts no attack of the key, and an aimed tap with its shot request is
-    /// the shot alone, with the blunderbuss kept in the hand (retail: the aimed shot is the
-    /// spread shot request, answered with config 233 or 234 while the aim key is held).
-    #[test]
-    fn an_aimed_blunderbuss_tap_with_its_shot_is_the_shot_alone() {
-        let mut world = gun_and_blade_at(MOB_X + 2.0);
-        let aims = world
-            .combat
-            .data
-            .stance(stance_key(BLUNDERBUSS_STANCE))
-            .is_some_and(|stance| stance.aimed.is_some());
-        assert!(aims, "the blunderbuss's stance has its aimed shot");
-        world.attack_input(
-            &connection(1),
-            &aimed_message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        world.spreadshot(&connection(1), &shot(2), NOW + u64::from(INPUT_RECORD_MS));
-        assert!(world.player_swings_due(NOW + LONG_AFTER_MS).is_empty());
-        assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
-    }
-
-    #[test]
-    fn an_attack_with_a_shot_is_the_shot() {
-        let mut world = gun_and_blade_at(MOB_X + 2.0);
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        world.spreadshot(&connection(1), &shot(2), NOW + INPUT_RECORD_MS as u64);
-        assert!(world.player_swings_due(NOW + LONG_AFTER_MS).is_empty());
-        assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
-    }
-
-    #[test]
-    fn a_shot_before_the_attack_input_is_the_shot_and_nothing_switches() {
-        /// The release comes in a later input than the shot (live 2026-09-18: 0.2 to 0.5 s).
-        const RELEASE_AFTER_MS: u64 = 300;
-        let mut world = gun_and_blade_at(MOB_X + 2.0);
-        let entity = world.by_connection[&connection(1)];
-        let gear_change = |world: &mut SimWorld| {
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| player.gear.as_mut()?.take_change())
-        };
-        gear_change(&mut world);
-        // The client sends the shot at the press; the release comes in a later input.
-        world.spreadshot(&connection(1), &shot(2), NOW);
-        let released_ms = NOW + RELEASE_AFTER_MS;
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            released_ms,
-        );
-        assert!(
-            world
-                .player_swings_due(released_ms + LONG_AFTER_MS)
-                .is_empty()
-        );
-        assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
-        // The shot's ammo change goes out; a later press with no shot changes nothing.
-        gear_change(&mut world);
-        world.attack_input(
-            &connection(1),
-            &message(
-                TAP_LIGHT_RECORD + records_in(LONG_AFTER_MS),
-                &[Key::Press, Key::Release],
-            ),
-            released_ms + LONG_AFTER_MS,
-        );
-        world.player_swings_due(released_ms + 2 * LONG_AFTER_MS);
-        assert_ne!(
-            drawn(&world),
-            Some(slot::MAIN_HAND_OPTION_2),
-            "no swing takes the blade"
-        );
-        assert_eq!(
-            gear_change(&mut world),
-            None,
-            "the client is not told to switch"
-        );
-    }
-
-    #[test]
-    fn an_attack_with_the_gun_empty_reloads_and_swaps_nothing() {
-        let mut world = gun_and_blade_at(MOB_X + 2.0);
-        for (frame, shot_at) in [(0, NOW), (SHOT_RECORDS, NOW + SHOT_GAP_MS)] {
-            world.spreadshot(&connection(1), &shot_at_frame(2, frame), shot_at);
-        }
-        let empty_at = NOW + 2 * SHOT_GAP_MS;
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            empty_at,
-        );
-        assert!(
-            world.player_swings_due(empty_at + LONG_AFTER_MS).is_empty(),
-            "no swing"
-        );
-        assert_ne!(
-            drawn(&world),
-            Some(slot::MAIN_HAND_OPTION_2),
-            "the blunderbuss stays in hand"
-        );
-    }
-
     /// The hand follows the client's own weapon keys only: a shot request while the blade is in
     /// the hand is refused and takes nothing in hand.
     #[test]
@@ -9471,256 +4793,6 @@ mod tests {
             Some(slot::MAIN_HAND_OPTION_2),
             "the blade stays"
         );
-    }
-
-    /// [`fight_at`] `x` with player 1 holding a weapon of the stance `tags` (the kit sword with
-    /// that stance and the item class of the player weapon of that stance,
-    /// [`crate::combat::test_support::Weapon::of_stance`]), with no player sequence table.
-    fn caster_at(x: f32, tags: &str) -> SimWorld {
-        caster_with(
-            x,
-            tags,
-            nw_content::player_sequences::PlayerSequences::default(),
-        )
-    }
-
-    /// [`caster_at`] with the player sequence table `sequences`.
-    fn caster_with(
-        x: f32,
-        tags: &str,
-        sequences: nw_content::player_sequences::PlayerSequences,
-    ) -> SimWorld {
-        const CASTER: &str = "CasterT2";
-        let mut source = crate::combat::test_support::test_source();
-        let sword = source.weapons[0].1;
-        source.weapons.push((
-            CASTER.to_owned(),
-            WeaponRow {
-                stance: stance_key(tags),
-                ..sword
-            },
-        ));
-        source
-            .item_stats
-            .push((gear::tests::SWORD.to_owned(), CASTER.to_owned()));
-        let weapon =
-            crate::combat::test_support::Weapon::of_stance(tags).expect("a player weapon's stance");
-        source
-            .item_classes
-            .push((gear::tests::SWORD.to_owned(), weapon.item_class.to_owned()));
-        let data = crate::combat::test_support::with_runner_tables(
-            test_data_of(source).with_player_sequences(sequences),
-        );
-        let mut world = fight_at(x);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
-        );
-        let entity = world.by_connection[&connection(1)];
-        world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
-        tick(&mut world, NOW);
-        world
-    }
-
-    #[test]
-    fn ranged_attacks_fly_to_a_mob_far_away() {
-        /// Out of every melee reach, inside every projectile's flight.
-        const AWAY_M: f32 = 15.0;
-        /// A stance whose key fires the shot its action lists fire ([`KeyFire::SeenShots`]).
-        const BOW: &str = "Bow,LongBow";
-        let shooter = |tags: &str| {
-            caster_with(
-                MOB_X + AWAY_M,
-                tags,
-                crate::combat::test_support::test_player_sequences(),
-            )
-        };
-        // The retail stances whose light attack is a projectile. A magic weapon's shot is the
-        // one its script runner fires or casts ([`KeyFire::casts_only`];
-        // [`a_tapped_magic_weapon_key_casts_its_light_once`]).
-        for tags in [BOW, "2H_Ranged,Rifle"] {
-            let mut world = shooter(tags);
-            let attack = world
-                .combat
-                .data
-                .stance(stance_key(tags))
-                .and_then(|stance| stance.attack(AttackKind::Light))
-                .cloned()
-                .expect("a light attack");
-            let AttackHit::Projectile {
-                fire_ms, flight, ..
-            } = attack.hit
-            else {
-                panic!("{tags}: a projectile");
-            };
-            key_input(
-                &mut world,
-                &connection(1),
-                &message(1, &[Key::Press, Key::Release]),
-                NOW,
-            );
-            let fired = NOW + fire_ms.max(window_start(&attack));
-            assert!(
-                world.player_swings_due(fired).is_empty(),
-                "{tags}: the projectile is on its way"
-            );
-            // The shot flies to the mob's middle on its line.
-            let flight_s = flight.time_to(AWAY_M).expect("in flight");
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a flight of a few hundred ms"
-            )]
-            let flight_ms = (flight_s * 1_000.0) as u64;
-            assert!(
-                world.player_swings_due(fired + flight_ms / 2).is_empty(),
-                "{tags}: still flying"
-            );
-            let landed = world.player_swings_due(fired + flight_ms + 1);
-            assert!(
-                matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-                "{tags}: {landed:?}"
-            );
-        }
-        let mut world = shooter(BOW);
-        let mut away = message(1, &[Key::Press, Key::Release]);
-        for record in &mut away {
-            record.bit_6 = Some([FACING_EAST, 0.0]);
-        }
-        key_input(&mut world, &connection(1), &away, NOW + LONG_AFTER_MS);
-        assert_eq!(
-            world.player_swings_due(NOW + 2 * LONG_AFTER_MS),
-            vec![Ok(AttackOutcome::Missed)],
-            "a shot away from the mob meets nothing"
-        );
-    }
-
-    #[test]
-    fn a_gun_fires_its_aimed_shot_while_aiming_and_waits_for_its_load() {
-        /// The musket's stance and its aimed shot's row (`player_2h_ranged.adb`).
-        const MUSKET: &str = "2H_Ranged,Rifle";
-        const MUSKET_STATS: &str = "MusketT2";
-        const AIMED_ROW: &str = "MusketAttack1";
-        /// The aimed row hits twice as hard as the hip fire's in this test.
-        const AIMED_COEFFICIENT: f64 = 2.0;
-        /// One load, loaded again 1 s after the shot (`MaxLoadedAmmo`, `AutoReloadAmmoSeconds`).
-        const LOADS: u8 = 1;
-        const RELOAD_MS: u64 = 1_000;
-        const AWAY_M: f32 = 15.0;
-        let mut stances: Vec<Stance> =
-            serde_json::from_str(crate::combat::test_support::TEST_PLAYER_ATTACKS)
-                .expect("player attack table");
-        let musket = stances
-            .iter_mut()
-            .find(|stance| stance.tags == MUSKET)
-            .expect("the musket's stance");
-        let hip = musket.light.clone().expect("the hip fire");
-        musket.aimed = Some(BasicAttack {
-            damage_row: AIMED_ROW.to_owned(),
-            ..hip.clone()
-        });
-        let mut source = crate::combat::test_support::test_source();
-        let sword = source.weapons[0].1;
-        source.weapons.push((
-            MUSKET_STATS.to_owned(),
-            WeaponRow {
-                stance: stance_key(MUSKET),
-                max_loaded_ammo: LOADS,
-                reload_ms: RELOAD_MS,
-                ..sword
-            },
-        ));
-        source
-            .item_stats
-            .push((gear::tests::SWORD.to_owned(), MUSKET_STATS.to_owned()));
-        let hip_row = source
-            .attacks
-            .iter()
-            .find(|row| row.damage_id == hip.damage_row)
-            .cloned()
-            .expect("the hip fire's row");
-        source.attacks.push(AttackRow {
-            damage_id: AIMED_ROW.to_owned(),
-            coefficient: AIMED_COEFFICIENT,
-            ..hip_row
-        });
-        let data = crate::combat::test_support::with_runner_tables(
-            CombatData::build(source, &CombatRows::default())
-                .expect("data")
-                .with_player_attacks(nw_content::player_attacks::PlayerAttacks::of_stances(
-                    stances,
-                )),
-        );
-        let mut world = fight_at(MOB_X + AWAY_M);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
-        );
-        let entity = world.by_connection[&connection(1)];
-        world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
-        tick(&mut world, NOW);
-        let amount = |landed: Vec<Result<AttackOutcome, AttackRefusal>>| match landed.as_slice() {
-            [Ok(AttackOutcome::Hit { amount, .. })] => *amount,
-            other => panic!("one hit: {other:?}"),
-        };
-        /// Long enough for the musket bolt to reach a mob 15 m away.
-        const PROJECTILE_FLIGHT_MS: u64 = 1_000;
-        // The aim is held from the record before the press.
-        let aimed = aimed_message(0, &[Key::Hold, Key::Press, Key::Release]);
-        let shot = |world: &mut SimWorld, fired_ms: u64| {
-            let _ = world.player_swings_due(fired_ms);
-            amount(world.player_swings_due(fired_ms + PROJECTILE_FLIGHT_MS))
-        };
-        world.attack_input(&connection(1), &aimed, NOW);
-        // Retail: an aim start came with the block flag in 380 of 20,372 cases.
-        assert!(
-            !world
-                .world
-                .get::<Vitals>(entity)
-                .expect("vitals")
-                .blocking(),
-            "the gun's aim is no block"
-        );
-        let aimed_hit = shot(&mut world, NOW + LONG_AFTER_MS);
-        // The keys count an attack's time in records, one record a frame: a press 60 s later
-        // comes 1,800 records later ([`next_charge`]).
-        world.attack_input(
-            &connection(1),
-            &message(records_in(LONG_AFTER_MS), &[Key::Press, Key::Release]),
-            NOW + LONG_AFTER_MS,
-        );
-        assert!(
-            world.player_swings_due(NOW + 2 * LONG_AFTER_MS).is_empty(),
-            "no load: the client reloads"
-        );
-        let loaded_ms = NOW + 2 * LONG_AFTER_MS;
-        world.tick_hands(loaded_ms, loaded_ms);
-        world.attack_input(
-            &connection(1),
-            &message(records_in(2 * LONG_AFTER_MS), &[Key::Press, Key::Release]),
-            loaded_ms,
-        );
-        let hip_hit = shot(&mut world, loaded_ms + LONG_AFTER_MS);
-        assert!(
-            aimed_hit > hip_hit,
-            "the aimed row hits harder: {aimed_hit} against {hip_hit}"
-        );
-    }
-
-    /// When `attack` lands at the earliest, after it starts.
-    fn window_start(attack: &BasicAttack) -> u64 {
-        match attack.hit {
-            AttackHit::Melee { window_ms, .. } => window_ms[0],
-            AttackHit::Projectile { fire_ms, .. } | AttackHit::HitScan { fire_ms, .. } => fire_ms,
-        }
     }
 
     /// A shot of `pellets` pellets on [`mob`], whose last pellet missed.
@@ -9906,36 +4978,12 @@ mod tests {
             ServerMessage::SpreadshotProcessed(answer) if answer.config == HIP_NINE_SPREAD
         ));
     }
-
-    /// The Mannequin tag of an aimed shot: the aim key's `Firearm_ReadyWeapon` sets it as it
-    /// starts and clears it as it stops (`playeractions_firearms.actionlist`, Observed); the
-    /// compiled blunderbuss shot conditions read it as tag 3.
-    const AIM_DOWN_SIGHTS_TAG: &str = "AimDownSights";
     /// The radb shots (flat indexes in `rangedattackdatabase.radb`, build 25810808) of the
     /// blunderbuss's primary shot clips ([`PrimaryShotFacts`]).
     /// `BlunderbussPrimaryFire_Spread`: the hip shot (disc radius 0.53 m at 10 m).
     const HIP_SPREAD: u64 = 230;
     /// `BlunderbussPrimaryFire_Spread9`: the hip shot with the Nine effect (0.53 m).
     const HIP_NINE_SPREAD: u64 = 231;
-    /// `BlunderbussPrimaryFire_Spread_TargetLock`: the hip shot with the target lock (0.83 m).
-    const HIP_LOCK_SPREAD: u64 = 239;
-    /// `BlunderbussPrimaryFire_Spread9_TargetLock`: with the Nine effect and the target lock
-    /// (0.83 m).
-    const HIP_NINE_LOCK_SPREAD: u64 = 232;
-    /// `BlunderbussPrimaryFire_SpreadADS`: the aimed shot (0.25 m).
-    const SIGHTS_SPREAD: u64 = 233;
-    /// `BlunderbussPrimaryFire_SpreadADS9`: the aimed shot with the Nine effect (0.25 m).
-    const SIGHTS_NINE_SPREAD: u64 = 234;
-    /// `BlunderbussPrimaryFire_SpreadADS_TargetLock`: the aimed shot with the target lock (0.53 m).
-    const SIGHTS_LOCK_SPREAD: u64 = 236;
-    /// `BlunderbussPrimaryFire_SpreadADS9_TargetLock`: with the Nine effect and the target lock
-    /// (0.53 m).
-    const SIGHTS_NINE_LOCK_SPREAD: u64 = 235;
-    /// The Azoth Shrapnel Blast's first upgrade.
-    const SHRAPNEL_FIRST_UPGRADE: &str = "Blunderbuss_AzothShrapnelBlast_Mod1";
-    /// The blast's second upgrade: the weapon's ability table gives it only after the first
-    /// (`BlunderbussAbilityTable`, Observed).
-    const SHRAPNEL_SECOND_UPGRADE: &str = "Blunderbuss_AzothShrapnelBlast_Mod2";
     /// `BlunderbussASB_Spreadshot`: the blast with no upgrade (5 custom shots, 12 m).
     const BLAST_SPREAD: u64 = 224;
     /// `BlunderbussASB_Spreadshot_mod1`: the blast with its first upgrade (5 custom shots, 16 m).
@@ -9944,235 +4992,34 @@ mod tests {
     /// 16 m).
     const BLAST_SECOND_UPGRADE_SPREAD: u64 = 226;
 
-    /// The primary shot clips of `player_blunderbuss.adb` (`Firearm_Shoot_HipFire` and
-    /// `Firearm_Shoot_Primary_UpperBody`): each clip's condition and the radb shot it fires.
-    const SHOT_CLIPS: [(&str, u64); 8] = [
-        ("Blunderbuss_Basic_Hipfire", HIP_SPREAD),
-        ("Blunderbuss_Unload_Hipfire", HIP_NINE_SPREAD),
-        ("Blunderbuss_TargetLock_Hipfire", HIP_LOCK_SPREAD),
-        (
-            "Blunderbuss_Unload_TargetLock_Hipfire",
-            HIP_NINE_LOCK_SPREAD,
-        ),
-        ("Blunderbuss_Basic_ADS", SIGHTS_SPREAD),
-        ("Blunderbuss_Unload_ADS", SIGHTS_NINE_SPREAD),
-        ("Blunderbuss_TargetLock_ADS", SIGHTS_LOCK_SPREAD),
-        ("Blunderbuss_Unload_TargetLock_ADS", SIGHTS_NINE_LOCK_SPREAD),
-    ];
-
-    /// In each of the eight states of the Nine effect, the aim tag and the target lock, the
-    /// table's case that the shot's facts pick fires the shot of the one clip whose compiled
-    /// condition holds ([`PrimaryShotFacts::fired`]).
-    #[test]
-    fn the_answer_names_the_shot_of_the_one_clip_whose_compiled_condition_holds() {
-        let attacks = crate::combat::test_support::test_player_attacks();
-        let stance = attacks
-            .stance(stance_key(BLUNDERBUSS_STANCE))
-            .expect("the blunderbuss stance");
-        let aim = [AIM_DOWN_SIGHTS_TAG.to_owned()];
-        for nine in [false, true] {
-            for sights in [false, true] {
-                for lock in [false, true] {
-                    let facts = PrimaryShotFacts {
-                        tags: if sights { &aim[..] } else { &[] },
-                        nine,
-                        lock,
-                    };
-                    let compiled: Vec<u64> = SHOT_CLIPS
-                        .iter()
-                        .filter(|(condition, _)| {
-                            nw_formats::mannequin::shared_condition(&[], condition)
-                                .expect("a compiled shot condition")
-                                .holds_in(&facts)
-                        })
-                        .map(|(_, shot)| *shot)
-                        .collect();
-                    let fired = facts.fired(stance).and_then(|shot| shot.ranged_attack);
-                    assert_eq!(
-                        compiled,
-                        [fired.expect("a fired shot")],
-                        "nine {nine}, sights {sights}, lock {lock}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// A keyboard record with no attack whose record flags hold `flags` too.
-    fn record_with_flags(flags: u64) -> InputRecord {
-        let record = key_record(ClientKey::Attack, Key::Hold);
-        InputRecord {
-            bit_0: Some(record.bit_0.unwrap_or_default() | flags),
-            ..record
-        }
-    }
-
-    /// The config and the damage of the answer to a spread shot of `pellets` pellets of player 1
-    /// of `world`.
-    fn spread_answer(world: &mut SimWorld, pellets: usize) -> (u64, u32) {
-        world.take_messages();
-        world.spreadshot(&connection(1), &shot(pellets), NOW);
-        match &messages_to(&world.take_messages(), 1)[0] {
-            ServerMessage::SpreadshotProcessed(answer) => (answer.config, answer.damage),
-            other => panic!("the answer comes first: {other:?}"),
-        }
-    }
-
-    /// The config of the answer to a hip shot of `pellets` pellets after an input whose newest
-    /// record holds the record flags `flags` too.
-    fn hip_shot_config(flags: u64, pellets: usize) -> u64 {
-        let mut world = shooter_at(NEAR_MOB_X);
-        world.attack_input(&connection(1), &[record_with_flags(flags)], NOW);
-        spread_answer(&mut world, pellets).0
-    }
-
-    /// `FUN_1448969f0`: the camera lock with the lock target flag and without the lock component
-    /// flag is the target lock, and a hip shot with it fires `Blunderbuss_TargetLock_Hipfire`'s
-    /// clip (radb 239, disc radius 0.83 m; with the Nine effect 232), as retail answered other
-    /// players' locked shots.
-    #[test]
-    fn a_hip_shot_with_the_target_lock_takes_the_target_lock_spread() {
-        const SIX: usize = 6;
-        assert_eq!(hip_shot_config(TARGET_LOCK_FLAGS, SIX), HIP_LOCK_SPREAD);
-        assert_eq!(
-            hip_shot_config(TARGET_LOCK_FLAGS, EIGHT_PELLETS),
-            HIP_NINE_LOCK_SPREAD
-        );
-        assert_eq!(hip_shot_config(0, SIX), HIP_SPREAD, "no lock");
-        assert_eq!(
-            hip_shot_config(0, EIGHT_PELLETS),
-            HIP_NINE_SPREAD,
-            "no lock, the Nine effect"
-        );
-        assert_eq!(
-            hip_shot_config(TARGET_LOCK_FLAGS | LOCK_COMPONENT_FLAG, SIX),
-            HIP_SPREAD,
-            "the lock component flag takes the target lock away"
-        );
-    }
-
     /// Where the test shooters stand: 2 m east of the mob.
     const NEAR_MOB_X: f32 = MOB_X + 2.0;
     /// The pellets of a test primary shot whose one hit leaves the mob most of its health: two,
     /// the last of which missed ([`shot`]).
     const ONE_HIT_PELLETS: usize = 2;
-    /// The pellets of a blast with no upgrade or with the first (radb 224 and 225: 5 custom
-    /// shots).
-    const BLAST_PELLETS: usize = 5;
-    /// The pellets of a blast with the second upgrade (radb 226: 9 custom shots).
-    const DISCORD_PELLETS: usize = 9;
-    /// The strike number of the test blasts.
-    const BLAST_STRIKE: u64 = 1;
 
-    /// The hits of the fragment rows of action `action` in the installed player script tables
-    /// of `world`, in table order.
+    /// The hits of the fragments of action `action` in the installed ability table of `world`,
+    /// in table order.
     fn fragment_hits<'a>(
         world: &'a SimWorld,
         action: &'a str,
     ) -> impl Iterator<Item = &'a BasicAttack> {
         world
-            .cage_runner
-            .cage()
-            .lists
+            .combat
+            .data
+            .player_abilities()
+            .hits
             .iter()
-            .flat_map(|list| &list.list.fragments)
-            .filter_map(move |row| row.hit.as_ref().filter(|hit| hit.action == action))
+            .map(|hit| &hit.attack)
+            .filter(move |attack| attack.action == action)
     }
 
-    /// The hit of the first fragment row of action `action` ([`fragment_hits`]).
+    /// The hit of the first fragment of action `action` ([`fragment_hits`]).
     fn fragment_hit(world: &SimWorld, action: &str) -> BasicAttack {
         fragment_hits(world, action)
             .next()
             .cloned()
             .expect("the fragment's hit")
-    }
-
-    /// Starts the Azoth Shrapnel Blast strike of player 1 of `world` at [`NOW`] as the ability
-    /// tick does ([`SimWorld::start_ability_strike`]), with the hit of the blast's fragment
-    /// ([`fragment_hit`]) of the case the script runner picks: the first whose upgrade test the
-    /// player's own facts hold ([`SimWorld::with_holder_world`]).
-    fn start_blast(world: &mut SimWorld) {
-        let mut blast = fragment_hit(world, SHRAPNEL_BLAST_ACTION);
-        assert_eq!(blast.damage_row, SHRAPNEL_DAMAGE_ROW, "the clips' row");
-        let entity = world.by_connection[&connection(1)];
-        let picked = world.with_holder_world(entity, |holder| {
-            blast.pick_case(|condition| condition.holds_in(holder))
-        });
-        assert_eq!(picked, Some(true), "a case of the blast holds");
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
-    }
-
-    /// [`shooter_at`] `x` whose player holds the ability points `upgrades` (abilities at 0
-    /// attribute points) and whose blast strike started ([`start_blast`]).
-    fn blasting_at(x: f32, upgrades: &[&str]) -> SimWorld {
-        use nw_content::attribute_bonuses::AttributeBonuses;
-        let mut world = shooter_at(x);
-        let mut content = (*world.content).clone();
-        content.attribute_bonuses = AttributeBonuses::build(
-            upgrades.iter().map(|upgrade| (0, 0, (*upgrade).to_owned())),
-            [],
-        );
-        world.content = Arc::new(content);
-        start_blast(&mut world);
-        world
-    }
-
-    /// The config and the damage of the answer to a blast of `pellets` pellets by a player that
-    /// holds `upgrades`.
-    fn blast_answer(upgrades: &[&str], pellets: usize) -> (u64, u32) {
-        spread_answer(&mut blasting_at(NEAR_MOB_X, upgrades), pellets)
-    }
-
-    /// An Azoth Shrapnel Blast's answer names the radb shot of the blast clip whose upgrade test
-    /// holds (`NoMods` 224, `ASB_Mod1` 225, `Discord` 226) and the clips' damage row, whatever
-    /// its pellets. Retail: the blasts of 9 pellets answered 226 and of 5 pellets 224, each with
-    /// `Blunderbuss_Azoth_Shrapnel`. Before: the server answered 230 and the primary shot's row.
-    #[test]
-    fn a_blast_answers_the_shot_of_its_upgrade_clip_and_the_shrapnel_row() {
-        let shrapnel = lowercase_crc32(SHRAPNEL_DAMAGE_ROW);
-        assert_eq!(blast_answer(&[], BLAST_PELLETS), (BLAST_SPREAD, shrapnel));
-        assert_eq!(
-            blast_answer(&[SHRAPNEL_FIRST_UPGRADE], BLAST_PELLETS),
-            (BLAST_FIRST_UPGRADE_SPREAD, shrapnel)
-        );
-        assert_eq!(
-            blast_answer(
-                &[SHRAPNEL_FIRST_UPGRADE, SHRAPNEL_SECOND_UPGRADE],
-                DISCORD_PELLETS
-            ),
-            (BLAST_SECOND_UPGRADE_SPREAD, shrapnel)
-        );
-    }
-
-    /// A blast's pellets reach as far as its radb shot (`m_maxRange`): 12 m with no upgrade, 16 m
-    /// with the first; the primary shot's 14 m does not hold them.
-    #[test]
-    fn a_blast_s_pellets_reach_as_far_as_its_radb_shot() {
-        /// Past the plain blast's 12 m and the primary shot's 14 m, short of the upgraded 16 m.
-        const AWAY_M: f32 = 15.0;
-        let pellets = |upgrades: &[&str]| {
-            blasting_at(MOB_X + AWAY_M, upgrades).spreadshot(
-                &connection(1),
-                &shot(BLAST_PELLETS),
-                NOW,
-            )
-        };
-        let plain = pellets(&[]);
-        assert_eq!(plain.len(), BLAST_PELLETS - 1, "{plain:?}");
-        assert!(
-            plain
-                .iter()
-                .all(|pellet| *pellet == Err(AttackRefusal::OutOfReach)),
-            "{plain:?}"
-        );
-        let upgraded = pellets(&[SHRAPNEL_FIRST_UPGRADE]);
-        assert_eq!(upgraded.len(), BLAST_PELLETS - 1, "{upgraded:?}");
-        assert!(
-            upgraded
-                .iter()
-                .all(|pellet| matches!(pellet, Ok(AttackOutcome::Hit { .. }))),
-            "{upgraded:?}"
-        );
     }
 
     /// The installed table keeps the blast fragment's three upgrade clips as cases in file
@@ -10205,6 +5052,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_target_lock_needs_both_its_flags_and_no_lock_component() {
+        const CAMERA_LOCK: u64 = 1 << 8;
+        assert!(record_target_lock(TARGET_LOCK_FLAGS));
+        assert!(!record_target_lock(CAMERA_LOCK));
+        assert!(!record_target_lock(TARGET_LOCK_FLAGS & !CAMERA_LOCK));
+        assert!(!record_target_lock(TARGET_LOCK_FLAGS | LOCK_COMPONENT_FLAG));
+    }
+
     /// [`shooter_at`] `x` whose blunderbuss stance's hip fire `edit` changed.
     fn shooter_with_hip_fire(x: f32, edit: impl FnOnce(&mut BasicAttack)) -> SimWorld {
         let mut world = shooter_at(x);
@@ -10219,7 +5075,7 @@ mod tests {
         let data = (*world.combat.data).clone().with_player_attacks(
             nw_content::player_attacks::PlayerAttacks::of_stances(stances),
         );
-        replace_combat_data(&mut world, Arc::new(data));
+        world.combat.data = Arc::new(data);
         world
     }
 
@@ -10253,153 +5109,6 @@ mod tests {
             &messages_to(&world.take_messages(), 1)[0],
             ServerMessage::SpreadshotProcessed(answer) if answer.config == TABLE_SHOT
         ));
-    }
-
-    /// A blast's answer names the radb shot of the clip its strike picked: a strike whose clip
-    /// fires shot 900 answers 900. Before: the server named the shot from constants of its own,
-    /// by the upgrades the player held (224 with none).
-    #[test]
-    fn a_blast_answers_the_shot_of_its_strike_s_clip() {
-        /// The test strike's shot.
-        const STRIKE_SHOT: u64 = 900;
-        let mut world = shooter_at(NEAR_MOB_X);
-        let mut blast = fragment_hit(&world, SHRAPNEL_BLAST_ACTION);
-        blast.ranged_attack = Some(STRIKE_SHOT);
-        let entity = world.by_connection[&connection(1)];
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
-        assert_eq!(spread_answer(&mut world, BLAST_PELLETS).0, STRIKE_SHOT);
-    }
-
-    /// A blast's pellets reach as far as the shot of the clip its strike picked, not as far as a
-    /// range of the server's own: a strike whose shot reaches 20 m hits a mob 18 m away. Before:
-    /// the server took 12 or 16 m by the upgrades the player held.
-    #[test]
-    fn a_blast_s_pellets_reach_as_far_as_its_strike_s_shot() {
-        /// Past the upgraded blast's 16 m.
-        const AWAY_M: f32 = 18.0;
-        /// The range of the test strike's shot.
-        const STRIKE_RANGE_M: f32 = 20.0;
-        let mut world = shooter_at(MOB_X + AWAY_M);
-        let mut blast = fragment_hit(&world, SHRAPNEL_BLAST_ACTION);
-        let AttackHit::Projectile { range_m, .. } = &mut blast.hit else {
-            panic!("the blast's shot flies");
-        };
-        *range_m = STRIKE_RANGE_M;
-        let entity = world.by_connection[&connection(1)];
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
-        let pellets = world.spreadshot(&connection(1), &shot(BLAST_PELLETS), NOW);
-        assert_eq!(pellets.len(), BLAST_PELLETS - 1, "{pellets:?}");
-        assert!(
-            pellets
-                .iter()
-                .all(|pellet| matches!(pellet, Ok(AttackOutcome::Hit { .. }))),
-            "{pellets:?}"
-        );
-    }
-
-    /// A blast fires from its strike, not as a primary shot: the primary shot's gap does not hold
-    /// it. Retail (the shooter's 2719 requests): 291 of 700 blasts came less than 23 records after
-    /// a primary shot, the soonest 5 records (247 ms) after it.
-    #[test]
-    fn a_blast_right_after_a_primary_shot_is_not_too_fast() {
-        const FIRST_FRAME: u16 = 100;
-        /// The soonest retail blast after a primary shot, in records.
-        const BLAST_RECORDS: u16 = 5;
-        let mut world = shooter_at(NEAR_MOB_X);
-        let primary = world.spreadshot(
-            &connection(1),
-            &shot_at_frame(ONE_HIT_PELLETS, FIRST_FRAME),
-            NOW,
-        );
-        assert!(primary.iter().all(Result::is_ok), "{primary:?}");
-        start_blast(&mut world);
-        let blast = world.spreadshot(
-            &connection(1),
-            &shot_at_frame(BLAST_PELLETS, FIRST_FRAME + BLAST_RECORDS),
-            NOW,
-        );
-        assert_eq!(blast.len(), BLAST_PELLETS - 1, "{blast:?}");
-        assert!(blast.iter().all(Result::is_ok), "{blast:?}");
-    }
-
-    /// The blast's strike makes one spread shot the blast's, and not after a cut
-    /// ([`SimWorld::cut_ability_strike`]: a dodge or a hit reaction).
-    #[test]
-    fn the_blast_strike_makes_one_spread_shot_the_blast_s_until_its_cut() {
-        let mut world = blasting_at(NEAR_MOB_X, &[]);
-        assert_eq!(spread_answer(&mut world, BLAST_PELLETS).0, BLAST_SPREAD);
-        assert_eq!(
-            spread_answer(&mut world, ONE_HIT_PELLETS).0,
-            HIP_SPREAD,
-            "the blast fired its one shot"
-        );
-        let mut world = blasting_at(NEAR_MOB_X, &[]);
-        let entity = world.by_connection[&connection(1)];
-        world.cut_ability_strike(entity, None, NOW);
-        assert_eq!(
-            spread_answer(&mut world, BLAST_PELLETS).0,
-            HIP_SPREAD,
-            "a cut blast fires no blast clip"
-        );
-    }
-
-    /// The Mortar Shot's aimed fire, a projectile the client sends no spread shot request for,
-    /// takes a loaded shot of the blunderbuss ([`SimWorld::take_projectile_shot`]); the Claw
-    /// Shot's mortar row, an ability's own fragment, takes none.
-    #[test]
-    fn a_mortar_shot_takes_a_loaded_shot_and_an_ability_shot_none() {
-        const MORTAR_ROW: &str = "Blunderbuss_ZeroDamage_Mortar";
-        const AIMED_FIRE: &str = "Firearm_ReadyWeapon";
-        const CLAW_SHOT: &str = "Ability_Blunderbuss_ClawShot_Attack";
-        const STRIKE: u64 = 1;
-        let mut world = shooter_at(NEAR_MOB_X);
-        let entity = world.by_connection[&connection(1)];
-        let mortar_hit = |world: &SimWorld, action: &str| {
-            fragment_hits(world, action)
-                .find(|hit| hit.damage_row == MORTAR_ROW)
-                .cloned()
-                .expect("the mortar row")
-        };
-        let loaded = |world: &SimWorld| {
-            world
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.gear.as_ref()?.held_loaded())
-        };
-        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS));
-        let claw = mortar_hit(&world, CLAW_SHOT);
-        world.start_ability_strike(entity, (STRIKE, claw, 0.0), NOW, NOW);
-        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS), "an ability's shot");
-        let aimed = mortar_hit(&world, AIMED_FIRE);
-        world.start_ability_strike(entity, (STRIKE, aimed, 0.0), NOW, NOW);
-        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS - 1));
-    }
-
-    /// A Splitting Grenade takes the weapon from the primary fire, and the primary shot after it
-    /// is its follow-up's (`Ability_Blunderbuss_ClawShot_Attack`, 500 ms into the grenade): the
-    /// primary fire's gap does not hold it ([`SimWorld::start_ability_strike`]). Retail: 20 of
-    /// the 26 answered primary shots less than 23 records after a primary shot had a grenade
-    /// between, the soonest 19 records after it. Before: the server refused them as too fast.
-    #[test]
-    fn a_primary_shot_after_a_splitting_grenade_is_not_too_fast() {
-        /// The soonest retail primary shot after a primary shot with a grenade between, in records.
-        const FOLLOW_UP_RECORDS: u16 = 19;
-        const GRENADE_ACTION: &str = "Ability_Blunderbuss_SplittingGrenade";
-        const GRENADE_STRIKE: u64 = 1;
-        let follow_up = second_primary_shot(shooter_at(NEAR_MOB_X), FOLLOW_UP_RECORDS, |world| {
-            let entity = world.by_connection[&connection(1)];
-            let hit = fragment_hit(world, GRENADE_ACTION);
-            world.start_ability_strike(entity, (GRENADE_STRIKE, hit, 0.0), NOW, NOW);
-        });
-        assert!(
-            matches!(follow_up.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
-            "{follow_up:?}"
-        );
-        assert_eq!(
-            second_primary_shot(shooter_at(NEAR_MOB_X), FOLLOW_UP_RECORDS, |_| {}).as_slice(),
-            [Err(AttackRefusal::TooFast)],
-            "no ability between"
-        );
     }
 
     /// A client whose input the server throttles to 20 Hz sends 50 ms frames: the hip fire's
@@ -10454,67 +5163,6 @@ mod tests {
         );
     }
 
-    /// The claw shot attack (the Splitting Grenade's and the Net Shot's follow-up) hits with its
-    /// primary spread shot's pellets only: its hit scan strike, aimed at the mob, lands no hit of
-    /// its own ([`SimWorld::start_ability_strike`]). Retail: the shooter's hits within 1 s of 346
-    /// follow-up shots were pellet hits and status effect ticks, and 9 other hits after 6 of
-    /// them. Before: the strike was a player swing and fired its hit scan next to the pellets.
-    #[test]
-    fn a_claw_shot_attack_s_strike_lands_no_hit_of_its_own() {
-        const CLAW_SHOT_ATTACK_ACTION: &str = "Ability_Blunderbuss_ClawShot_Attack";
-        const CLAW_SHOT_STRIKE: u64 = 1;
-        let mut world = shooter_at(NEAR_MOB_X);
-        let entity = world.player_by_number(1).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
-            yaw: FACING_WEST,
-            pitch: 0.0,
-        });
-        // Its `[2H_Ranged, Blunderbuss]` row; the `TEMP_WeaponMaster` row is a mortar projectile.
-        let hit_scan = fragment_hits(&world, CLAW_SHOT_ATTACK_ACTION)
-            .find(|hit| matches!(hit.hit, AttackHit::HitScan { .. }))
-            .cloned()
-            .expect("the claw shot attack's hit scan");
-        world.start_ability_strike(entity, (CLAW_SHOT_STRIKE, hit_scan, 0.0), NOW, NOW);
-        assert!(world.player_swings.is_empty(), "the strike is no swing");
-        let pellets = world.spreadshot(&connection(1), &shot(ONE_HIT_PELLETS), NOW);
-        assert!(
-            matches!(pellets.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
-            "{pellets:?}"
-        );
-        assert!(
-            through(&mut world, NOW, NOW + LONG_AFTER_MS).is_empty(),
-            "no hit of the strike"
-        );
-    }
-
-    /// An Azoth Shrapnel Blast hits with its spread shot's pellets only: its strike, aimed at the
-    /// mob, lands no hit of its own ([`SimWorld::start_ability_strike`]). Retail: the shooter's
-    /// hits within 1 s of 738 blasts were pellet hits and status effect ticks. Before: the strike
-    /// was a player swing too and fired the fragment's `Projectile`.
-    #[test]
-    fn a_blast_s_strike_lands_no_hit_of_its_own() {
-        let mut world = shooter_at(NEAR_MOB_X);
-        let entity = world.player_by_number(1).expect("player");
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
-            yaw: FACING_WEST,
-            pitch: 0.0,
-        });
-        start_blast(&mut world);
-        assert!(world.player_swings.is_empty(), "the strike is no swing");
-        let pellets = world.spreadshot(&connection(1), &shot(BLAST_PELLETS), NOW);
-        assert_eq!(pellets.len(), BLAST_PELLETS - 1, "{pellets:?}");
-        assert!(
-            pellets
-                .iter()
-                .all(|pellet| matches!(pellet, Ok(AttackOutcome::Hit { .. }))),
-            "{pellets:?}"
-        );
-        assert!(
-            through(&mut world, NOW, NOW + LONG_AFTER_MS).is_empty(),
-            "no hit of the strike"
-        );
-    }
-
     #[test]
     fn a_shot_without_a_spread_shot_weapon_is_refused() {
         let mut world = fight();
@@ -10558,17 +5206,6 @@ mod tests {
         );
     }
 
-    /// An input record of a keyboard player who holds the block key.
-    fn block_held() -> InputRecord {
-        key_record(ClientKey::Block, Key::Held)
-    }
-
-    /// An input record of a keyboard player that does `phase` with `key`.
-    fn key_record(key: ClientKey, phase: Key) -> InputRecord {
-        let (controls, before) = phase.controls(key, InputDevice::Keys);
-        InputRecord::of_controls(0, &controls, &before)
-    }
-
     /// Ticks `world` until the mob swings at player 1: that tick's output.
     fn until_swing(world: &mut SimWorld, from_ms: u64) -> (u64, crate::world::TickOutput) {
         let mut now = from_ms;
@@ -10586,11 +5223,7 @@ mod tests {
     #[test]
     fn a_blocked_mob_hit_does_no_damage_and_sends_no_2218_in_the_open_world() {
         let mut world = fight();
-        assert!(
-            world
-                .attack_input(&connection(1), &[block_held()], NOW)
-                .is_empty()
-        );
+        hold_block(&mut world, 1, true);
         let (_, output) = until_swing(&mut world, NOW);
         assert!(output.mob_hits.is_empty(), "a blocked hit did damage");
         assert_eq!(health_of(&mut world, 1).current(), TEST_PLAYER_HEALTH);
@@ -10602,33 +5235,6 @@ mod tests {
                 .all(|message| !matches!(message, ServerMessage::MeleeHit(_))),
             "retail sends no 2218 in the open world"
         );
-    }
-
-    /// `record` with input `number` let go: a player who bound block and aim to two keys holds
-    /// one of the two inputs alone ([`nw_messages::client_keys::BLOCK_HELD_INPUT`],
-    /// [`nw_messages::client_keys::AIM_HELD_INPUT`]).
-    fn without_input(mut record: InputRecord, number: u32) -> InputRecord {
-        record.slots.clear_input(number);
-        record
-    }
-
-    /// Report 2026-12-15: a player who rebound block and not aim could not block, as the server
-    /// read the aim key's `aim_draw` as the block. The block key's own `block_depressed` blocks;
-    /// the aim key alone raises no block on a melee weapon.
-    #[test]
-    fn a_block_key_bound_apart_from_aim_blocks_and_the_aim_key_alone_does_not() {
-        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
-        let mut blocked = fight();
-        let block_key = without_input(block_held(), AIM_HELD_INPUT);
-        blocked.attack_input(&connection(1), &[block_key], NOW);
-        let (_, output) = until_swing(&mut blocked, NOW);
-        assert!(output.mob_hits.is_empty(), "the block key blocked");
-        assert_eq!(health_of(&mut blocked, 1).current(), TEST_PLAYER_HEALTH);
-        let mut open = fight();
-        let aim_key = without_input(block_held(), BLOCK_HELD_INPUT);
-        open.attack_input(&connection(1), &[aim_key], NOW);
-        let (_, output) = until_swing(&mut open, NOW);
-        assert!(!output.mob_hits.is_empty(), "the aim key alone blocked");
     }
 
     #[test]
@@ -10656,7 +5262,7 @@ mod tests {
                 content.passive_abilities = PassiveAbilities::build(&rows, []);
                 world.content = Arc::new(content);
             }
-            world.attack_input(&connection(1), &[block_held()], NOW);
+            hold_block(&mut world, 1, true);
             until_swing(&mut world, NOW);
             player_stamina(&mut world, 1)
         };
@@ -10716,6 +5322,7 @@ mod tests {
             },
             flies: false,
             table: None,
+            channel_s: None,
         });
         world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
@@ -11421,85 +6028,12 @@ mod tests {
     #[test]
     fn a_blocked_mob_hit_sends_2218_blocked_in_the_tutorial() {
         let mut world = tutorial_fight();
-        world.attack_input(&connection(1), &[block_held()], NOW);
+        hold_block(&mut world, 1, true);
         let (_, output) = until_swing(&mut world, NOW);
         assert!(output.mob_hits.is_empty(), "a blocked hit did damage");
         assert!(
             messages_to(&output.messages, 1)
                 .contains(&ServerMessage::MeleeHit(MeleeHitMsg::on(1, true)))
-        );
-    }
-
-    #[test]
-    fn the_blocked_hit_that_takes_the_last_stamina_breaks_the_guard() {
-        // Retail newchar 422387: the block took the last 24.265 stamina, the hit did half its
-        // damage and `isBlockActive` went 0 while the key stayed held.
-        const LOW_STAMINA: f32 = 1.0;
-        let mut world = fight();
-        let entity = world.player_by_number(1).expect("player");
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .stamina
-            .blocked_hit(100.0 - LOW_STAMINA);
-        let block = |counter: u16, phase: Key| [block_key(counter, InputDevice::Keys, phase)];
-        world.attack_input(&connection(1), &block(1, Key::Press), NOW);
-        let (now, output) = until_swing(&mut world, NOW);
-        let [AttackOutcome::Hit { amount, .. }] = output.mob_hits.as_slice() else {
-            panic!(
-                "the broken guard lets half the hit through: {:?}",
-                output.mob_hits
-            );
-        };
-        let share = world.worn_armor_share(1, mob(), DamageCategory::Physical);
-        let full = mob_hit(&world.mobs.get(mob()).expect("mob").attack, share).amount;
-        assert_eq!(*amount, full / BROKEN_GUARD_DAMAGE_DIVISOR);
-        assert_eq!(player_stamina(&mut world, 1), 0.0);
-        let vitals = |world: &mut SimWorld| *world.world.get::<Vitals>(entity).expect("vitals");
-        assert!(
-            !vitals(&mut world).blocking(),
-            "the block is down while the key is held"
-        );
-        world.attack_input(&connection(1), &block(2, Key::Held), now + TICK_MS);
-        assert!(
-            !vitals(&mut world).blocking(),
-            "holding the key does not raise it again"
-        );
-        // The guard break's reaction holds the keys to its free point (Observed, newchar
-        // 2026-09-18: `2125` ended 14 records after its start, and only the press of its end
-        // record started an attack): a new press in it raises nothing, one after it does.
-        let free_ms = vitals(&mut world)
-            .reaction
-            .expect("the guard break's reaction")
-            .free_ms;
-        world.attack_input(&connection(1), &block(3, Key::Release), now + 2 * TICK_MS);
-        world.attack_input(&connection(1), &block(4, Key::Press), now + 3 * TICK_MS);
-        assert!(
-            !vitals(&mut world).blocking(),
-            "the reaction keeps the block down"
-        );
-        world.attack_input(&connection(1), &block(5, Key::Release), free_ms);
-        world.attack_input(&connection(1), &block(6, Key::Press), free_ms + TICK_MS);
-        assert!(
-            !vitals(&mut world).blocking(),
-            "an exhausted player raises no block"
-        );
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .stamina
-            .gain(super::super::stamina::MAX_STAMINA);
-        world.attack_input(
-            &connection(1),
-            &block(7, Key::Release),
-            free_ms + 2 * TICK_MS,
-        );
-        world.attack_input(&connection(1), &block(8, Key::Press), free_ms + 3 * TICK_MS);
-        assert!(
-            vitals(&mut world).blocking(),
-            "a press at full stamina raises it"
         );
     }
 
@@ -11521,7 +6055,7 @@ mod tests {
             )
         };
         let mut world = fight();
-        world.attack_input(&connection(1), &[block_held()], NOW);
+        hold_block(&mut world, 1, true);
         assert_eq!(blocked(&mut world, false), None, "a swing is blocked");
         let stamina = player_stamina(&mut world, 1);
         assert_eq!(
@@ -11546,13 +6080,11 @@ mod tests {
             }),
             ..sword
         };
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         assert_eq!(
             blocked(&mut world, true),
@@ -11577,6 +6109,7 @@ mod tests {
     /// A blockable blow of `stamina`.
     const fn blow(stamina: f32, ranged: bool) -> Blow {
         Blow {
+            row: None,
             stamina,
             ranged,
             blockable: true,
@@ -11584,6 +6117,7 @@ mod tests {
             hit_stun: 0,
             stagger: 0.0,
             breakout: 0.0,
+            forced: false,
             critical: false,
         }
     }
@@ -11593,7 +6127,7 @@ mod tests {
         const BLOCK_STAMINA: f32 = 16.5;
         const AMOUNT: u32 = 40;
         let mut world = fight();
-        world.attack_input(&connection(1), &[block_held()], NOW);
+        hold_block(&mut world, 1, true);
         let entity = world.player_by_number(1).expect("player");
         let unblockable = Blow {
             blockable: false,
@@ -11632,12 +6166,9 @@ mod tests {
     /// [`reacting_fight`] with player 1 at `x`.
     fn reacting_fight_at(x: f32) -> SimWorld {
         let mut world = awake_fight_at(x);
-        replace_combat_data(
-            &mut world,
-            Arc::new(crate::world::hit_reaction::test_support::with_reactions(
-                test_data_of(crate::combat::test_support::test_source()),
-            )),
-        );
+        world.combat.data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(crate::combat::test_support::test_source()),
+        ));
         world
     }
 
@@ -11650,194 +6181,32 @@ mod tests {
         }
     }
 
-    fn reaction_of(world: &mut SimWorld) -> Option<crate::world::hit_reaction::PlayerReaction> {
-        reaction_of_player(world, 1)
-    }
-
+    /// Each hit reaches the player's script with its guard, its side and its reaction count, for
+    /// the next record.
     #[test]
-    fn a_stagger_refuses_the_attack_key_until_its_end_record() {
-        // Retail newchar 2026-09-18 (own ledger, seqmine `attackseq3`), the great sword's `2960`
-        // (`r_R2_F`) of a `HitStun` 18 hit at 87,406 ms: its state started in record 7682, the
-        // presses of records 7688 and 7693 started nothing, and the press of its end record 7699
-        // (536 ms after the hit) started the press start in 7700.
-        const STUN: u32 = 18;
-        const STARTED: u16 = 7682;
-        const REFUSED: [u16; 2] = [7688, 7693];
-        const END: u16 = 7699;
-        const END_RECORD_MS: u64 = 536;
+    fn a_hit_reaches_the_script_as_the_server_took_it() {
+        const LEVEL: u32 = 2;
         let mut world = reacting_fight();
         let entity = world.player_by_number(1).expect("player");
-        world.react_to_hit(entity, mob(), shaking(2, STUN), None, NOW);
-        assert!(reaction_of(&mut world).is_some(), "a level 2 hit staggers");
-        // The runner starts the reaction in the first record it reads after the hit: record 1.
-        let record = |retail: u16| retail - STARTED + 1;
-        let end = record(END);
-        let presses = REFUSED.map(record);
-        for counter in 1..=end + 1 {
-            let key = match counter {
-                _ if presses.contains(&counter) || counter == end => Key::Press,
-                _ if presses.contains(&(counter - 1)) || counter == end + 1 => Key::Release,
-                _ => Key::Hold,
-            };
-            key_input(
-                &mut world,
-                &connection(1),
-                &message(counter, &[key]),
-                NOW + END_RECORD_MS + records_ms(counter) - records_ms(end),
-            );
-            if presses.contains(&(counter - 1)) {
-                assert!(world.player_swings.is_empty(), "a tap in the stagger");
-            }
-            if counter == end {
-                assert_eq!(reaction_of(&mut world), None, "free at its end record");
-            }
-        }
-        assert_eq!(
-            world.player_swings.len(),
-            1,
-            "the press of the end record attacks"
-        );
-    }
-
-    #[test]
-    fn a_held_block_and_a_level_0_hit_shake_nothing_and_a_guard_break_and_level_4_do() {
-        let mut world = reacting_fight();
-        let entity = world.player_by_number(1).expect("player");
-        world.react_to_hit(entity, mob(), shaking(2, 18), Some(Guard::Held), NOW);
-        assert_eq!(reaction_of(&mut world), None, "a held block");
-        world.react_to_hit(entity, mob(), shaking(0, 18), None, NOW);
-        assert_eq!(
-            reaction_of(&mut world),
-            None,
-            "level 0: the upper body only"
-        );
-        world.react_to_hit(entity, mob(), shaking(0, 18), Some(Guard::Broken), NOW);
-        assert_eq!(
-            reaction_of(&mut world).map(|reaction| reaction.free_ms - NOW),
-            // `r_B0_Break`'s marker at 500 ms, less its end record.
-            Some(500 - 2 * u64::from(INPUT_RECORD_MS)),
-            "a guard break"
-        );
-        let mut world = reacting_fight();
-        let entity = world.player_by_number(1).expect("player");
-        world.react_to_hit(entity, mob(), shaking(4, 18), None, NOW);
-        assert_eq!(
-            reaction_of(&mut world).map(|reaction| reaction.free_ms - NOW),
-            Some(1_667 - 2 * u64::from(INPUT_RECORD_MS)),
-            "a knockdown holds to its marker"
-        );
-    }
-
-    /// [`reacting_fight`] with player 1's starter weapon a great sword (`2H_Melee,Greatsword`) in
-    /// the hand: the paper doll gives the tag state the weapon's tags only while it is out.
-    fn greatsword_reacting_fight() -> SimWorld {
-        const GREATSWORD: &str = "2H_Melee,Greatsword";
-        let mut world = caster_with(
-            MOB_X + 2.0,
-            GREATSWORD,
-            crate::combat::test_support::test_player_sequences(),
-        );
-        let data =
-            crate::world::hit_reaction::test_support::with_reactions((*world.combat.data).clone());
-        replace_combat_data(&mut world, Arc::new(data));
-        let entity = world.by_connection[&connection(1)];
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        assert!(
-            player
-                .gear
-                .as_mut()
-                .expect("gear")
-                .draw_to_attack(crate::world::tests::SERVER_TIME),
-            "the great sword is drawn"
-        );
-        world
-    }
-
-    /// The great sword's front reaction of level 2 (`r_R2_F_2H_Melee_Greatsword`, newchar
-    /// 2026-09-18 with the great sword drawn,
-    /// [`crate::world::hit_reaction::test_support::greatsword`]).
-    #[test]
-    fn a_mob_hit_that_lands_staggers_and_its_reaction_goes_on_the_wire() {
-        const AMOUNT: u32 = 40;
-        const GREATSWORD_FRONT_REACTION: u64 = 2960;
-        let mut world = greatsword_reacting_fight();
-        assert!(
-            world
-                .remote_mob_hit(1, mob(), AMOUNT, shaking(2, 18), NOW)
-                .is_some()
-        );
-        assert!(reaction_of(&mut world).is_some(), "the landed hit staggers");
-        let record = still_record(&world, 1);
-        let state = own_states_after(&mut world, record, NOW + u64::from(INPUT_RECORD_MS))
-            .into_iter()
-            .find_map(|due| due.state)
-            .expect("the reaction state");
-        assert_eq!(
-            (state.state, state.sequence),
-            (Some(4), GREATSWORD_FRONT_REACTION)
-        );
-    }
-
-    /// Live 2026-12-01 (VM): a stagger at 20:42:20 UTC, 57 minutes after the sim's start, of a
-    /// player who had logged in long after that start: the server started no slayer state for
-    /// the player's keys from then on (no move, no press start, no aim, no shot). The reaction's
-    /// free time was written on the sim's clock and read on the player's own state clock, which
-    /// counts from the player's first state.
-    #[test]
-    fn a_stagger_frees_the_keys_of_a_player_who_came_long_after_the_sim_started() {
-        const AMOUNT: u32 = 40;
-        const REACTION_STATE: u64 = 4;
-        /// The records 3 s after the hit at the client's pace, one each record time (30 Hz):
-        /// past the reaction's free time (767 ms) and its end. The script runner counts the
-        /// reaction's time by the records' frame times.
-        const LATER_RECORDS: u16 = 90;
-        const FIRST: u16 = 50;
-        const RECORDS: u16 = 6;
-        /// The keys after the reaction: a press, its release, then the key up.
-        const AFTER: [Key; 6] = [
-            Key::Press,
-            Key::Release,
-            Key::Hold,
-            Key::Hold,
-            Key::Hold,
-            Key::Hold,
-        ];
-        let mut world = reacting_fight();
-        let server_time = |now: u64| crate::world::tests::SERVER_TIME + (now - NOW);
-        let hit_ms = NOW + LONG_AFTER_MS;
-        world.tick(hit_ms, server_time(hit_ms)).expect("tick");
-        assert!(
-            world
-                .remote_mob_hit(1, mob(), AMOUNT, shaking(2, 18), hit_ms)
-                .is_some()
-        );
-        let entity = world.player_by_number(1).expect("player");
-        let played = |world: &SimWorld| {
-            world
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.slayer.played().0)
+        let mut struck = |blow: Blow, guard: Option<Guard>| {
+            world.react_to_hit(entity, mob(), blow, guard, NOW);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.hit.take().expect("the hit")
         };
-        let send = |world: &mut SimWorld, index: u16, key: Key| {
-            let at = hit_ms + u64::from(index + 1) * u64::from(INPUT_RECORD_MS);
-            let _ = world.move_from_input(&connection(1), &message(FIRST + index, &[key]), at);
-            world.tick(at, server_time(at)).expect("tick");
+        let held = struck(shaking(LEVEL, 18), Some(Guard::Held));
+        assert!(held.blocked && !held.depleted_stamina && !held.forced);
+        assert_eq!((held.power_level, held.reactions), (2, 1));
+        let broken = struck(shaking(LEVEL, 18), Some(Guard::Broken));
+        assert!(broken.blocked && broken.depleted_stamina);
+        let breaking = Blow {
+            breakout: 1.0,
+            forced: true,
+            ..shaking(LEVEL, 18)
         };
-        for index in 0..RECORDS {
-            send(&mut world, index, Key::Hold);
-        }
-        assert_eq!(played(&world), Some(REACTION_STATE), "the reaction plays");
-        for index in RECORDS..LATER_RECORDS {
-            send(&mut world, index, Key::Hold);
-        }
-        for (index, key) in (LATER_RECORDS..).zip(AFTER) {
-            send(&mut world, index, key);
-        }
-        assert_ne!(
-            played(&world),
-            Some(REACTION_STATE),
-            "the press after the reaction starts its own state"
-        );
+        let first = struck(breaking, None);
+        assert!(!first.blocked && first.forced);
+        assert_eq!(first.reactions, 1);
+        assert_eq!(struck(breaking, None).reactions, 2, "the second in a row");
     }
 
     /// Player 1's input record `number` of a still client: the at-rest inputs of every retail
@@ -11857,170 +6226,12 @@ mod tests {
         camera_record(number, at, level, [0.0; 2], &standing(), &standing())
     }
 
-    /// The own states player 1's client gets for `record`, read at `at_ms`, and the tick then:
-    /// the server reads the record as an input message's ([`SimWorld::client_input`]: the
-    /// script runner steps in the move, then the attack keys count), and the tick sends.
-    fn own_states_after(
-        world: &mut SimWorld,
-        record: InputRecord,
-        at_ms: u64,
-    ) -> Vec<super::super::slayer::SlayerDue> {
-        let entity = world.player_by_number(1).expect("player");
-        let records = [record];
-        let _ = world.move_from_input(&connection(1), &records, at_ms);
-        let _ = world.attack_input(&connection(1), &records, at_ms);
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .slayer
-            .keep_sent();
-        tick(world, at_ms);
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .slayer
-            .take_sent()
-    }
-
-    /// The fourth slot (state, start, sequence) of player 1's own states after its still record
-    /// `number` of the retail client's frame time, read at `at_ms`, and the tick then; the
-    /// default when no state sets it. The script runner counts a fragment's time by the records'
-    /// frame times ([`nw_sim_core::cage_runner::RunnerState::now_ms`]): the client sends one
-    /// record a frame, 30 a second.
-    fn fourth_slot(world: &mut SimWorld, number: u16, at_ms: u64) -> nw_messages::SlotChange {
-        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
-        let mut record = still_record(world, number);
-        record.bit_5 = Some(CLIENT_FRAME_S);
-        own_states_after(world, record, at_ms)
-            .into_iter()
-            .rev()
-            .find_map(|due| due.slots)
-            .map(|slots| slots.fourth)
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn a_level_0_hit_shakes_the_upper_body_in_the_fourth_slot_and_holds_nothing() {
-        // Retail newchar 2026-09-18 at 94.211 s: `22=20 23=0851 24=b533` (3317) in the next own
-        // state, `22=00 23=0861 24=00` 16 records later (`unarmed_r0_f`, 567 ms).
-        const AMOUNT: u32 = 40;
-        const SHAKE: u64 = 3317;
-        /// Records from the shake's start record to its clear's (`23=0851` to `23=0861`).
-        const END_RECORDS: u16 = 16;
-        /// Far from the mob: its own attacks do not reach the player while the shake plays
-        /// (two metres away it hits again 16 records later, from the side, and that hit starts
-        /// a second shake, `r_R0_L`; retail took no second hit there).
-        const AWAY_M: f32 = 12.0;
-        let mut world = reacting_fight_at(MOB_X + AWAY_M);
-        assert!(
-            world
-                .remote_mob_hit(1, mob(), AMOUNT, shaking(0, 0), NOW)
-                .is_some()
-        );
-        assert!(reaction_of(&mut world).is_none(), "no full-body reaction");
-        // The records come at retail's pace, one each record time from the hit on: the runner
-        // counts the shake's time by their frame times.
-        let record_ms = u64::from(INPUT_RECORD_MS);
-        let start = fourth_slot(&mut world, 1, NOW + record_ms);
-        let own_number = |counter| {
-            crate::world::members::own_state_counter(
-                crate::world::tests::TEST_OWN_STATE_LEAD,
-                counter,
-            )
-        };
-        assert_eq!(
-            (start.state, start.started, start.sequence),
-            (Some(0x20), Some(own_number(1)), Some(SHAKE))
-        );
-        let clear = (2..=1 + 2 * END_RECORDS).find_map(|number| {
-            let fourth = fourth_slot(&mut world, number, NOW + u64::from(number) * record_ms);
-            (fourth.state == Some(0)).then_some((number, fourth.started, fourth.sequence))
-        });
-        let end = 1 + END_RECORDS;
-        assert_eq!(clear, Some((end, Some(own_number(end)), Some(0))));
-    }
-
-    #[test]
-    fn a_held_block_shakes_the_upper_body_with_the_blocks_entry() {
-        // Retail newchar 2026-09-18 at 414.090 s: the great sword's blocked hit, `24=aa1d` (1898,
-        // `grtswrd_b0_f`, the block shake `r_B0` of the drawn great sword).
-        const BLOCK_STAMINA: f32 = 16.5;
-        const AMOUNT: u32 = 40;
-        const BLOCK_SHAKE: u64 = 1898;
-        let mut world = greatsword_reacting_fight();
-        let block = |world: &SimWorld, number, phase: Key| {
-            let mut record = still_record(world, number);
-            record.slots = block_key(number, InputDevice::Keys, phase).slots;
-            record
-        };
-        let first = block(&world, 1, Key::Press);
-        let _ = own_states_after(&mut world, first, NOW);
-        assert!(
-            world
-                .remote_mob_hit(1, mob(), AMOUNT, blow(BLOCK_STAMINA, false), NOW)
-                .is_none(),
-            "the block takes the whole hit"
-        );
-        assert!(reaction_of(&mut world).is_none());
-        let held = block(&world, 2, Key::Held);
-        let start = own_states_after(&mut world, held, NOW + u64::from(INPUT_RECORD_MS))
-            .into_iter()
-            .rev()
-            .find_map(|due| due.slots)
-            .map(|slots| slots.fourth)
-            .unwrap_or_default();
-        assert_eq!(start.sequence, Some(BLOCK_SHAKE));
-    }
-
-    #[test]
-    fn a_dodge_breaks_a_reaction_out_once_the_count_reached_two_and_resets_it() {
-        const AMOUNT: u32 = 10;
-        let breaking = Blow {
-            breakout: 1.0,
-            ..shaking(2, 18)
-        };
-        let mut world = reacting_fight();
-        world.remote_mob_hit(1, mob(), AMOUNT, breaking, NOW);
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW + TICK_MS);
-        assert!(
-            reaction_of(&mut world).is_some(),
-            "a count of 1 holds the dodge"
-        );
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Release)],
-            NOW + 2 * TICK_MS,
-        );
-        world.remote_mob_hit(1, mob(), AMOUNT, breaking, NOW + 3 * TICK_MS);
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Press)],
-            NOW + 4 * TICK_MS,
-        );
-        assert!(
-            reaction_of(&mut world).is_none(),
-            "a count of 2 lets the dodge break out"
-        );
-        let entity = world.player_by_number(1).expect("player");
-        assert_eq!(
-            world
-                .world
-                .get::<Vitals>(entity)
-                .expect("vitals")
-                .reaction_count,
-            crate::world::hit_reaction::ReactionCount::NONE,
-            "the dodge resets the count"
-        );
-    }
-
     #[test]
     fn a_mob_hit_from_another_sim_takes_the_block_here() {
         const BLOCK_STAMINA: f32 = 16.5;
         const AMOUNT: u32 = 40;
         let mut world = fight();
-        world.attack_input(&connection(1), &[block_held()], NOW);
+        hold_block(&mut world, 1, true);
         assert!(
             world
                 .remote_mob_hit(1, mob(), AMOUNT, blow(BLOCK_STAMINA, false), NOW)
@@ -12029,7 +6240,7 @@ mod tests {
         );
         assert_eq!(health_of(&mut world, 1).current(), TEST_PLAYER_HEALTH);
         assert!((player_stamina(&mut world, 1) - (100.0 - BLOCK_STAMINA)).abs() < 0.01);
-        world.attack_input(&connection(1), &[InputRecord::default()], NOW + TICK_MS);
+        hold_block(&mut world, 1, false);
         assert!(
             world
                 .remote_mob_hit(1, mob(), AMOUNT, blow(BLOCK_STAMINA, false), NOW + TICK_MS)
@@ -12062,8 +6273,7 @@ mod tests {
             .expect("player")
             .stamina
             .blocked_hit(LETHAL as f32);
-        let blocking = block_held();
-        world.attack_input(&connection(1), &[blocking], NOW);
+        hold_block(&mut world, 1, true);
         let mut now = NOW;
         while now < NOW + LONG_AFTER_MS {
             let output = tick(&mut world, now);
@@ -12106,13 +6316,11 @@ mod tests {
         };
         source.armors.push((CHEST_STATS.to_owned(), chest));
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
@@ -12162,13 +6370,11 @@ mod tests {
             },
         ));
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
         let mut gear = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
@@ -12422,12 +6628,9 @@ mod tests {
         let mut source = crate::combat::test_support::test_source();
         let level = source.levels[0].1;
         source.levels.push((SUPPLY_LEVEL, level));
-        replace_combat_data(
-            &mut world,
-            Arc::new(crate::combat::test_support::with_runner_tables(
-                CombatData::build(source, &CombatRows::default()).expect("rows"),
-            )),
-        );
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
         world.encounter_objects = EncounterObjects::build(&supply_table());
         let at = [MOB_X + 1.0, 10.0, 50.0];
         let supply = world
@@ -12593,237 +6796,6 @@ mod tests {
         );
     }
 
-    /// Retail's sword light attack (`player_sword.adb`, `1H_Melee+Sword` `Attack_Primary`):
-    /// `CanDodgeCancel` 0-200 ms and from 500 ms, `CanDodgeBuffer` between.
-    fn sword_light_playing(started_ms: u64) -> PlayingAttack {
-        PlayingAttack {
-            started_ms,
-            length_ms: 1_420,
-            dodge_cancel_ms: Some(vec![[0, 200], [500, 1_420]]),
-            block_disabled_ms: vec![[200, 533]],
-            grit: Vec::new(),
-        }
-    }
-
-    /// An input record of a keyboard player that does `phase` with the dodge key.
-    fn dodge_record(phase: Key) -> InputRecord {
-        key_record(ClientKey::Dodge, phase)
-    }
-
-    fn stamina_of(world: &mut SimWorld) -> f32 {
-        let entity = world.player_by_number(1).expect("player");
-        world
-            .world
-            .get::<Player>(entity)
-            .expect("player")
-            .stamina
-            .current()
-    }
-
-    #[test]
-    fn a_dodge_drops_the_buffered_step_of_the_attack_key() {
-        const BUFFERED_START_MS: u64 = 400;
-        const DUE_RECORD: u16 = 13;
-        let mut world = fight();
-        let entity = world.player_by_number(1).expect("player");
-        let buffered = KeyAttack {
-            step: 1,
-            kind: AttackKind::Light,
-            started_ms: NOW + BUFFERED_START_MS,
-            pressed_ms: NOW,
-        };
-        world.world.get_mut::<Vitals>(entity).expect("vitals").keys = AttackKeys {
-            queued: Some(QueuedStep {
-                attack: buffered,
-                due: DUE_RECORD,
-                continues_combo: true,
-            }),
-            ..AttackKeys::NONE
-        };
-        let full = stamina_of(&mut world);
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW);
-        assert!(stamina_of(&mut world) < full, "rolled");
-        assert_eq!(
-            world
-                .world
-                .get::<Vitals>(entity)
-                .expect("vitals")
-                .keys
-                .queued,
-            None,
-            "the dodge cleared the attack inputs"
-        );
-    }
-
-    #[test]
-    fn a_dodge_in_an_attack_waits_for_its_cancel_window_held_or_let_go_within_its_buffer() {
-        let mut world = fight();
-        let entity = world.player_by_number(1).expect("player");
-        let attack_at = |world: &mut SimWorld, started_ms: u64| {
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .attack_playing = Some(sword_light_playing(started_ms));
-        };
-        attack_at(&mut world, NOW);
-        let full = stamina_of(&mut world);
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW + 300);
-        assert!(
-            (stamina_of(&mut world) - full).abs() < f32::EPSILON,
-            "waits"
-        );
-        // Dodge study 2026-11-29: 947 retail presses let go before the window rolled there.
-        world.attack_input(&connection(1), &[dodge_record(Key::Release)], NOW + 400);
-        assert!(
-            (stamina_of(&mut world) - full).abs() < f32::EPSILON,
-            "still waits"
-        );
-        world.attack_input(&connection(1), &[dodge_record(Key::Hold)], NOW + 520);
-        assert!(
-            stamina_of(&mut world) < full,
-            "let go: rolled at the window"
-        );
-        // Held into the window, it rolls there.
-        let rolled = stamina_of(&mut world);
-        attack_at(&mut world, NOW + 2_000);
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW + 2_300);
-        world.attack_input(&connection(1), &[dodge_record(Key::Held)], NOW + 2_520);
-        assert!(stamina_of(&mut world) < rolled, "rolled at the window");
-        // Let go and no window within the buffer: the press is gone.
-        let rolled = stamina_of(&mut world);
-        attack_at(&mut world, NOW + 4_000);
-        world.attack_input(&connection(1), &[dodge_record(Key::Release)], NOW + 4_200);
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW + 4_210);
-        world.attack_input(&connection(1), &[dodge_record(Key::Release)], NOW + 4_250);
-        attack_at(&mut world, NOW + 4_210 + DODGE_BUFFER_MS);
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Hold)],
-            NOW + 4_510 + DODGE_BUFFER_MS,
-        );
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .attack_playing = None;
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Hold)],
-            NOW + 4_600 + DODGE_BUFFER_MS,
-        );
-        assert!(
-            (stamina_of(&mut world) - rolled).abs() < f32::EPSILON,
-            "past the buffer: no roll"
-        );
-    }
-
-    #[test]
-    fn a_stunned_player_cannot_block_or_dodge_and_a_rooted_one_only_blocks() {
-        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
-        const STUN: &str = "AI_Stun_2sec";
-        const ROOT: &str = "AI_Isabella_Solo_Root";
-        let mut world = fight();
-        let mut content = (*world.content).clone();
-        let control = |control: Control, id: &str| EffectSourceRow {
-            status_id: id.to_owned(),
-            control,
-            ..EffectSourceRow::default()
-        };
-        content.status_effects = StatusEffectRules::build(StatusEffectSource {
-            effects: vec![
-                control(
-                    Control {
-                        stunned: true,
-                        ..Control::default()
-                    },
-                    STUN,
-                ),
-                control(
-                    Control {
-                        no_dodge: true,
-                        ..Control::default()
-                    },
-                    ROOT,
-                ),
-            ],
-            damage_types: Vec::new(),
-            hit_effects: Vec::new(),
-        });
-        world.content = Arc::new(content);
-        let rules = world.content.status_effects.clone();
-        let entity = world.player_by_number(1).expect("player");
-        let hold = |world: &mut SimWorld, id: &str, held: bool| {
-            let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            let crc = rules.by_id(id).expect("rule").crc;
-            if held {
-                assert!(player.status_effects.add_by_id(&rules, id, 1.0, 1, NOW));
-            } else {
-                player.status_effects.remove(crc);
-            }
-        };
-        let vitals = |world: &mut SimWorld| *world.world.get::<Vitals>(entity).expect("vitals");
-        hold(&mut world, STUN, true);
-        let full = stamina_of(&mut world);
-        world.attack_input(&connection(1), &[block_held()], NOW);
-        assert!(
-            !vitals(&mut world).blocking(),
-            "a stun keeps the block down"
-        );
-        world.attack_input(&connection(1), &[dodge_record(Key::Press)], NOW + TICK_MS);
-        assert!(
-            (stamina_of(&mut world) - full).abs() < f32::EPSILON,
-            "no dodge"
-        );
-        hold(&mut world, STUN, false);
-        hold(&mut world, ROOT, true);
-        world.attack_input(&connection(1), &[InputRecord::default()], NOW + 2 * TICK_MS);
-        world.attack_input(&connection(1), &[block_held()], NOW + 3 * TICK_MS);
-        assert!(vitals(&mut world).blocking(), "a root lets the block up");
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Press)],
-            NOW + 4 * TICK_MS,
-        );
-        assert!(
-            (stamina_of(&mut world) - full).abs() < f32::EPSILON,
-            "but no dodge"
-        );
-        hold(&mut world, ROOT, false);
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Release)],
-            NOW + 5 * TICK_MS,
-        );
-        world.attack_input(
-            &connection(1),
-            &[dodge_record(Key::Press)],
-            NOW + 6 * TICK_MS,
-        );
-        assert!(stamina_of(&mut world) < full, "free again: it rolls");
-    }
-
-    #[test]
-    fn a_dodge_is_free_in_the_cancel_windows_and_after_the_attack() {
-        let playing = sword_light_playing(NOW);
-        // Retail: taken at 17, 566 and 1182 ms.
-        for elapsed in [17, 566, 1_182, 1_500] {
-            assert!(playing.dodge_free(NOW + elapsed), "{elapsed} ms");
-        }
-        for elapsed in [252, 400, 414] {
-            assert!(!playing.dodge_free(NOW + elapsed), "{elapsed} ms");
-        }
-        let unmarked = PlayingAttack {
-            dodge_cancel_ms: None,
-            ..sword_light_playing(NOW)
-        };
-        assert!(unmarked.dodge_free(NOW + 300));
-        // The sword light attack's `BlockDisabled` is 200-533 ms.
-        assert!(!playing.block_disabled(NOW + 150));
-        assert!(playing.block_disabled(NOW + 300));
-        assert!(!playing.block_disabled(NOW + 533));
-    }
-
     #[test]
     fn a_mob_hit_sends_the_player_a_3601() {
         let mut world = fight();
@@ -12933,17 +6905,16 @@ mod tests {
                 creature_hit_stun: 0,
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
-                pull: nw_content::combat::PullRow::default(),
+                forced: false,
+                impact: nw_content::combat::ImpactRow::default(),
             });
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world
     }
@@ -12962,20 +6933,14 @@ mod tests {
             let mut row = source.attacks[0].clone();
             row.damage_id = PULL_ROW.to_owned();
             row.can_crit = false;
-            row.pull = nw_content::combat::PullRow {
-                hit_m: metres,
-                blocked_m: metres,
-                crit_m: metres,
-            };
+            row.impact = crate::combat::test_support::pulling(metres);
             source.attacks.push(row);
             let mut world = fight_at(MOB_X + PLAYER_GAP_M);
-            replace_combat(
-                &mut world,
-                committed().combat_settings(
-                    Arc::new(test_data_of(source)),
-                    Arc::from([]),
-                    crate::combat::tests::test_mob_ai(),
-                ),
+            world.combat = committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             );
             world
         };
@@ -13168,8 +7133,7 @@ mod tests {
             .mobs
             .spawn_personal(test_spawn(MOB_X), 1, false, Some(pace), None, NOW)
             .expect("rows");
-        let blocking = block_held();
-        world.attack_input(&connection(1), &[blocking], NOW);
+        hold_block(&mut world, 1, true);
         let swing = MobAttackIntent {
             mob,
             target: 1,
@@ -13297,635 +7261,6 @@ mod tests {
             Some(&ServerMessage::DeathRecap(DeathRecapMsg::of(1)))
         );
         assert!(matches!(messages[0], ServerMessage::OnDamage(_)));
-    }
-
-    #[test]
-    fn a_death_puts_the_drawn_weapon_away() {
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        let gear = |world: &mut SimWorld| {
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| player.gear.as_mut().map(|gear| gear.draw_to_attack(1)))
-        };
-        assert_eq!(gear(&mut world), Some(true), "drawn");
-        world.apply_hit(1, mob(), LETHAL, 0, NOW);
-        assert_eq!(drawn(&world), None, "put away at the death");
-    }
-
-    /// The frame time of the records of the hand tests ([`hand_record`]): 30 records a second.
-    const HAND_FRAME_S: f32 = 1.0 / 30.0;
-    /// The most records a hand test waits for an action of the player to end.
-    const HAND_SETTLE_RECORDS: u16 = 60;
-
-    /// The message of one record of counter `counter` of a `device` player that does `phase`
-    /// with `key` (the packet catalog inputs of [`nw_messages::client_keys`]), one frame of
-    /// [`HAND_FRAME_S`].
-    fn hand_record(
-        device: InputDevice,
-        key: ClientKey,
-        counter: u16,
-        phase: Key,
-    ) -> Vec<InputRecord> {
-        let mut records = held_message(device, (key, &[]), counter, &[phase]);
-        records[0].bit_5 = Some(HAND_FRAME_S);
-        records
-    }
-
-    /// Player 1 of `world` moves by the record of [`hand_record`] at the time of its counter
-    /// ([`INPUT_RECORD_MS`] each); the main-hand option drawn after it.
-    fn read_key(
-        world: &mut SimWorld,
-        (device, key): (InputDevice, ClientKey),
-        counter: u16,
-        phase: Key,
-    ) -> Option<u32> {
-        let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-        let _ = world.move_from_input(
-            &connection(1),
-            &hand_record(device, key, counter, phase),
-            at,
-        );
-        drawn(world)
-    }
-
-    /// Player 1 of `world` reads records with no key from counter `from` on, enough for the
-    /// actions of a key before to end; the next counter.
-    fn settle(world: &mut SimWorld, from: u16) -> u16 {
-        let idle = (InputDevice::Keys, ClientKey::Attack);
-        for counter in from..from + HAND_SETTLE_RECORDS {
-            read_key(world, idle, counter, Key::Hold);
-        }
-        from + HAND_SETTLE_RECORDS
-    }
-
-    /// A runner world ([`caster_at`]) whose player wears the sword in main-hand option 1 and
-    /// the life staff in option 2, every weapon sheathed.
-    fn sword_and_staff() -> SimWorld {
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        world.world.get_mut::<Player>(entity).expect("player").gear =
-            Some(gear::tests::gear_with_staff());
-        world
-    }
-
-    /// The second main-hand option slot.
-    const OPTION_2: u32 = slot::MAIN_HAND_OPTION_1 + 1;
-
-    /// A talk and a lore note put the drawn weapon away through the player's own
-    /// `CommittedInteraction` (its `IsRequestingInteraction` ids hold `OpenConversation` and
-    /// `OpenRead`; it sheathes the active main hand as it starts) in the request's record. Retail,
-    /// 721 ledgers ([`Gear::put_away`]): the own paperdoll put the weapon away after 246 of 247
-    /// talks and 115 of 116 lore notes.
-    #[test]
-    fn a_talk_and_a_lore_note_put_the_weapon_away_through_the_player_s_actions() {
-        const ACTION: &str = "CommittedInteraction";
-        for kind in [
-            nw_messages::client_input::TALK_KIND,
-            nw_messages::client_input::LORE_KIND,
-        ] {
-            let (mut world, entity, _) = drawn_sword();
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .interaction = Some(kind);
-            let idle = (InputDevice::Keys, ClientKey::Attack);
-            assert_eq!(
-                read_key(&mut world, idle, 1, Key::Hold),
-                None,
-                "kind {kind}"
-            );
-            let player = world.world.get::<Player>(entity).expect("player");
-            assert!(
-                world.cage_runner.runs(player.slayer.cage_state(), ACTION),
-                "kind {kind}"
-            );
-        }
-    }
-
-    /// A talk plays `CommittedInteraction`'s case `Idle` in the action's own state 23, not in
-    /// `Idle`'s own state 30, with keyboard and controller. Live 2026-12-08 (quest talk): the
-    /// client held state 23 with `Idle`'s sequence while the server sent 30, and each E press
-    /// of the talk was a take-over that replayed it (the talk line played again).
-    #[test]
-    fn a_talk_plays_its_idle_case_in_the_interaction_state() {
-        const ACTION: &str = "CommittedInteraction";
-        const CASE_FRAGMENT: &str = "Idle";
-        const INTERACTION_STATE: u8 = 23;
-        const TALK_RECORDS: u16 = 4;
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let (mut world, entity, _) = drawn_sword();
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .interaction = Some(nw_messages::client_input::TALK_KIND);
-            for counter in 1..=TALK_RECORDS {
-                read_key(&mut world, (device, ClientKey::Attack), counter, Key::Hold);
-                let player = world.world.get::<Player>(entity).expect("player");
-                assert!(
-                    world.cage_runner.runs(player.slayer.cage_state(), ACTION),
-                    "{device:?} record {counter}"
-                );
-                let base = player
-                    .slayer
-                    .cage_plays()
-                    .iter()
-                    .find(|play| play.layer == 0)
-                    .expect("base layer");
-                assert_eq!(
-                    (base.fragment.as_str(), base.state),
-                    (CASE_FRAGMENT, INTERACTION_STATE),
-                    "{device:?} record {counter}"
-                );
-            }
-        }
-    }
-
-    /// The weapon keys draw and swap through the player's own actions
-    /// (`Unsheathe_MainHand_<n>_UB`), in the key's record. Retail (1,221 ledgers, the first own
-    /// state that showed the new weapon, against the record of each press out of a hit
-    /// reaction): the key's own record for 967 of 1,274 first and 837 of 1,276 second weapon
-    /// keys (`EXP-The-Depths` at 161,764 ms, record 4604: the second weapon key, 0 records).
-    #[test]
-    fn the_weapon_keys_draw_and_swap_in_their_own_record() {
-        let mut world = sword_and_staff();
-        let key = |key| (InputDevice::Keys, key);
-        assert_eq!(
-            read_key(&mut world, key(ClientKey::Weapon1), 1, Key::Press),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "from all sheathed"
-        );
-        let next = settle(&mut world, 2);
-        assert_eq!(
-            read_key(&mut world, key(ClientKey::Weapon2), next, Key::Press),
-            Some(OPTION_2),
-            "the swap to the second"
-        );
-        let next = settle(&mut world, next + 1);
-        assert_eq!(
-            read_key(&mut world, key(ClientKey::Weapon1), next, Key::Press),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "back to the first"
-        );
-    }
-
-    /// A game pad's swap weapon key swaps through the player's own actions in the record of its
-    /// `quickslot-weaponSwap` (the key's release, [`nw_messages::client_keys::PAD_SWAP_WEAPON_KEYS`]).
-    /// Retail: the own state of that record showed the other weapon for 328 of 508 swaps out of
-    /// a hit reaction (`CK_offensive_war_2` at 56,668 ms, record 1433: 0 records).
-    #[test]
-    fn the_pad_swap_key_swaps_in_its_own_record() {
-        let mut world = sword_and_staff();
-        let swap = (InputDevice::Pad, ClientKey::SwapWeapon);
-        read_key(
-            &mut world,
-            (InputDevice::Keys, ClientKey::Weapon1),
-            1,
-            Key::Press,
-        );
-        let next = settle(&mut world, 2);
-        read_key(&mut world, swap, next, Key::Press);
-        assert_eq!(
-            read_key(&mut world, swap, next + 1, Key::Release),
-            Some(OPTION_2),
-            "the swap"
-        );
-        let next = settle(&mut world, next + 2);
-        read_key(&mut world, swap, next, Key::Press);
-        assert_eq!(
-            read_key(&mut world, swap, next + 1, Key::Release),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "and back"
-        );
-    }
-
-    /// `AbilityData.OnWeaponSwap` (5 rows): a weapon key that takes the other weapon in the hand
-    /// fires it once; a draw with every weapon sheathed does not.
-    #[test]
-    fn a_weapon_key_swap_fires_the_swap_passives_and_its_draw_does_not() {
-        let mut world = sword_and_staff();
-        holding(&mut world, &[stamina_passive("on_weapon_swap")]);
-        let entity = world.by_connection[&connection(1)];
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .stamina
-            .blocked_hit(STAMINA_SPENT);
-        let key = |key| (InputDevice::Keys, key);
-        let spent = player_stamina(&mut world, 1);
-        read_key(&mut world, key(ClientKey::Weapon1), 1, Key::Press);
-        assert!(
-            (player_stamina(&mut world, 1) - spent).abs() < 1e-3,
-            "a draw fires no swap passive"
-        );
-        let next = settle(&mut world, 2);
-        let before = player_stamina(&mut world, 1);
-        assert_eq!(
-            read_key(&mut world, key(ClientKey::Weapon2), next, Key::Press),
-            Some(OPTION_2)
-        );
-        #[allow(clippy::cast_precision_loss, reason = "ten points")]
-        let back = STAMINA_POINTS as f32;
-        let after = player_stamina(&mut world, 1);
-        assert!(
-            (after - before - back).abs() < 1e-3,
-            "{before} then {after}"
-        );
-    }
-
-    /// The record of counter `counter` of a `device` player that does `phase` with the block
-    /// key.
-    fn block_key(counter: u16, device: InputDevice, phase: Key) -> InputRecord {
-        held_message(device, (ClientKey::Block, &[]), counter, &[phase]).remove(0)
-    }
-
-    /// Live 2026-11-18: the other player saw no block when a keyboard player blocked with the
-    /// spear on his back; retail starts the weapon's block from a sheath
-    /// ([`SimWorld::attack_input`]).
-    #[test]
-    fn a_block_press_draws_the_selected_weapon_for_keys_and_pads() {
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut world = caster_at(
-                MOB_X + SWORD_REACH_M,
-                crate::combat::test_support::TEST_SWORD_STANCE,
-            );
-            world.attack_input(&connection(1), &[block_key(1, device, Key::Press)], NOW);
-            assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_1), "{device:?}");
-            assert!(
-                world.player_swings.is_empty(),
-                "{device:?}: a block, no swing"
-            );
-        }
-    }
-
-    #[test]
-    fn a_held_block_draws_nothing_after_the_weapon_is_put_away() {
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        world.attack_input(
-            &connection(1),
-            &[block_key(1, InputDevice::Keys, Key::Press)],
-            NOW,
-        );
-        assert_eq!(
-            drawn(&world),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "the press drew"
-        );
-        let put_away = world
-            .world
-            .get_mut::<Player>(entity)
-            .and_then(|mut player| player.gear.as_mut().map(|gear| gear.sheathe(NOW, 0)));
-        assert_eq!(put_away, Some(true));
-        world.tick_hands(NOW, SERVER_TIME);
-        assert_eq!(drawn(&world), None, "put away");
-        world.attack_input(
-            &connection(1),
-            &[block_key(2, InputDevice::Keys, Key::Held)],
-            NOW,
-        );
-        assert_eq!(drawn(&world), None, "the block was held: no new press");
-    }
-
-    /// Live 2026-12-16: with block bound apart from aim, the aim key drew a sheathed sword and
-    /// shield with no block action, and the next block played the wrong animation. A sword draws
-    /// by the block key alone; the aim key alone draws nothing.
-    #[test]
-    fn a_sword_draws_by_the_block_key_and_not_by_the_aim_key() {
-        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
-        let drawn_by = |let_go: u32, device: InputDevice| {
-            let mut world = caster_at(
-                MOB_X + SWORD_REACH_M,
-                crate::combat::test_support::TEST_SWORD_STANCE,
-            );
-            let key = without_input(block_key(1, device, Key::Press), let_go);
-            world.attack_input(&connection(1), &[key], NOW);
-            drawn(&world)
-        };
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            assert_eq!(
-                drawn_by(AIM_HELD_INPUT, device),
-                Some(slot::MAIN_HAND_OPTION_1),
-                "{device:?}: the block key drew"
-            );
-            assert_eq!(
-                drawn_by(BLOCK_HELD_INPUT, device),
-                None,
-                "{device:?}: the aim key alone drew"
-            );
-        }
-    }
-
-    #[test]
-    fn a_weapon_key_in_a_hit_reaction_draws_its_weapon() {
-        // Live 2026-11-26 00:22: a player pressed a weapon key in a hit reaction; the client
-        // changed its weapon, the server did not, and the ability keys used the wrong weapon.
-        // Retail (1,221 ledgers): the own state of the key's record showed the new weapon for 19
-        // of 20 first and 27 of 29 second weapon keys pressed in an own hit reaction. The
-        // server's reaction holds the attack keys, not the player's own actions.
-        const REACTION_MS: u64 = 800;
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        world
-            .world
-            .get_mut::<Vitals>(entity)
-            .expect("vitals")
-            .reaction = Some(crate::world::hit_reaction::PlayerReaction {
-            free_ms: NOW + REACTION_MS,
-        });
-        assert_eq!(
-            read_key(
-                &mut world,
-                (InputDevice::Keys, ClientKey::Weapon1),
-                1,
-                Key::Press
-            ),
-            Some(slot::MAIN_HAND_OPTION_1)
-        );
-    }
-
-    /// A sword fight with the sword drawn: the world, the player and the sword's put-away time.
-    fn drawn_sword() -> (SimWorld, Entity, u64) {
-        /// `Sheathe_UpperBody` `From_1H_Melee_Sword` of `player.adb`: `sheathe_weapon` at 0.4 s.
-        const SWORD_SHEATHE_MS: u64 = 400;
-        let mut world = caster_at(
-            MOB_X + SWORD_REACH_M,
-            crate::combat::test_support::TEST_SWORD_STANCE,
-        );
-        let entity = world.by_connection[&connection(1)];
-        let player = world.world.get_mut::<Player>(entity);
-        assert!(
-            player
-                .and_then(|mut player| player.gear.as_mut().map(|gear| gear.draw_to_attack(1)))
-                .expect("gear")
-        );
-        assert_eq!(sword().sheathe_ms, Some(SWORD_SHEATHE_MS));
-        (world, entity, SWORD_SHEATHE_MS)
-    }
-
-    /// The sheathe key puts the drawn weapon away through the player's own action
-    /// (`Sheathe_MainHand_1_UB`) in the record whose fragment time reaches its `sheathe_weapon`
-    /// marker, and with every weapon sheathed draws the selected one (`Unsheathe_MainHand_1_UB`)
-    /// in its own record. Retail, 707 ledgers: the life staff (marker 733 ms) went away 704 to
-    /// 784 ms after 53 of 141 presses, never before 674 ms but once; the spear (marker 900 ms)
-    /// at 1,031 ms and later (16 of 17) ([`Gear::sheathe`]).
-    #[test]
-    fn the_sheathe_key_puts_the_weapon_away_at_its_marker_and_draws_it_again() {
-        let (mut world, _, marker_ms) = drawn_sword();
-        let sheathe = (InputDevice::Keys, ClientKey::Sheathe);
-        let frame_ms = f64::from(HAND_FRAME_S) * 1_000.0;
-        assert_eq!(
-            read_key(&mut world, sheathe, 1, Key::Press),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "in the hand at the key"
-        );
-        let mut counter = 1;
-        while drawn(&world).is_some() {
-            counter += 1;
-            assert!(counter < HAND_SETTLE_RECORDS, "put away");
-            read_key(&mut world, sheathe, counter, Key::Hold);
-        }
-        let away_ms = f64::from(counter - 1) * frame_ms;
-        #[allow(clippy::cast_precision_loss, reason = "a marker of some hundred ms")]
-        let marker_ms = marker_ms as f64;
-        assert!(
-            away_ms >= marker_ms - frame_ms && away_ms <= marker_ms + 2.0 * frame_ms,
-            "away {away_ms} ms after the key, the marker at {marker_ms} ms"
-        );
-        let next = settle(&mut world, counter + 1);
-        assert_eq!(
-            read_key(&mut world, sheathe, next, Key::Press),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "the sheathe key draws the selected weapon"
-        );
-    }
-
-    #[test]
-    fn the_sheathe_key_starts_the_sheathe_state_in_its_own_record() {
-        // Client trace 2026-12-02: the client plays the sheathe in the record of its key; a
-        // server state of that record without it draws the weapon again on the client.
-        const SHEATHE_STATE: u64 = 44;
-        const BEFORE: u16 = 1;
-        const KEY: u16 = 2;
-        let (mut world, entity, marker_ms) = drawn_sword();
-        let _ = world.move_from_input(&connection(1), &message(BEFORE, &[Key::Hold]), NOW);
-        assert_eq!(
-            read_key(
-                &mut world,
-                (InputDevice::Keys, ClientKey::Sheathe),
-                KEY,
-                Key::Press
-            ),
-            Some(slot::MAIN_HAND_OPTION_1),
-            "the hand holds it until the marker ({marker_ms} ms)"
-        );
-        let at = NOW + u64::from(KEY) * u64::from(INPUT_RECORD_MS);
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let number =
-            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, KEY);
-        player.slayer.advance(number, at);
-        let slots = player.slayer.take_due().slots.expect("the sheathe");
-        assert_eq!(
-            (slots.second.state, slots.second.started),
-            (Some(SHEATHE_STATE), Some(number))
-        );
-    }
-
-    /// Client data: the actions that go prone put a drawn main-hand weapon that is no rifle
-    /// away with no sheathe of its own (`SheatheWeapon`) and set `AutoUnsheathe`; once the body
-    /// holds no `Prone` tag, `Unsheathe_MainHand_<n>_UB` draws it again
-    /// (`playeractions_sheathe.actionlist`, build 25810808), when the stand-up's transition
-    /// lets the upper body go (client trace 2026-12-03 01:11:01 UTC: ours kept the flail drawn,
-    /// so its standing sprint `2615` played on the crawling body).
-    /// The record `counter` of the prone key in `phase`, one frame long.
-    fn prone_record(counter: u16, phase: Key) -> Vec<InputRecord> {
-        const FRAME_S: f32 = 1.0 / 30.0;
-        let mut records = held_message(
-            InputDevice::Keys,
-            (ClientKey::Prone, &[]),
-            counter,
-            &[phase],
-        );
-        records[0].bit_5 = Some(FRAME_S);
-        records
-    }
-
-    /// Past the prone change's marker, after which the body takes the next toggle.
-    const PRONE_SETTLE_RECORDS: u16 = 60;
-
-    /// The time of the input record `counter`.
-    fn record_at(counter: u16) -> u64 {
-        NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
-    }
-
-    /// Retail: the align-to-terrain state goes to 2 with a prone body and back to 0 when it
-    /// stands up (`RS_offensive_war` own 725,226 ms `010102`, 32 ms after child 43 prone).
-    #[test]
-    fn prone_sends_align_to_terrain_2_and_standing_sends_0() {
-        let (mut world, entity, _) = drawn_sword();
-        let align_sent = |world: &mut SimWorld| {
-            let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            player.extra_members.clear();
-            SimWorld::step_prone(&mut player);
-            std::mem::take(&mut player.extra_members)
-        };
-        assert!(align_sent(&mut world).is_empty(), "standing: nothing");
-        let _ = world.move_from_input(&connection(1), &prone_record(1, Key::Press), record_at(1));
-        use nw_messages::player_components::{NAME_TAG_IDLE, NAME_TAG_PRONE, name_tag_member};
-        assert_eq!(
-            align_sent(&mut world),
-            [
-                nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_PRONE),
-                name_tag_member(NAME_TAG_PRONE)
-            ],
-            "retail: the name tag's hide level 2 in the same tick"
-        );
-        assert!(align_sent(&mut world).is_empty(), "a change only");
-        for counter in 2..PRONE_SETTLE_RECORDS {
-            let phase = if counter == 2 {
-                Key::Release
-            } else {
-                Key::Hold
-            };
-            let _ = world.move_from_input(
-                &connection(1),
-                &prone_record(counter, phase),
-                record_at(counter),
-            );
-        }
-        let _ = world.move_from_input(
-            &connection(1),
-            &prone_record(PRONE_SETTLE_RECORDS, Key::Press),
-            record_at(PRONE_SETTLE_RECORDS),
-        );
-        let stood = (PRONE_SETTLE_RECORDS + 1..PRONE_SETTLE_RECORDS * 2).any(|counter| {
-            let _ = world.move_from_input(
-                &connection(1),
-                &prone_record(counter, Key::Hold),
-                record_at(counter),
-            );
-            align_sent(&mut world)
-                == [
-                    nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_NONE),
-                    name_tag_member(NAME_TAG_IDLE),
-                ]
-        });
-        assert!(stood, "the stand-up sends 0 and the name tag 0");
-    }
-
-    #[test]
-    fn a_change_to_prone_puts_the_weapon_away_and_standing_up_draws_it_again() {
-        const SHEATHE_STATE: u64 = 44;
-        const SETTLE_RECORDS: u16 = PRONE_SETTLE_RECORDS;
-        /// The records the draw may take after the stand-up: within the stand-up's transition.
-        const DRAW_RECORDS: u16 = 30;
-        const DRAW_ACTION: &str = "Unsheathe_MainHand_1_UB";
-        let (mut world, entity, _) = drawn_sword();
-        let record = prone_record;
-        let at = record_at;
-        let posture = |world: &SimWorld| {
-            world
-                .world
-                .get::<Player>(entity)
-                .expect("player")
-                .tracked
-                .posture()
-        };
-        let _ = world.move_from_input(&connection(1), &record(1, Key::Press), at(1));
-        assert_eq!(posture(&world), nw_sim_core::Posture::Prone);
-        assert_eq!(drawn(&world), None, "put away at the change");
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player.slayer.advance(
-            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, 1),
-            at(1),
-        );
-        let sheathe = player
-            .slayer
-            .take_due()
-            .slots
-            .is_some_and(|slots| slots.second.state == Some(SHEATHE_STATE));
-        assert!(!sheathe, "no sheathe of its own");
-        for counter in 2..SETTLE_RECORDS {
-            let phase = if counter == 2 {
-                Key::Release
-            } else {
-                Key::Hold
-            };
-            let _ = world.move_from_input(&connection(1), &record(counter, phase), at(counter));
-        }
-        let _ = world.move_from_input(
-            &connection(1),
-            &record(SETTLE_RECORDS, Key::Press),
-            at(SETTLE_RECORDS),
-        );
-        assert_ne!(posture(&world), nw_sim_core::Posture::Prone);
-        assert_eq!(
-            drawn(&world),
-            None,
-            "the stand-up's transition holds the upper body"
-        );
-        let draws = |world: &SimWorld| {
-            let player = world.world.get::<Player>(entity).expect("player");
-            world
-                .cage_runner
-                .runs(player.slayer.cage_state(), DRAW_ACTION)
-        };
-        let drawn_again = (SETTLE_RECORDS + 1..=SETTLE_RECORDS + DRAW_RECORDS).any(|counter| {
-            let phase = if counter == SETTLE_RECORDS + 1 {
-                Key::Release
-            } else {
-                Key::Hold
-            };
-            let _ = world.move_from_input(&connection(1), &record(counter, phase), at(counter));
-            drawn(&world).is_some()
-        });
-        assert!(drawn_again, "drawn again after the stand-up");
-        assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_1));
-        assert!(draws(&world), "by the list's own draw");
-    }
-
-    #[test]
-    fn deep_water_puts_the_drawn_weapon_away_at_the_marker() {
-        /// Above the swim floor: wading, not swimming.
-        const WADE_M: f32 = 0.5;
-        let (mut world, entity, marker_ms) = drawn_sword();
-        let at = world
-            .world
-            .get::<Body>(entity)
-            .expect("body")
-            .motion
-            .position();
-        let swim = swim_floor(world.settings.ocean_level_m);
-        world.sheathe_in_deep_water(
-            entity,
-            Position {
-                z: swim + WADE_M,
-                ..at
-            },
-            NOW,
-        );
-        world.tick_hands(NOW + marker_ms, SERVER_TIME);
-        assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_1), "not deep");
-        let later = NOW + marker_ms;
-        world.sheathe_in_deep_water(entity, Position { z: swim, ..at }, later);
-        world.tick_hands(later + marker_ms, SERVER_TIME);
-        assert_eq!(drawn(&world), None, "put away while swimming");
     }
 
     /// A fight whose player died at `NOW`.
@@ -14203,13 +7538,11 @@ mod tests {
             row.backstab = true;
             source.attacks.push(row);
             let mut world = fight();
-            replace_combat(
-                &mut world,
-                committed().combat_settings(
-                    Arc::new(test_data_of(source)),
-                    Arc::from([]),
-                    crate::combat::tests::test_mob_ai(),
-                ),
+            world.combat = committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             );
             join(&mut world, PLAYER_2, MOB_X + 5.0);
             flag(&mut world, 1);
@@ -14437,84 +7770,6 @@ mod tests {
         assert_eq!(kills(&world, PLAYER_2), None, "no kill for the one killed");
     }
 
-    /// Two flagged players 3 m apart whose light row shakes by power level `power_level`
-    /// for a `HitStun` of `hit_stun` frames, with the great sword's reaction rows in every
-    /// stance ([`crate::world::hit_reaction::test_support::with_reactions`]).
-    fn pvp_fight(power_level: u32, hit_stun: u32) -> SimWorld {
-        let mut source = crate::combat::test_support::test_source();
-        for row in source
-            .attacks
-            .iter_mut()
-            .filter(|row| row.damage_id == LIGHT)
-        {
-            row.power_level = power_level;
-            row.hit_stun = hit_stun;
-        }
-        let mut world = fight();
-        replace_combat_data(
-            &mut world,
-            Arc::new(crate::world::hit_reaction::test_support::with_reactions(
-                test_data_of(source),
-            )),
-        );
-        join(&mut world, PVP_TARGET, MOB_X + 3.0);
-        flag(&mut world, 1);
-        flag(&mut world, PVP_TARGET);
-        world
-    }
-
-    /// The target of [`pvp_fight`].
-    const PVP_TARGET: u64 = 2;
-
-    /// The hit reaction that holds player `number`.
-    fn reaction_of_player(
-        world: &mut SimWorld,
-        number: u64,
-    ) -> Option<crate::world::hit_reaction::PlayerReaction> {
-        let entity = world.player_by_number(number).expect("player");
-        world.world.get::<Vitals>(entity).expect("vitals").reaction
-    }
-
-    #[test]
-    fn a_players_hit_shakes_a_player_by_its_rows_power_level_and_a_held_block_stops_it() {
-        const STAGGER_LEVEL: u32 = 2;
-        const STUN_FRAMES: u32 = 18;
-        let mut world = pvp_fight(STAGGER_LEVEL, STUN_FRAMES);
-        assert!(matches!(
-            world.attack(&connection(1), PVP_TARGET, LIGHT, NOW),
-            Ok(AttackOutcome::Hit { .. })
-        ));
-        assert!(
-            reaction_of_player(&mut world, PVP_TARGET).is_some(),
-            "a level 2 hit staggers the target"
-        );
-        assert!(
-            reaction_of_player(&mut world, 1).is_none(),
-            "not the attacker"
-        );
-        let mut calm = pvp_fight(0, 0);
-        assert!(matches!(
-            calm.attack(&connection(1), PVP_TARGET, LIGHT, NOW),
-            Ok(AttackOutcome::Hit { .. })
-        ));
-        assert!(
-            reaction_of_player(&mut calm, PVP_TARGET).is_none(),
-            "a level 0 hit does not"
-        );
-        let mut blocked = pvp_fight(STAGGER_LEVEL, STUN_FRAMES);
-        blocked.attack_input(&connection(PVP_TARGET), &[block_held()], NOW);
-        assert_eq!(
-            blocked.attack(&connection(1), PVP_TARGET, LIGHT, NOW),
-            Ok(AttackOutcome::Missed),
-            "the held block takes the whole hit"
-        );
-        assert_eq!(
-            health_of(&mut blocked, PVP_TARGET).current(),
-            TEST_PLAYER_HEALTH
-        );
-        assert!(reaction_of_player(&mut blocked, PVP_TARGET).is_none());
-    }
-
     #[test]
     fn a_refused_attack_sends_no_hit_message() {
         let mut world = fight();
@@ -14562,42 +7817,6 @@ mod tests {
         assert_eq!(
             world.attack(&connection(1), mob(), LIGHT, NOW),
             Err(AttackRefusal::Dead)
-        );
-    }
-
-    /// God mode stops the damage to its player only: the player's key swing still lands on the
-    /// mob, and the mob's hit on the player does nothing (live test, 2026-11-18: with god
-    /// mode on the player could not attack until a relog).
-    #[test]
-    fn a_player_in_god_mode_attacks_and_takes_no_hit() {
-        use crate::world::admin::GodMode;
-        let mut world = close_fight();
-        let entity = world.player_by_number(1).expect("player");
-        world.world.entity_mut(entity).insert(GodMode);
-        let tap = message(1, &[Key::Press, Key::Release]);
-        assert!(key_input(&mut world, &connection(1), &tap, NOW).is_empty());
-        let due = world
-            .player_swings
-            .first()
-            .expect("the light swing")
-            .due_ms();
-        let landed = world.player_swings_due(due);
-        assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-            "{landed:?}"
-        );
-        assert_eq!(
-            world.apply_hit(1, mob(), LETHAL, 0, due),
-            None,
-            "no hit on it"
-        );
-        assert!(
-            !world
-                .world
-                .get::<Vitals>(entity)
-                .expect("vitals")
-                .health
-                .is_dead()
         );
     }
 
@@ -15048,7 +8267,7 @@ mod tests {
                 row.coefficient = ROW_FACTOR;
             }
         }
-        replace_combat_data(&mut world, Arc::new(test_data_of(source)));
+        world.combat.data = Arc::new(test_data_of(source));
         let player = Ghost {
             entity: 9,
             position: Point {
@@ -15342,13 +8561,11 @@ mod tests {
         });
         source.heals.push((HEAL_EFFECT.to_owned(), 1.0, 0.0));
         let mut world = fight_at(MOB_X);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         if disabled {
             Arc::make_mut(&mut world.content)
@@ -15424,177 +8641,5 @@ mod tests {
                 .any(|message| matches!(message, ServerMessage::OnHealed(_))),
             "no heal number"
         );
-    }
-
-    /// The counters of the magic key tests ([`magic_key_casts`]): one record each, of
-    /// [`HAND_FRAME_S`].
-    const MAGIC_FIRST_PRESS: u16 = 41;
-    /// The release of the tap: the light starts.
-    const MAGIC_TAP_RELEASE: u16 = 43;
-    /// The second press, late in the light, as the ice gauntlet's press of record 8201 (VM
-    /// 2026-12-10): the key is held on to the heavy.
-    const MAGIC_LATE_PRESS: u16 = 70;
-    /// The release of the held key, 12 records into the heavy (which the runner starts at
-    /// record 89), as the release of record 8238 was 12 records after record 8226.
-    const MAGIC_HELD_RELEASE: u16 = 101;
-    /// The last record read: every action of the keys ended.
-    const MAGIC_LAST_RECORD: u16 = 200;
-    /// The player weapons of a magic stance ([`KeyFire::casts_only`]): the fire staff, the life
-    /// staff, the ice gauntlet and the void gauntlet.
-    const MAGIC_WEAPONS: usize = 4;
-
-    /// Names, each with the counter of its record.
-    type CountedNames = Vec<(u16, String)>;
-
-    /// The basic attacks the server casts for player 1 of a runner world ([`caster_with`],
-    /// with the retail player sequence table) that holds the player weapon of the stance
-    /// `tags`, drawn, and whose `device` presses the attack key as `phase` says for each
-    /// counter up to [`MAGIC_LAST_RECORD`]: the damage row of each attack the key path
-    /// starts and of each spell with a damage row that the runner casts, with its counter;
-    /// and the counter of each fragment the runner starts on the upper body.
-    fn magic_key_casts(
-        tags: &str,
-        device: InputDevice,
-        phase: impl Fn(u16) -> Key,
-    ) -> (CountedNames, CountedNames) {
-        /// The runner's upper body layer.
-        const UPPER_LAYER: u8 = 1;
-        let mut world = caster_with(
-            MOB_X + SWORD_REACH_M,
-            tags,
-            crate::combat::test_support::test_player_sequences(),
-        );
-        let entity = world.by_connection[&connection(1)];
-        if let Some(gear) = world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .gear
-            .as_mut()
-        {
-            gear.draw_to_attack(unix_ns(SERVER_TIME));
-        }
-        let mut casts = Vec::new();
-        let mut started: CountedNames = Vec::new();
-        for counter in 1..=MAGIC_LAST_RECORD {
-            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
-            let swings = world.player_swings.len();
-            let input = nw_messages::ClientInputMsg {
-                records: hand_record(device, ClientKey::Attack, counter, phase(counter)),
-                ..Default::default()
-            };
-            let _ = world.client_input(&connection(1), &input, at);
-            casts.extend(
-                world.player_swings[swings..]
-                    .iter()
-                    .map(|swing| (counter, swing.attack.damage_row.clone())),
-            );
-            {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                casts.extend(
-                    player
-                        .abilities
-                        .take_events()
-                        .into_iter()
-                        .filter_map(|event| match event {
-                            super::super::abilities::AbilityEvent::Cast { spell, .. } => {
-                                Some((counter, spell.damage_row?))
-                            }
-                            _ => None,
-                        }),
-                );
-                let upper = player
-                    .slayer
-                    .cage_plays()
-                    .iter()
-                    .find(|play| play.layer == UPPER_LAYER)
-                    .map(|play| play.fragment.clone())
-                    .filter(|fragment| !fragment.is_empty());
-                if let Some(fragment) = upper
-                    && started.last().is_none_or(|(_, last)| *last != fragment)
-                {
-                    started.push((counter, fragment));
-                }
-            }
-            tick(&mut world, at);
-        }
-        (casts, started)
-    }
-
-    /// The ice gauntlet's key: a tap, then a press late in the light that is held on to the
-    /// heavy and let go in it (Observed, VM 2026-12-10, `ice-digest`: the release of record
-    /// 8199, the press of record 8201, the runner and the client played
-    /// `Ability_IceMagic_Heavy` from record 8226, the release at 8238). The server casts the
-    /// light once and then the heavy in the record the runner starts it, never a second light.
-    /// Before, the keys made a light at the release and the server cast `IceMagic_Primary`
-    /// (12:48:50.298).
-    #[test]
-    fn a_held_ice_gauntlet_key_casts_the_heavy_the_runner_plays() {
-        let ice = crate::combat::test_support::ICE_GAUNTLET;
-        let tags = ice.tags.join(",");
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let (casts, started) = magic_key_casts(&tags, device, |counter| match counter {
-                MAGIC_FIRST_PRESS | MAGIC_LATE_PRESS => Key::Press,
-                MAGIC_TAP_RELEASE | MAGIC_HELD_RELEASE => Key::Release,
-                counter if counter > MAGIC_LATE_PRESS && counter < MAGIC_HELD_RELEASE => Key::Held,
-                _ => Key::Hold,
-            });
-            let data = crate::combat::test_support::test_data();
-            let stance = data
-                .stance(ice.stance())
-                .expect("the ice gauntlet's stance");
-            // The heavy on screen is the stance's charged attack (`Ability_IceMagic_Heavy`).
-            let [light, heavy] = [AttackKind::Light, AttackKind::Charged]
-                .map(|kind| stance.attack(kind).expect("a basic attack").clone());
-            let start_of = |fragment: &str| {
-                started
-                    .iter()
-                    .find(|(_, played)| played.eq_ignore_ascii_case(fragment))
-                    .map(|(counter, _)| *counter)
-                    .unwrap_or_else(|| panic!("{device:?}: the runner plays {fragment}"))
-            };
-            assert_eq!(
-                casts,
-                [
-                    (start_of(&light.fragment), light.damage_row.clone()),
-                    (start_of(&heavy.fragment), heavy.damage_row.clone()),
-                ],
-                "{device:?}: the runner played {started:?}"
-            );
-        }
-    }
-
-    /// A tap of the attack key of each magic weapon ([`KeyFire::casts_only`]) casts its light
-    /// once, with keyboard and controller: the gauntlets' shot that the runner fires, the
-    /// staffs' spell that the runner casts.
-    #[test]
-    fn a_tapped_magic_weapon_key_casts_its_light_once() {
-        let data = crate::combat::test_support::test_data();
-        let magic: Vec<_> = crate::combat::test_support::WEAPONS
-            .into_iter()
-            .filter(|weapon| {
-                data.stance(weapon.stance())
-                    .is_some_and(KeyFire::casts_only)
-            })
-            .collect();
-        assert_eq!(magic.len(), MAGIC_WEAPONS);
-        for weapon in magic {
-            let tags = weapon.tags.join(",");
-            let light = data
-                .stance(weapon.stance())
-                .and_then(|stance| stance.attack(AttackKind::Light))
-                .expect("a light")
-                .damage_row
-                .clone();
-            for device in [InputDevice::Keys, InputDevice::Pad] {
-                let (casts, _) = magic_key_casts(&tags, device, |counter| match counter {
-                    MAGIC_FIRST_PRESS => Key::Press,
-                    MAGIC_TAP_RELEASE => Key::Release,
-                    _ => Key::Hold,
-                });
-                let rows: Vec<&str> = casts.iter().map(|(_, row)| row.as_str()).collect();
-                assert_eq!(rows, [light.as_str()], "{tags} {device:?}");
-            }
-        }
     }
 }

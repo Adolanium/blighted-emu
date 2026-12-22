@@ -174,6 +174,10 @@ Dedicated server
 
 This is the plan from the research. Section 5 lists the parts that this repository builds.
 
+Status in this repository: players do not use this plan as written. The launcher starts a patched
+client copy ([client-patch.md](client-patch.md)), and `config/client-build.toml` names the client
+build.
+
 ## 9. Blockers and open questions
 
 Ranked by impact on the project:
@@ -181,7 +185,7 @@ Ranked by impact on the project:
 1. REP certificate trust (`unknown_ca`). The stock client cannot connect to a private game server. This needs a project decision and a legal review. [02, 04] This repository now uses a patched client copy (section 2.2).
 2. The EAC backend after shutdown. Can the client log in or open REP with no live EAC? **Unknown.** Test before 2027-01-31. [02]
 3. The protocol message schemas. They change between builds, so pin one build. In-world captures are needed, and the traffic is encrypted. [02]
-4. `@assets@/ClientOverride.json`. The client looks for this file. Can it override endpoints? The format is **Unknown**. [02]
+4. `@assets@/ClientOverride.json`. The client looks for this file. Can it override endpoints? The format is **Unknown**. [02] Status in this repository: the retail client reads no loose file there ([re/2026-08-31-client-endpoint-configuration.md](re/2026-08-31-client-endpoint-configuration.md)).
 5. Steam ticket verification. It needs a publisher key that we do not have, so the server must accept tickets without verification. [02]
 6. Server-only logic (formulas, AI runtime, navmesh). This must be rebuilt and checked against live behavior. [03]
 7. Legal position. [03, 04]

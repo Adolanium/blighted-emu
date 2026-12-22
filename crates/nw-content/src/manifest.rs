@@ -414,7 +414,7 @@ fn build_readme(build: &str) -> String {
         );
         for file in FILES.iter().filter(|file| file.topic == topic) {
             let capture_made = if file.source == Source::Pack {
-                " (capture-made: the realm data pack)"
+                " (made from recorded retail play, not from the install)"
             } else {
                 ""
             };

@@ -20,7 +20,7 @@ The pages read the files that `just content` (or `just bundle`, `just world`, `j
 that `just map-tiles` writes into `<content folder>/map/`, and the item icons that
 `just item-icons` writes into `<content folder>/item-icons/`. The content folder is
 `NW_CONTENT_DIR`, default `local-data/content` (README, "Where the content folder lives"). Live,
-Live, GM and the gives of Gear need the game servers running (`[live]` in the configuration).
+GM and the gives of Gear need the game servers running (`[live]` in the configuration).
 
 ## The pages
 

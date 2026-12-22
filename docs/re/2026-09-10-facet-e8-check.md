@@ -153,6 +153,10 @@ players. It sits after `characterName`, so it is likely `homeWorldId`.
 
 ## 5. What this server sends now
 
+**Later finding.** The fix is in. The server now writes `characterId` as dashed UUID text (flag
+`0x05`) in 3935 (`crates/nw-messages/src/player_components.rs`) and in 1628
+(`crates/nw-messages/src/self_ident.rs`). This section describes the server before the fix.
+
 **Observed.** `bins/sim/src/world/members.rs:114` sets
 `character_id = raw_id_of_entity(entity)`.
 `crates/nw-messages/src/player_components.rs` writes it with

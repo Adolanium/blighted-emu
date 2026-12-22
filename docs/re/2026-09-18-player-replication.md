@@ -1,5 +1,8 @@
 # Player replication: what other players see
 
+This note is a record of 2026-09-18. What it says about our server (what the server sends and
+which source files do it) is of that day.
+
 Date: 2026-09-18. Build: Steam `25810808`. Labels: **Observed**, **Inferred**, **Unknown**.
 
 Sources: retail ledgers `duel_capture`, `3v3_arena_group`, `arvaysa_ES_attacker_war_45vs45`,
@@ -82,6 +85,11 @@ read). Without the table the sim sends no attack, dodge or crouch state: a wrong
 would play another action's animation. Ways to learn it: the client's slayer script tables at
 run time (a probe started with the game, not attached to it), or a capture of each weapon's
 light, heavy and charged attacks and a dodge with the weapon named.
+
+**Later finding.** The player states and sequences come from the player's Slayer script, which is
+compiled code in the client (research repository,
+`notes/findings/2026-12-20-player-slayer-script.md`). CAGE runs mobs and NPCs in the client, not
+players.
 
 ### 2.2 The client names the actions it starts (third pass)
 

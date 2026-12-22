@@ -45,7 +45,7 @@
 
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
-use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds, TurnRates};
+use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds, TurnRates};
 use nw_content::status_effects::{JumpKind, JumpModifier};
 use nw_formats::mannequin_motion::Traversal;
 
@@ -759,11 +759,11 @@ impl CapsuleShape {
     pub const ALL: [Self; 4] = [Self::Default, Self::Crouch, Self::Prone, Self::Mount];
 
     /// Half the shape's middle line, m: the standing shape's half of [`PLAYER_CAPSULE_LINE_M`],
-    /// the others' from the resize params. Inferred: a resize param's half height is half the
-    /// middle line, as the standing shape's `m_height` is its middle line (half a whole capsule
-    /// could not be 0.17 m with the 0.41 m radius). The radius stays [`PLAYER_RADIUS_M`]
-    /// (Inferred: the resize params hold no radius).
-    const fn half_line_m(self) -> f32 {
+    /// the others' from the resize params. Observed: the client's resize (`FUN_1448a2c60`, the
+    /// script context's entry `0xaf0`) gives the controller the standing shape's `m_height`
+    /// times 0.5 and a resize param's half height in the same argument, with the standing
+    /// shape's `m_radius` for every shape: the resize params hold no radius.
+    pub(crate) const fn half_line_m(self) -> f32 {
         match self {
             Self::Default => PLAYER_CAPSULE_LINE_M / 2.0,
             Self::Crouch => CROUCH_CAPSULE_HALF_LINE_M,
@@ -826,6 +826,8 @@ impl Pace {
 pub struct MountPace {
     /// The run, m/s.
     pub run_mps: f32,
+    /// The slowest speed the keys ask for, m/s.
+    pub min_mps: f32,
     /// With the walk key, m/s.
     pub walk_mps: f32,
     /// With the walk key and the slow walk setting (6271), m/s.
@@ -909,6 +911,12 @@ pub struct MountPaces {
     pub dash_speed_scale: f32,
     /// `DashAccelScaler`: the dash's share of the acceleration.
     pub dash_acceleration_scale: f32,
+    /// `GravityMod`.
+    pub gravity: f32,
+    /// Up a slope.
+    pub uphill: MountSlope,
+    /// Down a slope.
+    pub downhill: MountSlope,
 }
 
 impl MountPace {
@@ -920,6 +928,7 @@ impl MountPace {
     pub const fn of(speeds: SurfaceSpeeds) -> Self {
         Self {
             run_mps: speeds.max_speed as f32,
+            min_mps: speeds.min_speed as f32,
             walk_mps: speeds.walk_speed as f32,
             slow_walk_mps: speeds.slow_walk_speed as f32,
             acceleration_mps2: speeds.acceleration as f32,
@@ -943,6 +952,7 @@ impl MountPace {
         };
         Self {
             run_mps: blend(self.run_mps, to.run_mps),
+            min_mps: blend(self.min_mps, to.min_mps),
             walk_mps: blend(self.walk_mps, to.walk_mps),
             slow_walk_mps: blend(self.slow_walk_mps, to.slow_walk_mps),
             acceleration_mps2: blend(self.acceleration_mps2, to.acceleration_mps2),
@@ -1018,8 +1028,26 @@ impl MountPaces {
             deep_water: MountPace::of(movement.on(MountSurface::InDeepWater)),
             dash_speed_scale: movement.dash_speed_scale as f32,
             dash_acceleration_scale: movement.dash_acceleration_scale as f32,
+            gravity: movement.gravity as f32,
+            uphill: movement.uphill,
+            downhill: movement.downhill,
         }
     }
+}
+
+/// What a mount does under its rider now, for the player's script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MountNow {
+    /// The mount's speeds.
+    pub paces: MountPaces,
+    /// Its speeds on the surface under it, eased from the one it left.
+    pub pace: MountPace,
+    /// The surface under it.
+    pub surface: MountSurface,
+    /// It dashes.
+    pub dashing: bool,
+    /// The walk key gives the slow walk.
+    pub slow_walk: bool,
 }
 
 /// A body on a mount: the mount's speeds, the surface under it, and the rider's dash and slow
@@ -1580,7 +1608,7 @@ pub fn swim_floor_at(
 }
 
 /// Wraps an angle in radians into `(-PI, PI]`.
-fn wrap_angle(mut angle: f32) -> f32 {
+pub(crate) fn wrap_angle(mut angle: f32) -> f32 {
     while angle > std::f32::consts::PI {
         angle -= std::f32::consts::TAU;
     }
@@ -1647,6 +1675,28 @@ impl Sprint180Root {
     }
 }
 
+/// The step of a body in one record as the player's script asks for it
+/// ([`crate::slayer_script::motion::ScriptMotion::body_step`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptedStep {
+    /// The move on the ground plane, m.
+    pub move_m: [f32; 2],
+    /// The body's yaw, rad, counter-clockwise seen from above.
+    pub yaw: f32,
+}
+
+/// What moves a body in one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drive {
+    /// Its keys.
+    Keys,
+    /// The animation of an attack, an ability or a hit reaction: the move on the ground plane,
+    /// m.
+    Attack([f32; 2]),
+    /// The player's script.
+    Script(ScriptedStep),
+}
+
 /// The unit vector in the ground plane of camera yaw `yaw`: forward and right.
 pub fn yaw_axes(yaw: f32) -> ([f32; 2], [f32; 2]) {
     let (sin, cos) = yaw.sin_cos();
@@ -1668,8 +1718,7 @@ const CAMERA_DIR_ON_ENTER_MIN_STEP_RAD: f32 = 0.01;
 const FULL_TURN_SHARE: f32 = 1.0;
 
 /// How the body turns while a running action's facing activity holds
-/// (`InputRelativeFacing`, `CameraRelativeFacing`): its entry as the player's script runner
-/// picks it (`nw_sim_core::cage_runner::CageRunner::body_motion`).
+/// (`InputRelativeFacing`, `CameraRelativeFacing`): its entry that holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyFacing {
     /// `TurnRate`: with [`Self::exponential`] the share of the angle left that 1/30 s turns,
@@ -1747,7 +1796,7 @@ pub struct DrivenStep {
     pub back: bool,
     /// The clip's root alone moves the body: the entry keeps no velocity (`InheritVelocity` and
     /// `InheritXyVelocityOnly` off: its enter clears the kept velocity, `FUN_144843d30`) and no
-    /// key motion activity of the action holds ([`crate::cage_runner::CageRunner::body_motion`]).
+    /// key motion activity of the action holds.
     pub root_only: bool,
     /// When the fragment whose root this is started, runner clock µs: which fragment it is.
     pub fragment_start_us: u64,
@@ -1755,14 +1804,13 @@ pub struct DrivenStep {
     /// (`InheritVelocity` or `InheritXyVelocityOnly` on): the body moves by the root plus it.
     pub kept: Option<KeptVelocity>,
     /// How the clip turns the body in this record; `None` where the server does not turn the
-    /// body by the clip (every action but the runner's turning clips,
-    /// [`crate::cage_runner::TURNING_CLIP_FRAGMENTS`]).
+    /// body by the clip (every action but the turning clips).
     pub turn: Option<ClipTurn>,
 }
 
 /// How a clip turns the body in one record ([`DrivenStep::turn`]), rad, counter-clockwise seen
 /// from above: its root's yaw from the fragment's start at the record's start, and the yaw it
-/// turns in the record (the content table's root yaws, [`nw_content::player_cage::FragmentRoot`]).
+/// turns in the record.
 /// Inferred: the client turns the body by the root's yaw times the entry's `RotationMultiplier`
 /// (1 in `Sprint_180_Turn`), as it moves it by the root's place times its `MotionMultiplier`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1819,7 +1867,7 @@ pub struct ActionMotion {
     /// that speed, rising and falling at its brake (the row's `Accel` and `Decel` are equal).
     pub hip_fire_keys: Option<AbilityKeys>,
     /// How the clip of another layer than the full body's turns the body in the record, with no
-    /// step ([`crate::cage_runner::CageRunner::body_motion`]): the inventory's
+    /// step: the inventory's
     /// `Inventory_UpperBody_Turn` turns it round to face the inventory camera and its
     /// `Inventory_UpperBody_Exit` turns it back.
     pub layer_turn: Option<ClipTurn>,
@@ -2664,6 +2712,17 @@ impl Character {
         self.mount = None;
     }
 
+    /// The mount under it.
+    pub fn mount_now(&self) -> Option<MountNow> {
+        self.mount.map(|mounted| MountNow {
+            paces: mounted.paces,
+            pace: mounted.pace,
+            surface: mounted.surface,
+            dashing: mounted.dashing,
+            slow_walk: mounted.slow_walk,
+        })
+    }
+
     /// Whether it rides a mount.
     pub const fn is_mounted(&self) -> bool {
         self.mount.is_some()
@@ -2754,6 +2813,14 @@ impl Character {
     /// Whether it stands on a floor: not in a jump and not falling.
     pub const fn is_grounded(&self) -> bool {
         matches!(self.vertical, Vertical::Grounded)
+    }
+
+    /// Its velocity up, m/s: 0 on a floor and before a jump lifts.
+    pub const fn rise_mps(&self) -> f32 {
+        match self.vertical {
+            Vertical::Grounded | Vertical::WindUp { .. } => 0.0,
+            Vertical::Jumping(rise) | Vertical::Falling(rise) => rise,
+        }
     }
 
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
@@ -2987,7 +3054,7 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
-        self.advance(input, None, ground, sea_level_m)
+        self.advance(input, Drive::Keys, ground, sea_level_m)
     }
 
     /// An attack's, ability's or hit reaction's motion starts: the fragment the body plays in
@@ -3014,17 +3081,29 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
-        self.advance(input, Some(driven), ground, sea_level_m)
+        self.advance(input, Drive::Attack(driven), ground, sea_level_m)
     }
 
-    /// One input record: by the keys, or by `driven` when an action's animation drives it. The
-    /// body stands where its capsule's round bottom rests on the floors of `ground`
+    /// Moves it by one input record of a player whose script ran it: by the script's `step`,
+    /// over the walls and floors of `ground` as a key step goes. A jump press of `input` starts
+    /// a jump; the script started it. Gives its motion.
+    pub fn step_scripted(
+        &mut self,
+        input: CharacterInput,
+        step: ScriptedStep,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) -> [f32; 2] {
+        self.advance(input, Drive::Script(step), ground, sea_level_m)
+    }
+
+    /// One input record, moved by `drive`. The body stands where its capsule's round bottom rests on the floors of `ground`
     /// ([`RoundBottom`]): on a rim at most a plain step ([`STEP_UP_M`]) over the floor under its
     /// centre and no higher than its bottom sphere's centre; a higher rim is an obstacle's side.
     fn advance(
         &mut self,
         input: CharacterInput,
-        driven: Option<[f32; 2]>,
+        drive: Drive,
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
@@ -3035,7 +3114,15 @@ impl Character {
         } else {
             intent
         };
-        self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s);
+        let (driven, scripted) = match drive {
+            Drive::Keys => (None, None),
+            Drive::Attack(motion) => (Some(motion), None),
+            Drive::Script(step) => (None, Some(step)),
+        };
+        match scripted {
+            Some(step) => self.body_yaw = Some(step.yaw),
+            None => self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s),
+        }
         if let Some((traversal, clip)) = self.traversal_start.take() {
             self.start_traversal(traversal, clip, intent, ground);
         }
@@ -3089,7 +3176,7 @@ impl Character {
             && self.is_grounded()
             && !self.swimming
             && !wading;
-        if driven.is_none() && dodge_pressed && self.dodge.is_none() && can_dodge {
+        if matches!(drive, Drive::Keys) && dodge_pressed && self.dodge.is_none() && can_dodge {
             self.dodge = Some(Dodge {
                 is_back: false,
                 moved: false,
@@ -3098,7 +3185,10 @@ impl Character {
         // The runner's dodge action moves the dodge: where it gives no clip motion the dodge is
         // over (its `CanTransition` with a move key, or its fragment's end) or the runner did
         // not start it.
-        let dodge_step = self.action_motion.and_then(|motion| motion.driven);
+        let dodge_step = self
+            .action_motion
+            .filter(|_| scripted.is_none())
+            .and_then(|motion| motion.driven);
         if let Some(dodge) = self.dodge
             && dodge_step.is_none()
         {
@@ -3137,6 +3227,7 @@ impl Character {
         let key_hold = self
             .action_motion
             .and_then(|motion| motion.key_hold_brake_mps2)
+            .filter(|_| scripted.is_none())
             .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
         // A clip-driven step that is not root-only moves the body by its clip
         // ([`Character::kept_way`]): on a mount an action that keeps velocity, where no attack,
@@ -3156,10 +3247,11 @@ impl Character {
             holds && driven.is_none()
         });
         let by_keys = matches!(
-            (driven, self.dodge, root_step, clip_step, key_hold),
-            (None, None, None, None, None)
+            (drive, self.dodge, root_step, clip_step, key_hold),
+            (Drive::Keys, None, None, None, None)
         );
-        let distance = match (driven, self.dodge.zip(dodge_step), root_step.or(clip_step)) {
+        let moved = driven.or(scripted.map(|step| step.move_m));
+        let distance = match (moved, self.dodge.zip(dodge_step), root_step.or(clip_step)) {
             (Some(motion), _, _) => self.driven_step(motion, dt_s),
             (None, Some((dodge, step)), _) => self.dodge_step(dodge, step, dt_s),
             (None, None, Some(step)) => {
@@ -3181,7 +3273,7 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            if driven.is_some() || root_step.is_some() || clip_step.is_some() {
+            if moved.is_some() || root_step.is_some() || clip_step.is_some() {
                 self.just_dodged = false;
                 self.dodge_braking = false;
             }
@@ -4759,6 +4851,46 @@ mod tests {
         }
     }
 
+    /// The script's step moves and turns the body, whatever the keys and the look ask, and a
+    /// jump that the script started keeps the step's way.
+    #[test]
+    fn a_script_s_step_moves_and_turns_the_body() {
+        const STEP: ScriptedStep = ScriptedStep {
+            move_m: [0.1, 0.0],
+            yaw: 1.0,
+        };
+        let mut character = Character::new(origin());
+        let went = character.step_scripted(input(1, -1), STEP, &Flat, SEA);
+        assert!(
+            (went[0] - 0.1).abs() < 1e-5 && went[1].abs() < 1e-5,
+            "{went:?}"
+        );
+        assert_eq!(character.body_yaw(), Some(STEP.yaw));
+        assert!((character.velocity()[0] - 0.1 / DT).abs() < 1e-3);
+
+        let mut press = input(0, 0);
+        press.intent.jump = true;
+        character.step_scripted(press, STEP, &Flat, SEA);
+        assert!(character.is_jumping());
+    }
+
+    /// A dodge key starts no dodge of the body's own: the script's clip rolls it.
+    #[test]
+    fn a_dodge_key_leaves_a_scripted_body_to_its_script() {
+        let mut character = Character::new(origin());
+        let mut press = input(1, 0);
+        press.intent.dodge = true;
+        let still = ScriptedStep {
+            move_m: [0.0; 2],
+            yaw: 0.0,
+        };
+        assert_eq!(
+            character.step_scripted(press, still, &Flat, SEA),
+            [0.0, 0.0]
+        );
+        assert!(!character.is_dodging());
+    }
+
     /// Flat ground at 0 m whose round bottom's rest, for the player's capsule and a plain
     /// step's rise, stands [`RoundRest::LIFT_M`] higher.
     struct RoundRest;
@@ -5726,7 +5858,7 @@ mod tests {
         const TURN_CLIP_YAW_DEG: [f32; 12] = [
             0.0, 0.0, 0.0, 0.0, 0.0, -45.0, -90.0, -135.0, -180.0, -180.0, -180.0, -180.0,
         ];
-        /// `Sprint_180_Turn`'s kept velocity (`player-cage.json`, default case): up to 6 m/s,
+        /// `Sprint_180_Turn`'s kept velocity (the action list's default case): up to 6 m/s,
         /// braked at 10 m/s² right and forward; on foot it adds nothing.
         const KEPT: KeptVelocity = KeptVelocity {
             max_mps: 6.0,
@@ -8594,6 +8726,7 @@ mod tests {
     fn riding_paces() -> MountPaces {
         let pace = |run_mps, walk_mps| MountPace {
             run_mps,
+            min_mps: 0.0,
             walk_mps,
             slow_walk_mps: 2.0,
             acceleration_mps2: 13.5,
@@ -8618,6 +8751,7 @@ mod tests {
             deep_water: pace(4.8, 2.5),
             dash_speed_scale: 1.12,
             dash_acceleration_scale: 1.15,
+            ..MountPaces::default()
         }
     }
 

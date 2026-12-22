@@ -602,6 +602,14 @@ pub(super) struct CampBuild {
 }
 
 impl CampBuild {
+    /// The `playerBuilderState` of its owner: building while the owner commits resources.
+    pub(super) const fn builder_state(&self) -> u8 {
+        match self.stage {
+            BuildStage::Committing { .. } => BUILDER_BUILDING,
+            _ => BUILDER_IDLE,
+        }
+    }
+
     /// The build of a camp of `costs` placed at `now_ms`, whose group holds its list at
     /// `list_version`.
     fn placed(costs: &[(String, u32)], list_version: u64, now_ms: u64) -> Self {
@@ -1405,6 +1413,21 @@ pub(super) mod tests {
         assert_eq!(bodies[0], RETAIL_FIRST_COMMIT);
         assert_eq!(bodies[1], RETAIL_SECOND_COMMIT);
         assert_eq!(bodies[5], RETAIL_FLINT_COMMIT);
+    }
+
+    /// The owner builds only while the resources go in.
+    #[test]
+    fn the_builder_state_is_building_while_the_owner_commits() {
+        const INTERACTION: u64 = 4;
+        let mut build = CampBuild::placed(&costs(), RETAIL_VERSION_BEFORE, 0);
+        assert_eq!(build.builder_state(), BUILDER_IDLE);
+        build.stage = BuildStage::Committing {
+            interaction: INTERACTION,
+            commit_ms: 0,
+        };
+        assert_eq!(build.builder_state(), BUILDER_BUILDING);
+        build.stage = BuildStage::Completing { complete_ms: 0 };
+        assert_eq!(build.builder_state(), BUILDER_IDLE);
     }
 
     #[test]

@@ -182,7 +182,7 @@ pub enum InputPart {
     Move,
     /// The search for the character bodies near the moving player (a part of [`Self::Move`]).
     Bodies,
-    /// The action lists of each record ([`crate::world`]'s `cage::step`, a part of
+    /// The script of each record ([`crate::world`]'s `script_step`, a part of
     /// [`Self::Move`]).
     MoveActions,
     /// The body physics of each record (a part of [`Self::Move`]).

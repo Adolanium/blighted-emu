@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A player's Slayer script as the server runs it: [`RunnerTemplate`] holds the script template
+//! that the client's code built once, [`PlayerRunner`] is one player's own copy, and
+//! [`PlayerRunner::step`] runs one input record on it. The record and the server's values of the
+//! player go in ([`RunnerFacts`]); what the layers play and what the script asked of the server
+//! come out ([`RunnerStep`]).
+
+use std::sync::Arc;
+
+use nw_content::gameplay_config::KeyStack;
+use nw_content::player_script::PlayerScript;
+use nw_messages::InputRecord;
+use nw_messages::client_input::ClientInputMsg;
+
+use super::MachineError;
+use super::abilities;
+use super::animations::clip_step;
+use super::buses::PlayerBuses;
+use super::components::{
+    ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace, set_cooldowns,
+    set_gathering_type, set_hit, set_state, set_tables,
+};
+use super::layers::{Layer, layers, update};
+use super::machine::Machine;
+use super::motion::{self, ClipStep, ScriptMotion, take_motion};
+use super::player::{
+    CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
+    PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
+    set_builder, set_gear, set_input, tag,
+};
+use super::spells::set_spell_place;
+use super::steps::{StepEvent, take_steps};
+use super::template::{build_template, make_sequence_times};
+use crate::character::CapsuleShape;
+
+/// The number of an input's newest record.
+const NEWEST_RECORD: usize = 0;
+
+/// The script template of every player, with what all players share.
+#[derive(Clone)]
+pub struct RunnerTemplate {
+    machine: Machine<'static, PlayerHost>,
+    inputs: Vec<String>,
+    stack_config: KeyStack,
+    tables: Arc<ComponentTables>,
+}
+
+impl RunnerTemplate {
+    /// Builds the template of `script` with the client's own code. `inputs` are the client's
+    /// input actions by number, `stack_config` the remote config the server gives the client,
+    /// `tables` the rows its components look up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn new(
+        script: &'static PlayerScript,
+        inputs: Vec<String>,
+        stack_config: KeyStack,
+        tables: Arc<ComponentTables>,
+    ) -> Result<Self, MachineError> {
+        let host = PlayerHost::new(0, &inputs, stack_config.clone());
+        let mut machine = Machine::new(script, host)?;
+        let template = build_template(&mut machine)?;
+        let animations = super::animations::make(&mut machine.host)?;
+        make_sequence_times(&mut machine, template, animations)?;
+        machine.share();
+        Ok(Self {
+            machine,
+            inputs,
+            stack_config,
+            tables,
+        })
+    }
+
+    /// The runner of the player whose main entity is `entity`, with `body` and `gear`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn player(
+        &self,
+        entity: u64,
+        body: &PlayerBody,
+        gear: &PlayerGear,
+    ) -> Result<PlayerRunner, MachineError> {
+        let mut machine = self.machine.clone();
+        machine.host = PlayerHost::new(entity, &self.inputs, self.stack_config.clone());
+        set_tables(&mut machine.host, Arc::clone(&self.tables));
+        let objects = make_player(&mut machine, body, gear)?;
+        motion::make(&mut machine.host, &objects)?;
+        abilities::make(&mut machine, &objects)?;
+        Ok(PlayerRunner { machine, objects })
+    }
+}
+
+/// The server's values of a player for one input record.
+#[derive(Debug, Clone)]
+pub struct RunnerFacts<'a> {
+    /// The control byte of its status effects ([`super::CONTROL_FREE`]: none holds it back).
+    pub control: u8,
+    /// Its body before the record.
+    pub body: PlayerBody,
+    /// Its gear.
+    pub gear: &'a PlayerGear,
+    /// Its vitals, gauges and windows.
+    pub state: PlayerState,
+    /// The answer to the raycast the script asked for since the last record
+    /// ([`super::steps::StepAction::AimSpell`], [`super::steps::StepAction::PlaceSpell`]).
+    pub spell_place: Option<SpellPlace>,
+    /// The gathering type of the thing it gathers, `""` for none.
+    pub gathering_type: &'a str,
+    /// Its cooldowns.
+    pub cooldowns: PlayerCooldowns,
+    /// Its abilities, modes and options.
+    pub buses: PlayerBuses,
+    /// The status effects it holds.
+    pub status_effects: Vec<HeldStatusEffect>,
+    /// The hit it took since the last record.
+    pub hit: Option<&'a PlayerHit>,
+    /// Its camp builder state (`playerBuilderState`).
+    pub builder: u8,
+}
+
+/// What one input record left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunnerStep {
+    /// What each layer plays.
+    pub layers: Vec<Layer>,
+    /// How the script moves and turns the body.
+    pub motion: ScriptMotion,
+    /// What the clip of [`ScriptMotion::clip`]'s layer did with the body.
+    pub clip_step: ClipStep,
+    /// What the script asked of the server, in order.
+    pub events: Vec<StepEvent>,
+    /// The CRC-32 of the id of each status effect the script put on, in order.
+    pub status_effects: Vec<u32>,
+    /// The status effect ends the script asked for, in order.
+    pub status_effect_ends: Vec<StatusEffectEnd>,
+    /// The slot maps, with the hand changes of the script.
+    pub hands: HandMaps,
+    /// What the body does not collide with.
+    pub ignores: CollisionIgnores,
+    /// The shape of the body.
+    pub shape: CapsuleShape,
+}
+
+/// One player's script.
+#[derive(Clone)]
+pub struct PlayerRunner {
+    machine: Machine<'static, PlayerHost>,
+    objects: PlayerObjects,
+}
+
+impl PlayerRunner {
+    /// Runs input record `record`, `frame_s` seconds long, with the server's `facts` of the
+    /// player.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the record cannot be read or the client's code fails.
+    pub fn step(
+        &mut self,
+        record: &InputRecord,
+        frame_s: f32,
+        facts: RunnerFacts<'_>,
+    ) -> Result<RunnerStep, MachineError> {
+        let Self { machine, objects } = self;
+        set_body(&mut machine.host, objects, &facts.body)?;
+        motion::reset(&mut machine.host, objects, facts.body.yaw)?;
+        set_gear(machine, objects, facts.gear)?;
+        set_builder(&mut machine.host, objects, facts.builder)?;
+        set_state(&mut machine.host, &objects.components, facts.state)?;
+        set_gathering_type(&mut machine.host, &objects.components, facts.gathering_type)?;
+        if let Some(place) = facts.spell_place {
+            set_spell_place(&mut machine.host, place);
+        }
+        set_hit(&mut machine.host, &objects.components, facts.hit)?;
+        set_cooldowns(&mut machine.host, facts.cooldowns);
+        machine.host.set_buses(facts.buses)?;
+        machine.host.set_status_effects(facts.status_effects);
+        let input = ClientInputMsg::history(vec![record.clone()]);
+        set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
+        update(machine, objects.instance, frame_s)?;
+        let motion = take_motion(machine, objects, frame_s)?;
+        let clip_step = match motion.clip {
+            Some(clip) => clip_step(machine, objects.instance, clip.layer)?,
+            None => ClipStep::default(),
+        };
+        Ok(RunnerStep {
+            layers: layers(machine, objects.instance, objects.ctx)?,
+            motion,
+            clip_step,
+            events: take_steps(&mut machine.host),
+            status_effects: machine.host.take_status_effects(),
+            status_effect_ends: machine.host.take_status_effect_ends(),
+            hands: hand_maps(machine, objects)?,
+            ignores: collision_ignores(machine, objects)?,
+            shape: machine.host.shape(),
+        })
+    }
+
+    /// Whether the script's tag `bit` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn tag(&mut self, bit: u32) -> Result<bool, MachineError> {
+        tag(&mut self.machine, &self.objects, bit)
+    }
+
+    /// Whether the script's sequence marker `bit` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn marker(&mut self, bit: u32) -> Result<bool, MachineError> {
+        marker(&mut self.machine, &self.objects, bit)
+    }
+}
+
+#[cfg(all(test, feature = "local-data"))]
+mod local_data_tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nw_content::ContentBundle;
+    use nw_content::combat::CombatSource;
+    use nw_content::layout::{PLAYER_BUILDS, repo_layout};
+    use nw_content::player_abilities::PlayerAbilities;
+    use nw_content::player_items::PlayerItems;
+    use nw_content::status_effects::StatusEffectRules;
+    use nw_formats::objectstream::lowercase_crc32;
+    use nw_formats::player_builds::PlayerBuilds;
+    use nw_messages::abilities::MAX_MAPPED_SLOTS;
+    use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
+    use nw_messages::client_input::InputPosition;
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+    use nw_messages::paperdoll::SlotBits;
+
+    use super::super::CONTROL_FREE;
+    use super::super::buses::PlayerAbilities as AbilitiesOfPlayer;
+    use super::super::components::{ComponentTables, Gauge, PlayerVitals};
+    use super::super::hands::local_data_tests::has;
+    use super::super::items::{AmmoType, ItemFacts, ItemUse};
+    use super::super::layers::local_data_tests::{BODY, script};
+    use super::super::machine::Arguments;
+    use super::super::motion::BodyStep;
+    use super::super::player::WornItem;
+    use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
+    use super::super::steps::StepAction;
+    use super::super::value::{Address, QWORD, Value};
+    use super::*;
+    use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
+
+    const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
+    const RECORDS_PER_S: u64 = 30;
+    const MS_PER_S: u64 = 1_000;
+    const FRAME_S: f32 = 1.0 / RECORDS_PER_S as f32;
+
+    static TEMPLATE: OnceLock<RunnerTemplate> = OnceLock::new();
+
+    fn template() -> &'static RunnerTemplate {
+        TEMPLATE.get_or_init(|| {
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::default()).unwrap()
+        })
+    }
+
+    /// The body of a player over flat ground at height 0 after `step`, as the server moves it:
+    /// the clip's root with its own lift, the keys, and gravity off the floor.
+    fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
+        let motion = &step.motion;
+        let BodyStep {
+            step: along,
+            own_mps,
+        } = motion.body_step(
+            step.clip_step,
+            [body.velocity[0], body.velocity[1]],
+            FRAME_S,
+        );
+        let lift_m = motion
+            .clip
+            .map_or(0.0, |clip| step.clip_step.local_m[2] * clip.scale[2]);
+        let fall_mps = if motion.gravity > 0.0 && body.place[2] > 0.0 {
+            fall_mps + motion.gravity * FALL_GRAVITY_MPS2 * FRAME_S
+        } else {
+            0.0
+        };
+        let height = (body.place[2] + lift_m + (motion.added_mps[2] - fall_mps) * FRAME_S).max(0.0);
+        let went = [
+            along.move_m[0] / FRAME_S,
+            along.move_m[1] / FRAME_S,
+            (height - body.place[2]) / FRAME_S,
+        ];
+        let body = PlayerBody {
+            place: [
+                body.place[0] + along.move_m[0],
+                body.place[1] + along.move_m[1],
+                height,
+            ],
+            data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
+            ground_distance_m: height,
+            velocity: [own_mps[0], own_mps[1], went[2]],
+            output_velocity: [went[0], went[1], 0.0],
+            moved_velocity: went,
+            yaw: along.yaw,
+            ..*body
+        };
+        (body, fall_mps)
+    }
+
+    /// What one record left: the script's step, and the body after the server moved it.
+    struct Record {
+        step: RunnerStep,
+        body: PlayerBody,
+    }
+
+    /// What a player has besides its body while it plays its keys.
+    #[derive(Debug, Clone)]
+    struct Scene {
+        gear: PlayerGear,
+        abilities: AbilitiesOfPlayer,
+        state: PlayerState,
+        /// The hit it takes and the record it takes it in.
+        hit: Option<(u16, PlayerHit)>,
+        /// What the client's own code starts on the base layer, and before which record.
+        start: Option<(u16, Start)>,
+        /// The effects the server puts on it when the script asks.
+        effects: Option<&'static StatusEffectRules>,
+        /// What a spell it casts tells it in the next record.
+        spell_says: Option<u32>,
+    }
+
+    /// The effects a player of a scene holds, with the record each ends before.
+    #[derive(Default)]
+    struct HeldEffects(Vec<(HeldStatusEffect, Option<u64>)>);
+
+    impl HeldEffects {
+        /// Those the player holds in the record `counter`.
+        fn at(&mut self, counter: u16) -> Vec<HeldStatusEffect> {
+            self.0
+                .retain(|(_, ends)| ends.is_none_or(|ends| u64::from(counter) < ends));
+            self.0.iter().map(|(effect, _)| effect.clone()).collect()
+        }
+
+        /// What the script asked for in the record `counter`.
+        fn change(&mut self, rules: &StatusEffectRules, counter: u16, step: &RunnerStep) {
+            for rule in step.status_effects.iter().filter_map(|id| rules.get(*id)) {
+                if rule.instant {
+                    continue;
+                }
+                let ends = rule
+                    .duration_ms
+                    .map(|ms| u64::from(counter) + 1 + ms * RECORDS_PER_S / MS_PER_S);
+                match self.0.iter_mut().find(|(held, _)| held.id == rule.crc) {
+                    Some((held, until)) => {
+                        held.stacks = (held.stacks + 1).min(rule.stack_max.max(1));
+                        *until = ends;
+                    }
+                    None => {
+                        let categories = rule.categories.iter();
+                        let effect = HeldStatusEffect {
+                            id: rule.crc,
+                            categories: categories.map(|name| lowercase_crc32(name)).collect(),
+                            stacks: 1,
+                        };
+                        self.0.push((effect, ends));
+                    }
+                }
+            }
+            for end in &step.status_effect_ends {
+                self.0.retain_mut(|(held, _)| {
+                    if held.id != end.id {
+                        return true;
+                    }
+                    held.stacks -= 1;
+                    end.one_stack && held.stacks > 0
+                });
+            }
+        }
+    }
+
+    impl Default for Scene {
+        /// A living player with full gauges.
+        fn default() -> Self {
+            const FULL: Gauge = Gauge {
+                now: 100.0,
+                most: 100.0,
+            };
+            Self {
+                gear: PlayerGear::default(),
+                abilities: AbilitiesOfPlayer::default(),
+                state: PlayerState {
+                    vitals: PlayerVitals {
+                        health: FULL.now,
+                        max_health: FULL.most,
+                        ..PlayerVitals::default()
+                    },
+                    stamina: FULL,
+                    mana: FULL,
+                    ..PlayerState::default()
+                },
+                hit: None,
+                start: None,
+                effects: None,
+                spell_says: None,
+            }
+        }
+    }
+
+    /// A state or a sequence of the script, by its number.
+    #[derive(Debug, Clone, Copy)]
+    enum Start {
+        State(u32),
+        Sequence(u32),
+    }
+
+    impl Start {
+        /// Starts it on the base layer of `runner` with the functions the client's own code
+        /// starts them with: `FUN_14608c480` (instance, layer, state, again) and
+        /// `FUN_14608d770` (instance, layer, sequence, blend, first frame).
+        fn on(self, runner: &mut PlayerRunner) -> Result<(), MachineError> {
+            const START_STATE: u64 = 0x1_4608_c480;
+            const START_SEQUENCE: u64 = 0x1_4608_d770;
+            const BASE_LAYER: Value = Value::Bits(0);
+            const AGAIN: Value = Value::Bits(1);
+            /// The sequence's own blend.
+            const OWN_BLEND: f32 = -1.0;
+            const BLEND_ARGUMENT: usize = 3;
+            let instance = Value::Address(runner.objects.instance);
+            let number = |number: u32| Value::Bits(u128::from(number));
+            let (function, arguments) = match self {
+                Self::State(state) => (
+                    START_STATE,
+                    Arguments::integers(&[instance, BASE_LAYER, number(state), AGAIN]),
+                ),
+                Self::Sequence(sequence) => {
+                    let mut arguments =
+                        Arguments::integers(&[instance, BASE_LAYER, number(sequence)]);
+                    arguments.floats[BLEND_ARGUMENT] = Value::of_float(OWN_BLEND);
+                    arguments.stack = vec![Value::of_float(0.0)];
+                    (START_SEQUENCE, arguments)
+                }
+            };
+            runner.machine.run(function, &arguments).map(drop)
+        }
+    }
+
+    /// How many states and sequences the script of `template` has: the lists `+0xd0` and
+    /// `+0x180` of its template.
+    fn counts(template: &'static RunnerTemplate) -> [u32; 2] {
+        const TEMPLATE: i64 = 0x8;
+        const LISTS: [i64; 2] = [0xd0, 0x180];
+        let mut runner = template
+            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
+            .unwrap();
+        let mut at = |place: Address| {
+            let value = runner.machine.read(place, QWORD).unwrap();
+            value.address().unwrap()
+        };
+        let instance = runner.objects.instance;
+        let list = at(instance.at(TEMPLATE));
+        LISTS.map(|field| {
+            let (start, end) = (at(list.at(field)), at(list.at(field + i64::from(QWORD))));
+            u32::try_from((end.offset - start.offset) / i64::from(QWORD)).unwrap()
+        })
+    }
+
+    /// A living player with full gauges and `gear` that holds each of `keys` for its records,
+    /// record after record: what each record left.
+    fn play(gear: &PlayerGear, keys: &[(u16, &[ClientKey])]) -> Vec<Record> {
+        let scene = Scene {
+            gear: gear.clone(),
+            ..Scene::default()
+        };
+        play_scene(template(), &scene, keys).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`play`] of the player of `scene`.
+    fn play_scene(
+        template: &'static RunnerTemplate,
+        scene: &Scene,
+        keys: &[(u16, &[ClientKey])],
+    ) -> Result<Vec<Record>, String> {
+        let mut gear = scene.gear.clone();
+        let mut runner = template.player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+        let mut body = PlayerBody {
+            data_bits: with_floor_bit(DATA_BITS_ACTIVE, true),
+            ..BODY
+        };
+        let mut fall_mps = 0.0;
+        let mut before = ClientControls::new(InputDevice::Keys);
+        let mut asks_for_ray = false;
+        let mut effects = HeldEffects::default();
+        let mut messages = Vec::new();
+        let records = keys
+            .iter()
+            .flat_map(|(records, held)| std::iter::repeat_n(*held, usize::from(*records)));
+        (1..)
+            .zip(records)
+            .map(|(counter, held)| {
+                let controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
+                let record =
+                    InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
+                before = controls;
+                let facts = RunnerFacts {
+                    control: CONTROL_FREE,
+                    body,
+                    gear: &gear,
+                    state: scene.state,
+                    spell_place: asks_for_ray.then_some(SpellPlace::Passed),
+                    gathering_type: "",
+                    cooldowns: PlayerCooldowns::default(),
+                    buses: PlayerBuses {
+                        abilities: scene.abilities.clone(),
+                        ownership_messages: std::mem::take(&mut messages),
+                        ..PlayerBuses::default()
+                    },
+                    status_effects: effects.at(counter),
+                    hit: scene
+                        .hit
+                        .as_ref()
+                        .filter(|(from, _)| counter >= *from)
+                        .map(|(_, hit)| hit),
+                    builder: nw_messages::BUILDER_IDLE,
+                };
+                if let Some((from, start)) = scene.start
+                    && counter == from
+                {
+                    start
+                        .on(&mut runner)
+                        .map_err(|error| format!("record {counter} (start): {error}"))?;
+                }
+                let step = runner
+                    .step(&record, FRAME_S, facts)
+                    .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
+                (body, fall_mps) = moved(&body, fall_mps, &step);
+                gear.active = step.hands.active;
+                gear.sheathed = step.hands.sheathed;
+                if let Some(rules) = scene.effects {
+                    effects.change(rules, counter, &step);
+                }
+                let casts = |event: &StepEvent| matches!(event.action, StepAction::Cast { .. });
+                if step.events.iter().any(casts) {
+                    messages.extend(scene.spell_says);
+                }
+                asks_for_ray = step.events.iter().any(|event| {
+                    let action = &event.action;
+                    matches!(action, StepAction::AimSpell(_) | StepAction::PlaceSpell(_))
+                });
+                Ok(Record { step, body })
+            })
+            .collect()
+    }
+
+    /// The states and sequences of the layer, each once in the order they came.
+    fn sequences(records: &[Record], layer: usize) -> Vec<(Option<u32>, Option<u32>)> {
+        let mut played = records
+            .iter()
+            .map(|record| {
+                let layer = record.step.layers[layer];
+                (layer.state, layer.sequence)
+            })
+            .collect::<Vec<_>>();
+        played.dedup();
+        played
+    }
+
+    /// The base layer's sequences, each once in the order they came.
+    fn base(records: &[Record]) -> Vec<u32> {
+        sequences(records, 0)
+            .into_iter()
+            .filter_map(|(_, sequence)| sequence)
+            .collect()
+    }
+
+    /// What the records asked the server for that `pick` takes, in order.
+    fn asked<T>(records: &[Record], pick: impl Fn(&StepAction) -> Option<T>) -> Vec<T> {
+        records
+            .iter()
+            .flat_map(|record| &record.step.events)
+            .filter_map(|event| pick(&event.action))
+            .collect()
+    }
+
+    /// The damage rows of the hits, each once in the order they came.
+    fn hit_rows(records: &[Record]) -> Vec<u32> {
+        let mut rows = asked(records, |action| match action {
+            StepAction::Hit { damage, .. } => Some(damage.row),
+            _ => None,
+        });
+        rows.dedup();
+        rows
+    }
+
+    /// A living player with no gear that presses no key plays the idle of a sheathed player,
+    /// record after record (Observed on the wire: `31/1081`, one more than each number).
+    #[test]
+    fn a_player_with_no_key_stands_record_after_record() {
+        const RECORDS: u16 = 30;
+        const IDLE_STATE: u32 = 30;
+        const IDLE: u32 = 1080;
+        for (number, record) in (1..).zip(play(&PlayerGear::default(), &[(RECORDS, &[])])) {
+            let body = record.step.layers[0];
+            assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
+            assert_eq!(body.sequence, Some(IDLE), "record {number}");
+        }
+    }
+
+    const IDLE: u32 = 1080;
+    const SPRINT_START: u32 = 2793;
+    /// The records before a key goes down.
+    const REST: (u16, &[ClientKey]) = (5, &[]);
+
+    /// A held move key runs the player up to the retail sprint speed, and the stop after it
+    /// brakes to a stand.
+    #[test]
+    fn a_held_move_key_runs_at_the_retail_speed() {
+        const SPRINT_STOP: u32 = 1404;
+        const RUN: usize = 40;
+        const LEVEL_MPS: f32 = 0.001;
+        let records = play(
+            &PlayerGear::default(),
+            &[REST, (RUN as u16, &[ClientKey::Forward]), (40, &[])],
+        );
+        assert_eq!(base(&records), [IDLE, SPRINT_START, SPRINT_STOP, IDLE]);
+        let speed = |record: usize| records[record].body.velocity[1];
+        let last_run = usize::from(REST.0) + RUN - 1;
+        assert!((speed(last_run) - SPRINT_SPEED_MPS).abs() < LEVEL_MPS);
+        assert!(speed(records.len() - 1).abs() < LEVEL_MPS);
+    }
+
+    /// A running jump rises as the retail server's own places did (the newchar capture, record
+    /// 24186, from its first record off the floor to its top), then falls into the landing and
+    /// the next run.
+    #[test]
+    fn a_running_jump_rises_as_in_retail() {
+        const JUMP: u32 = 1207;
+        const LAND: u32 = 788;
+        const RETAIL_RISE_M: [f32; 3] = [0.172, 0.313, 0.455];
+        const RETAIL_TOP_M: f32 = 0.982;
+        const LEVEL_M: f32 = 0.02;
+        const FORWARD_JUMP: &[ClientKey] = &[ClientKey::Forward, ClientKey::Jump];
+        let records = play(
+            &PlayerGear::default(),
+            &[
+                REST,
+                (24, &[ClientKey::Forward]),
+                (6, FORWARD_JUMP),
+                (40, &[ClientKey::Forward]),
+            ],
+        );
+        assert_eq!(
+            base(&records),
+            [IDLE, SPRINT_START, JUMP, LAND, SPRINT_START]
+        );
+        let heights: Vec<f32> = records.iter().map(|record| record.body.place[2]).collect();
+        let rise = heights.iter().copied().filter(|height| *height > 0.0);
+        for (ours, retail) in rise.zip(RETAIL_RISE_M) {
+            assert!(
+                (ours - retail).abs() < LEVEL_M,
+                "{ours} m, retail {retail} m"
+            );
+        }
+        let top = heights.iter().copied().fold(0.0, f32::max);
+        assert!((top - RETAIL_TOP_M).abs() < LEVEL_M, "top {top} m");
+    }
+
+    /// A standing jump leaves the floor, comes back to it and ends in the idle.
+    #[test]
+    fn a_standing_jump_lands_in_the_idle() {
+        const JUMP_STANDING: u32 = 685;
+        let records = play(
+            &PlayerGear::default(),
+            &[REST, (2, &[ClientKey::Jump]), (60, &[])],
+        );
+        assert_eq!(base(&records), [IDLE, JUMP_STANDING, IDLE]);
+        assert!(records.iter().any(|record| record.body.place[2] > 1.0));
+        assert_eq!(records.last().unwrap().body.place[2], 0.0);
+    }
+
+    /// A dodge with no move key rolls back, pays its stamina once, and is immune for its start
+    /// only.
+    #[test]
+    fn a_dodge_rolls_back_and_is_immune_until_it_ends() {
+        const ROLL_BACK: u32 = 4876;
+        const ROLL_M: f32 = 3.0;
+        let records = play(
+            &PlayerGear::default(),
+            &[REST, (2, &[ClientKey::Dodge]), (30, &[])],
+        );
+        assert_eq!(base(&records), [IDLE, ROLL_BACK, IDLE]);
+        let immune = asked(&records, |action| match action {
+            StepAction::Immune(on, _) => Some(*on),
+            _ => None,
+        });
+        assert_eq!(immune, [true, false]);
+        let paid = asked(&records, |action| match action {
+            StepAction::PayStamina { seconds, .. } => Some(*seconds),
+            _ => None,
+        });
+        assert_eq!(paid, [None]);
+        assert!(records.last().unwrap().body.place[1] < -ROLL_M);
+    }
+
+    const SWORD_IDLE: u32 = 4064;
+    const CHARGE: u32 = 1220;
+    const LIGHT: u32 = 462;
+    const HEAVY: u32 = 2921;
+    const LIGHT_ROW: u32 = 199_888_448;
+    const HEAVY_ROW: u32 = 1_297_397_792;
+
+    /// A short press of the attack key is one light attack, and a held key the charged heavy
+    /// attack: the light attack never comes before it.
+    #[test]
+    fn a_short_press_is_light_and_a_held_key_is_heavy() {
+        let sword = gear(MAIN_HAND_1);
+        let light = play(&sword, &[REST, (3, &[ClientKey::Attack]), (60, &[])]);
+        assert_eq!(base(&light), [SWORD_IDLE, CHARGE, LIGHT, SWORD_IDLE]);
+        assert_eq!(hit_rows(&light), [LIGHT_ROW]);
+        let heavy = play(&sword, &[REST, (30, &[ClientKey::Attack]), (60, &[])]);
+        assert_eq!(base(&heavy), [SWORD_IDLE, CHARGE, HEAVY, SWORD_IDLE]);
+        assert_eq!(hit_rows(&heavy), [HEAVY_ROW]);
+    }
+
+    /// A light attack with the key held again before its end goes into the second charge of the
+    /// chain and its heavy attack.
+    #[test]
+    fn a_light_attack_chains_into_a_held_heavy_attack() {
+        const SECOND_CHARGE: u32 = 5050;
+        let records = play(
+            &gear(MAIN_HAND_1),
+            &[
+                REST,
+                (3, &[ClientKey::Attack]),
+                (12, &[]),
+                (30, &[ClientKey::Attack]),
+                (50, &[]),
+            ],
+        );
+        assert_eq!(
+            base(&records),
+            [SWORD_IDLE, CHARGE, LIGHT, SECOND_CHARGE, HEAVY, SWORD_IDLE]
+        );
+        assert_eq!(hit_rows(&records), [LIGHT_ROW, HEAVY_ROW]);
+    }
+
+    /// A held block raises the guard, holds it and lowers it with the key.
+    #[test]
+    fn a_held_block_guards_until_the_key_goes_up() {
+        const UPPER: usize = 1;
+        const BLOCK_STATE: Option<u32> = Some(36);
+        const NO_UPPER: (Option<u32>, Option<u32>) = (Some(44), None);
+        const RAISE: u32 = 4098;
+        const HOLD: u32 = 1048;
+        const LOWER: u32 = 3978;
+        let records = play(
+            &gear(MAIN_HAND_1),
+            &[REST, (30, &[ClientKey::Block]), (4, &[])],
+        );
+        assert_eq!(
+            sequences(&records, UPPER),
+            [
+                NO_UPPER,
+                (BLOCK_STATE, Some(RAISE)),
+                (BLOCK_STATE, Some(HOLD)),
+                NO_UPPER,
+                (NO_UPPER.0, Some(LOWER)),
+            ]
+        );
+        let mut guards = asked(&records, |action| match action {
+            StepAction::Guard(alias) => Some(alias.is_some()),
+            _ => None,
+        });
+        guards.dedup();
+        assert_eq!(guards, [true, false]);
+    }
+
+    /// The weapon keys change the hands: the other weapon comes out, and the sheathe key puts
+    /// the drawn one away.
+    #[test]
+    fn the_weapon_keys_change_the_hands() {
+        let sword = gear(MAIN_HAND_1);
+        let after = |key: &[ClientKey]| {
+            let records = play(&sword, &[REST, (2, key), (40, &[])]);
+            records.last().unwrap().step.hands
+        };
+        let swapped = after(&[ClientKey::Weapon2]);
+        assert!(!has(swapped.sheathed, MAIN_HAND_2));
+        assert!(has(swapped.sheathed, MAIN_HAND_1));
+        assert!(has(swapped.active, MAIN_HAND_2));
+        let sheathed = after(&[ClientKey::Sheathe]);
+        assert!(has(sheathed.sheathed, MAIN_HAND_1));
+        assert!(has(sheathed.sheathed, MAIN_HAND_2));
+    }
+
+    /// The errors `run` gives for `cases`, a few cases at a time.
+    fn errors_of<T: Sync>(cases: &[T], run: impl Fn(&T) -> Vec<String> + Sync) -> Vec<String> {
+        const MOST_THREADS: usize = 24;
+        let next = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .unwrap()
+            .get()
+            .min(MOST_THREADS);
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut wrong = Vec::new();
+                        while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            wrong.extend(run(case));
+                        }
+                        wrong
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .flat_map(|run| run.join().unwrap())
+                .collect()
+        })
+    }
+
+    /// Every state and every sequence of the script runs from its start to its end, and the
+    /// player goes on after it, on the base layer of a player with a sword.
+    #[test]
+    fn every_state_and_every_sequence_runs() {
+        use ClientKey::{Attack, Forward};
+        const START_AT: u16 = 4;
+        const KEYS: [(u16, &[ClientKey]); 4] = [
+            (70, &[]),
+            (15, &[Forward]),
+            (3, &[Forward, Attack]),
+            (20, &[]),
+        ];
+        let template = template();
+        let [states, sequences] = counts(template);
+        let starts: Vec<Start> = (0..states)
+            .map(Start::State)
+            .chain((0..sequences).map(Start::Sequence))
+            .collect();
+        let wrong = errors_of(&starts, |start| {
+            let scene = Scene {
+                gear: gear(MAIN_HAND_1),
+                start: Some((START_AT, *start)),
+                ..Scene::default()
+            };
+            play_scene(template, &scene, &KEYS)
+                .err()
+                .map(|error| format!("{start:?}: {error}"))
+                .into_iter()
+                .collect()
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} of {} wrong:\n{}",
+            wrong.len(),
+            starts.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A name, and the keys held one after another with their count of records.
+    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+
+    /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
+    /// each of its active abilities with no error, and every ability starts.
+    #[test]
+    fn every_weapon_plays_every_move_and_ability() {
+        use ClientKey::{Ability1, Attack, Back, Block, Crouch, Dodge, Forward, Jump, Left};
+        use ClientKey::{Prone, Right, Sheathe, SwapWeapon, Walk};
+        const LONG: u16 = 90;
+        const TAP: u16 = 3;
+        // the pylon tells its owner that it stands, and the ability starts then
+        const PYLON: &str = "IceMagic_IcePylon";
+        const PYLON_STANDS: &str = "Pylon_Spawn";
+        let bundle = ContentBundle::load(&repo_layout()).unwrap();
+        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
+        let builds: PlayerBuilds =
+            serde_json::from_slice(&std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap())
+                .unwrap();
+        let effects: &'static StatusEffectRules =
+            Box::leak(Box::new(StatusEffectRules::from_tables(&bundle.tables)));
+        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
+        let template: &'static RunnerTemplate = Box::leak(Box::new(
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), tables).unwrap(),
+        ));
+        let moves: [NamedKeys; 14] = [
+            ("light chain", &[REST, (100, &[Attack]), (LONG, &[])]),
+            (
+                "light twice",
+                &[
+                    REST,
+                    (TAP, &[Attack]),
+                    (12, &[]),
+                    (TAP, &[Attack]),
+                    (LONG, &[]),
+                ],
+            ),
+            ("block", &[REST, (30, &[Block]), (30, &[])]),
+            (
+                "block attack",
+                &[
+                    REST,
+                    (25, &[Block]),
+                    (TAP, &[Block, Attack]),
+                    (60, &[Block]),
+                    (30, &[]),
+                ],
+            ),
+            (
+                "block hold attack",
+                &[REST, (25, &[Block]), (40, &[Block, Attack]), (60, &[])],
+            ),
+            (
+                "run attack",
+                &[
+                    REST,
+                    (30, &[Forward]),
+                    (TAP, &[Forward, Attack]),
+                    (60, &[Forward]),
+                ],
+            ),
+            (
+                "jump attack",
+                &[
+                    REST,
+                    (TAP, &[Jump]),
+                    (12, &[]),
+                    (TAP, &[Attack]),
+                    (LONG, &[]),
+                ],
+            ),
+            (
+                "dodge attack",
+                &[
+                    REST,
+                    (2, &[Forward, Dodge]),
+                    (8, &[Forward]),
+                    (TAP, &[Forward, Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "dodge twice",
+                &[
+                    REST,
+                    (2, &[Left, Dodge]),
+                    (10, &[]),
+                    (2, &[Right, Dodge]),
+                    (40, &[]),
+                ],
+            ),
+            (
+                "crouch",
+                &[
+                    REST,
+                    (2, &[Crouch]),
+                    (30, &[Forward]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "prone",
+                &[
+                    REST,
+                    (2, &[Prone]),
+                    (40, &[Forward]),
+                    (2, &[Prone]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "walk",
+                &[
+                    REST,
+                    (30, &[Walk, Forward]),
+                    (30, &[Back]),
+                    (30, &[Left, Block]),
+                ],
+            ),
+            (
+                "sheathe",
+                &[
+                    REST,
+                    (2, &[Sheathe]),
+                    (30, &[Forward]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "swap",
+                &[
+                    REST,
+                    (2, &[SwapWeapon]),
+                    (30, &[]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+        ];
+        let casts: [NamedKeys; 3] = [
+            (
+                "tap",
+                &[
+                    REST,
+                    (TAP, &[Ability1]),
+                    (20, &[]),
+                    (TAP, &[Attack]),
+                    (150, &[]),
+                ],
+            ),
+            (
+                "hold",
+                &[
+                    REST,
+                    (75, &[Ability1]),
+                    (30, &[Ability1, Attack]),
+                    (20, &[Ability1]),
+                    (120, &[]),
+                ],
+            ),
+            (
+                "after a light attack",
+                &[
+                    REST,
+                    (TAP, &[Attack]),
+                    (10, &[]),
+                    (30, &[Ability1]),
+                    (LONG, &[]),
+                ],
+            ),
+        ];
+        let shield = &builds.shields[0];
+        let wrong = errors_of(&builds.weapons, |weapon| {
+            let mut held = gear(MAIN_HAND_1);
+            let sword = held.worn[0].facts.clone();
+            let worn = |slot, id: &str| {
+                let item = items.get(id).unwrap();
+                let ammo = item.ammo_type.as_deref();
+                WornItem {
+                    slot,
+                    classes: item.classes.clone(),
+                    facts: ItemFacts {
+                        tags: item.tags.clone(),
+                        off_hand_tags: item.off_hand_tags.clone(),
+                        ammo: ammo.map_or(AmmoType::None, |name| {
+                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
+                        }),
+                        usable: ItemUse {
+                            now: true,
+                            ..sword.usable
+                        },
+                        ..sword.clone()
+                    },
+                    loaded_ammo: 1,
+                }
+            };
+            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
+            if weapon.takes_shield {
+                held.worn.push(worn(OFF_HAND_1, shield));
+                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+            }
+            let mut wrong = Vec::new();
+            let scene = Scene {
+                gear: held,
+                effects: Some(effects),
+                ..Scene::default()
+            };
+            for (name, keys) in &moves {
+                if let Err(error) = play_scene(template, &scene, keys) {
+                    wrong.push(format!("{} {name}: {error}", weapon.pool));
+                }
+            }
+            let learned: Vec<u32> = weapon
+                .nodes
+                .iter()
+                .map(|node| lowercase_crc32(&node.id))
+                .collect();
+            for node in weapon.nodes.iter().filter(|node| node.active) {
+                let mut mapped = [None; MAX_MAPPED_SLOTS];
+                mapped[0] = Some(lowercase_crc32(&node.id));
+                let scene = Scene {
+                    abilities: AbilitiesOfPlayer {
+                        held: learned.clone(),
+                        learned: learned.clone(),
+                        mapped,
+                        ..AbilitiesOfPlayer::default()
+                    },
+                    spell_says: (node.id == PYLON).then(|| lowercase_crc32(PYLON_STANDS)),
+                    ..scene.clone()
+                };
+                let mut starts = false;
+                let mut played = Vec::new();
+                for (name, keys) in &casts {
+                    match play_scene(template, &scene, keys) {
+                        Err(error) => {
+                            wrong.push(format!("{} {name}: {error}", node.id));
+                        }
+                        Ok(records) => {
+                            starts |= asked(&records, |action| match action {
+                                StepAction::AbilityStarts(ability) => Some(*ability),
+                                _ => None,
+                            })
+                            .contains(&lowercase_crc32(&node.id));
+                            played.push(base(&records));
+                        }
+                    }
+                }
+                if !starts {
+                    wrong.push(format!("{} does not start, plays {played:?}", node.id));
+                }
+            }
+            wrong
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+}

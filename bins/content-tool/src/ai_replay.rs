@@ -507,7 +507,12 @@ pub fn sim_replay(
     let combat_data =
         std::sync::Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
     let config = sim::config::load_sim_config(&repo_root().join(SIM_CONFIG)).expect("sim config");
-    let combat = config.combat_settings(combat_data, vec![spawn].into(), ai);
+    let combat = config.combat_settings(
+        combat_data,
+        vec![spawn].into(),
+        ai,
+        sim::combat::test_support::test_scripts(),
+    );
     let mut mobs = Mobs::new(combat.spawns.clone(), &combat);
     mobs.set_cells(|_| true);
     let entity = mob_entity(0);

@@ -69,3 +69,5 @@ The UDP transports use a certificate embedded in `NewWorld.exe`: self-signed, `C
 
 - The launcher can set the control-plane endpoints with `-ChannelService`, `-LoginChannelOverride` and the gateway/auth arguments, and can turn off remote config. RE task 1 for the HTTPS side is answered.
 - `edge-http` must serve the channel JSON `<key>.json` and the endpoints it names.
+
+**Later findings.** The retail client reads no loose `ClientOverride.json` (Unknown 2 is answered). The project patches a copy of the client that checks no server certificate, so the certificate above does not limit the emulator. See [client-patch.md](../client-patch.md).

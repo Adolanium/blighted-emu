@@ -79,6 +79,7 @@ pub(crate) fn offline_admit(connection: ConnectionRef, entity: u64, at: Position
             y: at.y,
             z: at.z,
         },
+        facing: None,
         login: true,
         handoffs: 0,
         bundles_sent: 0,
@@ -182,7 +183,7 @@ impl OfflineSim {
         };
         for call in dispatched.calls {
             let kind = match call {
-                LoopCall::InputAttacks(results) | LoopCall::Attacks(results) => {
+                LoopCall::Attacks(results) => {
                     let remote = results
                         .iter()
                         .filter(|result| matches!(result, Ok(AttackOutcome::Remote(_))))

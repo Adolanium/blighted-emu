@@ -46,8 +46,7 @@ use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{
     Action, ActionList, AnimClip, AnimDatabase, AnimationList, CageGrid, Condition, ControllerDef,
-    DrivenMotion, Fragment, GridList, GridRule, ProcClip, ReactionRow, TagDefinition,
-    reaction_table,
+    DrivenMotion, Fragment, GridList, ProcClip, ReactionRow, TagDefinition, reaction_table,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
@@ -62,7 +61,7 @@ use crate::melee_shapes::{
     equip_attachments, melee_shape, ms, normalized, root_path,
 };
 use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
-use crate::source::GameSource;
+use crate::source::{GameSource, SourceError};
 
 /// The root motion multiplier where no row of an attack's motion sets one.
 const DEFAULT_MOTION_MULTIPLIER: f32 = 1.0;
@@ -76,11 +75,6 @@ const ACTION_LIST_SUFFIX: &str = ".actionlist";
 const ITEM_CLASS_SEPARATOR: char = '+';
 /// The player's CAGE grid: its action lists and the weapon classes each is on for.
 const PLAYER_GRID: &str = "sharedassets/springboardentitites/playerdata/cage/player.grid";
-/// The player's slice: its `PlayerSettingsComponent` lists the player settings.
-const PLAYER_SLICE: &str = "slices/player.dynamicslice";
-/// A player setting's name and console variable fields.
-const SETTING_NAME_FIELD: &str = "m_name";
-const SETTING_CONSOLE_VARIABLE_FIELD: &str = "m_consoleVarName";
 /// The player's Mannequin controller definitions: the scopes each fragment plays on.
 const PLAYER_CONTROLLER: &str = "animations/mannequin/adb/player/playermalecontrollerdefs.xml";
 /// The player's Mannequin tag definition: the `<Tags filename>` of [`PLAYER_CONTROLLER`]
@@ -151,9 +145,7 @@ pub(crate) const PLAYER_REACTION_TABLE: &str =
 const ANIMATION_SEPARATOR: &str = "+";
 /// A root path that moves less than this, m, is no motion ([`ReactionEntry::motion`],
 /// [`root_motion`]).
-const STILL_ROOT_M: f32 = 0.001;
-/// The clip that holds its player invulnerable while it plays.
-pub(crate) const INVULNERABILITY_CLIP: &str = "Invulnerability";
+pub(crate) const STILL_ROOT_M: f32 = 0.001;
 const USE_CLIP: &str = "UsePaperdollItem";
 const CONDITION: &str = "Condition";
 /// The damage clip parameter of a clip that strikes allies only.
@@ -293,13 +285,6 @@ pub struct AnimationSources {
     pub action_paths: Vec<String>,
     /// The action lists of the player grid (`player.grid`), in grid order.
     pub grid: Vec<GridList>,
-    /// The player grid's aliases, in file order.
-    pub grid_aliases: Vec<String>,
-    /// The player grid's transition rules, in file order.
-    pub grid_rules: Vec<GridRule>,
-    /// The pak paths of the player grid's virtual input lists, in file order
-    /// ([`CageGrid::virtual_input_lists`]).
-    pub virtual_input_lists: Vec<String>,
     /// The player's controller definitions.
     pub controller: ControllerDef,
     /// The player's tag definition ([`PLAYER_TAGS`]).
@@ -321,8 +306,6 @@ pub struct AnimationSources {
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
     pub bodies: Bodies,
-    /// The names of the player settings in the order of their bits ([`player_settings`]).
-    pub player_settings: Vec<String>,
 }
 
 impl AnimationSources {
@@ -1959,32 +1942,6 @@ pub fn build_stances(
     (stances, report)
 }
 
-/// The ObjectStream root of a pak entry, AZCS or not.
-/// The names of the player settings of the player slice `root`, in stream order: each element
-/// with a name and a console variable. The order is the bit order of the settings mask the
-/// client sends (message 2515; Observed, findings `2026-12-03-player-settings.md` of the research
-/// repository: 20 settings, `LockedStrafeMovement` bit 8, `AttackFacing` bit 9).
-fn player_settings(root: &Element) -> Vec<String> {
-    fn walk(element: &Element, found: &mut Vec<String>) {
-        let name = element
-            .child(lowercase_crc32(SETTING_NAME_FIELD))
-            .and_then(|name| name.as_string().ok());
-        if let Some(name) = name
-            && element
-                .child(lowercase_crc32(SETTING_CONSOLE_VARIABLE_FIELD))
-                .is_some()
-        {
-            found.push(name.to_owned());
-        }
-        for child in &element.children {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    walk(root, &mut found);
-    found
-}
-
 /// The root element of the object stream `bytes` (AZCS-compressed or not); `None` when it is
 /// not one.
 pub(crate) fn stream_root(bytes: &[u8]) -> Option<Element> {
@@ -2028,6 +1985,64 @@ fn keep_clip(bodies: &mut Bodies, name: &str, bytes: &[u8]) {
         .or_insert_with(|| Caf::parse(bytes).ok());
 }
 
+/// Reads into `bodies` the clips and blend spaces under the clip folders `folders`
+/// ([`clip_folders`]) whose lower-case animation name `wanted` takes, and the clips of the
+/// blend spaces' examples.
+///
+/// # Errors
+///
+/// Returns [`SourceError`] when the paks cannot be read.
+pub(crate) fn read_clips(
+    source: &GameSource,
+    bodies: &mut Bodies,
+    folders: &[String],
+    wanted: impl Fn(&str) -> bool,
+) -> Result<(), SourceError> {
+    source.for_each_entry(
+        |path| {
+            [CLIP_SUFFIX, BLEND_SPACE_SUFFIX]
+                .into_iter()
+                .any(|suffix| animation_name(path, folders, suffix).is_some_and(&wanted))
+        },
+        |path, bytes| {
+            if let Some(name) = animation_name(path, folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
+            } else if let Some(name) = animation_name(path, folders, BLEND_SPACE_SUFFIX) {
+                // Two files of one name: the name is not known for sure.
+                let space = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| BlendSpace::parse(text).ok());
+                bodies
+                    .blend_spaces
+                    .entry(name.to_owned())
+                    .and_modify(|known| *known = None)
+                    .or_insert(space);
+            }
+            Ok::<(), SourceError>(())
+        },
+    )?;
+    let examples: BTreeSet<String> = bodies
+        .blend_spaces
+        .values()
+        .flatten()
+        .flat_map(|space| &space.examples)
+        .map(|name| name.to_lowercase())
+        .filter(|name| !bodies.clips.contains_key(name))
+        .collect();
+    source.for_each_entry(
+        |path| {
+            animation_name(path, folders, CLIP_SUFFIX).is_some_and(|name| examples.contains(name))
+        },
+        |path, bytes| {
+            if let Some(name) = animation_name(path, folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
+            }
+            Ok::<(), SourceError>(())
+        },
+    )?;
+    Ok(())
+}
+
 /// Reads the slices that `spawns` name from `source`, then the slices those spawn, until none is
 /// new: each slice's pak path to its own damage volumes and spawns ([`slice_blasts`],
 /// [`slice_spawns`]).
@@ -2069,9 +2084,8 @@ fn read_spawned_slices<'a>(
 /// lists, ranged attacks, projectile slices, character definitions, equip types and the
 /// player's animation lists, walks for the slices the spell slices spawn
 /// ([`read_spawned_slices`]: their damage volumes join the spawning slice's,
-/// [`with_spawned_blasts`]), one for the skeletons and the clips and blend spaces the
-/// databases name, in the folders of the player's animation list ([`clip_folders`]), and one for
-/// the clips of the blend spaces' examples; then the databases' chained clips are timed with the
+/// [`with_spawned_blasts`]), one for the skeletons, and those for the clips and blend spaces the
+/// databases name ([`read_clips`]); then the databases' chained clips are timed with the
 /// animation lengths ([`AnimDatabase::time_chained_clips`], [`Bodies::animation_length_s`]).
 ///
 /// # Errors
@@ -2091,9 +2105,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         actions: Vec::new(),
         action_paths: Vec::new(),
         grid: Vec::new(),
-        grid_aliases: Vec::new(),
-        grid_rules: Vec::new(),
-        virtual_input_lists: Vec::new(),
         controller: ControllerDef::default(),
         tags: TagDefinition::default(),
         sheathe: None,
@@ -2104,7 +2115,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         slice_blasts: HashMap::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
-        player_settings: Vec::new(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
@@ -2120,7 +2130,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 || path == RANGED_ATTACK_DATABASE
                 || prefab_slices.contains_key(path)
                 || path == PLAYER_DEFINITION
-                || path == PLAYER_SLICE
                 || path == EQUIP_TYPES
                 || definitions.contains(path)
                 || (path.starts_with(PLAYER_ANIMATION_LIST_FOLDER)
@@ -2139,10 +2148,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             } else if path == EQUIP_TYPES {
                 if let Some(root) = stream_root(&bytes) {
                     sources.bodies.equip_attachments = equip_attachments(&root);
-                }
-            } else if path == PLAYER_SLICE {
-                if let Some(root) = stream_root(&bytes) {
-                    sources.player_settings = player_settings(&root);
                 }
             } else if let Some(prefab) = prefab_slices.get(path) {
                 if let Some(root) = stream_root(&bytes) {
@@ -2182,10 +2187,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             } else if path == PLAYER_GRID {
                 if let Some(text) = text() {
                     sources.grid = CageGrid::lists(text).unwrap_or_default();
-                    sources.grid_aliases = CageGrid::aliases(text).unwrap_or_default();
-                    sources.grid_rules = CageGrid::rules(text).unwrap_or_default();
-                    sources.virtual_input_lists =
-                        CageGrid::virtual_input_lists(text).unwrap_or_default();
                 }
             } else if path == PLAYER_CONTROLLER {
                 if let Some(controller) = text().and_then(|text| ControllerDef::parse(text).ok()) {
@@ -2240,55 +2241,18 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         .collect();
     let bodies = &mut sources.bodies;
     source.for_each_entry(
-        |path| {
-            skeletons.contains(path)
-                || [CLIP_SUFFIX, BLEND_SPACE_SUFFIX].into_iter().any(|suffix| {
-                    animation_name(path, &folders, suffix).is_some_and(|name| names.contains(name))
-                })
-        },
+        |path| skeletons.contains(path),
         |path, bytes| {
-            if skeletons.contains(path) {
-                if let Ok(skeleton) = Skeleton::parse(&bytes) {
-                    if path == PLAYER_SKELETON {
-                        bodies.player = skeleton.clone();
-                    }
-                    bodies.skeletons.insert(path.to_owned(), skeleton);
+            if let Ok(skeleton) = Skeleton::parse(&bytes) {
+                if path == PLAYER_SKELETON {
+                    bodies.player = skeleton.clone();
                 }
-            } else if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
-                keep_clip(bodies, name, &bytes);
-            } else if let Some(name) = animation_name(path, &folders, BLEND_SPACE_SUFFIX) {
-                // Two files of one name: the name is not known for sure.
-                let space = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| BlendSpace::parse(text).ok());
-                bodies
-                    .blend_spaces
-                    .entry(name.to_owned())
-                    .and_modify(|known| *known = None)
-                    .or_insert(space);
+                bodies.skeletons.insert(path.to_owned(), skeleton);
             }
             Ok::<(), ToolError>(())
         },
     )?;
-    let examples: BTreeSet<String> = bodies
-        .blend_spaces
-        .values()
-        .flatten()
-        .flat_map(|space| &space.examples)
-        .map(|name| name.to_lowercase())
-        .filter(|name| !bodies.clips.contains_key(name))
-        .collect();
-    source.for_each_entry(
-        |path| {
-            animation_name(path, &folders, CLIP_SUFFIX).is_some_and(|name| examples.contains(name))
-        },
-        |path, bytes| {
-            if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
-                keep_clip(bodies, name, &bytes);
-            }
-            Ok::<(), ToolError>(())
-        },
-    )?;
+    read_clips(source, bodies, &folders, |name| names.contains(name))?;
     let AnimationSources {
         player,
         attach,
@@ -2452,9 +2416,6 @@ mod tests {
             actions: vec![ActionList::parse(ACTIONS).expect("actions")],
             action_paths: vec![String::new()],
             grid: Vec::new(),
-            grid_aliases: Vec::new(),
-            grid_rules: Vec::new(),
-            virtual_input_lists: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: SheatheAction::parse(ACTIONS, SHEATHE_ACTION).expect("actions"),
@@ -2465,7 +2426,6 @@ mod tests {
             slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
-            player_settings: Vec::new(),
         }
     }
 
@@ -2495,43 +2455,6 @@ mod tests {
             .iter()
             .find(|stance| stance.tags == SWORD)
             .expect("sword")
-    }
-
-    #[test]
-    fn the_player_settings_are_the_named_entries_with_a_console_variable_in_stream_order() {
-        let text = |name: &str, value: &str| {
-            Element::with_value(lowercase_crc32(name), value.as_bytes().to_vec())
-        };
-        let setting = |name: &str, variable: &str| {
-            Element::with_children(
-                lowercase_crc32("element"),
-                vec![
-                    text(SETTING_NAME_FIELD, name),
-                    text(SETTING_CONSOLE_VARIABLE_FIELD, variable),
-                ],
-            )
-        };
-        let root = Element {
-            children: vec![Element::with_children(
-                lowercase_crc32("m_settings"),
-                vec![
-                    setting(
-                        "Sprint_InputMode_PressAndHold",
-                        "g_PlayerSetting_Sprint_InputMode",
-                    ),
-                    Element::with_children(
-                        lowercase_crc32("element"),
-                        vec![text(SETTING_NAME_FIELD, "NotASetting")],
-                    ),
-                    setting("LockedStrafeMovement", "g_PlayerSetting_StrafeCamera"),
-                ],
-            )],
-            ..Element::default()
-        };
-        assert_eq!(
-            player_settings(&root),
-            ["Sprint_InputMode_PressAndHold", "LockedStrafeMovement"]
-        );
     }
 
     #[test]
@@ -2875,9 +2798,6 @@ mod tests {
             actions: vec![ActionList::parse(AIM_ACTION_LIST).expect("actions")],
             action_paths: vec![String::new()],
             grid: Vec::new(),
-            grid_aliases: Vec::new(),
-            grid_rules: Vec::new(),
-            virtual_input_lists: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: None,
@@ -2894,7 +2814,6 @@ mod tests {
             slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
-            player_settings: Vec::new(),
         };
         let rows = BundleRows {
             weapons: BTreeMap::from([

@@ -405,11 +405,6 @@ impl PlayerFishing {
         self.hooked_bait.as_deref()
     }
 
-    /// The newest state entered.
-    pub(super) const fn state(&self) -> FishingState {
-        self.state
-    }
-
     fn enter(&mut self, state: FishingState) {
         self.state = state;
         self.steps.unacknowledged.push(StateTransition {

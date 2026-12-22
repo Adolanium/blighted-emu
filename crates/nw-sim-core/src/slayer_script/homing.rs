@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The `Homing` step of a player's script: which target it turns and moves the body to, and by
+//! how much in one record.
+//!
+//! **Observed** (build 25810808, C text): the step's start `FUN_14460f6a0` keeps the body's place
+//! and way, its update `FUN_1446145a0` finds the target (`FUN_144604070`, the score
+//! `FUN_145be0ea0`), turns the body (`FUN_144620bd0`) and moves it (`FUN_14460af50`:
+//! `FUN_14460b180` by time, `FUN_14460b370` by velocity). **Inferred**: the best target is the
+//! one with the highest score, and a homing by time takes the body in place of the clip's root
+//! (it calls the interface's entries `0x600` and `0x640` with zeros).
+//!
+//! The one step that also moves the body up (`m_allowUpwardsMovement`) moves it on the ground
+//! plane only: the body's step has no height.
+
+use super::steps::HomingStep;
+use crate::among::CharacterBody;
+use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
+use crate::steering::yaw_gap;
+use crate::tracking::HOMING_STOP_GAP_M;
+
+/// The frame rate an exponential turn counts in (`_DAT_14808c56c`).
+const EXPONENTIAL_FRAME_RATE: f32 = 30.000_028;
+/// Places this near are one place, m, and ways this near one way, rad.
+const CLOSE: f32 = 1e-3;
+/// Half, for the width of the cone on each side.
+const HALF: f32 = 0.5;
+
+/// A body it can go to, with its number.
+pub type Target = (u64, CharacterBody);
+
+/// A homing of a player's script as it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomingRun {
+    step: HomingStep,
+    /// Where the body stood at its start, m.
+    start: [f32; 3],
+    /// The way it looks for targets, rad: the body's at its start, or its keys'.
+    way_rad: f32,
+    /// The target it keeps ([`HomingStep::locks_place`], [`HomingStep::switches_target`]).
+    target: Option<Target>,
+    /// How long it moved by time, s.
+    moved_s: f32,
+    turned: bool,
+    arrived: bool,
+    /// The way it gave the body last, rad.
+    yaw: f32,
+}
+
+/// What a homing reads of the body in one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomingBody {
+    /// Where it stands, m.
+    pub at: [f32; 3],
+    /// The way its keys ask for, rad; `None` with no key.
+    pub input_way_rad: Option<f32>,
+}
+
+impl HomingRun {
+    /// The homing `step` of a body at `body.at` that looks along `yaw_rad`.
+    #[must_use]
+    pub fn new(step: HomingStep, body: HomingBody, yaw_rad: f32) -> Self {
+        Self {
+            step,
+            start: body.at,
+            way_rad: body.input_way_rad.unwrap_or(yaw_rad),
+            target: None,
+            moved_s: 0.0,
+            turned: false,
+            arrived: false,
+            yaw: yaw_rad,
+        }
+    }
+
+    /// The way it turned the body last, rad; `None` while it has no target.
+    #[must_use]
+    pub fn yaw(&self) -> Option<f32> {
+        self.target.map(|_| self.yaw)
+    }
+
+    /// How well `body` fits as its target; `None` when it is out of reach.
+    fn score(&self, body: &CharacterBody) -> Option<f32> {
+        let step = &self.step;
+        let height = body.feet_m - self.start[2];
+        if height.abs() > step.height_m {
+            return None;
+        }
+        let near = body.nearest_middle(self.start[0], self.start[1]);
+        let to = [near[0] - self.start[0], near[1] - self.start[1]];
+        let edge_m = if step.ai_radius { body.radius_m } else { 0.0 };
+        let distance = (to[0].hypot(to[1]) - edge_m).max(0.0);
+        if distance > step.radius_m {
+            return None;
+        }
+        let whole = to[0].hypot(to[1]);
+        if whole <= CLOSE {
+            return Some(0.0);
+        }
+        let (forward, right) = yaw_axes(self.way_rad);
+        let ahead = (forward[0] * to[0] + forward[1] * to[1]) / whole;
+        let aside_m = (right[0] * to[0] + right[1] * to[1]).abs();
+        let edge = step.max_angle_deg.to_radians().cos();
+        let in_cone = ahead >= edge || (ahead >= 0.0 && aside_m <= step.cone_width_m * HALF);
+        if !in_cone {
+            return None;
+        }
+        let level = if step.height_m > 0.0 {
+            1.0 - (height / step.height_m).abs()
+        } else {
+            1.0
+        };
+        let share = distance / step.radius_m.max(CLOSE);
+        let angle = ((ahead - edge) / (1.0 - edge).max(f32::EPSILON)).clamp(0.0, 1.0);
+        Some(
+            level * step.height_weight
+                + (1.0 - share * share) * step.radius_weight
+                + angle * step.angle_weight,
+        )
+    }
+
+    /// Its target among `bodies`: the locked one `locked` when it is in reach, else the best.
+    fn find<'b>(&self, locked: Option<u64>, bodies: &'b [Target]) -> Option<&'b Target> {
+        let scored = || {
+            bodies
+                .iter()
+                .filter_map(|target| Some((self.score(&target.1)?, target)))
+        };
+        scored()
+            .find(|(_, target)| Some(target.0) == locked)
+            .or_else(|| scored().max_by(|one, other| one.0.total_cmp(&other.0)))
+            .map(|(_, target)| target)
+    }
+
+    /// Finds its target among `bodies` for this record. It follows the one it has, but for a lock
+    /// on another and for [`HomingStep::switches_target`].
+    fn follow(&mut self, locked: Option<u64>, bodies: &[Target]) {
+        let held = self
+            .target
+            .filter(|_| locked.is_none() && !self.step.switches_target);
+        self.target = match held {
+            Some((number, _)) => bodies.iter().find(|target| target.0 == number).copied(),
+            None => self.find(locked, bodies).copied(),
+        }
+        .or(self.target);
+    }
+
+    /// Turns and moves the step `asked` of the body `body` in a record of `frame_s` seconds, with
+    /// the target `locked` of the player's lock and the bodies `bodies` around it.
+    #[must_use]
+    pub fn drive(
+        &mut self,
+        asked: ScriptedStep,
+        body: HomingBody,
+        (locked, bodies): (Option<u64>, &[Target]),
+        frame_s: f32,
+    ) -> ScriptedStep {
+        if !(self.step.locks_place && self.target.is_some()) {
+            if !self.step.repeats_input
+                && let Some(way) = body.input_way_rad
+            {
+                self.way_rad = way;
+            }
+            self.follow(locked, bodies);
+        }
+        let at = [body.at[0], body.at[1]];
+        let Some((_, target)) = self.target else {
+            // With no target it can still turn to the keys' way; it moves to targets only.
+            let falls_back = self.step.falls_back_to_input;
+            let yaw = if falls_back {
+                self.turn(asked.yaw, self.way_rad, frame_s)
+            } else {
+                asked.yaw
+            };
+            return ScriptedStep { yaw, ..asked };
+        };
+        let middle = target.nearest_middle(at[0], at[1]);
+        let to = [middle[0] - at[0], middle[1] - at[1]];
+        let distance = to[0].hypot(to[1]);
+        if distance <= CLOSE {
+            return asked;
+        }
+        let yaw = self.turn(asked.yaw, (-to[0]).atan2(to[1]), frame_s);
+        if !self.step.moves || self.arrived {
+            return ScriptedStep { yaw, ..asked };
+        }
+        let by_time = self.step.velocity_mps <= 0.0;
+        let gap = target.radius_m + HOMING_STOP_GAP_M + self.step.stop_distance_m;
+        let goal = self.goal(at, middle, distance, gap);
+        let left = [goal[0] - at[0], goal[1] - at[1]];
+        let left_m = left[0].hypot(left[1]);
+        let move_m = if by_time {
+            self.by_time(at, goal, frame_s)
+        } else if left_m > CLOSE {
+            let share = (self.step.velocity_mps * frame_s / left_m).min(1.0);
+            left.map(|part| part * share)
+        } else {
+            [0.0; 2]
+        };
+        let still_m = (left[0] - move_m[0]).hypot(left[1] - move_m[1]);
+        let over = by_time && self.moved_s > self.step.duration_s;
+        self.arrived = over || (still_m <= CLOSE && !self.step.moves_on);
+        let move_m = if by_time {
+            move_m
+        } else {
+            [asked.move_m[0] + move_m[0], asked.move_m[1] + move_m[1]]
+        };
+        ScriptedStep { move_m, yaw }
+    }
+
+    /// Where the body goes: `gap` metres before the target's middle line, its own place when it
+    /// is nearer, and no farther from its start than [`HomingStep::most_distance_m`].
+    fn goal(&self, at: [f32; 2], middle: [f32; 2], distance: f32, gap: f32) -> [f32; 2] {
+        if distance <= gap {
+            return at;
+        }
+        let share = gap / distance;
+        let goal = [
+            middle[0] - (middle[0] - at[0]) * share,
+            middle[1] - (middle[1] - at[1]) * share,
+        ];
+        let way = [goal[0] - self.start[0], goal[1] - self.start[1]];
+        let way_m = way[0].hypot(way[1]);
+        let most_m = self.step.most_distance_m;
+        if most_m <= 0.0 || way_m <= most_m {
+            return goal;
+        }
+        [
+            self.start[0] + way[0] * most_m / way_m,
+            self.start[1] + way[1] * most_m / way_m,
+        ]
+    }
+
+    /// The move of a record by time: the smooth step `(3 - 2t)t²` of the way from the start to
+    /// `goal`, at most the whole [`HomingStep::most_distance_m`] over the duration a second.
+    fn by_time(&mut self, at: [f32; 2], goal: [f32; 2], frame_s: f32) -> [f32; 2] {
+        self.moved_s += frame_s;
+        let duration_s = self.step.duration_s;
+        let time = if duration_s > 0.0 {
+            (self.moved_s / duration_s).min(1.0)
+        } else {
+            1.0
+        };
+        let share = (3.0 - (time + time)) * time * time;
+        let step = [0, 1]
+            .map(|axis| self.start[axis] + (goal[axis] - self.start[axis]) * share - at[axis]);
+        let step_m = step[0].hypot(step[1]);
+        if self.step.most_distance_m <= 0.0 || duration_s <= 0.0 {
+            return step;
+        }
+        let most_m = self.step.most_distance_m / duration_s * frame_s;
+        if step_m <= most_m {
+            return step;
+        }
+        step.map(|part| part * most_m / step_m)
+    }
+
+    /// The yaw `from` turned toward `to` for `frame_s` seconds. It stops once it is there, but
+    /// for [`HomingStep::turns_on`].
+    fn turn(&mut self, from: f32, to: f32, frame_s: f32) -> f32 {
+        if self.turned {
+            self.yaw = from;
+            return from;
+        }
+        let gap = yaw_gap(from, to);
+        let rate = self.step.turn_rate;
+        let most = if self.step.exponential {
+            let kept = (1.0 - rate).clamp(0.0, 1.0);
+            (1.0 - kept.powf(frame_s * EXPONENTIAL_FRAME_RATE)) * gap.abs()
+        } else {
+            (rate * frame_s).to_radians()
+        };
+        let turn = gap.clamp(-most, most);
+        self.turned = turn.abs() <= CLOSE && !self.step.turns_on;
+        self.yaw = wrap_angle(from + turn);
+        self.yaw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME_S: f32 = 1.0 / 30.0;
+    const REACH_M: f32 = 5.0;
+    const DURATION_S: f32 = 0.3;
+    const RADIUS_M: f32 = 0.4;
+    const REST: ScriptedStep = ScriptedStep {
+        move_m: [0.0; 2],
+        yaw: 0.0,
+    };
+
+    fn step() -> HomingStep {
+        HomingStep {
+            locks_place: false,
+            exponential: false,
+            falls_back_to_input: false,
+            repeats_input: false,
+            turn_rate: 720.0,
+            radius_m: REACH_M,
+            max_angle_deg: 45.0,
+            height_m: 2.0,
+            radius_weight: 1.0,
+            angle_weight: 1.0,
+            height_weight: 0.0,
+            cone_width_m: 0.0,
+            moves: true,
+            stop_distance_m: 0.0,
+            duration_s: DURATION_S,
+            velocity_mps: 0.0,
+            most_distance_m: 0.0,
+            turns_on: false,
+            moves_on: false,
+            upwards: false,
+            ai_radius: false,
+            camera_lock: false,
+            arc: false,
+            switches_target: false,
+            arc_ahead: 0.0,
+            arc_raise_m: 0.0,
+        }
+    }
+
+    fn foe(x: f32, y: f32) -> CharacterBody {
+        CharacterBody {
+            x,
+            y,
+            feet_m: 0.0,
+            radius_m: RADIUS_M,
+            height_m: 1.8,
+            half_line_m: [0.0; 2],
+        }
+    }
+
+    /// Runs `run` for a second among `bodies`; gives the body's last place and yaw.
+    fn play(mut run: HomingRun, bodies: &[Target]) -> ([f32; 2], f32) {
+        let mut at = [0.0; 3];
+        let mut yaw = 0.0;
+        for _ in 0..30 {
+            let body = HomingBody {
+                at,
+                input_way_rad: None,
+            };
+            let done = run.drive(ScriptedStep { yaw, ..REST }, body, (None, bodies), FRAME_S);
+            at[0] += done.move_m[0];
+            at[1] += done.move_m[1];
+            yaw = done.yaw;
+        }
+        ([at[0], at[1]], yaw)
+    }
+
+    fn from_rest(step: HomingStep) -> HomingRun {
+        let body = HomingBody {
+            at: [0.0; 3],
+            input_way_rad: None,
+        };
+        HomingRun::new(step, body, 0.0)
+    }
+
+    /// The body goes to a target in reach and stops before its capsule, turned to it.
+    #[test]
+    fn it_takes_the_body_to_its_target() {
+        let target = foe(1.0, 3.0);
+        let (at, yaw) = play(from_rest(step()), &[(1, target)]);
+        let left = (target.x - at[0]).hypot(target.y - at[1]);
+        assert!((left - RADIUS_M - HOMING_STOP_GAP_M).abs() < 0.01, "{at:?}");
+        assert!((yaw - (-1.0_f32).atan2(3.0)).abs() < 0.01, "{yaw}");
+    }
+
+    /// A homing with a velocity goes by it.
+    #[test]
+    fn a_velocity_moves_it_by_the_record() {
+        const SPEED_MPS: f32 = 6.0;
+        let mut run = from_rest(HomingStep {
+            velocity_mps: SPEED_MPS,
+            ..step()
+        });
+        let body = HomingBody {
+            at: [0.0; 3],
+            input_way_rad: None,
+        };
+        let done = run.drive(REST, body, (None, &[(1, foe(0.0, 4.0))]), FRAME_S);
+        assert!((done.move_m[1] - SPEED_MPS * FRAME_S).abs() < CLOSE);
+    }
+
+    /// Targets behind the body, too far and too high are out of reach: the body stays.
+    #[test]
+    fn it_leaves_a_target_out_of_reach() {
+        let high = CharacterBody {
+            feet_m: 3.0,
+            ..foe(0.0, 2.0)
+        };
+        for body in [foe(0.0, -2.0), foe(0.0, REACH_M + 1.0), high] {
+            assert_eq!(play(from_rest(step()), &[(1, body)]), ([0.0; 2], 0.0));
+        }
+    }
+
+    /// The nearer of two targets on one line wins; the lock wins over both.
+    #[test]
+    fn the_score_and_the_lock_pick_the_target() {
+        let (near, far) = ((1, foe(0.0, 2.0)), (2, foe(0.0, 4.0)));
+        let run = from_rest(step());
+        assert_eq!(run.find(None, &[far, near]), Some(&near));
+        assert_eq!(run.find(Some(far.0), &[near, far]), Some(&far));
+    }
+
+    /// It follows its first target when a nearer one comes, but for a homing that switches.
+    #[test]
+    fn it_keeps_its_target() {
+        let (near, far) = ((1, foe(0.0, 2.0)), (2, foe(0.0, 4.0)));
+        for (switches_target, held) in [(false, far.0), (true, near.0)] {
+            let mut run = from_rest(HomingStep {
+                switches_target,
+                ..step()
+            });
+            run.follow(None, &[far]);
+            run.follow(None, &[near, far]);
+            assert_eq!(run.target.map(|target| target.0), Some(held));
+        }
+    }
+
+    /// It goes no farther than its most distance.
+    #[test]
+    fn it_stops_at_its_most_distance() {
+        const MOST_M: f32 = 1.0;
+        let (at, _) = play(
+            from_rest(HomingStep {
+                most_distance_m: MOST_M,
+                ..step()
+            }),
+            &[(1, foe(0.0, 4.5))],
+        );
+        assert!(at[1] <= MOST_M + CLOSE && at[1] > 0.8, "{at:?}");
+    }
+}

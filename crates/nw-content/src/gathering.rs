@@ -69,19 +69,16 @@ pub struct Gatherable {
     pub tradeskill: Option<String>,
     /// It needs its tradeskill's tool (`Restriction` ToolRequired).
     pub tool_required: bool,
-    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action (chopping,
-    /// cutting, dressing, mining, the Azoth staff). Retail put the drawn weapon away for 1,351
-    /// of 1,449 gathers by hand and for none of 827 with a tool (721 ledgers).
-    pub by_hand: bool,
+    /// `GatheringType`: the tool's action that takes it (chopping, cutting, dressing, mining, the
+    /// Azoth staff).
+    pub gathering_type: Option<String>,
     /// `GameEventID`: the game event of a gather of it (`MSQ_CorruptedNodule_1_interact` for a
     /// quest nodule, which a quest's `TaskGameEvent` counts).
     pub game_event: Option<String>,
-    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state
-    /// ([`crate::player_cage::PlayerCage::gather_tag`]).
+    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state.
     pub action: Option<String>,
     /// `GatheringFragment`: the fragment the gatherer plays in place of the gather's own
-    /// (`FUN_14440e3e0` reads the column; the runner's `start_fragment` holds the retail
-    /// starts that show it).
+    /// (`FUN_14440e3e0` reads the column).
     pub fragment: Option<String>,
 }
 
@@ -98,9 +95,22 @@ pub struct Gatherables {
     /// The gatherers each group gatherable needs, by the CRC-32 of its lowercase id
     /// ([`Gatherables::gatherers_needed`]).
     gatherers_needed: HashMap<u32, u32>,
+    /// The CRC-32 of the lowercase `IdleFragment` of each gatherable that has one, by the CRC-32
+    /// of its lowercase id ([`Gatherables::gathering_tag`]).
+    idle_fragments: HashMap<u32, u32>,
 }
 
 impl Gatherable {
+    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action. Retail put
+    /// the drawn weapon away for 1,351 of 1,449 gathers by hand and for none of 827 with a tool
+    /// (721 ledgers).
+    #[must_use]
+    pub fn by_hand(&self) -> bool {
+        self.gathering_type
+            .as_deref()
+            .is_none_or(|kind| kind == BY_HAND)
+    }
+
     /// It is a corpse to skin (`Tradeskill` Skinning).
     pub fn skinning(&self) -> bool {
         self.tradeskill.as_deref() == Some(SKINNING)
@@ -163,10 +173,7 @@ impl Gatherables {
                 loot_container: row.is_loot_container.unwrap_or_default(),
                 tradeskill: row.tradeskill.clone(),
                 tool_required: row.restriction.as_deref() == Some(TOOL_REQUIRED),
-                by_hand: row
-                    .gathering_type
-                    .as_deref()
-                    .is_none_or(|kind| kind == BY_HAND),
+                gathering_type: row.gathering_type.clone(),
                 game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
                 action: row.gathering_action.clone(),
                 fragment: row
@@ -189,6 +196,10 @@ impl Gatherables {
             let needed = u32::try_from(row.num_required_to_gather?).ok()?;
             (needed > ONE_GATHERER).then_some((row.gatherable_id.as_str(), needed))
         }))
+        .with_idle_fragments(rows().filter_map(|row| {
+            let idle = row.idle_fragment.as_deref()?;
+            (!idle.is_empty()).then_some((row.gatherable_id.as_str(), idle))
+        }))
     }
 
     /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, none ends
@@ -202,6 +213,36 @@ impl Gatherables {
             kept_progress: HashSet::new(),
             impact_ends: HashSet::new(),
             gatherers_needed: HashMap::new(),
+            idle_fragments: HashMap::new(),
+        }
+    }
+
+    /// The same gatherables, with each gatherable of `idle` (id and `IdleFragment`, in any case)
+    /// waiting for its other gatherers in that fragment.
+    #[must_use]
+    pub fn with_idle_fragments<'a>(
+        mut self,
+        idle: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        self.idle_fragments.extend(
+            idle.into_iter()
+                .map(|(id, fragment)| (lowercase_crc32(id), lowercase_crc32(fragment))),
+        );
+        self
+    }
+
+    /// The CRC-32 of the lowercase tag of the animation a player plays while `gatherers` players
+    /// gather the gatherable whose lowercase id has the CRC-32 `crc`: its `GatheringFragment`
+    /// once all it needs are there, else its `IdleFragment`; `None` when its row names none.
+    /// Observed: the client's `FUN_1448fee10` gives the first (`+0xd8`) for a need (`+0xe4`)
+    /// below 2 or equal to the gatherers (`+0xe0`), and the second (`+0xdc`) otherwise.
+    pub fn gathering_tag(&self, crc: u32, gatherers: u32) -> Option<u32> {
+        let needed = self.gatherers_needed(crc);
+        if needed <= ONE_GATHERER || needed == gatherers {
+            let gatherable = self.get(crc)?;
+            gatherable.fragment.as_deref().map(lowercase_crc32)
+        } else {
+            self.idle_fragments.get(&crc).copied()
         }
     }
 
@@ -927,7 +968,7 @@ mod tests {
             loot_container: false,
             tradeskill: tradeskill.map(str::to_owned),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,
@@ -999,7 +1040,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,

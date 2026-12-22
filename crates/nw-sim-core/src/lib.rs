@@ -6,9 +6,6 @@
 
 pub mod among;
 pub mod brain;
-pub mod cage_body;
-pub mod cage_runner;
-pub mod cage_sources;
 pub mod camera_check;
 pub mod cells;
 pub mod character;
@@ -16,12 +13,14 @@ pub mod combat;
 pub mod equip_load;
 pub mod footing;
 pub mod grid;
+pub mod hit_tests;
 pub mod interest;
 pub mod level_ground;
 pub mod map_cut;
 pub mod movement;
 pub mod new_player;
 mod round_bottom;
+pub mod slayer_script;
 pub mod steering;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;

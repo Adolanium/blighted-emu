@@ -278,6 +278,11 @@ impl Performance {
         }
     }
 
+    /// Whether `performer` plays in it, before it goes.
+    fn played_by(&self, performer: u64) -> bool {
+        self.performer == performer && self.stage != PerformanceStage::Ending
+    }
+
     /// The stage changes to `stage`, with the next `errorSync`.
     fn enter(&mut self, stage: PerformanceStage) {
         self.stage = stage;
@@ -415,13 +420,19 @@ impl Performances {
         })
     }
 
+    /// The stage of the performance `performer` plays in; `Unknown` (0) for none.
+    pub(super) fn stage_of(&self, performer: u64) -> PerformanceStage {
+        self.by_number
+            .values()
+            .find(|performance| performance.played_by(performer))
+            .map_or(PerformanceStage::Unknown, |performance| performance.stage)
+    }
+
     /// The performance of performer `performer`.
     fn of_performer(&mut self, performer: u64) -> Option<(u64, &mut Performance)> {
         self.by_number
             .iter_mut()
-            .find(|(_, performance)| {
-                performance.performer == performer && performance.stage != PerformanceStage::Ending
-            })
+            .find(|(_, performance)| performance.played_by(performer))
             .map(|(number, performance)| (*number, performance))
     }
 }

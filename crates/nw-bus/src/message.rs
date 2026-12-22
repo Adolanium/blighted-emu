@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use nw_formats::mannequin::AccuracyBonus;
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
-use nw_sim_core::cage_runner::{LayerPlay, RunnerState};
+use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -225,6 +226,9 @@ pub struct Admit {
     pub entity: u64,
     /// Where the player appears.
     pub position: Point,
+    /// Where its body faces there (yaw, radians); `None` at a start point.
+    #[serde(default)]
+    pub facing: Option<f32>,
     /// Whether to send the login messages; a resumed player already has them.
     pub login: bool,
     /// The handoff count the player starts with: 0, or the count of a resume.
@@ -680,7 +684,7 @@ pub struct HandoffOffer {
     pub holds: StaffHolds,
     /// How the player moves at the handoff: the taker goes on from it. `None` for a player that
     /// enters a new level. Live 2026-12-11 (sim log and client trace, mounted
-    /// crossings): a taker that started the body standing and its script runner fresh played
+    /// crossings): a taker that started the body standing and its layers fresh played
     /// `MountMountUp` (wire 2374) again from the giver's records and held the mount still.
     #[serde(default)]
     pub motion: Option<HandoffMotion>,
@@ -708,7 +712,7 @@ pub struct HandoffMotion {
     pub counter: Option<u16>,
     /// The body: its speed, facing, jump, dodge, climb and mount pace.
     pub body: Character,
-    /// The player's script runner.
+    /// What the player's script plays.
     pub runner: RunnerMotion,
     /// The mount's stamina and dash.
     pub mount: MountMotion,
@@ -737,14 +741,11 @@ pub struct OwnStream {
     pub view: Option<[f32; 2]>,
 }
 
-/// The player's script runner at a handoff: the taker's runner goes on from it, with the
-/// actions it runs and the layers it plays.
+/// What the player's script played at a handoff: the taker's own states go on from it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerMotion {
-    /// The runner's own state.
-    pub state: RunnerState,
     /// The layers it played after the newest record.
-    pub plays: Vec<LayerPlay>,
+    pub plays: Vec<Layer>,
     /// The record counter in which each layer's fragment started, first layer first.
     pub started: Vec<u16>,
     /// Seconds into the first slot's sequence; `None` before the runner played one.
@@ -753,6 +754,8 @@ pub struct RunnerMotion {
     pub body_start_s: f32,
     /// The frame time of the newest record, s.
     pub newest_frame_s: f32,
+    /// The weapon accuracy bonus the fragments left.
+    pub accuracy: AccuracyBonus,
     /// The player's settings mask (message 2515).
     pub settings: u32,
     /// The client climbs and vaults on its own (message 4272, sent once per spawn).
@@ -2100,6 +2103,13 @@ pub struct Hit {
     /// thousandths ([`Hit::block_stamina_milli`]'s unit); 0 for a hit on a mob.
     #[serde(default)]
     pub breakout_milli: u32,
+    /// A hit on a player: its damage row forces it.
+    #[serde(default)]
+    pub forced: bool,
+    /// A mob's hit on a player: the key of its damage row (the CRC-32 of the table's and of the
+    /// row's lowercase id), which says how it moves the player.
+    #[serde(default)]
+    pub row: Option<(u32, u32)>,
 }
 
 /// A kill of a mob that credits a player of another sim (the mob's sim gives each credited
@@ -2770,6 +2780,7 @@ mod tests {
             name: "Ada".to_owned(),
             entity: CONNECTION,
             position: POINT,
+            facing: Some(1.5),
             login: true,
             handoffs: 0,
             bundles_sent: 0,
@@ -2940,12 +2951,15 @@ mod tests {
                 counter: Some(25_951),
                 body: Character::new(Position::from(POINT)),
                 runner: RunnerMotion {
-                    state: RunnerState::standing(),
                     plays: Vec::new(),
                     started: vec![25_950, 25_940],
                     body_s: Some(0.4),
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
+                    accuracy: AccuracyBonus {
+                        stance: Some(12.25),
+                        movement: None,
+                    },
                     settings: 2,
                     auto_traverse: true,
                 },
@@ -3290,6 +3304,8 @@ mod tests {
             hit_stun: 0,
             stagger_milli: 0,
             breakout_milli: 0,
+            forced: false,
+            row: None,
         });
         round_trip(Hit {
             target: CONNECTION,
@@ -3304,6 +3320,8 @@ mod tests {
             hit_stun: 18,
             stagger_milli: 50_000,
             breakout_milli: 0,
+            forced: true,
+            row: Some((7, 9)),
         });
     }
 

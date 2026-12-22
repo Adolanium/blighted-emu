@@ -50,6 +50,8 @@ const SURFACES: usize = 5;
 pub struct SurfaceSpeeds {
     /// `<Surface>MaxSpeed`: the run.
     pub max_speed: f64,
+    /// `<Surface>MinSpeed`.
+    pub min_speed: f64,
     /// `<Surface>WalkSpeed`: with the walk key.
     pub walk_speed: f64,
     /// `<Surface>SlowWalkSpeed`: with the walk key and the slow walk setting.
@@ -116,6 +118,16 @@ impl MountStaminaRules {
     }
 }
 
+/// How a slope changes a mount's speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MountSlope {
+    /// `UphillAngleThreshold` or `DownhillAngleThreshold`, degrees: a slope from it on counts.
+    pub angle_deg: f32,
+    /// `UphillSpeedAccelScaler` or `DownhillSpeedAccelScaler`: the slope's share of the speed and
+    /// the acceleration.
+    pub scale: f32,
+}
+
 /// One `MountMovementData` row.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MountMovement {
@@ -125,6 +137,12 @@ pub struct MountMovement {
     pub dash_speed_scale: f64,
     /// `DashAccelScaler`: the dash's share of the acceleration.
     pub dash_acceleration_scale: f64,
+    /// `GravityMod`.
+    pub gravity: f64,
+    /// Up a slope.
+    pub uphill: MountSlope,
+    /// Down a slope.
+    pub downhill: MountSlope,
     /// The stamina.
     pub stamina: MountStaminaRules,
 }
@@ -146,7 +164,7 @@ impl MountMovement {
 
     fn of_row(row: &MountMovementData) -> Self {
         let speeds =
-            |max: f64,
+            |[max, min]: [f64; 2],
              walk: f64,
              slow_walk: f64,
              accel: f64,
@@ -156,6 +174,7 @@ impl MountMovement {
              (turn, turn_gamepad, walk_turn_rate): (TurnRates, TurnRates, f64)| {
                 SurfaceSpeeds {
                     max_speed: max,
+                    min_speed: min,
                     walk_speed: walk,
                     slow_walk_speed: slow_walk,
                     acceleration: accel,
@@ -167,6 +186,12 @@ impl MountMovement {
                     walk_turn_rate,
                 }
             };
+        // Whole degrees and shares near 1.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let slope = |angle: i64, scale: f64| MountSlope {
+            angle_deg: angle as f32,
+            scale: scale as f32,
+        };
         let turning = |speeds: [i64; 3], rates: [f64; 3]| TurnRates {
             speeds: speeds.map(|speed| speed as f64),
             rates,
@@ -174,7 +199,7 @@ impl MountMovement {
         Self {
             surfaces: [
                 speeds(
-                    row.on_road_max_speed,
+                    [row.on_road_max_speed, row.on_road_min_speed],
                     row.on_road_walk_speed,
                     row.on_road_slow_walk_speed,
                     row.on_road_accel as f64,
@@ -210,7 +235,7 @@ impl MountMovement {
                     ),
                 ),
                 speeds(
-                    row.off_road_max_speed,
+                    [row.off_road_max_speed, row.off_road_min_speed],
                     row.off_road_walk_speed,
                     row.off_road_slow_walk_speed as f64,
                     row.off_road_accel,
@@ -246,7 +271,10 @@ impl MountMovement {
                     ),
                 ),
                 speeds(
-                    row.in_very_shallow_water_max_speed,
+                    [
+                        row.in_very_shallow_water_max_speed,
+                        row.in_very_shallow_water_min_speed,
+                    ],
                     row.in_very_shallow_water_walk_speed,
                     row.in_very_shallow_water_slow_walk_speed,
                     row.in_very_shallow_water_accel,
@@ -282,7 +310,10 @@ impl MountMovement {
                     ),
                 ),
                 speeds(
-                    row.in_shallow_water_max_speed,
+                    [
+                        row.in_shallow_water_max_speed,
+                        row.in_shallow_water_min_speed,
+                    ],
                     row.in_shallow_water_walk_speed as f64,
                     row.in_shallow_water_slow_walk_speed,
                     row.in_shallow_water_accel,
@@ -318,7 +349,7 @@ impl MountMovement {
                     ),
                 ),
                 speeds(
-                    row.in_deep_water_max_speed,
+                    [row.in_deep_water_max_speed, row.in_deep_water_min_speed],
                     row.in_deep_water_walk_speed,
                     row.in_deep_water_slow_walk_speed,
                     row.in_deep_water_accel as f64,
@@ -356,6 +387,12 @@ impl MountMovement {
             ],
             dash_speed_scale: row.dash_speed_scaler,
             dash_acceleration_scale: row.dash_accel_scaler,
+            gravity: row.gravity_mod as f64,
+            uphill: slope(row.uphill_angle_threshold, row.uphill_speed_accel_scaler),
+            downhill: slope(
+                row.downhill_angle_threshold,
+                row.downhill_speed_accel_scaler,
+            ),
             stamina: MountStaminaRules {
                 max: row.stamina_max as f64,
                 regen_rate: row.stamina_regen_rate as f64,

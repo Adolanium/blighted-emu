@@ -189,9 +189,6 @@ const NO_NAME: &[u8] = &[];
 /// The server tick a hand gather ends on (retail flint 0.25 s ended 300 to 307 ms after the
 /// accept: the gather time rounded up to the tick, plus one).
 const GATHER_TICK_MS: u64 = 33;
-/// The marker of a gather fragment's impact (`GatherMomentOfImpact`: 867 to 1,000 ms of the 2H
-/// pick's `Gather`, 500 to 700 ms of the 2H axe's).
-pub(super) const GATHER_IMPACT_MARKER: &str = "GatherMomentOfImpact";
 /// How long a gather that ends at an impact waits past its end for one at most: the longest
 /// gather fragment with an impact marker (`Dressing`, 4,700 ms, build 25810808), as the first
 /// impact after the end comes within one swing. Inferred: a gather whose player's script plays
@@ -452,7 +449,7 @@ impl OpenGather {
 }
 
 /// The impacts of a player's gather swings: when the latest one started. A swing's impact is
-/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::cage::step`]).
+/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::script_step::run_record`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct GatherImpacts {
     /// The marker holds after the latest record.
@@ -477,31 +474,38 @@ impl GatherImpacts {
     }
 }
 
-/// What the player script runner reads of a player's open gather ([`super::cage::step`]).
+/// What the player's script reads of its open gather ([`super::script_step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct CageGather<'a> {
-    /// The gatherable's gathering action ([`Gatherable::action`]): its Mannequin tag is the one
-    /// the source `InteractingGatherable` gives the tag state
-    /// ([`nw_content::player_cage::PlayerCage::gather_tag`]).
-    pub(super) action: Option<&'a str>,
-    /// The gatherable's fragment ([`Gatherable::fragment`]): the gather plays it in place of its
-    /// own.
-    pub(super) fragment: Option<&'a str>,
+pub(super) struct ScriptGather<'a> {
     /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
     /// ([`super::gear::Gear::hold_tool`]).
     pub(super) tool_slot: Option<u32>,
+    /// The gatherable's gathering type ([`Gatherable::gathering_type`]).
+    pub(super) kind: Option<&'a str>,
+    /// The tag of the animation the gather plays ([`Gatherables::gathering_tag`]).
+    pub(super) tag: Option<u32>,
 }
 
-/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player
-/// script runner reads it; `None` when the player gathers nothing.
-pub(super) fn cage_gather(open: &[OpenGather], number: u64) -> Option<CageGather<'_>> {
-    open.iter()
-        .find(|gather| gather.number == number)
-        .map(|gather| CageGather {
-            action: gather.gatherable.action.as_deref(),
-            fragment: gather.gatherable.fragment.as_deref(),
-            tool_slot: tool_slot(&gather.gatherable),
-        })
+/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player's
+/// script reads it, with the rows of `gatherables`; `None` when the player gathers nothing.
+pub(super) fn script_gather<'a>(
+    open: &'a [OpenGather],
+    gatherables: &nw_content::gathering::Gatherables,
+    number: u64,
+) -> Option<ScriptGather<'a>> {
+    let gather = open.iter().find(|gather| gather.number == number)?;
+    let together = open
+        .iter()
+        .filter(|other| other.group && other.request.target == gather.request.target)
+        .count();
+    Some(ScriptGather {
+        tool_slot: tool_slot(&gather.gatherable),
+        kind: gather.gatherable.gathering_type.as_deref(),
+        tag: gatherables.gathering_tag(
+            lowercase_crc32(&gather.gatherable.id),
+            u32::try_from(together).unwrap_or(u32::MAX),
+        ),
+    })
 }
 
 /// The lock an instanced object's gather leaves for its gatherer ([`SimWorld::lock_of`],
@@ -736,7 +740,7 @@ impl SimWorld {
             return;
         }
         let tool_efficiency =
-            (!gatherable.by_hand).then(|| self.gather_efficiency(entity, &gatherable));
+            (!gatherable.by_hand()).then(|| self.gather_efficiency(entity, &gatherable));
         let needed = request.gatherable.map_or(ONE_GATHERER, |crc| {
             self.content.gatherables.gatherers_needed(crc)
         });
@@ -3280,7 +3284,7 @@ pub(crate) mod tests {
     const KEY: &str = "0402_0401_BileSoakedMeat";
     pub(crate) const PICK: &str = "2hPickT1";
     const MINING_EVENT: &str = "Gather_MiningT1";
-    /// The vein's `GatheringAction`.
+    /// The vein's `GatheringAction` and `GatheringType`.
     const MINING_ACTION: &str = "Mining";
     /// `Gather_MiningT1`'s Mining experience (build 25810808).
     const MINING_REWARD: f64 = 64.0;
@@ -3301,7 +3305,7 @@ pub(crate) mod tests {
             loot_container: false,
             tradeskill: (!by_hand).then(|| "Mining".to_owned()),
             tool_required: !by_hand,
-            by_hand,
+            gathering_type: (!by_hand).then(|| MINING_ACTION.to_owned()),
             game_event: (!by_hand).then(|| MINING_EVENT.to_owned()),
             action: (!by_hand).then(|| MINING_ACTION.to_owned()),
             fragment: None,
@@ -3428,7 +3432,7 @@ pub(crate) mod tests {
         (world, entity)
     }
 
-    fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
+    pub(crate) fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
         InteractionRequest {
             target: [target; RAW_ID_LEN],
             target_entity: interaction,
@@ -3784,29 +3788,36 @@ pub(crate) mod tests {
         );
     }
 
-    /// The runner reads the open gather of its own player only: the vein's gathering action, no
-    /// fragment of its own, and the Mining tool slot; none once the gather ends.
+    /// The script reads the open gather of its own player only: the vein's gathering type and
+    /// the Mining tool slot; none once the gather ends.
     #[test]
-    fn the_runner_reads_the_gathering_action_and_tool_slot_of_the_own_open_gather() {
+    fn the_script_reads_the_gathering_type_and_tool_slot_of_the_own_open_gather() {
         let (mut world, entity) = admitted();
-        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None);
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None
+        );
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
         assert_eq!(
-            cage_gather(&world.open_gathers, NUMBER),
-            Some(CageGather {
-                action: Some(MINING_ACTION),
-                fragment: None,
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            Some(ScriptGather {
                 tool_slot: Some(MINING_SLOT),
+                kind: Some(MINING_ACTION),
+                tag: None,
             })
         );
         assert_eq!(
-            cage_gather(&world.open_gathers, NUMBER + 1),
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER + 1),
             None,
             "another player's"
         );
         let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
         world.gathers_due(end_ms);
-        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None, "ended");
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None,
+            "ended"
+        );
     }
 
     /// A gather with the Strength 300 threshold's single swing chance at certainty ends at the
@@ -5301,14 +5312,22 @@ pub(crate) mod tests {
         const THIRD_STOP_AT_MS: u64 = 4_710;
         const THIRD_BACK_AT_MS: u64 = 5_270;
         const LEFT_MS: u64 = MONOLITH_MS - 300;
+        const WORK_TAG: &str = "Gather";
+        const WAIT_TAG: &str = "Gather_Idle";
+        let tag = |world: &SimWorld| {
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER)
+                .and_then(|gather| gather.tag)
+        };
         let (mut world, first) = admitted();
         world.content = Arc::new(PlayerContent {
             gatherables: Gatherables::build([Gatherable {
                 gather_ms: MONOLITH_MS,
+                fragment: Some(WORK_TAG.to_owned()),
                 ..gatherable(MONOLITH, true)
             }])
             .with_kept_progress([MONOLITH])
-            .with_gatherers_needed([(MONOLITH, NEEDED)]),
+            .with_gatherers_needed([(MONOLITH, NEEDED)])
+            .with_idle_fragments([(MONOLITH, WAIT_TAG)]),
             ..(*world.content).clone()
         });
         place_nodes(&mut world, NUMBER, &[MONOLITH]);
@@ -5333,7 +5352,9 @@ pub(crate) mod tests {
                 .all(|gather| gather.end_ms == u64::MAX),
             "no work with 2 gatherers"
         );
+        assert_eq!(tag(&world), Some(lowercase_crc32(WAIT_TAG)));
         gather(&mut world, 2, 3, THIRD_AT_MS);
+        assert_eq!(tag(&world), Some(lowercase_crc32(WORK_TAG)));
         assert!(
             world
                 .open_gathers

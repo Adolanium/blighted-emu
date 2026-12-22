@@ -59,6 +59,9 @@ A ServerFacet message goes client to server; a ClientFacet message goes server t
   is decoded, and the facet code has no GameMasterComponent target constant.
 - The sim can already teleport a player (`SimWorld::teleport_player`, used by the admin GM
   teleport) (Observed).
+- **Later finding.** The server now sets the GM flag for a game master (`rep-gateway`) and reads
+  the debug calls of `crates/nw-messages/src/gm_client.rs` (section 5 of
+  `2026-09-18-progression-and-gm-mode.md`). The type 26 teleport is still not read.
 
 ## Path to a GM teleport from the client (not built: blocked by Unknowns)
 

@@ -11,7 +11,8 @@ publish.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
 hex.workspace = true
-iced-x86.workspace = true
+# Register and memory operand sizes (`player-script`).
+iced-x86 = { workspace = true, features = ["instr_info"] }
 nw-ai.workspace = true
 nw-capture.workspace = true
 nw-carrier.workspace = true

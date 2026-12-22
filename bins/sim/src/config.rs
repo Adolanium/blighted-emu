@@ -25,6 +25,7 @@ use crate::combat::CombatSettings;
 use crate::load_gate::LoadGateConfig;
 use crate::mob_ai::{AiRates, MobAi};
 use crate::mobs::VitalsSpawn;
+use crate::player_scripts::PlayerScripts;
 use crate::trading_post::TradingPostConfig;
 use crate::world::WorldSettings;
 
@@ -827,19 +828,21 @@ impl SimConfig {
                 .any(|mode| mode.kind == InstanceKind::Expedition)
     }
 
-    /// The combat settings on the rows of `data` with the vitals `spawns` of the level and the
-    /// mob AI `ai`.
+    /// The combat settings on the rows of `data` with the vitals `spawns` of the level, the mob
+    /// AI `ai` and the players' script `scripts`.
     pub fn combat_settings(
         &self,
         data: Arc<CombatData>,
         spawns: Arc<[VitalsSpawn]>,
         ai: Arc<MobAi>,
+        scripts: Arc<PlayerScripts>,
     ) -> CombatSettings {
         let combat = &self.combat;
         CombatSettings {
             data,
             spawns,
             ai,
+            scripts,
             wake_radius_m: combat.wake_radius_m.unwrap_or(self.interest_radius_m),
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
@@ -1371,7 +1374,12 @@ pub(crate) mod tests {
         );
         let ai = || Arc::new(MobAi::empty());
         let data = || Arc::new(crate::combat::test_support::test_data());
-        let combat = config.combat_settings(data(), Arc::from([]), ai());
+        let combat = config.combat_settings(
+            data(),
+            Arc::from([]),
+            ai(),
+            crate::combat::test_support::test_scripts(),
+        );
         assert_eq!(
             combat.wake_radius_m, config.interest_radius_m,
             "wake defaults to interest"
@@ -1379,8 +1387,13 @@ pub(crate) mod tests {
         let mut set = committed();
         set.combat.wake_radius_m = Some(config.interest_radius_m * 2.0);
         assert_eq!(
-            set.combat_settings(data(), Arc::from([]), ai())
-                .wake_radius_m,
+            set.combat_settings(
+                data(),
+                Arc::from([]),
+                ai(),
+                crate::combat::test_support::test_scripts()
+            )
+            .wake_radius_m,
             config.interest_radius_m * 2.0
         );
         assert_eq!(

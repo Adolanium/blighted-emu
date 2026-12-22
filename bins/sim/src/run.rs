@@ -17,7 +17,6 @@ use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
-use nw_content::fragment_states::FragmentStates;
 use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
@@ -25,12 +24,12 @@ use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_cage::PlayerCage;
 use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::way_search::pool_threads;
 use nw_sim_core::{LevelGround, level_bounds};
@@ -55,10 +54,11 @@ use nw_world::water::WaterMap;
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::combat::CombatSettings;
 use crate::config::{SimConfig, SimConfigError, SimRole, load_sim_config};
-use crate::gameplay::{GameplayError, load_gameplay, load_shop};
+use crate::gameplay::{GameplayError, load_key_stack, load_shop};
 use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
 use crate::player_content::{MobLooks, PlayerContent};
+use crate::player_scripts::{PlayerScripts, ScriptSource};
 use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
     Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_TAKE_SECONDS,
@@ -187,6 +187,8 @@ pub struct LoadedLevel {
     pub mob_ground: Arc<LevelGround<Arc<WorldFile>>>,
     /// The combat rows of the configured mobs and the player attack tables.
     pub combat: Arc<CombatData>,
+    /// The script of every player.
+    pub scripts: Arc<PlayerScripts>,
     /// The player content: kits, quests, items, places and rewards.
     pub content: Arc<PlayerContent>,
     /// The scripts and events of the level.
@@ -294,7 +296,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let ground = ground_over(Arc::clone(&collision));
     let mob_ground = ground_over(mob_collision).with_marks(marks);
     log_memory("collision indexes and ground");
-    let gameplay = load_gameplay(&config.edge_config, config.world_id)?;
+    let key_stack = load_key_stack(&config.edge_config, config.world_id)?;
+    let gameplay = GameplayConfig::from_stack(&key_stack).map_err(GameplayError::from)?;
     let mut bundle = ContentBundle::load(&layout).map_err(RunError::Bundle)?;
     datatable_overrides::apply(&mut bundle.tables, &gameplay.datatable_overrides)?;
     log_gameplay(&gameplay);
@@ -311,12 +314,11 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     let runner_table = |error: &dyn std::error::Error| RunError::RunnerTable(error.to_string());
     let player_abilities = PlayerAbilities::load(&layout).map_err(|error| runner_table(&error))?;
-    tracing::info!(inputs = player_abilities.inputs.len(), "player input names");
-    let player_cage = PlayerCage::load(&layout).map_err(|error| runner_table(&error))?;
-    let fragment_states = FragmentStates::load(&layout).map_err(|error| runner_table(&error))?;
     tracing::info!(
-        lists = player_cage.lists.len(),
-        "player script runner: the action lists give the players' slayer layers"
+        inputs = player_abilities.inputs.len(),
+        hits = player_abilities.hits.len(),
+        spells = player_abilities.spells.len(),
+        "player ability table"
     );
     let player_sequences = match PlayerSequences::load(&layout) {
         Ok(table) => {
@@ -335,12 +337,20 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let player_sequences = player_sequences.with_slayer(Arc::new(
         PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?,
     ));
+    let scripts = Arc::new(PlayerScripts::new(ScriptSource {
+        layout: layout.clone(),
+        inputs: player_abilities.inputs.clone(),
+        stack_config: key_stack,
+        tables: Arc::new(ComponentTables::from_tables(&bundle.tables)),
+    }));
+    // The sim does not start without the script: it runs every input of a player.
+    scripts.template().map_err(|error| runner_table(error))?;
+    log_memory("player script template");
     // Only the combat rows and the player content stay; the rest of the bundle is dropped here.
     let combat = Arc::new(
         CombatData::from_tables(&bundle.tables, &config.combat.rows())?
             .with_player_attacks(player_attacks)
             .with_player_abilities(player_abilities)
-            .with_player_cage(Arc::new(player_cage), Arc::new(fragment_states))
             .with_player_sequences(player_sequences),
     );
     let creature_animations = match CreatureAnimations::load(&layout) {
@@ -872,6 +882,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         ground: Arc::new(ground),
         mob_ground: Arc::new(mob_ground),
         combat,
+        scripts,
         content,
         design,
         mob_ai: Arc::new(mob_ai),
@@ -991,8 +1002,12 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         world_file.level.ocean_level,
         &level.content.instances,
     )?;
-    let mut combat =
-        config.combat_settings(Arc::clone(&level.combat), spawns, Arc::clone(&level.mob_ai));
+    let mut combat = config.combat_settings(
+        Arc::clone(&level.combat),
+        spawns,
+        Arc::clone(&level.mob_ai),
+        Arc::clone(&level.scripts),
+    );
     combat.world_mobs_respawn = config.world_mobs_respawn(&level.content.instances);
     Ok((world, combat, spawn_ai))
 }

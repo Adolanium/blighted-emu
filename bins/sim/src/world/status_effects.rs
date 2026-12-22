@@ -45,6 +45,15 @@ use crate::combat::AttackOutcome;
 use crate::mob_ai::HeldEffects;
 use crate::objectives::Event;
 
+/// The sprint delay that a reload, a shot, an attack or a landing puts on (`NoSprint`, 0.85 s).
+/// The sprint lists test it by name (`Sprint_Start`, `Sprint`: `Not StatusEffect`), so it keeps
+/// a new sprint from starting; the engine test `IfCanSprint` does not read it. Observed (retail client traces 2026-12-16 a, b and d and
+/// 2026-12-17 a): after a dodge the musket reload started again and `Sprint_Start` waited the
+/// delay's 0.85 s (2 of 2), yet 2 of 2 `Nav_Stop` starts at 4.5 m/s or more with the delay on
+/// picked the `Sprint` row (2026-12-16 d record 6784, `Nav_Stop_2H_Ranged_Stand_Sprint`); ours
+/// read `IfCanSprint` false and played the `Run` row. Whether the other `NoSprint` effects stop
+/// `IfCanSprint`: Unknown.
+const SPRINT_DELAY_EFFECT: &str = "Sprint_Delay_Timer";
 /// The effect of a hurt player out of combat (`BaseDuration` 180, `Health` 40 a second; retail
 /// removed it at the first hit taken). It starts out of combat below the max health (retail
 /// `newchar-retail-2026-09-18`: 32 to 66 ms after the combat flag went to 0 at 766.472 s,
@@ -270,11 +279,21 @@ impl StatusEffects {
     }
 
     /// The rules of the effects it holds.
-    fn rules<'a>(
+    pub(super) fn rules<'a>(
         &'a self,
         rules: &'a StatusEffectRules,
     ) -> impl Iterator<Item = &'a StatusEffectRule> {
-        self.held.iter().filter_map(move |held| rules.get(held.crc))
+        self.stacked_rules(rules).map(|(rule, _)| rule)
+    }
+
+    /// The rules of the effects it holds, each with its stacks.
+    pub(super) fn stacked_rules<'a>(
+        &'a self,
+        rules: &'a StatusEffectRules,
+    ) -> impl Iterator<Item = (&'a StatusEffectRule, u8)> {
+        self.held
+            .iter()
+            .filter_map(move |held| Some((rules.get(held.crc)?, held.stacks)))
     }
 
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its
@@ -661,6 +680,22 @@ impl StatusEffects {
         }
     }
 
+    /// Adds effect `crc` of a potency that the holder (its number) applies to itself, at server
+    /// time `now_ms` ([`Self::add`]); `false` for an id the data does not have.
+    pub(super) fn add_own(
+        &mut self,
+        rules: &StatusEffectRules,
+        crc: u32,
+        (potency, holder): (f64, u64),
+        now_ms: u64,
+    ) -> bool {
+        let application = Application {
+            potency,
+            ..Application::plain(holder)
+        };
+        rules.get(crc).is_some() && self.add(rules, crc, application, now_ms)
+    }
+
     /// Takes held effect `crc` off `holder` at server time `now_ms` as an action's
     /// `ModifyStatusEffects` removal asks: with `one_stack` (`OnlyRemoveOneStack`) one stack
     /// comes off and the effect stays while it has stacks left; with `owned_only`
@@ -1004,8 +1039,14 @@ impl StatusEffects {
         self.control_where(rules, |_| true)
     }
 
+    /// What the held effects keep the holder from doing as its script tests it: without the
+    /// sprint delay ([`SPRINT_DELAY_EFFECT`]).
+    pub(super) fn script_control(&self, rules: &StatusEffectRules) -> Control {
+        self.control_where(rules, |rule| rule.id != SPRINT_DELAY_EFFECT)
+    }
+
     /// What the held effects that `counted` keeps keep the holder from doing.
-    pub(super) fn control_where(
+    fn control_where(
         &self,
         rules: &StatusEffectRules,
         counted: impl Fn(&StatusEffectRule) -> bool,

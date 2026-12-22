@@ -20,8 +20,7 @@
 //!   ([`on_floor`]), not one in the air over it. It is denied (2774) while dead, while one runs, on
 //!   cooldown, or without breadcrumbs, with the cooldown left. A failed move ends the cooldown
 //!   (retail asked again 54 s after one and was accepted). The player kneels while it waits and
-//!   may not interact, and stands up at the move (the lists' `Unstuck_Teleport` reads the wait,
-//!   [`super::cage`]).
+//!   may not interact, and stands up at the move (the script reads the wait).
 //! - A map marker (2728) comes back as the waypoints state (4321) in the next bundle.
 //! - Binding a respawn camp (interaction 73) demolishes the player's own camp (6760, every one of
 //!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743), and its
@@ -844,8 +843,8 @@ impl SimWorld {
     }
 
     /// [`Self::start_channel`] facing `facing` at the end, from `now_ms` to `due_ms`. A fast
-    /// travel (not a teleporter) gets a rider off its mount and starts the kneel (the lists'
-    /// `FastTravel` reads the channel, [`super::cage`]) with an unstuck's accept
+    /// travel (not a teleporter) gets a rider off its mount and starts the kneel (the script
+    /// reads the channel) with an unstuck's accept
     /// (3980, the channel's wait): the client plays its kneel for that accept (live 2026-11-08,
     /// before the sim sent any unstuck pose), and not for the channel flag of the housing state,
     /// though the flag reached it (client trace: `FUN_14359ed60` set the fast travel teleporting
@@ -918,7 +917,7 @@ impl SimWorld {
 
     /// The channel of a fast travel (not a teleporter's) of player `number` (`entity`) ended,
     /// arrived or cancelled: it may interact again and stands still ([`interaction_enabled`]; the
-    /// lists end the kneel with the channel, [`super::cage`]), and its client's unstuck kneel
+    /// script ends the kneel with the channel), and its client's unstuck kneel
     /// ends (2190). Inferred for a cancel: no retail capture cancels a channel.
     fn end_kneel(&mut self, entity: Entity, number: u64, purpose: Purpose) {
         if purpose != Purpose::Teleporter {
@@ -933,7 +932,7 @@ impl SimWorld {
     }
 
     /// Player `entity` kneels and may not interact until it stands up ([`interaction_enabled`];
-    /// the lists play the kneel, [`super::cage`]).
+    /// the script plays the kneel).
     fn kneel_down(&mut self, entity: Entity) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.extra_members.push(interaction_enabled(false));
@@ -3480,9 +3479,8 @@ mod tests {
         );
     }
 
-    /// The channel is the fact the lists' `FastTravel` reads (`IfFastTravelTeleporting`): its
-    /// fragment plays the unstuck's kneel ([`nw_sim_core::cage_runner`]'s played fragments), as
-    /// the server sent it before the runner (the user's call of 2026-11-08), not the retail
+    /// The channel is a fact the script reads (`IfFastTravelTeleporting`): it plays the
+    /// unstuck's kneel, as the server sent it before the script (the user's call of 2026-11-08), not the retail
     /// `FastTravel` sequence (wire `05`) that did not play live.
     #[test]
     fn a_fast_travel_channel_plays_the_unstuck_s_kneel_in_the_own_state() {
@@ -6195,17 +6193,14 @@ mod tests {
             let mut source = crate::combat::test_support::test_source();
             let (_, level_row) = source.levels[0];
             source.levels.push((FOE_LEVEL, level_row));
-            crate::world::tests::replace_combat_data(
-                &mut world,
-                Arc::new(crate::combat::test_support::with_runner_tables(
-                    nw_content::combat::CombatData::build(
-                        source,
-                        &nw_content::combat::CombatRows::default(),
-                    )
-                    .expect("data")
-                    .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-                )),
-            );
+            world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+                nw_content::combat::CombatData::build(
+                    source,
+                    &nw_content::combat::CombatRows::default(),
+                )
+                .expect("data")
+                .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+            ));
             world
                 .world
                 .get_mut::<Player>(entity)

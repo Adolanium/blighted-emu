@@ -44,7 +44,6 @@ use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
 use nw_sim_core::EquipLoad;
-use nw_sim_core::cage_runner::CageRunner;
 
 use super::abilities::held_abilities;
 use super::attack::Vitals;
@@ -445,18 +444,6 @@ const fn equip_load_name(load: EquipLoad) -> &'static str {
     }
 }
 
-/// The CRC-32s of the lowercase ability ids of the cooldowns of the player grid's action lists
-/// of a weapon of the item classes `classes`: the lists on for it that name a class (a list that
-/// names none is on for every weapon, such as the heart rune's).
-fn weapon_cooldowns(runner: &CageRunner, classes: &[String]) -> HashSet<u32> {
-    runner
-        .lists_on(classes)
-        .filter(|list| !list.weapon_classes.is_empty())
-        .flat_map(|list| list.cooldowns_ms.keys())
-        .map(|id| lowercase_crc32(id))
-        .collect()
-}
-
 /// What a player's side of an event is: its view, its abilities (borrowed from the player and
 /// the content), its weapon's tags and its equip load.
 struct PlayerFacts<'a> {
@@ -502,7 +489,7 @@ impl SimWorld {
             .gear
             .as_ref()
             .and_then(Gear::main_weapon)
-            .and_then(|(item, _)| nw_sim_core::cage_sources::weapon_tags(&self.combat.data, item))
+            .and_then(|(item, _)| self.combat.data.weapon_tags_of_item(item))
             .unwrap_or_default();
         Some(PlayerFacts {
             view,
@@ -728,7 +715,8 @@ impl SimWorld {
                     .as_ref()
                     .and_then(Gear::main_weapon)
                     .map(|(item, _)| {
-                        weapon_cooldowns(&self.cage_runner, data.weapon_item_classes(item))
+                        data.player_abilities()
+                            .weapon_cooldowns(data.weapon_item_classes(item))
                     })
             })
             .unwrap_or_default();
@@ -819,7 +807,8 @@ impl SimWorld {
                                 }
                                 CooldownScope::All => true,
                             };
-                            let table_ms = |ability: u32| self.cage_runner.cooldown_ms_of(ability);
+                            let table_ms =
+                                |ability: u32| data.player_abilities().cooldown_ms(ability);
                             player.abilities.cut_cooldowns(
                                 (cut, table_ms),
                                 seconds * copies_f,
@@ -1388,41 +1377,5 @@ mod tests {
         let mut remote = event(&[Trigger::Hit], 0.2);
         remote.other = None;
         assert!(fired_ids(&book, &[EXECUTE], &PassiveReady::default(), &remote).is_empty());
-    }
-
-    /// A weapon's cooldowns are those of the lists that name its class; a list that names no
-    /// class (on for every weapon, such as the heart rune's) adds none.
-    #[test]
-    fn the_weapon_cooldowns_are_those_of_the_lists_of_its_class() {
-        use std::collections::BTreeMap;
-
-        use nw_content::player_abilities::AbilityList;
-        use nw_content::player_cage::{CageList, PlayerCage};
-        const SWORD_CLASS: &str = "Sword";
-        const OTHER_CLASS: &str = "Bow";
-        const SWORD_ABILITY: &str = "Sword_Ability";
-        const RUNE_ABILITY: &str = "Rune_Ability";
-        const COOLDOWN_MS: u64 = 1_000;
-        let list = |classes: &[&str], ability: &str| CageList {
-            list: AbilityList {
-                weapon_classes: classes.iter().map(|class| (*class).to_owned()).collect(),
-                cooldowns_ms: BTreeMap::from([(ability.to_owned(), COOLDOWN_MS)]),
-                ..AbilityList::default()
-            },
-            ..CageList::default()
-        };
-        let runner = CageRunner::new(
-            Arc::new(PlayerCage {
-                lists: vec![list(&[SWORD_CLASS], SWORD_ABILITY), list(&[], RUNE_ABILITY)],
-                ..PlayerCage::default()
-            }),
-            Arc::default(),
-            Arc::default(),
-        );
-        assert_eq!(
-            weapon_cooldowns(&runner, &[SWORD_CLASS.to_owned()]),
-            HashSet::from([lowercase_crc32(SWORD_ABILITY)])
-        );
-        assert!(weapon_cooldowns(&runner, &[OTHER_CLASS.to_owned()]).is_empty());
     }
 }

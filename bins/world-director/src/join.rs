@@ -185,6 +185,14 @@ pub fn join_position(
         .or_else(|| start_for(starts, entity))
 }
 
+/// Where a character that appears at `at` faces: as it did when it left, when `at` is its saved
+/// spot `saved`; `None` at any other place.
+fn saved_facing(saved: Option<&SavedPosition>, at: Position) -> Option<f32> {
+    saved
+        .filter(|saved| saved.metres() == [at.x, at.y, at.z])
+        .map(|saved| saved.yaw)
+}
+
 /// Whether a character with the saved spot `saved` starts in the tutorial: it was never in the
 /// world, or it left during the tutorial (which then starts again).
 pub fn starts_in_tutorial(saved: Option<&SavedPosition>) -> bool {
@@ -547,6 +555,7 @@ pub async fn place_join(
             (sim, position, layer)
         }
     };
+    let facing = saved_facing(saved.as_ref(), position);
     let admit = Admit {
         connection: join.connection.clone(),
         account: join.account,
@@ -554,6 +563,7 @@ pub async fn place_join(
         name: character.name,
         entity,
         position: Point::from(position),
+        facing,
         login: join.resume.is_none(),
         handoffs,
         bundles_sent,
@@ -2019,6 +2029,25 @@ mod tests {
             yaw: 0.0,
             saved_at_ms: 0,
         }
+    }
+
+    /// A character faces as it did when it left, at its saved spot only.
+    #[test]
+    fn a_character_faces_as_it_left_at_its_saved_spot() {
+        const FACING: f32 = -2.321;
+        let saved = SavedPosition {
+            yaw: FACING,
+            ..saved_at(LEVEL, 100.0)
+        };
+        let spot = Position {
+            x: 100.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let elsewhere = Position { x: 101.0, ..spot };
+        assert_eq!(saved_facing(Some(&saved), spot), Some(FACING));
+        assert_eq!(saved_facing(Some(&saved), elsewhere), None);
+        assert_eq!(saved_facing(None, spot), None);
     }
 
     fn on_map(position: Position) -> bool {

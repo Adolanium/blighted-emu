@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The server's facts of a player for its Slayer script ([`nw_sim_core::slayer_script`]): each
+//! part of [`RunnerFacts`](nw_sim_core::slayer_script::runner::RunnerFacts) made from the
+//! server's own state of the player. The client's word goes in only as its input record.
+
+use std::collections::BTreeMap;
+
+use nw_content::player_items::PlayerItems;
+use nw_content::status_effects::{Control, StatusEffectRules};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::music::PerformanceStage;
+use nw_messages::paperdoll::slot;
+use nw_messages::{DATA_BITS_ACTIVE, MAX_MAPPED_SLOTS, with_floor_bit};
+use nw_sim_core::character::PLAYER_RADIUS_M;
+use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
+use nw_sim_core::movement::Ground;
+use nw_sim_core::slayer_script::buses::PlayerAbilities;
+use nw_sim_core::slayer_script::components::{
+    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, RoadUnder,
+};
+use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
+use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
+use nw_sim_core::slayer_script::mounts::RiddenMount;
+use nw_sim_core::slayer_script::{
+    CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
+};
+use nw_sim_core::traversal::TraversalFacts;
+use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
+
+use super::Player;
+use super::abilities::MAX_CHARGE;
+use super::attack::Vitals;
+use super::gear::Gear;
+use super::hit_reaction::GRIT_MAX;
+use super::progression::Masteries;
+use super::stamina::MAX_STAMINA;
+use super::status_effects::StatusEffects;
+
+/// The bits of the record's control byte (`FUN_142a2e1a0`): the first four are set while no
+/// status effect keeps the player from it, the last two while one holds it.
+const MAY_SPRINT: u8 = 1 << 0;
+const MAY_RUN: u8 = 1 << 1;
+const MAY_NAVIGATE: u8 = 1 << 2;
+const MAY_DODGE: u8 = 1 << 3;
+const SILENCED: u8 = 1 << 4;
+const STUNNED: u8 = 1 << 5;
+const _: () = assert!(CONTROL_FREE == MAY_SPRINT | MAY_RUN | MAY_NAVIGATE | MAY_DODGE);
+
+/// What a player's stat multipliers make of a mana cost. The client takes it from its
+/// `StatMultiplierTable` (message 1525), which retail sent empty in every capture (1,032,
+/// research repository `notes/findings/2026-11-05-open-world-capture-coverage.md`), as this
+/// server does.
+const MANA_COST_SCALE: f32 = 1.0;
+
+/// The control byte of a player whose status effects hold it so.
+pub(super) const fn control_byte(control: Control) -> u8 {
+    let mut byte = CONTROL_FREE;
+    if control.no_sprint {
+        byte &= !MAY_SPRINT;
+    }
+    if control.no_run {
+        byte &= !MAY_RUN;
+    }
+    if control.no_nav {
+        byte &= !MAY_NAVIGATE;
+    }
+    if control.no_dodge {
+        byte &= !MAY_DODGE;
+    }
+    if control.silenced {
+        byte |= SILENCED;
+    }
+    if control.stunned {
+        byte |= STUNNED;
+    }
+    byte
+}
+
+/// The gear of a player for its script.
+pub(super) fn script_gear(items: &PlayerItems, gear: &Gear, equip_load: EquipLoad) -> PlayerGear {
+    let hands = gear.hands();
+    let worn = gear
+        .worn_items()
+        .into_iter()
+        .filter_map(|(slot_id, item_id)| {
+            let item = items.get(&item_id)?;
+            let loaded_ammo = slot_id
+                .checked_sub(slot::MAIN_HAND_OPTION_1)
+                .and_then(|option| hands.ammo.get(option as usize).copied().flatten())
+                .map_or(0, |ammo| ammo.count);
+            Some(WornItem {
+                slot: slot_id,
+                classes: item.classes.clone(),
+                facts: ItemFacts {
+                    weapon: item.weapon,
+                    // The server wears only what the player may wear.
+                    equippable: true,
+                    usable: ItemUse {
+                        now: true,
+                        combat: true,
+                        mount: true,
+                        loot_limit: true,
+                    },
+                    tags: item.tags.clone(),
+                    off_hand_tags: item.off_hand_tags.clone(),
+                    // The client's tool search leaves out an item whose method 0x180 holds
+                    // (`FUN_146988ff0`, Observed); that it means no durability left is Inferred.
+                    gathers: if gear.worn_broken(slot_id) {
+                        Vec::new()
+                    } else {
+                        item.gathers.clone()
+                    },
+                    ammo: item
+                        .ammo_type
+                        .as_deref()
+                        .and_then(AmmoType::of)
+                        .unwrap_or_default(),
+                },
+                loaded_ammo,
+            })
+        })
+        .collect();
+    PlayerGear {
+        active: hands.active(),
+        sheathed: hands.sheathed(),
+        attached: hands.attached(),
+        worn,
+        equip_load,
+    }
+}
+
+/// The status effects a player holds.
+pub(super) fn held_status_effects(
+    effects: &StatusEffects,
+    rules: &StatusEffectRules,
+) -> Vec<HeldStatusEffect> {
+    effects
+        .stacked_rules(rules)
+        .map(|(rule, stacks)| HeldStatusEffect {
+            id: rule.crc,
+            categories: rule
+                .categories
+                .iter()
+                .map(|category| lowercase_crc32(category))
+                .collect(),
+            stacks,
+        })
+        .collect()
+}
+
+/// What the script reads of a player's surroundings that the player itself does not hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Surroundings {
+    /// The weight of its bag as a share of its encumbrance limit.
+    pub(super) encumbrance: f32,
+    /// It wears the tool of the object it gathers, or the object needs none.
+    pub(super) gathering_item_valid: bool,
+    /// The tag of the animation its gather plays.
+    pub(super) gathering_tag: Option<u32>,
+    /// It has a crafting station open.
+    pub(super) at_station: bool,
+    /// The tag of the animation of the crafting station it has open.
+    pub(super) crafting_tag: Option<&'static str>,
+    /// The obstacles ahead of its body.
+    pub(super) obstacles: TraversalFacts,
+    /// The mount it rides or summons ([`super::mount::PlayerMount::script_mount`]).
+    pub(super) mount: Option<RiddenMount>,
+    /// The stage of the performance it plays in.
+    pub(super) performance: PerformanceStage,
+    /// The emote its record asks for, when it may play it.
+    pub(super) emote_allowed: Option<u32>,
+    /// It is in the tutorial.
+    pub(super) in_tutorial: bool,
+    /// The road under it.
+    pub(super) road: RoadUnder,
+}
+
+/// The road of `ground` under feet at `feet`.
+pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> RoadUnder {
+    RoadUnder {
+        share: ground.road_share(feet.x, feet.y),
+        off_terrain_m: ground
+            .height_at(feet.x, feet.y)
+            .map_or(f32::INFINITY, |terrain| (feet.z - terrain).abs()),
+    }
+}
+
+/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. The
+/// place is as far as the detection's sphere travels to the face, at the height of the top
+/// (Inferred: the client compares it with the test's `MaxXYRange` and its heights).
+fn traversal_points(
+    tracked: &TrackedBody,
+    obstacles: TraversalFacts,
+) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
+    let feet = tracked.position();
+    let [way_x, way_y] = tracked.traversal_way();
+    [obstacles.step_up, obstacles.vault, obstacles.mantle].map(|ledge| {
+        ledge.map(|ledge| TraversalPoint {
+            place: [
+                way_x.mul_add(ledge.reach_m(), feet.x),
+                way_y.mul_add(ledge.reach_m(), feet.y),
+                feet.z + ledge.rise_m,
+            ],
+            length_m: ledge.length_m.unwrap_or_default(),
+        })
+    })
+}
+
+/// The vitals, gauges and windows of `player` at `now_ms`.
+pub(super) fn script_state(
+    player: &Player,
+    vitals: &Vitals,
+    around: Surroundings,
+    now_ms: u64,
+) -> PlayerState {
+    // Points up to some ten thousands.
+    #[allow(clippy::cast_precision_loss)]
+    let points = |value: u32| value as f32;
+    PlayerState {
+        vitals: PlayerVitals {
+            health: points(vitals.health.current()),
+            max_health: points(vitals.health.max()),
+            dead: vitals.dead_since_ms.is_some(),
+            deaths_door: vitals.deaths_door_since_ms.is_some(),
+        },
+        stamina: Gauge {
+            now: player.stamina.current(),
+            most: MAX_STAMINA,
+        },
+        mana: Gauge {
+            now: player.abilities.mana.current,
+            most: player.abilities.mana.max,
+        },
+        mana_cost_scale: MANA_COST_SCALE,
+        grit: Gauge {
+            now: vitals.grit.value_at(now_ms),
+            most: GRIT_MAX,
+        },
+        grit_active: player.script.grit,
+        charge: Gauge {
+            now: player.abilities.charge.points(),
+            most: MAX_CHARGE,
+        },
+        riding: player.mount.rides(),
+        mount: around.mount,
+        points: traversal_points(&player.tracked, around.obstacles),
+        settings: player.slayer.settings(),
+        in_combat: player.combat.in_combat(),
+        // On foot it is the unstuck's kneel (`script_step::kneels_for_travel`).
+        fast_travel: player.travel.fast_travel_channels() && player.mount.rides(),
+        performance_stage: around.performance as u8,
+        emote_allowed: around.emote_allowed,
+        stealthed: player.stealthed_sent,
+        in_tutorial: around.in_tutorial,
+        encumbrance: around.encumbrance,
+        windows: PlayerWindows {
+            loadout: player.looking_through_loadout,
+            store: player.in_store.unwrap_or_default(),
+            mount_choice: player.mount.chooses_mount(),
+            transmog: player.in_transmog,
+            mount_attachments: player.mount.shows_attachments(),
+            armor_dyeing: player.dyes_armor,
+        },
+        reactions_in_a_row: vitals.reaction_count.count(),
+        gathering_item_valid: around.gathering_item_valid,
+        gathering_tag: around.gathering_tag,
+        at_station: around.at_station,
+        crafting_tag: around.crafting_tag,
+        homing: player.script.homes(),
+        road: around.road,
+        ..PlayerState::default()
+    }
+}
+
+/// The abilities of a player whose weapon in the hand is of the tree of pool `held`, with those
+/// that are `on` (ids), and the hits in a row of each that counts them; `tracked_spell_lives`: a thing
+/// it placed is in the world.
+pub(super) fn script_abilities(
+    masteries: &Masteries,
+    held: Option<u32>,
+    on: &[&str],
+    hits_in_a_row: BTreeMap<u32, u8>,
+    tracked_spell_lives: bool,
+) -> PlayerAbilities {
+    PlayerAbilities {
+        held: held
+            .map(|pool| masteries.learned_in(pool).collect())
+            .unwrap_or_default(),
+        learned: masteries.spent_points().map(lowercase_crc32).collect(),
+        on: on.iter().map(|ability| lowercase_crc32(ability)).collect(),
+        hits_in_a_row,
+        mapped: masteries
+            .mapped()
+            .find(|(pool, _)| Some(*pool) == held)
+            .map_or([None; MAX_MAPPED_SLOTS], |(_, slots)| slots),
+        tracked_spell_lives,
+    }
+}
+
+/// The abilities on the keys of a player's weapons `trees` (the pools of their trees, the one
+/// in the hand `held`).
+pub(super) fn mapped_abilities(
+    masteries: &Masteries,
+    held: Option<u32>,
+    trees: &[u32],
+) -> Vec<MappedAbility> {
+    masteries
+        .mapped()
+        .filter(|(pool, _)| trees.contains(pool))
+        .flat_map(|(pool, slots)| {
+            slots
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(key, slot)| {
+                    Some(MappedAbility {
+                        ability: slot?,
+                        key,
+                        in_hand: Some(pool) == held,
+                    })
+                })
+        })
+        .collect()
+}
+
+/// The body's last two steps, for the velocities the script reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct LastStep {
+    /// The velocity the last step asked for, m/s.
+    pub(super) asked_mps: [f32; 2],
+    /// How far the body went in it, over its time, m/s.
+    pub(super) went_mps: [f32; 3],
+    /// The velocity of the body's own motion in it, without the road's share, m/s
+    /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
+    pub(super) own_mps: [f32; 2],
+}
+
+/// The state a record's body is in: its number, and its time on the client's clock, µs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BodyClock {
+    /// The own state number of the record.
+    pub(super) number: u16,
+    /// The record's time.
+    pub(super) time_us: u64,
+}
+
+/// The body of a player for its script, before a record at `clock`: `tracked` over `ground` with
+/// the sea at `sea_level_m`, after the step `last`.
+pub(super) fn script_body(
+    tracked: &TrackedBody,
+    (ground, sea_level_m): (&dyn Ground, f32),
+    clock: BodyClock,
+    last: LastStep,
+) -> PlayerBody {
+    let feet = tracked.position();
+    let [speed_x, speed_y] = last.own_mps;
+    let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
+    let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
+        (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
+        _ => 0.0,
+    };
+    let slope = [
+        rise(
+            floor(feet.x + PLAYER_RADIUS_M, feet.y),
+            floor(feet.x - PLAYER_RADIUS_M, feet.y),
+        ),
+        rise(
+            floor(feet.x, feet.y + PLAYER_RADIUS_M),
+            floor(feet.x, feet.y - PLAYER_RADIUS_M),
+        ),
+    ];
+    let length = (slope[0] * slope[0] + slope[1] * slope[1] + 1.0).sqrt();
+    PlayerBody {
+        state_number: clock.number,
+        time_anchor_us: clock.time_us,
+        time_offset_ms: 0,
+        place: [feet.x, feet.y, feet.z],
+        data_bits: with_floor_bit(DATA_BITS_ACTIVE, tracked.is_grounded()),
+        more_data_bits: 0,
+        extra_network_data: 0,
+        water_depth: Footing::of(ground, feet, sea_level_m).water.wire(),
+        ground_distance_m: if tracked.is_grounded() {
+            0.0
+        } else {
+            floor(feet.x, feet.y).map_or(GROUND_DISTANCE_MAX_M, |floor| {
+                (feet.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M)
+            })
+        },
+        ground_normal: [-slope[0] / length, -slope[1] / length, 1.0 / length],
+        on_character: false,
+        velocity: [speed_x, speed_y, tracked.rise_mps()],
+        output_velocity: [last.asked_mps[0], last.asked_mps[1], 0.0],
+        moved_velocity: last.went_mps,
+        terrain_height_m: ground.height_at(feet.x, feet.y),
+        // Before its first input it faces yaw 0.
+        yaw: tracked.body_yaw().unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::combat::CombatSource;
+    use nw_content::generated::Tables;
+    use nw_content::table::Table;
+    use nw_sim_core::traversal::Ledge;
+
+    use super::*;
+
+    fn table<T>(row: T) -> Table<T> {
+        Table {
+            source_path: String::new(),
+            unique_id: String::new(),
+            rows: vec![row],
+        }
+    }
+
+    /// Each status effect flag moves its own bit of the control byte: the first four are
+    /// cleared, the last two set.
+    #[test]
+    fn each_flag_of_the_control_moves_its_own_bit() {
+        let free = Control::default();
+        assert_eq!(control_byte(free), CONTROL_FREE);
+        let cases = [
+            (
+                Control {
+                    no_sprint: true,
+                    ..free
+                },
+                CONTROL_FREE & !MAY_SPRINT,
+            ),
+            (
+                Control {
+                    no_run: true,
+                    ..free
+                },
+                CONTROL_FREE & !MAY_RUN,
+            ),
+            (
+                Control {
+                    no_nav: true,
+                    ..free
+                },
+                CONTROL_FREE & !MAY_NAVIGATE,
+            ),
+            (
+                Control {
+                    no_dodge: true,
+                    ..free
+                },
+                CONTROL_FREE & !MAY_DODGE,
+            ),
+            (
+                Control {
+                    silenced: true,
+                    ..free
+                },
+                CONTROL_FREE | SILENCED,
+            ),
+            (
+                Control {
+                    stunned: true,
+                    ..free
+                },
+                CONTROL_FREE | STUNNED,
+            ),
+        ];
+        for (control, byte) in cases {
+            assert_eq!(control_byte(control), byte, "{control:?}");
+        }
+    }
+
+    /// A tool gathers its types until it has no durability left.
+    #[test]
+    fn a_broken_tool_gathers_nothing() {
+        const TYPE: &str = "Mining";
+        let weapon_slot = slot::MAIN_HAND_OPTION_1;
+        let mut gear = super::super::gear::tests::starter_gear().expect("gear");
+        let item_id = gear.worn_item(weapon_slot).expect("a worn item").to_owned();
+        let master = serde_json::from_value(serde_json::json!({
+            "item_id": item_id, "item_stats_ref": "tool",
+        }))
+        .expect("item row");
+        let tool = serde_json::from_value(serde_json::json!({
+            "weapon_id": "tool", "gathering_types": TYPE,
+        }))
+        .expect("weapon row");
+        let items = PlayerItems::of(&CombatSource::from_tables(&Tables {
+            master_item_definitions: vec![table(master)],
+            weapon_item_definitions: vec![table(tool)],
+            ..Tables::default()
+        }));
+        let gathers = |gear: &Gear| {
+            script_gear(&items, gear, EquipLoad::default())
+                .worn
+                .into_iter()
+                .find(|worn| worn.slot == weapon_slot)
+                .expect("the tool")
+                .facts
+                .gathers
+        };
+        assert_eq!(gathers(&gear), [lowercase_crc32(TYPE)]);
+        assert!(gear.wear_slot(weapon_slot, u32::MAX));
+        assert!(gathers(&gear).is_empty());
+    }
+
+    /// Each obstacle ahead is a place on the body's way, short of its face by the detection's
+    /// sphere and at the height of its top.
+    #[test]
+    fn an_obstacle_ahead_is_a_place_on_the_body_s_way() {
+        const RISE_M: f32 = 1.0;
+        const LENGTH_M: f32 = 0.5;
+        let ledge = Ledge {
+            face_m: 0.6,
+            rise_m: RISE_M,
+            length_m: Some(LENGTH_M),
+        };
+        let feet = Position {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+        };
+        let tracked = TrackedBody::new(feet);
+        let [way_x, way_y] = tracked.traversal_way();
+        let obstacles = TraversalFacts {
+            vault: Some(ledge),
+            ..TraversalFacts::default()
+        };
+        let [step_up, vault, mantle] = traversal_points(&tracked, obstacles);
+        assert_eq!((step_up, mantle), (None, None));
+        let vault = vault.expect("the vault");
+        assert_eq!(
+            vault.place,
+            [
+                way_x.mul_add(ledge.reach_m(), feet.x),
+                way_y.mul_add(ledge.reach_m(), feet.y),
+                feet.z + RISE_M
+            ]
+        );
+        assert_eq!(vault.length_m, LENGTH_M);
+    }
+
+    /// A slope up to the north: its normal leans south and has length 1.
+    #[test]
+    fn the_ground_normal_leans_away_from_the_rise() {
+        const RISE: f32 = 0.5;
+        const SEA_M: f32 = -100.0;
+        const NORTH_M: f32 = 4.0;
+        const TOLERANCE: f32 = 1e-3;
+        struct Slope;
+        impl Ground for Slope {
+            fn height_at(&self, _: f32, y: f32) -> Option<f32> {
+                Some(y * RISE)
+            }
+        }
+        let feet = Position {
+            x: 1.0,
+            y: NORTH_M,
+            z: NORTH_M * RISE,
+        };
+        let clock = BodyClock {
+            number: 7,
+            time_us: 9,
+        };
+        let body = script_body(
+            &TrackedBody::new(feet),
+            (&Slope, SEA_M),
+            clock,
+            LastStep::default(),
+        );
+        let [x, y, z] = body.ground_normal;
+        assert!(x.abs() < TOLERANCE, "{x}");
+        assert!((y / z + RISE).abs() < TOLERANCE, "{y} {z}");
+        assert!((x * x + y * y + z * z - 1.0).abs() < TOLERANCE);
+        assert_eq!(body.terrain_height_m, Some(feet.z));
+        assert_eq!((body.state_number, body.time_anchor_us), (7, 9));
+        assert_eq!(body.data_bits, DATA_BITS_ACTIVE, "it stands on its floor");
+    }
+}

@@ -46,7 +46,7 @@ pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;
 pub mod player_builds;
-pub mod player_cage;
+pub mod player_script;
 pub mod player_slayer;
 pub mod quest_guide;
 pub mod quest_volumes;
