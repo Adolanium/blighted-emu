@@ -13115,37 +13115,53 @@ mod tests {
         );
     }
 
-    /// Live 2026-12-03 (`vm-try-20261203-rubber1`, record 4797): a pad's left stick read 0.008
-    /// back while its right stick turned the camera, and the others saw the pad player turn
-    /// round; the client's body turns only from a tilt of 0.10 (`AnyNavInput`).
+    /// The turn to the stick (`FUN_14489b230`) skips only an input below 1.19e-7: at rest the body
+    /// keeps the run's facing, and the push of record 4797 (live 2026-12-03,
+    /// `vm-try-20261203-rubber1`) turns it to that push or not at all. The tilt of 0.10 is the limit
+    /// of the script's move test (`FUN_141bd7820`), not of the turn.
     #[test]
-    fn another_player_sees_no_turn_from_a_pad_stick_barely_off_its_rest() {
+    fn another_player_sees_a_pad_stick_near_its_rest_turn_the_body_only_to_its_push() {
         /// The left stick pushed all the way right (right, forward).
         const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        const STICK_AT_REST: [f32; 2] = [0.0, 0.0];
         /// The stick of record 4797: right at rest, forward -0.008 (the scaled byte 127).
         const STICK_NOISE: [f32; 2] = [0.0, -0.007_812_5];
         const VIEW: LookDir = LookDir {
             yaw: 1.0,
             pitch: 0.3,
         };
-        let mut world = two_players();
-        let mut before = ClientControls::new(InputDevice::Pad);
-        let records = 1..=TURN_RECORDS;
-        let run = seen_pad_records(&mut world, VIEW, STICK_RIGHT, records, &mut before);
-        let right = Some(nw_messages::alc::rotation_bytes(
-            VIEW.yaw - std::f32::consts::FRAC_PI_2,
-        ));
-        assert_eq!(last_child(&run, ROTATION_CHILD), right, "it runs right");
-        let records = TURN_RECORDS + 1..=2 * TURN_RECORDS;
-        for (record, state) in seen_pad_records(&mut world, VIEW, STICK_NOISE, records, &mut before)
-            .into_iter()
-            .enumerate()
-        {
-            let rotation = last_child(&[state], ROTATION_CHILD);
-            assert!(
-                rotation.is_none() || rotation == right,
-                "it keeps the run's facing, record {record}: {rotation:?}"
+        /// The step of a sent rotation, radians.
+        const YAW_SLACK: f32 = 0.02;
+        let right = VIEW.yaw - std::f32::consts::FRAC_PI_2;
+        for (stick, most_turn) in [
+            (STICK_AT_REST, 0.0),
+            // to the camera's back, a quarter turn on from the right
+            (STICK_NOISE, std::f32::consts::FRAC_PI_2),
+        ] {
+            let mut world = two_players();
+            let mut before = ClientControls::new(InputDevice::Pad);
+            let records = 1..=TURN_RECORDS;
+            let run = seen_pad_records(&mut world, VIEW, STICK_RIGHT, records, &mut before);
+            assert_eq!(
+                last_child(&run, ROTATION_CHILD),
+                Some(nw_messages::alc::rotation_bytes(right)),
+                "it runs right"
             );
+            let records = TURN_RECORDS + 1..=2 * TURN_RECORDS;
+            for (record, state) in seen_pad_records(&mut world, VIEW, stick, records, &mut before)
+                .into_iter()
+                .enumerate()
+            {
+                let Some(rotation) = last_child(&[state], ROTATION_CHILD) else {
+                    continue;
+                };
+                let yaw = nw_messages::alc::rotation_yaw(&rotation).expect("a rotation");
+                let turned = right - yaw;
+                assert!(
+                    (-YAW_SLACK..=most_turn + YAW_SLACK).contains(&turned),
+                    "stick {stick:?}, record {record}: it turned {turned}"
+                );
+            }
         }
     }
 
@@ -18106,6 +18122,44 @@ mod tests {
 
     /// The left stick pushed all the way forward (right, forward).
     const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+    /// The client's frame time in its traces: 33 records in 1.096 s (20261216b, 18:26:25.452 UTC,
+    /// records 2503 to 2536).
+    const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+    /// How far the client's body is from its start after each record of a forward start from
+    /// standing still, m. client trace on our server, not retail: `ownaction-body-20261216b`,
+    /// 18:29:23.584 UTC, records 7847 (the press) to 7857.
+    const CLIENT_START_M: [f32; 11] = [
+        0.022, 0.067, 0.133, 0.221, 0.332, 0.463, 0.619, 0.797, 0.978, 1.160, 1.342,
+    ];
+    /// The records of [`CLIENT_START_M`].
+    const CLIENT_START_RECORDS: u16 = 11;
+    /// The client's step in each record at full run, m: the last one of [`CLIENT_START_M`].
+    const CLIENT_RUN_STEP_M: f32 = 0.182;
+
+    /// How far the client is from its start after `record` records of forward ([`CLIENT_START_M`],
+    /// then at full run).
+    fn client_start_m(record: u16) -> f32 {
+        let traced = record.min(CLIENT_START_RECORDS);
+        let Some(last) = traced.checked_sub(1) else {
+            return 0.0;
+        };
+        CLIENT_START_M[usize::from(last)] + f32::from(record - traced) * CLIENT_RUN_STEP_M
+    }
+
+    /// The place of a client that runs east from `start`, after `record` ([`client_start_m`]).
+    fn client_at(start: Position, record: u16) -> Position {
+        Position {
+            x: start.x + client_start_m(record),
+            ..start
+        }
+    }
+
+    /// The velocity of that client in `record`.
+    fn client_velocity(record: u16) -> [f32; 2] {
+        let step_m = client_start_m(record) - client_start_m(record - 1);
+        [step_m / CLIENT_FRAME_S, 0.0]
+    }
+
     /// The boom of the tests' client camera.
     const TEST_BOOM_M: f32 = 4.0;
 
@@ -18196,13 +18250,14 @@ mod tests {
 
     #[test]
     fn records_that_arrive_together_each_move_the_body_by_their_keys() {
-        // A client runs east (yaw -90°), two records per input, newest first, as live: the
-        // server's body follows the client's own run record by record.
+        // a client runs east (yaw -90°), two records per input, newest first, as live: the
+        // server's body follows the client's own start (`CLIENT_START_M`)
         const EAST: LookDir = LookDir {
             yaw: -std::f32::consts::FRAC_PI_2,
             pitch: 0.2,
         };
-        const RECORDS: u16 = 16;
+        const RECORDS: u16 = 10;
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
         let mut world = world();
         let a = connection(1);
         join(&mut world, 1, CELL_M / 2.0);
@@ -18214,30 +18269,24 @@ mod tests {
             .motion
             .position();
         face(&mut world, entity, EAST.yaw);
-        let mut client = nw_sim_core::Character::new(start);
         let mut sent = Vec::new();
         let mut last = start;
         for counter in 1..=RECORDS {
-            client.step(
-                nw_sim_core::CharacterInput {
-                    intent: nw_sim_core::Intent::of_keys(true, false, false, false),
-                    yaw: EAST.yaw,
-                    dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                },
-                &NoGround,
-                OCEAN_LEVEL_M,
-            );
+            let client = client_at(start, counter);
             let before = if counter == 1 { standing() } else { running() };
             sent.insert(
                 0,
-                camera_record(
-                    counter,
-                    client.position(),
-                    EAST,
-                    client.velocity(),
-                    &running(),
-                    &before,
-                ),
+                InputRecord {
+                    bit_5: Some(CLIENT_FRAME_S),
+                    ..camera_record(
+                        counter,
+                        client,
+                        EAST,
+                        client_velocity(counter),
+                        &running(),
+                        &before,
+                    )
+                },
             );
             if counter % 2 == 1 {
                 continue;
@@ -18249,9 +18298,8 @@ mod tests {
                 .expect("new records");
             assert!(result.is_ok(), "record {counter}: {result:?}");
             assert!(
-                body.horizontal_distance(client.position()) < 0.05,
-                "record {counter}: {body:?} vs {:?}",
-                client.position()
+                body.horizontal_distance(client) <= limit_m,
+                "record {counter}: {body:?} vs {client:?}"
             );
             last = body;
         }
@@ -18260,6 +18308,76 @@ mod tests {
         assert_eq!(
             world.move_from_input(&a, &sent[2..4], NOW + 2 * ONE_SECOND_MS),
             None
+        );
+    }
+
+    /// client trace on our server, not retail: `ownaction-body-20261216b`, 18:26:25.592 UTC.
+    /// Forward goes up in record 2507 and down again in record 2520, while the stop still plays:
+    /// the client stands in the press record and starts in the next one.
+    #[test]
+    fn a_start_out_of_a_playing_stop_waits_a_record_as_the_client() {
+        const EAST: LookDir = LookDir {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.2,
+        };
+        /// The records of the run before the release (2472 to 2506).
+        const RUN_RECORDS: u16 = 35;
+        /// The place in the records of the trace of the press (2520).
+        const PRESS: usize = 13;
+        /// How far the client is from its place of record 2506 after the records 2507 to 2528, m.
+        const CLIENT_M: [f32; 22] = [
+            0.161, 0.301, 0.423, 0.525, 0.605, 0.666, 0.707, 0.728, 0.729, 0.729, 0.729, 0.729,
+            0.729, 0.729, 0.752, 0.796, 0.862, 0.951, 1.063, 1.196, 1.352, 1.529,
+        ];
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
+        let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
+        let a = connection(1);
+        join(&mut world, 1, CELL_M / 2.0);
+        let entity = world.by_connection[&a];
+        face(&mut world, entity, EAST.yaw);
+        let mut before = standing();
+        let mut step = |counter: u16, controls: ClientControls| {
+            let body = world.world.get::<Body>(entity).expect("body");
+            let record = InputRecord {
+                bit_5: Some(CLIENT_FRAME_S),
+                ..camera_record(
+                    counter,
+                    body.motion.position(),
+                    EAST,
+                    [0.0; 2],
+                    &controls,
+                    &before,
+                )
+            };
+            before = controls;
+            let arrived =
+                NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, body) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert!(result.is_ok(), "record {counter}: {result:?}");
+            body
+        };
+        let released = (1..=RUN_RECORDS)
+            .map(|counter| step(counter, running()))
+            .last()
+            .expect("a run");
+        let ours: Vec<f32> = (RUN_RECORDS + 1..)
+            .zip(0..CLIENT_M.len())
+            .map(|(counter, traced)| {
+                let controls = if traced < PRESS {
+                    standing()
+                } else {
+                    running()
+                };
+                step(counter, controls).horizontal_distance(released)
+            })
+            .collect();
+        assert!(
+            ours.iter()
+                .zip(CLIENT_M)
+                .all(|(ours, client)| (ours - client).abs() <= limit_m),
+            "ours {ours:.3?}, the client {CLIENT_M:.3?}"
         );
     }
 
@@ -19132,8 +19250,8 @@ mod tests {
     /// Fix plan 2026-12-11 (lead probe): in the 700 ms the closed inventory's camera glides back
     /// ([`LOADOUT_CAMERA_SETTLE_MS`]) ours stood for 21 records and then ran, 21 records behind
     /// the client. The hold kept the whole input from the body, not only the view. Each record of
-    /// the glide moves the body with the client's, for the keys and for a pad's stick, within
-    /// the retail correction threshold.
+    /// the glide moves the body as the client's own ([`CLIENT_START_M`], a keyboard), for the keys
+    /// and for a pad's stick pushed all the way, within the retail correction threshold.
     #[test]
     fn a_player_whose_inventory_just_closed_moves_with_its_client() {
         const EAST: LookDir = LookDir {
@@ -19142,22 +19260,10 @@ mod tests {
         };
         const RECORDS: u16 = 30;
         let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
-        let keyboard = (
-            nw_sim_core::Intent::of_keys(true, false, false, false),
-            EAST.yaw,
-            running(),
-            standing(),
-        );
-        let (stick, stick_yaw) = nw_sim_core::Intent::default()
-            .with_stick(Some(STICK_FORWARD))
-            .toward_stick(EAST.yaw);
-        let pad = (
-            stick,
-            stick_yaw,
-            pad_running(),
-            ClientControls::new(InputDevice::Pad),
-        );
-        for (device, (intent, yaw, moving, at_rest)) in [("keyboard", keyboard), ("pad", pad)] {
+        for (device, moving, at_rest) in [
+            ("keyboard", running(), standing()),
+            ("pad", pad_running(), ClientControls::new(InputDevice::Pad)),
+        ] {
             let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
             let a = connection(1);
             join(&mut world, 1, CELL_M / 2.0);
@@ -19179,41 +19285,38 @@ mod tests {
                     .expect("loadout");
             }
             face(&mut world, entity, EAST.yaw);
-            let mut client = nw_sim_core::Character::new(start);
+            let mut last = start;
             for counter in 1..=RECORDS {
-                client.step(
-                    nw_sim_core::CharacterInput {
-                        intent,
-                        yaw,
-                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                    },
-                    &NoGround,
-                    OCEAN_LEVEL_M,
-                );
+                let client = client_at(start, counter);
                 let before = if counter == 1 { &at_rest } else { &moving };
-                let record = camera_record(
-                    counter,
-                    client.position(),
-                    EAST,
-                    client.velocity(),
-                    &moving,
-                    before,
-                );
+                let record = InputRecord {
+                    bit_5: Some(CLIENT_FRAME_S),
+                    ..camera_record(
+                        counter,
+                        client,
+                        EAST,
+                        client_velocity(counter),
+                        &moving,
+                        before,
+                    )
+                };
                 let arrived = closed + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
                 let (result, body) = world
                     .move_from_input(&a, &[record], arrived)
                     .expect("a new record");
                 assert!(result.is_ok(), "{device} record {counter}: {result:?}");
-                let gap_m = body.horizontal_distance(client.position());
+                // past the trace only the step counts: the client's ground was not flat
+                let gap_m = if counter <= CLIENT_START_RECORDS {
+                    body.horizontal_distance(client)
+                } else {
+                    (body.horizontal_distance(last) - CLIENT_RUN_STEP_M).abs()
+                };
                 assert!(
                     gap_m <= limit_m,
                     "{device} record {counter}: {gap_m} m from the client, {body:?}"
                 );
+                last = body;
             }
-            assert!(
-                client.position().x > start.x,
-                "{device}: the client ran east"
-            );
         }
     }
 

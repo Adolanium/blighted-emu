@@ -654,7 +654,6 @@ pub(super) fn run_record(
             .any(|mode| tables.modes_without_mounts.contains(&mode.to_lowercase())),
         in_housing_plot: player.travel.inside().is_some(),
         ownership_messages: std::mem::take(&mut player.script.messages),
-        ..PlayerBuses::default()
     };
     let hit = player.script.hit.take();
     if let Some(key) = facts.record.quick_slot_key() {
