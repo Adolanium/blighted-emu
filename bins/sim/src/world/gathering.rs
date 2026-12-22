@@ -186,9 +186,6 @@ const NO_NAME: &[u8] = &[];
 /// The server tick a hand gather ends on (retail flint 0.25 s ended 300 to 307 ms after the
 /// accept: the gather time rounded up to the tick, plus one).
 const GATHER_TICK_MS: u64 = 33;
-/// The marker of a gather fragment's impact (`GatherMomentOfImpact`: 867 to 1,000 ms of the 2H
-/// pick's `Gather`, 500 to 700 ms of the 2H axe's).
-pub(super) const GATHER_IMPACT_MARKER: &str = "GatherMomentOfImpact";
 /// How long a gather that ends at an impact waits past its end for one at most: the longest
 /// gather fragment with an impact marker (`Dressing`, 4,700 ms, build 25810808), as the first
 /// impact after the end comes within one swing. Inferred: a gather whose player's script plays
@@ -3347,7 +3344,7 @@ pub(crate) mod tests {
         (world, entity)
     }
 
-    fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
+    pub(crate) fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
         InteractionRequest {
             target: [target; RAW_ID_LEN],
             target_entity: interaction,

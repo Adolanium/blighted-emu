@@ -533,6 +533,11 @@ pub enum StepAction {
     TakeFreeUse(u32),
     /// The free uses of the ability count from 0 again.
     FreeUsesBack(u32),
+    /// The player summons its mount.
+    SummonMount,
+    /// The player gets off its mount or stops to summon it, for the reason (a byte of the
+    /// client's dismount message).
+    LeaveMount(u8),
 }
 
 /// What a step asked of the server, in run order.

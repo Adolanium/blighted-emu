@@ -42,6 +42,8 @@ pub struct HomingRun {
     moved_s: f32,
     turned: bool,
     arrived: bool,
+    /// The way it gave the body last, rad.
+    yaw: f32,
 }
 
 /// What a homing reads of the body in one record.
@@ -65,7 +67,14 @@ impl HomingRun {
             moved_s: 0.0,
             turned: false,
             arrived: false,
+            yaw: yaw_rad,
         }
+    }
+
+    /// The way it turned the body last, rad; `None` while it has no target.
+    #[must_use]
+    pub fn yaw(&self) -> Option<f32> {
+        self.target.map(|_| self.yaw)
     }
 
     /// How well `body` fits as its target; `None` when it is out of reach.
@@ -248,6 +257,7 @@ impl HomingRun {
     /// for [`HomingStep::turns_on`].
     fn turn(&mut self, from: f32, to: f32, frame_s: f32) -> f32 {
         if self.turned {
+            self.yaw = from;
             return from;
         }
         let gap = yaw_gap(from, to);
@@ -260,7 +270,8 @@ impl HomingRun {
         };
         let turn = gap.clamp(-most, most);
         self.turned = turn.abs() <= CLOSE && !self.step.turns_on;
-        wrap_angle(from + turn)
+        self.yaw = wrap_angle(from + turn);
+        self.yaw
     }
 }
 

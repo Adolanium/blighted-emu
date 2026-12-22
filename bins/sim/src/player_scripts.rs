@@ -51,6 +51,7 @@ type Built = Result<RunnerTemplate, PlayerScriptsError>;
 /// The script template of every player, built the first time it is asked for. The sim asks for
 /// it at its start ([`crate::run::run`]).
 pub struct PlayerScripts {
+    tables: Arc<ComponentTables>,
     template: LazyLock<Built, Box<dyn FnOnce() -> Built + Send>>,
 }
 
@@ -59,8 +60,15 @@ impl PlayerScripts {
     #[must_use]
     pub fn new(source: ScriptSource) -> Self {
         Self {
+            tables: Arc::clone(&source.tables),
             template: LazyLock::new(Box::new(move || source.template())),
         }
+    }
+
+    /// The rows the script's components look up.
+    #[must_use]
+    pub fn tables(&self) -> &ComponentTables {
+        &self.tables
     }
 
     /// The template.

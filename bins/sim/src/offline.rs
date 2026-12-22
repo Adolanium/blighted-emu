@@ -169,7 +169,7 @@ impl OfflineSim {
         };
         for call in dispatched.calls {
             let kind = match call {
-                LoopCall::InputAttacks(results) | LoopCall::Attacks(results) => {
+                LoopCall::Attacks(results) => {
                     let remote = results
                         .iter()
                         .filter(|result| matches!(result, Ok(AttackOutcome::Remote(_))))

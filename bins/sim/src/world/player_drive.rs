@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Drives a player of the installed content through its keys: what the player's Slayer script does
+//! with each, as the client would see it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use bevy_ecs::entity::Entity;
+use nw_content::ContentBundle;
+use nw_content::character_points::PointRule;
+use nw_content::combat::CombatData;
+use nw_content::gameplay_config::{GameplayConfig, KeyStack};
+use nw_content::layout::repo_layout;
+use nw_content::player_abilities::PlayerAbilities;
+use nw_content::player_attacks::PlayerAttacks;
+use nw_content::player_sequences::PlayerSequences;
+use nw_content::player_slayer::PlayerSlayer;
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::alc::LookDir;
+use nw_messages::mount::MountClientMsg;
+use nw_messages::paperdoll::slot;
+use nw_messages::{
+    ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice, MOUNT_FACET,
+};
+use nw_sim_core::movement::{Ground, Position};
+use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
+use nw_world::WorldFile;
+
+use super::gathering::tests::{place_nodes, request};
+use super::level_flow::AchievementRules;
+use super::progression::Masteries;
+use super::tests::{
+    MANY, MAX_PLAYERS, NOW, SERVER_TIME, camera_record, connection, join, settings, test_spawn,
+    world_with_combat,
+};
+use super::{Body, Player, SimWorld, Vitals, gear};
+use crate::player_content::PlayerContent;
+use crate::player_scripts::{PlayerScripts, ScriptSource};
+
+const PLAYER: u64 = 1;
+/// Where the player joins, on x, and a mob in front of it.
+const PLAYER_X: f32 = 10.0;
+const MOB_X: f32 = 8.0;
+/// Toward the mob.
+const VIEW: LookDir = LookDir {
+    yaw: std::f32::consts::FRAC_PI_2,
+    pitch: 0.0,
+};
+const FLOOR_M: f32 = 50.0;
+const FRAME_MS: u64 = 33;
+const FRAME_S: f32 = 0.033;
+/// The records of a tap of a key, and of a hold that charges.
+const TAP: usize = 4;
+const HOLD: usize = 40;
+/// The records in which any action ends.
+const REST: usize = 90;
+const POINT_LEVEL: u16 = 1;
+/// The record's flags of a player who calls a mount, and of one who rides.
+const SUMMONING_FLAG_BIT: u32 = 21;
+const RIDING_FLAG_BIT: u32 = 22;
+/// The light attacks of a chain, and the records between two.
+const CHAIN: usize = 4;
+const CHAIN_REST: usize = 14;
+
+/// A flat floor.
+struct Floor;
+
+impl Ground for Floor {
+    fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+        Some(FLOOR_M)
+    }
+
+    fn blocked(&self, _: Position, _: Position) -> bool {
+        false
+    }
+}
+
+/// The installed content, as the sim loads it.
+struct Installed {
+    data: Arc<CombatData>,
+    content: Arc<PlayerContent>,
+    scripts: Arc<PlayerScripts>,
+    /// The first item of each player weapon class, with its class cell.
+    weapons: Vec<(String, String)>,
+}
+
+fn installed() -> &'static Installed {
+    static INSTALLED: OnceLock<Installed> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let layout = repo_layout();
+        let bundle = ContentBundle::load(&layout).expect("bundle");
+        let abilities = PlayerAbilities::load(&layout).expect("abilities");
+        let sequences = PlayerSequences::load(&layout)
+            .expect("sequences")
+            .with_slayer(Arc::new(PlayerSlayer::load(&layout).expect("slayer")));
+        let scripts = Arc::new(PlayerScripts::new(ScriptSource {
+            layout: layout.clone(),
+            inputs: abilities.inputs.clone(),
+            stack_config: KeyStack::default(),
+            tables: Arc::new(ComponentTables::from_tables(&bundle.tables)),
+        }));
+        let rows = crate::config::tests::committed().combat.rows();
+        let data = CombatData::from_tables(&bundle.tables, &rows)
+            .expect("combat")
+            .with_player_attacks(PlayerAttacks::load(&layout).expect("attacks"))
+            .with_player_abilities(abilities)
+            .with_player_sequences(sequences);
+        let mut weapons: Vec<(String, String)> = Vec::new();
+        for weapon in crate::combat::test_support::WEAPONS {
+            let item = bundle
+                .tables
+                .master_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .find(|row| {
+                    row.item_stats_ref.is_some()
+                        && row
+                            .item_class
+                            .as_deref()
+                            .is_some_and(|class| class.eq_ignore_ascii_case(weapon.item_class))
+                });
+            let item = item.unwrap_or_else(|| panic!("no item of {}", weapon.item_class));
+            weapons.push((item.item_id.clone(), weapon.item_class.to_owned()));
+        }
+        let content = PlayerContent::new(
+            &bundle.tables,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &WorldFile::default(),
+            GameplayConfig::default(),
+            crate::config::tests::committed().resets,
+        );
+        Installed {
+            data: Arc::new(data),
+            content: Arc::new(content),
+            scripts,
+            weapons,
+        }
+    })
+}
+
+/// A world with one player of the installed content.
+struct Drive {
+    world: SimWorld,
+    entity: Entity,
+    counter: u16,
+    now_ms: u64,
+    device: InputDevice,
+    before: ClientControls,
+    /// What the layers started since [`Drive::ends`]: the layer and its fragment.
+    started: Vec<(u8, String)>,
+    /// The script errors so far, each with what the player did then.
+    errors: Vec<String>,
+}
+
+impl Drive {
+    /// The player holds `items` in its main hand options, the first drawn, and a mob stands in
+    /// its reach when `mob`.
+    fn new(items: &[&str], mob: bool) -> Self {
+        let installed = installed();
+        let mut combat = crate::config::tests::committed().combat_settings(
+            Arc::clone(&installed.data),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            Arc::clone(&installed.scripts),
+        );
+        combat.spawns = mob.then(|| test_spawn(MOB_X)).into_iter().collect();
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.content = Arc::clone(&installed.content);
+        world.ground = Arc::new(Floor);
+        join(&mut world, PLAYER, PLAYER_X);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let kits = &installed.content.kits;
+        let mut worn =
+            gear::Gear::starter(kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+                .expect("kit");
+        for (item, slot_id) in items
+            .iter()
+            .zip([slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2])
+        {
+            let item = kits.item(item).expect("weapon");
+            worn.wear_new(item, slot_id).expect("worn");
+        }
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+        Self {
+            world,
+            entity,
+            counter: 1,
+            now_ms: NOW,
+            device: InputDevice::Keys,
+            before: ClientControls::new(InputDevice::Keys),
+            started: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// The player holds the active points `points` on its keys.
+    fn learns(&mut self, points: &[&PointRule]) {
+        let progression = &self.world.content.progression;
+        let saved: Vec<(String, u16)> = points
+            .iter()
+            .map(|point| (point.id.clone(), POINT_LEVEL))
+            .collect();
+        let masteries = Masteries::default()
+            .with_points(&saved, progression)
+            .with_slots(&[], progression);
+        self.player_mut().masteries = masteries;
+    }
+
+    fn player(&self) -> &Player {
+        self.world.world.get::<Player>(self.entity).expect("player")
+    }
+
+    fn player_mut(&mut self) -> bevy_ecs::world::Mut<'_, Player> {
+        self.world
+            .world
+            .get_mut::<Player>(self.entity)
+            .expect("player")
+    }
+
+    fn at(&self) -> Position {
+        self.world
+            .world
+            .get::<Body>(self.entity)
+            .expect("body")
+            .motion
+            .position()
+    }
+
+    /// Sends `records` records with `keys` down, each with a tick after it.
+    fn hold(&mut self, keys: &[ClientKey], records: usize) {
+        for _ in 0..records {
+            let controls = ClientControls::new(self.device).with_keys(keys);
+            self.send(controls);
+        }
+    }
+
+    fn send(&mut self, controls: ClientControls) {
+        let mut record = camera_record(
+            self.counter,
+            self.at(),
+            VIEW,
+            [0.0; 2],
+            &controls,
+            &self.before,
+        );
+        record.bit_5 = Some(FRAME_S);
+        // The client's record builder tells of the mount (the script's `IsSummoningMount` and
+        // `IsMounted`, FUN_14489f450 and FUN_14489ee20, read these bits).
+        let mount = &self.player().mount;
+        let summoning = u64::from(mount.phase_word() == "summoning") << SUMMONING_FLAG_BIT;
+        let riding = u64::from(mount.rides()) << RIDING_FLAG_BIT;
+        record.bit_0 = Some(self.device.record_flags() | summoning | riding);
+        self.before = controls;
+        let layers = self.player().slayer.layers().to_vec();
+        let input = ClientInputMsg {
+            records: vec![record],
+            ..ClientInputMsg::default()
+        };
+        let _ = self
+            .world
+            .client_input(&connection(PLAYER), &input, self.now_ms);
+        self.now_ms += FRAME_MS;
+        self.world
+            .tick(self.now_ms, SERVER_TIME + self.now_ms - NOW)
+            .expect("tick");
+        let slayer = self.world.combat.data.player_sequences().slayer_shared();
+        for layer in self.player().slayer.layers().to_vec() {
+            let before = layers.iter().find(|before| before.layer == layer.layer);
+            if before.is_none_or(|before| layer.starts_after(before)) {
+                let fragment = layer
+                    .sequence
+                    .and_then(|sequence| slayer.as_ref()?.fragment_name(sequence))
+                    .unwrap_or("-")
+                    .to_owned();
+                self.started.push((layer.layer, fragment));
+            }
+        }
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// A tap of `key`, then `rest` records with no key.
+    fn tap(&mut self, key: ClientKey, rest: usize) {
+        self.hold(&[key], TAP);
+        self.hold(&[], rest);
+    }
+
+    /// The player loses all its health.
+    fn kill(&mut self) {
+        let mut vitals = self
+            .world
+            .world
+            .get_mut::<Vitals>(self.entity)
+            .expect("vitals");
+        let most = vitals.health.max();
+        vitals.health.take(most);
+    }
+
+    /// The full body's fragments that started since the last call, after what the player did,
+    /// `phase`, whose new script errors are noted.
+    fn ends(&mut self, phase: &str) -> Vec<String> {
+        const FULL_BODY: u8 = 0;
+        let known: Vec<String> = self.player().script.faults().map(str::to_owned).collect();
+        for error in known {
+            if !self.errors.iter().any(|noted| noted.ends_with(&error)) {
+                self.errors.push(format!("{phase}: {error}"));
+            }
+        }
+        std::mem::take(&mut self.started)
+            .into_iter()
+            .filter(|(layer, _)| *layer == FULL_BODY)
+            .map(|(_, fragment)| fragment)
+            .collect()
+    }
+}
+
+/// Fails with every error of `errors`.
+fn assert_no_error(errors: &[String]) {
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Plays the player that holds each of the weapons `weapons` of [`installed`] through its keys.
+fn plays(weapons: std::ops::Range<usize>) {
+    use ClientKey as Key;
+    let mut errors = Vec::new();
+    for (item, class) in &installed().weapons[weapons] {
+        let mut drive = Drive::new(&[item], true);
+        drive.hold(&[], TAP);
+        drive.hold(&[Key::Forward], REST);
+        drive.hold(&[], HOLD);
+        drive.hold(&[Key::Back], HOLD);
+        drive.hold(&[], HOLD);
+        drive.ends("move");
+        drive.tap(Key::Jump, REST);
+        drive.ends("jump");
+        drive.hold(&[Key::Left, Key::Dodge], TAP);
+        drive.hold(&[], REST);
+        drive.ends("dodge");
+        drive.tap(Key::Weapon1, REST);
+        drive.ends("draw");
+        drive.tap(Key::Attack, REST);
+        drive.ends("light");
+        for _ in 0..CHAIN {
+            drive.tap(Key::Attack, CHAIN_REST);
+        }
+        drive.hold(&[], REST);
+        drive.ends("light chain");
+        drive.hold(&[Key::Attack], HOLD);
+        drive.hold(&[], REST);
+        drive.ends("heavy");
+        drive.hold(&[Key::Block], HOLD);
+        drive.hold(&[Key::Block, Key::Attack], TAP);
+        drive.hold(&[Key::Block], HOLD);
+        drive.hold(&[], REST);
+        drive.ends("block or aim");
+        drive.hold(&[Key::Forward, Key::Attack], TAP);
+        drive.hold(&[Key::Forward], CHAIN_REST);
+        drive.hold(&[Key::Forward, Key::Dodge], TAP);
+        drive.hold(&[Key::Forward], REST);
+        drive.hold(&[], REST);
+        drive.ends("run, attack, dodge");
+        drive.tap(Key::Sheathe, REST);
+        drive.ends("sheathe");
+        for posture in [Key::Crouch, Key::Prone] {
+            drive.tap(posture, REST);
+            drive.hold(&[Key::Forward], HOLD);
+            drive.tap(posture, REST);
+        }
+        drive.ends("crouch, prone");
+        errors.extend(drive.errors.iter().map(|error| format!("{class}, {error}")));
+    }
+    assert_no_error(&errors);
+}
+
+#[test]
+fn a_player_with_a_one_handed_weapon_plays_with_no_script_error() {
+    plays(0..4);
+}
+
+#[test]
+fn a_player_with_a_two_handed_weapon_plays_with_no_script_error() {
+    plays(4..8);
+}
+
+#[test]
+fn a_player_with_a_ranged_weapon_plays_with_no_script_error() {
+    plays(8..11);
+}
+
+#[test]
+fn a_player_with_a_magic_weapon_plays_with_no_script_error() {
+    plays(11..15);
+}
+
+/// Each active ability of each weapon tree plays, and an attack after it.
+#[test]
+fn every_ability_plays_with_no_script_error() {
+    use ClientKey as Key;
+    const KEYS: [Key; 3] = [Key::Ability1, Key::Ability2, Key::Ability3];
+    let mut errors = Vec::new();
+    let installed = installed();
+    let content = &installed.content;
+    for (item, class) in &installed.weapons {
+        let tree = content
+            .kill_rewards
+            .weapon_mastery(item)
+            .and_then(|mastery| content.progression.mastery(mastery))
+            .unwrap_or_else(|| panic!("{class} has no weapon tree"));
+        let points: Vec<&PointRule> = content
+            .progression
+            .points
+            .points()
+            .filter(|point| point.active && point.pool == tree.crc)
+            .collect();
+        for keys in points.chunks(KEYS.len()) {
+            let mut drive = Drive::new(&[item], true);
+            drive.learns(keys);
+            drive.tap(Key::Weapon1, REST);
+            for (point, key) in keys.iter().zip(KEYS) {
+                drive.tap(key, 2 * REST);
+                drive.ends(&point.id);
+                drive.tap(Key::Attack, REST);
+                drive.ends(&format!("attack after {}", point.id));
+            }
+            errors.extend(drive.errors);
+        }
+    }
+    assert_no_error(&errors);
+}
+
+/// A hit of each power level shakes the player with no script error, met by a block or not;
+/// one that no block meets plays a reaction of the full body from level 3 on
+/// ([`super::hit_reaction`]).
+#[test]
+fn a_hit_player_plays_its_reaction_with_no_script_error() {
+    const FULL_BODY_LEVEL: i32 = 3;
+    const POWER_LEVELS: std::ops::RangeInclusive<i32> = 0..=6;
+    let mut errors = Vec::new();
+    for (item, class) in &installed().weapons {
+        let mut drive = Drive::new(&[item], true);
+        drive.tap(ClientKey::Weapon1, REST);
+        drive.ends("draw");
+        for power_level in POWER_LEVELS {
+            for blocked in [false, true] {
+                let keys: &[ClientKey] = if blocked { &[ClientKey::Block] } else { &[] };
+                drive.hold(keys, HOLD);
+                drive.ends("block");
+                drive.player_mut().script.hit = Some(PlayerHit {
+                    reactions: 1,
+                    power_level,
+                    blocked,
+                    ..PlayerHit::default()
+                });
+                drive.hold(keys, 2 * REST);
+                let what = format!("{class}, hit of level {power_level}, blocked {blocked}");
+                let played = drive.ends(&what);
+                assert_no_error(&drive.errors);
+                if !blocked && power_level >= FULL_BODY_LEVEL {
+                    assert!(
+                        played.iter().any(|fragment| fragment.contains("eact")),
+                        "{what}: {played:?}"
+                    );
+                }
+            }
+        }
+        errors.extend(drive.errors);
+    }
+    assert_no_error(&errors);
+}
+
+/// A player who dies plays on with no script error until it stands again.
+#[test]
+fn a_dead_player_plays_with_no_script_error() {
+    let (item, _) = &installed().weapons[0];
+    let mut drive = Drive::new(&[item], true);
+    drive.tap(ClientKey::Weapon1, REST);
+    drive.hold(&[ClientKey::Attack], TAP);
+    drive.kill();
+    drive.hold(&[ClientKey::Forward, ClientKey::Attack], REST);
+    drive.ends("dead");
+    assert_no_error(&drive.errors);
+}
+
+/// A player who owns the horse calls it, rides, jumps and dashes with it, and gets off, with no
+/// script error.
+#[test]
+fn a_rider_plays_with_no_script_error() {
+    use ClientKey as Key;
+    const HORSE: &str = "Mount_Horse_1";
+    const SUMMON_RECORDS: usize = 200;
+    for device in [InputDevice::Keys, InputDevice::Pad] {
+        let content = &installed().content;
+        let mut drive = Drive::new(&[], false);
+        drive.device = device;
+        drive.before = ClientControls::new(device);
+        let rules = AchievementRules::of(&content.achievements, &[]);
+        let horse = content
+            .mounts
+            .mount(lowercase_crc32(HORSE))
+            .expect("the horse");
+        let kind = content.mounts.mount_type(horse).expect("the horse's type");
+        let own = horse.required_achievement.as_deref().expect("its own");
+        for achievement in [own, kind.required_achievement.as_str()] {
+            drive.player_mut().flow.set_achievement(&rules, achievement);
+        }
+        drive.world.achievement_rules = rules;
+        drive.hold(&[], TAP);
+        drive.tap(Key::SummonMount, 0);
+        for _ in 0..SUMMON_RECORDS {
+            if drive.player().mount.authorization.authorized {
+                break;
+            }
+            drive.hold(&[], 1);
+        }
+        let connection = connection(PLAYER);
+        let header = FacetHeader::of(MOUNT_FACET, PLAYER);
+        let now_ms = drive.now_ms;
+        drive.world.mount_call(
+            &connection,
+            MountClientMsg::CompleteSummon { header },
+            now_ms,
+        );
+        drive.hold(&[], REST);
+        let up = drive.ends("mount up");
+        assert_no_error(&drive.errors);
+        assert!(drive.player().mount.rides(), "{device:?}: it rides, {up:?}");
+        assert!(
+            up.iter().any(|fragment| fragment.contains("Mount")),
+            "{device:?}: {up:?}"
+        );
+        drive.hold(&[Key::Forward], REST);
+        drive.hold(&[Key::Forward, Key::Dodge], TAP);
+        drive.hold(&[Key::Forward], REST);
+        drive.tap(Key::Jump, REST);
+        drive.ends("ride");
+        drive.tap(Key::SummonMount, 2 * REST);
+        let down = drive.ends("get off");
+        assert!(
+            !drive.player().mount.rides(),
+            "{device:?}: it is off, {down:?}"
+        );
+        assert_no_error(&drive.errors);
+    }
+}
+
+/// A player gathers one object of each `GatheringAction` that needs no tool, with no script
+/// error.
+#[test]
+fn a_gatherer_plays_with_no_script_error() {
+    let content = &installed().content;
+    let mut by_action: BTreeMap<&str, &str> = BTreeMap::new();
+    for gatherable in content.gatherables.iter() {
+        let Some(action) = gatherable.action.as_deref() else {
+            continue;
+        };
+        if gatherable.by_hand && !gatherable.tool_required && !gatherable.skinning() {
+            let first = by_action.entry(action).or_insert(&gatherable.id);
+            *first = (*first).min(&gatherable.id);
+        }
+    }
+    let mut errors = Vec::new();
+    let mut gathered = 0;
+    for (target, (action, id)) in (1..).zip(&by_action) {
+        let mut drive = Drive::new(&[], false);
+        drive.hold(&[], TAP);
+        place_nodes(&mut drive.world, PLAYER, &[id]);
+        let request = request(u64::from(target), target, id);
+        let (entity, now_ms) = (drive.entity, drive.now_ms);
+        drive
+            .world
+            .gather_open_world(entity, PLAYER, request, &[], now_ms);
+        gathered += drive.world.open_gathers.len();
+        drive.hold(&[], 2 * REST);
+        drive.ends(&format!("{action}, {id}"));
+        errors.extend(drive.errors);
+    }
+    assert!(gathered > 0, "nothing was gathered of {by_action:?}");
+    assert_no_error(&errors);
+}

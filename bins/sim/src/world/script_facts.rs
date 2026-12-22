@@ -235,6 +235,8 @@ pub(super) fn script_state(
             store: player.in_store.unwrap_or_default(),
             mount_choice: player.mount.chooses_mount(),
             transmog: player.in_transmog,
+            mount_attachments: player.mount.shows_attachments(),
+            armor_dyeing: player.dyes_armor,
         },
         reactions_in_a_row: vitals.reaction_count.count(),
         gathering_item_valid: around.gathering_item_valid,
@@ -364,7 +366,6 @@ mod tests {
     use nw_content::combat::CombatSource;
     use nw_content::generated::Tables;
     use nw_content::table::Table;
-    use nw_messages::SlotBits;
     use nw_sim_core::traversal::Ledge;
 
     use super::*;
@@ -430,25 +431,6 @@ mod tests {
         for (control, byte) in cases {
             assert_eq!(control_byte(control), byte, "{control:?}");
         }
-    }
-
-    /// The script's slot maps are the ones the client's paperdoll gets, and an item with no row
-    /// is left out.
-    #[test]
-    fn the_gear_has_the_slot_maps_of_the_paperdoll() {
-        let mut gear = super::super::gear::tests::starter_gear().expect("gear");
-        let away = script_gear(&PlayerItems::default(), &gear, EquipLoad::default());
-        assert_eq!(away.attached, SlotBits::of([]), "no weapon in the hand");
-        assert!(gear.draw_to_attack(1));
-        let drawn = script_gear(&PlayerItems::default(), &gear, EquipLoad::default());
-        let hands = gear.hands();
-        assert_eq!(drawn.sheathed, hands.sheathed());
-        assert_ne!(
-            drawn.sheathed, away.sheathed,
-            "the drawn weapon left its sheath"
-        );
-        assert_eq!(drawn.active, hands.active());
-        assert!(drawn.worn.is_empty(), "no rows, no items");
     }
 
     /// A tool gathers its types until it has no durability left.

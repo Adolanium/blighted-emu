@@ -485,8 +485,13 @@ impl SimWorld {
                 }
                 Ok(Vec::new())
             }
-            TransmogClientMsg::TransmogStationScreenOpen { open, .. }
-            | TransmogClientMsg::ArmorDyeingOpen { open, .. } => {
+            TransmogClientMsg::ArmorDyeingOpen { open, .. } => {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.dyes_armor = open;
+                }
+                Ok(Vec::new())
+            }
+            TransmogClientMsg::TransmogStationScreenOpen { open, .. } => {
                 tracing::trace!(player = number, open, "transmog screen");
                 Ok(Vec::new())
             }

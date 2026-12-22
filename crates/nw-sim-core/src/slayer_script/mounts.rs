@@ -17,13 +17,21 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
 use super::components::flag;
+use super::extras::tell;
 use super::machine::{Arguments, Machine, Returned};
 use super::player::PlayerHost;
+use super::steps::StepAction;
 use super::value::{Address, DWORD, QWORD, Value};
 use crate::character::MountNow;
 
 /// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
 const RIDING: (i64, u64) = (0x10, 0x1_40ca_6c90);
+/// Slot `0x20`: the player summons its mount (ctx `0x1560` `FUN_1448ac2d0`).
+const SUMMON: (i64, u64) = (0x20, 0x1_4390_1b70);
+/// Slot `0x28`: (interface, reason, ..): the player gets off or stops to summon (ctx `0x1560`).
+/// The reasons are those of the dismount message: `FUN_14232ec00` gives 2 with combat and 11 in
+/// deep water, `FUN_14248ade0` 8 with an interaction.
+const LEAVE: (i64, u64) = (0x28, 0x1_438e_7920);
 /// Slot `0x68`: (interface, id out): the mount's id (`+0x340`), 0 for none.
 const ID: (i64, u64) = (0x68, 0x1_438e_c2b0);
 /// Slot `0x78`: (interface, type out): the CRC of the mount's type, 0 for none.
@@ -36,6 +44,10 @@ const WALKING: (i64, u64) = (0xb0, 0x1_438e_f2f0);
 /// Slot `0xb8`: it walks by the second kind of `MountSetWalking` (bit 2 of `+0x2e8`). The server
 /// walks a mount by its rider's key alone.
 const MADE_TO_WALK: (i64, u64) = (0xb8, 0x1_438e_f2d0);
+/// Slot `0xc0`: an area makes it walk (`+0x283`, or a flag of what is under it, with the
+/// setting `javelin.mount-enable-force-walk-areas`; ctx `0x1650` `FUN_144897fe0`). The server
+/// knows no such area.
+const AREA_WALK: (i64, u64) = (0xc0, 0x1_438e_f0a0);
 /// Slot `0xe0`: the row of the mount's type, 0 for none.
 const TYPE_ROW: (i64, u64) = (0xe0, 0x1_438e_8f80);
 /// Slot `0xe8`: (interface, out): the surface under the mount ([`SURFACE_BYTES`]).
@@ -44,6 +56,12 @@ const SURFACE: (i64, u64) = (0xe8, 0x1_438e_8f70);
 const SURFACE_ROW: (i64, u64) = (0xf0, 0x1_438e_8e80);
 /// Slot `0xf8`: the row of the mount's movement, 0 for none.
 const MOVEMENT_ROW: (i64, u64) = (0xf8, 0x1_438e_8e60);
+/// Slot `0x108`: it summons a mount (`+0x249`; Inferred: ctx `0x1560` summons only when the
+/// player neither rides nor has this byte on, and leaves the mount when it has).
+const SUMMONING: (i64, u64) = (0x108, 0x1_438e_f2e0);
+/// Slot `0x150`: the time to get on is over (`+0x268` with a time `+0x270` before now; ctx
+/// `0x1570` `FUN_14489a200`).
+const SUMMON_OVER: (i64, u64) = (0x150, 0x1_438e_e5e0);
 /// Slot `0x170`: the dash key toggles the dash and it is on (`+0x285`). The script plays the
 /// ability `AutoMountDash` for it (`FUN_14248ade0`).
 const AUTO_DASH: (i64, u64) = (0x170, 0x1_438e_9010);
@@ -56,19 +74,27 @@ const STAMINA: (i64, u64) = (0x1b8, 0x1_406e_2590);
 /// The slots of the interface the server answers.
 pub(super) const METHODS: &[(i64, u64)] = &[
     RIDING,
+    SUMMON,
+    LEAVE,
     ID,
     KIND,
     DASHING,
     WALKING,
     MADE_TO_WALK,
+    AREA_WALK,
     TYPE_ROW,
     SURFACE,
     SURFACE_ROW,
     MOVEMENT_ROW,
+    SUMMONING,
+    SUMMON_OVER,
     AUTO_DASH,
     SLOW_WALK,
     STAMINA,
 ];
+
+/// The argument of [`LEAVE`] with the reason.
+const LEAVE_REASON: usize = 1;
 
 /// The map from a column's name to its value in a type row (ctx `0x1548` `FUN_144894eb0`): the
 /// mask of the buckets, and the buckets (each a count and its first node). The server's rows
@@ -111,6 +137,8 @@ pub struct RiddenMount {
     pub now: Option<MountNow>,
     /// The rider's walk key is on.
     pub walking: bool,
+    /// The time to get on the summoned mount is over.
+    pub summon_over: bool,
     /// The dash key toggles the dash, and it is on.
     pub auto_dash: bool,
     /// The stamina.
@@ -269,6 +297,14 @@ pub(super) fn answer(
     let now = mount.and_then(|mount| mount.now);
     let answered = match function {
         _ if function == RIDING.1 => flag(riding),
+        _ if function == SUMMON.1 => tell(machine, StepAction::SummonMount),
+        _ if function == LEAVE.1 => {
+            return Some(
+                arguments.integers[LEAVE_REASON]
+                    .bits()
+                    .map(|reason| tell(machine, StepAction::LeaveMount(reason as u8))),
+            );
+        }
         _ if function == ID.1 => {
             return Some(write_out(
                 machine,
@@ -287,7 +323,7 @@ pub(super) fn answer(
         }
         _ if function == DASHING.1 => flag(now.is_some_and(|now| now.dashing)),
         _ if function == WALKING.1 => flag(mount.is_some_and(|mount| mount.walking)),
-        _ if function == MADE_TO_WALK.1 => flag(false),
+        _ if function == MADE_TO_WALK.1 || function == AREA_WALK.1 => flag(false),
         _ if function == TYPE_ROW.1 => {
             return Some(type_row(&mut machine.host, mount).map(pointer));
         }
@@ -305,6 +341,8 @@ pub(super) fn answer(
         _ if function == MOVEMENT_ROW.1 => {
             pointer(now.and(machine.host.components.mount_rows.movement))
         }
+        _ if function == SUMMONING.1 => flag(mount.is_some() && !riding),
+        _ if function == SUMMON_OVER.1 => flag(mount.is_some_and(|mount| mount.summon_over)),
         _ if function == AUTO_DASH.1 => flag(mount.is_some_and(|mount| mount.auto_dash)),
         _ if function == SLOW_WALK.1 => flag(now.is_some_and(|now| now.slow_walk)),
         _ => super::components::float(mount.map_or(0.0, |mount| mount.stamina)),
@@ -379,6 +417,7 @@ mod local_data_tests {
     use super::super::layers::local_data_tests::player;
     use super::super::machine::Target;
     use super::super::player::PlayerObjects;
+    use super::super::steps::take_steps;
     use super::*;
     use crate::character::{MountPace, MountPaces, MountTurn};
 
@@ -504,12 +543,46 @@ mod local_data_tests {
     fn a_player_with_no_mount_reads_none() {
         let (mut machine, objects) = player();
         give(&mut machine, &objects, PlayerState::default());
-        for (slot, _) in METHODS.iter().filter(|(slot, _)| *slot != STAMINA.0) {
+        let not_read = [STAMINA.0, SUMMON.0, LEAVE.0];
+        for (slot, _) in METHODS.iter().filter(|(slot, _)| !not_read.contains(slot)) {
             assert_eq!(
                 asks(&mut machine, &objects, *slot).bits().unwrap(),
                 0,
                 "slot {slot:#x}"
             );
+        }
+    }
+
+    /// Ctx `0x1560` (ctx, what, reason) with 2 for what: a player on foot summons; one that
+    /// summons or rides leaves the mount, for the reason.
+    #[test]
+    fn the_script_summons_on_foot_and_leaves_a_mount() {
+        const CTX_MOUNT: i64 = 0x1560;
+        const TOGGLE: u128 = 2;
+        const INTERACT: u8 = 8;
+        let (mut machine, objects) = player();
+        for (riding, ridden, asked) in [
+            (false, None, StepAction::SummonMount),
+            (false, Some(mount()), StepAction::LeaveMount(INTERACT)),
+            (true, Some(ridden()), StepAction::LeaveMount(INTERACT)),
+        ] {
+            let state = PlayerState {
+                riding,
+                mount: ridden,
+                ..PlayerState::default()
+            };
+            give(&mut machine, &objects, state);
+            take_steps(&mut machine.host);
+            let given = [
+                (1, Value::Bits(TOGGLE)),
+                (2, Value::Bits(u128::from(INTERACT))),
+            ];
+            call(&mut machine, objects.ctx, CTX_MOUNT, &given, &[]);
+            let told: Vec<StepAction> = take_steps(&mut machine.host)
+                .into_iter()
+                .map(|event| event.action)
+                .collect();
+            assert_eq!(told, [asked]);
         }
     }
 

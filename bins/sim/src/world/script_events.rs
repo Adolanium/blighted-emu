@@ -29,7 +29,7 @@ use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAc
 use crate::combat::{AttackOutcome, AttackRefusal};
 
 use super::abilities::fresh_aim;
-use super::attack::{Aim, Landing, Pace, PlayerSwing, Vitals};
+use super::attack::{Aim, Pace, PlayerSwing, Vitals};
 use super::hit_shape::{MetVolume, PLAYER_CAPSULE, SweptShape, bodies_overlap, body_frame};
 use super::{Player, Position, SimWorld};
 
@@ -265,6 +265,13 @@ impl SimWorld {
                     }
                 }
                 StepAction::WeaponUsed(_) => self.wear_weapon(number),
+                StepAction::GritFull => {
+                    if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+                        vitals.grit.fill();
+                    }
+                }
+                StepAction::SummonMount => self.summon(entity, now_ms),
+                StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
                 StepAction::UseItem => {
                     let quick_slot = self
                         .world
@@ -470,9 +477,12 @@ impl SimWorld {
             "script shot"
         );
         debug_assert!(!matches!(attack.hit, AttackHit::Melee { .. }));
-        let mut swing = PlayerSwing::of_script(connection.clone(), aim, attack, now_ms);
-        let (Landing::Done(landed) | Landing::Waiting(landed)) = self.land(&mut swing, now_ms);
-        landed
+        let shot = PlayerSwing {
+            attacker: connection.clone(),
+            aim,
+            attack,
+        };
+        self.land(&shot, now_ms)
     }
 }
 

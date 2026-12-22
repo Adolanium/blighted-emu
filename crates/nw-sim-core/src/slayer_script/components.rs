@@ -68,6 +68,20 @@ const RECORD_SEEN: i64 = 0x10;
 /// The record's count of hits, a 32-bit number: the network's `reactionRefCount` (the client
 /// facet `FUN_14683ebe0`, the chunk `FUN_146718530`).
 const RECORD_HITS: i64 = 0x14;
+/// The record's way of the hit, a unit vector of the world from the attacker to the player: the
+/// network's `damagedDir`.
+const RECORD_WAY: i64 = 0x30;
+/// The record's push, m: to the right of the way, along it and up (the row's `ImpactDistanceX`,
+/// `Y` and `Z`, or the `Block` or `Crit` ones): the network's `impactDist`. `IfDamaged`
+/// (`FUN_144897660`) reads the first, and the start of a push (`FUN_1448a17d0`) both.
+const RECORD_PUSH: i64 = 0x50;
+const RECORD_BODY_PUSH: i64 = 0x70;
+/// The record's `ImpactDecayRate` and `HitStun` of the row (the table reader `FUN_14677e190`,
+/// the client facet `FUN_14683ebe0`), floats, and the decay rate of a record with no row
+/// (`DAT_147f413f0`).
+const RECORD_PUSH_DECAY: i64 = 0x80;
+const RECORD_STUN: i64 = 0x84;
+const NO_ROW_PUSH_DECAY: f32 = 1.0;
 /// The record's facts of the hit, a byte of bits ([`HIT_BLOCKED`] and on): the network's
 /// `reactionFlags`.
 const RECORD_FLAGS: i64 = 0x44;
@@ -189,10 +203,18 @@ const PLAYER_LOGGED_ON: (i64, u64) = (0xd8, 0x1_4684_e510);
 /// `ActionConditionIfIsLoadoutOpen`).
 const PLAYER_LOADOUT_OPEN: (i64, u64) = (0x170, 0x1_4684_e270);
 /// Its bytes of the open windows: the store (ctx `0x15d8` `FUN_14489cc80`), the mount choice
-/// (ctx `0x1598` `FUN_1448992f0`) and the transmog window (ctx `0x15e0` `FUN_14489a410`).
+/// (ctx `0x1598` `FUN_1448992f0`), the transmog window (ctx `0x15e0` `FUN_14489a410`), the view
+/// of the mount's attachments (ctx `0x15e8` `0x1448992d0`) and the armor dyeing (ctx `0x15f0`
+/// `0x1448964c0`), in the order of the component's own names (`FUN_146713160`).
 const PLAYER_IN_STORE: i64 = 0x27d;
 const PLAYER_MOUNT_CHOICE: i64 = 0x27e;
 const PLAYER_TRANSMOG: i64 = 0x280;
+const PLAYER_MOUNT_ATTACHMENTS: i64 = 0x281;
+const PLAYER_ARMOR_DYEING: i64 = 0x282;
+
+/// Slot `0x108` of the `BuilderComponent`'s own table `0x14837cb40`: it ends the placement of a
+/// structure (ctx `0xa90` `FUN_14488e9e0`, as a reaction starts).
+const BUILDER_STOPS_PLACING: (i64, u64) = (0x108, 0x1_447c_8460);
 
 /// The cache field of the `GatheringComponent` (ctor `FUN_1448f85a0`), and its byte that says
 /// the item is valid for the gathering (ctx `0x1238` `FUN_144898ca0`,
@@ -295,6 +317,12 @@ pub struct PlayerHit {
     pub hit_volume: Option<String>,
     /// The side it came from: degrees clockwise of the character's facing, -180 to 180.
     pub angle_deg: f32,
+    /// Its way: a unit vector of the world from the attacker to the player.
+    pub way: [f32; 3],
+    /// How far it pushes, m: to the right of its way, along it and up.
+    pub push: [f32; 3],
+    /// Its damage row's `HitStun`.
+    pub stun: f32,
 }
 
 impl PlayerHit {
@@ -334,6 +362,10 @@ pub struct PlayerWindows {
     pub mount_choice: bool,
     /// The transmog window.
     pub transmog: bool,
+    /// The view of the mount's attachments.
+    pub mount_attachments: bool,
+    /// The armor dyeing.
+    pub armor_dyeing: bool,
 }
 
 /// The server's state of a player that the script reads from the player's components, but for
@@ -595,6 +627,7 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
     (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
     (CACHE_MAGIC, 0, &[MAGIC_SPELL_PLACE]),
     (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
+    (facets::CACHE_BUILDER, 0, &[BUILDER_STOPS_PLACING]),
     (
         CACHE_PLAYER,
         PLAYER_INTERFACE,
@@ -753,6 +786,14 @@ pub fn set_state(
         ),
         (objects.player.at(PLAYER_TRANSMOG), state.windows.transmog),
         (
+            objects.player.at(PLAYER_MOUNT_ATTACHMENTS),
+            state.windows.mount_attachments,
+        ),
+        (
+            objects.player.at(PLAYER_ARMOR_DYEING),
+            state.windows.armor_dyeing,
+        ),
+        (
             objects.gathering.at(GATHERING_ITEM_VALID),
             state.gathering_item_valid,
         ),
@@ -810,6 +851,22 @@ fn write_hit(
         DWORD,
         dword(shown.power_level.cast_unsigned()),
     )?;
+    for (field, vector) in [
+        (RECORD_WAY, shown.way),
+        (RECORD_PUSH, shown.push),
+        (RECORD_BODY_PUSH, shown.push),
+    ] {
+        for (at, value) in (0_i64..).zip(vector.into_iter().chain([0.0])) {
+            let at = record.at(field + at * i64::from(DWORD));
+            host.fill(at, DWORD, Value::of_float(value))?;
+        }
+    }
+    for (field, value) in [
+        (RECORD_PUSH_DECAY, NO_ROW_PUSH_DECAY),
+        (RECORD_STUN, shown.stun),
+    ] {
+        host.fill(record.at(field), DWORD, Value::of_float(value))?;
+    }
     write_flag(host, record.at(RECORD_FORCED), shown.forced)
 }
 
@@ -843,6 +900,8 @@ pub(super) fn answer(
         _ if method == MANA_NOW.1 => float(state.mana),
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
+        // The server's script has no placement ([`super::player`]'s `BUILDER_PLACING`).
+        _ if method == BUILDER_STOPS_PLACING.1 => Returned::integer(Value::Bits(0)),
         _ if method == GRIT_NOW.1 => float(state.grit.now),
         _ if method == GRIT_MOST.1 => float(state.grit.most),
         _ if method == CHARGE_NOW.1 => float(state.charge.now),
@@ -1137,6 +1196,7 @@ pub(super) mod local_data_tests {
             kind: 0x22,
             now: None,
             walking: false,
+            summon_over: false,
             auto_dash: false,
             stamina: 0.0,
         }

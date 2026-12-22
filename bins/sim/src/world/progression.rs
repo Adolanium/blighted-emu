@@ -167,15 +167,6 @@ impl Masteries {
         })
     }
 
-    /// The abilities mapped to ability key `key` (0, 1 or 2) over every weapon tree, as CRC-32
-    /// of their lowercase ids; empty slots left out.
-    pub(super) fn mapped_to(&self, key: usize) -> impl Iterator<Item = u32> + '_ {
-        self.slots
-            .values()
-            .filter_map(move |slots| slots.get(key).copied())
-            .filter(|ability| *ability != 0)
-    }
-
     /// The masteries of `saved` (id to total experience): the ones `progression` knows go to
     /// the client; another id is kept unsent, with a log line. The client's lists go on above
     /// `versions` (the 911 and 3681 versions it got from the sim before; 0 for none): retail's

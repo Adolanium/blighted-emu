@@ -25,43 +25,15 @@
 
 use nw_bus::RunnerMotion;
 use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
-use nw_formats::mannequin::AmmoLoad;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
-    SlayerInput, SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
+    SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
 };
-use nw_sim_core::Posture;
 use nw_sim_core::cage_body::Damage;
-use nw_sim_core::cage_runner::{
-    AbilityEffect, CageFrame, CageRunner, EffectChange, LayerPlay, MainHand, RunnerState,
-    UNCHANGED_CLIENT_SETTINGS,
-};
+use nw_sim_core::cage_runner::{RunnerState, UNCHANGED_CLIENT_SETTINGS};
 use nw_sim_core::slayer_script::layers::Layer;
 
 use super::script_step::ScriptTags;
-
-/// The value of a slot's state or sequence that clears it (retail `19=00 21=00`).
-/// Debug knob (env `NW_EXPLAIN_ACTIONS`, action names split by commas): before each record, log
-/// at debug level the parts of each named action's activation that do not hold
-/// ([`CageRunner::explain`]), so a replay shows why the runner did not start an action with no
-/// rebuild. Empty by default. The name is outside the `NW_SIM_` prefix on purpose: the sim
-/// config parser rejects unknown `NW_SIM_*` env vars. Read once.
-fn explained_actions() -> &'static [String] {
-    use std::sync::OnceLock;
-    static ACTIONS: OnceLock<Vec<String>> = OnceLock::new();
-    ACTIONS.get_or_init(|| {
-        std::env::var("NW_EXPLAIN_ACTIONS")
-            .map(|names| {
-                names
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
 
 const CLEARED_SLOT: u64 = 0;
 /// The musket's weapon tag: the load flags below hold only with it.
@@ -229,9 +201,6 @@ struct CageDrive {
     body_s: Option<f32>,
     /// The frame time of the record that started the first slot's fragment, s.
     body_start_s: f32,
-    /// Each fragment the first slot started since the attack input took them last, oldest
-    /// first ([`SlayerTrack::take_body_starts`]).
-    body_starts: Vec<BodyStart>,
     /// The player's settings mask (message 2515).
     settings: u32,
     /// The client climbs and vaults on its own (message 4272).
@@ -239,18 +208,6 @@ struct CageDrive {
     /// The slayer script flags the own states sent last ([`musket_load_flags`]); 0 after a
     /// spawn, as the client's new state starts.
     flags_sent: u64,
-}
-
-/// A fragment that the script runner's layer 0 (the full body) started in one record.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct BodyStart {
-    /// The play it started.
-    pub(super) play: LayerPlay,
-    /// The own state number of the record it started in
-    /// ([`super::members::own_state_counter`]).
-    pub(super) counter: u16,
-    /// That record's frame time, s.
-    pub(super) frame_s: f32,
 }
 
 impl Default for CageDrive {
@@ -265,7 +222,6 @@ impl Default for CageDrive {
             rest_restarted: [false; CAGE_LAYERS],
             body_s: None,
             body_start_s: 0.0,
-            body_starts: Vec::new(),
             settings: UNCHANGED_CLIENT_SETTINGS,
             auto_traverse: false,
             flags_sent: 0,
@@ -309,14 +265,6 @@ fn wire_sequence(sequence: Option<u32>) -> u64 {
     })
 }
 
-/// The runner's sequence of wire sequence `sequence` ([`wire_sequence`]); `None` for the
-/// cleared slot or a number out of range.
-fn runner_sequence(sequence: u64) -> Option<u32> {
-    sequence
-        .checked_sub(CLIENT_SEQUENCE_OFFSET)
-        .and_then(|sequence| u32::try_from(sequence).ok())
-}
-
 /// Whether `tags` hold `tag` (any case).
 fn holds_tag(tags: &[String], tag: &str) -> bool {
     tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
@@ -333,21 +281,9 @@ fn named_tags(tags: &[String]) -> ScriptTags {
         prone: held(PRONE_TAG),
         prone_desired: held(PRONE_DESIRED_TAG),
         mount: held(MOUNT_TAG),
+        blocking: held("Blocking"),
+        reacting: held("Reaction"),
     }
-}
-
-/// The layers of the named plays `plays`: a start's run number is the time it started at.
-fn layers_of(plays: &[LayerPlay]) -> Vec<Layer> {
-    plays
-        .iter()
-        .map(|play| Layer {
-            layer: play.layer,
-            state: Some(u32::from(play.state)),
-            sequence: play.sequence,
-            time_s: 0.0,
-            run: (play.started_ms & u64::from(u32::MAX)) as u32,
-        })
-        .collect()
 }
 
 /// The weapon accuracy of the first-slot wire state `state` with the script's tags `tags`
@@ -429,10 +365,6 @@ pub(super) struct SlayerDue {
 /// One player's slayer state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct SlayerTrack {
-    /// The own states handed out for sending, kept for a test ([`SlayerTrack::keep_sent`]);
-    /// `None`: none kept.
-    #[cfg(test)]
-    sent: Option<Vec<SlayerDue>>,
     /// The player's script runner.
     cage: CageDrive,
     /// The counter of the newest record.
@@ -561,7 +493,6 @@ impl SlayerTrack {
             rest_restarted: [false; CAGE_LAYERS],
             body_s: motion.body_s,
             body_start_s: motion.body_start_s,
-            body_starts: Vec::new(),
             settings: motion.settings,
             auto_traverse: motion.auto_traverse,
             flags_sent: 0,
@@ -592,54 +523,15 @@ impl SlayerTrack {
         self.cage.auto_traverse = enabled;
     }
 
-    /// Reads input record `counter` of `frame_s` seconds into the player's script runner
-    /// `runner` with `frame`: the layers it plays after the record, which the next own state
-    /// sends ([`SlayerTrack::advance`]).
-    pub(super) fn cage_step(
-        &mut self,
-        runner: &CageRunner,
-        frame: &CageFrame<'_>,
-        proposal: Option<SlayerInput>,
-        (counter, frame_s): (u16, f32),
-    ) -> Vec<LayerPlay> {
-        for action in explained_actions() {
-            tracing::debug!(
-                counter,
-                action = action.as_str(),
-                failing = runner.explain(&self.cage.state, frame, action),
-                "runner explain before the record"
-            );
-        }
-        let mut plays = runner.step(&mut self.cage.state, frame);
-        let proposed = proposal
-            .into_iter()
-            .flat_map(|input| [input.sequence, input.second_sequence])
-            .filter_map(runner_sequence);
-        for sequence in proposed {
-            if let Some(taken) = runner.follow_proposal(&mut self.cage.state, frame, sequence) {
-                tracing::debug!(counter, sequence, "client proposal taken");
-                plays = taken;
-            }
-        }
-        let tags = named_tags(self.cage.state.tags());
-        if self.took(&layers_of(&plays), tags, (counter, frame_s))
-            && let Some(play) = plays
-                .iter()
-                .find(|play| usize::from(play.layer) == BODY_LAYER)
-        {
-            self.cage.body_starts.push(BodyStart {
-                play: play.clone(),
-                counter,
-                frame_s,
-            });
-        }
-        plays
-    }
-
     /// The runner played `plays` with its tags `tags` after record `counter` of `frame_s`
     /// seconds: a layer whose sequence started there starts in that record, and the clocks go on
     /// by the frame. Gives whether the full body started one.
-    fn took(&mut self, plays: &[Layer], tags: ScriptTags, (counter, frame_s): (u16, f32)) -> bool {
+    pub(super) fn took(
+        &mut self,
+        plays: &[Layer],
+        tags: ScriptTags,
+        (counter, frame_s): (u16, f32),
+    ) -> bool {
         self.cage.tags = tags;
         let mut body_started = false;
         self.newest_counter = counter;
@@ -700,32 +592,9 @@ impl SlayerTrack {
         });
     }
 
-    /// The status effect changes of the runner's actions since the last drain, in order.
-    pub(super) fn take_cage_effects(&mut self) -> Vec<EffectChange> {
-        self.cage.state.take_effects()
-    }
-
-    /// The weapon loads of the runner's actions since the last drain, in order
-    /// ([`RunnerState::take_ammo_loads`]).
-    pub(super) fn take_cage_ammo_loads(&mut self) -> Vec<AmmoLoad> {
-        self.cage.state.take_ammo_loads()
-    }
-
-    /// The ability effects of the runner's actions since the last drain, in order
-    /// ([`RunnerState::take_ability_effects`]).
-    pub(super) fn take_cage_ability_effects(&mut self) -> Vec<AbilityEffect> {
-        self.cage.state.take_ability_effects()
-    }
-
-    /// The main hand the runner's weapon draw, swap and sheathe actions left since the last
-    /// drain ([`RunnerState::take_hand_change`]).
-    pub(super) const fn take_cage_hand_change(&mut self) -> Option<MainHand> {
-        self.cage.state.take_hand_change()
-    }
-
-    /// The Mannequin tags the script runner's actions hold.
-    pub(super) fn cage_tags(&self) -> &[String] {
-        self.cage.state.tags()
+    /// The tags of the player's script after its newest record.
+    pub(super) const fn script_tags(&self) -> ScriptTags {
+        self.cage.tags
     }
 
     /// The frame time of the newest record the script runner read, s: the client's, cut to the
@@ -734,29 +603,8 @@ impl SlayerTrack {
         self.newest_frame_s
     }
 
-    /// The script runner's state, for the tests that read it (its running actions, its tags).
-    pub(super) const fn cage_state(&self) -> &RunnerState {
-        &self.cage.state
-    }
-
-    /// Each fragment the script runner's layer 0 (the full body) started since the last take,
-    /// one per record that started one, oldest first. The attack input takes them every message
-    /// and starts each basic attack in its own record ([`super::SimWorld::attack_input`]).
-    pub(super) fn take_body_starts(&mut self) -> Vec<BodyStart> {
-        std::mem::take(&mut self.cage.body_starts)
-    }
-
-    /// The fragments the full-body layer started since the last take, for the tests that read
-    /// them before the attack input takes them ([`Self::take_body_starts`]).
-    #[cfg(test)]
-    pub(super) fn body_starts(&self) -> &[BodyStart] {
-        &self.cage.body_starts
-    }
-
-    /// The layers the script runner played after the newest record, for the tests that read
-    /// their sequences.
-    #[cfg(test)]
-    pub(super) fn cage_plays(&self) -> &[Layer] {
+    /// The layers the player's script played after the newest record.
+    pub(super) fn layers(&self) -> &[Layer] {
         &self.cage.plays
     }
 
@@ -994,26 +842,7 @@ impl SlayerTrack {
 
     /// What this tick's own state carries, once.
     pub(super) fn take_due(&mut self) -> SlayerDue {
-        let due = std::mem::take(&mut self.due);
-        #[cfg(test)]
-        if let Some(sent) = self.sent.as_mut()
-            && (due.state.is_some() || due.slots.is_some())
-        {
-            sent.push(due);
-        }
-        due
-    }
-
-    /// Keeps a copy of every own state handed out from now on ([`SlayerTrack::take_sent`]).
-    #[cfg(test)]
-    pub(super) fn keep_sent(&mut self) {
-        self.sent = Some(Vec::new());
-    }
-
-    /// The own states handed out since the last call ([`SlayerTrack::keep_sent`]).
-    #[cfg(test)]
-    pub(super) fn take_sent(&mut self) -> Vec<SlayerDue> {
-        self.sent.as_mut().map(std::mem::take).unwrap_or_default()
+        std::mem::take(&mut self.due)
     }
 
     /// The newest first-slot change as the players who see this one get it: the own form
@@ -1068,13 +897,6 @@ impl SlayerTrack {
         self.cage.tags.posture()
     }
 
-    /// The posture the player's lists ask the body for ([`ScriptTags::desired_posture`]): the
-    /// `ToggleCrouch` and `ToggleProne` that the record started, with their gates (no change
-    /// with the inventory open, in an attack, a gather, a block or on a mount).
-    pub(super) const fn desired_posture(&self) -> Posture {
-        self.cage.tags.desired_posture()
-    }
-
     /// The upper slots of this tick's own state, for the players who see this one: retail's
     /// remote states echoed them as the own ones (arena capture 2026-09-13, a remote aim
     /// `16=24 18=9837 19=2e 21=9606 48=28` in 3 to 4 states, then without them).
@@ -1122,10 +944,7 @@ impl SlayerTrack {
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::mannequin::CageWorld;
-    use nw_sim_core::cage_runner::frame_us;
 
-    use super::super::tests::runner_world;
     use super::*;
 
     /// The 30 Hz frame time.
@@ -1565,166 +1384,5 @@ mod tests {
             held_s >= JUMP_FLOOR_S && held_s - FRAME_S < JUMP_FLOOR_S,
             "{held_s}"
         );
-    }
-
-    #[test]
-    fn the_posture_and_the_accuracy_come_from_the_runner_s_tags_and_state() {
-        let tags = |names: &[&str]| named_tags(&tag_names(names));
-        assert_eq!(tags(&["Stand"]).posture(), AlcPosture::Stand);
-        assert_eq!(tags(&["Crouch"]).posture(), AlcPosture::Crouch);
-        assert_eq!(tags(&["prone"]).posture(), AlcPosture::Prone);
-        assert_eq!(tags(&["Stand", "Mount"]).posture(), AlcPosture::Riding);
-        assert_eq!(tags(&["Stand_Desired"]).desired_posture(), Posture::Stand);
-        assert_eq!(tags(&["crouch_desired"]).desired_posture(), Posture::Crouch);
-        assert_eq!(tags(&["Prone_Desired"]).desired_posture(), Posture::Prone);
-        let none = ScriptTags::default();
-        assert_eq!(accuracy_of(body_state::SPRINT, none), Some(RUN_ACCURACY));
-        assert_eq!(
-            accuracy_of(body_state::NAV, tags(&["BackNav", "Run"])),
-            Some(BACK_ACCURACY)
-        );
-        assert_eq!(
-            accuracy_of(body_state::NAV, tags(&["LeftNav"])),
-            Some(WALK_ACCURACY)
-        );
-        assert_eq!(accuracy_of(body_state::IDLE, none), Some(STILL_ACCURACY));
-        assert_eq!(accuracy_of(body_state::DODGE, none), None);
-    }
-
-    #[test]
-    fn a_pull_is_a_front_hit_of_power_level_three_to_the_lists() {
-        let mut track = spawned();
-        track.pulled();
-        let damage = track.cage_state().damage().expect("the hit");
-        assert_eq!(damage.power_level, PULL_POWER_LEVEL);
-        assert!(!damage.blocked);
-        assert!((damage.angle_deg - PULL_ANGLE_DEG).abs() < f32::EPSILON);
-    }
-
-    /// A server that answers no test of the lists itself.
-    struct NoEngine;
-
-    impl CageWorld for NoEngine {
-        fn tag(&self, _tag: &str) -> bool {
-            false
-        }
-        fn marker(&self, _marker: &str) -> bool {
-            false
-        }
-        fn input(&self, _input: &str) -> bool {
-            false
-        }
-    }
-
-    /// A record of a player who stands with no weapon and no key.
-    fn standing_frame(engine: &NoEngine) -> CageFrame<'_> {
-        CageFrame {
-            frame_us: frame_us(FRAME_S),
-            inputs: Vec::new(),
-            weapon_classes: Vec::new(),
-            tags: Vec::new(),
-            drawn: false,
-            active_slot: 0,
-            stick: None,
-            body_turn_deg: 0.0,
-            settings: UNCHANGED_CLIENT_SETTINGS,
-            record_flags: 0,
-            key_abilities: Vec::new(),
-            engine,
-        }
-    }
-
-    #[test]
-    fn a_pulled_player_plays_the_lists_front_reaction_of_power_level_three() {
-        const PULLED_FRAGMENT: &str = "r_R3_F";
-        /// `13=04`: the reaction state of retail's grab pull.
-        const PULLED_STATE: u64 = 0x04;
-        let world = runner_world();
-        let runner = &world.cage_runner;
-        let engine = NoEngine;
-        let frame = standing_frame(&engine);
-        let mut track = spawned();
-        for counter in FIRST..FIRST + 2 {
-            let _ = track.cage_step(runner, &frame, None, (counter, FRAME_S));
-            track.advance(counter, NOW_MS);
-            let _ = track.take_due();
-        }
-        track.pulled();
-        let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
-        let body = plays.first().expect("the body layer");
-        assert_eq!(body.fragment, PULLED_FRAGMENT, "{plays:?}");
-        track.advance(FIRST + 2, NOW_MS);
-        let state = track.take_due().state.expect("the reaction");
-        assert_eq!(state.state, Some(PULLED_STATE));
-        assert_eq!(state.started, Some(FIRST + 2));
-    }
-
-    /// The free emote `Emote_Wave`, its body fitting.
-    const WAVE: &str = "Emote_Wave";
-
-    /// A standing player whose record asks for [`WAVE`].
-    struct WavingEngine;
-
-    impl CageWorld for WavingEngine {
-        fn tag(&self, _tag: &str) -> bool {
-            false
-        }
-        fn marker(&self, _marker: &str) -> bool {
-            false
-        }
-        fn input(&self, _input: &str) -> bool {
-            false
-        }
-        fn emote(&self) -> Option<nw_formats::mannequin::EmoteRequest> {
-            Some(nw_formats::mannequin::EmoteRequest {
-                id: nw_formats::objectstream::lowercase_crc32(WAVE),
-                fragment: Some(WAVE.to_owned()),
-            })
-        }
-        fn other(&self, test: &nw_formats::mannequin::EngineTest) -> bool {
-            use nw_sim_core::cage_body::{BodyFacts, ControllerFits};
-            BodyFacts {
-                controller_fits: ControllerFits {
-                    default: true,
-                    crouch: true,
-                    prone: true,
-                    mount: true,
-                },
-                ..BodyFacts::default()
-            }
-            .answer(test)
-            .unwrap_or_default()
-        }
-    }
-
-    /// The record's emote plays through the game's `Emote` action, and its state goes out to
-    /// the player and to the players near it as retail's: state `29` (the runner's 28) with the
-    /// wave's sequence `1720` (retail capture `Emotes`, own layer 0 at 1793357541235 ms).
-    #[test]
-    fn the_record_emote_goes_out_as_the_retail_emote_state() {
-        const EMOTE_WIRE_STATE: u64 = 29;
-        const WAVE_WIRE_SEQUENCE: u64 = 1720;
-        let world = runner_world();
-        let runner = &world.cage_runner;
-        let standing = NoEngine;
-        let waving = WavingEngine;
-        let mut track = spawned();
-        for counter in FIRST..FIRST + 2 {
-            let _ = track.cage_step(runner, &standing_frame(&standing), None, (counter, FRAME_S));
-            track.advance(counter, NOW_MS);
-            let _ = track.take_due();
-        }
-        let frame = CageFrame {
-            engine: &waving,
-            ..standing_frame(&standing)
-        };
-        let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
-        let body = plays.first().expect("the body layer");
-        assert_eq!(body.fragment, WAVE, "{plays:?}");
-        track.advance(FIRST + 2, NOW_MS);
-        let state = track.take_due().state.expect("the emote");
-        assert_eq!(state.state, Some(EMOTE_WIRE_STATE));
-        assert_eq!(state.sequence, WAVE_WIRE_SEQUENCE);
-        assert_eq!(track.remote_action(), Some(state));
     }
 }

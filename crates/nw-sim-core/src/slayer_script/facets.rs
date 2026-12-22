@@ -50,6 +50,8 @@ pub(super) const SETTING_INDEX: (i64, u64) = (0x10, 0x1_42a6_33f0);
 pub(super) const SETTING_ON: (i64, u64) = (0x18, 0x1_42a6_3dd0);
 /// The index of no setting.
 const NO_SETTING: u64 = u64::MAX;
+/// The setting that makes a pad's stick strafe the body.
+const STICK_STRAFE_SETTING: &str = "LockedStrafeMovement_Alternate";
 /// The player's settings (`slices/player.dynamicslice`), each at its bit of the mask the client
 /// sends (message 2515; research repository `notes/findings/2026-12-03-player-settings.md`).
 const SETTINGS: [&str; 20] = [
@@ -134,7 +136,7 @@ const ALC_ANIMATIONS: i64 = ALC_INTERFACE + 0xa48;
 const OWN_ENTITY: i64 = 0x38;
 const OWN_ENTITY_BYTES: i64 = 0x28;
 const OWN_ENTITY_POINTER: i64 = OWN_ENTITY + 0x8;
-const CACHE_BUILDER: i64 = 0xb8;
+pub(super) const CACHE_BUILDER: i64 = 0xb8;
 /// The first and the end of an entity's components. The script looks there for the one that draws
 /// a weapon's effects (`FUN_14489c970`), which the server has not.
 const ENTITY_COMPONENTS: [i64; 2] = [0x10, 0x18];
@@ -319,10 +321,22 @@ fn setting_index(
 }
 
 fn setting_on(settings: u32, index: Value) -> Result<Returned, MachineError> {
-    let index = index.bits()?;
-    Ok(flag(
-        index < SETTINGS.len() as u128 && settings >> index & 1 != 0,
-    ))
+    Ok(flag(bit_on(settings, index.bits()?)))
+}
+
+/// Whether the settings mask `settings` has the setting at `index` on.
+const fn bit_on(settings: u32, index: u128) -> bool {
+    index < SETTINGS.len() as u128 && settings >> index & 1 != 0
+}
+
+/// Whether the settings mask `settings` makes a pad's stick strafe the body while a weapon is
+/// drawn.
+#[must_use]
+pub fn stick_strafes(settings: u32) -> bool {
+    SETTINGS
+        .iter()
+        .position(|setting| *setting == STICK_STRAFE_SETTING)
+        .is_some_and(|index| bit_on(settings, index as u128))
 }
 
 /// Lets `emote` play, or none, and tells the server.

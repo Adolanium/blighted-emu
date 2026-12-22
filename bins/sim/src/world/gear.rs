@@ -814,38 +814,6 @@ impl Gear {
         HandMove::Sheathed
     }
 
-    /// The player attacks with every weapon sheathed: the weapon of the selected option is drawn
-    /// straight into the hand, the other option is stamped at `time_ns` ([`Gear::stamp`]), and
-    /// the client is told. Retail, 721 ledgers: 344 attack presses drew from all sheathed, each
-    /// the selected option (334 with the selection known, 96 of them option 2) and in the same
-    /// state attached it (newchar 2026-09-12 and 2026-09-18: 32 and 35 ms after the first press
-    /// of the ship fight, no weapon key); 341 stamped only the other option. Without it the
-    /// client showed no weapon in the hand (live run 14). An empty selected option draws nothing
-    /// (no retail case: in no ledger was option 1 empty while option 2 held a weapon). A press
-    /// of the block key draws the same way (`SimWorld::attack_input`). Whether it drew one.
-    pub(super) fn draw_to_attack(&mut self, time_ns: u64) -> bool {
-        if self.drawn.is_some() {
-            return false;
-        }
-        self.draw_at_once(self.active, time_ns)
-    }
-
-    /// Draws main-hand option slot `picked` straight into the hand and stamps the other option
-    /// at `time_ns`; whether it holds an item to draw.
-    fn draw_at_once(&mut self, picked: u32, time_ns: u64) -> bool {
-        if self.worn_item(picked).is_none() {
-            return false;
-        }
-        if let Some(paired) = paired_option(picked) {
-            self.stamp(paired, time_ns);
-        }
-        self.drawn = Some(picked);
-        self.sheathe_at_ms = None;
-        self.attach_at_ms = None;
-        self.attached = true;
-        true
-    }
-
     /// The server puts the drawn weapon away at `time_ns`, the option stamped as a sheathe; it
     /// stays away until the player draws. Retail, 721 ledgers, the own paperdoll 18 to 68 ms (medians) after the client's
     /// call, only the put-away option stamped (2,494 of 2,496): the inventory opening (3970 on:
@@ -863,23 +831,6 @@ impl Gear {
         self.attached = false;
         self.attach_at_ms = None;
         self.stamp(sheathed, time_ns);
-        true
-    }
-
-    /// The sheathe action starts at `now_ms` (the sheathe key, deep water): it puts the drawn
-    /// weapon away `after_ms` later, at the marker of its fragment ([`Stance::sheathe_ms`]), the
-    /// option stamped as by [`Gear::put_away`]. Retail, 707 ledgers: 220 of 250 presses of the
-    /// sheathe key with a weapon drawn put it away; the life staff (marker 733 ms) at 704 to
-    /// 784 ms for 53 of 141 presses, never before 674 ms but one; the spear (marker 900 ms) at
-    /// 1,031 ms and later (16 of 17). A new draw ends it (Inferred). Whether it started: `false`
-    /// with every weapon sheathed or a put-away already coming.
-    ///
-    /// [`Stance::sheathe_ms`]: nw_content::player_attacks::Stance::sheathe_ms
-    pub(super) fn sheathe(&mut self, now_ms: u64, after_ms: u64) -> bool {
-        if self.drawn.is_none() || self.sheathe_at_ms.is_some() {
-            return false;
-        }
-        self.sheathe_at_ms = Some(now_ms.saturating_add(after_ms));
         true
     }
 
@@ -1728,7 +1679,7 @@ pub(crate) mod tests {
 
     use super::*;
     use nw_messages::paperdoll::{ItemVisual, SlotBits};
-    use nw_messages::{ContainerState, OwnedItems, ReplicatedList};
+    use nw_messages::{OwnedItems, ReplicatedList};
 
     pub(crate) const BACKSTORY: &str = "Archetype_Mystic";
     pub(crate) const CHARACTER: Uuid = Uuid::from_u128(0x2b87_684d_c82c_46a4_90e4_c764_0247_7507);
@@ -2943,75 +2894,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_attack_with_every_weapon_sheathed_draws_it_into_the_hand_and_tells_the_client() {
-        /// Retail newchar 2026-09-12 at 1792415139441 and 2026-09-18 at 1792695769648, 32 and
-        /// 35 ms after the first attack press of the ship fight: the own paperdoll's sheathed map
-        /// (slots 9, 25 to 29) and attached map (slot 24).
-        const RETAIL_SHEATHED: SlotBits = SlotBits([0, 2, 0, 62, 0, 0, 0]);
-        const RETAIL_ATTACHED: SlotBits = SlotBits([0, 0, 0, 1, 0, 0, 0]);
-        const NOW_NS: u64 = 1_792_695_769_624_369_200;
-        const LATER_NS: u64 = NOW_NS + 1;
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert_eq!(gear.take_change(), None);
-        assert!(gear.draw_to_attack(NOW_NS));
-        let states = gear.take_change().expect("the client is told");
-        let public = states.paperdoll.public.as_ref().expect("public");
-        assert_eq!(public.sheathed, Some(RETAIL_SHEATHED));
-        assert_eq!(
-            public.attached,
-            Some(RETAIL_ATTACHED),
-            "in the hand at once"
-        );
-        assert_eq!(
-            gear.hands().ammo,
-            [
-                Some(LoadedAmmo {
-                    count: 0,
-                    time_ns: 0
-                }),
-                Some(LoadedAmmo {
-                    count: 0,
-                    time_ns: NOW_NS
-                }),
-            ],
-            "only the other option is stamped (retail a2=0 at the server time)"
-        );
-        assert!(!gear.draw_to_attack(LATER_NS), "a drawn weapon stays");
-        assert_eq!(gear.take_change(), None);
-    }
-
-    #[test]
-    fn an_attack_with_every_weapon_sheathed_draws_the_selected_option() {
-        const SECOND_OPTION: u32 = slot::MAIN_HAND_OPTION_1 + 1;
-        const NOW_NS: u64 = 5;
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(STAFF).expect("staff"), 1, ItemReason::GmGive));
-        assert_eq!(
-            gear.equip(0, SECOND_OPTION, 1, instance(STAFF), none_disabled),
-            Ok(STAFF.to_owned())
-        );
-        // Selected on another sim, every weapon sheathed: the second option is drawn.
-        let mut moved =
-            Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, Some(SECOND_OPTION));
-        assert!(moved.draw_to_attack(NOW_NS));
-        assert_eq!(moved.drawn(), Some(SECOND_OPTION));
-        assert_eq!(moved.main_weapon().map(|(item, _)| item), Some(STAFF));
-        assert_eq!(
-            moved.hands().ammo[0].map(|ammo| ammo.time_ns),
-            Some(NOW_NS),
-            "the first option is the other one"
-        );
-        // An empty selected option draws nothing.
-        let mut empty =
-            Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, Some(SECOND_OPTION));
-        assert!(empty.remove(STAFF, NOW_NS, ItemReason::GmGive));
-        assert!(!empty.draw_to_attack(NOW_NS));
-        assert_eq!(empty.drawn(), None);
-    }
-
-    #[test]
     fn a_put_away_gun_is_stamped_when_it_is_loaded_again() {
         /// The retail blunderbuss: `MaxLoadedAmmo` 2, `AutoReloadAmmoSeconds` 1.46.
         const SHOTS: u8 = 2;
@@ -3047,28 +2929,6 @@ pub(crate) mod tests {
         assert_eq!(gear.active(), slot::MAIN_HAND_OPTION_1 + 1);
     }
 
-    #[test]
-    fn a_put_away_sheathes_the_weapon_and_stamps_its_option() {
-        const DRAWN_NS: u64 = 1;
-        const AWAY_NS: u64 = 2;
-        let stamps = |gear: &Gear| gear.hands().ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns));
-        let mut gear = starter_gear().expect("gear");
-        assert!(gear.draw_to_attack(DRAWN_NS));
-        assert!(gear.take_change().is_some());
-        assert!(gear.put_away(AWAY_NS));
-        let away = gear.take_change().expect("the client is told");
-        let public = away.paperdoll.public.as_ref().expect("public");
-        assert_eq!(public.sheathed, Some(SlotBits([0, 2, 0, 63, 0, 0, 0])));
-        assert_eq!(public.attached, Some(SlotBits([0; 7])));
-        assert_eq!(
-            stamps(&gear),
-            [Some(AWAY_NS), Some(DRAWN_NS)],
-            "the put-away option"
-        );
-        assert_eq!(gear.hands().drawn, None);
-        assert!(!gear.put_away(AWAY_NS), "nothing drawn");
-    }
-
     /// The main hand the player's actions leave: a draw from all sheathed, a swap, a put-away,
     /// another option selected while sheathed, and nothing for a hand the gear holds or an
     /// empty option.
@@ -3093,95 +2953,6 @@ pub(crate) mod tests {
             "from all sheathed: a draw, no swap"
         );
         assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
-    }
-
-    #[test]
-    fn the_sheathe_action_puts_the_weapon_away_at_its_marker_once() {
-        const MARKER_MS: u64 = 400;
-        const NOW: u64 = 10;
-        const AWAY_NS: u64 = 5;
-        let mut gear = starter_gear().expect("gear");
-        assert!(!gear.sheathe(NOW, MARKER_MS), "nothing drawn");
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.take_change().is_some());
-        assert!(gear.sheathe(NOW, MARKER_MS));
-        assert!(!gear.sheathe(NOW + 1, MARKER_MS), "one put-away at a time");
-        gear.tick_hands(NOW + MARKER_MS - 1, AWAY_NS);
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1));
-        gear.tick_hands(NOW + MARKER_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), None);
-        assert_eq!(
-            gear.hands().ammo[0].map(|ammo| ammo.time_ns),
-            Some(AWAY_NS),
-            "stamped as a put-away"
-        );
-        assert!(gear.take_change().is_some(), "the client is told");
-        // A new draw before the marker ends the action.
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.sheathe(NOW, MARKER_MS));
-        assert!(gear.draw(1, NOW, 1));
-        gear.tick_hands(NOW + MARKER_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1 + 1));
-    }
-
-    #[test]
-    fn a_change_of_the_hands_goes_out_as_its_children_alone() {
-        /// Retail newchar 2026-09-18 at 1792695769648: the draw of the attack press sent the
-        /// own paperdoll's `a2`, `sheathed` and `attached`, not the item lists or the bag.
-        const DRAW_NS: u64 = 1_792_695_769_624_369_200;
-        let mut gear = starter_gear().expect("gear");
-        let first = gear.first_states();
-        assert!(
-            first
-                .paperdoll
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.visible_items.is_some())
-        );
-        assert_eq!(gear.take_change(), None, "the first states told the hands");
-        assert!(gear.draw_to_attack(DRAW_NS));
-        let draw = gear.take_change().expect("the client is told");
-        let owner = draw.paperdoll.owner.as_ref().expect("owner");
-        assert_eq!(
-            (
-                owner.main_hand_ammo_1,
-                owner.main_hand_ammo_2.map(|ammo| ammo.time_ns)
-            ),
-            (None, Some(DRAW_NS)),
-            "the stamped option alone"
-        );
-        assert_eq!(
-            (
-                owner.visible_items.as_ref(),
-                owner.loadouts.as_ref(),
-                owner.is_local_player
-            ),
-            (None, None, None)
-        );
-        let public = draw.paperdoll.public.as_ref().expect("public");
-        assert!(public.sheathed.is_some() && public.attached.is_some());
-        assert_eq!(
-            (
-                public.active,
-                public.visible_slots.as_ref(),
-                public.visuals.as_ref()
-            ),
-            (None, None, None),
-            "the selected option did not change; no slot or look list"
-        );
-        assert_eq!(draw.bag, ContainerState::default(), "no bag");
-        assert_eq!(gear.take_change(), None, "once");
-        // A change of the items sends its changed children at a new version.
-        let version = gear.shown_version();
-        assert!(gear.remove(SWORD, DRAW_NS, ItemReason::GmGive));
-        let whole = gear.take_change().expect("change");
-        assert!(
-            whole
-                .paperdoll
-                .owner
-                .is_some_and(|owner| owner.visible_items.is_some())
-        );
-        assert!(gear.shown_version() > version);
     }
 
     /// The bag record that `change` sets in bag slot `bag_slot`.
