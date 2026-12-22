@@ -56,6 +56,7 @@ use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
+mod handover;
 mod live;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
@@ -1283,9 +1284,9 @@ impl Mobs {
         self.invulnerable.get(&spawn_index(entity)?).copied()
     }
 
-    /// The mobs' way searches run off the tick, on threads of their own over `ground` (the ground
-    /// of [`Mobs::tick`]; [`nw_sim_core::way_search::pool_threads`] of the tick's `threads`): a
-    /// mob asks, and walks the way from the tick its answer comes in.
+    /// The mobs' way searches run off the tick, on `threads` threads of their own over `ground`
+    /// (the ground of [`Mobs::tick`]): a mob asks, and walks the way from the tick its answer
+    /// comes in.
     ///
     /// # Errors
     ///
@@ -1295,7 +1296,6 @@ impl Mobs {
         ground: Arc<dyn Ground + Send + Sync>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let threads = nw_sim_core::way_search::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
         Ok(())
     }
@@ -7531,7 +7531,7 @@ mod retail_tests {
         // the live sim searches mob ways off the tick (`SimWorld::search_paths_off_tick`)
         mobs.search_paths_off_tick(
             Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
-            SWEEP_THREADS,
+            nw_sim_core::way_search::pool_threads(SWEEP_THREADS, 1),
         )
         .expect("the path pool");
         eprintln!(

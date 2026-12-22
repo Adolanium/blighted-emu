@@ -72,8 +72,16 @@ own_state_lead = 0
 # Each mark must be above 0. An empty list: only the line at the start. Left out, these marks.
 # Our own choice: the retail warning is Unknown.
 maintenance_marks_s = [1800, 900, 600, 300, 120, 60, 30, 10]
-# The most players this sim takes. The world director puts the free places into the login
-# queue.
+# The layers this sim runs. A layer is a whole copy of the open world with its own players and
+# mobs. Left out, the sim runs layer 1, and the world has one layer. With more than one number,
+# this one program runs a world for each layer: they share the game data and the helper threads,
+# and each has its own name on the bus ("sim-1-l1", "sim-1-l2"). Each layer needs sims for the
+# whole map: one sim runs all of it, more sims share the blocks of the map cut between them (see
+# config/world-director.toml). To run a layer on its own sims, or on another machine, give each
+# sim one number. Instance sims and the tutorial sim leave this out: all layers share them.
+# layers = [1, 2]
+# The most players this sim takes on each of its layers. The world director puts the free places
+# into the login queue.
 max_players = 2000
 # How far a player sees other players and mobs, in metres. This is our own value; the retail
 # value is Unknown.
@@ -163,6 +171,17 @@ season = 11
 # this world in config/edge.toml.
 [resets]
 region = "us-east"
+
+# The load limit. When this sim's ticks run late, it takes no new players until they run on time
+# again; players who log in go to another layer or wait in the queue. Players who are in the
+# world still walk over its borders. The sim looks at the late ticks of the last window_s
+# seconds: it closes when more than close_permille of each 1000 ticks ran late, and opens again
+# when at most open_permille did. close_permille = 1000 turns the limit off; max_players then is
+# the only one. Left out, these values.
+[load_gate]
+window_s = 10
+close_permille = 50
+open_permille = 10
 
 # Mobs and combat. Every key in this section has a default, so you can leave out any of them.
 [combat]

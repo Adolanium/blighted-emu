@@ -52,9 +52,13 @@ impl SimWorld {
     /// Carries out `action` at `now_ms`, as [`SimWorld::admin`].
     pub(super) fn admin_action(&mut self, action: &AdminAction, now_ms: u64) -> AdminReply {
         match action {
-            AdminAction::TeleportPlayer { entity, to } => {
-                self.teleport_player(*entity, *to, now_ms)
-            }
+            AdminAction::TeleportPlayer { entity, to, layer } => match layer {
+                Some(layer) if self.settings.layer != Some(*layer) => {
+                    self.send_to_layer(*entity, *layer, *to)
+                }
+                _ => self.teleport_player(*entity, *to, now_ms),
+            },
+            AdminAction::ChatLine { .. } => AdminReply::NotMine,
             AdminAction::Heal { entity } => self.admin_heal(*entity),
             AdminAction::Kill { entity } => self.kill_player(*entity, now_ms),
             AdminAction::ExitInstance { entity } => self.admin_exit_instance(*entity),
@@ -136,6 +140,9 @@ impl SimWorld {
                 coins,
                 items,
             } => self.take_goods(*character, *coins, items),
+            AdminAction::MoveBlock { .. } => AdminReply::Failed {
+                reason: "the blocks are the director's".to_owned(),
+            },
             AdminAction::Kick { .. } | AdminAction::KickAccount { .. } => AdminReply::Failed {
                 reason: "a kick is the server loop's".to_owned(),
             },
@@ -699,7 +706,11 @@ mod tests {
     }
 
     fn teleport(entity: u64, to: Point) -> AdminCommand {
-        command(AdminAction::TeleportPlayer { entity, to })
+        command(AdminAction::TeleportPlayer {
+            entity,
+            to,
+            layer: None,
+        })
     }
 
     fn admitted() -> SimWorld {

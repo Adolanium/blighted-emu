@@ -880,6 +880,7 @@ mod tests {
                     y: 10.0,
                     z: 50.0,
                 },
+                layer: None,
             },
         };
         world.admin(&command, NOW);

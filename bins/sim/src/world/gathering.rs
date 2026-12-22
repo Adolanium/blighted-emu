@@ -70,6 +70,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::HandoverNode;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
 use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
@@ -563,17 +564,23 @@ impl SimWorld {
     /// The nodes depleted since the last call, for the world database. An instance sim's nodes
     /// are its instance's own ([`Self::fresh_instance_nodes`]): none is kept for the level.
     pub(crate) fn take_depleted_nodes(&mut self) -> Vec<DepletedNode> {
-        let (now_ms, server_ms) = (self.last_now_ms, self.server_ms);
-        let unsaved = self.nodes.take_unsaved(|at_ms| {
-            at_ms
-                .saturating_sub(now_ms)
-                .saturating_add(server_ms)
-                .saturating_add(SERVER_EPOCH_UNIX_MS)
-        });
+        let unix_of = self.unix_clock();
+        let unsaved = self.nodes.take_unsaved(unix_of);
         if self.instance_sim {
             return Vec::new();
         }
         unsaved
+    }
+
+    /// Turns a sim ms from now on into Unix ms, by the clocks of the last tick.
+    pub(super) fn unix_clock(&self) -> impl Fn(u64) -> u64 + use<> {
+        let (now_ms, server_ms) = (self.last_now_ms, self.server_ms);
+        move |at_ms| {
+            at_ms
+                .saturating_sub(now_ms)
+                .saturating_add(server_ms)
+                .saturating_add(SERVER_EPOCH_UNIX_MS)
+        }
     }
 
     /// A new instance (`instance`) starts with every node of its level grown: an instance is a private copy
@@ -2270,9 +2277,43 @@ pub(crate) struct DepletedNode {
     pub respawn_at_unix_ms: u64,
 }
 
+impl From<&DepletedNode> for HandoverNode {
+    fn from(node: &DepletedNode) -> Self {
+        Self {
+            gde_ref: node.gde_ref,
+            point: u32::try_from(node.point).unwrap_or(u32::MAX),
+            position: node.position.into(),
+            respawn_at_unix_ms: node.respawn_at_unix_ms,
+        }
+    }
+}
+
+impl TryFrom<&HandoverNode> for DepletedNode {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(node: &HandoverNode) -> Result<Self, Self::Error> {
+        Ok(Self {
+            gde_ref: node.gde_ref,
+            point: usize::try_from(node.point)?,
+            position: node.position.into(),
+            respawn_at_unix_ms: node.respawn_at_unix_ms,
+        })
+    }
+}
+
 impl Node {
     const fn depleted(&self) -> bool {
         self.respawn_at_ms.is_some()
+    }
+
+    /// Its depletion, while it is depleted; `unix_of` turns a sim ms into Unix ms.
+    fn depletion(&self, unix_of: impl Fn(u64) -> u64) -> Option<DepletedNode> {
+        Some(DepletedNode {
+            gde_ref: self.gde_ref,
+            point: self.point,
+            position: self.position,
+            respawn_at_unix_ms: unix_of(self.respawn_at_ms?),
+        })
     }
 
     /// Its interactor count changed: a new version that sets the count alone.
@@ -2652,29 +2693,47 @@ impl Nodes {
         self.nodes
             .iter_mut()
             .filter_map(|node| {
-                if !std::mem::take(&mut node.unsaved) {
-                    return None;
-                }
-                Some(DepletedNode {
-                    gde_ref: node.gde_ref,
-                    point: node.point,
-                    position: node.position,
-                    respawn_at_unix_ms: unix_of(node.respawn_at_ms?),
-                })
+                std::mem::take(&mut node.unsaved)
+                    .then(|| node.depletion(&unix_of))
+                    .flatten()
             })
             .collect()
     }
 
-    /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`;
-    /// a node or point this sim already holds is left as it is. Its depleted state goes to the
-    /// players near it in the slots of `layout`, its gatherable's.
+    /// The depleted nodes at the places `inside`; `unix_of` turns a sim ms into Unix ms.
+    pub(super) fn depleted_in(
+        &self,
+        inside: impl Fn(Position) -> bool,
+        unix_of: impl Fn(u64) -> u64,
+    ) -> Vec<DepletedNode> {
+        self.nodes
+            .iter()
+            .filter(|node| inside(node.position))
+            .filter_map(|node| node.depletion(&unix_of))
+            .collect()
+    }
+
+    /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`.
+    /// A grown node of that id which nobody gathers is depleted; a point that another node holds
+    /// is left as it is. Its depleted state goes to the players near it in the slots of
+    /// `layout`, its gatherable's.
     pub(super) fn restore(
         &mut self,
         saved: &DepletedNode,
         respawn_at_ms: u64,
         layout: Option<NodeLayout>,
     ) {
-        if self.by_ref.contains_key(&saved.gde_ref) || self.by_point.contains_key(&saved.point) {
+        if let Some(index) = self.by_ref.get(&saved.gde_ref) {
+            let node = &mut self.nodes[*index];
+            if !node.depleted() && node.gatherers.is_empty() {
+                node.respawn_at_ms = Some(respawn_at_ms);
+                node.version += 1;
+                node.last_change = NodeChange::States;
+                self.turned.push((saved.gde_ref, NodeTurn::Restored));
+            }
+            return;
+        }
+        if self.by_point.contains_key(&saved.point) {
             return;
         }
         self.nodes.push(Node {

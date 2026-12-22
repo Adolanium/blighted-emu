@@ -1062,6 +1062,16 @@ impl DungeonRun {
         self.encounters.get(index).is_some_and(|run| run.engaged)
     }
 
+    /// Where the encounters stand that run with a living player in them.
+    pub(super) fn fought_at(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        self.script
+            .encounters
+            .iter()
+            .zip(&self.encounters)
+            .filter(|(_, run)| run.engaged && run.status == EncounterStatus::Running)
+            .map(|(encounter, _)| encounter.position)
+    }
+
     /// The entity events its stages sent since the last call: (encounter, entity, event).
     pub(super) fn take_entity_events(&mut self) -> Vec<(usize, u64, u32)> {
         std::mem::take(&mut self.sent_events)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! How many wire messages of each type this sim handled, ignored, could not read and sent,
-//! since it started. A fixed table of relaxed atomic counters indexed by the type's file slot,
+//! How many wire messages of each type a sim world handled, ignored, could not read and sent,
+//! since it started ([`crate::world_scope::counts`]). A fixed table of relaxed atomic counters indexed by the type's file slot,
 //! so counting costs one add; the heartbeat copies the counts that are not zero to the metrics
 //! page, where the admin site's coverage list reads them.
 
@@ -54,18 +54,19 @@ impl Way {
 }
 
 /// The counts of every way and type.
+#[derive(Debug)]
 pub struct WireCounts {
-    counts: [[AtomicU64; TYPE_SLOTS]; Way::ALL.len()],
+    counts: Box<[[AtomicU64; TYPE_SLOTS]]>,
 }
-
-/// The counts of this sim.
-pub static WIRE_COUNTS: WireCounts = WireCounts::new();
 
 impl WireCounts {
     /// A table with every count at zero.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            counts: [const { [const { AtomicU64::new(0) }; TYPE_SLOTS] }; Way::ALL.len()],
+            counts: Way::ALL
+                .iter()
+                .map(|_| [const { AtomicU64::new(0) }; TYPE_SLOTS])
+                .collect(),
         }
     }
 

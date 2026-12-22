@@ -23,10 +23,10 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::query::Has;
 use bevy_ecs::world::World;
 use nw_bus::{
-    AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, Ghost, GhostName,
-    HandoffMotion, HandoffOffer, ItemPlace, ListVersions, MOB_STATES, MissionTake, MobGhost,
-    OwnStream, PlayerGhost, PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun,
-    ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
+    AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, EntersFrom, Ghost,
+    GhostName, HandoffMotion, HandoffOffer, ItemPlace, LayerId, ListVersions, MOB_STATES,
+    MissionTake, MobGhost, OwnStream, PlayerGhost, PlayerInventory, PlayerLayer, PlayerProgression,
+    PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
 };
 use nw_common::logging::PLAY_TARGET;
 use nw_content::equip_load::EquipLoads;
@@ -60,9 +60,9 @@ use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, Trig
 use nw_sim_core::cage_runner::CageRunner;
 use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
-    AmongCharacters, CellBounds, CellGrid, CellOwners, Dice, Footing, Ground, GroundCheck, Health,
-    Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen,
-    SpatialGrid, StartBeach, TrackedBody, at_tutorial_exit,
+    AmongCharacters, CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround,
+    MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid,
+    StartBeach, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::CollisionIndex;
 use thiserror::Error;
@@ -78,6 +78,7 @@ mod arena_match;
 mod asset_script;
 mod attack;
 mod barber;
+mod block_handover;
 mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
@@ -120,6 +121,7 @@ mod gathering;
 mod gear;
 mod gm_chat;
 mod gm_client;
+mod gm_elsewhere;
 mod governance;
 mod health_floors;
 mod hit_reaction;
@@ -133,6 +135,8 @@ mod invites;
 mod item_calls;
 mod kill_rewards;
 pub(crate) mod land_claims;
+mod layer;
+mod layer_switch;
 mod level_assets;
 mod level_boards;
 mod level_doors;
@@ -144,6 +148,7 @@ mod loot_bag;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_cards;
 mod mob_copies;
 mod mob_shot;
 mod mob_timeline;
@@ -237,7 +242,7 @@ use members::{
     log_player_state, mob_group, own_group, own_state_counter, remote_group,
 };
 pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL};
-use mob_timeline::{Animations, MobPose, MobTimelines, TreeEntry, TreePose, animations_of};
+use mob_timeline::{Animations, animations_of};
 use quest_tracker::{JournalRecord, QuestTracker, instance_of};
 pub use quest_walk::QuestGuide;
 pub(crate) use quest_walk::{Outcome, QuestWalk};
@@ -255,6 +260,7 @@ pub use attack::{
 };
 pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{GmChat, answer_lines};
+pub use gm_elsewhere::Elsewhere;
 pub use mount::MountDash;
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
@@ -272,17 +278,19 @@ use crate::stats::StatEvent;
 use crate::tail_trace::{
     BundleEntity, BundlePart, EntityClock, InputPart, JoinSite, PartClock, PlayGroup, input_part,
 };
-use nw_content::creature_animations::CreatureAnimations;
+use crate::tick_pool::map_parts;
 use nw_content::ftue_entities::{self, FACET_LEN, FtueLevel};
-use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
+use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::progression::Progression;
 use nw_content::store::EntitlementIndexes;
-use nw_messages::FRAG_TAGS_LEN;
 use nw_messages::raw_id_of_entity;
 use nw_protocol::store_api::StoreTable;
 
 /// Degrees in a full turn.
 const FULL_TURN_DEG: f32 = 360.0;
+/// The most players that walk over a border in one tick: a block of 300 players is empty after
+/// a third of a second.
+const MAX_BORDER_WALKS_PER_TICK: usize = 32;
 /// How long the body of a player whose client left stays in the world, flagged as not connected
 /// (Observed: 129 retail removals in 60 open-world ledgers came 59,918 to 60,070 ms after the
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
@@ -581,9 +589,6 @@ const OTHER_ENTITY_SETTLE_MS: u64 = 800;
 /// Sentinel: the time-sync just ended the spawn hold; the next bundle starts
 /// the settle clock.
 const OTHER_ENTITY_SETTLE_PENDING: u64 = u64::MAX;
-/// How long a mob stands from the start of its alert before it moves (retail sailors: 2.0 s from
-/// sailor 1's `Alert_Turn` at 73978 to its run at 76014; 2.8-3.1 s for sailors 2 and 3).
-const ALERT_STAND_MS: u64 = 2_000;
 /// How long a player who asked to leave the tutorial (502) stays: its last states (the quest's
 /// end, the lore, the potions) go out before the handoff (retail: 3951 at 653944, the bundles to
 /// 654011, the empty 6310 at 654271, 361 ms after the 502).
@@ -664,7 +669,7 @@ pub struct WorldSettings {
     pub handoff_retry_ms: u64,
     /// Ghosts not renewed for this long are dropped.
     pub ghost_ttl_ms: u64,
-    /// Threads of the bundle step.
+    /// The most threads of a part of the tick.
     pub tick_threads: usize,
     /// The level this sim runs. The tutorial is a set of private instances: it hands players
     /// on only at its exit, into the open world (new-player-start note).
@@ -693,6 +698,16 @@ pub struct WorldSettings {
     /// whole process let a test that built a sim world from the config renumber the players of
     /// the other tests' worlds in the middle of their runs.
     pub own_state_lead: u16,
+    /// The layer of the open world this sim runs; `None` for a sim that all layers share (the
+    /// instance role, the tutorial).
+    pub layer: Option<LayerId>,
+}
+
+impl WorldSettings {
+    /// The threads for `items` pieces of work when `per_thread` of them are worth a thread.
+    fn threads_for(&self, items: usize, per_thread: usize) -> usize {
+        self.tick_threads.min(items / per_thread).max(1)
+    }
 }
 
 /// Players for each thread of the bundle step: one more thread for every this many players, at
@@ -1131,6 +1146,8 @@ struct Player {
     auto_pin: bool,
     /// The chat mute and the jail that staff put on its account ([`staff`]).
     holds: nw_bus::StaffHolds,
+    /// Its own layer and what it knows of the others ([`layer`]).
+    layer: PlayerLayer,
     /// The player's PvP flag is on (after its countdown: [`faction`]); combat counts it.
     pvp_flagged: bool,
     /// Its faction holds the fort of the territory it is in: its character experience gains get
@@ -1563,13 +1580,6 @@ struct Body {
     motion: Motion,
 }
 
-/// The cells as this sim sees them.
-struct Cells {
-    owners: CellOwners<u16>,
-    sims: Vec<SimSlot>,
-    me: u16,
-}
-
 struct ReceivedGhosts {
     received_ms: u64,
     entities: Vec<ReceivedGhost>,
@@ -1606,14 +1616,16 @@ pub struct SimWorld {
     /// Where the mobs stood in the last moments: where a swing may find them.
     mob_trails: mob_trail::MobTrails,
     me: SimSlot,
-    cells: Option<Cells>,
-    /// The last cell table this sim applied. The director sends its table again every second (on
-    /// its heartbeat timer), and applying one walks every spawn of the level: 30 to 38 ms for
-    /// the open world's 115,965 spawns, a late tick each second (run 13: 505 in 9 minutes).
-    applied_table: Option<CellTable>,
-    /// Tutorial sims only: each start beach with the open-world sim that owns its start
-    /// ([`StartBeach::start`]), where the exit hands players.
-    exit_targets: Vec<(StartBeach, SimSlot)>,
+    /// This sim's layer of the director's table ([`layer`]).
+    cells: Option<layer::Cells>,
+    /// The last table of the director. It sends its table again every second (on its heartbeat
+    /// timer), and applying one walks every spawn of the level: 30 to 38 ms for the open world's
+    /// 115,965 spawns, a late tick each second (run 13: 505 in 9 minutes).
+    applied_table: Option<Arc<CellTable>>,
+    /// The blocks on their way from or to this sim ([`block_handover`]).
+    handovers: block_handover::Handovers,
+    /// The characters whose own layer changed, for the server to save ([`layer`]).
+    layer_changes: Vec<(Uuid, PlayerLayer)>,
     ghosts: HashMap<BusId, ReceivedGhosts>,
     ghost_targets: BTreeSet<BusId>,
     /// Whether this sim has the instance role ([`WorldSettings::instance_role`]).
@@ -1715,14 +1727,10 @@ pub struct SimWorld {
     scripts: scripts::Scripts,
     /// The events of the level and the running ones.
     events: events::Events,
-    /// The state numbers, clock and animation of each shown mob.
-    mob_timelines: MobTimelines,
-    /// The newest state of each shown mob, for its copies on the next beats.
-    mob_copies: mob_copies::MobCopies,
+    /// What the clients have of each shown mob ([`mob_cards`]).
+    mob_timelines: mob_cards::MobTimelines,
     /// The animations of each creature slice.
     creature_animations: HashMap<[u8; ASSET_ID_LEN], Animations>,
-    /// The health each shown mob had in the last bundle step.
-    mob_health_shown: HashMap<u64, u32>,
     /// The boss phase of each boss mob that left phase 0.
     boss_phases: HashMap<u64, u32>,
     /// The client cutscenes the players ended since the encounters' last tick, by id
@@ -1730,20 +1738,12 @@ pub struct SimWorld {
     cutscenes_ended: Vec<u32>,
     /// How many `Boss_Phase` phases of each boss with phase data ended (its module `boss_phases`).
     boss_fight_phases: HashMap<u64, u32>,
-    /// The boss phase each shown boss mob last sent.
-    boss_phases_shown: HashMap<u64, u32>,
-    /// How each mob's last card showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
-    invulnerable_shown: HashMap<u64, Option<crate::mobs::Invulnerable>>,
     /// The scripted bosses of the story trials ([`boss_scripts`]).
     boss_fights: boss_scripts::BossFights,
     /// The health floors of the mobs that have one ([`health_floors`]).
     health_floors: health_floors::HealthFloors,
     /// The intros and the linked Goliaths of the expedition bosses ([`linked_bosses`]).
     linked_bosses: linked_bosses::LinkedBosses,
-    /// The remote effects each shown mob's clients have, with the map's version.
-    mob_effects_shown: HashMap<u64, (u64, Vec<(u16, nw_messages::RemoteEffect)>)>,
-    /// The last player each shown mob picked as its target, by entity number.
-    look_targets: HashMap<u64, u64>,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
     /// What the timelines of harvested level entities still have to do to the solids
@@ -1763,15 +1763,8 @@ pub struct SimWorld {
     kept_gathers: KeptGathers,
     /// The crafts that run.
     crafts: Vec<crafting::PendingCraft>,
-    /// The dead mobs that were skinned, and those whose corpse state the bundles sent.
+    /// The dead mobs that were skinned.
     skinned: HashMap<u64, u64>,
-    skinned_shown: HashSet<u64>,
-    /// The block state each mob's clients were last sent.
-    blocks_shown: HashMap<u64, bool>,
-    /// The mobs and CAGE actions already logged as having no client number ([`tree_pose`]).
-    unnumbered_actions: HashSet<(u64, u32)>,
-    /// The guard segments each mob's states last carried (ALC child 44).
-    guard_segments_shown: HashMap<u64, u8>,
     dice: Dice,
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
@@ -1973,6 +1966,8 @@ struct Arrival {
     auto_pin: bool,
     /// Its account's staff holds.
     holds: nw_bus::StaffHolds,
+    /// Its own layer and what it knows of the others.
+    layer: PlayerLayer,
 }
 
 impl SimWorld {
@@ -2036,20 +2031,14 @@ impl SimWorld {
             credit_routes: quest_credit::CreditRoutes::default(),
             scripts: scripts::Scripts::default(),
             events: events::Events::default(),
-            mob_timelines: MobTimelines::default(),
-            mob_copies: mob_copies::MobCopies::default(),
+            mob_timelines: mob_cards::MobTimelines::default(),
             creature_animations: animations_of(&content.creature_animations),
-            mob_health_shown: HashMap::new(),
             boss_phases: HashMap::new(),
             boss_fight_phases: HashMap::new(),
             cutscenes_ended: Vec::new(),
-            boss_phases_shown: HashMap::new(),
-            invulnerable_shown: HashMap::new(),
             boss_fights: boss_scripts::BossFights::default(),
             health_floors: health_floors::HealthFloors::default(),
             linked_bosses: linked_bosses::LinkedBosses::default(),
-            mob_effects_shown: HashMap::new(),
-            look_targets: HashMap::new(),
             nodes: Nodes::default(),
             timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
@@ -2062,10 +2051,6 @@ impl SimWorld {
             kept_gathers: KeptGathers::default(),
             crafts: Vec::new(),
             skinned: HashMap::new(),
-            skinned_shown: HashSet::new(),
-            blocks_shown: HashMap::new(),
-            unnumbered_actions: HashSet::new(),
-            guard_segments_shown: HashMap::new(),
             content,
             mobs,
             raw_ids: IdHolder::new(),
@@ -2142,7 +2127,8 @@ impl SimWorld {
             me,
             cells: None,
             applied_table: None,
-            exit_targets: Vec::new(),
+            handovers: block_handover::Handovers::default(),
+            layer_changes: Vec::new(),
             ghosts: HashMap::new(),
             ghost_targets: BTreeSet::new(),
         }
@@ -2158,15 +2144,15 @@ impl SimWorld {
         self.mob_ground = ground;
     }
 
-    /// The mobs' way searches run off the tick, on the tick's threads, over the mobs' ground; set
-    /// after [`Self::set_mob_ground`] ([`Mobs::search_paths_off_tick`]).
+    /// The mobs' way searches run off the tick, on `threads` threads of this world's own, over the
+    /// mobs' ground; set after [`Self::set_mob_ground`] ([`Mobs::search_paths_off_tick`]).
     ///
     /// # Errors
     ///
     /// The system refused a thread; the searches stay in the tick.
-    pub fn search_paths_off_tick(&mut self) -> std::io::Result<()> {
+    pub fn search_paths_off_tick(&mut self, threads: usize) -> std::io::Result<()> {
         self.mobs
-            .search_paths_off_tick(Arc::clone(&self.mob_ground), self.settings.tick_threads)
+            .search_paths_off_tick(Arc::clone(&self.mob_ground), threads)
     }
 
     /// The design overrides of the level's spawns (`mob_ai::resolve_ai`); set before the first
@@ -2291,6 +2277,7 @@ impl SimWorld {
             pvp_flag_left_ms: None,
             auto_pin: true,
             holds: admit.holds,
+            layer: admit.layer.clone(),
         };
         self.check(&arrival)?;
         let login = if let Some(level_info) = &level_info {
@@ -2358,8 +2345,8 @@ impl SimWorld {
     }
 
     /// Takes the player of `offer` from another sim, with the same entity number, bundle
-    /// sequence and movement budget. A player that enters this level from another one (the end
-    /// of the tutorial) gets the level change messages, which this returns, the next
+    /// sequence and movement budget. A player that enters this level anew (the end of the
+    /// tutorial, an instance, another layer) gets the level change messages, which this returns, the next
     /// client-context id, and a new spawn as at a login; it lands on the ground.
     ///
     /// # Errors
@@ -2375,7 +2362,7 @@ impl SimWorld {
         if let Err(refusal) = nw_messages::adopt_raw_id(self.raw_ids, offer.entity, offer.gde_ref) {
             tracing::warn!(player = offer.entity, %refusal, "handoff id not adopted");
         }
-        let enters = offer.enter_level;
+        let enters = offer.enters_from.is_some();
         let position = Position::from(offer.position);
         let client_context = if enters {
             offer.client_context.saturating_add(1)
@@ -2459,6 +2446,7 @@ impl SimWorld {
             pvp_flag_left_ms: offer.pvp_flag_left_ms,
             auto_pin: offer.auto_pin,
             holds: offer.holds,
+            layer: self.arriving_layer(offer),
         };
         self.check(&arrival)?;
         let level_change = if let Some(level_info) = &level_info {
@@ -2528,12 +2516,8 @@ impl SimWorld {
             self.send_loot_limits(offer.entity, loot_bag::LimitsSent::Spawn);
             self.send_recipe_cooldowns(offer.entity, loot_bag::LimitsSent::Spawn);
         }
-        // From the tutorial only: an instance move keeps the quests (its offer has a stay).
-        if enters
-            && !self.is_tutorial()
-            && !self.instance_sim
-            && offer.progression.arena.stay.is_none()
-        {
+        // From the tutorial only: an instance move and a layer move keep the quests.
+        if offer.enters_from == Some(EntersFrom::Tutorial) {
             // Retail: the first open-world state lists the tutorial as completed.
             if let Some(entity) = self.player_by_number(offer.entity)
                 && let Some(mut player) = self.world.get_mut::<Player>(entity)
@@ -3654,78 +3638,10 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.frozen = false;
             player.no_handoff_before_ms = now_ms.saturating_add(self.settings.handoff_retry_ms);
+            Self::transfer_refused(&mut player);
         }
         self.release_held_credits(number, None, now_ms);
         HandoffEnd::Kept
-    }
-
-    /// Takes a new cell table. When it does not name this sim with its generation, the sim owns
-    /// no cell and every player leaves (M5 spec section 3.6); their departures are returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TableError::WrongSize`] for a table that does not fit the level; the last table
-    /// stays.
-    pub fn set_table(&mut self, table: &CellTable) -> Result<Vec<Departure>, TableError> {
-        if self.applied_table.as_ref() == Some(table) {
-            return Ok(Vec::new());
-        }
-        let departures = self.apply_table(table)?;
-        self.applied_table = Some(table.clone());
-        Ok(departures)
-    }
-
-    /// Applies the new cell table `table` ([`SimWorld::set_table`]).
-    fn apply_table(&mut self, table: &CellTable) -> Result<Vec<Departure>, TableError> {
-        if self.instance_sim {
-            // An instance sim owns its instance's spawns (its whole level, or the frame of an
-            // instance on a part of the open world); from the table it needs only the
-            // open-world sims its exits hand players to (looked up at each exit).
-            self.spawn_instance_mobs(false);
-            return Ok(Vec::new());
-        }
-        if self.is_tutorial() {
-            // A tutorial sim owns its whole private level and is in no open-world table; from the
-            // table it needs only the sim its exit hands players to.
-            self.mob_changes.add(self.mobs.set_cells(|_| true));
-            self.recheck_timed_spawns();
-            self.exit_targets = StartBeach::ALL
-                .into_iter()
-                .filter_map(|beach| Some((beach, owner_in(table, beach.start())?)))
-                .collect();
-            return Ok(Vec::new());
-        }
-        let bounds = self.settings.bounds;
-        let grid = CellGrid::new(bounds.max_x, bounds.max_y, table.cell_size_m)
-            .ok()
-            .filter(|grid| grid.columns() == table.columns && grid.rows() == table.rows)
-            .ok_or(TableError::WrongSize)?;
-        let owners =
-            CellOwners::from_cells(grid, table.owners.clone()).ok_or(TableError::WrongSize)?;
-        let me = table
-            .sims
-            .iter()
-            .position(|slot| *slot == self.me)
-            .and_then(|index| u16::try_from(index).ok());
-        let Some(me) = me else {
-            self.cells = None;
-            self.mob_changes.add(self.mobs.set_cells(|_| false));
-            self.drop_foreign_gm();
-            let everyone: Vec<ConnectionRef> = self.by_connection.keys().cloned().collect();
-            return Ok(self.leave_all(&everyone));
-        };
-        self.mob_changes.add(
-            self.mobs
-                .set_cells(|position| owners.owner_at(position) == Some(me)),
-        );
-        self.recheck_timed_spawns();
-        self.cells = Some(Cells {
-            owners,
-            sims: table.sims.clone(),
-            me,
-        });
-        self.drop_foreign_gm();
-        Ok(Vec::new())
     }
 
     /// The ghosts of another sim, received at `now_ms`; positions that are not finite are left
@@ -3859,11 +3775,7 @@ impl SimWorld {
         for mut player in query.iter_mut(&mut self.world) {
             player.slots.restart(entity);
         }
-        self.mob_timelines.forget(entity);
-        self.mob_health_shown.remove(&entity);
-        self.look_targets.remove(&entity);
-        self.boss_phases_shown.remove(&entity);
-        self.invulnerable_shown.remove(&entity);
+        self.mob_timelines.recard(entity);
     }
 
     /// The ghost `entity` and the sim it belongs to.
@@ -5896,6 +5808,8 @@ impl SimWorld {
         Ok(())
     }
 
+    /// The players that go to another sim now. A border walk takes one or two at a time; all the
+    /// players of a block that moved ([`block_handover`]) go in groups, so neither sim is late.
     fn start_handoffs(&mut self, now_ms: u64) -> Vec<HandoffStart> {
         // The moves into and out of instances go first; their players are frozen then.
         let mut starts = self.instance_transfers(now_ms);
@@ -5908,10 +5822,14 @@ impl SimWorld {
         };
         let margin = self.settings.handoff_margin_m;
         let quests = &self.quests;
+        let most = starts.len() + MAX_BORDER_WALKS_PER_TICK;
         let mut query = self
             .world
             .query::<(&mut Player, &Body, &Vitals, Has<admin::GodMode>)>();
         for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
+            if starts.len() == most {
+                break;
+            }
             // A dead player stays until its respawn: the next sim could not revive it.
             if player.frozen
                 || now_ms < player.no_handoff_before_ms
@@ -5944,15 +5862,19 @@ impl SimWorld {
     /// with the same chance (retail's pick: Unknown). Only a player whose client has spawned
     /// leaves; without a known open-world sim everyone stays.
     fn tutorial_exits(&mut self, now_ms: u64) -> Vec<HandoffStart> {
-        let beaches: Vec<(StartBeach, SimSlot)> = self
-            .exit_targets
-            .iter()
-            .filter(|(beach, _)| self.settings.start_beach.is_none_or(|only| only == *beach))
-            .cloned()
-            .collect();
-        if beaches.is_empty() {
-            return Vec::new();
-        }
+        let table = self.applied_table.clone();
+        let only = self.settings.start_beach;
+        // The open beaches for a player of `layer`: on its own layer, else on the next closest.
+        let beaches_of = |layer: &PlayerLayer| -> Vec<(StartBeach, SimSlot)> {
+            StartBeach::ALL
+                .into_iter()
+                .filter(|beach| only.is_none_or(|only| only == *beach))
+                .filter_map(|beach| {
+                    let sim = layer::way_back(table.as_deref(), layer, beach.start())?;
+                    Some((beach, sim))
+                })
+                .collect()
+        };
         let dice = &mut self.dice;
         let tutorials = &self.tutorials;
         let kits = &self.content.kits;
@@ -5973,6 +5895,10 @@ impl SimWorld {
                 || vitals.health.is_dead()
                 || !(leaves || at_exit)
             {
+                continue;
+            }
+            let beaches = beaches_of(&player.layer);
+            if beaches.is_empty() {
                 continue;
             }
             // The empty phasing goes first and the handoff a while later: sent in the same tick,
@@ -6037,7 +5963,7 @@ impl SimWorld {
                     body,
                     vitals,
                     now_ms,
-                    Some(beach.start()),
+                    Some((beach.start(), EntersFrom::Tutorial)),
                     // The quest lists the beach sends go above the tutorial's: the client drops
                     // lower versions (live run 12: beach lists at 2 after the tutorial's 0x26).
                     PlayerQuests {
@@ -6246,29 +6172,29 @@ impl SimWorld {
                 .filter(|(_, _, vitals)| !vitals.health.is_dead())
             {
                 let position = body.motion.position();
+                let near = cells.sims_near(position, radius);
+                if near.is_empty() {
+                    continue;
+                }
                 let ghost =
                     Self::replica_source(player, vitals, self.server_ms, &self.content).ghost();
-                for owner in cells.owners.others_within(cells.me, position, radius) {
-                    if let Some(sim) = cells.sims.get(usize::from(owner)) {
-                        lists.entry(sim.id.clone()).or_default().push(Ghost {
-                            entity: player.number,
-                            position: Point::from(position),
-                            mob: None,
-                            player: Some(ghost.clone()),
-                        });
-                    }
+                for sim in near {
+                    lists.entry(sim.id.clone()).or_default().push(Ghost {
+                        entity: player.number,
+                        position: Point::from(position),
+                        mob: None,
+                        player: Some(ghost.clone()),
+                    });
                 }
             }
             for (entity, position, state) in self.mobs.awake_states() {
-                for owner in cells.owners.others_within(cells.me, position, radius) {
-                    if let Some(sim) = cells.sims.get(usize::from(owner)) {
-                        lists.entry(sim.id.clone()).or_default().push(Ghost {
-                            entity,
-                            position: Point::from(position),
-                            mob: Some(state),
-                            player: None,
-                        });
-                    }
+                for sim in cells.sims_near(position, radius) {
+                    lists.entry(sim.id.clone()).or_default().push(Ghost {
+                        entity,
+                        position: Point::from(position),
+                        mob: Some(state),
+                        player: None,
+                    });
                 }
             }
         }
@@ -6319,7 +6245,6 @@ impl SimWorld {
             .map(|(player, body)| (player.number, body.motion.position()))
             .collect();
         let own: HashSet<u64> = everyone.iter().map(|(number, _)| *number).collect();
-        let mut cards: HashMap<u64, MobCard> = HashMap::new();
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         let lead = self.settings.own_state_lead;
@@ -6340,17 +6265,23 @@ impl SimWorld {
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
-        let mut sources: Vec<(u64, ReplicaSource, Option<Position>)> = self
-            .world
-            .query::<(&Player, &Vitals)>()
-            .iter(&self.world)
-            .map(|(player, vitals)| {
-                (
-                    player.number,
-                    Self::replica_source(player, vitals, server_time, &self.content),
-                    player.state_place(),
-                )
+        let mut players = self.world.query::<(&Player, &Vitals)>();
+        let mut players: Vec<(&Player, &Vitals)> = players.iter(&self.world).collect();
+        let threads = self
+            .settings
+            .threads_for(players.len(), PLAYERS_PER_BUNDLE_THREAD);
+        let content = &self.content;
+        let mut sources: Vec<(u64, Option<ReplicaSource>, Option<Position>)> =
+            map_parts(&mut players, threads, JoinSite::Cards, |part| {
+                part.iter()
+                    .map(|(player, vitals)| {
+                        let source = Self::replica_source(player, vitals, server_time, content);
+                        (player.number, Some(source), player.state_place())
+                    })
+                    .collect::<Vec<_>>()
             })
+            .into_iter()
+            .flatten()
             .collect();
         for ghost in self.ghosts.values().flat_map(|ghosts| &ghosts.entities) {
             if ghost.mob.is_none() && !own.contains(&ghost.entity) {
@@ -6364,19 +6295,24 @@ impl SimWorld {
                             .projects()
                             .running_buffs(territory, gear::unix_ns(server_time))
                     });
-                    sources.push((ghost.entity, source, None));
+                    sources.push((ghost.entity, Some(source), None));
                 }
             }
         }
         let mut replicas: HashMap<u64, Replica> = HashMap::with_capacity(sources.len());
         let mut memory = HashMap::with_capacity(sources.len());
-        let places: HashMap<u64, Position> = everyone.iter().copied().collect();
-        for (number, source, state_place) in sources {
-            let Some(position) = state_place.or_else(|| places.get(&number).copied()) else {
-                continue;
-            };
-            let seen = self.replica_memory.get(&number);
-            let (replica, now_seen) = Replica::new(source, position, seen, server_time);
+        let mut positions: HashMap<u64, Position> = everyone.iter().copied().collect();
+        let remembered = &self.replica_memory;
+        let made = map_parts(&mut sources, threads, JoinSite::Cards, |part| {
+            part.iter_mut()
+                .filter_map(|(number, source, state_place)| {
+                    let position = state_place.or_else(|| positions.get(number).copied())?;
+                    let (source, seen) = (source.take()?, remembered.get(number));
+                    Some((*number, Replica::new(source, position, seen, server_time)))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (number, (replica, now_seen)) in made.into_iter().flatten() {
             replicas.insert(number, replica);
             memory.insert(number, now_seen);
         }
@@ -6391,9 +6327,7 @@ impl SimWorld {
             .mob_states()
             .filter(|(_, _, state)| shown(state))
             .collect();
-        // A personal mob's timeline starts when its owner's client can see it: the first state
-        // then carries the spawn fragment, as on retail (live 2026-09-12: a sailor whose first
-        // state came after the spawn fragment ended stayed invisible).
+        // The players whose clients are in the world: they see their personal mobs.
         let spawned: HashSet<u64> = self
             .world
             .query::<(&Player, &Vitals)>()
@@ -6401,148 +6335,15 @@ impl SimWorld {
             .filter(|(_, vitals)| vitals.spawned)
             .map(|(player, _)| player.number)
             .collect();
-        // Where each player is, for the facing of the mobs that fight it.
-        let positions: HashMap<u64, Position> = everyone.iter().copied().collect();
-        for (entity, position, state) in mobs {
+        let cards = self.mob_cards(&mobs, (now_ms, server_time), &positions, &spawned);
+        for (entity, position, _) in mobs {
             everyone.push((entity, position));
-            if self.mobs.health(entity).is_some() {
-                nw_messages::hold_raw_id(self.raw_ids, entity);
-            }
-            let owner = self.mobs.owner(entity);
-            let mut card = card_of(entity, position, state, owner);
-            card.rotation = self
-                .mobs
-                .hit_box(entity)
-                .map(|hit_box| hit_box.spawn_rotation());
-            card.server_ms = server_time;
-            // Only the tutorial's own mobs: every retail tutorial creature has its look target on
-            // component 4; other prefabs use that component for other states.
-            if let Some(target) = self.mobs.target(entity).filter(|_| owner.is_some()) {
-                card.look_target_changed = self.look_targets.insert(entity, target) != Some(target);
-            }
-            card.look_target = self.look_targets.get(&entity).copied().map(facet_entity);
-            let previous = self.mob_health_shown.insert(entity, state.health);
-            card.health_changed = previous != Some(state.health);
-            card.first_damage = card.health_changed
-                && previous == Some(state.max_health)
-                && state.health < state.max_health;
-            card.invulnerable = self.mobs.invulnerable(entity);
-            card.invulnerable_changed = self
-                .invulnerable_shown
-                .insert(entity, card.invulnerable)
-                .is_some_and(|shown| shown != card.invulnerable);
-            if let Some(&phase) = self.boss_phases.get(&entity) {
-                let shown = self.boss_phases_shown.insert(entity, phase);
-                card.boss_phase = Some(phase);
-                card.boss_phase_changed = shown != Some(phase);
-            }
-            let effects = self
-                .mob_effects
-                .get(&entity)
-                .map(|held| held.remote_entries(&content.status_effects))
-                .unwrap_or_default();
-            let shown = self.mob_effects_shown.get(&entity);
-            if shown.is_some_and(|(_, entries)| *entries != effects)
-                || (shown.is_none() && !effects.is_empty())
-            {
-                let version = shown.map_or(0, |(version, _)| *version) + 1;
-                self.mob_effects_shown.insert(entity, (version, effects));
-                card.remote_effects_changed = true;
-            }
-            card.remote_effects = self.mob_effects_shown.get(&entity).cloned();
-            card.skinned = self.skinned.contains_key(&entity);
-            card.skinned_changed = card.skinned && self.skinned_shown.insert(entity);
-            card.blocking = self.mobs.blocking(entity);
-            let was_blocking = self.blocks_shown.insert(entity, card.blocking);
-            card.blocking_changed = was_blocking.map_or(card.blocking, |was| was != card.blocking);
-            card.guard = self.mobs.guard(entity);
-            card.affiliations = self
-                .outpost_rush_summon_team(entity)
-                .map(members::summon_affiliations);
-            let unseen = owner.is_some_and(|owner| !spawned.contains(&owner));
-            let mut alc_component = None;
-            if let Some(look) = content
-                .mob_looks
-                .look(state.vitals_id, card.asset)
-                .filter(|look| look.alc.is_some() && !unseen)
-            {
-                let target = self
-                    .mobs
-                    .target(entity)
-                    .and_then(|target| positions.get(&target).copied());
-                let pose = MobPose {
-                    position,
-                    fighting: self.mobs.fighting(entity).unwrap_or(false),
-                    dead: state.health == 0,
-                    target,
-                    phase_two: self.mobs.phase_two(entity).is_some(),
-                    tree: tree_pose(
-                        &self.mobs,
-                        &content.creature_animations,
-                        (entity, look.asset.id),
-                        &mut self.unnumbered_actions,
-                    ),
-                };
-                let frame = self.mob_timelines.advance(
-                    entity,
-                    server_time,
-                    &pose,
-                    self.creature_animations.get(&look.asset.id),
-                );
-                if frame.alert_started {
-                    self.mobs.freeze(entity, now_ms + ALERT_STAND_MS);
-                }
-                if let Some(length_ms) = self.mob_timelines.take_reaction(entity) {
-                    self.mobs.react(entity, now_ms, length_ms);
-                }
-                card.alc = Some(frame);
-                alc_component = match look.place {
-                    PrefabPlace::Alc(component) => Some(component),
-                    PrefabPlace::Position(_) => None,
-                };
-            }
-            // The guard's segments go with the card and with the next state after each change;
-            // a change waits for a state.
-            card.guard_segments = self.guard_segments(entity);
-            card.guard_segments_changed = card.guard_segments.is_some()
-                && card.guard_segments != self.guard_segments_shown.get(&entity).copied();
-            let stepped = card.alc.as_ref().is_some_and(|frame| frame.step.is_some());
-            if let Some(segments) = card.guard_segments.filter(|_| stepped) {
-                self.guard_segments_shown.insert(entity, segments);
-            }
-            if let Some(component) = alc_component {
-                card.step_copy = self.mob_copies.at_tick(entity, component, card.new_step());
-            }
-            cards.insert(entity, card);
+            positions.insert(entity, position);
         }
-        let shown: HashSet<u64> = cards.keys().copied().collect();
-        self.mob_timelines.keep_only(&shown);
-        self.mob_copies.keep_only(&shown);
-        self.mob_health_shown
-            .retain(|entity, _| shown.contains(entity));
-        self.invulnerable_shown
-            .retain(|entity, _| shown.contains(entity));
-        self.boss_phases_shown
-            .retain(|entity, _| shown.contains(entity));
-        self.mob_effects_shown
-            .retain(|entity, _| shown.contains(entity));
-        self.look_targets.retain(|entity, _| shown.contains(entity));
         let mobs = &self.mobs;
         self.boss_phases
             .retain(|entity, _| mobs.health(*entity).is_some());
         self.boss_fight_phases
-            .retain(|entity, _| mobs.health(*entity).is_some());
-        // A corpse leaves the skinned ones when its mob lives again or is gone.
-        self.skinned
-            .retain(|entity, _| mobs.health(*entity) == Some(0));
-        let skinned = &self.skinned;
-        self.skinned_shown
-            .retain(|entity| skinned.contains_key(entity));
-        self.blocks_shown
-            .retain(|entity, _| mobs.health(*entity).is_some());
-        self.unnumbered_actions
-            .retain(|(entity, _)| mobs.health(*entity).is_some());
-        self.guard_segments_shown
             .retain(|entity, _| mobs.health(*entity).is_some());
         // The radius is checked at start to be a finite number above 0.
         let Some(mut grid) = SpatialGrid::new(self.settings.interest_radius_m) else {
@@ -6555,7 +6356,7 @@ impl SimWorld {
         let input_throttled = self.throttle_window.throttled(now_ms);
         let near = Neighbourhood {
             grid: &grid,
-            positions: everyone.iter().copied().collect(),
+            positions,
             cards,
             mob_looks: &content.mob_looks,
             level: &content.tutorial_level,
@@ -6597,10 +6398,8 @@ impl SimWorld {
             .collect();
         let threads = self
             .settings
-            .tick_threads
-            .min(players.len() / PLAYERS_PER_BUNDLE_THREAD)
-            .max(1);
-        let parts = crate::tick_pool::map_parts(&mut players, threads, JoinSite::Bundles, |part| {
+            .threads_for(players.len(), PLAYERS_PER_BUNDLE_THREAD);
+        let parts = map_parts(&mut players, threads, JoinSite::Bundles, |part| {
             near.bundles_of(part)
         });
         let mut bundled = Bundled {
@@ -6755,6 +6554,7 @@ impl SimWorld {
                     own_floor: own_floor::OwnFloorBit::default(),
                     auto_pin: arrival.auto_pin,
                     holds: arrival.holds,
+                    layer: arrival.layer,
                     pvp_flagged: arrival.pvp_flagged,
                     fort_experience_bonus: false,
                     territory_experience_share: 0.0,
@@ -7247,63 +7047,6 @@ impl SimWorld {
             None => self.walked_floor.reach(from, to, &*self.ground),
         }
     }
-}
-
-/// What mob `entity` of the creature slice `asset` shows from its tree, when it runs one: the
-/// numbers of the action it plays in the creature's files (`table`), its tag state, and its
-/// facing once it turned.
-///
-/// An action that the creature's files do not number goes out as a numbered action of the same
-/// fragment ([`crate::mob_ai::MobAi::action_of_fragment`]). With none of those, or with a fragment that has no
-/// number, nothing can go to the client: the mob shows its idle ([`mob_timeline`]), and the
-/// first time for each mob and action (`logged`) a debug line says so. Live 2026-11-26 05:28:32 UTC on: the knife priest
-/// (archetype 932) ran with the unnumbered `Move_Combat_Blocking` and glided in the idle pose
-/// (the grid rule of `content-tool ai-data` now resolves its run to `Move_Combat`).
-fn tree_pose(
-    mobs: &Mobs,
-    table: &CreatureAnimations,
-    (entity, asset): (u64, [u8; ASSET_ID_LEN]),
-    logged: &mut HashSet<(u64, u32)>,
-) -> Option<TreePose> {
-    let mind = mobs.tree(entity)?;
-    let creature = table.get(&asset);
-    let entry =
-        mobs.shown(entity)
-            .zip(creature)
-            .and_then(|((shown, action, fragment), creature)| {
-                // An action without a client number shows as a numbered action of its fragment.
-                let numbered = creature.action(action).or_else(|| {
-                    mobs.ai()
-                        .action_of_fragment(mind.archetype(), fragment, |name| {
-                            creature.action(name).is_some()
-                        })
-                        .and_then(|name| creature.action(name))
-                });
-                let numbers = creature.fragment(fragment).zip(numbered);
-                if numbers.is_none() && logged.insert((entity, shown.action)) {
-                    tracing::debug!(
-                        mob = entity,
-                        archetype = mind.archetype(),
-                        action,
-                        fragment,
-                        "mob action without a client number"
-                    );
-                }
-                let (fragment, action) = numbers?;
-                Some(TreeEntry {
-                    fragment,
-                    action,
-                    serial: shown.serial,
-                })
-            });
-    let tag_names: Vec<&str> = mind.tags().iter().map(|tag| mobs.ai().name(*tag)).collect();
-    Some(TreePose {
-        entry,
-        tags: creature.map_or([0; FRAG_TAGS_LEN], |creature| {
-            creature.tag_state(&[], &tag_names)
-        }),
-        facing: mind.turned().then_some(mind.yaw()),
-    })
 }
 
 /// What the bundle step of one tick reads: everyone's position, in a grid, and the cards of the
@@ -8111,7 +7854,9 @@ impl Neighbourhood<'_> {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, spawn));
                     }
                     if player.claims_sent.is_some()
-                        && let Some(map) = self.world_map.member_due(&mut player.map_sent)?
+                        && let Some(map) = self
+                            .world_map
+                            .member_due(player.layer.home, &mut player.map_sent)?
                     {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, vec![map]));
                     }
@@ -8449,15 +8194,14 @@ fn replication_outgoing(
 }
 
 /// The offer that hands `player` to another sim, with its run of its open-world `quest`.
-/// `enter_at` is `Some` for a player that leaves this level for another one (the end of the
-/// tutorial): it appears there at that position, the taker sends the level change, and the
-/// client's entity slots start empty.
+/// `enter_at` is `Some` for a player that enters a level anew: it appears there at that position,
+/// the taker sends the level change, and the client's entity slots start empty.
 fn handoff_offer(
     player: &Player,
     body: &Body,
     vitals: &Vitals,
     now_ms: u64,
-    enter_at: Option<Position>,
+    enter_at: Option<layer::Entry>,
     quests: PlayerQuests,
     god_mode: bool,
 ) -> HandoffOffer {
@@ -8469,7 +8213,7 @@ fn handoff_offer(
         name: player.name.clone(),
         entity: player.number,
         gde_ref: raw_id_of_entity(player.number),
-        position: Point::from(enter_at.unwrap_or(state.position)),
+        position: Point::from(enter_at.map_or(state.position, |(position, _)| position)),
         move_age_ms: state.move_age_ms,
         budget_m: state.budget_m,
         bundles_sent: player.bundles_sent,
@@ -8495,7 +8239,7 @@ fn handoff_offer(
         backstory: player.backstory.clone(),
         phasing_sequence: player.flow.phasing_sequence(),
         client_context: player.client_context,
-        enter_level: enters,
+        enters_from: enter_at.map(|(_, from)| from),
         items: player.gear.as_ref().map(Gear::carried),
         inventory: player
             .gear
@@ -8522,6 +8266,7 @@ fn handoff_offer(
         pvp_flag_left_ms: player.pvp_wait.left_ms(now_ms),
         auto_pin: player.auto_pin,
         holds: player.holds,
+        layer: player.layer.clone(),
         // A player that enters another level spawns there standing, as at a login.
         motion: (!enters).then(|| HandoffMotion {
             counter: player.input_counter,
@@ -8627,16 +8372,6 @@ fn remove_quest_item(gear: &mut Gear, item_id: &str, count: u32, time_ns: u64) {
     }
 }
 
-/// The sim of `table` that owns the cell at `position`; `None` when the table does not fit its
-/// own size or no live sim owns that cell.
-fn owner_in(table: &CellTable, position: Position) -> Option<SimSlot> {
-    let cell = table.cell_size_m;
-    let grid = CellGrid::new(table.columns as f32 * cell, table.rows as f32 * cell, cell).ok()?;
-    let owners = CellOwners::from_cells(grid, table.owners.clone())?;
-    let index = owners.owner_at(position)?;
-    table.sims.get(usize::from(index)).cloned()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -8656,7 +8391,7 @@ mod tests {
     use nw_reflect::{Envelope, encode_server_messages};
     use nw_sim_core::test_support::{FlatGround, NoGround};
     use nw_sim_core::{
-        CellGrid, CellOwners, GroundCheck, MoveLimits, MoveRefusal, TUTORIAL_EXIT, TUTORIAL_START,
+        CellGrid, GroundCheck, MoveLimits, MoveRefusal, TUTORIAL_EXIT, TUTORIAL_START,
     };
 
     use super::*;
@@ -8880,6 +8615,7 @@ mod tests {
             closed_queues: crate::config::ClosedQueues::default(),
             start_beach: Some(StartBeach::MonarchsBluffs),
             own_state_lead: TEST_OWN_STATE_LEAD,
+            layer: Some(LayerId::FIRST),
         }
     }
 
@@ -8949,17 +8685,43 @@ mod tests {
         CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid")
     }
 
-    /// The table of `names` in column stripes.
+    /// The table of one layer with a block for each column of cells, shared in stripes over
+    /// `names` from the west.
     pub(super) fn table(names: &[&str]) -> CellTable {
-        let indexes: Vec<u16> = (0..).take(names.len()).collect();
-        let owners = CellOwners::columns(grid(), &indexes);
+        striped_table(grid(), names.iter().map(|name| slot(name)).collect())
+    }
+
+    /// The table of `grid` for one layer: each column is a block, shared in stripes over `sims`
+    /// from the west.
+    pub(crate) fn striped_table(grid: CellGrid, sims: Vec<SimSlot>) -> CellTable {
+        let columns = grid.columns();
+        let block_of = |index: usize| index % columns as usize;
+        let sims_or_one = sims.len().max(1);
         CellTable {
             version: 1,
-            cell_size_m: CELL_M,
-            columns: grid().columns(),
-            rows: grid().rows(),
-            sims: names.iter().map(|name| slot(name)).collect(),
-            owners: owners.cells().to_vec(),
+            cell_size_m: grid.cell_size_m(),
+            columns,
+            rows: grid.rows(),
+            blocks: (0..grid.cell_count())
+                .map(|index| u16::try_from(block_of(index)).expect("a block"))
+                .collect(),
+            layers: vec![nw_bus::LayerTable {
+                layer: LayerId::FIRST,
+                owners: (0..columns as usize)
+                    .map(|column| {
+                        // The last sim whose first column is at or before this column.
+                        (0..sims.len())
+                            .rev()
+                            .find(|sim| sim * columns as usize / sims_or_one <= column)
+                            .map(|sim| u16::try_from(sim).expect("a sim"))
+                    })
+                    .collect(),
+                closed: Vec::new(),
+                full: false,
+                players: 0,
+            }],
+            sims,
+            switch_wait_ms: 0,
             maintenance_left_ms: None,
         }
     }
@@ -9014,6 +8776,7 @@ mod tests {
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
+            layer: nw_bus::PlayerLayer::default(),
         }
     }
 
@@ -10830,7 +10593,7 @@ mod tests {
         let output = tick(&mut world, left_at + PHASING_BEFORE_HANDOFF_MS);
         assert_eq!(output.handoffs.len(), 1, "a request leaves from anywhere");
         let offer = &output.handoffs[0].offer;
-        assert!(offer.enter_level);
+        assert_eq!(offer.enters_from, Some(EntersFrom::Tutorial));
         assert_eq!(
             offer.phasing_sequence, 2,
             "the level change goes on from it"
@@ -12558,7 +12321,7 @@ mod tests {
         let start = &handoffs[0];
         assert_eq!(start.target, slot("sim-b"), "the owner of the beach start");
         let offer = &start.offer;
-        assert!(offer.enter_level);
+        assert_eq!(offer.enters_from, Some(EntersFrom::Tutorial));
         assert_eq!(
             offer.position,
             Point::from(StartBeach::MonarchsBluffs.start())
@@ -12643,7 +12406,7 @@ mod tests {
             assert_eq!(start.offer.position, windsward);
             assert_eq!(
                 Some(&start.target),
-                owner_in(&table(&["sim-a", "sim-b"]), StartBeach::Windsward.start()).as_ref(),
+                table(&["sim-a", "sim-b"]).sim_at(LayerId::FIRST, windsward),
                 "the owner of the Windsward start"
             );
         }
@@ -14422,15 +14185,9 @@ mod tests {
         );
     }
 
-    /// Retail sends each mob state again on the next 16 ms beats, with the same bytes (2026-12-07:
-    /// about 70 % of 330,682 mob arrivals; [`mob_copies`]): the half tick after a mob's new
-    /// state sends that state again to its viewer, and a half tick with no copy left sends none.
-    #[test]
-    fn the_half_tick_sends_the_mobs_newest_state_again() {
-        const TICKS: u64 = 30;
-        const HALF_TICK_MS: u64 = 16;
-        let x = CELL_M / 2.0;
-        let at = nw_messages::InputPosition::from_metres(x, 0.0, 0.0).expect("place");
+    /// A world of `settings` with the test mobs `spawns`, shown as sailors with a timeline.
+    fn sailor_world(settings: WorldSettings, spawns: Vec<VitalsSpawn>) -> SimWorld {
+        let at = nw_messages::InputPosition::from_metres(CELL_M / 2.0, 0.0, 0.0).expect("place");
         let first = nw_messages::AlcState::spawn(
             nw_messages::CardPlace { anchor: None, at },
             nw_messages::AlcStamp {
@@ -14458,9 +14215,9 @@ mod tests {
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
         let (mob_looks, _) = crate::player_content::MobLooks::of(&prefabs);
         let mut combat = test_combat();
-        combat.spawns = vec![test_spawn(x)].into();
+        combat.spawns = spawns.into();
         let mut world = SimWorld::new(
-            settings(MANY, MAX_PLAYERS),
+            settings,
             WorldIds::random(0).expect("ids"),
             Arc::new(NoGround),
             slot("sim-a"),
@@ -14471,6 +14228,18 @@ mod tests {
             }),
         );
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world
+    }
+
+    /// Retail sends each mob state again on the next 16 ms beats, with the same bytes (2026-12-07:
+    /// about 70 % of 330,682 mob arrivals; [`mob_copies`]): the half tick after a mob's new
+    /// state sends that state again to its viewer, and a half tick with no copy left sends none.
+    #[test]
+    fn the_half_tick_sends_the_mobs_newest_state_again() {
+        const TICKS: u64 = 30;
+        const HALF_TICK_MS: u64 = 16;
+        let x = CELL_M / 2.0;
+        let mut world = sailor_world(settings(MANY, MAX_PLAYERS), vec![test_spawn(x)]);
         join(&mut world, 1, x + 5.0);
         let viewer = connection(1);
         let mob = crate::mobs::mob_entity(0);
@@ -20039,6 +19808,60 @@ mod tests {
         }
     }
 
+    /// The tick threads make the mob cards side by side: the states of every mob are those of one
+    /// thread.
+    #[test]
+    fn the_mob_cards_on_many_threads_give_the_same_states() {
+        const THREADS: usize = 2;
+        const MOBS: usize = THREADS * mob_cards::CARDS_PER_THREAD;
+        const TICKS: u64 = 4;
+        const SPACING_M: f32 = 0.2;
+        let states = |threads| {
+            let x = CELL_M / 2.0;
+            #[allow(clippy::cast_precision_loss, reason = "a few mobs")]
+            let spawns = (0..MOBS)
+                .map(|mob| test_spawn(x + mob as f32 * SPACING_M))
+                .collect();
+            let mut world = sailor_world(
+                WorldSettings {
+                    tick_threads: threads,
+                    ..settings(MANY, MAX_PLAYERS)
+                },
+                spawns,
+            );
+            join(&mut world, 1, x);
+            let viewer = connection(1);
+            let mut states = std::collections::BTreeMap::new();
+            for step in 0..TICKS {
+                let ticked = tick(&mut world, NOW + 33 * step).messages;
+                for (number, update) in ticked
+                    .iter()
+                    .filter(|out| out.connection == viewer && out.channel == REPLICATION_CHANNEL)
+                    .flat_map(|out| &out.envelopes)
+                    .flat_map(|bytes| groups_in(&world, &viewer, &bundle_in(bytes)))
+                {
+                    let members = update.members.into_iter().map(|member| member.state);
+                    states
+                        .entry((step, number))
+                        .or_insert_with(Vec::new)
+                        .extend(
+                            members
+                                .filter(|state| matches!(state, nw_messages::MemberState::Alc(_))),
+                        );
+                }
+            }
+            states
+        };
+        let one = states(1);
+        let mobs: HashSet<u64> = one.keys().map(|(_, number)| *number).collect();
+        assert!(
+            mobs.len() > mob_cards::CARDS_PER_THREAD,
+            "{} mobs",
+            mobs.len()
+        );
+        assert_eq!(states(THREADS), one);
+    }
+
     #[test]
     fn only_the_nearest_are_in_the_bundle() {
         let mut world = world_of("sim-a", settings(TWO, MAX_PLAYERS + 1));
@@ -20571,7 +20394,7 @@ mod tests {
     fn a_table_of_another_size_is_ignored() {
         let mut world = world();
         let mut wrong = table(&["sim-a", "sim-b"]);
-        wrong.owners.pop();
+        wrong.blocks.pop();
         assert_eq!(world.set_table(&wrong), Err(TableError::WrongSize));
         join(&mut world, 1, BORDER_X + 50.0);
         assert!(tick(&mut world, NOW).handoffs.is_empty());

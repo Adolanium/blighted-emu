@@ -39,7 +39,7 @@ impl SimWorld {
     /// Returns [`MessageError`] when a state cannot be encoded.
     pub fn states_now(&mut self, now_ms: u64) -> Result<Vec<Outgoing>, MessageError> {
         let mob_copies = self
-            .mob_copies
+            .mob_timelines
             .at_half_tick()
             .into_iter()
             .map(|(entity, component, step)| {

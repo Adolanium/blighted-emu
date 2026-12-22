@@ -7,17 +7,19 @@
 //! the same camps, so two builds compare.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nw_bus::{CellTable, ConnectionRef};
 use nw_common::logging::init_logging;
 use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition, InputRecord};
+use nw_sim_core::way_search::pool_threads;
 use nw_sim_core::{CellGrid, Ground, MobState, Position, level_bounds};
 
 use crate::config::{SimConfig, TICK_MS, load_sim_config};
 use crate::offline::{OFFLINE_ENTITY, offline_admit, offline_gateway};
 use crate::quest_walk::{START_MS, offline_slot, offline_world};
-use crate::run::{LoadedLevel, RunError, load_level};
+use crate::run::{LoadedLevel, RunError, load_level, resident_mb};
 use crate::server::SERVER_EPOCH_UNIX_MS;
 use crate::world::SimWorld;
 
@@ -43,6 +45,10 @@ const MS_PER_SECOND: f64 = 1_000.0;
 /// The share of the ticks below the high value of the report.
 const HIGH_SHARE: f64 = 0.99;
 
+/// The bench stops itself above this resident memory, in MB: the open world loads into about
+/// 2,500 MB, and a run that grows far above that would take the whole PC down.
+const MAX_RESIDENT_MB: u64 = 8_192;
+
 /// What a run measures.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BenchLoad {
@@ -52,6 +58,9 @@ pub struct BenchLoad {
     pub town: [f32; 2],
     /// Players at mob camps, one at each.
     pub camp_players: u32,
+    /// Layers in the process. The crowd is on the first; the others stand with the mobs of the
+    /// whole map and show what one more layer takes.
+    pub layers: u32,
     /// Ticks measured.
     pub ticks: u32,
 }
@@ -128,10 +137,29 @@ pub fn run(config_path: &Path, load: &BenchLoad) -> Result<(), RunError> {
     let _log_flush = init_logging(BENCH_LOG_FILTER)?;
     crate::tick_pool::start(config.tick_threads()).map_err(RunError::TickPool)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
-    let mut world = offline_world(&config, &level)?;
-    own_every_cell(&mut world, &level)?;
+    report_memory("the level")?;
+    let mob_ground = level.mob_walk_ground(config.mob_walk_map);
+    let layers = load.layers.max(1);
+    let path_threads = pool_threads(config.tick_threads(), layers as usize);
+    let make_layer = |number: u32| -> Result<SimWorld, RunError> {
+        let mut world = offline_world(&config, &level)?;
+        // The mobs walk and search their ways as on a live sim.
+        world.set_mob_ground(Arc::clone(&mob_ground) as _);
+        world
+            .search_paths_off_tick(path_threads)
+            .map_err(RunError::Runtime)?;
+        own_every_cell(&mut world, &level)?;
+        report_memory(&format!("layer {number} with the mobs of the whole map"))?;
+        Ok(world)
+    };
+    let mut world = make_layer(1)?;
+    let _others = (2..=layers)
+        .map(make_layer)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut clients = admit_players(&mut world, &level, load)?;
+    report_memory("the players")?;
     let (samples, members) = measure(&mut world, &mut clients, u64::from(load.ticks))?;
+    report_memory("the ticks")?;
     println!(
         "{} town players, {} camp players, {} mobs awake, {} helper threads, {} ticks, {} bundle members a tick",
         load.town_players,
@@ -154,22 +182,38 @@ pub fn run(config_path: &Path, load: &BenchLoad) -> Result<(), RunError> {
     Ok(())
 }
 
+/// The resident memory after `step`, in MB.
+///
+/// # Errors
+///
+/// Returns [`RunError::Bench`] above [`MAX_RESIDENT_MB`].
+fn check_memory(step: &str) -> Result<u64, RunError> {
+    let resident = resident_mb().unwrap_or_default();
+    if resident > MAX_RESIDENT_MB {
+        return Err(RunError::Bench(format!(
+            "{resident} MB of memory after {step}; the bench stops above {MAX_RESIDENT_MB} MB"
+        )));
+    }
+    Ok(resident)
+}
+
+/// Prints the resident memory after `step` ([`check_memory`]).
+#[allow(clippy::print_stdout, reason = "the report of a command line tool")]
+fn report_memory(step: &str) -> Result<(), RunError> {
+    println!("{:>6} MB after {step}", check_memory(step)?);
+    Ok(())
+}
+
 /// Gives `world` every cell of its level, so its mobs stand.
 fn own_every_cell(world: &mut SimWorld, level: &LoadedLevel) -> Result<(), RunError> {
     let bounds = level_bounds(&level.ground.terrain().level);
     let whole = bounds.max_x.max(bounds.max_y);
     let grid =
         CellGrid::new(bounds.max_x, bounds.max_y, whole).map_err(|error| bench_error(&error))?;
-    let table = CellTable {
-        version: 1,
-        cell_size_m: whole,
-        columns: grid.columns(),
-        rows: grid.rows(),
-        sims: vec![offline_slot()?],
-        owners: vec![Some(0)],
-        maintenance_left_ms: None,
-    };
-    world.set_table(&table).map_err(|error| bench_error(&error))?;
+    let table = CellTable::one_sim(offline_slot()?, (grid.columns(), grid.rows()), whole);
+    world
+        .set_table(&table)
+        .map_err(|error| bench_error(&error))?;
     Ok(())
 }
 
@@ -211,6 +255,7 @@ fn admit_players(
             at,
             last: None,
         });
+        check_memory(&format!("player {}", clients.len()))?;
     }
     Ok(clients)
 }
@@ -262,13 +307,20 @@ fn measure(
                 client.at.z + CAMERA_UP_M,
             )
             .ok_or_else(|| bench_error(&"a player left the map"))?;
-            let before = if client.last.is_some() { &forward } else { &still };
+            let before = if client.last.is_some() {
+                &forward
+            } else {
+                &still
+            };
             let record = InputRecord::frame(counter, frame_s, VIEW, camera, &forward, before);
             let sent: Vec<InputRecord> = std::iter::once(record.clone())
                 .chain(client.last.replace(record))
                 .collect();
             if let Some((_, next)) = world.move_from_input(&client.connection, &sent, now_ms) {
                 client.at = next;
+            }
+            if !measured {
+                check_memory(&format!("an input of tick {tick}"))?;
             }
         }
         let inputs = inputs_started.elapsed();
@@ -283,6 +335,7 @@ fn measure(
             .map_err(|error| bench_error(&error))?;
         let half_took = half_started.elapsed();
         drop(half);
+        check_memory(&format!("tick {tick}"))?;
         if measured {
             let parts = &output.parts;
             samples.add(Part::Inputs, inputs.as_secs_f64());

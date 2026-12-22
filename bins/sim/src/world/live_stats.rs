@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::ConnectionRef;
+use nw_bus::{ConnectionRef, LayerId};
 use nw_sim_core::{MobState, TICKS_PER_SECOND};
 
 use super::{Body, Player, SimWorld, TickParts};
@@ -231,6 +231,8 @@ pub(super) struct LiveStats {
 #[derive(Debug, Clone, PartialEq, Default)]
 struct StatsView {
     sim: String,
+    /// Its layer; `None` for a sim that all layers share.
+    layer: Option<LayerId>,
     level: &'static str,
     cell: Option<(u32, u32)>,
     cell_owner: Option<String>,
@@ -281,8 +283,11 @@ impl StatsView {
             (Some((column, row)), None) => format!("{column},{row} (no owner)"),
             (None, _) => "none".to_owned(),
         };
+        let layer = self
+            .layer
+            .map_or_else(|| "all".to_owned(), |layer| layer.to_string());
         format!(
-            "Where: sim {}, level {}, cell {cell}, gateway {}",
+            "Where: sim {}, layer {layer}, level {}, cell {cell}, gateway {}",
             self.sim, self.level, self.gateway
         )
     }
@@ -515,6 +520,7 @@ impl SimWorld {
         let cells = self.cells.as_ref();
         let view = StatsView {
             sim: self.me.id.to_string(),
+            layer: self.settings.layer,
             level: self.settings.level.folder,
             cell: cells
                 .and_then(|cells| cells.owners.grid().cell_of(at.x, at.y))

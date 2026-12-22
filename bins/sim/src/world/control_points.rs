@@ -3,6 +3,9 @@
 //! towers (findings `2026-11-12-wars-and-sieges.md`, "Control points and towers"; the shared
 //! state in the world database, [`nw_db::control_points`]).
 //!
+//! **Layers**: a point has one owner on every layer. A capture runs on the layer of its players,
+//! and only that layer shows it.
+//!
 //! **The claims' list** (Observed, every retail 3086): `replicatedFactionControlPointData` holds
 //! [`CONTROL_POINT_BYTES`] bytes, two four-bit entries each, the low one first; an entry's bit 0
 //! is contested, bit 1 active and bits 2 to 3 the owner faction. Entries 0 to 12 are the forts
@@ -164,25 +167,43 @@ const FORT_NAMESPACE: u64 = 0x6663_7066_6f72_7473;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ControlPointStore {
     points: BTreeMap<u8, ControlPoint>,
+    /// The faction of each capture that runs on this layer.
+    captures: BTreeMap<u8, u8>,
     /// The changes not yet given to a territory job.
-    writes: Vec<ControlPoint>,
+    writes: Vec<ControlChange>,
     data: Option<Vec<u8>>,
     locks: Option<Vec<u16>>,
     anchor_ms: Option<u64>,
 }
 
+/// A change of a control point that this sim stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlChange {
+    /// A faction took the point.
+    Taken(ControlPoint),
+    /// The capture of `faction` runs at point `entry` of this layer; 0: none runs.
+    Capture { entry: u8, faction: u8 },
+}
+
 impl ControlPointStore {
-    /// Takes the rows a job read; the changes made since the job started stay.
-    pub(super) fn read(&mut self, rows: Vec<ControlPoint>) {
+    /// Takes the points and the captures of this layer a job read; the changes made since the
+    /// job started stay.
+    pub(super) fn read(&mut self, rows: Vec<ControlPoint>, captures: BTreeMap<u8, u8>) {
         self.points = rows.into_iter().map(|point| (point.index, point)).collect();
-        for point in &self.writes {
-            self.points.insert(point.index, *point);
+        self.captures = captures;
+        for change in std::mem::take(&mut self.writes) {
+            self.store(change);
         }
     }
 
     /// The changes to store with the next job.
-    pub(super) fn take_writes(&mut self) -> Vec<ControlPoint> {
+    pub(super) fn take_writes(&mut self) -> Vec<ControlChange> {
         std::mem::take(&mut self.writes)
+    }
+
+    /// The faction whose capture runs at point `entry` of this layer, 0 for none.
+    fn capturing(&self, entry: u8) -> u8 {
+        self.captures.get(&entry).copied().unwrap_or(NO_FACTION)
     }
 
     /// Whether changes wait for a job.
@@ -190,9 +211,16 @@ impl ControlPointStore {
         !self.writes.is_empty()
     }
 
-    fn store(&mut self, point: ControlPoint) {
-        self.points.insert(point.index, point);
-        self.writes.push(point);
+    fn store(&mut self, change: ControlChange) {
+        match change {
+            ControlChange::Taken(point) => {
+                self.points.insert(point.index, point);
+            }
+            ControlChange::Capture { entry, faction } => {
+                self.captures.insert(entry, faction);
+            }
+        }
+        self.writes.push(change);
     }
 
     /// The claims' list the clients get.
@@ -519,7 +547,7 @@ impl SimWorld {
         let (owner, active, _) = self.point_status(entry, territory, now_ms);
         if !active {
             self.faction_control.runs.remove(&entry);
-            self.store_capturing(entry, territory, owner, NO_FACTION);
+            self.store_capture(entry, NO_FACTION);
             return;
         }
         let mut counts = [0; 3];
@@ -556,14 +584,16 @@ impl SimWorld {
                 faction = run.faction,
                 "control point taken"
             );
-            self.territories.control_mut().store(ControlPoint {
+            self.store_capture(entry, NO_FACTION);
+            let point = ControlPoint {
                 index: entry,
                 territory,
                 owner: run.faction,
                 captured_ms: now_ms,
-                capturing: NO_FACTION,
                 locked_until_ms,
-            });
+            };
+            let control = self.territories.control_mut();
+            control.store(ControlChange::Taken(point));
             let taken = Event::ControlPointTaken {
                 territory: u32::from(territory),
             };
@@ -583,28 +613,25 @@ impl SimWorld {
             return;
         }
         self.faction_control.runs.insert(entry, run);
-        self.store_capturing(entry, territory, owner, run.faction);
+        self.store_capture(entry, run.faction);
     }
 
-    /// Stores that `capturing` takes point `entry` of `owner` now, when that changed.
-    fn store_capturing(&mut self, entry: u8, territory: u16, owner: u8, capturing: u8) {
+    /// Stores that `faction` takes point `entry` on this layer now (0: nobody), when that
+    /// changed.
+    fn store_capture(&mut self, entry: u8, faction: u8) {
         let control = self.territories.control_mut();
-        let stored = control.points.get(&entry).copied();
-        if stored.map_or(NO_FACTION, |point| point.capturing) == capturing {
-            return;
+        if control.capturing(entry) != faction {
+            control.store(ControlChange::Capture { entry, faction });
         }
-        let point = stored.map_or(
-            ControlPoint {
-                index: entry,
-                territory,
-                owner,
-                captured_ms: 0,
-                capturing,
-                locked_until_ms: 0,
-            },
-            |point| ControlPoint { capturing, ..point },
-        );
-        control.store(point);
+    }
+
+    /// Where the forts and towers stand that players take on this sim now.
+    pub(super) fn capture_places(&self) -> impl Iterator<Item = Position> + '_ {
+        let runs = &self.faction_control.runs;
+        self.control_point_shapes()
+            .into_iter()
+            .filter(|(entry, _, _)| runs.get(entry).is_some_and(|run| run.faction != NO_FACTION))
+            .map(|(_, _, shape)| shape.place)
     }
 
     /// The fort entity of claim `entry` in this sim's cells, as the fort is now.
@@ -740,13 +767,11 @@ impl SimWorld {
         let mut lock_ends = Vec::new();
         for (entry, territory, _) in self.control_point_shapes() {
             let (owner, active, locked) = self.point_status(entry, territory, now_ms);
-            let capturing = self
-                .territories
-                .control()
-                .points
-                .get(&entry)
-                .map_or(NO_FACTION, |point| point.capturing);
-            let capturing = if active { capturing } else { NO_FACTION };
+            let capturing = if active {
+                self.territories.control().capturing(entry)
+            } else {
+                NO_FACTION
+            };
             if usize::from(entry) < ENTRIES {
                 set_entry(
                     &mut data,
@@ -994,7 +1019,19 @@ mod tests {
             world.territories.control().anchor_ms(),
             Some(point.captured_ms)
         );
-        assert!(world.territories.control().has_writes());
+        let writes = world.territories.control_mut().take_writes();
+        let capture = |faction| ControlChange::Capture {
+            entry: CLAIM,
+            faction,
+        };
+        assert_eq!(
+            writes,
+            [
+                capture(CAPTURER),
+                capture(NO_FACTION),
+                ControlChange::Taken(point)
+            ]
+        );
         let fort = &world.faction_control.forts[&CLAIM];
         assert_eq!(fort.cold.kind, KIND_LOCKED);
     }

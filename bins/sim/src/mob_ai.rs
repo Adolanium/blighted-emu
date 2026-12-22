@@ -3895,6 +3895,12 @@ impl TreeMind {
         self.state.yaw
     }
 
+    /// It turned to `yaw`.
+    pub const fn face(&mut self, yaw: f32) {
+        self.state.yaw = yaw;
+        self.state.turned = true;
+    }
+
     /// Whether its facing is its own: it turned or moved since its spawn (the spawn's facing is
     /// the prefab's, which the world file does not keep).
     pub const fn turned(&self) -> bool {

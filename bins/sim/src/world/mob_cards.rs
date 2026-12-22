@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What this sim shows of each mob: its timeline ([`super::mob_timeline`]), the copies of its
+//! states ([`super::mob_copies`]) and its card of each tick ([`MobCard`]).
+//!
+//! The mobs do not read each other's cards, so the tick threads make them side by side
+//! ([`SimWorld::mob_cards`]); what a card does to its mob (it stands for its alert, its tree
+//! learns of a reaction) happens after, on the loop thread. The cards are the same with any
+//! number of threads.
+
+use std::collections::{HashMap, HashSet};
+
+use nw_bus::MobGhost;
+use nw_content::creature_animations::CreatureAnimations;
+use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
+use nw_messages::{FRAG_TAGS_LEN, MobStep, RemoteEffect};
+use nw_sim_core::Position;
+
+use super::members::{self, MobCard, card_of};
+use super::mob_copies::MobCopies;
+use super::mob_timeline::{MobPose, MobTrack, TreeEntry, TreePose};
+use super::{SimWorld, facet_entity};
+use crate::mobs::{Invulnerable, Mobs, MoveFragment};
+use crate::tail_trace::JoinSite;
+use crate::tick_pool::map_parts;
+
+/// How long a mob stands from the start of its alert before it moves (retail sailors: 2.0 s from
+/// sailor 1's `Alert_Turn` at 73978 to its run at 76014; 2.8-3.1 s for sailors 2 and 3).
+const ALERT_STAND_MS: u64 = 2_000;
+/// The fewest cards worth a tick thread. A card takes about a microsecond, and to give a part of
+/// the work to a thread some tens of them.
+pub(super) const CARDS_PER_THREAD: usize = 128;
+
+/// What the last card of a mob told. A mob that left every view forgets it: its next card is a
+/// first one.
+#[derive(Debug, Clone, Default)]
+struct CardView {
+    health: Option<u32>,
+    /// The last player it picked as its target, by entity number.
+    look_target: Option<u64>,
+    /// How it showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
+    invulnerable: Option<Option<Invulnerable>>,
+    boss_phase: Option<u32>,
+    /// The remote effects its clients have, with the map's version.
+    effects: Option<(u64, Vec<(u16, RemoteEffect)>)>,
+}
+
+/// What a mob told that stays told while nobody is near it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct KeptView {
+    /// Its block was up.
+    blocking: bool,
+    /// The guard segments its states last carried (ALC child 44).
+    guard_segments: Option<u8>,
+    /// The bundles sent the skinned state of its corpse.
+    skinned: bool,
+    /// Its CAGE actions already logged as having no client number ([`tree_pose`]).
+    unnumbered_actions: HashSet<u32>,
+}
+
+/// One mob as the clients have it.
+#[derive(Debug, Clone, Default)]
+struct ShownMob {
+    /// Its place and state in this bundle step; `None` when it is not shown now.
+    now: Option<(Position, MobGhost)>,
+    track: MobTrack,
+    copies: MobCopies,
+    view: CardView,
+    kept: KeptView,
+}
+
+/// The mobs a sim shows, by entity number.
+#[derive(Debug, Default)]
+pub(super) struct MobTimelines(HashMap<u64, ShownMob>);
+
+impl MobTimelines {
+    fn track(&mut self, mob: u64) -> &mut MobTrack {
+        &mut self.0.entry(mob).or_default().track
+    }
+
+    /// Mob `mob` swings at its target.
+    pub(super) fn attacked(&mut self, mob: u64) {
+        self.track(mob).attacked();
+    }
+
+    /// Mob `mob` plays the move fragment `fragment` for `length_ms`.
+    pub(super) fn play(&mut self, mob: u64, fragment: MoveFragment, length_ms: u64) {
+        self.track(mob).play(fragment, length_ms);
+    }
+
+    /// A player at `from` hit mob `mob` ([`MobTrack::hurt`]).
+    pub(super) fn hurt(&mut self, mob: u64, from: Position, limiter_count: u8, hit_stun: u32) {
+        self.track(mob).hurt(from, limiter_count, hit_stun);
+    }
+
+    /// Whether mob `mob` started a reaction at or after `since_ms` ([`MobTrack::reeled_since`]).
+    pub(super) fn reeled_since(&self, mob: u64, since_ms: u64) -> bool {
+        self.0
+            .get(&mob)
+            .is_some_and(|shown| shown.track.reeled_since(since_ms))
+    }
+
+    /// The timeline of `mob` ends: its next state starts a new one, as a new spawn's does.
+    pub(super) fn forget(&mut self, mob: u64) {
+        if let Some(shown) = self.0.get_mut(&mob) {
+            shown.track = MobTrack::default();
+        }
+    }
+
+    /// `mob` gets a new card in every view: it shows its timeline and its state afresh.
+    pub(super) fn recard(&mut self, mob: u64) {
+        self.forget(mob);
+        if let Some(shown) = self.0.get_mut(&mob) {
+            shown.view = CardView {
+                effects: shown.view.effects.take(),
+                ..CardView::default()
+            };
+        }
+    }
+
+    /// At a half tick: each mob's state copy of this beat, as (entity, ALC component, state).
+    pub(super) fn at_half_tick(&mut self) -> Vec<(u64, u64, MobStep)> {
+        self.0
+            .iter_mut()
+            .filter_map(|(entity, shown)| {
+                let (component, step) = shown.copies.take()?;
+                Some((*entity, component, step))
+            })
+            .collect()
+    }
+
+    /// Mob `mob` at `position` with `state` is shown in this bundle step.
+    fn show(&mut self, mob: u64, position: Position, state: MobGhost) {
+        self.0.entry(mob).or_default().now = Some((position, state));
+    }
+
+    /// Ends the bundle step: a mob that was not shown in it forgets what its card told, and all
+    /// of it when `is_here` does not know it. A corpse is no longer skinned when `is_skinned`
+    /// does not know it.
+    fn end_step(&mut self, is_here: impl Fn(u64) -> bool, is_skinned: impl Fn(u64) -> bool) {
+        self.0.retain(|entity, shown| {
+            shown.kept.skinned &= is_skinned(*entity);
+            if shown.now.take().is_none() {
+                shown.track = MobTrack::default();
+                shown.copies = MobCopies::default();
+                shown.view = CardView::default();
+                return shown.kept != KeptView::default() && is_here(*entity);
+            }
+            true
+        });
+    }
+}
+
+/// What the cards of one bundle step read besides the world.
+struct CardFacts<'a> {
+    server_time: u64,
+    /// Where each player is, for the facing of the mobs that fight it.
+    positions: &'a HashMap<u64, Position>,
+    /// The players whose clients are in the world.
+    spawned: &'a HashSet<u64>,
+}
+
+impl SimWorld {
+    /// The cards of `mobs` (entity number, place, state) at `now_ms` (server time
+    /// `server_time`), made on up to `tick_threads` threads; `positions` has the players, and
+    /// `spawned` those whose clients are in the world.
+    pub(super) fn mob_cards(
+        &mut self,
+        mobs: &[(u64, Position, MobGhost)],
+        (now_ms, server_time): (u64, u64),
+        positions: &HashMap<u64, Position>,
+        spawned: &HashSet<u64>,
+    ) -> HashMap<u64, MobCard> {
+        let mut timelines = std::mem::take(&mut self.mob_timelines);
+        for (entity, position, state) in mobs {
+            if self.mobs.health(*entity).is_some() {
+                nw_messages::hold_raw_id(self.raw_ids, *entity);
+            }
+            timelines.show(*entity, *position, *state);
+        }
+        let facts = CardFacts {
+            server_time,
+            positions,
+            spawned,
+        };
+        let world = &*self;
+        let mut work: Vec<(u64, &mut ShownMob)> = timelines
+            .0
+            .iter_mut()
+            .filter(|(_, shown)| shown.now.is_some())
+            .map(|(entity, shown)| (*entity, shown))
+            .collect();
+        let threads = self.settings.threads_for(work.len(), CARDS_PER_THREAD);
+        let made = map_parts(&mut work, threads, JoinSite::Cards, |part| {
+            part.iter_mut()
+                .filter_map(|(entity, shown)| {
+                    let card = world.mob_card(*entity, shown, &facts)?;
+                    Some((card, shown.track.take_reaction()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut cards = HashMap::with_capacity(mobs.len());
+        for (card, reaction) in made.into_iter().flatten() {
+            if card.alc.as_ref().is_some_and(|frame| frame.alert_started) {
+                self.mobs.freeze(card.entity, now_ms + ALERT_STAND_MS);
+            }
+            if let Some(length_ms) = reaction {
+                self.mobs.react(card.entity, now_ms, length_ms);
+            }
+            cards.insert(card.entity, card);
+        }
+        // A corpse leaves the skinned ones when its mob lives again or is gone.
+        let mobs = &self.mobs;
+        self.skinned
+            .retain(|entity, _| mobs.health(*entity) == Some(0));
+        timelines.end_step(
+            |entity| mobs.health(entity).is_some(),
+            |entity| self.skinned.contains_key(&entity),
+        );
+        self.mob_timelines = timelines;
+        cards
+    }
+
+    /// The card of mob `entity`, which `shown` remembers for the next one; `None` for a mob that
+    /// is not shown in this step.
+    fn mob_card(
+        &self,
+        entity: u64,
+        shown: &mut ShownMob,
+        facts: &CardFacts<'_>,
+    ) -> Option<MobCard> {
+        let (position, state) = shown.now?;
+        let content = &self.content;
+        let (view, kept) = (&mut shown.view, &mut shown.kept);
+        let owner = self.mobs.owner(entity);
+        let mut card = card_of(entity, position, state, owner);
+        card.rotation = self
+            .mobs
+            .hit_box(entity)
+            .map(|hit_box| hit_box.spawn_rotation());
+        card.server_ms = facts.server_time;
+        // Only the tutorial's own mobs: every retail tutorial creature has its look target on
+        // component 4; other prefabs use that component for other states.
+        if let Some(target) = self.mobs.target(entity).filter(|_| owner.is_some()) {
+            card.look_target_changed = view.look_target.replace(target) != Some(target);
+        }
+        card.look_target = view.look_target.map(facet_entity);
+        let previous = view.health.replace(state.health);
+        card.health_changed = previous != Some(state.health);
+        card.first_damage = card.health_changed
+            && previous == Some(state.max_health)
+            && state.health < state.max_health;
+        card.invulnerable = self.mobs.invulnerable(entity);
+        card.invulnerable_changed = view
+            .invulnerable
+            .replace(card.invulnerable)
+            .is_some_and(|told| told != card.invulnerable);
+        if let Some(&phase) = self.boss_phases.get(&entity) {
+            card.boss_phase = Some(phase);
+            card.boss_phase_changed = view.boss_phase.replace(phase) != Some(phase);
+        }
+        let effects = self
+            .mob_effects
+            .get(&entity)
+            .map(|held| held.remote_entries(&content.status_effects))
+            .unwrap_or_default();
+        let told = view.effects.as_ref();
+        if told.is_some_and(|(_, entries)| *entries != effects)
+            || (told.is_none() && !effects.is_empty())
+        {
+            let version = told.map_or(0, |(version, _)| *version) + 1;
+            view.effects = Some((version, effects));
+            card.remote_effects_changed = true;
+        }
+        card.remote_effects.clone_from(&view.effects);
+        card.skinned = self.skinned.contains_key(&entity);
+        card.skinned_changed = card.skinned && !kept.skinned;
+        kept.skinned = card.skinned;
+        card.blocking = self.mobs.blocking(entity);
+        card.blocking_changed = kept.blocking != card.blocking;
+        kept.blocking = card.blocking;
+        card.guard = self.mobs.guard(entity);
+        card.affiliations = self
+            .outpost_rush_summon_team(entity)
+            .map(members::summon_affiliations);
+        // A personal mob's timeline starts when its owner's client can see it: the first state
+        // then carries the spawn fragment, as on retail (live 2026-09-12: a sailor whose first
+        // state came after the spawn fragment ended stayed invisible).
+        let unseen = owner.is_some_and(|owner| !facts.spawned.contains(&owner));
+        let mut alc_component = None;
+        if let Some(look) = content
+            .mob_looks
+            .look(state.vitals_id, card.asset)
+            .filter(|look| look.alc.is_some() && !unseen)
+        {
+            let target = self
+                .mobs
+                .target(entity)
+                .and_then(|target| facts.positions.get(&target).copied());
+            let pose = MobPose {
+                position,
+                fighting: self.mobs.fighting(entity).unwrap_or(false),
+                dead: state.health == 0,
+                target,
+                phase_two: self.mobs.phase_two(entity).is_some(),
+                tree: tree_pose(
+                    &self.mobs,
+                    &content.creature_animations,
+                    (entity, look.asset.id),
+                    &mut kept.unnumbered_actions,
+                ),
+            };
+            card.alc = Some(shown.track.advance(
+                facts.server_time,
+                &pose,
+                self.creature_animations.get(&look.asset.id),
+            ));
+            alc_component = match look.place {
+                PrefabPlace::Alc(component) => Some(component),
+                PrefabPlace::Position(_) => None,
+            };
+        }
+        // The guard's segments go with the card and with the next state after each change; a
+        // change waits for a state.
+        card.guard_segments = self.guard_segments(entity);
+        card.guard_segments_changed =
+            card.guard_segments.is_some() && card.guard_segments != kept.guard_segments;
+        let stepped = card.alc.as_ref().is_some_and(|frame| frame.step.is_some());
+        if stepped && card.guard_segments.is_some() {
+            kept.guard_segments = card.guard_segments;
+        }
+        if let Some(component) = alc_component {
+            card.step_copy = shown.copies.at_tick(component, card.new_step());
+        }
+        Some(card)
+    }
+}
+
+/// What mob `entity` of the creature slice `asset` shows from its tree, when it runs one: the
+/// numbers of the action it plays in the creature's files (`table`), its tag state, and its
+/// facing once it turned.
+///
+/// An action that the creature's files do not number goes out as a numbered action of the same
+/// fragment ([`crate::mob_ai::MobAi::action_of_fragment`]). With none of those, or with a
+/// fragment that has no number, nothing can go to the client: the mob shows its idle
+/// ([`super::mob_timeline`]), and the first time for each mob and action (`logged`) a debug line
+/// says so. Live 2026-11-26 05:28:32 UTC on: the knife priest (archetype 932) ran with the
+/// unnumbered `Move_Combat_Blocking` and glided in the idle pose (the grid rule of
+/// `content-tool ai-data` now resolves its run to `Move_Combat`).
+fn tree_pose(
+    mobs: &Mobs,
+    table: &CreatureAnimations,
+    (entity, asset): (u64, [u8; ASSET_ID_LEN]),
+    logged: &mut HashSet<u32>,
+) -> Option<TreePose> {
+    let mind = mobs.tree(entity)?;
+    let creature = table.get(&asset);
+    let entry =
+        mobs.shown(entity)
+            .zip(creature)
+            .and_then(|((shown, action, fragment), creature)| {
+                // An action without a client number shows as a numbered action of its fragment.
+                let numbered = creature.action(action).or_else(|| {
+                    mobs.ai()
+                        .action_of_fragment(mind.archetype(), fragment, |name| {
+                            creature.action(name).is_some()
+                        })
+                        .and_then(|name| creature.action(name))
+                });
+                let numbers = creature.fragment(fragment).zip(numbered);
+                if numbers.is_none() && logged.insert(shown.action) {
+                    tracing::debug!(
+                        mob = entity,
+                        archetype = mind.archetype(),
+                        action,
+                        fragment,
+                        "mob action without a client number"
+                    );
+                }
+                let (fragment, action) = numbers?;
+                Some(TreeEntry {
+                    fragment,
+                    action,
+                    serial: shown.serial,
+                })
+            });
+    let tag_names: Vec<&str> = mind.tags().iter().map(|tag| mobs.ai().name(*tag)).collect();
+    Some(TreePose {
+        entry,
+        tags: creature.map_or([0; FRAG_TAGS_LEN], |creature| {
+            creature.tag_state(&[], &tag_names)
+        }),
+        facing: mind.turned().then_some(mind.yaw()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOB: u64 = 7;
+    const COMPONENT: u64 = 5;
+    const VIEW_HEALTH: u32 = 50;
+    const AT: Position = Position {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    const STATE: MobGhost = MobGhost {
+        health: VIEW_HEALTH,
+        max_health: VIEW_HEALTH,
+        returning: false,
+        vitals_id: 0,
+        category_id: 0,
+        level: 1,
+        asset: None,
+    };
+    const STEP: MobStep = MobStep {
+        stamp: nw_messages::AlcStamp {
+            id: 2,
+            anchor_us: 0,
+            offset_ms: 0,
+        },
+        anchored: false,
+        position: None,
+        facing: None,
+        scope: None,
+        awake: false,
+        stamina_segments: None,
+    };
+
+    /// Mob [`MOB`] in a bundle step: it was shown with its health, its block was up, and a state
+    /// has copies left.
+    fn shown() -> MobTimelines {
+        let mut mobs = MobTimelines::default();
+        mobs.show(MOB, AT, STATE);
+        let shown = mobs.0.get_mut(&MOB).expect("the mob");
+        shown.view.health = Some(VIEW_HEALTH);
+        shown.kept.blocking = true;
+        shown.copies.at_tick(COMPONENT, Some(STEP));
+        mobs.end_step(|_| true, |_| false);
+        mobs
+    }
+
+    #[test]
+    fn a_shown_mob_keeps_its_view_and_sends_its_copies() {
+        let mut mobs = shown();
+        assert_eq!(mobs.0[&MOB].view.health, Some(VIEW_HEALTH));
+        assert_eq!(mobs.at_half_tick(), [(MOB, COMPONENT, STEP)]);
+    }
+
+    /// Out of every view a mob forgets its card and sends no copy; its raised block stays told
+    /// until the mob is gone.
+    #[test]
+    fn a_mob_out_of_view_forgets_its_card_but_not_its_block() {
+        let mut mobs = shown();
+        mobs.end_step(|_| true, |_| false);
+        assert_eq!(mobs.0[&MOB].view.health, None);
+        assert!(mobs.0[&MOB].kept.blocking);
+        assert_eq!(mobs.at_half_tick(), []);
+        mobs.end_step(|_| false, |_| false);
+        assert!(mobs.0.is_empty());
+    }
+}

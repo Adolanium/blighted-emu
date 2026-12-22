@@ -800,6 +800,7 @@ impl SimWorld {
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
+            layer: nw_bus::PlayerLayer::default(),
         };
         self.admit(&admit, *now_ms, *now_ms)
             .map_err(|error| format!("the character was not admitted: {error}"))?;
@@ -8090,17 +8091,8 @@ mod syndicate_chain {
     fn own_every_cell(world: &mut SimWorld) {
         let bounds = world.settings.bounds;
         let grid = super::super::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
-        let table = nw_bus::CellTable {
-            version: TABLE_VERSION,
-            cell_size_m: CELL_M,
-            columns: grid.columns(),
-            rows: grid.rows(),
-            sims: vec![world.me.clone()],
-            owners: super::super::CellOwners::columns(grid, &[0])
-                .cells()
-                .to_vec(),
-            maintenance_left_ms: None,
-        };
+        let size = (grid.columns(), grid.rows());
+        let table = nw_bus::CellTable::one_sim(world.me.clone(), size, CELL_M);
         world.set_table(&table).expect("table");
     }
 

@@ -5,16 +5,17 @@
 //! the social service does, runs it as the admin command of the same name and answers the
 //! sender alone with system lines. Each command of a game master gets a world audit row. A line
 //! of a player without the game master rank is chat; when it reads as a command, it is counted
-//! for the player's flag score ([`super::anti_cheat`]).
+//! for the player's flag score ([`super::anti_cheat`]). The one command of every player is the
+//! move to another layer ([`super::layer_switch`]).
 //!
-//! A command acts on its sender, or on the player of this sim named by one more word at its
-//! end. Levels and ranks are as the client shows them (1 is the first); coins are as the admin
+//! A command acts on its sender, or on the player named by one more word at its end: here, or on
+//! the sim that has it ([`super::gm_elsewhere`]). Levels and ranks are as the client shows them (1 is the first); coins are as the admin
 //! site takes them.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{
-    AdminAction, AdminReply, ConnectionRef, Point, RunningEvent, SocialDelivery, SocialFacetKind,
-    SocialHeader,
+    AdminAction, AdminReply, ConnectionRef, LayerId, Point, RunningEvent, SocialDelivery,
+    SocialFacetKind, SocialHeader,
 };
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
@@ -54,7 +55,7 @@ const HOURS_PER_DAY: u64 = 24;
 const MINUTES_PER_HOUR: u64 = 60;
 /// Milliseconds per minute (`!war`'s start).
 const MS_PER_MINUTE: u64 = 60_000;
-/// The answer when the named player is not on this sim.
+/// The answer when the named player is on no sim.
 const NOT_HERE: &str = "That player is not on this server.";
 const COMPANY_NO_FACTION: &str = "Join a faction first: !faction <syndicate|marauder|covenant>.";
 /// The answer to a word that is no command.
@@ -522,7 +523,7 @@ const VERBS: [Verb; 38] = [
 
 /// What `!war` asks for ([`super::wars`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WarCommand {
+pub(super) enum WarCommand {
     /// The company named `attacker` declares a war on the territory's owner, starting in
     /// `minutes`.
     Declare { minutes: u64, attacker: String },
@@ -534,14 +535,14 @@ enum WarCommand {
 
 /// Who a command acts on.
 #[derive(Debug, Clone, PartialEq)]
-enum Target {
+pub(super) enum Target {
     Sender,
     Named(String),
 }
 
 /// One read GM chat command.
 #[derive(Debug, Clone, PartialEq)]
-enum Command {
+pub(super) enum Command {
     Help,
     Where {
         target: Target,
@@ -632,9 +633,43 @@ enum Command {
     Stats(super::live_stats::StatsCommand),
 }
 
+impl Command {
+    /// The player the command names; `None` for one of the sender itself or of no player.
+    fn named(&self) -> Option<&str> {
+        match self {
+            Self::TeleportToPlayer { name } | Self::Kick { name } => Some(name),
+            Self::Where { target }
+            | Self::Change { target, .. }
+            | Self::Teleport { target, .. }
+            | Self::QuestState { target, .. }
+            | Self::QuestPlan { target, .. }
+            | Self::State { target }
+            | Self::Sheet { target }
+            | Self::Faction { target, .. } => match target {
+                Target::Sender => None,
+                Target::Named(name) => Some(name),
+            },
+            Self::Help
+            | Self::Spawn { .. }
+            | Self::Despawn
+            | Self::Echo { .. }
+            | Self::StartEvent { .. }
+            | Self::StopEvent { .. }
+            | Self::Events
+            | Self::Company { .. }
+            | Self::Owner { .. }
+            | Self::War { .. }
+            | Self::Invasion { .. }
+            | Self::Time { .. }
+            | Self::Schedule { .. }
+            | Self::Stats(_) => None,
+        }
+    }
+}
+
 /// A command that changes one player: an admin action of that player.
 #[derive(Debug, Clone, PartialEq)]
-enum Change {
+pub(super) enum Change {
     /// Zero-based.
     Level(u32),
     Experience(u32),
@@ -740,7 +775,7 @@ fn number<T: std::str::FromStr>(word: &str) -> Option<T> {
 
 /// The command of chat line `line`: `None` when the line is no GM command; the usage or
 /// [`UNKNOWN`] when it does not read.
-fn read(line: &str) -> Option<Result<Command, String>> {
+pub(super) fn read(line: &str) -> Option<Result<Command, String>> {
     let rest = line.trim().strip_prefix(GM_COMMAND_PREFIX)?;
     let mut words = rest.split_whitespace();
     let name = words.next().unwrap_or_default();
@@ -766,17 +801,25 @@ fn command_words(line: &str) -> (&str, &str) {
 }
 
 /// What the server loop does after [`SimWorld::gm_chat`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GmChat {
     /// The sim carried the command out and queued its answer.
     Answered,
     /// Kick the player with this entity number, then answer with
     /// [`SimWorld::answer_gm_chat`].
     Kick(u64),
+    /// The line names a player who is not here: send it to every sim and give the answer to
+    /// [`SimWorld::answered_elsewhere`].
+    Elsewhere {
+        /// The player's name.
+        name: String,
+        /// The line.
+        line: String,
+    },
 }
 
 /// What a command gives.
-enum Outcome {
+pub(super) enum Outcome {
     Lines(Vec<String>),
     Kick(u64),
 }
@@ -1041,6 +1084,14 @@ impl SimWorld {
         };
         let sender = *self.by_connection.get(connection)?;
         let player = self.world.get::<Player>(sender)?;
+        // Every player may change its layer: the line is no GM command and no chat.
+        if let Some(command) = super::layer_switch::read(&line) {
+            let lines = self.layer_command(sender, command);
+            if !lines.is_empty() {
+                self.answer_gm_chat(connection, lines);
+            }
+            return Some(GmChat::Answered);
+        }
         // The live check of the GM commands: a line that looks like one, and who sent it.
         if line.trim_start().starts_with(GM_COMMAND_PREFIX) {
             tracing::debug!(
@@ -1078,6 +1129,15 @@ impl SimWorld {
             serde_json::json!({ "line": line }),
             result,
         );
+        if let Some(name) = command
+            .as_ref()
+            .ok()
+            .and_then(Command::named)
+            .map(str::to_owned)
+            && self.player_named(&name).is_none()
+        {
+            return Some(GmChat::Elsewhere { name, line });
+        }
         let started = std::time::Instant::now();
         let outcome = match command {
             Ok(command) => self.run_gm_chat(sender, number, command, now_ms),
@@ -1169,7 +1229,7 @@ impl SimWorld {
         self.combat_messages.extend(outgoing);
     }
 
-    fn run_gm_chat(
+    pub(super) fn run_gm_chat(
         &mut self,
         sender: Entity,
         number: u64,
@@ -1184,7 +1244,7 @@ impl SimWorld {
                     .player_by_number(entity)
                     .and_then(|entity| self.point_of(entity))
                 {
-                    Some(at) => vec![format!("{:.1} {:.1} {:.1}", at.x, at.y, at.z)],
+                    Some(at) => vec![place_line(at, self.settings.layer)],
                     None => vec![NOT_HERE.to_owned()],
                 },
                 None => vec![NOT_HERE.to_owned()],
@@ -1194,16 +1254,28 @@ impl SimWorld {
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Teleport { target, to } => match self.gm_target(&target, number) {
-                Some(entity) => self.answer_of(&AdminAction::TeleportPlayer { entity, to }, now_ms),
+                Some(entity) => self.answer_of(
+                    &AdminAction::TeleportPlayer {
+                        entity,
+                        to,
+                        layer: None,
+                    },
+                    now_ms,
+                ),
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::TeleportToPlayer { name } => match self
                 .player_named(&name)
                 .and_then(|other| self.point_of(other))
             {
-                Some(to) => {
-                    self.answer_of(&AdminAction::TeleportPlayer { entity: number, to }, now_ms)
-                }
+                Some(to) => self.answer_of(
+                    &AdminAction::TeleportPlayer {
+                        entity: number,
+                        to,
+                        layer: None,
+                    },
+                    now_ms,
+                ),
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Kick { name } => {
@@ -1391,7 +1463,7 @@ impl SimWorld {
     }
 
     /// The player of this sim named `name` (any letter case).
-    fn player_named(&mut self, name: &str) -> Option<Entity> {
+    pub(super) fn player_named(&mut self, name: &str) -> Option<Entity> {
         let mut query = self.world.query::<(Entity, &Player)>();
         query
             .iter(&self.world)
@@ -1400,7 +1472,7 @@ impl SimWorld {
     }
 
     /// Where the body of `entity` is.
-    fn point_of(&self, entity: Entity) -> Option<Point> {
+    pub(super) fn point_of(&self, entity: Entity) -> Option<Point> {
         let at = self.world.get::<Body>(entity)?.motion.position();
         Some(Point {
             x: at.x,
@@ -1419,7 +1491,15 @@ pub fn answer_lines(reply: AdminReply) -> Vec<String> {
         AdminReply::Failed { reason } => vec![reason],
         AdminReply::Events { running } if running.is_empty() => vec![NO_EVENTS.to_owned()],
         AdminReply::Events { running } => running.iter().map(event_line).collect(),
+        AdminReply::Lines { lines } => lines,
+        AdminReply::Place { at, layer } => vec![place_line(at, layer)],
     }
+}
+
+/// Where a player stands, with its layer in the open world.
+fn place_line(at: Point, layer: Option<LayerId>) -> String {
+    let layer = layer.map_or_else(String::new, |layer| format!(" layer {layer}"));
+    format!("{:.1} {:.1} {:.1}{layer}", at.x, at.y, at.z)
 }
 
 fn event_line(event: &RunningEvent) -> String {
@@ -1442,13 +1522,13 @@ pub(super) mod tests {
     use crate::player_content::PlayerContent;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
 
-    const GM: u64 = 41;
-    const PLAYER: u64 = 42;
+    pub(in crate::world) const GM: u64 = 41;
+    pub(in crate::world) const PLAYER: u64 = 42;
     const SWORD: &str = "GreatSwordAbilityTable";
     /// The bytes of a facet header.
     const HEADER_LEN: usize = 16;
 
-    fn world() -> SimWorld {
+    pub(in crate::world) fn world() -> SimWorld {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(PlayerContent {
             progression: Progression::build([(0, 0), (1, 150)], [(0, 10), (1, 50)], [(SWORD, 2)]),

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `serve`: reads the configuration, the world file and the level collision file, connects to the
-//! world database and NATS, and runs the loop until Ctrl-C.
+//! databases and NATS, and runs the worlds of the process until Ctrl-C ([`crate::worlds`]).
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
 use nw_ai::AiData;
 use nw_bus::{Bus, BusError};
 use nw_common::config::ConfigError;
@@ -31,6 +32,7 @@ use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
+use nw_sim_core::way_search::pool_threads;
 use nw_sim_core::{LevelGround, level_bounds};
 use nw_world::WorldFile;
 use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
@@ -60,10 +62,13 @@ use crate::player_content::{MobLooks, PlayerContent};
 use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
     Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_TAKE_SECONDS,
-    METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError, serve as serve_loop,
+    METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError,
 };
 use crate::world::WorldSettings;
+use crate::world_scope::MetricsPage;
+use crate::worlds::{Shared, serve_worlds};
 use nw_common::sim_metrics::{METRIC_HANDOFF_SECONDS, METRIC_TICK_SECONDS};
+use tokio::sync::watch;
 
 /// Failure while starting or running `sim`.
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +133,12 @@ pub enum RunError {
     /// The loop failed.
     #[error(transparent)]
     Serve(#[from] ServeError),
+    /// The thread of a world ended without a result (a panic; the log has it).
+    #[error("the thread of the world ended")]
+    WorldEnded,
+    /// The bus id of a layer's world is not valid.
+    #[error("id of a layer: {0}")]
+    WorldId(#[source] nw_bus::BusIdError),
     /// The kept thread pool of the tick could not start.
     #[error("tick thread pool: {0}")]
     TickPool(#[source] rayon::ThreadPoolBuildError),
@@ -183,6 +194,21 @@ pub struct LoadedLevel {
     /// The mob AI data.
     pub mob_ai: Arc<MobAi>,
 }
+
+impl LoadedLevel {
+    /// The mobs' ground with their walk map, when `walk_map` is on.
+    #[must_use]
+    pub fn mob_walk_ground(&self, walk_map: bool) -> Arc<MobWalkGround> {
+        Arc::new(WalkMapGround::new(
+            Arc::clone(&self.mob_ground),
+            MOB_BODY,
+            walk_map,
+        ))
+    }
+}
+
+/// The mobs' ground with the walk map a mob's body stands on.
+pub type MobWalkGround = WalkMapGround<Arc<LevelGround<Arc<WorldFile>>>>;
 
 /// Reads the world file, the level collision, the content bundle and the side tables of the
 /// level of `config` from the content folder `content_dir`
@@ -864,7 +890,7 @@ fn log_memory(step: &str) {
 }
 
 /// The resident memory of this process in MB (`VmRSS` of `/proc/self/status`).
-fn resident_mb() -> Option<u64> {
+pub(crate) fn resident_mb() -> Option<u64> {
     const FIELD: &str = "VmRSS:";
     const KB_PER_MB: u64 = 1024;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1211,45 +1237,30 @@ async fn serve_async(
         .map_err(RunError::Database)?;
     check_schema(&global, &GLOBAL_MIGRATOR).await?;
     let bus = Bus::connect(&config.nats_url).await?;
-    PrometheusBuilder::new()
-        .with_http_listener(config.metrics_listen)
-        .set_buckets_for_metric(
-            Matcher::Full(METRIC_HANDOFF_SECONDS.to_owned()),
-            &LATENCY_BUCKETS_SECONDS,
-        )
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_HANDOFF_TAKE_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_TICK_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_TICK_PART_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(|builder| {
-            builder.set_buckets_for_metric(
-                Matcher::Full(METRIC_SNAPSHOT_SECONDS.to_owned()),
-                &LATENCY_BUCKETS_SECONDS,
-            )
-        })
-        .and_then(PrometheusBuilder::install)
-        .map_err(|error| RunError::Metrics(error.to_string()))?;
-    tracing::info!(sim = %config.sim_id, world = %config.world_id, level = %config.level, "serving");
+    let page = metrics_page(config.metrics_listen)?;
+    let worlds = config.worlds().map_err(RunError::WorldId)?;
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        match nw_common::shutdown::stop_signal().await {
+            Ok(()) => stop.send_replace(true),
+            Err(error) => {
+                tracing::error!(%error, "no stop signal: the sim runs until it is killed");
+                false
+            }
+        }
+    });
+    for world in &worlds {
+        tracing::info!(sim = %world.sim_id, world = %world.world_id, level = %world.level, "serving");
+    }
+    tracing::info!(on = config.mob_walk_map, "mob walk map");
     let (world, combat, spawn_ai) = world_parts(&config, &level)?;
+    let mob_ground = level.mob_walk_ground(config.mob_walk_map);
     let settings = LoopSettings {
         sim_id: config.sim_id.clone(),
         world_id: config.world_id,
         level: config.level.clone(),
         world,
+        load_gate: config.load_gate,
         handoff_timeout: std::time::Duration::from_millis(config.handoff_timeout_ms),
         forward_ttl_ms: config.forward_ttl_ms,
         save_interval: std::time::Duration::from_millis(config.save_interval_ms),
@@ -1264,26 +1275,41 @@ async fn serve_async(
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
         tail_trace: config.tail_trace.clone(),
         maintenance_marks_s: config.maintenance_marks_s.clone(),
+        path_threads: pool_threads(config.tick_threads(), worlds.len()),
     };
-    let shutdown = async {
-        // A failed signal handler means sim runs until killed.
-        let _ = nw_common::shutdown::stop_signal().await;
-    };
-    let databases = Databases { world: db, global };
-    tracing::info!(on = config.mob_walk_map, "mob walk map");
-    Ok(serve_loop(
-        settings,
-        level.ground,
-        Arc::new(WalkMapGround::new(
-            level.mob_ground,
-            MOB_BODY,
-            config.mob_walk_map,
-        )),
+    let shared = Shared {
+        databases: Databases { world: db, global },
         bus,
-        databases,
-        shutdown,
-    )
-    .await?)
+        page,
+        settings,
+        ground: level.ground,
+        mob_ground,
+    };
+    serve_worlds(worlds, shared, &stopped).await
+}
+
+/// Starts the metrics page of the process on `listen`: every world's lines go there, each with
+/// its layer ([`crate::world_scope`]).
+fn metrics_page(listen: SocketAddr) -> Result<MetricsPage, RunError> {
+    let failed = |error: BuildError| RunError::Metrics(error.to_string());
+    let mut builder = PrometheusBuilder::new().with_http_listener(listen);
+    for metric in [
+        METRIC_HANDOFF_SECONDS,
+        METRIC_HANDOFF_TAKE_SECONDS,
+        METRIC_TICK_SECONDS,
+        METRIC_TICK_PART_SECONDS,
+        METRIC_SNAPSHOT_SECONDS,
+    ] {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full(metric.to_owned()), &LATENCY_BUCKETS_SECONDS)
+            .map_err(failed)?;
+    }
+    let (recorder, exporter) = builder.build().map_err(failed)?;
+    tokio::spawn(exporter);
+    let page: MetricsPage = Arc::new(recorder);
+    metrics::set_global_recorder(Arc::clone(&page))
+        .map_err(|error| RunError::Metrics(error.to_string()))?;
+    Ok(page)
 }
 
 #[cfg(test)]

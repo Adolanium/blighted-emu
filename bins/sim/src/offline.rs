@@ -10,7 +10,7 @@ use std::path::Path;
 
 use nw_bus::{
     AccountBalances, AdminAction, AdminCommand, AdminReply, Admit, BusId, ConnectionRef,
-    PlayerInventory, PlayerProgression, PlayerQuests, Point, StaffHolds,
+    PlayerInventory, PlayerLayer, PlayerProgression, PlayerQuests, Point, StaffHolds,
 };
 use nw_sim_core::Position;
 use uuid::Uuid;
@@ -34,6 +34,7 @@ const OFFLINE_NAME: &str = "OfflineBot";
 const REMOTE_HIT: &str = "remote hit";
 /// [`OfflineSim::unanswered`]: a game master's kick.
 const KICK: &str = "kick";
+const ASK_SIMS: &str = "ask_sims";
 /// [`OfflineSim::unanswered`]: a title request (database).
 const TITLE: &str = "title request";
 /// [`OfflineSim::unanswered`]: a player data request (database).
@@ -95,6 +96,7 @@ pub(crate) fn offline_admit(connection: ConnectionRef, entity: u64, at: Position
         entitlements: Vec::new(),
         balances: AccountBalances::default(),
         holds: StaffHolds::default(),
+        layer: PlayerLayer::default(),
     }
 }
 
@@ -189,6 +191,7 @@ impl OfflineSim {
                     continue;
                 }
                 LoopCall::Kick(_) => KICK,
+                LoopCall::AskSims { .. } => ASK_SIMS,
                 LoopCall::Title(_) => TITLE,
                 LoopCall::PlayerData(_) => PLAYER_DATA,
                 LoopCall::Guilds(_) => GUILDS,
@@ -267,8 +270,9 @@ mod tests {
 
     use super::*;
     use crate::quest_walk::tests::retail_config_and_world;
-    use crate::wire_counts::{WIRE_COUNTS, Way};
+    use crate::wire_counts::Way;
     use crate::world::OWN_CARD_DELAY_MS;
+    use crate::world_scope;
 
     /// A place of the level where a retail player stood (the retail run's bow window start).
     const RETAIL_PLACE: Position = Position {
@@ -349,18 +353,16 @@ mod tests {
             request: [1; RAW_ID_LEN],
             guilds: vec![[2; RAW_ID_LEN]],
         };
-        let counts = |way| WIRE_COUNTS.get(way, REQUEST_GET_GUILDS_TYPE_INDEX);
+        let count_of = |way, index| world_scope::counts(|counts| counts.wire.get(way, index));
+        let counts = |way| count_of(way, REQUEST_GET_GUILDS_TYPE_INDEX);
         let unread_before = counts(Way::Unread);
-        let ignored_before = WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE);
+        let ignored_before = count_of(Way::Ignored, NOT_READ_TYPE);
         sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, request.encode()));
         sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, vec![1]));
         sim.client_message(&envelope(NOT_READ_TYPE, vec![1]));
         assert!(counts(Way::Handled) > 0);
         assert_eq!(counts(Way::Unread), unread_before + 1);
-        assert_eq!(
-            WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE),
-            ignored_before + 1
-        );
-        assert_eq!(WIRE_COUNTS.get(Way::Handled, NOT_READ_TYPE), 0);
+        assert_eq!(count_of(Way::Ignored, NOT_READ_TYPE), ignored_before + 1);
+        assert_eq!(count_of(Way::Handled, NOT_READ_TYPE), 0);
     }
 }
