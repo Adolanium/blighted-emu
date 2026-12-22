@@ -103,7 +103,8 @@ const HEARTBEAT: Duration = Duration::from_millis(200);
 const HEARTBEAT_MISSES: u32 = 3;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SIM_NAMES: [&str; 2] = ["sim-a", "sim-b"];
-/// One layer with two sims: the west block is on the first, the east block on the second.
+/// One layer with two sims, one for each block. Which one has the west block depends on the order
+/// of their first heartbeats ([`Servers::at_start`]).
 const ONE_LAYER: Setup = Setup::Sims(&[(SIM_NAMES[0], 1), (SIM_NAMES[1], 1)]);
 /// The `mob_id_block` of the first sim; each next sim takes the next block, as the director
 /// gives cells only to the first of two open-map sims with one block.
@@ -293,6 +294,8 @@ fn test_cut() -> MapCut {
 struct Servers {
     /// Each stops as a crash would.
     sims: Vec<JoinHandle<()>>,
+    /// The one of `sims` that runs the start on layer 1.
+    at_start: usize,
     routes: nw_bus::Subscription<OutputBatch>,
     world: BusWorld,
     events: Vec<EventReceiver>,
@@ -353,6 +356,7 @@ impl Servers {
             .template()
             .expect("the players' script");
         let mut sims = Vec::new();
+        let mut sim_ids = Vec::new();
         for ((name, layers), mob_id_block) in programs.into_iter().zip(FIRST_MOB_ID_BLOCK..) {
             let config = SimConfig {
                 sim_id: BusId::try_from(format!("{name}-{unique}")).expect("id"),
@@ -363,18 +367,27 @@ impl Servers {
                 ..sim_config()
             };
             sims.push(start_sim(&config, global, world_pool).await);
+            sim_ids.push(config.sim_id);
         }
         let all = async {
             loop {
                 let table = tables.next().await.expect("open").expect("decode").message;
                 if table.sims.len() == setup.count() {
-                    return;
+                    return table;
                 }
             }
         };
-        tokio::time::timeout(WAIT, all)
+        let table = tokio::time::timeout(WAIT, all)
             .await
             .expect("every sim in the table");
+        let start = table
+            .sim_at(LayerId::FIRST, START.into())
+            .expect("a sim at the start");
+        // A program with several layers adds the layer to the id of each of its worlds.
+        let at_start = sim_ids
+            .iter()
+            .position(|id| start.id.as_str().starts_with(id.as_str()))
+            .expect("one of the sims");
         let (world, events) = BusWorld::start(
             test_bus().await,
             WorldLinkSettings {
@@ -390,6 +403,7 @@ impl Servers {
         .expect("world link");
         Self {
             sims,
+            at_start,
             routes,
             world,
             events,
@@ -403,6 +417,8 @@ struct Stack {
     edge: Edge,
     gateway: SocketAddr,
     sims: Vec<JoinHandle<()>>,
+    /// The one of `sims` that runs the start.
+    at_start: usize,
     routes: nw_bus::Subscription<OutputBatch>,
 }
 
@@ -423,6 +439,7 @@ impl Stack {
             edge,
             gateway,
             sims: servers.sims,
+            at_start: servers.at_start,
             routes: servers.routes,
         }
     }
@@ -713,15 +730,15 @@ async fn a_player_of_a_stopped_sim_continues_on_the_other() {
         let mut stack = Stack::start(global, world_pool, ONE_LAYER).await;
         let account = stack.edge.new_account(FIRST_CHARACTER_NAME);
         let token = token_of(&stack.edge.http, &account).await;
-        // The start is in the west, so "sim-a" has the player.
-        let west = &stack.sims[0];
+        let at_start = stack.at_start;
+        let has_player = &stack.sims[at_start];
         let mut stopped = false;
         let mut resume_step: VecDeque<[f32; 2]> =
             VecDeque::from([[START.x + RESUME_STEP_M, START.y]]);
         let (outcome, body) =
             light_session(stack.gateway, client(token), STOP_HOLD, |body, since| {
                 if since >= STOP_AFTER && !stopped {
-                    west.abort();
+                    has_player.abort();
                     stopped = true;
                 }
                 if since >= RESUMED_AFTER {
@@ -742,7 +759,7 @@ async fn a_player_of_a_stopped_sim_continues_on_the_other() {
             own.x
         );
         assert!(
-            stack.sends_from(SIM_NAMES[1]).await,
+            stack.sends_from(SIM_NAMES[1 - at_start]).await,
             "bundles come from the other sim"
         );
     })
@@ -915,10 +932,6 @@ async fn a_second_login_waits_for_the_save_of_the_session_on_the_other_sim() {
             .await
             .expect("first login");
         let first = servers.sender_to(FIRST_CONNECTION).await;
-        assert!(
-            first.as_str().starts_with(SIM_NAMES[0]),
-            "the start is west"
-        );
         // The database still holds a place of the east sim from before the player's last move.
         save_stale_place(world_pool, character, EAST).await;
         servers
@@ -928,10 +941,10 @@ async fn a_second_login_waits_for_the_save_of_the_session_on_the_other_sim() {
         saved_at(world_pool, character, START).await;
         let takeover = servers.takeover(FIRST_CONNECTION, SECOND_CONNECTION).await;
         assert!(takeover.closed, "the first session ends");
-        let sender = takeover.sender.expect("the second session plays");
-        assert!(
-            sender.as_str().starts_with(SIM_NAMES[0]),
-            "the second login starts from the first session's save, on the west sim: {sender}"
+        assert_eq!(
+            takeover.sender,
+            Some(first),
+            "the second login starts from the first session's save, on the west sim"
         );
     })
     .await;
@@ -946,7 +959,7 @@ async fn a_second_login_waits_for_the_save_of_the_session_on_the_same_sim() {
             .login(FIRST_CONNECTION, account, character)
             .await
             .expect("first login");
-        servers.sender_to(FIRST_CONNECTION).await;
+        let first = servers.sender_to(FIRST_CONNECTION).await;
         save_stale_place(world_pool, character, WEST_OF_START).await;
         servers
             .login(SECOND_CONNECTION, account, character)
@@ -955,8 +968,7 @@ async fn a_second_login_waits_for_the_save_of_the_session_on_the_same_sim() {
         saved_at(world_pool, character, START).await;
         let takeover = servers.takeover(FIRST_CONNECTION, SECOND_CONNECTION).await;
         assert!(takeover.closed, "the first session ends");
-        let sender = takeover.sender.expect("the second session plays");
-        assert!(sender.as_str().starts_with(SIM_NAMES[0]), "{sender}");
+        assert_eq!(takeover.sender, Some(first), "the second session plays");
     })
     .await;
 }

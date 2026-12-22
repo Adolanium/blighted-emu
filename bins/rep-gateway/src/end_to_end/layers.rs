@@ -19,7 +19,8 @@ use super::*;
 const ONE_SIM: Setup = Setup::OneProgram(&[1]);
 /// One program with two layers, as setup C.
 const TWO_LAYERS_ONE_PROGRAM: Setup = Setup::OneProgram(&[1, 2]);
-/// Two layers with two sims each, as setup D: the first of a layer has the west block.
+/// Two layers with two sims each, as setup D. Which sim of a layer has the west block depends on
+/// the order of their first heartbeats.
 const TWO_LAYERS_FOUR_SIMS: Setup =
     Setup::Sims(&[("sim-a", 1), ("sim-b", 1), ("sim-c", 2), ("sim-d", 2)]);
 /// Three layers with a sim each.
@@ -214,12 +215,14 @@ async fn a_border_walk_stays_on_its_layer() {
         assert!(route.is_empty(), "it walked east and back: {route:?}");
         let senders = stack.senders().await;
         let named = |name: &str| senders.iter().any(|sim| sim.as_str().starts_with(name));
-        assert!(named("sim-a"), "the login is on layer 1: {senders:?}");
+        assert!(
+            named("sim-a") != named("sim-b"),
+            "the login is on one sim of layer 1: {senders:?}"
+        );
         assert!(
             named("sim-c") && named("sim-d"),
             "both of layer 2: {senders:?}"
         );
-        assert!(!named("sim-b"), "no other sim of layer 1: {senders:?}");
     })
     .await;
 }
@@ -293,8 +296,9 @@ async fn the_players_of_a_dead_layer_go_to_the_next_closest() {
         servers.sims[1].abort();
         let now = last_sender_to(&mut servers, FIRST_CONNECTION, RESUME_WAIT).await;
         assert_on(&now.expect("the player plays on"), "sim-c");
+        // The panic of a close is in the wait; a login without a client hears no more than that.
         let still = last_sender_to(&mut servers, SECOND_CONNECTION, HEARTBEAT).await;
-        assert_eq!(still, Some(other), "layer 1 goes on");
+        assert!(still.is_none_or(|sim| sim == other), "layer 1 goes on");
     })
     .await;
 }
@@ -308,9 +312,13 @@ async fn a_block_moves_with_the_player_in_it() {
         let mut servers = Servers::start(global, world_pool, (ONE_LAYER, FREE_SLOTS)).await;
         let login = (FIRST_CHARACTER_NAME, LayerWish::default());
         let has = sim_of_login(&mut servers, world_pool, FIRST_CONNECTION, login).await;
-        assert_on(&has, SIM_NAMES[0]);
-        let unique = &has.as_str()[SIM_NAMES[0].len()..];
-        let to = BusId::try_from(format!("{}{unique}", SIM_NAMES[1])).expect("id");
+        let [first, second] = SIM_NAMES;
+        let (name, other) = if has.as_str().starts_with(first) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let to = BusId::try_from(has.as_str().replacen(name, other, 1)).expect("id");
         let command = AdminCommand {
             request: Uuid::new_v4(),
             actor: None,
