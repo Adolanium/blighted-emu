@@ -122,6 +122,8 @@ const MOVES: [&str; 11] = [
 ];
 const SIGN_EXTEND_MOVES: [&str; 2] = ["movsx", "movsxd"];
 const SIGN_EXTEND_MOVE: &str = "movsx";
+/// The moves that take only the low bytes of a vector register and clear the rest.
+const LOW_MOVES: [(&str, u32); 2] = [("movd", 4), ("movq", 8)];
 /// A scalar move between vector registers keeps the destination's upper bytes.
 const SCALAR_MOVES: [(&str, u32); 2] = [("movss", 4), ("movsd", 8)];
 const ZERO_IDIOMS: [&str; 3] = ["xor", "xorps", "pxor"];
@@ -1948,7 +1950,12 @@ impl Reader<'_, '_> {
             return self.write(state, &destination, merged);
         }
         if MOVES.contains(&name) {
-            let value = self.read(state, &source);
+            let mut value = self.read(state, &source);
+            if let Some((_, size)) = LOW_MOVES.iter().find(|(known, _)| *known == name)
+                && source.is_vector()
+            {
+                value = self.values.piece(value, 0, *size);
+            }
             return self.write(state, &destination, value);
         }
         if destination.is_register() || destination.is_memory() {

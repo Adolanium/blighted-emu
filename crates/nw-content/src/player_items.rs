@@ -27,6 +27,8 @@ pub struct PlayerItem {
     pub off_hand_tags: Vec<String>,
     /// The CRC-32 of the lowercase name of each of the weapon row's `GatheringTypes`.
     pub gathers: Vec<u32>,
+    /// The weapon row's `AmmoType`; `None` for a weapon that shoots nothing.
+    pub ammo_type: Option<String>,
 }
 
 /// The items by lowercase id.
@@ -60,6 +62,7 @@ impl PlayerItems {
         let tags = by_weapon(&source.weapon_tags);
         let off_hand_tags = by_weapon(&source.off_hand_tags);
         let gathers = by_weapon(&source.gathering_types);
+        let ammo_types = by_weapon(&source.ammo_types);
         let mut items: BTreeMap<String, PlayerItem> = BTreeMap::new();
         for (id, classes) in &source.item_classes {
             items.entry(id.to_lowercase()).or_default().classes =
@@ -84,6 +87,7 @@ impl PlayerItems {
                 .get(&weapon)
                 .map(|cell| names(cell).map(lowercase_crc32).collect())
                 .unwrap_or_default();
+            item.ammo_type = ammo_types.get(&weapon).cloned();
         }
         Self { items }
     }
@@ -127,7 +131,7 @@ mod tests {
             .expect("item row")
         };
         let weapon = serde_json::from_value(serde_json::json!({
-            "weapon_id": "picks", "mannequin_tag": "2H_Melee, Pick",
+            "weapon_id": "picks", "mannequin_tag": "2H_Melee, Pick", "ammo_type": "Thrown",
             "gathering_types": "Mining+Cutting",
         }))
         .expect("weapon row");
@@ -148,6 +152,7 @@ mod tests {
                 tags: own(&["2H_Melee", "Pick"]),
                 off_hand_tags: Vec::new(),
                 gathers: vec![lowercase_crc32("mining"), lowercase_crc32("cutting")],
+                ammo_type: Some("Thrown".to_owned()),
             })
         );
         let potion = items.get(POTION).expect("the potion");

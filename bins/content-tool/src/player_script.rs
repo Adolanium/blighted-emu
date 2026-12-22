@@ -52,9 +52,7 @@ use std::path::{Path, PathBuf};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{
-    Function, ItemClass, Node, NodeId, Operation, PlayerScript, StepClass,
-};
+use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript, StepClass};
 use nw_sim_core::slayer_script::steps::is_host_step;
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
 
@@ -115,15 +113,15 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// 0x310), whether the transition steps are barred and its setter (0x538, 0x540), and 0x1d8,
 /// 0x210, 0x3f8 and 0x400. The entries of the body motion: the asked velocity (0x330 to 0x340), the
 /// turn (0x350), the record's view rotation, move speed and flag (0x370, 0x3c8, 0x3d0), the
-/// body's place (0x450), the gravity (0x5a0 to 0x5b0, 0x5d0), the clip root's scale, share and
+/// body's world transform and place (0x448, 0x450), the gravity (0x5a0 to 0x5b0, 0x5d0), the clip root's scale, share and
 /// layer (0x5f8 to 0x638) and the kept velocity and its brake (0x650 to 0x668). They are build
 /// roots, so that the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 46] = [
+const ALC_INTERFACE_ENTRIES: [u64; 47] = [
     0x538, 0x540, 0x50, 0x70, 0x90, 0xD0, 0x190, 0x1D8, 0x210, 0x320, 0x330, 0x338, 0x340, 0x348,
-    0x350, 0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0, 0x5D0,
-    0x5F8, 0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658, 0x660,
-    0x668, 0x670, 0x6F0, 0x798, 0x828, 0x8F0,
+    0x350, 0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x448, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0,
+    0x5D0, 0x5F8, 0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658,
+    0x660, 0x668, 0x670, 0x6F0, 0x798, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
@@ -204,9 +202,10 @@ const OBJECT_ENTRIES: [(u64, &[u64]); 7] = [
 /// (`FUN_1431b65e0`: it frees its nodes), the end of a list of vectors (`FUN_144885870`), the
 /// room of a vector (`FUN_145a747c0`) and the insert into the ordered tree that keeps the timed
 /// steps of a sequence (`FUN_14087da20`), the fill of a vector (`FUN_140f21a30`), the insert
-/// into a list (`FUN_1412d07f0`) and the ALC's interface of a ctx (`0x144892d80`). They are build roots, so that the machine runs them
+/// into a list (`FUN_1412d07f0`), the growth of a hash table (`FUN_1437fcf40`) and the ALC's interface of a ctx (`0x144892d80`). They are build roots, so that the machine runs them
 /// as client code.
-const RUNTIME_CONTAINER_CODE: [u64; 10] = [
+const RUNTIME_CONTAINER_CODE: [u64; 11] = [
+    0x1_437F_CF40,
     0x1_40AD_45F0,
     0x1_40D7_E310,
     0x1_417F_B2A0,
@@ -241,8 +240,6 @@ const STEP_CLASS_CODE: [u64; 3] = [0x1_4609_19A0, 0x1_4609_1C10, STEP_DESTROYER]
 /// its first [`TYPE_CHECK_BYTES`] bytes, calls its type id getter).
 const TYPE_CHECK_ENTRY: usize = 4;
 const TYPE_CHECK_BYTES: u64 = 0x40;
-/// The prefix of the client's item class names ([`PlayerScript::item_classes`]).
-const ITEM_CLASS_PREFIX: &str = "eItemClass_";
 /// `lea r64, [rip + disp32]`: a REX.W prefix (with or without REX.R), `8d`, and a ModRM byte of
 /// mod 0 and r/m 5, then the displacement.
 const LEA_PREFIXES: [u8; 2] = [0x48, 0x4C];
@@ -300,9 +297,6 @@ pub enum PlayerScriptError {
     /// Functions use values the reader cannot give.
     #[error("{} functions with an unread use:\n{}", .0.len(), .0.join("\n"))]
     Unread(Vec<String>),
-    /// Enum names whose number the reader cannot find.
-    #[error("enum names with no number: {}", .0.join(", "))]
-    Enum(Vec<String>),
     /// The table cannot be written.
     #[error(transparent)]
     Table(#[from] nw_content::player_script::PlayerScriptError),
@@ -405,7 +399,8 @@ pub fn build_player_script(
         }
         calls.extend(translated.calls.iter().copied());
         callees.insert(address, translated.calls);
-        let (nodes, blocks) = translated.values.compact(translated.blocks);
+        let values = &translated.values;
+        let (nodes, blocks) = values.compact(values.without_unread_sets(translated.blocks));
         functions.push(Function {
             address,
             nodes,
@@ -446,13 +441,7 @@ pub fn build_player_script(
     }
     let data = data::program_data(&image)?;
     let thread_template = thread_template(&image)?;
-    let item_classes = enums::enum_values(&image, &table_loads(&image)?, ITEM_CLASS_PREFIX)?
-        .into_iter()
-        .map(|(number, name)| ItemClass {
-            number,
-            name: name[ITEM_CLASS_PREFIX.len()..].to_owned(),
-        })
-        .collect();
+    let item_classes = enums::item_classes(&image)?;
     let source = GameSource::open(game_dir)?;
     let animations = animations::script_animations(&source, &functions)?;
     let report = PlayerScriptReport {
@@ -1397,20 +1386,21 @@ mod tests {
         ));
         assert!(report.data_bytes > 0);
         assert!(report.left_out.is_empty());
-        /// The item classes of the program (research findings 2026-12-20: 162 names, from
-        /// `eItemClass_INVALID` 0 to `eItemClass_UI_Charms` 0xb4), and some the ctx's weapon
-        /// tests read: the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
-        const ITEM_CLASSES: usize = 162;
+        /// The item class names of the program (`FUN_145cb58a0`), and some with their numbers:
+        /// the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
+        const ITEM_CLASSES: usize = 181;
         const NAMED: [(&str, u32); 9] = [
-            ("INVALID", 0),
-            ("EquippableTwoHand", 8),
-            ("EquippableMainHand", 9),
-            ("Bow", 0x6e),
-            ("Sword", 0x73),
-            ("Rapier", 0x91),
-            ("GreatSword", 0x95),
-            ("Flail", 0x97),
-            ("UI_Charms", 0xb4),
+            ("invalid", 0),
+            ("equippabletwohand", 8),
+            ("equippablemainhand", 9),
+            ("2hhammer", 0x6c),
+            ("2haxe", 0x6d),
+            ("bow", 0x6e),
+            ("sword", 0x73),
+            ("rapier", 0x91),
+            ("greatsword", 0x95),
+            ("flail", 0x97),
+            ("ui_charms", 0xb4),
         ];
         assert_eq!(table.item_classes.len(), ITEM_CLASSES);
         assert!(table.item_classes.is_sorted_by_key(|class| class.number));

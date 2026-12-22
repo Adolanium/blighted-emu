@@ -240,22 +240,30 @@ pub(super) mod local_data_tests {
     const PLAYER_LAYERS: usize = 4;
 
     /// The player script, loaded once for every test.
-    static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
+    /// The table, read once for every test.
+    pub(in crate::slayer_script) fn script() -> &'static PlayerScript {
+        static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
+        SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap())
+    }
+
     /// A machine whose template the client's code built, once for every test: each test
     /// clones it, as the sim does per player.
     static TEMPLATE: OnceLock<Machine<'static, PlayerHost>> = OnceLock::new();
 
-    /// A player with no gear and no remote config, at rest, made on a clone of the template.
-    pub(in crate::slayer_script) fn player() -> (Machine<'static, PlayerHost>, PlayerObjects) {
-        let template = TEMPLATE.get_or_init(|| {
-            let script = SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap());
+    pub(in crate::slayer_script) fn template() -> &'static Machine<'static, PlayerHost> {
+        TEMPLATE.get_or_init(|| {
             let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
             let host = PlayerHost::new(PLAYER_ENTITY, &inputs, KeyStack::default());
-            let mut machine = Machine::new(script, host).unwrap();
+            let mut machine = Machine::new(script(), host).unwrap();
             build_template(&mut machine).unwrap();
+            machine.share();
             machine
-        });
-        let mut machine = template.clone();
+        })
+    }
+
+    /// A player with no gear and no remote config, at rest, made on a clone of the template.
+    pub(in crate::slayer_script) fn player() -> (Machine<'static, PlayerHost>, PlayerObjects) {
+        let mut machine = template().clone();
         let objects = make_player(&mut machine, &BODY, &PlayerGear::default()).unwrap();
         (machine, objects)
     }

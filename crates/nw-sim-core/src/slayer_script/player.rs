@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use nw_content::gameplay_config::KeyStack;
-use nw_content::player_script::PaperdollSlot;
+use nw_content::player_script::{ItemClass, PaperdollSlot};
 use nw_messages::SlotBits;
 use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
@@ -343,7 +343,24 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 51] = [
+pub const HOST_FUNCTIONS: [u64; 68] = [
+    super::extras::CLIENT_SCREEN[0],
+    super::extras::CLIENT_SCREEN[1],
+    super::extras::CLIENT_SCREEN[2],
+    super::extras::CLIENT_SCREEN[3],
+    super::extras::CLIENT_SCREEN[4],
+    super::extras::CLIENT_SCREEN[5],
+    super::extras::CLIENT_SCREEN[6],
+    super::extras::CLIENT_SCREEN[7],
+    super::extras::NEW_ENTITY_ID,
+    super::extras::TAKE_ITEM,
+    super::extras::LOAD_AMMO,
+    super::extras::MANA_STOPS,
+    super::extras::HITS_FORGOTTEN,
+    super::spells::AIM,
+    super::spells::AIM_ENDS,
+    super::spells::PLACE,
+    super::spells::CAST,
     super::extras::COUNT_COLLISION_IGNORE,
     super::extras::PAY_STAMINA,
     super::extras::RUNS_AGAIN,
@@ -472,7 +489,7 @@ const COMPONENT_OWNERSHIP_MESSAGE: i64 = 0x150;
 /// own entity, the main entity of the player prefab (Inferred: the faceted base holds it, and
 /// the ALC's entity, which holds the component cache, is the main entity).
 const FACETED_OWN_ENTITY: i64 = 0x38;
-const FACETED_FACET: i64 = 0x80;
+pub(super) const FACETED_FACET: i64 = 0x80;
 /// The table of a `LocalEntityRef` and its fields (`FUN_1417db510` reads them): the entity,
 /// its name (a C string), the count of the name's holds and the entity's id. `FUN_1417db510`
 /// gives the entity at once when it and a name are there, and none when the id is
@@ -482,7 +499,7 @@ const ENTITY_REF_ENTITY: i64 = 0x8;
 const ENTITY_REF_NAME: i64 = 0x10;
 const ENTITY_REF_HOLDS: i64 = 0x18;
 const ENTITY_REF_ID: i64 = 0x20;
-const NO_ENTITY: u128 = 0xffff_ffff;
+pub(super) const NO_ENTITY: u128 = 0xffff_ffff;
 /// The name of the player prefab's main entity.
 const MAIN_ENTITY_NAME: &str = "RootPlayer";
 /// The name of the prefab's child that has the paperdoll.
@@ -612,13 +629,17 @@ const DEFINITION_CLASSES: i64 = 0x98;
 const ITEM_CLASS_WORDS: usize = 6;
 /// An item hold's fields: the item, then the holder of its count.
 const HOLD_ITEM: i64 = 0x0;
-const HOLD_BYTES: u32 = 2 * QWORD;
-/// The host's first objects, which [`PlayerHost::new`] makes: the hold of no item (both fields
-/// 0), and the table of the server's items, which [`make_player`] fills
+/// The item stack of a slot: the hold is at `+0x8`, and the stack's count, a dword, at `+0x1c`
+/// (`FUN_145c6bc00` says whether a stack has an item).
+pub(super) const STACK_HOLD: i64 = 0x8;
+const STACK_COUNT: i64 = 0x1c;
+const STACK_BYTES: u32 = 0x20;
+/// The host's first objects, which [`PlayerHost::new`] makes: the hold of no item (in a stack
+/// of zeros), and the table of the server's items, which [`make_player`] fills
 /// ([`ITEM_DEFINITION_ENTRY`]).
 const EMPTY_HOLD: Address = Address {
     region: Region::Object(0),
-    offset: 0,
+    offset: STACK_HOLD,
 };
 const ITEM_TABLE: Address = Address {
     region: Region::Object(1),
@@ -658,7 +679,7 @@ const CTX_COMPONENTS: [(i64, i64); 19] = [
 
 /// The ctx's tables and its ALC, as its constructor `FUN_144889e30` sets them: its table at
 /// `+0`, the tables of its parts at `+0x8` and `+0x30`, and the ALC at `+0x58`.
-const CTX_TABLE: i64 = 0x1_4839_0380;
+pub(super) const CTX_TABLE: i64 = 0x1_4839_0380;
 const CTX_SECOND_TABLE_AT: i64 = 0x8;
 const CTX_SECOND_TABLE: i64 = 0x1_4839_1c30;
 const CTX_THIRD_TABLE_AT: i64 = 0x30;
@@ -825,10 +846,10 @@ impl PlayerHost {
     /// config layers are `stack_config` (the layers the server gives the client).
     #[must_use]
     pub fn new(entity: u64, inputs: &[String], stack_config: KeyStack) -> Self {
-        let mut empty_hold = Object::default();
-        empty_hold.filled.add(HOLD_ITEM, HOLD_BYTES);
+        let mut empty_stack = Object::default();
+        empty_stack.filled.add(0, STACK_BYTES);
         Self {
-            objects: vec![empty_hold, Object::default()],
+            objects: vec![empty_stack, Object::default()],
             entity,
             inputs: inputs
                 .iter()
@@ -944,18 +965,27 @@ impl PlayerHost {
             .ok_or(MachineError::NotAddress(Value::Address(item)))
     }
 
+    /// The hold of the item in `slot`.
+    pub(super) fn hold_of(&self, slot: i32) -> Address {
+        u32::try_from(slot)
+            .ok()
+            .and_then(|slot| self.worn.get(&slot))
+            .map_or(EMPTY_HOLD, |worn| worn.hold)
+    }
+
     /// The objects of the item in `slot`, made the first time: its hold, the item with the
     /// table of the server's items, and its definition.
     fn worn_objects(&mut self, slot: u32) -> Result<WornObjects, MachineError> {
         if let Some(worn) = self.worn.get(&slot) {
             return Ok(*worn);
         }
+        let stack = self.object();
+        self.fill_zeros(stack, STACK_BYTES)?;
         let worn = WornObjects {
-            hold: self.object(),
+            hold: stack.at(STACK_HOLD),
             item: self.object(),
             definition: self.object(),
         };
-        self.fill_zeros(worn.hold, HOLD_BYTES)?;
         self.fill(worn.item, QWORD, Value::Address(ITEM_TABLE))?;
         self.worn.insert(slot, worn);
         Ok(worn)
@@ -1194,11 +1224,7 @@ impl Host for PlayerHost {
             }
             Target::Code(Code::Function(HISTORY_SET)) => set_history_input(machine, arguments),
             Target::Code(Code::Function(PAPERDOLL_SLOT_ITEM)) => {
-                let slot = slot_argument(arguments)?;
-                let hold = u32::try_from(slot)
-                    .ok()
-                    .and_then(|slot| machine.host.worn.get(&slot))
-                    .map_or(EMPTY_HOLD, |worn| worn.hold);
+                let hold = machine.host.hold_of(slot_argument(arguments)?);
                 Ok(Returned::integer(Value::Address(hold)))
             }
             Target::Code(Code::Function(PAPERDOLL_SHEATHED)) => {
@@ -1391,11 +1417,15 @@ pub fn make_player(
         QWORD,
         Value::Code(Code::Function(ITEM_DEFINITION)),
     )?;
-    for (entry, tags) in [super::items::TAGS, super::items::OFF_HAND_TAGS] {
+    for (entry, method) in [
+        super::items::TAGS,
+        super::items::OFF_HAND_TAGS,
+        super::items::AMMO_TYPE,
+    ] {
         host.fill(
             ITEM_TABLE.at(entry),
             QWORD,
-            Value::Code(Code::Function(tags)),
+            Value::Code(Code::Function(method)),
         )?;
     }
     let messages = components[cache_index(COMPONENT_OWNERSHIP_MESSAGE)].address()?;
@@ -1711,11 +1741,13 @@ pub fn set_body(
 }
 
 /// Fills the paperdoll of `objects` with `gear`: its slot maps, and for each worn item its hold,
-/// the item and the item's definition with the bits of its classes.
+/// the item and the item's definition with the bits of its classes. A class the client's program
+/// has no name for gives no bit: the game's own rows hold such names (`Axe` for each pickaxe;
+/// that the client leaves them out is Inferred).
 ///
 /// # Errors
 ///
-/// Returns [`MachineError::NoItemClass`] for an item class the client's program has not, and
+/// Returns [`MachineError::NoItemClass`] for an item class past the class set, and
 /// [`MachineError::NoSlot`] for an item in a slot the client's paperdoll has not.
 pub fn set_gear(
     machine: &mut Machine<'_, PlayerHost>,
@@ -1729,11 +1761,12 @@ pub fn set_gear(
         .map(|item| {
             let mut words = [0; ITEM_CLASS_WORDS];
             for name in &item.classes {
-                let number = classes
+                let Some(&ItemClass { number, .. }) = classes
                     .iter()
-                    .find(|class| class.name == *name)
-                    .ok_or_else(|| MachineError::NoItemClass(name.clone()))?
-                    .number;
+                    .find(|class| class.name.eq_ignore_ascii_case(name))
+                else {
+                    continue;
+                };
                 let word = words
                     .get_mut((number / u32::BITS) as usize)
                     .ok_or_else(|| MachineError::NoItemClass(name.clone()))?;
@@ -1762,7 +1795,7 @@ pub fn set_gear(
         .collect();
     let held: Vec<Address> = host.worn.values().map(|worn| worn.hold).collect();
     for hold in held {
-        host.fill(hold.at(HOLD_ITEM), QWORD, Value::Bits(0))?;
+        fill_stack(host, hold, None)?;
     }
     for (state, slot) in (0..).zip(AMMO_SLOTS) {
         let loaded = gear
@@ -1782,7 +1815,7 @@ pub fn set_gear(
             return Err(MachineError::NoSlot(slot));
         }
         let worn = host.worn_objects(slot)?;
-        host.fill(worn.hold.at(HOLD_ITEM), QWORD, Value::Address(worn.item))?;
+        fill_stack(host, worn.hold, Some(worn.item))?;
         for (number, pair) in words.chunks(2).enumerate() {
             let bits = u128::from(pair[0]) | u128::from(pair[1]) << u32::BITS;
             host.fill(
@@ -1877,6 +1910,18 @@ pub(super) fn slot_argument(arguments: &Arguments) -> Result<i32, MachineError> 
     Ok((arguments.integers[1].bits()? as u32).cast_signed())
 }
 
+/// Fills the stack around `hold` with one `item`, or with none.
+fn fill_stack(
+    host: &mut PlayerHost,
+    hold: Address,
+    item: Option<Address>,
+) -> Result<(), MachineError> {
+    let held = item.map_or(Value::Bits(0), Value::Address);
+    host.fill(hold.at(HOLD_ITEM), QWORD, held)?;
+    let count = Value::Bits(u128::from(item.is_some()));
+    host.fill(hold.at(STACK_COUNT - STACK_HOLD), DWORD, count)
+}
+
 /// Makes the components the ALC's cache holds and fills the cache with them, 0 for the ones
 /// the player has not ([`ABSENT_COMPONENTS`]). The character component's shape is the player's
 /// standing capsule; the traversal component's resize params hold the half lines of the other
@@ -1947,6 +1992,23 @@ fn make_faceted(
     let facet = host.object();
     host.fill(component.at(FACETED_FACET), QWORD, Value::Address(facet))?;
     Ok(facet)
+}
+
+/// Fills the reference of `component` to its own entity with none, and gives it no client facet:
+/// its functions take the component's own values.
+pub(super) fn make_component_alone(
+    host: &mut PlayerHost,
+    component: Address,
+) -> Result<(), MachineError> {
+    let none = Value::Bits(0);
+    make_entity_ref(
+        host,
+        component.at(FACETED_OWN_ENTITY),
+        none,
+        none,
+        NO_ENTITY,
+    )?;
+    host.fill(component.at(FACETED_FACET), QWORD, none)
 }
 
 /// Fills the `LocalEntityRef` at `at` with `entity`, `name` and the id `id`, its name held by
@@ -2321,19 +2383,14 @@ mod tests {
 
 #[cfg(all(test, feature = "local-data"))]
 pub(super) mod local_data_tests {
-    use std::sync::OnceLock;
-
-    use nw_content::layout::repo_layout;
-    use nw_content::player_abilities::PlayerAbilities;
-    use nw_content::player_script::PlayerScript;
     use nw_messages::client_input::{Bit8, InputPosition, InputRecord};
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
     use nw_messages::client_keys::{ClientControls, InputDevice};
 
     use super::*;
-    use crate::slayer_script::build_template;
     use crate::slayer_script::buses::{self, PlayerBuses, PlayerGameModes, Warfare};
     use crate::slayer_script::items::ItemUse;
+    use crate::slayer_script::layers::local_data_tests::template;
     use crate::slayer_script::steps::{StepAction, take_steps};
 
     /// The ctx's slot that tests an input of the current input record (`FUN_144898c50`).
@@ -2376,12 +2433,6 @@ pub(super) mod local_data_tests {
         yaw: 0.5,
     };
 
-    /// The install's script, read once for every test.
-    static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
-    /// A machine on the install's script and inputs whose template the client's code built,
-    /// once for every test: each test clones it, as the sim does per player.
-    static TEMPLATE: OnceLock<Machine<'static, PlayerHost>> = OnceLock::new();
-
     /// The player's machine, a clone of the template with its objects made.
     fn player_machine() -> (Machine<'static, PlayerHost>, PlayerObjects) {
         player_machine_with(KeyStack::default())
@@ -2391,14 +2442,7 @@ pub(super) mod local_data_tests {
     fn player_machine_with(
         stack_config: KeyStack,
     ) -> (Machine<'static, PlayerHost>, PlayerObjects) {
-        let template = TEMPLATE.get_or_init(|| {
-            let script = SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap());
-            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-            let host = PlayerHost::new(PLAYER_ENTITY, &inputs, KeyStack::default());
-            let mut machine = Machine::new(script, host).unwrap();
-            build_template(&mut machine).unwrap();
-            machine
-        });
+        let template = template();
         let mut machine = template.clone();
         machine.host.stack_config = stack_config;
         let objects = make_player(&mut machine, &BODY, &gear(MAIN_HAND_1)).unwrap();
@@ -2408,7 +2452,7 @@ pub(super) mod local_data_tests {
     /// Main-hand options 1 and 2 and off-hand option 1.
     pub(in crate::slayer_script) const MAIN_HAND_1: u32 = 0x18;
     pub(in crate::slayer_script) const MAIN_HAND_2: u32 = 0x19;
-    const OFF_HAND_1: u32 = 0x1b;
+    pub(in crate::slayer_script) const OFF_HAND_1: u32 = 0x1b;
     const LOADED_ARROWS: u8 = 3;
     /// A weapon the player may have in the hand, which is nothing to use.
     const HELD_WEAPON: ItemFacts = ItemFacts {
@@ -2423,6 +2467,7 @@ pub(super) mod local_data_tests {
         gathers: Vec::new(),
         tags: Vec::new(),
         off_hand_tags: Vec::new(),
+        ammo: crate::slayer_script::items::AmmoType::None,
     };
 
     /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`
@@ -3625,11 +3670,18 @@ pub(super) mod local_data_tests {
             low_byte(ctx_slot(&mut machine, &objects, SHEATHED, &asked)),
             ON
         );
-        let mut unknown = gear(MAIN_HAND_1);
-        unknown.worn[0].classes.push("Sabre".to_owned());
-        assert_eq!(
-            set_gear(&mut machine, &objects, &unknown),
-            Err(MachineError::NoItemClass("Sabre".to_owned()))
-        );
+        let bits = |machine: &mut Machine<'_, PlayerHost>, class: &str| {
+            let mut worn = gear(MAIN_HAND_1);
+            worn.worn[0].classes = vec![class.to_owned()];
+            set_gear(machine, &objects, &worn).unwrap();
+            low_byte(ctx_slot(
+                machine,
+                &objects,
+                SWORD,
+                &[Value::Bits(ACTIVE_WEAPON)],
+            ))
+        };
+        assert_eq!(bits(&mut machine, "SWORD"), ON);
+        assert_eq!(bits(&mut machine, "Axe"), OFF);
     }
 }

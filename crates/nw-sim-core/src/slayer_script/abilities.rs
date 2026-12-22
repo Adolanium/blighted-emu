@@ -19,6 +19,9 @@ use super::value::{Code, DWORD, QWORD, Value};
 
 /// The ctx's `AbilityComponent` handler (table `0x14853df18`, [`super::buses`]).
 const CTX_ABILITIES: i64 = 0x80;
+/// How many free uses of the ability are taken (the count at `+0x10` of its entry in the list
+/// at `+0x370`; ctx `0x11c8` `FUN_144899550` compares it).
+const FREE_USES_TAKEN: (i64, u64) = (0x40, 0x1_4682_5e70);
 /// Whether the ability has a free use that pays its cooldown: an effect on it with
 /// `+0x8d8` uses (one more than the used ones) that the player's weapon has.
 const FREE_USE_LEFT: (i64, u64) = (0x50, 0x1_4684_1110);
@@ -29,6 +32,11 @@ const FREE_USES_BACK: (i64, u64) = (0x60, 0x1_467a_6660);
 /// The share the player's effects add to the ability's cooldown, a float. The server's own
 /// ability ledger times its cooldowns, so the script gets none.
 const COOLDOWN_SHARE: (i64, u64) = (0x70, 0x1_467f_4b70);
+/// Whether an ability that holds its condition while its spell lives (`IceMagic_IcePylon` alone,
+/// by `EnableHoldConditionIfTrackedSpellExistsOfType`) has one. The client asks it behind the
+/// switch `javelin.enable-hold-conditions-for-abilities`, which is off until a config sets it;
+/// no retail config we have does.
+const TRACKED_SPELL_LIVES: (i64, u64) = (0x2f0, 0x1_4684_d570);
 /// The ability starts, and ends.
 const ABILITY_STARTS: (i64, u64) = (0x150, 0x1_468a_26d0);
 const ABILITY_ENDS: (i64, u64) = (0x158, 0x1_467e_6fd0);
@@ -80,10 +88,12 @@ pub(super) fn make(
         (
             CTX_ABILITIES,
             &[
+                FREE_USES_TAKEN,
                 FREE_USE_LEFT,
                 FREE_USE_TAKEN,
                 FREE_USES_BACK,
                 COOLDOWN_SHARE,
+                TRACKED_SPELL_LIVES,
                 ABILITY_STARTS,
                 ABILITY_ENDS,
             ][..],
@@ -124,10 +134,15 @@ pub(super) fn answer(
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
     let answered = match function {
+        _ if function == FREE_USES_TAKEN.1 => low_dword(arguments.integers[ABILITY]).map(|id| {
+            let taken = components::free_uses_taken(&machine.host, id);
+            Returned::integer(Value::Bits(u128::from(taken)))
+        }),
         _ if function == FREE_USE_LEFT.1 => free_use_left(machine, arguments),
         _ if function == FREE_USE_TAKEN.1 => ask(machine, arguments, StepAction::TakeFreeUse),
         _ if function == FREE_USES_BACK.1 => ask(machine, arguments, StepAction::FreeUsesBack),
         _ if function == COOLDOWN_SHARE.1 => Ok(components::float(0.0)),
+        _ if function == TRACKED_SPELL_LIVES.1 => Ok(components::flag(false)),
         _ if function == ABILITY_STARTS.1 => ask(machine, arguments, StepAction::AbilityStarts),
         _ if function == ABILITY_ENDS.1 => ask(machine, arguments, StepAction::AbilityEnds),
         _ if function == COOLDOWN_LENGTH.1 => length(machine, arguments),

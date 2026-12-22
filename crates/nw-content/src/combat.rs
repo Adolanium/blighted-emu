@@ -868,6 +868,8 @@ pub struct CombatSource {
     pub weapon_tags: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `GatheringTypes`) of the tools.
     pub gathering_types: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `AmmoType`) of the weapons that shoot.
+    pub ammo_types: Vec<(String, String)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
@@ -1071,6 +1073,12 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.weapon_id.clone(), row.gathering_types.clone()?)))
+                .collect(),
+            ammo_types: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
                 .collect(),
             consumables: tables
                 .consumable_item_definitions
@@ -2604,6 +2612,7 @@ mod tests {
             )],
             weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
             gathering_types: Vec::new(),
+            ammo_types: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The machine: runs a function of the table with its arguments, as the client's code runs it.
 
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use nw_content::player_script::{
-    Block, End, Function, Node, NodeId, Operation, Piece, PlayerScript, TempKey, VarKey,
-};
+use nw_content::player_script::{Node, NodeId, Operation, Piece, PlayerScript};
 
 use super::MachineError;
 use super::library::{Environment, Library};
-use super::memory::{Pieces, Spans};
+use super::memory::{Heap, Pieces, ProgramPages, Spans};
+use super::plan::{Exit, Inputs, Place, Plan, Plans, REGISTER_ARGUMENTS, Step};
 use super::value::{
     Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of, mask,
 };
@@ -17,12 +16,8 @@ use super::value::{
 /// The deepest call chain the machine runs (the client's script code calls no deeper than a few
 /// tens; a deeper chain is a loop of calls).
 const MAX_DEPTH: usize = 256;
-/// Integer and float arguments in registers.
-const REGISTER_ARGUMENTS: usize = 4;
 /// The first argument on the stack.
 const FIRST_STACK_ARGUMENT: u8 = 5;
-/// The bytes of a piece of the program's data the machine takes from the table at once.
-const PROGRAM_PIECE: u32 = VECTOR;
 /// The thread id the machine gives the code.
 const THREAD_ID: u128 = 1;
 
@@ -131,23 +126,23 @@ pub trait Host: Sized {
 #[derive(Clone)]
 pub struct Machine<'s, H> {
     script: &'s PlayerScript,
-    instructions: Vec<Option<Instruction>>,
+    plans: Arc<Plans<'s>>,
     /// The host.
     pub host: H,
-    /// The program's data: the table's bytes of each piece the code touched
-    /// ([`PROGRAM_PIECE`] bytes from a multiple of it), and what the code wrote.
-    program: Pieces,
-    /// The start of each piece of the program's data the machine took from the table.
-    program_taken: HashSet<i64>,
+    /// The program's data: the table's bytes of each page the code touched, and what the code
+    /// wrote.
+    program: ProgramPages,
     /// The program bytes the machine holds.
-    program_held: Spans,
+    program_held: Arc<Spans>,
     /// The thread's array of thread-local blocks.
     thread: Pieces,
-    /// The heap: each allocation, `None` once freed.
-    heap: Vec<Option<Pieces>>,
-    frames: HashMap<u32, Pieces>,
+    heap: Heap,
+    /// The stack of each function that runs, by its number, the newest last.
+    frames: Vec<(u32, Pieces)>,
+    /// The cells of each function that runs ([`Plan::cells`]), the newest last; `None` until the
+    /// function sets one.
+    cells: Vec<Option<Value>>,
     next_frame: u32,
-    depth: usize,
     /// The functions the code registered to run when the program ends (`atexit`).
     pub exit_functions: Vec<Value>,
     /// The engine's environment of named variables.
@@ -155,15 +150,15 @@ pub struct Machine<'s, H> {
 }
 
 /// What a running function holds.
-struct Run<'f> {
-    function: &'f Function,
+struct Run<'f, 's> {
+    plans: &'f Plans<'s>,
+    plan: &'f Plan<'s>,
+    /// The first of its cells.
+    cells: usize,
     /// The block it runs.
     block: u64,
     frame: u32,
     arguments: &'f Arguments,
-    temps: HashMap<TempKey, Value>,
-    variables: HashMap<(u64, VarKey), Value>,
-    results: HashMap<u64, Returned>,
 }
 
 impl<'s, H: Host> Machine<'s, H> {
@@ -174,51 +169,49 @@ impl<'s, H: Host> Machine<'s, H> {
     /// Returns [`MachineError::Instruction`] when the table names an instruction the machine
     /// does not run.
     pub fn new(script: &'s PlayerScript, host: H) -> Result<Self, MachineError> {
-        let instructions = script
-            .texts
-            .iter()
-            .map(|text| Instruction::of_mnemonic(text))
-            .collect();
-        let mut machine = Self {
-            script,
-            instructions,
-            host,
-            program: Pieces::default(),
-            program_held: Spans::default(),
-            program_taken: HashSet::new(),
-            thread: Pieces::default(),
-            heap: Vec::new(),
-            frames: HashMap::new(),
-            next_frame: 0,
-            depth: 0,
-            exit_functions: Vec::new(),
-            environment: Environment::default(),
-        };
+        let plans = Plans::new(script);
         for function in &script.functions {
             for node in &function.nodes {
                 if let Node::Op { mnemonic, .. } = node
-                    && machine
-                        .instructions
-                        .get(*mnemonic as usize)
-                        .copied()
-                        .flatten()
-                        .is_none()
+                    && plans.instruction(*mnemonic).is_none()
                 {
                     return Err(MachineError::Instruction(script.text(*mnemonic).to_owned()));
                 }
             }
         }
+        let mut machine = Self {
+            script,
+            plans: Arc::new(plans),
+            host,
+            program: ProgramPages::default(),
+            program_held: Arc::default(),
+            thread: Pieces::default(),
+            heap: Heap::default(),
+            frames: Vec::new(),
+            cells: Vec::new(),
+            next_frame: 0,
+            exit_functions: Vec::new(),
+            environment: Environment::default(),
+        };
+        let mut held = Spans::default();
         for data in &script.data {
             let start = data.address as i64;
             let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
-            machine.program_held.add(start, count);
+            held.add(start, count);
         }
+        machine.program_held = Arc::new(held);
         // The loader gives the program, the first module with thread-local data, index 0 of
         // the array (its `_tls_index` stays 0), and the thread a block made from the template.
         let block = machine.allocate();
-        machine
-            .pieces(block.region)?
-            .write_bytes(0, &script.thread_template)?;
+        for (at, bytes) in (0..)
+            .step_by(VECTOR as usize)
+            .zip(script.thread_template.chunks(VECTOR as usize))
+        {
+            let mut wide = [0u8; VECTOR as usize];
+            wide[..bytes.len()].copy_from_slice(bytes);
+            let value = Value::Bits(u128::from_le_bytes(wide));
+            machine.write(block.at(at), bytes.len() as u32, value)?;
+        }
         machine.thread.write(0, QWORD, Value::Address(block))?;
         Ok(machine)
     }
@@ -231,12 +224,17 @@ impl<'s, H: Host> Machine<'s, H> {
 
     /// New memory of the heap.
     pub fn allocate(&mut self) -> Address {
-        let number = u32::try_from(self.heap.len()).unwrap_or(u32::MAX);
-        self.heap.push(Some(Pieces::default()));
         Address {
-            region: Region::Heap(number),
+            region: Region::Heap(self.heap.allocate()),
             offset: 0,
         }
+    }
+
+    /// Shares the memory of this machine with the clones made from here on: a clone holds only
+    /// what it changes.
+    pub fn share(&mut self) {
+        self.heap.share();
+        self.program.share();
     }
 
     /// Frees the heap memory at `address` (its start).
@@ -248,12 +246,10 @@ impl<'s, H: Host> Machine<'s, H> {
         let Region::Heap(number) = address.region else {
             return Err(MachineError::Gone(address.region));
         };
-        match self.heap.get_mut(number as usize) {
-            Some(memory @ Some(_)) if address.offset == 0 => {
-                *memory = None;
-                Ok(())
-            }
-            _ => Err(MachineError::Gone(address.region)),
+        if address.offset == 0 && self.heap.free(number) {
+            Ok(())
+        } else {
+            Err(MachineError::Gone(address.region))
         }
     }
 
@@ -313,7 +309,11 @@ impl<'s, H: Host> Machine<'s, H> {
         count: u32,
     ) -> Result<(), MachineError> {
         let values = match source.region {
-            Region::Heap(_) | Region::Frame(_) | Region::Thread => {
+            Region::Heap(number) => self
+                .heap
+                .range(number, source.offset, count)
+                .ok_or(MachineError::Gone(source.region))??,
+            Region::Frame(_) | Region::Thread => {
                 self.pieces(source.region)?.range(source.offset, count)?
             }
             // Memory the machine reads through its owner (a text, the host, the program's held
@@ -361,14 +361,20 @@ impl<'s, H: Host> Machine<'s, H> {
                 }
                 Ok(Value::Bits(u128::from_le_bytes(wide) & mask(size)))
             }
-            Region::Program if !self.program_held.holds(address.offset, size) => {
-                Err(MachineError::NoProgramBytes(address.offset as u64))
-            }
             Region::Program => {
+                if !self.program_held.holds(address.offset, size) {
+                    return Err(MachineError::NoProgramBytes(address.offset as u64));
+                }
                 self.take_program(address.offset, size)?;
                 self.program.read(address.offset, size)
             }
-            _ => self.pieces(address.region)?.read(address.offset, size),
+            Region::Heap(number) => self
+                .heap
+                .read(number, address.offset, size)
+                .ok_or(MachineError::Gone(address.region))?,
+            Region::Frame(_) | Region::Thread => {
+                self.pieces(address.region)?.read(address.offset, size)
+            }
         }
     }
 
@@ -381,26 +387,28 @@ impl<'s, H: Host> Machine<'s, H> {
         match address.region {
             Region::Object(object) => H::write(self, object, address.offset, size, value),
             Region::Text(_) => Err(MachineError::ReadOnly(address)),
-            region => {
-                if region == Region::Program {
-                    self.take_program(address.offset, size)?;
-                    self.program_held.add(address.offset, size);
+            Region::Program => {
+                self.take_program(address.offset, size)?;
+                if !self.program_held.holds(address.offset, size) {
+                    Arc::make_mut(&mut self.program_held).add(address.offset, size);
                 }
-                self.pieces(region)?.write(address.offset, size, value)
+                self.program.write(address.offset, size, value)
+            }
+            Region::Heap(number) => self
+                .heap
+                .write(number, address.offset, size, value)
+                .ok_or(MachineError::Gone(address.region))?,
+            region @ (Region::Frame(_) | Region::Thread) => {
+                self.pieces_mut(region)?.write(address.offset, size, value)
             }
         }
     }
 
-    /// Takes the table's bytes of each piece of the program's data that `size` bytes from
+    /// Takes the table's bytes of each page of the program's data that `size` bytes from
     /// `offset` touch, before the code first reads or writes there.
     fn take_program(&mut self, offset: i64, size: u32) -> Result<(), MachineError> {
-        let piece = i64::from(PROGRAM_PIECE);
-        let first = offset.div_euclid(piece) * piece;
-        for start in (first..offset + i64::from(size)).step_by(PROGRAM_PIECE as usize) {
-            if !self.program_taken.insert(start) {
-                continue;
-            }
-            let end = start + piece;
+        for (start, end) in self.program.missing(offset, size) {
+            self.program.load(start, &[])?;
             let data = &self.script.data;
             let after = data.partition_point(|run| (run.address as i64) < end);
             for run in &data[..after] {
@@ -411,27 +419,40 @@ impl<'s, H: Host> Machine<'s, H> {
                 }
                 let (from, to) = (start.max(run_start), end.min(run_end));
                 let bytes = &run.bytes[(from - run_start) as usize..(to - run_start) as usize];
-                self.program.write_bytes(from, bytes)?;
+                self.program.load(from, bytes)?;
             }
         }
         Ok(())
     }
 
-    fn pieces(&mut self, region: Region) -> Result<&mut Pieces, MachineError> {
+    /// The memory of `region` to read.
+    fn pieces(&self, region: Region) -> Result<&Pieces, MachineError> {
         match region {
-            Region::Frame(frame) => self
+            Region::Frame(number) => self
                 .frames
-                .get_mut(&frame)
-                .ok_or(MachineError::Gone(region)),
-            Region::Heap(number) => self
-                .heap
-                .get_mut(number as usize)
-                .and_then(Option::as_mut)
-                .ok_or(MachineError::Gone(region)),
-            Region::Program => Ok(&mut self.program),
-            Region::Thread => Ok(&mut self.thread),
-            Region::Object(_) | Region::Text(_) => Err(MachineError::Gone(region)),
+                .iter()
+                .rev()
+                .find(|(frame, _)| *frame == number)
+                .map(|(_, pieces)| pieces),
+            Region::Thread => Some(&self.thread),
+            Region::Heap(_) | Region::Program | Region::Object(_) | Region::Text(_) => None,
         }
+        .ok_or(MachineError::Gone(region))
+    }
+
+    /// The memory of `region` to write.
+    fn pieces_mut(&mut self, region: Region) -> Result<&mut Pieces, MachineError> {
+        match region {
+            Region::Frame(number) => self
+                .frames
+                .iter_mut()
+                .rev()
+                .find(|(frame, _)| *frame == number)
+                .map(|(_, pieces)| pieces),
+            Region::Thread => Some(&mut self.thread),
+            Region::Heap(_) | Region::Program | Region::Object(_) | Region::Text(_) => None,
+        }
+        .ok_or(MachineError::Gone(region))
     }
 
     /// Calls `target` with `arguments`: a function of the table or of the library
@@ -447,7 +468,7 @@ impl<'s, H: Host> Machine<'s, H> {
         arguments: &Arguments,
     ) -> Result<Returned, MachineError> {
         match target {
-            Target::Code(Code::Function(address)) if self.script.function(address).is_some() => {
+            Target::Code(Code::Function(address)) if self.plans.of(address).is_some() => {
                 self.run(address, arguments)
             }
             Target::Code(Code::Function(address)) if let Some(library) = Library::at(address) => {
@@ -473,53 +494,82 @@ impl<'s, H: Host> Machine<'s, H> {
     ///
     /// Returns [`MachineError`] when the table has no such function, or anything it runs fails.
     pub fn run(&mut self, address: u64, arguments: &Arguments) -> Result<Returned, MachineError> {
-        let script = self.script;
-        let function = script
-            .function(address)
-            .ok_or(MachineError::NoFunction(address))?;
-        if self.depth >= MAX_DEPTH {
+        let plans = Arc::clone(&self.plans);
+        let plan = plans.of(address).ok_or(MachineError::NoFunction(address))?;
+        self.run_plan(&plans, plan, arguments)
+    }
+
+    fn run_plan(
+        &mut self,
+        plans: &Plans<'s>,
+        plan: &Plan<'s>,
+        arguments: &Arguments,
+    ) -> Result<Returned, MachineError> {
+        let address = plan.function.address;
+        if self.frames.len() >= MAX_DEPTH {
             return Err(MachineError::TooDeep(address));
         }
         let frame = self.next_frame;
         self.next_frame = self.next_frame.wrapping_add(1);
-
-        self.frames.insert(frame, Pieces::default());
-        self.depth += 1;
+        self.frames.push((frame, Pieces::default()));
+        let cells = self.cells.len();
+        self.cells.resize(cells + plan.cells, None);
         let mut run = Run {
-            function,
+            plans,
+            plan,
+            cells,
             block: address,
             frame,
             arguments,
-            temps: HashMap::new(),
-            variables: HashMap::new(),
-            results: HashMap::new(),
         };
         let returned = self.blocks(&mut run);
-        self.depth -= 1;
-        self.frames.remove(&frame);
+        self.cells.truncate(cells);
+        self.frames.pop();
         returned.map_err(|error| error.within(address, run.block))
     }
 
-    fn blocks(&mut self, run: &mut Run<'_>) -> Result<Returned, MachineError> {
-        let function = run.function;
-        let mut block = Self::block(function, function.address)?;
+    fn blocks(&mut self, run: &mut Run<'_, 's>) -> Result<Returned, MachineError> {
+        let plan = run.plan;
+        let place = |place: Place| match place {
+            Ok(number) => Ok(&plan.blocks[number]),
+            Err(start) => Err(MachineError::NoBlock(start)),
+        };
+        let mut block = place(plan.first)?;
+        let mut moved = Vec::new();
         loop {
-            // The path variables are set on the way out: the end reads the values from before.
-            let (moves, body) = match block.operations.split_last() {
-                Some((moves @ Operation::Assign(_), body)) => (Some(moves), body),
-                _ => (None, block.operations.as_slice()),
-            };
-            for operation in body {
-                self.operation(run, operation)?;
+            run.block = block.start;
+            for step in &block.steps {
+                match step {
+                    Step::Let { cell, value } => {
+                        let value = self.value(run, *value)?;
+                        if let Some(cell) = cell {
+                            self.cells[run.cells + *cell as usize] = Some(value);
+                        }
+                    }
+                    Step::Call {
+                        integer,
+                        float,
+                        inputs,
+                    } => {
+                        let returned = self.call_with(run, inputs, None)?;
+                        for (cell, value) in [(integer, returned.integer), (float, returned.float)]
+                        {
+                            if let Some(cell) = cell {
+                                self.cells[run.cells + *cell as usize] = Some(value);
+                            }
+                        }
+                    }
+                    Step::Memory(operation) => self.memory_operation(run, operation)?,
+                }
             }
-            let next = match &block.end {
-                End::Return { rax, xmm0 } => {
+            let next = match &block.exit {
+                Exit::Return { rax, xmm0 } => {
                     return Ok(Returned {
                         integer: self.passed(run, *rax)?,
                         float: self.passed(run, *xmm0)?,
                     });
                 }
-                End::Branch {
+                Exit::Branch {
                     condition,
                     flags,
                     taken,
@@ -531,61 +581,99 @@ impl<'s, H: Host> Machine<'s, H> {
                         *next
                     }
                 }
-                End::Goto(Some(next)) => *next,
-                End::Goto(None) => return Err(MachineError::PastEnd(block.start)),
-                End::Tail {
-                    callee,
-                    arguments,
-                    floats,
-                    stack,
-                    own_stack,
-                } => {
-                    let target = self.target(run, *callee)?;
-                    let mut arguments = self.arguments(run, arguments, floats, stack)?;
-                    if *own_stack {
-                        arguments
-                            .stack
-                            .extend(run.arguments.stack.iter().skip(stack.len()));
-                    }
-                    return self.call(target, &arguments);
+                Exit::Goto(Some(next)) => *next,
+                Exit::Goto(None) => return Err(MachineError::PastEnd(block.start)),
+                Exit::Tail { inputs, own_stack } => {
+                    let own = own_stack.then_some(&run.arguments.stack);
+                    return self.call_with(run, inputs, own);
                 }
             };
-            if let Some(moves) = moves {
-                self.operation(run, moves)?;
+            // A path variable that no path into this block set leaves the variable it would set
+            // as it is: the code reads a variable only on the paths that set it. A value the
+            // reader cannot give is passed on as such (see `passed`), and so is the rest of an
+            // address (see `unless_address_rest`): any use of it fails.
+            moved.clear();
+            for (cell, value) in &block.moves {
+                let value = if matches!(plan.function.nodes[*value as usize], Node::Var { .. }) {
+                    self.cell(run, *value)
+                } else {
+                    Some(
+                        self.unless_address_rest(run, *value, Self::passed)?
+                            .unwrap_or(Value::Unset),
+                    )
+                };
+                if let Some(value) = value {
+                    moved.push((run.cells + *cell as usize, value));
+                }
             }
-            block = Self::block(function, next)?;
-            run.block = block.start;
+            for (cell, value) in moved.drain(..) {
+                self.cells[cell] = Some(value);
+            }
+            block = place(next)?;
         }
     }
 
-    /// The block of `function` that starts at `start` (a block of a conditional jump out of the
-    /// function starts at its target, which may lie before the function).
-    fn block(function: &Function, start: u64) -> Result<&Block, MachineError> {
-        function
-            .blocks
-            .binary_search_by_key(&start, |block| block.start)
-            .map(|index| &function.blocks[index])
-            .map_err(|_| MachineError::NoBlock(start))
+    /// The value in the cell of `node`; `None` where nothing set it yet, or for a node with no
+    /// cell.
+    fn cell(&self, run: &Run<'_, 's>, node: NodeId) -> Option<Value> {
+        self.cells[run.cells + run.plan.cell(node)?]
     }
 
-    fn operation(&mut self, run: &mut Run<'_>, operation: &Operation) -> Result<(), MachineError> {
+    /// Calls what `inputs` names; `own_stack` is the caller's own stack arguments where the
+    /// callee gets those past its own.
+    fn call_with(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        inputs: &Inputs<'_>,
+        own_stack: Option<&Vec<Value>>,
+    ) -> Result<Returned, MachineError> {
+        let target = self.target(run, inputs.callee)?;
+        let plans = run.plans;
+        let plan = match target {
+            Target::Code(Code::Function(address)) => plans.of(address),
+            _ => None,
+        };
+        let read = plan.map_or(
+            ([true; REGISTER_ARGUMENTS], [true; REGISTER_ARGUMENTS]),
+            |plan| (plan.integers, plan.floats),
+        );
+        let mut registers = |nodes: &[NodeId; REGISTER_ARGUMENTS],
+                             read: [bool; REGISTER_ARGUMENTS]| {
+            let mut values = [Value::Unset; REGISTER_ARGUMENTS];
+            for ((value, node), _) in values
+                .iter_mut()
+                .zip(nodes)
+                .zip(read)
+                .filter(|(_, read)| *read)
+            {
+                *value = self.passed(run, *node)?;
+            }
+            Ok::<_, MachineError>(values)
+        };
+        let mut arguments = Arguments {
+            integers: registers(&inputs.integers, read.0)?,
+            floats: registers(&inputs.floats, read.1)?,
+            stack: Vec::new(),
+        };
+        for node in inputs.stack {
+            arguments.stack.push(self.passed(run, *node)?);
+        }
+        if let Some(own) = own_stack {
+            arguments.stack.extend(own.iter().skip(inputs.stack.len()));
+        }
+        match plan {
+            Some(plan) => self.run_plan(plans, plan, &arguments),
+            None => self.call(target, &arguments),
+        }
+    }
+
+    /// Runs a store, a copy or a fill.
+    fn memory_operation(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        operation: &Operation,
+    ) -> Result<(), MachineError> {
         match operation {
-            Operation::Let { key, value } => {
-                let value = self.value(run, *value)?;
-                run.temps.insert(*key, value);
-            }
-            Operation::Call {
-                at,
-                callee,
-                arguments,
-                floats,
-                stack,
-            } => {
-                let target = self.target(run, *callee)?;
-                let arguments = self.arguments(run, arguments, floats, stack)?;
-                let returned = self.call(target, &arguments)?;
-                run.results.insert(*at, returned);
-            }
             Operation::Store {
                 base,
                 offset,
@@ -640,38 +728,14 @@ impl<'s, H: Host> Machine<'s, H> {
                     self.write(target.at(element * i64::from(*size)), *size, value)?;
                 }
             }
-            Operation::Assign(pairs) => {
-                // A path variable that no path into this block set leaves the variable it would
-                // set as it is: the code reads a variable only on the paths that set it. A value
-                // the reader cannot give is passed on as such (see `passed`), and so is the rest
-                // of an address (see `address_rest`): any use of it fails.
-                let values = pairs
-                    .iter()
-                    .map(|(_, value)| match run.function.nodes[*value as usize] {
-                        Node::Var { block, key } if !run.variables.contains_key(&(block, key)) => {
-                            Ok(None)
-                        }
-                        _ => Ok(Some(
-                            self.unless_address_rest(run, *value, Self::passed)?
-                                .unwrap_or(Value::Unset),
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                for ((variable, _), value) in pairs.iter().zip(values) {
-                    let Node::Var { block, key } = run.function.nodes[*variable as usize] else {
-                        return Err(MachineError::NotVariable(*variable));
-                    };
-                    if let Some(value) = value {
-                        run.variables.insert((block, key), value);
-                    }
-                }
-            }
+            // A plan has these as steps of their own.
+            Operation::Let { .. } | Operation::Call { .. } | Operation::Assign(_) => {}
         }
         Ok(())
     }
 
-    fn target(&mut self, run: &mut Run<'_>, callee: NodeId) -> Result<Target, MachineError> {
-        match &run.function.nodes[callee as usize] {
+    fn target(&mut self, run: &mut Run<'_, 's>, callee: NodeId) -> Result<Target, MachineError> {
+        match &run.plan.function.nodes[callee as usize] {
             Node::Slot { table, offset } => Ok(Target::Slot {
                 table: self.value(run, *table)?.memory()?,
                 slot: *offset,
@@ -680,45 +744,23 @@ impl<'s, H: Host> Machine<'s, H> {
         }
     }
 
-    fn arguments(
-        &mut self,
-        run: &mut Run<'_>,
-        integers: &[NodeId; REGISTER_ARGUMENTS],
-        floats: &[NodeId; REGISTER_ARGUMENTS],
-        stack: &[NodeId],
-    ) -> Result<Arguments, MachineError> {
-        let mut values = |nodes: &[NodeId]| -> Result<Vec<Value>, MachineError> {
-            nodes.iter().map(|node| self.passed(run, *node)).collect()
-        };
-        let as_array = |values: Vec<Value>| -> [Value; REGISTER_ARGUMENTS] {
-            std::array::from_fn(|number| values.get(number).copied().unwrap_or(Value::Bits(0)))
-        };
-        Ok(Arguments {
-            integers: as_array(values(integers)?),
-            floats: as_array(values(floats)?),
-            stack: values(stack)?,
-        })
-    }
-
     /// A value passed to a callee or back to the caller. A register the function never set,
     /// also through a path variable no path into the block set, is passed as such: the table's
     /// reader checked that no function of the table uses it where it matters. So is a stack
     /// slot's piece no path into the block set: `FUN_1424896b0` writes the byte of a stack
     /// argument at `rsp+0x20` on one path only (`0x142489e27`) and carries the slot on to its
     /// end (`0x142489f19`), which reads it no more.
-    fn passed(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Value, MachineError> {
-        let function = run.function;
+    fn passed(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
+        let function = run.plan.function;
         match &function.nodes[node as usize] {
             Node::Unread(_) => Ok(Value::Unset),
-            Node::Var { block, key } if !run.variables.contains_key(&(*block, *key)) => {
-                Ok(Value::Unset)
-            }
+            Node::Var { .. } => Ok(self.cell(run, node).unwrap_or(Value::Unset)),
             Node::Join(pieces) => self.join(run, pieces, Self::passed),
             _ => self.value(run, node),
         }
     }
 
-    fn flags(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Flags, MachineError> {
+    fn flags(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Flags, MachineError> {
         match self.value(run, node)? {
             Value::Flags(flags) => Ok(flags),
             other => Err(MachineError::NotFlags(other)),
@@ -728,7 +770,7 @@ impl<'s, H: Host> Machine<'s, H> {
     /// base + offset + index * scale.
     fn place(
         &mut self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, 's>,
         base: NodeId,
         offset: i64,
         index: Option<NodeId>,
@@ -766,9 +808,9 @@ impl<'s, H: Host> Machine<'s, H> {
     /// The value `pieces` make, each piece's value as `value_of` gives it.
     fn join(
         &mut self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, 's>,
         pieces: &[Piece],
-        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
     ) -> Result<Value, MachineError> {
         if let [only] = pieces
             && only.offset == 0
@@ -786,9 +828,9 @@ impl<'s, H: Host> Machine<'s, H> {
 
     fn joined(
         &mut self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, 's>,
         pieces: &[Piece],
-        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
     ) -> Result<Pieces, MachineError> {
         let mut joined = Pieces::default();
         for piece in pieces {
@@ -809,15 +851,15 @@ impl<'s, H: Host> Machine<'s, H> {
     /// and passes the slot's eight bytes as a stack argument whose callee reads four).
     fn unless_address_rest(
         &mut self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, 's>,
         node: NodeId,
-        value_of: fn(&mut Self, &mut Run<'_>, NodeId) -> Result<Value, MachineError>,
+        value_of: fn(&mut Self, &mut Run<'_, 's>, NodeId) -> Result<Value, MachineError>,
     ) -> Result<Option<Value>, MachineError> {
         if let Node::Part {
             value,
             offset,
             size,
-        } = run.function.nodes[node as usize]
+        } = run.plan.function.nodes[node as usize]
         {
             // A part of a part: the rest of a rest is one too (`FUN_1423ed7d0` stores a byte over
             // a pointer at `rsp+0x20` and reads the four bytes at `rsp+0x24` on a later path).
@@ -833,8 +875,17 @@ impl<'s, H: Host> Machine<'s, H> {
         value_of(self, run, node).map(Some)
     }
 
-    fn value(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Value, MachineError> {
-        let function = run.function;
+    #[inline]
+    fn value(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
+        if let Some(value) = self.cell(run, node) {
+            return Ok(value);
+        }
+        self.worked_out(run, node)
+    }
+
+    /// The value of a node that no cell holds.
+    fn worked_out(&mut self, run: &mut Run<'_, 's>, node: NodeId) -> Result<Value, MachineError> {
+        let function = run.plan.function;
         Ok(match &function.nodes[node as usize] {
             Node::Arg(number) => *run
                 .arguments
@@ -862,19 +913,8 @@ impl<'s, H: Host> Machine<'s, H> {
                 region: Region::Program,
                 offset: *address as i64,
             }),
-            Node::Temp(key) => *run.temps.get(key).ok_or(MachineError::NoTemp(key.at))?,
-            Node::Result(at) => {
-                run.results
-                    .get(at)
-                    .ok_or(MachineError::NoResult(*at))?
-                    .integer
-            }
-            Node::FloatResult(at) => {
-                run.results
-                    .get(at)
-                    .ok_or(MachineError::NoResult(*at))?
-                    .float
-            }
+            Node::Temp(key) => return Err(MachineError::NoTemp(key.at)),
+            Node::Result(at) | Node::FloatResult(at) => return Err(MachineError::NoResult(*at)),
             Node::Pointer {
                 base,
                 offset,
@@ -902,10 +942,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 Value::merged(old, self.value(run, *new)?, *size)?
             }
             Node::Unset => Value::Bits(0),
-            Node::Var { block, key } => *run
-                .variables
-                .get(&(*block, *key))
-                .ok_or(MachineError::NoVariable(*block))?,
+            Node::Var { block, .. } => return Err(MachineError::NoVariable(*block)),
             Node::ThreadArray => Value::Address(Address {
                 region: Region::Thread,
                 offset: 0,
@@ -943,14 +980,9 @@ impl<'s, H: Host> Machine<'s, H> {
                 size,
                 inputs,
             } => {
-                let instruction = self
-                    .instructions
-                    .get(*mnemonic as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        MachineError::Instruction(self.script.text(*mnemonic).to_owned())
-                    })?;
+                let instruction = run.plans.instruction(*mnemonic).ok_or_else(|| {
+                    MachineError::Instruction(self.script.text(*mnemonic).to_owned())
+                })?;
                 let mut values = [None; 3];
                 for (slot, input) in values.iter_mut().zip(inputs) {
                     if let Some(input) = input {

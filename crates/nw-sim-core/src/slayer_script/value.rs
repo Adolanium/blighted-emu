@@ -79,8 +79,8 @@ pub struct Flags {
     pub overflow: bool,
     /// An even count of set bits in the result's low byte (or an unordered float compare).
     pub parity: bool,
-    /// The flags of a compare of two values that have no order (addresses of two regions, or
-    /// code): only equal and not equal hold or fail.
+    /// The flags of a compare of two values that have no order (code, or an address and a
+    /// number): only equal and not equal hold or fail.
     pub equality_only: bool,
 }
 
@@ -689,8 +689,19 @@ fn compare(first: Value, second: Value, size: u32) -> Result<Flags, MachineError
         (Value::Address(first), Value::Address(second)) if first.region == second.region => {
             (first.offset as u64 as u128, second.offset as u64 as u128)
         }
-        // Addresses of two regions are never equal; they and code have no order.
-        (Value::Address(_), Value::Address(_)) | (Value::Code(_), Value::Code(_)) => {
+        // Two regions share no address, so one lies whole below the other: here in the order of
+        // [`Region`]. The program's strings ask it when they take new text (`FUN_1402b0720`'s
+        // callers: does the text lie in the string's own memory?). An address of a program is
+        // positive, so its signed order is the same.
+        (Value::Address(first), Value::Address(second)) => {
+            return Ok(Flags {
+                carry: first < second,
+                sign: first < second,
+                ..Flags::default()
+            });
+        }
+        // Code has no order.
+        (Value::Code(_), Value::Code(_)) => {
             return Ok(Flags {
                 zero: first == second,
                 equality_only: true,
@@ -2486,7 +2497,12 @@ mod tests {
         });
         let apart = flags_of(FlagKind::Cmp, pointer, elsewhere, 8).unwrap();
         assert!(apart.holds(Condition::Ne).unwrap());
-        assert!(apart.holds(Condition::B).is_err());
+        // Two regions have an order: one of the two addresses is below the other.
+        let back = flags_of(FlagKind::Cmp, elsewhere, pointer, 8).unwrap();
+        assert_ne!(
+            apart.holds(Condition::B).unwrap(),
+            back.holds(Condition::B).unwrap()
+        );
         // The result of a sum on a pointer: not 0, and not negative.
         let result = Flags::of_value(pointer, 8).unwrap();
         assert!(result.holds(Condition::Ne).unwrap() && result.holds(Condition::Ns).unwrap());
