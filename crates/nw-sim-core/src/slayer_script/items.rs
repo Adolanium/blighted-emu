@@ -10,8 +10,8 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Machine, Returned, Target};
-use super::player::{PlayerHost, slot_argument};
-use super::value::{Code, DWORD, QWORD, Value};
+use super::player::{PlayerHost, STACK_HOLD, slot_argument};
+use super::value::{Address, Code, DWORD, QWORD, Value};
 
 /// `FUN_142542600`: (out, hold); the hold's item as a `Weapon`
 /// (`{6936C818-0292-A815-1863-8AD0E5421E4B}`, `FUN_14254d0a0`) and its holder, or no item. The
@@ -49,6 +49,15 @@ const FIRST_GATHERING_TOOL: u64 = 0x1_467e_9870;
 /// The slot number of no slot.
 const NO_SLOT: u32 = 0x33;
 
+/// The paperdoll interface's entry `0x28` (`FUN_14682f9d0`): (interface, slot); the item stack
+/// of the slot: its hold is at `+0x8`, its count at `+0x1c`. The ctx's entry `0xe50`
+/// (`FUN_14489c650`) asks it for the gathering tool.
+const SLOT_STACK: u64 = 0x1_4682_f9d0;
+
+/// The weapon's entry `0x358` (`FUN_14368db50`): the `AmmoType` of its row, 64 bits. The ctx's
+/// entry `0xbc0` (`FUN_14489de20`) asks whether the active weapon is thrown.
+pub(super) const AMMO_TYPE: (i64, u64) = (0x358, 0x1_4368_db50);
+
 /// The weapon's entries `0x98` (`FUN_1436920d0`) and `0xa0` (`FUN_143692c40`): the addresses of
 /// the tag lists of its row (`MannequinTag` and `OffHandMannequinTag`). The first is the
 /// program's list `0x149f30c38`, which nothing fills, for an item the player may not have in
@@ -76,6 +85,38 @@ pub struct ItemUse {
     pub loot_limit: bool,
 }
 
+/// What a weapon shoots (the client enum `AmmoType`, registered by `FUN_14363d1a0`; the slot of
+/// the first two is in `FUN_145c33570`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AmmoType {
+    /// Nothing.
+    #[default]
+    None = 0,
+    /// Cartridges (`Shot`).
+    Shot = 1,
+    /// Arrows (`Arrow`).
+    Arrow = 2,
+    /// Itself (`Thrown`).
+    Thrown = 3,
+}
+
+impl AmmoType {
+    /// The type of the client's name `name`, in any case; `None` for a name the enum does not
+    /// have.
+    #[must_use]
+    pub fn of(name: &str) -> Option<Self> {
+        [
+            ("None", Self::None),
+            ("Shot", Self::Shot),
+            ("Arrow", Self::Arrow),
+            ("Thrown", Self::Thrown),
+        ]
+        .into_iter()
+        .find_map(|(own, ammo)| own.eq_ignore_ascii_case(name).then_some(ammo))
+    }
+}
+
 /// What the script asks of a worn item, past its classes. The default is an empty slot's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemFacts {
@@ -91,6 +132,8 @@ pub struct ItemFacts {
     pub off_hand_tags: Vec<String>,
     /// The name CRCs of the gathering types of a tool that is not broken.
     pub gathers: Vec<u32>,
+    /// What it shoots.
+    pub ammo: AmmoType,
 }
 
 /// The answer to a call of a function above; `None` for any other call.
@@ -116,6 +159,17 @@ pub(super) fn answer(
             return Some(tag_list(machine, arguments, function == OFF_HAND_TAGS.1));
         }
         FIRST_GATHERING_TOOL => return Some(first_gathering_tool(machine, arguments)),
+        SLOT_STACK => {
+            let hold = slot_argument(arguments).map(|slot| machine.host.hold_of(slot));
+            return Some(hold.map(|hold| Returned::integer(Value::Address(hold.at(-STACK_HOLD)))));
+        }
+        _ if function == AMMO_TYPE.1 => {
+            let ammo = arguments.integers[0]
+                .address()
+                .and_then(|item| machine.host.facts_of(item))
+                .map(|facts| Returned::integer(Value::Bits(facts.ammo as u128)));
+            return Some(ammo);
+        }
         USABLE => |usable| usable.now,
         USABLE_IN_COMBAT => |usable| usable.combat,
         USABLE_FOR_MOUNT => |usable| usable.mount,
@@ -175,19 +229,29 @@ fn tag_list(
     let mut at = host.object();
     host.fill(list, QWORD, Value::Address(at))?;
     for tag in &tags {
-        let text = host.text(tag)?;
-        host.fill(at, QWORD, text)?;
-        for (field, number) in [
-            (TAG_LENGTH, tag.len()),
-            (TAG_CAPACITY, tag.len().max(OUTSIDE_CAPACITY)),
-        ] {
-            host.fill(at.at(field), QWORD, Value::Bits(number as u128))?;
-        }
+        fill_string(host, at, tag)?;
         at = at.at(TAG_BYTES);
     }
     host.fill(list.at(LIST_END), QWORD, Value::Address(at))?;
     host.tag_lists.insert(tags, list);
     Ok(Returned::integer(Value::Address(list)))
+}
+
+/// Fills the client string at `at` with `text`.
+pub(super) fn fill_string(
+    host: &mut PlayerHost,
+    at: Address,
+    text: &str,
+) -> Result<(), MachineError> {
+    let characters = host.text(text)?;
+    host.fill(at, QWORD, characters)?;
+    for (field, number) in [
+        (TAG_LENGTH, text.len()),
+        (TAG_CAPACITY, text.len().max(OUTSIDE_CAPACITY)),
+    ] {
+        host.fill(at.at(field), QWORD, Value::Bits(number as u128))?;
+    }
+    Ok(())
 }
 
 /// Runs [`FIRST_GATHERING_TOOL`].

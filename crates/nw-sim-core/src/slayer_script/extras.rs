@@ -10,8 +10,8 @@ use super::MachineError;
 use super::components::{self, CACHE_MOUNT, MOUNT_INTERFACE, flag};
 use super::facets::{CACHE_HOUSING, EMOTE_PLAYS, EMOTES_BLOCKED, FACET, OWN_LOOK, STEALTH_LOOK};
 use super::machine::{Arguments, Machine, Returned, Target};
-use super::player::PlayerHost;
-use super::steps::{StepAction, StepEvent};
+use super::player::{FACETED_FACET, NO_ENTITY, PlayerHost, make_component_alone};
+use super::steps::{StepAction, StepEvent, low_dword};
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 
 /// `FUN_14304e590`: (`EmoteControllerComponent`, on): bars the emotes and ends the one that
@@ -75,6 +75,54 @@ pub(super) const ITEM_SOUND_SWITCHES: u64 = 0x1_4489_2160;
 pub(super) const AIM_MARK_SHOWN: u64 = 0x1_448a_7940;
 pub(super) const LOCAL_PLAYER_FLAG: u64 = 0x1_4489_1f20;
 pub(super) const EFFECT_PREDICTION: u64 = 0x1_4488_c620;
+
+/// The ctx's entries that end in the client's own screen: the word to the
+/// `IJavelinCameraManager` (`0xab0`, `0x6f8`: `FUN_141026110`), two flags of the
+/// `InteractorComponent`'s client facet (`0x690`, `FUN_1448a8d50`; that the component is this one
+/// is Inferred), a flag and a length of the ALC's client facet, whose own frame casts a ray
+/// with them (`0xfd8`, `FUN_14488c220`; `FUN_144870400`), the reload mark and the target at the
+/// aim mark (`0x8e0`, `FUN_1448ab630`: `Hud.LocalPlayer.ReticleReloadState`; `0x12b8`,
+/// `FUN_1448a7a80`: `Hud.LocalPlayer.HasReticleTarget`) and a particle effect (`0x17c0`,
+/// `FUN_1448a99e0`: `SequenceEventParticleEffect`), and the rate at which the client takes in the
+/// server's corrections of its own place (the ALC's slot `0x1b0`: `+0x1c14`, read by
+/// `FUN_144870090`, "ApplyCorrectionSlowDownEnd", alone). The server does nothing for them.
+pub(super) const CLIENT_SCREEN: [u64; 8] = [
+    0x1_4484_9970,
+    0x1_4488_c640,
+    0x1_4489_1360,
+    0x1_448a_8d50,
+    0x1_4488_c220,
+    0x1_448a_b630,
+    0x1_448a_7a80,
+    0x1_448a_99e0,
+];
+/// `FUN_1414259e0`: (out); a new entity id. The script makes one for each particle effect it
+/// starts; the server makes no such entity, so it gives the id of none.
+pub(super) const NEW_ENTITY_ID: u64 = 0x1_4142_59e0;
+
+/// The cache field of the `HomingComponent`, whose client facet the ctx's entry `0xb30`
+/// (`FUN_1448957c0`) tells to forget its target. The server has no client facet, and its homing
+/// looks for a target at each start ([`StepAction::Homing`]).
+const CACHE_HOMING: i64 = 0x120;
+
+/// The ctx's entry `0x8c8` (`FUN_144890f60`): (ctx, slot, count); takes the count from the item
+/// in the paperdoll slot (the paperdoll's entry `0x260`, `FUN_1467acae0`).
+pub(super) const TAKE_ITEM: u64 = 0x1_4489_0f60;
+/// The ctx's entry `0x8d8` (`FUN_1448a7660`): (ctx, count, full); the ammo loaded in the active
+/// weapon is the count, or with the last argument the weapon state's byte `+0x30` (the
+/// paperdoll interface's entry `0x340`: the most it holds, Inferred from the script, which asks
+/// for it when the loaded ammo is 0). It is never more than the ammo the player carries
+/// (`FUN_146929ec0`).
+pub(super) const LOAD_AMMO: u64 = 0x1_448a_7660;
+const LOAD_FULL: usize = 2;
+/// The ctx's entry `0xf18` (`0x144891760`): (ctx, on); stops the mana's return, or lets it go on:
+/// one more or one less in the `ManaComponent`'s count of stops (`+0x1cc`, its entry `0x128`
+/// `0x14692bf50`; the return `FUN_14676cbb0` runs while the count is under 1).
+pub(super) const MANA_STOPS: u64 = 0x1_4489_1760;
+/// The ctx's entry `0xf98` (`0x144890ba0`): (ctx, ability); the hit count of the ability, if its
+/// row counts hits, starts again from none (the `AbilityComponent`'s entry `0x128`,
+/// `0x1467a3fe0`, and `FUN_146979360`).
+pub(super) const HITS_FORGOTTEN: u64 = 0x1_4489_0ba0;
 
 /// The ctx's entry `0xa78` (`0x144891720`): (ctx, on); bars the player's interactions, or lets
 /// them go on: the `InteractorComponent`'s entry `0x108` (`FUN_144917c90`) sets
@@ -150,6 +198,12 @@ pub(super) fn make(
     }
     let mount = component(CACHE_MOUNT)?.at(MOUNT_INTERFACE);
     host.fill(ctx.at(CTX_MOUNT), QWORD, Value::Address(mount))?;
+    host.fill(
+        component(CACHE_HOMING)?.at(FACETED_FACET),
+        QWORD,
+        Value::Bits(0),
+    )?;
+    make_component_alone(host, component(components::CACHE_GATHERING)?)?;
     let status_effects = component(CACHE_STATUS_EFFECTS)?;
     components::make_table(
         host,
@@ -187,6 +241,13 @@ pub(super) fn answer(
         | AIM_MARK_AMMO
         | LOCAL_PLAYER_FLAG
         | EFFECT_PREDICTION => Ok(Returned::integer(Value::Bits(0))),
+        _ if CLIENT_SCREEN.contains(&function) => Ok(Returned::integer(Value::Bits(0))),
+        NEW_ENTITY_ID => new_entity_id(machine, arguments),
+        TAKE_ITEM => take_item(machine, arguments),
+        LOAD_AMMO => load_ammo(machine, arguments),
+        MANA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::ManaRegen(!on))),
+        HITS_FORGOTTEN => named(machine, arguments.integers[ASKED])
+            .map(|ability| tell(machine, StepAction::HitsForgotten(ability))),
         EMOTE_BARRED => bar_emotes(machine, arguments),
         SET_STEALTH => set_stealth(machine, arguments),
         INTERACTION_BARRED => bar_interaction(machine, arguments),
@@ -212,7 +273,56 @@ pub(super) fn answer(
 
 /// Whether the argument after the object is on.
 fn asked_on(arguments: &Arguments) -> Result<bool, MachineError> {
-    Ok(arguments.integers[ASKED].bits()? & u128::from(u8::MAX) != 0)
+    truth_of(arguments.integers[ASKED])
+}
+
+/// Whether a flag argument is on.
+pub(super) fn truth_of(argument: Value) -> Result<bool, MachineError> {
+    Ok(argument.bits()? & u128::from(u8::MAX) != 0)
+}
+
+/// The CRC in the name object `argument` points to.
+pub(super) fn named(
+    machine: &mut Machine<'_, PlayerHost>,
+    argument: Value,
+) -> Result<u32, MachineError> {
+    low_dword(machine.read(argument.memory()?.at(NAME_CRC_AT), DWORD)?)
+}
+
+/// Runs [`NEW_ENTITY_ID`].
+fn new_entity_id(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let out = arguments.integers[0];
+    machine.write(out.memory()?, QWORD, Value::Bits(NO_ENTITY))?;
+    Ok(Returned::integer(out))
+}
+
+/// Runs [`TAKE_ITEM`].
+fn take_item(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [_, slot, count, _] = arguments.integers;
+    let action = StepAction::TakeItem {
+        slot: low_dword(slot)?,
+        count: low_dword(count)?,
+    };
+    Ok(tell(machine, action))
+}
+
+/// Runs [`LOAD_AMMO`].
+fn load_ammo(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let count = if truth_of(arguments.integers[LOAD_FULL])? {
+        None
+    } else {
+        Some(low_dword(arguments.integers[ASKED])? as u8)
+    };
+    Ok(tell(machine, StepAction::LoadAmmo(count)))
 }
 
 /// Runs [`INTERACTION_BARRED`].
@@ -251,9 +361,7 @@ fn pay_stamina(
     arguments: &Arguments,
 ) -> Result<Returned, MachineError> {
     let [_, cost, share, _] = arguments.integers;
-    let cost = machine
-        .read(cost.memory()?.at(NAME_CRC_AT), DWORD)?
-        .bits()? as u32;
+    let cost = named(machine, cost)?;
     let stacked = |number: usize| {
         arguments
             .stack

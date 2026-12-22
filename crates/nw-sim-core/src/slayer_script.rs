@@ -22,8 +22,10 @@ mod machine;
 mod memory;
 pub mod motion;
 pub mod mounts;
+mod plan;
 mod player;
 pub mod runner;
+pub mod spells;
 mod step_classes;
 pub mod steps;
 mod template;
@@ -110,9 +112,6 @@ pub enum MachineError {
     /// A path variable no path set.
     #[error("a path variable of block {0:#x} is not set")]
     NoVariable(u64),
-    /// An assign to a node that is no path variable.
-    #[error("node {0} is no path variable")]
-    NotVariable(u32),
     /// A table slot used as a value.
     #[error("table slot node {0} used as a value")]
     SlotAsValue(u32),

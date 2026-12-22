@@ -90,6 +90,8 @@ const ENTRIES: &[(u64, Class, Part)] = &[
     // CAGEAttachment.
     (0x1_4460_c440, Class::ClientOnly, Part::Start),
     (0x1_4461_1820, Class::ClientOnly, Part::End),
+    // Its destructor, which leaves the buses of the attachment.
+    (0x1_4460_16c0, Class::ClientOnly, Part::End),
     // CastSpellTargetArc: draws the arc of a throw.
     (0x1_4460_e920, Class::ClientOnly, Part::Start),
     (0x1_4461_3550, Class::ClientOnly, Part::Update),
@@ -99,7 +101,8 @@ const ENTRIES: &[(u64, Class, Part)] = &[
     // CharacterEvent: an event of the character's effects.
     (0x1_4460_f0c0, Class::ClientOnly, Part::Start),
     (0x1_4461_1ae0, Class::ClientOnly, Part::End),
-    // HandToWeaponIK.
+    // HandToWeaponIK: its set up (the class's entry before the start) and its update.
+    (0x1_4461_2920, Class::ClientOnly, Part::Start),
     (0x1_4461_44a0, Class::ClientOnly, Part::Update),
     // HideAttachment.
     (0x1_4460_f330, Class::ClientOnly, Part::Start),
@@ -443,7 +446,29 @@ pub enum StepAction {
     },
     /// The weapon in the slot alias loses durability for the use, hit or not.
     WeaponUsed(u32),
-    /// A spell is cast.
+    /// The aim of the spell (its id CRC) starts: the server casts its ray and gives the answer
+    /// with [`super::spells::set_spell_place`].
+    AimSpell(u32),
+    /// The aim ends.
+    AimEnds,
+    /// The script asks for the place of the spell (its id CRC) to cast it: the server answers as
+    /// for the aim.
+    PlaceSpell(u32),
+    /// Mana comes back (true) or not.
+    ManaRegen(bool),
+    /// The hits counted for the ability (its id CRC) count from none again.
+    HitsForgotten(u32),
+    /// The count of the item in the paperdoll slot is taken.
+    TakeItem {
+        /// The slot.
+        slot: u32,
+        /// How many.
+        count: u32,
+    },
+    /// The ammo loaded in the active weapon is this, `None` for all it holds; never more than
+    /// the player carries.
+    LoadAmmo(Option<u8>),
+    /// A spell is cast. A cast with no step ([`StepEvent::step`]) pays its whole cost at once.
     Cast {
         /// The spell's id CRC.
         spell: u32,

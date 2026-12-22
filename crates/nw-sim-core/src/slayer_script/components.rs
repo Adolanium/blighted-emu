@@ -125,6 +125,9 @@ const CACHE_MANA: i64 = 0xe8;
 const MANA_INTERFACE: i64 = 0x140;
 /// Slot `0x18` of the interface: the mana, a float (component `+0xb0`).
 const MANA_NOW: (i64, u64) = (0x18, 0x1_467f_5690);
+/// Slot `0x20` of the interface: the most mana, a float (component `+0xb4` times `+0x1d4`, times
+/// the stat of the entity; ctx `0xfe0` `FUN_144899210` divides by it for the mana's share).
+const MANA_MOST: (i64, u64) = (0x20, 0x1_467f_56a0);
 /// Slot `0x108` of the component's own table `0x1485431a8`: (component, cost id, item tag,
 /// float out); the cost row of the id (`FUN_146802700`, table `ManaCosts_Player`), and whether
 /// there is one. It does not read the item tag.
@@ -162,10 +165,6 @@ const CHARGE_MOST: (i64, u64) = (0x20, 0x1_467f_5560);
 
 /// The cache field of the `MagicComponent` (ctor `FUN_146707920`, own table `0x148541ec8`).
 const CACHE_MAGIC: i64 = 0xf0;
-/// Slot `0x128` of its table: the raycast state of the spell's place, a [`SpellPlace`] (ctx
-/// `0x10e0` `FUN_14488b9f0`; the same call as `ActionConditionSpellSpawnLocationState`
-/// `FUN_142c8aee0`).
-const MAGIC_SPELL_PLACE: (i64, u64) = (0x128, 0x1_4683_0290);
 
 /// The cache field of the `MountComponent` (ctor `FUN_1438d6570`), and its interface at
 /// `+0x118` (table `0x148239668`).
@@ -197,8 +196,13 @@ const PLAYER_TRANSMOG: i64 = 0x280;
 /// The cache field of the `GatheringComponent` (ctor `FUN_1448f85a0`), and its byte that says
 /// the item is valid for the gathering (ctx `0x1238` `FUN_144898ca0`,
 /// `ActionConditionIsItemValidForGathering`).
-const CACHE_GATHERING: i64 = 0x88;
+pub(super) const CACHE_GATHERING: i64 = 0x88;
 const GATHERING_ITEM_VALID: i64 = 0x98;
+/// Its name of the gathering type of the thing it gathers, a string (ctx `0x16c0`
+/// `FUN_144893a40` gives the name's CRC, 0 for none), and the type's CRC where it has no
+/// gatherable (`FUN_1448ff1d0`; ctx `0xe50` `FUN_14489c650` looks the tool up by it).
+const GATHERING_TYPE_NAME: i64 = 0x190;
+const GATHERING_TYPE: i64 = 0xd4;
 
 /// The ALC interface's entry `0x58` (`FUN_14483d550`): the actor state the server sent, which
 /// the ALC's client facet holds at `+0x430`, of the class of its own actor state at `+0xae0`
@@ -345,7 +349,7 @@ pub struct PlayerState {
     /// The stamina.
     pub stamina: Gauge,
     /// The mana.
-    pub mana: f32,
+    pub mana: Gauge,
     /// What its effects multiply a mana cost by.
     pub mana_cost_scale: f32,
     /// The grit.
@@ -354,8 +358,6 @@ pub struct PlayerState {
     pub grit_active: bool,
     /// The heart rune charge.
     pub charge: Gauge,
-    /// The place of the newest ability's spell.
-    pub spell_place: SpellPlace,
     /// It rides a mount.
     pub riding: bool,
     /// The mount it rides or summons.
@@ -390,12 +392,11 @@ impl Default for PlayerState {
         Self {
             vitals: PlayerVitals::default(),
             stamina: Gauge::default(),
-            mana: 0.0,
+            mana: Gauge::default(),
             mana_cost_scale: 1.0,
             grit: Gauge::default(),
             grit_active: false,
             charge: Gauge::default(),
-            spell_place: SpellPlace::None,
             riding: false,
             mount: None,
             points: [None; TRAVERSAL_KINDS],
@@ -446,6 +447,8 @@ pub struct PlayerCooldowns {
     pub started: Vec<AbilityEnd>,
     /// The abilities that have a free use left, which pays a cooldown.
     pub free_uses: Vec<u32>,
+    /// How many free uses of each ability are taken, by its CRC.
+    pub free_uses_taken: BTreeMap<u32, u32>,
     /// The end of each consumable's cooldown, µs of the body's clock, by the consumable's CRC.
     pub consumables: BTreeMap<u32, u64>,
 }
@@ -524,6 +527,8 @@ impl ComponentTables {
 pub struct Components {
     /// The state ([`set_state`]).
     pub(super) state: PlayerState,
+    /// The raycast state of the newest spell ([`super::spells`]).
+    pub(super) spell_place: SpellPlace,
     /// The rows of its mount.
     pub(super) mount_rows: MountRows,
     /// The cooldowns ([`set_cooldowns`]).
@@ -571,10 +576,10 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
         &[STAMINA_NOW, STAMINA_MOST],
     ),
     (CACHE_MANA, 0, &[MANA_COST]),
-    (CACHE_MANA, MANA_INTERFACE, &[MANA_NOW]),
+    (CACHE_MANA, MANA_INTERFACE, &[MANA_NOW, MANA_MOST]),
     (CACHE_GRIT, 0, &[GRIT_NOW, GRIT_MOST]),
     (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
-    (CACHE_MAGIC, 0, &[MAGIC_SPELL_PLACE]),
+    (CACHE_MAGIC, 0, super::spells::METHODS),
     (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
     (
         CACHE_PLAYER,
@@ -638,6 +643,7 @@ pub(super) fn make(
     // reads it back): free at the start (Inferred).
     write_flag(host, component(CACHE_INTERACTOR)?.at(INTERACTOR_FREE), true)?;
     set_hit(host, &objects, None)?;
+    set_gathering_type(host, &objects, "")?;
     set_state(host, &objects, PlayerState::default())?;
     Ok(objects)
 }
@@ -663,6 +669,12 @@ pub fn set_tables(host: &mut PlayerHost, tables: Arc<ComponentTables>) {
 /// Sets the cooldowns the script reads.
 pub fn set_cooldowns(host: &mut PlayerHost, cooldowns: PlayerCooldowns) {
     host.components.cooldowns = cooldowns;
+}
+
+/// How many free uses of the ability `ability` are taken.
+pub(super) fn free_uses_taken(host: &PlayerHost, ability: u32) -> u32 {
+    let taken = &host.components.cooldowns.free_uses_taken;
+    taken.get(&ability).copied().unwrap_or_default()
 }
 
 /// Whether the ability `ability` has a free use left.
@@ -744,6 +756,21 @@ pub fn set_state(
     facets::set(host, objects.facets)
 }
 
+/// Sets the gathering type (`GatheringTypes`) of the thing the player gathers, `""` for none.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the component cannot be written.
+pub fn set_gathering_type(
+    host: &mut PlayerHost,
+    objects: &ComponentObjects,
+    name: &str,
+) -> Result<(), MachineError> {
+    super::items::fill_string(host, objects.gathering.at(GATHERING_TYPE_NAME), name)?;
+    let id = Value::Bits(u128::from(lowercase_crc32(name)));
+    host.fill(objects.gathering.at(GATHERING_TYPE), DWORD, id)
+}
+
 /// Sets the hit the player takes in the next update; `None` for none. The client puts a hit
 /// live for one Mannequin update and takes it at that update's end, so the server sets it
 /// before each update (research repository `notes/findings/2026-12-03-cage-engine.md` 6.15).
@@ -821,16 +848,14 @@ pub(super) fn answer(
         _ if method == VITALS_DEATHS_DOOR.1 => flag(state.vitals.deaths_door),
         _ if method == STAMINA_NOW.1 => float(state.stamina.now),
         _ if method == STAMINA_MOST.1 => float(state.stamina.most),
-        _ if method == MANA_NOW.1 => float(state.mana),
+        _ if method == MANA_NOW.1 => float(state.mana.now),
+        _ if method == MANA_MOST.1 => float(state.mana.most),
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
         _ if method == GRIT_NOW.1 => float(state.grit.now),
         _ if method == GRIT_MOST.1 => float(state.grit.most),
         _ if method == CHARGE_NOW.1 => float(state.charge.now),
         _ if method == CHARGE_MOST.1 => float(state.charge.most),
-        _ if method == MAGIC_SPELL_PLACE.1 => Returned::integer(Value::Bits(u128::from(
-            (state.spell_place as i32).cast_unsigned(),
-        ))),
         _ if method == PLAYER_ENCUMBERED.1 => {
             return Some(
                 arguments.floats[ENCUMBERED_SHARE]
@@ -847,6 +872,7 @@ pub(super) fn answer(
         _ => {
             return mounts::answer(machine, method, arguments)
                 .or_else(|| facets::answer(machine, method, arguments))
+                .or_else(|| super::spells::answer(machine, method, arguments))
                 .or_else(|| super::steps::answer(machine, method, arguments));
         }
     };
@@ -1024,7 +1050,6 @@ pub(super) mod local_data_tests {
     const CTX_MANA_COST: i64 = 0xff8;
     const CTX_GRIT: i64 = 0x1098;
     const CTX_CHARGE: i64 = 0x10b0;
-    const CTX_SPELL_PLACE: i64 = 0x10e0;
     const CTX_COOLDOWN: i64 = 0x11c0;
     const CTX_GATHERING_ITEM: i64 = 0x1238;
     const CTX_ENCUMBERED: i64 = 0x1330;
@@ -1245,7 +1270,7 @@ pub(super) mod local_data_tests {
         let gauge = |now| Gauge { now, most: FULL };
         let state = PlayerState {
             stamina: gauge(250.0),
-            mana: 40.0,
+            mana: gauge(40.0),
             grit: gauge(500.0),
             grit_active: true,
             charge: gauge(750.0),
@@ -1277,26 +1302,18 @@ pub(super) mod local_data_tests {
         assert_eq!(number(&mut machine, ctx, CTX_GRIT, &[]), 500.0);
     }
 
-    /// Each window, spell place and gathering test of the client reads its own
+    /// Each window and gathering test of the client reads its own
     /// value of the server's state.
     #[test]
     fn each_of_the_script_s_state_tests_reads_its_own_value() {
         type Change = fn(&mut PlayerState);
-        let passed = Value::Bits(u128::from((SpellPlace::Passed as i32).cast_unsigned()));
-        let failed = Value::Bits(u128::from((SpellPlace::Failed as i32).cast_unsigned()));
-        let tests: [(i64, Option<Value>, Change); 7] = [
+        let tests: [(i64, Option<Value>, Change); 5] = [
             (CTX_IN_STORE, None, |state| state.windows.store = true),
             (CTX_MOUNT_CHOICE, None, |state| {
                 state.windows.mount_choice = true;
             }),
             (CTX_TRANSMOG, None, |state| state.windows.transmog = true),
             (CTX_LOADOUT, None, |state| state.windows.loadout = true),
-            (CTX_SPELL_PLACE, Some(passed), |state| {
-                state.spell_place = SpellPlace::Passed;
-            }),
-            (CTX_SPELL_PLACE, Some(failed), |state| {
-                state.spell_place = SpellPlace::Failed;
-            }),
             (CTX_GATHERING_ITEM, None, |state| {
                 state.gathering_item_valid = true;
             }),
@@ -1423,7 +1440,10 @@ pub(super) mod local_data_tests {
         );
         let mut pays = |cost, mana_cost_scale| {
             let state = PlayerState {
-                mana: 40.0,
+                mana: Gauge {
+                    now: 40.0,
+                    most: FULL,
+                },
                 mana_cost_scale,
                 ..PlayerState::default()
             };
@@ -1511,6 +1531,7 @@ pub(super) mod local_data_tests {
                     mapped(PUT_AWAY, 0, false),
                 ],
                 free_uses: Vec::new(),
+                free_uses_taken: BTreeMap::new(),
                 started: vec![
                     started(RUNS, 0, NOW_US + 1),
                     started(ENDED, 1, NOW_US),

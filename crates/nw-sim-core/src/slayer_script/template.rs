@@ -9,6 +9,7 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine};
+use super::player::CTX_TABLE;
 use super::value::{Address, DWORD, QWORD, Region, Value};
 
 /// The script module's static initializer (`FUN_1400b0b20`): makes the module object
@@ -54,7 +55,24 @@ const SEQUENCE_TIMES: u64 = 0x1_4608_2de0;
 /// Where the instance holds its owner.
 pub(super) const INSTANCE_OWNER: i64 = 0x10;
 
-/// Builds the template with the client's code on `machine`; gives its address.
+/// The slots of the ctx's table that ask where the script runs and for whom, and what they answer
+/// on the server for a player. The client's table has the client's answers: `0x318` is a plain
+/// "no" (`0x140294ab0`) and `0x320` a plain "yes" (`0x14029fa20`). Reactions start only behind
+/// `0x318` (`FUN_1421adc10`, `FUN_142400bf0`, `FUN_14240b350`, `FUN_1423ff400`), and nearly
+/// every user of `0x320` asks "not `0x320`, or the local player" (Inferred: is this the server,
+/// is this a client). `0x820` (`FUN_144841c40`: the component has the object at its `+0xe68`)
+/// and `0x838` (`FUN_144841ca0`: a byte of that object is 2) have one user, `FUN_14248e590`,
+/// which writes the script's own inputs (`PlayerActionMapDisabled`, the virtual ones) into the
+/// input record from what the client's screen shows. The server has no screen, and a player's
+/// records come with these inputs, so it must leave: the first holds and the second does not
+/// (Inferred).
+const SERVER_ANSWERS: [(i64, u64); 4] = [(0x318, YES), (0x320, NO), (0x820, YES), (0x838, NO)];
+/// The client's functions that only answer yes and no.
+const YES: u64 = 0x1_4029_fa20;
+const NO: u64 = 0x1_4029_4ab0;
+
+/// Builds the template with the client's code on `machine`, and gives the ctx's table the
+/// server's answers ([`SERVER_ANSWERS`]); gives the template's address.
 ///
 /// # Errors
 ///
@@ -66,6 +84,13 @@ pub fn build_template<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, 
     };
     machine.run(MODULE_INITIALIZER, &Arguments::integers(&[]))?;
     machine.run(BUILDER, &Arguments::integers(&[Value::Address(module)]))?;
+    let ctx_table = Address {
+        region: Region::Program,
+        offset: CTX_TABLE,
+    };
+    for (slot, answer) in SERVER_ANSWERS {
+        machine.write(ctx_table.at(slot), QWORD, Value::Bits(u128::from(answer)))?;
+    }
     machine.read(module.at(MODULE_TEMPLATE), QWORD)?.address()
 }
 
@@ -128,8 +153,7 @@ pub fn make_instance<H: Host>(
 
 #[cfg(all(test, feature = "local-data"))]
 mod tests {
-    use nw_content::layout::repo_layout;
-    use nw_content::player_script::PlayerScript;
+    use crate::slayer_script::layers::local_data_tests::script;
 
     use super::*;
     use crate::slayer_script::{ObjectId, Returned, Target, step_classes};
@@ -191,8 +215,7 @@ mod tests {
     /// set-up runs, and the template holds its own table.
     #[test]
     fn the_client_code_builds_the_template() {
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let mut machine = Machine::new(&script, Refuses).unwrap();
+        let mut machine = Machine::new(script(), Refuses).unwrap();
         let template = build_template(&mut machine).unwrap();
         assert!(matches!(template.region, Region::Heap(_)));
         assert_eq!(template.offset, 0);
@@ -209,8 +232,7 @@ mod tests {
     /// answers: no read or call of the ctx, and the instance holds what findings section 3.1 names.
     #[test]
     fn the_client_code_makes_the_instance() {
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let mut machine = Machine::new(&script, Refuses).unwrap();
+        let mut machine = Machine::new(script(), Refuses).unwrap();
         let template = build_template(&mut machine).unwrap();
         let ctx = Address {
             region: Region::Object(CTX),

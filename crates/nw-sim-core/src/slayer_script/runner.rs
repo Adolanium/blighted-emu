@@ -17,8 +17,8 @@ use super::abilities;
 use super::animations::clip_step;
 use super::buses::PlayerBuses;
 use super::components::{
-    ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, set_cooldowns, set_hit, set_state,
-    set_tables,
+    ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace, set_cooldowns,
+    set_gathering_type, set_hit, set_state, set_tables,
 };
 use super::layers::{Layer, layers, update};
 use super::machine::Machine;
@@ -28,6 +28,7 @@ use super::player::{
     PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
     set_builder, set_gear, set_input, tag,
 };
+use super::spells::set_spell_place;
 use super::steps::{StepEvent, take_steps};
 use super::template::{build_template, make_sequence_times};
 use crate::character::CapsuleShape;
@@ -63,6 +64,7 @@ impl RunnerTemplate {
         let template = build_template(&mut machine)?;
         let animations = super::animations::make(&mut machine.host)?;
         make_sequence_times(&mut machine, template, animations)?;
+        machine.share();
         Ok(Self {
             machine,
             inputs,
@@ -103,6 +105,11 @@ pub struct RunnerFacts<'a> {
     pub gear: &'a PlayerGear,
     /// Its vitals, gauges and windows.
     pub state: PlayerState,
+    /// The answer to the raycast the script asked for since the last record
+    /// ([`super::steps::StepAction::AimSpell`], [`super::steps::StepAction::PlaceSpell`]).
+    pub spell_place: Option<SpellPlace>,
+    /// The gathering type of the thing it gathers, `""` for none.
+    pub gathering_type: &'a str,
     /// Its cooldowns.
     pub cooldowns: PlayerCooldowns,
     /// Its abilities, modes and options.
@@ -164,6 +171,10 @@ impl PlayerRunner {
         set_gear(machine, objects, facts.gear)?;
         set_builder(&mut machine.host, objects, facts.builder)?;
         set_state(&mut machine.host, &objects.components, facts.state)?;
+        set_gathering_type(&mut machine.host, &objects.components, facts.gathering_type)?;
+        if let Some(place) = facts.spell_place {
+            set_spell_place(&mut machine.host, place);
+        }
         set_hit(&mut machine.host, &objects.components, facts.hit)?;
         set_cooldowns(&mut machine.host, facts.cooldowns);
         machine.host.set_buses(facts.buses)?;
@@ -211,19 +222,31 @@ impl PlayerRunner {
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use nw_content::layout::repo_layout;
+    use nw_content::ContentBundle;
+    use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
+    use nw_content::player_items::PlayerItems;
+    use nw_formats::objectstream::lowercase_crc32;
+    use nw_formats::player_builds::PlayerBuilds;
+    use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
     use nw_messages::client_input::InputPosition;
     use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+    use nw_messages::paperdoll::SlotBits;
 
     use super::super::CONTROL_FREE;
-    use super::super::components::{Gauge, PlayerVitals};
+    use super::super::buses::PlayerAbilities as AbilitiesOfPlayer;
+    use super::super::components::{ComponentTables, Gauge, PlayerVitals};
     use super::super::hands::local_data_tests::has;
-    use super::super::layers::local_data_tests::BODY;
-    use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, gear};
+    use super::super::items::{AmmoType, ItemFacts, ItemUse};
+    use super::super::layers::local_data_tests::{BODY, script};
+    use super::super::machine::Arguments;
+    use super::super::player::WornItem;
+    use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
     use super::super::steps::StepAction;
+    use super::super::value::{Address, QWORD, Value};
     use super::*;
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
@@ -234,9 +257,8 @@ mod local_data_tests {
 
     fn template() -> &'static RunnerTemplate {
         TEMPLATE.get_or_init(|| {
-            let script = Box::leak(Box::new(PlayerScript::load(&repo_layout()).unwrap()));
             let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-            RunnerTemplate::new(script, inputs, KeyStack::default(), Arc::default()).unwrap()
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::default()).unwrap()
         })
     }
 
@@ -286,22 +308,127 @@ mod local_data_tests {
         body: PlayerBody,
     }
 
+    /// What a player has besides its body while it plays its keys.
+    #[derive(Debug, Clone)]
+    struct Scene {
+        gear: PlayerGear,
+        abilities: AbilitiesOfPlayer,
+        state: PlayerState,
+        /// The hit it takes and the record it takes it in.
+        hit: Option<(u16, PlayerHit)>,
+        /// What the client's own code starts on the base layer, and before which record.
+        start: Option<(u16, Start)>,
+    }
+
+    impl Default for Scene {
+        /// A living player with full gauges.
+        fn default() -> Self {
+            const FULL: Gauge = Gauge {
+                now: 100.0,
+                most: 100.0,
+            };
+            Self {
+                gear: PlayerGear::default(),
+                abilities: AbilitiesOfPlayer::default(),
+                state: PlayerState {
+                    vitals: PlayerVitals {
+                        health: FULL.now,
+                        max_health: FULL.most,
+                        ..PlayerVitals::default()
+                    },
+                    stamina: FULL,
+                    mana: FULL,
+                    ..PlayerState::default()
+                },
+                hit: None,
+                start: None,
+            }
+        }
+    }
+
+    /// A state or a sequence of the script, by its number.
+    #[derive(Debug, Clone, Copy)]
+    enum Start {
+        State(u32),
+        Sequence(u32),
+    }
+
+    impl Start {
+        /// Starts it on the base layer of `runner` with the functions the client's own code
+        /// starts them with: `FUN_14608c480` (instance, layer, state, again) and
+        /// `FUN_14608d770` (instance, layer, sequence, blend, first frame).
+        fn on(self, runner: &mut PlayerRunner) -> Result<(), MachineError> {
+            const START_STATE: u64 = 0x1_4608_c480;
+            const START_SEQUENCE: u64 = 0x1_4608_d770;
+            const BASE_LAYER: Value = Value::Bits(0);
+            const AGAIN: Value = Value::Bits(1);
+            /// The sequence's own blend.
+            const OWN_BLEND: f32 = -1.0;
+            const BLEND_ARGUMENT: usize = 3;
+            let instance = Value::Address(runner.objects.instance);
+            let number = |number: u32| Value::Bits(u128::from(number));
+            let (function, arguments) = match self {
+                Self::State(state) => (
+                    START_STATE,
+                    Arguments::integers(&[instance, BASE_LAYER, number(state), AGAIN]),
+                ),
+                Self::Sequence(sequence) => {
+                    let mut arguments =
+                        Arguments::integers(&[instance, BASE_LAYER, number(sequence)]);
+                    arguments.floats[BLEND_ARGUMENT] = Value::of_float(OWN_BLEND);
+                    arguments.stack = vec![Value::of_float(0.0)];
+                    (START_SEQUENCE, arguments)
+                }
+            };
+            runner.machine.run(function, &arguments).map(drop)
+        }
+    }
+
+    /// How many states and sequences the script of `template` has: the lists `+0xd0` and
+    /// `+0x180` of its template.
+    fn counts(template: &'static RunnerTemplate) -> [u32; 2] {
+        const TEMPLATE: i64 = 0x8;
+        const LISTS: [i64; 2] = [0xd0, 0x180];
+        let mut runner = template
+            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
+            .unwrap();
+        let mut at = |place: Address| {
+            let value = runner.machine.read(place, QWORD).unwrap();
+            value.address().unwrap()
+        };
+        let instance = runner.objects.instance;
+        let list = at(instance.at(TEMPLATE));
+        LISTS.map(|field| {
+            let (start, end) = (at(list.at(field)), at(list.at(field + i64::from(QWORD))));
+            u32::try_from((end.offset - start.offset) / i64::from(QWORD)).unwrap()
+        })
+    }
+
     /// A living player with full gauges and `gear` that holds each of `keys` for its records,
     /// record after record: what each record left.
     fn play(gear: &PlayerGear, keys: &[(u16, &[ClientKey])]) -> Vec<Record> {
-        const HEALTH: f32 = 100.0;
-        const FULL: Gauge = Gauge {
-            now: 100.0,
-            most: 100.0,
+        let scene = Scene {
+            gear: gear.clone(),
+            ..Scene::default()
         };
-        let mut runner = template().player(PLAYER_ENTITY, &BODY, gear).unwrap();
+        play_scene(template(), &scene, keys).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`play`] of the player of `scene`.
+    fn play_scene(
+        template: &'static RunnerTemplate,
+        scene: &Scene,
+        keys: &[(u16, &[ClientKey])],
+    ) -> Result<Vec<Record>, String> {
+        let mut gear = scene.gear.clone();
+        let mut runner = template.player(PLAYER_ENTITY, &BODY, &gear).unwrap();
         let mut body = PlayerBody {
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, true),
             ..BODY
         };
         let mut fall_mps = 0.0;
-        let mut gear = gear.clone();
         let mut before = ClientControls::new(InputDevice::Keys);
+        let mut asks_for_ray = false;
         let records = keys
             .iter()
             .flat_map(|(records, held)| std::iter::repeat_n(*held, usize::from(*records)));
@@ -317,29 +444,40 @@ mod local_data_tests {
                     control: CONTROL_FREE,
                     body,
                     gear: &gear,
-                    state: PlayerState {
-                        vitals: PlayerVitals {
-                            health: HEALTH,
-                            max_health: HEALTH,
-                            ..PlayerVitals::default()
-                        },
-                        stamina: FULL,
-                        mana: FULL.now,
-                        ..PlayerState::default()
-                    },
+                    state: scene.state,
+                    spell_place: asks_for_ray.then_some(SpellPlace::Passed),
+                    gathering_type: "",
                     cooldowns: PlayerCooldowns::default(),
-                    buses: PlayerBuses::default(),
+                    buses: PlayerBuses {
+                        abilities: scene.abilities.clone(),
+                        ..PlayerBuses::default()
+                    },
                     status_effects: Vec::new(),
-                    hit: None,
+                    hit: scene
+                        .hit
+                        .as_ref()
+                        .filter(|(from, _)| counter >= *from)
+                        .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
                 };
+                if let Some((from, start)) = scene.start
+                    && counter == from
+                {
+                    start
+                        .on(&mut runner)
+                        .map_err(|error| format!("record {counter} (start): {error}"))?;
+                }
                 let step = runner
                     .step(&record, FRAME_S, facts)
-                    .unwrap_or_else(|error| panic!("record {counter} ({held:?}): {error}"));
+                    .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
                 (body, fall_mps) = moved(&body, fall_mps, &step);
                 gear.active = step.hands.active;
                 gear.sheathed = step.hands.sheathed;
-                Record { step, body }
+                asks_for_ray = step.events.iter().any(|event| {
+                    let action = &event.action;
+                    matches!(action, StepAction::AimSpell(_) | StepAction::PlaceSpell(_))
+                });
+                Ok(Record { step, body })
             })
             .collect()
     }
@@ -583,5 +721,337 @@ mod local_data_tests {
         let sheathed = after(&[ClientKey::Sheathe]);
         assert!(has(sheathed.sheathed, MAIN_HAND_1));
         assert!(has(sheathed.sheathed, MAIN_HAND_2));
+    }
+
+    /// The errors `run` gives for `cases`, a few cases at a time.
+    fn errors_of<T: Sync>(cases: &[T], run: impl Fn(&T) -> Vec<String> + Sync) -> Vec<String> {
+        const MOST_THREADS: usize = 12;
+        let next = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .unwrap()
+            .get()
+            .min(MOST_THREADS);
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut wrong = Vec::new();
+                        while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            wrong.extend(run(case));
+                        }
+                        wrong
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .flat_map(|run| run.join().unwrap())
+                .collect()
+        })
+    }
+
+    /// Every state and every sequence of the script runs from its start to its end, and the
+    /// player goes on after it, on the base layer of a player with a sword.
+    #[test]
+    #[ignore = "402 of 5105 stop at a client part the server does not answer yet"]
+    fn every_state_and_every_sequence_runs() {
+        use ClientKey::{Attack, Forward};
+        const START_AT: u16 = 4;
+        const KEYS: [(u16, &[ClientKey]); 4] = [
+            (70, &[]),
+            (15, &[Forward]),
+            (3, &[Forward, Attack]),
+            (20, &[]),
+        ];
+        let template = template();
+        let [states, sequences] = counts(template);
+        let starts: Vec<Start> = (0..states)
+            .map(Start::State)
+            .chain((0..sequences).map(Start::Sequence))
+            .collect();
+        let wrong = errors_of(&starts, |start| {
+            let scene = Scene {
+                gear: gear(MAIN_HAND_1),
+                start: Some((START_AT, *start)),
+                ..Scene::default()
+            };
+            play_scene(template, &scene, &KEYS)
+                .err()
+                .map(|error| format!("{start:?}: {error}"))
+                .into_iter()
+                .collect()
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} of {} wrong:\n{}",
+            wrong.len(),
+            starts.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A name, and the keys held one after another with their count of records.
+    type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
+
+    /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
+    /// each of its active abilities with no error, and every ability but the known open ones
+    /// starts.
+    #[test]
+    fn every_weapon_plays_every_move_and_ability() {
+        use ClientKey::{Ability1, Attack, Back, Block, Crouch, Dodge, Forward, Jump, Left};
+        use ClientKey::{Prone, Right, Sheathe, SwapWeapon, Walk};
+        const LONG: u16 = 90;
+        const TAP: u16 = 3;
+        // these play with no error but do not start; cause unknown, a start fails the test too
+        const STARTS_NOT_YET: [&str; 3] = [
+            "Ability_Blunderbuss_MortarShot",
+            "IceMagic_IcePylon",
+            "Ability_Musket_ShootersStance",
+        ];
+        let bundle = ContentBundle::load(&repo_layout()).unwrap();
+        let items = PlayerItems::from_tables(&bundle.tables);
+        let builds: PlayerBuilds =
+            serde_json::from_slice(&std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap())
+                .unwrap();
+        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
+        let template: &'static RunnerTemplate = Box::leak(Box::new(
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), tables).unwrap(),
+        ));
+        let moves: [NamedKeys; 14] = [
+            ("light chain", &[REST, (100, &[Attack]), (LONG, &[])]),
+            (
+                "light twice",
+                &[
+                    REST,
+                    (TAP, &[Attack]),
+                    (12, &[]),
+                    (TAP, &[Attack]),
+                    (LONG, &[]),
+                ],
+            ),
+            ("block", &[REST, (30, &[Block]), (30, &[])]),
+            (
+                "block attack",
+                &[
+                    REST,
+                    (25, &[Block]),
+                    (TAP, &[Block, Attack]),
+                    (60, &[Block]),
+                    (30, &[]),
+                ],
+            ),
+            (
+                "block hold attack",
+                &[REST, (25, &[Block]), (40, &[Block, Attack]), (60, &[])],
+            ),
+            (
+                "run attack",
+                &[
+                    REST,
+                    (30, &[Forward]),
+                    (TAP, &[Forward, Attack]),
+                    (60, &[Forward]),
+                ],
+            ),
+            (
+                "jump attack",
+                &[
+                    REST,
+                    (TAP, &[Jump]),
+                    (12, &[]),
+                    (TAP, &[Attack]),
+                    (LONG, &[]),
+                ],
+            ),
+            (
+                "dodge attack",
+                &[
+                    REST,
+                    (2, &[Forward, Dodge]),
+                    (8, &[Forward]),
+                    (TAP, &[Forward, Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "dodge twice",
+                &[
+                    REST,
+                    (2, &[Left, Dodge]),
+                    (10, &[]),
+                    (2, &[Right, Dodge]),
+                    (40, &[]),
+                ],
+            ),
+            (
+                "crouch",
+                &[
+                    REST,
+                    (2, &[Crouch]),
+                    (30, &[Forward]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "prone",
+                &[
+                    REST,
+                    (2, &[Prone]),
+                    (40, &[Forward]),
+                    (2, &[Prone]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "walk",
+                &[
+                    REST,
+                    (30, &[Walk, Forward]),
+                    (30, &[Back]),
+                    (30, &[Left, Block]),
+                ],
+            ),
+            (
+                "sheathe",
+                &[
+                    REST,
+                    (2, &[Sheathe]),
+                    (30, &[Forward]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+            (
+                "swap",
+                &[
+                    REST,
+                    (2, &[SwapWeapon]),
+                    (30, &[]),
+                    (TAP, &[Attack]),
+                    (60, &[]),
+                ],
+            ),
+        ];
+        let casts: [NamedKeys; 3] = [
+            (
+                "tap",
+                &[
+                    REST,
+                    (TAP, &[Ability1]),
+                    (20, &[]),
+                    (TAP, &[Attack]),
+                    (150, &[]),
+                ],
+            ),
+            (
+                "hold",
+                &[
+                    REST,
+                    (75, &[Ability1]),
+                    (30, &[Ability1, Attack]),
+                    (20, &[Ability1]),
+                    (120, &[]),
+                ],
+            ),
+            (
+                "after a light attack",
+                &[
+                    REST,
+                    (TAP, &[Attack]),
+                    (10, &[]),
+                    (30, &[Ability1]),
+                    (LONG, &[]),
+                ],
+            ),
+        ];
+        let shield = &builds.shields[0];
+        let wrong = errors_of(&builds.weapons, |weapon| {
+            let mut held = gear(MAIN_HAND_1);
+            let sword = held.worn[0].facts.clone();
+            let worn = |slot, id: &str| {
+                let item = items.get(id).unwrap();
+                let ammo = item.ammo_type.as_deref();
+                WornItem {
+                    slot,
+                    classes: item.classes.clone(),
+                    facts: ItemFacts {
+                        tags: item.tags.clone(),
+                        off_hand_tags: item.off_hand_tags.clone(),
+                        ammo: ammo.map_or(AmmoType::None, |name| {
+                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
+                        }),
+                        usable: ItemUse {
+                            now: true,
+                            ..sword.usable
+                        },
+                        ..sword.clone()
+                    },
+                    loaded_ammo: 1,
+                }
+            };
+            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
+            if weapon.takes_shield {
+                held.worn.push(worn(OFF_HAND_1, shield));
+                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+            }
+            let mut wrong = Vec::new();
+            let scene = Scene {
+                gear: held,
+                ..Scene::default()
+            };
+            for (name, keys) in &moves {
+                if let Err(error) = play_scene(template, &scene, keys) {
+                    wrong.push(format!("{} {name}: {error}", weapon.pool));
+                }
+            }
+            let learned: Vec<u32> = weapon
+                .nodes
+                .iter()
+                .map(|node| lowercase_crc32(&node.id))
+                .collect();
+            for node in weapon.nodes.iter().filter(|node| node.active) {
+                let mut mapped = [None; MAX_MAPPED_SLOTS];
+                mapped[0] = Some(lowercase_crc32(&node.id));
+                let scene = Scene {
+                    abilities: AbilitiesOfPlayer {
+                        held: learned.clone(),
+                        learned: learned.clone(),
+                        mapped,
+                        ..AbilitiesOfPlayer::default()
+                    },
+                    ..scene.clone()
+                };
+                let mut starts = false;
+                let mut played = Vec::new();
+                for (name, keys) in &casts {
+                    match play_scene(template, &scene, keys) {
+                        Err(error) => {
+                            wrong.push(format!("{} {name}: {error}", node.id));
+                        }
+                        Ok(records) => {
+                            starts |= asked(&records, |action| match action {
+                                StepAction::AbilityStarts(ability) => Some(*ability),
+                                _ => None,
+                            })
+                            .contains(&lowercase_crc32(&node.id));
+                            played.push(base(&records));
+                        }
+                    }
+                }
+                let open = STARTS_NOT_YET.contains(&&*node.id);
+                if starts == open {
+                    wrong.push(format!("{}: starts {starts}, plays {played:?}", node.id));
+                }
+            }
+            wrong
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }
