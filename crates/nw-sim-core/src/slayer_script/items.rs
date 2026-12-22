@@ -65,11 +65,16 @@ pub(super) const AMMO_TYPE: (i64, u64) = (0x358, 0x1_4368_db50);
 pub(super) const TAGS: (i64, u64) = (0x98, 0x1_4369_20d0);
 pub(super) const OFF_HAND_TAGS: (i64, u64) = (0xa0, 0x1_4369_2c40);
 /// A tag list is its first and end address; a tag is a string of [`TAG_BYTES`] bytes: the
-/// address of its text, its length and its capacity (more than 15, so the text is outside).
+/// address of its text, its length and its capacity (more than 15, so the text is outside). Each
+/// also has the allocator's name, which a copy of the list takes over (`FUN_140299220`); the name
+/// is for the client's memory reports, so the server gives none.
 const LIST_END: i64 = 0x8;
+const LIST_ALLOCATOR: i64 = 0x18;
 const TAG_BYTES: i64 = 0x28;
 const TAG_LENGTH: i64 = 0x10;
 const TAG_CAPACITY: i64 = 0x18;
+const TAG_ALLOCATOR: i64 = 0x20;
+const NO_NAME: Value = Value::Bits(0);
 const OUTSIDE_CAPACITY: usize = 0x1f;
 
 /// Which use tests of the client an item passes now.
@@ -230,9 +235,11 @@ fn tag_list(
     host.fill(list, QWORD, Value::Address(at))?;
     for tag in &tags {
         fill_string(host, at, tag)?;
+        host.fill(at.at(TAG_ALLOCATOR), QWORD, NO_NAME)?;
         at = at.at(TAG_BYTES);
     }
     host.fill(list.at(LIST_END), QWORD, Value::Address(at))?;
+    host.fill(list.at(LIST_ALLOCATOR), QWORD, NO_NAME)?;
     host.tag_lists.insert(tags, list);
     Ok(Returned::integer(Value::Address(list)))
 }
