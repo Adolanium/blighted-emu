@@ -106,7 +106,6 @@ The action lists are in `SharedDataStrm-part7.pak`. Encumbrance limits are in `S
 | `speed_margin` | 1.7 | Sprint is 5.5 m/s. 5.5 / 3.25 is about 1.7. The fastest kept capture step is under 4.0 m/s, so it passes this cap. |
 | `burst_seconds` | Unknown | The 0.85 s figure is a sprint start delay. It is not a speed-burst window. The longest continuous send gap is 0.16 s. |
 | `ground_tolerance_m` | Unknown | The height-above-ground field has no number in this pass. |
-| `max_height_above_ground_m` | Unknown | No completed jump stayed under the teleport rule. |
 
 ## Check
 

@@ -3528,7 +3528,8 @@ mod tests {
         const FRAME_MS: u64 = 33;
         const WAIT_MS: u64 = 10_000;
         let mut world = runner_world();
-        join(&mut world, 1, 0.0);
+        // inside the level: at x 0 a step west leaves it
+        join(&mut world, 1, crate::world::tests::CELL_M / 2.0);
         let a = connection(1);
         let entity = world.by_connection[&a];
         let at = world
