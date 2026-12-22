@@ -298,6 +298,8 @@ pub(super) struct PlayerScript {
     spell_place: Option<SpellPlace>,
     /// The name CRCs of what the things it placed told it since the last record.
     pub(super) messages: Vec<u32>,
+    /// The slot key of the slice its script spawned last ([`super::script_slices`]).
+    pub(super) slice: Option<u64>,
     /// How many hits the client was told of ([`HitReactionState::count`]).
     pub(super) hits_told: u8,
     /// The errors its code stopped with, each written to the log in full once.

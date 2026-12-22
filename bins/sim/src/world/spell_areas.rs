@@ -53,7 +53,7 @@ const POINT_RADIUS_M: f32 = 1.0;
 /// (Inferred: when retail takes an impact's entity away is Unknown).
 const SPELL_ENTITY_MIN_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
-const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
+pub(super) const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
 /// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
 /// `Blunderbuss_ClawShot_Tether` on the first, a spell of CRC 2430201633 on the second).
 /// Observed (1,267 retail ledgers): each of the 1,419 2909s whose spell entity's card came was

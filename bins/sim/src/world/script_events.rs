@@ -318,6 +318,8 @@ impl SimWorld {
                 // The gather moves the tool ([`super::gathering`]), and the client tells of its
                 // loadout window itself.
                 StepAction::ToolOut | StepAction::ToolAway | StepAction::ShowLoadout(_) => {}
+                StepAction::Spawn(slice) => self.spawn_script_slice(batch, slice, now_ms),
+                StepAction::Despawn => self.despawn_script_slice(entity, now_ms),
                 other => {
                     tracing::warn!(player = number, step = ?event.step, action = ?other, "script event with no effect on the world");
                 }
@@ -632,5 +634,64 @@ mod tests {
         };
         assert_eq!(land(StepAction::LeaveCrafting), (false, true, false));
         assert_eq!(land(StepAction::LeaveInteraction), (false, false, true));
+    }
+
+    /// Retail (`WEAPON-CODEX` own and an Outpost Rush, 64 cards of these slices): the slice is an
+    /// entity of its own with a place and, but for the 5 m one, an unfinished timer; it goes when
+    /// its step ends. A name with no retail card spawns nothing.
+    #[test]
+    fn a_script_slice_stands_until_its_step_ends() {
+        use nw_messages::MemberState;
+
+        use super::super::tests::{NOW, connection, join, world_with_spawns};
+
+        const NUMBER: u64 = 1;
+        const STEP_MS: u64 = 115;
+        /// Each name with its members, and its timer, s.
+        const CARDS: [(&str, usize, Option<f32>); 3] = [
+            ("VFX_Veg_Bend_2m.dynamicslice", 3, Some(1.0)),
+            ("VFX_Veg_Bend_5m.dynamicslice", 2, None),
+            ("Warhammer_AOE_01.dynamicslice", 0, None),
+        ];
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, NUMBER, 0.0);
+        let entity = world.by_connection[&connection(NUMBER)];
+        for (name, members, timer_s) in CARDS {
+            let mut land = |action, now_ms| {
+                let batch = ScriptBatch {
+                    entity,
+                    at: Position {
+                        x: 1.0,
+                        y: 2.0,
+                        z: 3.0,
+                    },
+                    yaw: 0.0,
+                    frame_s: 0.0,
+                    layers: Vec::new(),
+                    playing: Vec::new(),
+                    events: vec![StepEvent { step: None, action }],
+                };
+                world.land_script_batch(&batch, now_ms);
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .script
+                    .slice
+            };
+            let slice = land(StepAction::Spawn(name.to_owned()), NOW);
+            assert_eq!(land(StepAction::Despawn, NOW + STEP_MS), None);
+            assert_eq!(slice.is_some(), members > 0, "{name}");
+            let Some(slice) = slice else { continue };
+            let card = world.stations.members(slice).expect("the card");
+            assert_eq!(card.len(), members, "{name}");
+            let timer = card.iter().find_map(|member| match &member.state {
+                MemberState::DelayedEvent(timer) => Some(timer),
+                _ => None,
+            });
+            assert_eq!(timer.and_then(|timer| timer.total_delay_s), timer_s);
+            assert!(timer.is_none_or(|timer| timer.completed == Some(false)));
+            assert!(world.spell_entities.contains(&(slice, NOW + STEP_MS)));
+        }
     }
 }

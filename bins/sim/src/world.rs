@@ -189,6 +189,7 @@ mod salvage;
 mod schedule_gate;
 mod script_events;
 mod script_facts;
+mod script_slices;
 mod script_step;
 mod scripts;
 mod seasonal_spawns;
