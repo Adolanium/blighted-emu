@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The live `sim` processes and the cell assignment (M5 spec sections 3.6, 3.7, 4.2 and 9), with
-//! no I/O.
-//!
-//! The assignment depends only on the live sims, sorted by id, so a restarted director that has
-//! heard every sim builds the same table again.
+//! The live sims (M5 spec sections 3.6, 3.7 and 9), with no I/O. Which blocks they run is in
+//! [`crate::blocks`].
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use nw_bus::{
-    BusId, CellTable, InstanceBeat, RunningInstance, SimHeartbeat, SimSlot, heartbeat_silence,
+    BlockLoad, BusId, InstanceBeat, LayerId, RunningInstance, SimHeartbeat, SimSlot,
+    heartbeat_silence,
 };
-use nw_sim_core::{CellGrid, CellOwners, Position};
+
+use crate::blocks::BlockSim;
 
 /// The beat count of a sim's first beat of a generation, and of a sim that is not live.
 const FIRST_BEAT: u64 = 1;
@@ -34,13 +33,40 @@ struct Live {
     mob_id_block: u16,
     /// Milliseconds between its admin snapshots; 0 when it sends none.
     snapshot_interval_ms: u64,
+    /// Its layer; `None` for a sim that all layers share ([`SimHeartbeat::layer`]).
+    layer: Option<LayerId>,
+    /// The blocks it runs, with their players.
+    blocks: Vec<BlockLoad>,
+    /// Whether it takes new players.
+    takes_players: bool,
+    /// Late ticks of each thousand.
+    late_permille: u32,
+    /// Since when `takes_players` has the value it has.
+    takes_since: Instant,
 }
 
 impl Live {
-    /// Whether it owns cells of its level's open map: an open-map sim, not an instance sim.
+    /// Whether it runs blocks of its level's open map: an open-map sim, not an instance sim.
     const fn open_map(&self) -> bool {
         self.instance.is_none()
     }
+}
+
+/// How a live open-map sim copes, for the moves of blocks ([`crate::hot_blocks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimLoad {
+    /// The sim.
+    pub id: BusId,
+    /// Its layer.
+    pub layer: LayerId,
+    /// Whether it takes new players.
+    pub takes_players: bool,
+    /// For how long that is so.
+    pub takes_for: Duration,
+    /// Late ticks of each thousand.
+    pub late_permille: u32,
+    /// The blocks it runs, with their players.
+    pub blocks: Vec<BlockLoad>,
 }
 
 /// The sims that beat in time.
@@ -81,6 +107,13 @@ impl SimRegistry {
             .get(&beat.id)
             .filter(|known| known.generation == beat.started_at_ms)
             .map_or(FIRST_BEAT, |known| known.beats.saturating_add(1));
+        let takes_since = self
+            .sims
+            .get(&beat.id)
+            .filter(|known| {
+                known.generation == beat.started_at_ms && known.takes_players == beat.takes_players
+            })
+            .map_or(now, |known| known.takes_since);
         let live = Live {
             generation: beat.started_at_ms,
             level: beat.level.clone(),
@@ -92,6 +125,11 @@ impl SimRegistry {
             instance: beat.instance.clone(),
             mob_id_block: beat.mob_id_block,
             snapshot_interval_ms: beat.snapshot_interval_ms,
+            layer: beat.layer,
+            blocks: beat.blocks.clone(),
+            takes_players: beat.takes_players,
+            late_permille: beat.late_permille,
+            takes_since,
         };
         let before = self.sims.insert(beat.id.clone(), live);
         let changed = before.is_none_or(|known| known.generation != beat.started_at_ms);
@@ -100,18 +138,19 @@ impl SimRegistry {
                 sim = %beat.id,
                 %holder,
                 mob_id_block = beat.mob_id_block,
-                "two open-map sims of one level have the same mob_id_block; this sim gets no \
-                 cells and no logins until its block is its own"
+                "two open-map sims of one layer have the same mob_id_block; this sim gets no \
+                 part of the map and no logins until its mob_id_block is its own"
             );
         }
         changed
     }
 
-    /// The live open-map sim of the same level and the same `mob_id_block` as the live sim `id`
-    /// that keeps the block: the one that started first, the first by id on a tie. `None` when
-    /// `id` keeps its block. Two sims with one block would give one entity number to two mobs
-    /// (summons, event and GM mobs), and a sim keeps the card id of each number, its own mobs'
-    /// and the border ghosts' of the other sims, in one table.
+    /// The live open-map sim of the same level and layer and the same `mob_id_block` as the live
+    /// sim `id` that keeps the block: the one that started first, the first by id on a tie.
+    /// `None` when `id` keeps its block. Two sims with one block would give one entity number to
+    /// two mobs (summons, event and GM mobs), and a sim keeps the card id of each number, its
+    /// own mobs' and the border ghosts' of the other sims, in one table. Sims of two layers never
+    /// see each other's mobs, so they may use the same block.
     fn block_holder_of(&self, id: &BusId) -> Option<&BusId> {
         let live = self.sims.get(id).filter(|live| live.open_map())?;
         self.sims
@@ -120,6 +159,7 @@ impl SimRegistry {
                 *other != id
                     && known.open_map()
                     && known.level == live.level
+                    && known.layer == live.layer
                     && known.mob_id_block == live.mob_id_block
             })
             .find(|(other, known)| (known.generation, *other) < (live.generation, id))
@@ -155,17 +195,46 @@ impl SimRegistry {
     }
 
     /// The live open-map sims of `level`, by id: the instance sims of an instanced open-world
-    /// area run the same level and own no cells.
+    /// area run the same level and no block of the map.
     /// A sim whose `mob_id_block` another one keeps ([`Self::block_holder_of`]) is left out.
-    pub fn slots(&self, level: &str) -> Vec<SimSlot> {
-        self.sims
-            .iter()
-            .filter(|(id, live)| live.level == level && live.open_map() && !self.lost_its_block(id))
-            .map(|(id, live)| slot_of(id, live))
+    pub fn block_sims(&self, level: &str) -> Vec<BlockSim> {
+        self.open_map_sims(level)
+            .map(|(id, layer, live)| BlockSim {
+                slot: slot_of(id, live),
+                layer,
+                blocks: live.blocks.iter().map(|load| load.block).collect(),
+                takes_players: live.takes_players,
+                players: live.players,
+            })
             .collect()
     }
 
-    /// The live sims that own no cells of `level` (the tutorial and instance sims), by id.
+    /// How the live open-map sims of `level` cope at `now`, by id.
+    pub fn loads(&self, level: &str, now: Instant) -> Vec<SimLoad> {
+        self.open_map_sims(level)
+            .map(|(id, layer, live)| SimLoad {
+                id: id.clone(),
+                layer,
+                takes_players: live.takes_players,
+                takes_for: now.saturating_duration_since(live.takes_since),
+                late_permille: live.late_permille,
+                blocks: live.blocks.clone(),
+            })
+            .collect()
+    }
+
+    fn open_map_sims<'a>(
+        &'a self,
+        level: &'a str,
+    ) -> impl Iterator<Item = (&'a BusId, LayerId, &'a Live)> {
+        self.sims.iter().filter_map(move |(id, live)| {
+            let layer = live.layer?;
+            (live.level == level && live.open_map() && !self.lost_its_block(id))
+                .then_some((id, layer, live))
+        })
+    }
+
+    /// The live sims that run no block of `level` (the tutorial and instance sims), by id.
     pub fn other_slots(&self, level: &str) -> Vec<SimSlot> {
         self.slots_where(|live| live.level != level || live.instance.is_some())
     }
@@ -277,11 +346,16 @@ impl SimRegistry {
     }
 
     /// Players the live sims can still take, admits in flight counted; a sim above its own limit
-    /// counts as full. Instance sims take no logins, so their slots do not count.
-    pub fn free_slots(&self) -> u32 {
+    /// counts as full. Instance sims take no logins, so their slots do not count, nor do those
+    /// of a sim that takes no players now or of a layer of `full`.
+    pub fn free_slots(&self, full: &[LayerId]) -> u32 {
         self.sims
             .values()
-            .filter(|live| live.instance.is_none())
+            .filter(|live| {
+                live.instance.is_none()
+                    && live.takes_players
+                    && live.layer.is_none_or(|layer| !full.contains(&layer))
+            })
             .fold(0, |sum, live| sum.saturating_add(free_of(live)))
     }
 }
@@ -299,84 +373,11 @@ fn free_of(live: &Live) -> u32 {
     live.max_players.saturating_sub(taken)
 }
 
-/// The cells of the open map shared over the live sims.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Assignment {
-    version: u64,
-    sims: Vec<SimSlot>,
-    owners: CellOwners<u16>,
-}
-
-impl Assignment {
-    /// The column stripes of `grid` over `sims`, in their order. More sims than a cell table
-    /// can name (65,536) are left out. The sims of other levels (`other_levels`) own no cells;
-    /// they follow in the table, so that gateways count their players as routed.
-    pub fn new(
-        version: u64,
-        grid: CellGrid,
-        mut sims: Vec<SimSlot>,
-        other_levels: Vec<SimSlot>,
-    ) -> Self {
-        sims.truncate(usize::from(u16::MAX) + 1);
-        let indexes: Vec<u16> = (0..=u16::MAX).take(sims.len()).collect();
-        sims.extend(other_levels);
-        Self {
-            version,
-            owners: CellOwners::columns(grid, &indexes),
-            sims,
-        }
-    }
-
-    /// The sim that owns the cell at `position`.
-    pub fn owner_at(&self, position: Position) -> Option<&SimSlot> {
-        let index = self.owners.owner_at(position)?;
-        self.sims.get(usize::from(index))
-    }
-
-    /// Whether `position` is on the map: inside the cell grid of the level.
-    pub fn covers(&self, position: Position) -> bool {
-        self.owners.grid().cell_of(position.x, position.y).is_some()
-    }
-
-    /// The table that sims and gateways get.
-    pub fn table(&self) -> CellTable {
-        let grid = self.owners.grid();
-        CellTable {
-            version: self.version,
-            cell_size_m: grid.cell_size_m(),
-            columns: grid.columns(),
-            rows: grid.rows(),
-            sims: self.sims.clone(),
-            owners: self.owners.cells().to_vec(),
-            maintenance_left_ms: None,
-        }
-    }
-
-    /// Each sim with the x range of its columns, for the log.
-    pub fn x_ranges(&self) -> Vec<(SimSlot, f32, f32)> {
-        let grid = self.owners.grid();
-        let width = grid.bounds().max_x;
-        let first_row = &self.owners.cells()[..grid.columns() as usize];
-        self.sims
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let mine = |owner: &Option<u16>| *owner == u16::try_from(index).ok();
-                let first = first_row.iter().position(mine)?;
-                let last = first_row.iter().rposition(mine)?;
-                let edge = |column: usize| (column as f32 * grid.cell_size_m()).min(width);
-                Some((slot.clone(), edge(first), edge(last + 1)))
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
     use nw_bus::{BusId, SimHeartbeat, SimSlot};
-    use nw_sim_core::{CellGrid, Position};
 
     use super::*;
 
@@ -384,10 +385,7 @@ mod tests {
     const MISSES: u32 = 3;
     const STARTED_AT_MS: u64 = 100;
     const MAX_PLAYERS: u32 = 2000;
-    const LEVEL_M: f32 = 14_336.0;
     const LEVEL: &str = "newworld_vitaeeterna";
-    const CELL_M: f32 = 2048.0;
-    const VERSION: u64 = 4;
 
     fn id(name: &str) -> BusId {
         BusId::try_from(name.to_owned()).expect("id")
@@ -409,7 +407,19 @@ mod tests {
                 .and_then(|number| number.parse().ok())
                 .expect("a sim name that ends in its block number"),
             snapshot_interval_ms: 0,
+            layer: Some(LayerId::FIRST),
+            blocks: Vec::new(),
+            takes_players: true,
+            late_permille: 0,
         }
+    }
+
+    /// The live open-map sims of [`LEVEL`], as slots.
+    fn open_map(sims: &SimRegistry) -> Vec<SimSlot> {
+        sims.block_sims(LEVEL)
+            .into_iter()
+            .map(|sim| sim.slot)
+            .collect()
     }
 
     fn slot(name: &str) -> SimSlot {
@@ -419,10 +429,6 @@ mod tests {
         }
     }
 
-    fn grid() -> CellGrid {
-        CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid")
-    }
-
     #[test]
     fn a_new_or_restarted_sim_changes_the_set() {
         let now = Instant::now();
@@ -430,9 +436,9 @@ mod tests {
         assert!(sims.beat(&beat("sim-2", STARTED_AT_MS, 0), now));
         assert!(!sims.beat(&beat("sim-2", STARTED_AT_MS, 5), now));
         assert!(sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now));
-        assert_eq!(sims.slots(LEVEL), vec![slot("sim-1"), slot("sim-2")]);
+        assert_eq!(open_map(&sims), vec![slot("sim-1"), slot("sim-2")]);
         assert!(sims.beat(&beat("sim-1", STARTED_AT_MS + 1, 0), now));
-        assert_eq!(sims.slots(LEVEL)[0].generation, STARTED_AT_MS + 1);
+        assert_eq!(open_map(&sims)[0].generation, STARTED_AT_MS + 1);
     }
 
     #[test]
@@ -448,7 +454,7 @@ mod tests {
             sims.drop_silent(start + limit + INTERVAL),
             vec![id("sim-1")]
         );
-        assert_eq!(sims.slots(LEVEL), vec![slot("sim-2")]);
+        assert_eq!(open_map(&sims), vec![slot("sim-2")]);
     }
 
     #[test]
@@ -464,7 +470,7 @@ mod tests {
             sims.drop_silent(quiet).is_empty(),
             "the director lost its link"
         );
-        assert_eq!(sims.slots(LEVEL).len(), 2);
+        assert_eq!(open_map(&sims).len(), 2);
         // Beats come back from one sim only; the other is dropped one window later.
         let back = quiet + INTERVAL;
         sims.beat(&beat("sim-1", STARTED_AT_MS, 0), back);
@@ -485,15 +491,15 @@ mod tests {
     fn free_slots_are_capacity_minus_players() {
         let now = Instant::now();
         let mut sims = SimRegistry::new(INTERVAL, MISSES);
-        assert_eq!(sims.free_slots(), 0);
+        assert_eq!(sims.free_slots(&[]), 0);
         sims.beat(&beat("sim-1", STARTED_AT_MS, 10), now);
         sims.beat(&beat("sim-2", STARTED_AT_MS, 30), now);
         assert_eq!(sims.players(), 40);
-        assert_eq!(sims.free_slots(), 2 * MAX_PLAYERS - 40);
+        assert_eq!(sims.free_slots(&[]), 2 * MAX_PLAYERS - 40);
         let mut over = beat("sim-1", STARTED_AT_MS, MAX_PLAYERS + 10);
         over.max_players = MAX_PLAYERS;
         sims.beat(&over, now);
-        assert_eq!(sims.free_slots(), MAX_PLAYERS - 30);
+        assert_eq!(sims.free_slots(&[]), MAX_PLAYERS - 30);
     }
 
     #[test]
@@ -504,61 +510,13 @@ mod tests {
         sims.admitted(&id("sim-1"));
         sims.admitted(&id("sim-1"));
         sims.admitted(&id("sim-9"));
-        assert_eq!(sims.free_slots(), MAX_PLAYERS - 12);
+        assert_eq!(sims.free_slots(&[]), MAX_PLAYERS - 12);
         sims.beat(&beat("sim-1", STARTED_AT_MS, 12), now);
         assert_eq!(
-            sims.free_slots(),
+            sims.free_slots(&[]),
             MAX_PLAYERS - 12,
             "the heartbeat counts them now"
         );
-    }
-
-    #[test]
-    fn the_assignment_routes_by_column_and_becomes_a_table() {
-        let assignment = Assignment::new(
-            VERSION,
-            grid(),
-            vec![slot("sim-1"), slot("sim-2")],
-            Vec::new(),
-        );
-        let west = Position {
-            x: 10.0,
-            y: 9000.0,
-            z: 0.0,
-        };
-        let east = Position {
-            x: LEVEL_M - 10.0,
-            ..west
-        };
-        assert_eq!(assignment.owner_at(west), Some(&slot("sim-1")));
-        assert_eq!(assignment.owner_at(east), Some(&slot("sim-2")));
-        assert_eq!(assignment.owner_at(Position { x: -1.0, ..west }), None);
-        assert!(assignment.covers(west));
-        assert!(!assignment.covers(Position { x: -1.0, ..west }));
-        assert!(
-            !Assignment::new(VERSION, grid(), Vec::new(), Vec::new()).covers(Position {
-                x: LEVEL_M + 1.0,
-                ..west
-            })
-        );
-        let table = assignment.table();
-        assert_eq!(table.version, VERSION);
-        assert_eq!((table.columns, table.rows), (7, 7));
-        assert_eq!(table.cell_size_m, CELL_M);
-        assert_eq!(table.sims, vec![slot("sim-1"), slot("sim-2")]);
-        assert_eq!(table.owners.len(), 49);
-        assert_eq!(table.owners[0], Some(0));
-        assert_eq!(table.owners[6], Some(1));
-        assert_eq!(
-            assignment.x_ranges(),
-            vec![
-                (slot("sim-1"), 0.0, 3.0 * CELL_M),
-                (slot("sim-2"), 3.0 * CELL_M, LEVEL_M)
-            ]
-        );
-        let empty = Assignment::new(VERSION, grid(), Vec::new(), Vec::new());
-        assert_eq!(empty.owner_at(west), None);
-        assert!(empty.x_ranges().is_empty());
     }
 
     #[test]
@@ -568,11 +526,12 @@ mod tests {
         sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
         let tutorial = |name: &str, players: u32| SimHeartbeat {
             level: nw_sim_core::TUTORIAL_FOLDER.to_owned(),
+            layer: None,
             ..beat(name, STARTED_AT_MS, players)
         };
         sims.beat(&tutorial("tut-1", 5), now);
         sims.beat(&tutorial("tut-2", 2), now);
-        assert_eq!(sims.slots(LEVEL), vec![slot("sim-1")]);
+        assert_eq!(open_map(&sims), vec![slot("sim-1")]);
         assert_eq!(sims.count(), 3);
         assert_eq!(
             sims.least_loaded(nw_sim_core::TUTORIAL_FOLDER),
@@ -584,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_open_sim_with_the_same_mob_id_block_gets_no_cells_and_no_logins() {
+    fn a_second_sim_of_a_layer_with_the_same_mob_id_block_gets_no_blocks_and_no_logins() {
         let mut sims = SimRegistry::new(INTERVAL, MISSES);
         let now = Instant::now();
         sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
@@ -594,7 +553,7 @@ mod tests {
         };
         sims.beat(&clash, now);
         assert_eq!(
-            sims.slots(LEVEL),
+            open_map(&sims),
             vec![slot("sim-1")],
             "the later sim keeps no block"
         );
@@ -607,6 +566,7 @@ mod tests {
         sims.beat(
             &SimHeartbeat {
                 level: nw_sim_core::TUTORIAL_FOLDER.to_owned(),
+                layer: None,
                 mob_id_block: 1,
                 ..beat("tut-1", STARTED_AT_MS, 0)
             },
@@ -618,7 +578,7 @@ mod tests {
         );
         sims.beat(&beat("sim-2", STARTED_AT_MS + 1, 0), now);
         assert_eq!(
-            sims.slots(LEVEL),
+            open_map(&sims),
             vec![
                 slot("sim-1"),
                 SimSlot {
@@ -626,21 +586,37 @@ mod tests {
                     ..slot("sim-2")
                 }
             ],
-            "with a block of its own it gets cells"
+            "with a mob_id_block of its own it gets a part of the map"
         );
     }
 
     #[test]
-    fn sims_of_other_levels_are_in_the_table_without_cells() {
-        let assignment = Assignment::new(VERSION, grid(), vec![slot("sim-1")], vec![slot("tut-1")]);
-        let table = assignment.table();
-        assert_eq!(table.sims, vec![slot("sim-1"), slot("tut-1")]);
-        assert!(table.owners.iter().all(|owner| *owner == Some(0)));
-        assert_eq!(
-            assignment.x_ranges(),
-            vec![(slot("sim-1"), 0.0, LEVEL_M)],
-            "the tutorial sim has no columns"
-        );
+    fn sims_of_two_layers_may_have_one_mob_id_block_and_full_layers_have_no_free_slots() {
+        let mut sims = SimRegistry::new(INTERVAL, MISSES);
+        let now = Instant::now();
+        let second = LayerId::try_from(2).expect("a layer");
+        sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
+        let other = SimHeartbeat {
+            layer: Some(second),
+            mob_id_block: 1,
+            ..beat("sim-2", STARTED_AT_MS, 0)
+        };
+        sims.beat(&other, now);
+        assert_eq!(open_map(&sims), [slot("sim-1"), slot("sim-2")]);
+        assert_eq!(sims.free_slots(&[]), 2 * MAX_PLAYERS);
+        assert_eq!(sims.free_slots(&[second]), MAX_PLAYERS);
+        let late = SimHeartbeat {
+            takes_players: false,
+            ..other
+        };
+        sims.beat(&late, now + INTERVAL);
+        assert_eq!(sims.free_slots(&[]), MAX_PLAYERS, "a late sim is closed");
+        let load = sims
+            .loads(LEVEL, now + INTERVAL * 2)
+            .pop()
+            .expect("the second sim");
+        assert!(!load.takes_players);
+        assert_eq!(load.takes_for, INTERVAL, "since it closed");
     }
 
     const DUNGEON: &str = "nw_dungeon_windsward_00";
@@ -674,6 +650,7 @@ mod tests {
     fn instance_beat(name: &str, running: Option<RunningInstance>) -> SimHeartbeat {
         SimHeartbeat {
             level: DUNGEON.to_owned(),
+            layer: None,
             instance: Some(InstanceBeat { running }),
             ..beat(name, STARTED_AT_MS, 0)
         }
@@ -733,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_sims_own_no_cells_take_no_logins_and_report_their_instance() {
+    fn instance_sims_run_no_blocks_take_no_logins_and_report_their_instance() {
         let now = Instant::now();
         let mut sims = SimRegistry::new(INTERVAL, MISSES);
         sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
@@ -747,7 +724,7 @@ mod tests {
             },
             now,
         );
-        assert_eq!(sims.slots(LEVEL), vec![slot("sim-1")]);
+        assert_eq!(open_map(&sims), vec![slot("sim-1")]);
         assert_eq!(
             sims.other_slots(LEVEL),
             vec![slot("inst-1"), slot("inst-2"), slot("inst-3")]
@@ -756,7 +733,7 @@ mod tests {
         assert_eq!(sims.free_instance_sims(LEVEL), vec![slot("inst-3")]);
         assert_eq!(sims.instance_sims(DUNGEON).len(), 2);
         assert_eq!(
-            sims.free_slots(),
+            sims.free_slots(&[]),
             MAX_PLAYERS,
             "only the open-map sim takes logins"
         );

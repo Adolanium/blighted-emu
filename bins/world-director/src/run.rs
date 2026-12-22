@@ -3,6 +3,7 @@
 //! and NATS, and runs the loop until Ctrl-C.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -11,12 +12,14 @@ use nw_common::config::ConfigError;
 use nw_common::logging::{LoggingError, init_logging};
 use nw_content::client_build::load_client_build;
 use nw_content::container::ContainerError;
-use nw_content::layout::{ContentLayout, LayoutError, content_dir};
+use nw_content::layout::{ContentLayout, LayoutError, MAP_CUT, content_dir};
+use nw_content::map_cut::MapCutTable;
 use nw_content::war_forts::WarForts;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_login::store::StoreError;
 use nw_login::valkey::Valkey;
-use nw_sim_core::{CellGrid, CellGridError};
+use nw_sim_core::map_cut::MapCut;
+use nw_sim_core::{CellGrid, CellGridError, level_bounds};
 use nw_world::WorldFile;
 
 use crate::config::{DirectorConfig, DirectorConfigError, InstancesConfig, load_director_config};
@@ -39,7 +42,7 @@ pub enum RunError {
     /// The content folder does not open (its manifest names another build).
     #[error(transparent)]
     Content(#[from] LayoutError),
-    /// The cell size does not fit the level.
+    /// The level has no size.
     #[error("cell grid: {0}")]
     Grid(#[from] CellGridError),
     /// The database password variable is missing or empty.
@@ -94,7 +97,9 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         world_id: config.world_id,
         level: config.level.clone(),
         starts: config.starts(&world_file)?,
-        grid: CellGrid::of_level(&world_file.level, config.cell_size_m)?,
+        cut: Arc::new(map_cut(&layout, &config, &world_file)?),
+        switch_wait: Duration::from_secs(config.layers.switch_wait_s),
+        block_moves: config.layers.block_moves(),
         admit_timeout: Duration::from_millis(config.admit_timeout_ms),
         takeover_timeout: Duration::from_millis(config.takeover_timeout_ms),
         chat_probation_hours: config.chat_probation_hours,
@@ -113,6 +118,53 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         .build()
         .map_err(RunError::Runtime)?
         .block_on(serve_async(config, password, settings))
+}
+
+/// The command that makes the file of the blocks.
+const MAP_CUT_COMMAND: &str = "content-tool map-cut";
+
+/// The blocks of the level of `config` from the content of `layout`. Without a usable file the
+/// whole map is one block, which one sim of each layer runs: the log names the command that
+/// makes the file.
+fn map_cut(
+    layout: &ContentLayout,
+    config: &DirectorConfig,
+    world_file: &WorldFile,
+) -> Result<MapCut, RunError> {
+    if config.cell_size_m.is_some() {
+        tracing::warn!(
+            "cell_size_m in the settings does nothing now: the map is cut by the file {}",
+            MAP_CUT.0.file_name
+        );
+    }
+    let bounds = level_bounds(&world_file.level);
+    let size = (bounds.max_x, bounds.max_y);
+    let read = MapCutTable::load(layout)
+        .map_err(|error| error.to_string())
+        .and_then(|table| {
+            if table.level == config.level {
+                MapCut::from_table(&table, size).map_err(|error| error.to_string())
+            } else {
+                Err(format!("it cuts the level {}", table.level))
+            }
+        });
+    match read {
+        Ok(cut) => {
+            tracing::info!(blocks = cut.blocks().len(), "map blocks");
+            Ok(cut)
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                level = %config.level,
+                "no usable cut of the map: the whole map is one block, so only ONE open-world \
+                 sim of each layer gets a part of the map and the others get no players; make \
+                 the file with `{MAP_CUT_COMMAND}` and start the director again"
+            );
+            let one_cell = CellGrid::of_level(&world_file.level, size.0.max(size.1))?;
+            Ok(MapCut::whole(one_cell))
+        }
+    }
 }
 
 /// The forts of the territory wars of the content of `layout`; none (and so no war instance)

@@ -30,6 +30,7 @@ uuid.workspace = true
 nw-bus = { workspace = true, features = ["test-util"] }
 nw-db = { workspace = true, features = ["test-util"] }
 nw-login = { workspace = true, features = ["test-util"] }
+toml.workspace = true
 
 [features]
 # Tests that need the Docker Compose NATS, PostgreSQL and Valkey (`just test-infra`).
