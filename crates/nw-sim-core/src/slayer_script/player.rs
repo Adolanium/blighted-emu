@@ -352,7 +352,7 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 86] = [
+pub const HOST_FUNCTIONS: [u64; 87] = [
     super::extras::LEAVE_INTERACTION,
     super::extras::PAY_MANA,
     super::extras::GATHERING_TOOL_AWAY,
@@ -381,6 +381,7 @@ pub const HOST_FUNCTIONS: [u64; 86] = [
     super::extras::CLIENT_SCREEN[7],
     super::extras::NEW_ENTITY_ID,
     super::extras::TAKE_ITEM,
+    super::extras::LOAD_SLOT_AMMO,
     super::extras::LOAD_AMMO,
     super::extras::MANA_STOPS,
     super::extras::HITS_FORGOTTEN,
@@ -2507,7 +2508,7 @@ pub(super) mod local_data_tests {
     pub(in crate::slayer_script) const MAIN_HAND_1: u32 = 0x18;
     pub(in crate::slayer_script) const MAIN_HAND_2: u32 = 0x19;
     pub(in crate::slayer_script) const OFF_HAND_1: u32 = 0x1b;
-    const LOADED_ARROWS: u8 = 3;
+    pub(in crate::slayer_script) const LOADED_ARROWS: u8 = 3;
     /// A weapon the player may have in the hand, which is nothing to use.
     const HELD_WEAPON: ItemFacts = ItemFacts {
         weapon: true,

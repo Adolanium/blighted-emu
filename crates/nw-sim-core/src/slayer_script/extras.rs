@@ -184,6 +184,11 @@ pub(super) const TAKE_ITEM: u64 = 0x1_4489_0f60;
 /// (`FUN_146929ec0`).
 pub(super) const LOAD_AMMO: u64 = 0x1_448a_7660;
 const LOAD_FULL: usize = 2;
+/// The paperdoll's entry `0x298` (`0x146929e70`): (paperdoll, slot, count); loads the weapon of
+/// the slot. The ctx's entry `0x8d0` (`FUN_14488bf20`) calls it with the active slot and the
+/// loaded count plus the added one.
+pub(super) const LOAD_SLOT_AMMO: u64 = 0x1_4692_9e70;
+const SLOT_AMMO_COUNT: usize = 2;
 /// The ctx's entry `0xf18` (`0x144891760`): (ctx, on); stops the mana's return, or lets it go on:
 /// one more or one less in the `ManaComponent`'s count of stops (`+0x1cc`, its entry `0x128`
 /// `0x14692bf50`; the return `FUN_14676cbb0` runs while the count is under 1).
@@ -372,6 +377,8 @@ pub(super) fn answer(
             Ok(Returned::integer(Value::Bits(0)))
         }
         LOAD_AMMO => load_ammo(machine, arguments),
+        LOAD_SLOT_AMMO => low_dword(arguments.integers[SLOT_AMMO_COUNT])
+            .map(|count| tell(machine, StepAction::LoadAmmo(Some(count as u8)))),
         MANA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::ManaRegen(!on))),
         HITS_FORGOTTEN => named(machine, arguments.integers[ASKED])
             .map(|ability| tell(machine, StepAction::HitsForgotten(ability))),
@@ -652,6 +659,7 @@ mod local_data_tests {
     use super::super::components::set_gathering_type;
     use super::super::items::ItemFacts;
     use super::super::layers::local_data_tests::player;
+    use super::super::player::local_data_tests::{LOADED_ARROWS, MAIN_HAND_2, gear};
     use super::super::player::{ALC_INTERFACE, HeldStatusEffect, collision_ignores};
     use super::super::steps::take_steps;
     use super::super::{PlayerGear, WornItem, set_gear};
@@ -781,6 +789,22 @@ mod local_data_tests {
     fn a_grapple_ends_for_a_player_on_none() {
         const CTX_GRAPPLE_ENDS: i64 = 0x1290;
         let (mut machine, objects) = player();
+    /// The ctx's entry `0x8d0` adds shots to the bow in the hand, as Claw Shot and Overload do.
+    #[test]
+    fn the_script_adds_loaded_ammo() {
+        const CTX_ADD_AMMO: i64 = 0x8d0;
+        const ADDED: u8 = 2;
+        let (mut machine, objects) = player();
+        set_gear(&mut machine, &objects, &gear(MAIN_HAND_2)).unwrap();
+        take_steps(&mut machine.host);
+        let added = Value::Bits(u128::from(ADDED));
+        call(&mut machine, objects.ctx, CTX_ADD_AMMO, &[(ASKED, added)], &[]);
+        let events = take_steps(&mut machine.host);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let loaded = StepAction::LoadAmmo(Some(LOADED_ARROWS + ADDED));
+        assert_eq!(events[0].action, loaded);
+    }
+
         super::super::motion::reset(&mut machine.host, &objects, 0.0).unwrap();
         call(&mut machine, objects.ctx, CTX_GRAPPLE_ENDS, &[], &[]);
         assert!(take_steps(&mut machine.host).is_empty());
