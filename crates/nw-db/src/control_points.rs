@@ -5,8 +5,9 @@
 //! **Points** (Observed, every retail 3086 of the capture index): the claims' faction control
 //! point list has one four-bit entry per point; entries 0 to 12 are the forts of claims 0 to 12
 //! ([`FORT_POINTS`]) and entries 18 to 56 the 39 influence towers, three per territory
-//! ([`FIRST_TOWER_POINT`]). A row here holds a point's owner faction, the faction whose capture
-//! runs, and a fort's lock.
+//! ([`FIRST_TOWER_POINT`]). A row here holds a point's owner faction and a fort's lock, one for
+//! all layers. The captures that run are each layer's own (world migration 0092): the first
+//! faction that ends its capture on any layer takes the point on all.
 //!
 //! **The race window** (Observed, ~140 tower activations): a territory's towers turn active
 //! [`RACE_WINDOW_MS`] before each daily conflict slot (`crate::conflicts`) and go back to
@@ -25,6 +26,8 @@
 //! most). Each tower held in the window gives its faction [`TOWER_INFLUENCE_POINTS`] every
 //! [`TOWER_INFLUENCE_INTERVAL_MS`] (Observed text "+N Influence every 5 seconds"; the N is the
 //! client's `-tower-influence-amount` setting, in no client file: Inferred).
+
+use std::collections::BTreeMap;
 
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -122,13 +125,11 @@ pub struct ControlPoint {
     pub owner: u8,
     /// When the owner took it, Unix ms.
     pub captured_ms: u64,
-    /// The faction whose capture runs, 0 for none.
-    pub capturing: u8,
     /// When a fort's lock ends, Unix ms; 0 for none.
     pub locked_until_ms: u64,
 }
 
-type PointRow = (i16, i16, i16, i64, i16, i64);
+type PointRow = (i16, i16, i16, i64, i64);
 
 /// Every stored control point, by index.
 ///
@@ -138,26 +139,27 @@ type PointRow = (i16, i16, i16, i64, i16, i64);
 /// value the program's type cannot hold.
 pub async fn control_points(world: &PgPool) -> Result<Vec<ControlPoint>, DbError> {
     let rows: Vec<PointRow> = sqlx::query_as(
-        "SELECT point_index, territory_id, owner_faction, captured_ms, capturing_faction, \
-         locked_until_ms FROM faction_control_point ORDER BY point_index",
+        "SELECT point_index, territory_id, owner_faction, captured_ms, locked_until_ms \
+         FROM faction_control_point ORDER BY point_index",
     )
     .fetch_all(world)
     .await?;
     rows.into_iter()
-        .map(|(index, territory, owner, captured, capturing, locked)| {
+        .map(|(index, territory, owner, captured, locked)| {
             Ok(ControlPoint {
                 index: narrow(i64::from(index), INDEX_FIELD)?,
                 territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
                 owner: narrow(i64::from(owner), FACTION_FIELD)?,
                 captured_ms: from_column(captured, TIME_FIELD)?,
-                capturing: narrow(i64::from(capturing), FACTION_FIELD)?,
                 locked_until_ms: from_column(locked, TIME_FIELD)?,
             })
         })
         .collect()
 }
 
-/// Stores `point`. A new owner or capture time starts its tower influence at the capture.
+/// Stores that a faction took `point`; its tower influence starts at the capture. A capture on
+/// another layer that came first stays: a later one counts only when the point was not locked
+/// at its time.
 ///
 /// # Errors
 ///
@@ -166,24 +168,74 @@ pub async fn control_points(world: &PgPool) -> Result<Vec<ControlPoint>, DbError
 pub async fn store_control_point(world: &PgPool, point: &ControlPoint) -> Result<(), DbError> {
     let captured = to_column(point.captured_ms, TIME_FIELD)?;
     sqlx::query(
-        "INSERT INTO faction_control_point (point_index, territory_id, owner_faction, \
-         captured_ms, capturing_faction, locked_until_ms, credited_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6, $4) ON CONFLICT (point_index) DO UPDATE SET \
+        "INSERT INTO faction_control_point AS held (point_index, territory_id, owner_faction, \
+         captured_ms, locked_until_ms, credited_ms) \
+         VALUES ($1, $2, $3, $4, $5, $4) ON CONFLICT (point_index) DO UPDATE SET \
          territory_id = EXCLUDED.territory_id, owner_faction = EXCLUDED.owner_faction, \
-         captured_ms = EXCLUDED.captured_ms, capturing_faction = EXCLUDED.capturing_faction, \
-         locked_until_ms = EXCLUDED.locked_until_ms, credited_ms = CASE \
-         WHEN faction_control_point.owner_faction <> EXCLUDED.owner_faction \
-         OR faction_control_point.captured_ms <> EXCLUDED.captured_ms \
-         THEN EXCLUDED.credited_ms ELSE faction_control_point.credited_ms END",
+         captured_ms = EXCLUDED.captured_ms, locked_until_ms = EXCLUDED.locked_until_ms, \
+         credited_ms = EXCLUDED.credited_ms \
+         WHERE held.captured_ms < EXCLUDED.captured_ms \
+         AND held.locked_until_ms <= EXCLUDED.captured_ms",
     )
     .bind(i16::from(point.index))
     .bind(narrow::<i16>(i64::from(point.territory), TERRITORY_FIELD)?)
     .bind(i16::from(point.owner))
     .bind(captured)
-    .bind(i16::from(point.capturing))
     .bind(to_column(point.locked_until_ms, TIME_FIELD)?)
     .execute(world)
     .await?;
+    Ok(())
+}
+
+/// The captures that run on layer `layer`: the faction by control point index.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails and [`DbError::OutOfRange`] for a stored
+/// value the program's type cannot hold.
+pub async fn running_captures(world: &PgPool, layer: u16) -> Result<BTreeMap<u8, u8>, DbError> {
+    let rows: Vec<(i16, i16)> =
+        sqlx::query_as("SELECT point_index, faction FROM faction_control_capture WHERE layer = $1")
+            .bind(i32::from(layer))
+            .fetch_all(world)
+            .await?;
+    rows.into_iter()
+        .map(|(index, faction)| {
+            Ok((
+                narrow(i64::from(index), INDEX_FIELD)?,
+                narrow(i64::from(faction), FACTION_FIELD)?,
+            ))
+        })
+        .collect()
+}
+
+/// Stores that faction `faction` takes control point `index` on layer `layer` now, or that no
+/// capture runs there (0).
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn store_capture(
+    world: &PgPool,
+    layer: u16,
+    index: u8,
+    faction: u8,
+) -> Result<(), DbError> {
+    let query = if faction == NO_FACTION {
+        sqlx::query("DELETE FROM faction_control_capture WHERE layer = $1 AND point_index = $2")
+            .bind(i32::from(layer))
+            .bind(i16::from(index))
+    } else {
+        sqlx::query(
+            "INSERT INTO faction_control_capture (layer, point_index, faction) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (layer, point_index) DO UPDATE SET faction = EXCLUDED.faction",
+        )
+        .bind(i32::from(layer))
+        .bind(i16::from(index))
+        .bind(i16::from(faction))
+    };
+    query.execute(world).await?;
     Ok(())
 }
 
@@ -360,6 +412,47 @@ mod infra_tests {
     const IN_WINDOW_MS: u64 = SLOT_MS - RACE_WINDOW_MS + 600_000;
     const TEN_SECONDS_MS: u64 = 10_000;
 
+    /// Two layers take the same fort: the first take locks it for both, and each layer sees
+    /// only its own running captures.
+    #[tokio::test]
+    async fn a_fort_has_one_owner_and_each_layer_its_own_captures() {
+        const LAYERS: [u16; 2] = [1, 2];
+        with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let take = |owner: u8, captured_ms: u64| ControlPoint {
+                index: FORT,
+                territory: TERRITORY,
+                owner,
+                captured_ms,
+                locked_until_ms: captured_ms + FORT_LOCK_MS,
+            };
+            let first = take(OWNER_FACTION, MIDNIGHT_MS);
+            store_control_point(pool, &first).await.expect("first");
+            let locked = take(ATTACKING_FACTION, MIDNIGHT_MS + TEN_SECONDS_MS);
+            store_control_point(pool, &locked).await.expect("locked");
+            assert_eq!(control_points(pool).await.expect("points"), [first]);
+            let after = take(ATTACKING_FACTION, MIDNIGHT_MS + FORT_LOCK_MS);
+            store_control_point(pool, &after).await.expect("after");
+            assert_eq!(control_points(pool).await.expect("points"), [after]);
+
+            for (layer, faction) in LAYERS.into_iter().zip([OWNER_FACTION, ATTACKING_FACTION]) {
+                store_capture(pool, layer, FORT, faction)
+                    .await
+                    .expect("capture");
+            }
+            store_capture(pool, LAYERS[0], FORT, NO_FACTION)
+                .await
+                .expect("ended");
+            let running = async |layer| running_captures(pool, layer).await.expect("captures");
+            assert!(running(LAYERS[0]).await.is_empty());
+            assert_eq!(
+                running(LAYERS[1]).await,
+                BTreeMap::from([(FORT, ATTACKING_FACTION)])
+            );
+        })
+        .await;
+    }
+
     async fn attacker_points(pool: &PgPool) -> i64 {
         sqlx::query_scalar(
             "SELECT points FROM territory_influence WHERE territory_id = $1 AND faction = $2",
@@ -400,7 +493,6 @@ mod infra_tests {
                         territory: TERRITORY,
                         owner: ATTACKING_FACTION,
                         captured_ms: IN_WINDOW_MS,
-                        capturing: NO_FACTION,
                         locked_until_ms: 0,
                     },
                 )

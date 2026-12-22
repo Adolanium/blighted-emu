@@ -31,6 +31,7 @@ mod gather_nodes;
 mod invasions;
 mod issues;
 mod items;
+mod layer;
 mod log_out_state;
 mod login_ban;
 mod loot_tracker;
@@ -106,7 +107,8 @@ pub use contact::{
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
     RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, TOWERS_PER_TERRITORY,
-    control_points, in_race_window, is_tower, store_control_point, with_bonus,
+    control_points, in_race_window, is_tower, running_captures, store_capture, store_control_point,
+    with_bonus,
 };
 pub use economy_check::{
     ChangeKind, EconomyChange, EconomyDay, EconomyTotals, JumpRule, ReasonJump, check_economy_day,
@@ -119,7 +121,9 @@ pub use entitlements::{
 pub use entity::{MAX_ENTITY_NUMBER, next_entity_number};
 pub use error::DbError;
 pub use faction::SavedFaction;
-pub use gather_nodes::{NODE_ID_LEN, SavedGatherNode, level_gather_nodes, save_gather_node};
+pub use gather_nodes::{
+    NODE_ID_LEN, SHARED_LAYER, SavedGatherNode, level_gather_nodes, save_gather_node,
+};
 pub use invasions::{
     DARKNESS_INVASION_LEVEL, DarknessRow, DarknessStep, InvasionScheduled, TerritoryDarkness,
     TerritoryUpgrade, UPGRADE_TIER_MAX, apply_darkness, darkness_rows, fill_invasion_roster,
@@ -135,6 +139,7 @@ pub use items::{
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
     save_character_items,
 };
+pub use layer::{SavedLayer, character_layer, save_character_layer};
 pub use log_out_state::{
     ENDLESS_COOLDOWN_END_US, SavedAbilityCooldown, SavedLogOutState, SavedVitals,
 };
