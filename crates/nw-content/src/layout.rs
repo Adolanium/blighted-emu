@@ -227,7 +227,7 @@ pub enum Source {
     Retail,
     /// Made by `content-tool` from the install (`NW_GAME_DIR`).
     Install,
-    /// Capture-made: the realm data pack (`just realm-data`).
+    /// Capture-made: recorded retail play, no install holds this data.
     Pack,
     /// Made from other content files (and the install; the AI data also reads `Server.pak`).
     Derived,
@@ -236,12 +236,12 @@ pub enum Source {
 }
 
 impl Source {
-    /// The name the manifest and the status table show.
+    /// The name the status table and the folder's guide show.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Retail => "retail",
             Self::Install => "install",
-            Self::Pack => "pack",
+            Self::Pack => "capture",
             Self::Derived => "derived",
             Self::Merged => "merged",
         }

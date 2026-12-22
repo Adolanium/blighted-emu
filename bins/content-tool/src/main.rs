@@ -416,15 +416,16 @@ enum Command {
     /// client bot. Needs no game install.
     QuestGuide,
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
-    /// positions, manifest sizes and, with --pack, the pack rows. Prints a report and fails when
-    /// it found an error. Writes nothing.
+    /// positions and manifest sizes. Prints a report and fails when it found an error. Writes
+    /// nothing.
     CheckTables {
         /// A realm pack zip: each of its rows must still be in the folder's tables.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         pack: Option<PathBuf>,
     },
     /// Makes or installs the realm data pack: the capture-made tables, scrubbed of player data
-    /// (README, "Content data").
+    /// (for maintainers).
+    #[command(hide = true)]
     RealmPack {
         /// What to do.
         #[command(subcommand)]
@@ -461,23 +462,22 @@ impl Command {
 #[derive(Subcommand)]
 enum ContentAction {
     /// Builds every content file in registry order. A file that exists, is in the manifest and
-    /// is newer than its inputs is kept. The capture-made files come from the realm data pack
-    /// only (`just realm-data`).
+    /// is newer than its inputs is kept. The capture-made files are never built.
     Build {
         /// Builds every file again.
         #[arg(long)]
         rebuild: bool,
-        /// Builds only the tables made from the capture-made ones (`just realm-data`).
+        /// Builds only the tables made from the capture-made ones.
         #[arg(long)]
         derived: bool,
     },
     /// Prints every content file with its topic, source, state (ok, old, missing) and when it
     /// was made.
     Status,
-    /// Records pack files that a tool outside this program wrote (the capture tools of the
+    /// Records capture-made files that a tool outside this program wrote (the capture tools of the
     /// private tools repository) in the manifest as they are now. A step records its own files.
     Record {
-        /// The registry names of the pack files (`content status` lists them as `pack`).
+        /// The registry names of the files (`content status` lists them as `capture`).
         #[arg(required = true)]
         files: Vec<String>,
     },
@@ -1370,12 +1370,12 @@ fn print_build_line(line: &BuildLine, layout: &ContentLayout, server_pak: &Path)
             server_pak.display()
         ),
         BuildOutcome::NoPack(files) => println!(
-            "{what}: skipped, it reads the capture-made {}: install the realm data pack (just realm-data <pack.zip>)",
+            "{what}: skipped, it reads the capture-made {}, not in the content folder",
             files.join(", ")
         ),
-        BuildOutcome::PackMissing => println!(
-            "{what}: missing; it is capture-made: install the realm data pack (just realm-data <pack.zip>)"
-        ),
+        BuildOutcome::PackMissing => {
+            println!("{what}: missing; it is capture-made, no step builds it from the install")
+        }
     }
 }
 
