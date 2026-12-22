@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use nw_protocol::launcher_api::{
     DISCORD_AUTHORIZE_URL, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode,
-    DiscordPoll, DiscordPollReply, DiscordStart, ErrorBody, INFO_PATH, LOGIN_PATH, LOGOUT_PATH,
-    LauncherInfo, LauncherSession, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials,
-    PlayReply, REGISTER_PATH, RecoveryCodes, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH,
-    TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
+    DiscordPoll, DiscordPollReply, DiscordStart, ErrorBody, INFO_PATH, LAYERS_PATH, LOGIN_PATH,
+    LOGOUT_PATH, LauncherInfo, LauncherSession, LayerWishes, LayersReply, NEWS_SOURCE_PATH,
+    NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH, RecoveryCodes,
+    TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH, TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::{StatusCode, Url};
@@ -103,17 +103,28 @@ impl LauncherApi {
     /// The server's news feed address, asked within `time_limit`. `None` when the server has no
     /// news: it names no feed, or it is an older server without the news path (`404`).
     pub fn news_source(&self, time_limit: Duration) -> Result<Option<String>, ApiError> {
-        let response = self
+        let request = self
             .client
             .get(self.url(NEWS_SOURCE_PATH))
-            .timeout(time_limit)
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let source: NewsSource = check_status(response)?.json().map_err(ApiError::BadReply)?;
-        Ok(source.news_url)
+            .timeout(time_limit);
+        let source: Option<NewsSource> = self.call_new(request)?;
+        Ok(source.and_then(|source| source.news_url))
+    }
+
+    /// The live layers of the server's worlds; none on an older server without layers (`404`).
+    pub fn layers(&self) -> Result<LayersReply, ApiError> {
+        let reply = self.call_new(self.client.get(self.url(LAYERS_PATH)))?;
+        Ok(reply.unwrap_or_default())
+    }
+
+    /// Tells the server the player's wish for the layers, before [`Self::play`].
+    pub fn wish_layers(&self, launcher_token: &str, wishes: &LayerWishes) -> Result<(), ApiError> {
+        self.tell(
+            self.client
+                .post(self.url(LAYERS_PATH))
+                .bearer_auth(launcher_token)
+                .json(wishes),
+        )
     }
 
     /// Makes a password account and logs in.
@@ -137,13 +148,11 @@ impl LauncherApi {
 
     /// Ends the launcher session.
     pub fn logout(&self, launcher_token: &str) -> Result<(), ApiError> {
-        let response = self
-            .client
-            .post(self.url(LOGOUT_PATH))
-            .bearer_auth(launcher_token)
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        check_status(response).map(drop)
+        self.tell(
+            self.client
+                .post(self.url(LOGOUT_PATH))
+                .bearer_auth(launcher_token),
+        )
     }
 
     /// Starts a Discord login.
@@ -204,16 +213,14 @@ impl LauncherApi {
 
     /// Turns the authenticator off with a code of the app or a recovery code.
     pub fn totp_off(&self, launcher_token: &str, code: &str) -> Result<(), ApiError> {
-        let response = self
-            .client
-            .post(self.url(TOTP_OFF_PATH))
-            .bearer_auth(launcher_token)
-            .json(&TotpCode {
-                code: code.to_owned(),
-            })
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        check_status(response).map(drop)
+        self.tell(
+            self.client
+                .post(self.url(TOTP_OFF_PATH))
+                .bearer_auth(launcher_token)
+                .json(&TotpCode {
+                    code: code.to_owned(),
+                }),
+        )
     }
 
     fn url(&self, path: &str) -> String {
@@ -223,6 +230,25 @@ impl LauncherApi {
     fn call<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, ApiError> {
         let response = request.send().map_err(ApiError::Unreachable)?;
         check_status(response)?.json().map_err(ApiError::BadReply)
+    }
+
+    /// A call of a path that older servers do not have: their `404` gives `None`.
+    fn call_new<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<Option<T>, ApiError> {
+        let response = request.send().map_err(ApiError::Unreachable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let reply = check_status(response)?.json().map_err(ApiError::BadReply)?;
+        Ok(Some(reply))
+    }
+
+    /// A call whose reply has no body.
+    fn tell(&self, request: RequestBuilder) -> Result<(), ApiError> {
+        let response = request.send().map_err(ApiError::Unreachable)?;
+        check_status(response).map(drop)
     }
 }
 

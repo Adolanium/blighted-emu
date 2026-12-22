@@ -229,6 +229,25 @@ pub fn discord_log_in(app: AppHandle, state: State<'_, AppState>) {
     run_job(&app, job);
 }
 
+/// Reads the layers of the connected server again.
+#[tauri::command]
+pub fn read_layers(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).read_layers();
+    run_job(&app, job);
+}
+
+/// Keeps the layer the player chose for a world; none leaves the choice to the server.
+#[tauri::command]
+pub fn choose_layer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    world_id: String,
+    layer: Option<u16>,
+) {
+    lock(&state.session).choose_layer(world_id, layer);
+    send_view(&app);
+}
+
 /// Starts the game.
 #[tauri::command]
 pub fn play(app: AppHandle, state: State<'_, AppState>) {

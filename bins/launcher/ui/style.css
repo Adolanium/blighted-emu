@@ -191,6 +191,8 @@ button:disabled { opacity: .45; cursor: default; }
 .account { display: grid; gap: 10px; }
 #password-login { display: grid; gap: 10px; }
 #logged-in { display: grid; gap: 10px; justify-items: start; }
+.layers { width: 100%; display: grid; gap: 6px; justify-items: start; }
+#layer-worlds { width: 100%; }
 .play {
   width: 100%;
   padding: 15px 0;
