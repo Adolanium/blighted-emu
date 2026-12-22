@@ -9,7 +9,7 @@ const START_MS = 1_000_000;
 const STEP_MS = 1000;
 const PAGE_URL = 'http://127.0.0.1:9102/metrics';
 
-const sim = (id, players = 1, max = 10) => ({ id, players, max_players: max });
+const sim = (id, players = 1, max = 10) => ({ id, players, max_players: max, layer: 1, takes_players: true, late_permille: 0 });
 const page = (up, p99) => ({ url: PAGE_URL, up, tick_avg_ms: p99, tick_p99_ms: p99 });
 const view = (sims, metrics = []) => ({ sims, metrics, tick_budget_ms: BUDGET_MS });
 const states = (statuses) => [...statuses.values()].map((status) => [status.name, status.state]);
@@ -51,6 +51,16 @@ test('an instance sim shows its game mode and players; one without snapshots is 
   assert.deepEqual(statusText(blind, START_MS), {
     reason: 'no snapshots',
     detail: '1 / 1000 players: its players are not listed',
+  });
+});
+
+test('a sim with late ticks says that it takes no new players', () => {
+  const late = { ...sim('sim-5', 4), layer: 2, takes_players: false, late_permille: 125 };
+  const shown = nextStatuses(null, view([late]), START_MS).get('sim:sim-5');
+  assert.deepEqual([shown.name, shown.state], ['sim-5 · layer 2', STATUS_STATES.STRAINED]);
+  assert.deepEqual(statusText(shown, START_MS), {
+    reason: 'late ticks',
+    detail: '4 / 10 players: takes no new players, 12.5 % of its ticks are late',
   });
 });
 

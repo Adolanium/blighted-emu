@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, levelRequest, maintenanceRequest, masteryName,
-  mapDistance, masteryRankRequest, masteryRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest,
+  MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, maintenanceRequest, masteryName,
+  mapDistance, masteryRankRequest, masteryRequest, moveBlockRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest,
   spawnRequest, teleportRequest,
 } from './gm.js';
 
@@ -53,9 +53,9 @@ test('bring everyone moves each other player but no bot and not the target', () 
 });
 
 test('an event start needs an event and a point', () => {
-  assert.deepEqual(eventStartRequest('invasion', '1', '2', '3'), { request: { event: 'invasion', x: 1, y: 2, z: 3 } });
-  assert.ok(eventStartRequest('', '1', '2', '3').error);
-  assert.ok(eventStartRequest('invasion', '', '2', '3').error);
+  assert.deepEqual(eventStartRequest('invasion', '1', '2', '3', 2), { request: { event: 'invasion', x: 1, y: 2, z: 3, layer: 2 } });
+  assert.ok(eventStartRequest('', '1', '2', '3', 1).error);
+  assert.ok(eventStartRequest('invasion', '', '2', '3', 1).error);
 });
 
 test('a quest start names its objective', () => {
@@ -82,13 +82,24 @@ test('an item request needs an id and a whole quantity', () => {
 
 test('a spawn request checks the level and the count', () => {
   const fields = { vitals: 'Wolf', level: '10', count: '3', x: '1', y: '2', z: '3' };
-  assert.deepEqual(spawnRequest(fields), {
-    request: { vitals: 'Wolf', level: 10, count: 3, x: 1, y: 2, z: 3 },
+  assert.deepEqual(spawnRequest(fields, 2), {
+    request: { vitals: 'Wolf', level: 10, count: 3, x: 1, y: 2, z: 3, layer: 2 },
   });
-  assert.ok(spawnRequest({ ...fields, vitals: ' ' }).error);
-  assert.ok(spawnRequest({ ...fields, level: '66' }).error);
-  assert.ok(spawnRequest({ ...fields, count: String(MAX_SPAWN + 1) }).error);
-  assert.ok(spawnRequest({ ...fields, x: 'far' }).error);
+  assert.ok(spawnRequest({ ...fields, vitals: ' ' }, 1).error);
+  assert.ok(spawnRequest({ ...fields, level: '66' }, 1).error);
+  assert.ok(spawnRequest({ ...fields, count: String(MAX_SPAWN + 1) }, 1).error);
+  assert.ok(spawnRequest({ ...fields, x: 'far' }, 1).error);
+});
+
+test('a move to another layer keeps the place', () => {
+  const player = { entity: 41, name: 'Ada', x: 1, y: 2, z: 3 };
+  assert.deepEqual(layerMoveRequest(player, 2), { entity: 41, x: 1, y: 2, z: 3, layer: 2 });
+});
+
+test('a block move needs a block and a sim', () => {
+  assert.deepEqual(moveBlockRequest(1, '5', 'sim-b'), { request: { layer: 1, block: 5, to: 'sim-b' } });
+  assert.ok(moveBlockRequest(1, '', 'sim-b').error);
+  assert.ok(moveBlockRequest(1, '5', '').error);
 });
 
 test('a stop names an event', () => {

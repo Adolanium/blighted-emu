@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use nw_bus::{AdminAction, AdminCommand, AdminReply, BusId, Point, RunningEvent};
+use nw_bus::{AdminAction, AdminCommand, AdminReply, BusId, LayerId, Point, RunningEvent};
 use nw_db::AdminRank;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +77,8 @@ pub const PROGRESSION_ROUTE: &str = "/api/gm/progression";
 pub const MAINTENANCE_ROUTE: &str = "/api/gm/maintenance";
 /// `POST`: stops the maintenance countdown; logins open again.
 pub const MAINTENANCE_CANCEL_ROUTE: &str = "/api/gm/maintenance-cancel";
+/// Gives a map block of a layer to another sim of the layer ([`MoveBlockRequest`]).
+pub const MOVE_BLOCK_ROUTE: &str = "/api/gm/move-block";
 
 /// Lowest rank of a kick: the moderator role.
 pub const KICK_RANK: AdminRank = crate::staff::MODERATOR;
@@ -119,6 +121,7 @@ pub fn gm_routes() -> Router<AppState> {
         .route(PROGRESSION_ROUTE, get(progression))
         .route(MAINTENANCE_ROUTE, post(maintenance))
         .route(MAINTENANCE_CANCEL_ROUTE, post(cancel_maintenance))
+        .route(MOVE_BLOCK_ROUTE, post(move_block))
 }
 
 /// A player to move to a point.
@@ -132,6 +135,20 @@ pub struct TeleportRequest {
     pub y: f32,
     /// Up, metres.
     pub z: f32,
+    /// The layer to move it to; `None` keeps it on its own.
+    #[serde(default)]
+    pub layer: Option<LayerId>,
+}
+
+/// A map block to give to another sim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveBlockRequest {
+    /// The layer.
+    pub layer: LayerId,
+    /// The block's number in the map cut.
+    pub block: u16,
+    /// The sim that takes it.
+    pub to: BusId,
 }
 
 /// A player to move to another.
@@ -177,6 +194,14 @@ pub struct EventStartRequest {
     pub y: f32,
     /// Up, metres.
     pub z: f32,
+    /// The layer; the first one when the request names none.
+    #[serde(default = "first_layer")]
+    pub layer: LayerId,
+}
+
+/// The layer of a point that comes without one.
+const fn first_layer() -> LayerId {
+    LayerId::FIRST
 }
 
 /// An event to stop.
@@ -279,6 +304,9 @@ pub struct SpawnRequest {
     pub z: f32,
     /// How many.
     pub count: u32,
+    /// The layer; the first one when the request names none.
+    #[serde(default = "first_layer")]
+    pub layer: LayerId,
 }
 
 /// GM mobs to remove; empty: every GM mob.
@@ -316,8 +344,8 @@ struct AuditQuery {
 enum Owner {
     /// The sim that owns this player.
     Player(u64),
-    /// The sim that owns the cell of this point.
-    Point(f32, f32),
+    /// The sim that runs this point of this layer.
+    Point(LayerId, Point),
 }
 
 /// One audited GM command.
@@ -368,7 +396,7 @@ impl Gm<'_> {
             let state = lock(live.state());
             match owner {
                 Owner::Player(entity) => state.sim_of_player(entity),
-                Owner::Point(x, y) => state.sim_at(x, y),
+                Owner::Point(layer, at) => state.sim_at(layer, at),
             }
         };
         let Some(sim) = sim else {
@@ -431,6 +459,10 @@ pub(crate) fn answer(reply: Result<AdminReply, SendError>) -> (StatusCode, Strin
         Ok(AdminReply::Events { running }) => {
             (StatusCode::OK, format!("{} events running", running.len()))
         }
+        Ok(AdminReply::Lines { lines }) => (StatusCode::OK, lines.join("\n")),
+        Ok(AdminReply::Place { at, .. }) => {
+            (StatusCode::OK, format!("{}, {}, {}", at.x, at.y, at.z))
+        }
         Err(SendError::Timeout) => (StatusCode::GATEWAY_TIMEOUT, "timeout".to_owned()),
         Err(SendError::Bus(error)) => (StatusCode::BAD_GATEWAY, format!("bus: {error}")),
     }
@@ -476,6 +508,7 @@ async fn teleport(
         AdminAction::TeleportPlayer {
             entity: request.entity,
             to,
+            layer: request.layer,
         },
     )
     .await
@@ -496,11 +529,11 @@ async fn teleport_to_player(
     if let Some(refused) = gm.refused(GM_RANK).await {
         return refused;
     }
-    let position = state
+    let place = state
         .live
         .as_ref()
-        .and_then(|live| lock(live.state()).player_position(request.to_entity));
-    let Some([x, y, z]) = position else {
+        .and_then(|live| lock(live.state()).player_place(request.to_entity));
+    let Some((to, layer)) = place else {
         gm.audit("not_found").await;
         return (StatusCode::NOT_FOUND, "no sim shows the player to go to").into_response();
     };
@@ -508,7 +541,8 @@ async fn teleport_to_player(
         Owner::Player(request.entity),
         AdminAction::TeleportPlayer {
             entity: request.entity,
-            to: Point { x, y, z },
+            to,
+            layer,
         },
     )
     .await
@@ -802,15 +836,16 @@ async fn start_event(
     if let Some(refused) = gm.refused(GM_RANK).await {
         return refused;
     }
+    let at = Point {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    };
     gm.send(
-        Owner::Point(request.x, request.y),
+        Owner::Point(request.layer, at),
         AdminAction::StartEvent {
             event: request.event.clone(),
-            at: Point {
-                x: request.x,
-                y: request.y,
-                z: request.z,
-            },
+            at,
         },
     )
     .await
@@ -925,23 +960,24 @@ async fn spawn(
     Json(request): Json<SpawnRequest>,
 ) -> Response {
     let target = format!(
-        "{} x{} at ({}, {})",
-        request.vitals, request.count, request.x, request.y
+        "{} x{} at ({}, {}) on layer {}",
+        request.vitals, request.count, request.x, request.y, request.layer
     );
     let gm = gm(&state, &actor, "spawn", target, &request);
     if let Some(refused) = gm.refused(GM_RANK).await {
         return refused;
     }
+    let at = Point {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    };
     gm.send(
-        Owner::Point(request.x, request.y),
+        Owner::Point(request.layer, at),
         AdminAction::SpawnMobs {
             vitals: request.vitals.clone(),
             level: request.level,
-            at: Point {
-                x: request.x,
-                y: request.y,
-                z: request.z,
-            },
+            at,
             count: request.count,
         },
     )
@@ -1162,8 +1198,32 @@ async fn cancel_maintenance(
     (status, result).into_response()
 }
 
-/// Sends maintenance `action` of `gm` to the director: `done` when it carried it out, `404` when
-/// no countdown ran or there is no bus, else the director's answer.
+/// Gives the map block of `request` to another sim while the world runs, at the director.
+async fn move_block(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<MoveBlockRequest>,
+) -> Response {
+    let target = format!(
+        "block {} of layer {} to {}",
+        request.block, request.layer, request.to
+    );
+    let gm = gm(&state, &actor, "move_block", target, &request);
+    if let Some(refused) = gm.refused(GM_RANK).await {
+        return refused;
+    }
+    let action = AdminAction::MoveBlock {
+        layer: request.layer,
+        block: request.block,
+        to: request.to.clone(),
+    };
+    let (status, result) = director_answer(&state, &gm, action, "the block moves").await;
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+/// Sends `action` of `gm` to the director: `done` when it carried it out, `404` when no
+/// countdown ran or there is no bus, else the director's answer.
 async fn director_answer(
     state: &AppState,
     gm: &Gm<'_>,
@@ -1316,6 +1376,7 @@ pub(crate) mod tests {
             let mut live = lock(&live_state);
             live.snapshot_part(SimSnapshot {
                 sim: sim(),
+                layer: Some(LayerId::FIRST),
                 time_ms: 1,
                 part: 0,
                 parts: 1,
@@ -1333,18 +1394,14 @@ pub(crate) mod tests {
                 mob_counts: None,
             });
             live.table(
-                CellTable {
-                    version: 1,
-                    cell_size_m: 1024.0,
-                    columns: 1,
-                    rows: 1,
-                    sims: vec![SimSlot {
+                CellTable::one_sim(
+                    SimSlot {
                         id: sim(),
                         generation: 1,
-                    }],
-                    owners: vec![Some(0)],
-                    maintenance_left_ms: None,
-                },
+                    },
+                    (1, 1),
+                    1024.0,
+                ),
                 1,
             );
             live.heartbeat(
@@ -1355,6 +1412,10 @@ pub(crate) mod tests {
                     max_players: 1,
                     level: "lv".to_owned(),
                     instance: None,
+                    layer: Some(LayerId::FIRST),
+                    blocks: Vec::new(),
+                    takes_players: true,
+                    late_permille: 0,
                     mob_id_block: 1,
                     snapshot_interval_ms: 0,
                 },
@@ -1605,6 +1666,7 @@ pub(crate) mod tests {
             let live = fixture.state.live.as_ref().expect("live");
             lock(live.state()).snapshot_part(SimSnapshot {
                 sim: instance_sim.clone(),
+                layer: None,
                 time_ms: 1,
                 part: 0,
                 parts: 1,
@@ -1641,8 +1703,36 @@ pub(crate) mod tests {
         assert_eq!(status(&fixture, request).await, StatusCode::OK);
         assert!(matches!(
             sent(&fixture)[..],
-            [AdminAction::TeleportPlayer { entity: PLAYER, to: Point { x, .. } }] if x == OTHER_X
+            [AdminAction::TeleportPlayer {
+                entity: PLAYER,
+                to: Point { x, .. },
+                layer: Some(LayerId::FIRST),
+            }] if x == OTHER_X
         ));
+    }
+
+    #[tokio::test]
+    async fn a_block_move_goes_to_the_director() {
+        let fixture = fixture();
+        answer_next(&fixture, Some(AdminReply::Done));
+        let body = serde_json::json!({ "layer": 2, "block": 5, "to": SIM });
+        assert_eq!(
+            status(&fixture, post(MOVE_BLOCK_ROUTE, &body)).await,
+            StatusCode::OK
+        );
+        let second = LayerId::try_from(2).expect("layer");
+        assert_eq!(
+            sent_to(&fixture),
+            [(
+                Target::Director,
+                AdminAction::MoveBlock {
+                    layer: second,
+                    block: 5,
+                    to: sim(),
+                }
+            )]
+        );
+        assert_eq!(results(&fixture), ["the block moves"]);
     }
 
     #[tokio::test]
@@ -1669,10 +1759,15 @@ pub(crate) mod tests {
         let off_grid = serde_json::json!({
             "vitals": "Wolf", "level": 10, "x": 5000.0, "y": 100.0, "z": 5.0, "count": 1
         });
-        assert_eq!(
-            status(&fixture, post(SPAWN_ROUTE, &off_grid)).await,
-            StatusCode::NOT_FOUND
-        );
+        let other_layer = serde_json::json!({
+            "vitals": "Wolf", "level": 10, "x": 100.0, "y": 100.0, "z": 5.0, "count": 1, "layer": 2
+        });
+        for nowhere in [off_grid, other_layer] {
+            assert_eq!(
+                status(&fixture, post(SPAWN_ROUTE, &nowhere)).await,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     #[tokio::test]
