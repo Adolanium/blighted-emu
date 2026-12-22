@@ -135,6 +135,24 @@ mod tests {
         }
     }
 
+    /// No weapon of the build needs an attribute, so the server has no rule for them.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn no_weapon_needs_an_attribute() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables.weapon_item_definitions;
+        for row in tables.iter().flat_map(|table| &table.rows) {
+            let needs = [
+                row.required_strength,
+                row.required_dexterity,
+                row.required_intelligence,
+                row.required_focus,
+            ];
+            let needs = needs.into_iter().flatten().any(|need| need > 0);
+            assert!(!needs, "{}", row.weapon_id);
+        }
+    }
+
     /// An item with a weapon row gives that row's tags and types; one with none gives its
     /// classes alone. The case of an id does not matter.
     #[test]

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use nw_content::player_script::{HostCall, Node, NodeId};
@@ -17,13 +17,13 @@ use super::{Arguments, Host, Left, Machine, Run, Target, block_at};
 use crate::slayer_script::MachineError;
 use crate::slayer_script::memory::Pieces;
 use crate::slayer_script::plan::{Exit, Inputs, Place, Plan, Plans, Step};
-use crate::slayer_script::value::{Code, Value};
+use crate::slayer_script::value::{Code, ObjectId, Value};
 
 /// How many times a function is run through while blocks of it are still not reached: each time
 /// it comes with other arguments.
-const MOST_TRIES: u32 = 4;
+const MOST_TRIES: u32 = 16;
 /// How many of these may start on a forced path, whose objects are not what a real run leaves.
-const MOST_FORCED_TRIES: u32 = 2;
+const MOST_FORCED_TRIES: u32 = 8;
 /// The blocks one call may run on a forced path, where a loop may never end.
 const MOST_BLOCKS: u64 = 20_000;
 /// The addresses of the program. A forced path can call a number that is none of them.
@@ -38,6 +38,88 @@ pub struct Cover {
     functions: Mutex<FxHashMap<u64, Reached>>,
     calls: Mutex<BTreeMap<HostCall, BTreeSet<u64>>>,
     settings: Mutex<BTreeSet<i64>>,
+    fields: Mutex<BTreeSet<NoField>>,
+}
+
+/// A field a function asked for that the host's object does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NoField {
+    /// The function.
+    pub function: u64,
+    /// The field.
+    pub offset: i64,
+    /// The object.
+    pub object: ObjectId,
+}
+
+/// The runs of one start of the script under a [`Cover`], and what they really came to: a
+/// forced path does not count.
+#[derive(Debug)]
+pub struct CoverRun {
+    cover: Arc<Cover>,
+    functions: Mutex<FxHashSet<u64>>,
+    calls: Mutex<BTreeSet<HostCall>>,
+    /// Functions, and the first float each call gave one of them, as bits.
+    watch: &'static [u64],
+    watched: Mutex<BTreeSet<u32>>,
+}
+
+impl CoverRun {
+    /// Runs of a start that `cover` watches, with the calls of the functions `watch`.
+    #[must_use]
+    pub fn new(cover: Arc<Cover>, watch: &'static [u64]) -> Self {
+        Self {
+            cover,
+            functions: Mutex::default(),
+            calls: Mutex::default(),
+            watch,
+            watched: Mutex::default(),
+        }
+    }
+
+    /// The functions of the script the runs came to, and the calls of the host they made.
+    #[must_use]
+    pub fn came_to(&self) -> BTreeSet<HostCall> {
+        let functions = locked(&self.functions);
+        let functions = functions.iter().copied().map(HostCall::Function);
+        functions.chain(locked(&self.calls).clone()).collect()
+    }
+
+    /// The first float (xmm1) each call gave a watched function.
+    #[must_use]
+    pub fn watched(&self) -> Vec<f32> {
+        let watched = locked(&self.watched);
+        watched.iter().map(|bits| f32::from_bits(*bits)).collect()
+    }
+
+    /// The machine asks the host for `code`.
+    pub(super) fn asked<H: Host>(&self, machine: &Machine<'_, H>, code: Code) {
+        if let Some(call) = call_of(machine, code) {
+            locked(&self.cover.calls).entry(call.clone()).or_default();
+            if !machine.forced {
+                locked(&self.calls).insert(call);
+            }
+        }
+    }
+
+    /// The machine comes to the function of `plan`.
+    pub(super) fn run<'s, H: Host>(
+        &self,
+        machine: &mut Machine<'s, H>,
+        plans: &Plans<'s>,
+        plan: &Plan<'s>,
+        arguments: &Arguments,
+    ) {
+        if !machine.forced {
+            locked(&self.functions).insert(plan.function.address);
+            if self.watch.contains(&plan.function.address)
+                && let Ok(float) = arguments.floats[1].float()
+            {
+                locked(&self.watched).insert(float.to_bits());
+            }
+        }
+        self.cover.run(machine, plans, plan, arguments);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +170,7 @@ impl Cover {
             functions: Mutex::default(),
             calls: Mutex::default(),
             settings: Mutex::default(),
+            fields: Mutex::default(),
         }
     }
 
@@ -116,16 +199,29 @@ impl Cover {
         locked(&self.settings).clone()
     }
 
-    /// The machine asks the host for `code`.
-    pub(super) fn asked<H: Host>(&self, machine: &Machine<'_, H>, code: Code) {
-        if let Some(call) = call_of(machine, code) {
-            locked(&self.calls).entry(call).or_default();
-        }
+    /// The fields the host's objects do not have.
+    #[must_use]
+    pub fn no_fields(&self) -> BTreeSet<NoField> {
+        locked(&self.fields).clone()
     }
 
-    /// A path of the function at `address` stopped at `error`.
+    /// A path of the function at `address` stopped at `error`, or a function it called did.
     fn stopped<H: Host>(&self, machine: &Machine<'_, H>, address: u64, error: &MachineError) {
+        let (mut address, mut error) = (address, error);
+        while let MachineError::In {
+            function, source, ..
+        } = error
+        {
+            (address, error) = (*function, source);
+        }
         match error {
+            MachineError::NoField { object, offset } => {
+                locked(&self.fields).insert(NoField {
+                    function: address,
+                    offset: *offset,
+                    object: *object,
+                });
+            }
             MachineError::NoSetting(at) => {
                 locked(&self.settings).insert(*at);
             }
@@ -158,7 +254,7 @@ impl Cover {
     /// Runs the function of `plan` with `arguments` through each of its blocks. `machine` goes on
     /// after it, so it runs on a copy; on a forced path it runs on `machine` itself, so no path
     /// holds more than one copy.
-    pub(super) fn run<'s, H: Host>(
+    fn run<'s, H: Host>(
         &self,
         machine: &mut Machine<'s, H>,
         plans: &Plans<'s>,

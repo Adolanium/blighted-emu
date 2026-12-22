@@ -813,6 +813,8 @@ pub struct Components {
     pub(super) state: PlayerState,
     /// The raycast state of the newest spell ([`super::spells`]).
     pub(super) spell_place: SpellPlace,
+    /// How the ray of the shown spell went, as the script set it.
+    pub(super) shown_ray: u32,
     /// The rows of its mount.
     pub(super) mount_rows: MountRows,
     /// The cooldowns ([`set_cooldowns`]).

@@ -11,7 +11,7 @@ use super::MachineError;
 use super::library::{Environment, Library};
 use super::memory::{Heap, Pieces, ProgramPages, Spans};
 use super::plan::{Exit, Inputs, Place, Plan, PlannedBlock, Plans, REGISTER_ARGUMENTS, Step};
-pub use cover::Cover;
+pub use cover::{Cover, CoverRun};
 
 use super::value::{
     Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of, mask,
@@ -160,7 +160,7 @@ pub struct Machine<'s, H> {
     /// The engine's environment of named variables.
     pub environment: Environment,
     /// Runs each function the machine comes to through every block, when set.
-    pub cover: Option<Arc<Cover>>,
+    pub cover: Option<Arc<CoverRun>>,
     /// It runs a path that [`Cover`] forced.
     forced: bool,
     /// The blocks it may still run.

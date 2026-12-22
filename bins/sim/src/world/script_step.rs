@@ -699,6 +699,7 @@ pub(super) fn run_record(
             .iter()
             .any(|mode| tables.modes_without_mounts.contains(&mode.to_lowercase())),
         in_housing_plot: player.travel.inside().is_some(),
+        female: player.look.is_some_and(|look| look.is_female()),
         ownership_messages: std::mem::take(&mut player.script.messages),
     };
     let hit = player.script.hit.take();

@@ -530,7 +530,7 @@ mod local_data_tests {
                     && counter == from
                 {
                     start
-                        .on(&mut runner)
+                        .on(&mut runner, 0.0)
                         .map_err(|error| format!("record {counter} (start): {error}"))?;
                 }
                 let step = runner
@@ -996,7 +996,7 @@ mod local_data_tests {
         const FIGHTS: [bool; 5] = [false, false, true, true, false];
         let gear = gear(MAIN_HAND_1);
         let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
-        Start::State(STATE).on(&mut runner).unwrap();
+        Start::State(STATE).on(&mut runner, 0.0).unwrap();
         let mut record = InputRecord {
             mask: 2273,
             u16_after_mask: 36,

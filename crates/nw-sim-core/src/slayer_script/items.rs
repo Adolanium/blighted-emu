@@ -21,10 +21,16 @@ use super::value::{Address, Code, DWORD, QWORD, Value};
 pub(super) const WEAPON_OF_HOLD: u64 = 0x1_4254_2600;
 /// Where a hold has the holder of its count.
 const HOLD_HOLDER: i64 = QWORD as i64;
-/// The ctx's entry `0xbb0` (`FUN_14489ebd0`): (ctx); whether the item in the active slot (the
-/// paperdoll interface's entry `0x118`) is a `Weapon`, the same class test.
-pub(super) const ACTIVE_IS_WEAPON: u64 = 0x1_4489_ebd0;
-const ACTIVE_SLOT: i64 = 0x118;
+/// The ctx's entry `0xbb0` (`FUN_14489ebd0`): (ctx, slot alias); whether the item in
+/// the alias's slot (the paperdoll's entry `0x118`) is a `Weapon`, the same class test.
+pub(super) const ALIAS_IS_WEAPON: u64 = 0x1_4489_ebd0;
+/// The ctx's entry `0x1368` (`FUN_144898560`): (ctx, slot alias); whether the player meets
+/// the needs of the weapon in the alias's slot (`Weapon` `m_isRequirementsMet`, which `FUN_1436815b0` sets from the
+/// player's attributes); false for a slot that is none of [`WEAPON_SLOTS`]. No weapon of the build
+/// needs any attribute (`WeaponItemDefinitions`), so each one's needs are met.
+pub(super) const WEAPON_NEEDS_MET: u64 = 0x1_4489_8560;
+/// The bits of the weapon slots (`FUN_145c6be70`).
+const WEAPON_SLOTS: u32 = 0x3f20_0200;
 /// `FUN_145c68500`: (item); whether the item may be in the hand: its item row's test, and not
 /// broken where the broken test is on (the ctx's entry `0x1430`, the same read as
 /// `ActionConditionIfItemInSlotEquippable`, `FUN_142c35dd0`).
@@ -172,7 +178,8 @@ pub(super) fn answer(
     let test: fn(ItemUse) -> bool = match function {
         _ if function == KEEPS_OLD_STATE.1 => return Some(Ok(truth(false))),
         WEAPON_OF_HOLD => return Some(weapon_of_hold(machine, arguments)),
-        ACTIVE_IS_WEAPON => return Some(active_is_weapon(machine, arguments)),
+        ALIAS_IS_WEAPON => return Some(alias_is_weapon(machine, arguments)),
+        WEAPON_NEEDS_MET => return Some(weapon_needs_met(machine, arguments)),
         ITEM_EQUIPPABLE => {
             let equippable = arguments.integers[0]
                 .address()
@@ -264,23 +271,42 @@ fn is_weapon(host: &PlayerHost, item: Value) -> Result<bool, MachineError> {
     }
 }
 
-/// Runs [`ACTIVE_IS_WEAPON`].
-fn active_is_weapon(
+/// The slot of the slot alias that a ctx entry with `arguments` got: (ctx, alias). The entry
+/// hands it to the paperdoll as it came.
+fn asked_slot(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<i32, MachineError> {
+    let (paperdoll, alias) = super::hands::asked(machine, arguments)?;
+    let slot = super::hands::slot_of(machine, paperdoll, super::hands::SLOT_OF_ALIAS, alias)?;
+    Ok(slot.cast_signed())
+}
+
+/// Whether the item in `slot` is a `Weapon`.
+fn slot_has_weapon(machine: &mut Machine<'_, PlayerHost>, slot: i32) -> Result<bool, MachineError> {
+    let item = machine.read(machine.host.hold_of(slot), QWORD)?;
+    is_weapon(&machine.host, item)
+}
+
+/// Runs [`ALIAS_IS_WEAPON`].
+fn alias_is_weapon(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<Returned, MachineError> {
-    let paperdoll = super::hands::paperdoll_of(machine, arguments)?;
-    let table = machine.read(paperdoll, QWORD)?.address()?;
-    let slot = machine.call(
-        Target::Slot {
-            table,
-            slot: ACTIVE_SLOT,
-        },
-        &Arguments::integers(&[Value::Address(paperdoll)]),
-    )?;
-    let slot = low_dword(slot.integer)?.cast_signed();
-    let item = machine.read(machine.host.hold_of(slot), QWORD)?;
-    is_weapon(&machine.host, item).map(truth)
+    let slot = asked_slot(machine, arguments)?;
+    slot_has_weapon(machine, slot).map(truth)
+}
+
+/// Runs [`WEAPON_NEEDS_MET`].
+fn weapon_needs_met(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let slot = asked_slot(machine, arguments)?;
+    let in_weapon_slot = 1u32
+        .checked_shl(slot.cast_unsigned())
+        .is_some_and(|bit| WEAPON_SLOTS & bit != 0);
+    Ok(truth(in_weapon_slot && slot_has_weapon(machine, slot)?))
 }
 
 /// Runs [`TAGS`] or [`OFF_HAND_TAGS`]. The host keeps each list it made for the next call.

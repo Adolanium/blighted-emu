@@ -13,20 +13,24 @@ use super::components::{SpellPlace, flag};
 use super::extras::{named, tell, truth_of};
 use super::machine::{Arguments, Machine, Returned};
 use super::player::{PlayerHost, input_record, own_place, vector};
-use super::steps::StepAction;
+use super::steps::{StepAction, low_dword};
 use super::value::Value;
 
 /// The slots of the `MagicComponent`'s table `0x148541ec8` the script calls: the raycast state
 /// (ctx `0x10e0` `FUN_14488b9f0`; the same call as `ActionConditionSpellSpawnLocationState`
-/// `FUN_142c8aee0`), the spell shown at the aim and how its ray went (ctx `0xf38`, `0xf40`),
-/// which only tell the client's own screen (`FUN_1435557b0`, `FUN_143555550`), and whether the
+/// `FUN_142c8aee0`), the spell shown at the aim (ctx `0xf38`), which only tells the client's own
+/// screen (`FUN_1435557b0`), how its ray went (ctx `0xf40`, `FUN_146924a60`), which the script
+/// reads again (ctx `0x10d8`, `FUN_14488b9c0`; the client code that sets it to 2, the number the
+/// script waits for, is Unknown), and whether the
 /// aim of a heal runs (ctx `0x6e0` `0x1448a08e0`: the bytes `+0x1d4..0x1e0`; that they are of
 /// the client's own screen too is Inferred).
 const SPELL_PLACE: (i64, u64) = (0x128, 0x1_4683_0290);
 const SHOWN_SPELL: (i64, u64) = (0x118, 0x1_4691_1040);
-const SHOWN_RAY: (i64, u64) = (0x148, 0x1_4692_4a60);
+const SET_SHOWN_RAY: (i64, u64) = (0x148, 0x1_4692_4a60);
+const SHOWN_RAY: (i64, u64) = (0x140, 0x1_406d_ae30);
 const HEAL_AIM: (i64, u64) = (0x138, 0x1_4692_d250);
-pub(super) const METHODS: &[(i64, u64)] = &[SPELL_PLACE, SHOWN_SPELL, SHOWN_RAY, HEAL_AIM];
+pub(super) const METHODS: &[(i64, u64)] =
+    &[SPELL_PLACE, SHOWN_SPELL, SET_SHOWN_RAY, SHOWN_RAY, HEAL_AIM];
 
 /// The ctx's entry `0xf28` (`FUN_14488ecf0`): (ctx, spell, targeting slice, heals); the aim of
 /// the spell starts: the raycast runs, and the client shows the circle on the ground.
@@ -54,6 +58,8 @@ const LOCKED_ID_BYTES: u32 = 0x10;
 /// The place of the eyes over the feet (`DAT_148133f30`).
 const EYES_M: f32 = 1.8;
 
+/// How the ray went, a raycast state, for [`SET_SHOWN_RAY`].
+const RAY: usize = 1;
 /// The spell argument, a name object, and the durability flag.
 const SPELL: usize = 1;
 const TAKES_DURABILITY: usize = 2;
@@ -76,7 +82,15 @@ pub(super) fn answer(
                 place.cast_unsigned(),
             ))))
         }
-        _ if [SHOWN_SPELL.1, SHOWN_RAY.1, HEAL_AIM.1].contains(&function) => {
+        _ if function == SET_SHOWN_RAY.1 => low_dword(arguments.integers[RAY]).map(|ray| {
+            machine.host.components.shown_ray = ray;
+            Returned::integer(Value::Bits(0))
+        }),
+        _ if function == SHOWN_RAY.1 => {
+            let ray = machine.host.components.shown_ray;
+            Ok(Returned::integer(Value::Bits(u128::from(ray))))
+        }
+        _ if [SHOWN_SPELL.1, HEAL_AIM.1].contains(&function) => {
             Ok(Returned::integer(Value::Bits(0)))
         }
         AIM => ask_for_ray(machine, arguments, StepAction::AimSpell),

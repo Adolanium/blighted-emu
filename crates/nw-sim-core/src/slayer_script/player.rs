@@ -368,9 +368,10 @@ pub const HOST_RUNS: [u64; 6] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 122] = [
+pub const HOST_FUNCTIONS: [u64; 123] = [
     PLAYER_FLAG,
-    super::items::ACTIVE_IS_WEAPON,
+    super::items::ALIAS_IS_WEAPON,
+    super::items::WEAPON_NEEDS_MET,
     super::extras::ANALYTICS_JUMP.1,
     super::extras::IN_GROUP,
     super::extras::ATTRIBUTE,
@@ -3276,7 +3277,8 @@ pub(super) mod local_data_tests {
     /// The ctx's entries that call its bus handlers give the server's values of the player: its
     /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
     /// (`0x1100`), the game modes (`0x15b0`, `0x15b8`), the war (`0x1538`), a touched character (`0x13c0`), the auto traverse
-    /// option (`0x1400`), a housing placement (`0x1410`) and an unstuck (`0x1428`).
+    /// option (`0x1400`), a housing placement (`0x1410`), an unstuck (`0x1428`) and the gender
+    /// (`0xea8`).
     #[test]
     fn the_script_reads_the_bus_handlers() {
         const HAS_ABILITY: i64 = 0x10f0;
@@ -3292,6 +3294,7 @@ pub(super) mod local_data_tests {
         const PLACING_HOUSING: i64 = 0x1410;
         const IN_HOUSING_PLOT: i64 = 0x13d0;
         const UNSTUCK: i64 = 0x1428;
+        const IS_FEMALE: i64 = 0xea8;
         const HELD: &str = "Ability_Sword_Whirlwind";
         const OTHER: &str = "Ability_Bow_Multishot";
         const PASSIVE: &str = "Passive_Sword_Bleed";
@@ -3312,6 +3315,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, IN_WAR, &[ON, ON]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), OFF);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), OFF);
         machine
             .host
             .set_buses(PlayerBuses {
@@ -3336,6 +3340,7 @@ pub(super) mod local_data_tests {
                     flags: [0, 1 << (IN_FLAG % 8), 0, 0, 0, 0],
                 },
                 touches_character: true,
+                female: true,
             })
             .unwrap();
         for (name, held, learned, on) in [
@@ -3390,6 +3395,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, PLACING_HOUSING, &[]), ON);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), ON);
         assert_eq!(plain(&mut machine, UNSTUCK, &[]), ON);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), ON);
         let pressed = record_of(&[nw_messages::abilities::ABILITY_KEYS[1]]);
         give_record(&mut machine, &objects, pressed, CONTROL_FREE).unwrap();
         assert_eq!(ask(&mut machine, ABILITY_INPUT, HELD, &[OFF, OFF, OFF]), ON);
