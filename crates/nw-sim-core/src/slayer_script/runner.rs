@@ -229,6 +229,7 @@ mod local_data_tests {
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_items::PlayerItems;
+    use nw_content::status_effects::StatusEffectRules;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::player_builds::PlayerBuilds;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
@@ -253,7 +254,9 @@ mod local_data_tests {
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
-    const FRAME_S: f32 = 1.0 / 30.0;
+    const RECORDS_PER_S: u64 = 30;
+    const MS_PER_S: u64 = 1_000;
+    const FRAME_S: f32 = 1.0 / RECORDS_PER_S as f32;
 
     static TEMPLATE: OnceLock<RunnerTemplate> = OnceLock::new();
 
@@ -323,6 +326,59 @@ mod local_data_tests {
         hit: Option<(u16, PlayerHit)>,
         /// What the client's own code starts on the base layer, and before which record.
         start: Option<(u16, Start)>,
+        /// The effects the server puts on it when the script asks.
+        effects: Option<&'static StatusEffectRules>,
+        /// What a spell it casts tells it in the next record.
+        spell_says: Option<u32>,
+    }
+
+    /// The effects a player of a scene holds, with the record each ends before.
+    #[derive(Default)]
+    struct HeldEffects(Vec<(HeldStatusEffect, Option<u64>)>);
+
+    impl HeldEffects {
+        /// Those the player holds in the record `counter`.
+        fn at(&mut self, counter: u16) -> Vec<HeldStatusEffect> {
+            self.0
+                .retain(|(_, ends)| ends.is_none_or(|ends| u64::from(counter) < ends));
+            self.0.iter().map(|(effect, _)| effect.clone()).collect()
+        }
+
+        /// What the script asked for in the record `counter`.
+        fn change(&mut self, rules: &StatusEffectRules, counter: u16, step: &RunnerStep) {
+            for rule in step.status_effects.iter().filter_map(|id| rules.get(*id)) {
+                if rule.instant {
+                    continue;
+                }
+                let ends = rule
+                    .duration_ms
+                    .map(|ms| u64::from(counter) + 1 + ms * RECORDS_PER_S / MS_PER_S);
+                match self.0.iter_mut().find(|(held, _)| held.id == rule.crc) {
+                    Some((held, until)) => {
+                        held.stacks = (held.stacks + 1).min(rule.stack_max.max(1));
+                        *until = ends;
+                    }
+                    None => {
+                        let categories = rule.categories.iter();
+                        let effect = HeldStatusEffect {
+                            id: rule.crc,
+                            categories: categories.map(|name| lowercase_crc32(name)).collect(),
+                            stacks: 1,
+                        };
+                        self.0.push((effect, ends));
+                    }
+                }
+            }
+            for end in &step.status_effect_ends {
+                self.0.retain_mut(|(held, _)| {
+                    if held.id != end.id {
+                        return true;
+                    }
+                    held.stacks -= 1;
+                    end.one_stack && held.stacks > 0
+                });
+            }
+        }
     }
 
     impl Default for Scene {
@@ -347,6 +403,8 @@ mod local_data_tests {
                 },
                 hit: None,
                 start: None,
+                effects: None,
+                spell_says: None,
             }
         }
     }
@@ -434,6 +492,8 @@ mod local_data_tests {
         let mut fall_mps = 0.0;
         let mut before = ClientControls::new(InputDevice::Keys);
         let mut asks_for_ray = false;
+        let mut effects = HeldEffects::default();
+        let mut messages = Vec::new();
         let records = keys
             .iter()
             .flat_map(|(records, held)| std::iter::repeat_n(*held, usize::from(*records)));
@@ -455,9 +515,10 @@ mod local_data_tests {
                     cooldowns: PlayerCooldowns::default(),
                     buses: PlayerBuses {
                         abilities: scene.abilities.clone(),
+                        ownership_messages: std::mem::take(&mut messages),
                         ..PlayerBuses::default()
                     },
-                    status_effects: Vec::new(),
+                    status_effects: effects.at(counter),
                     hit: scene
                         .hit
                         .as_ref()
@@ -478,6 +539,13 @@ mod local_data_tests {
                 (body, fall_mps) = moved(&body, fall_mps, &step);
                 gear.active = step.hands.active;
                 gear.sheathed = step.hands.sheathed;
+                if let Some(rules) = scene.effects {
+                    effects.change(rules, counter, &step);
+                }
+                let casts = |event: &StepEvent| matches!(event.action, StepAction::Cast { .. });
+                if step.events.iter().any(casts) {
+                    messages.extend(scene.spell_says);
+                }
                 asks_for_ray = step.events.iter().any(|event| {
                     let action = &event.action;
                     matches!(action, StepAction::AimSpell(_) | StepAction::PlaceSpell(_))
@@ -730,7 +798,7 @@ mod local_data_tests {
 
     /// The errors `run` gives for `cases`, a few cases at a time.
     fn errors_of<T: Sync>(cases: &[T], run: impl Fn(&T) -> Vec<String> + Sync) -> Vec<String> {
-        const MOST_THREADS: usize = 12;
+        const MOST_THREADS: usize = 24;
         let next = AtomicUsize::new(0);
         let threads = std::thread::available_parallelism()
             .unwrap()
@@ -757,7 +825,6 @@ mod local_data_tests {
     /// Every state and every sequence of the script runs from its start to its end, and the
     /// player goes on after it, on the base layer of a player with a sword.
     #[test]
-    #[ignore = "402 of 5105 stop at a client part the server does not answer yet"]
     fn every_state_and_every_sequence_runs() {
         use ClientKey::{Attack, Forward};
         const START_AT: u16 = 4;
@@ -798,21 +865,23 @@ mod local_data_tests {
     type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
 
     /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
-    /// each of its active abilities with no error, and every ability but the known open ones
-    /// starts.
+    /// each of its active abilities with no error, and every ability starts.
     #[test]
     fn every_weapon_plays_every_move_and_ability() {
         use ClientKey::{Ability1, Attack, Back, Block, Crouch, Dodge, Forward, Jump, Left};
         use ClientKey::{Prone, Right, Sheathe, SwapWeapon, Walk};
         const LONG: u16 = 90;
         const TAP: u16 = 3;
-        // these play with no error but do not start; cause unknown, a start fails the test too
-        const STARTS_NOT_YET: [&str; 2] = ["Ability_Blunderbuss_MortarShot", "IceMagic_IcePylon"];
+        // the pylon tells its owner that it stands, and the ability starts then
+        const PYLON: &str = "IceMagic_IcePylon";
+        const PYLON_STANDS: &str = "Pylon_Spawn";
         let bundle = ContentBundle::load(&repo_layout()).unwrap();
         let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
         let builds: PlayerBuilds =
             serde_json::from_slice(&std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap())
                 .unwrap();
+        let effects: &'static StatusEffectRules =
+            Box::leak(Box::new(StatusEffectRules::from_tables(&bundle.tables)));
         let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
         let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
         let template: &'static RunnerTemplate = Box::leak(Box::new(
@@ -1000,6 +1069,7 @@ mod local_data_tests {
             let mut wrong = Vec::new();
             let scene = Scene {
                 gear: held,
+                effects: Some(effects),
                 ..Scene::default()
             };
             for (name, keys) in &moves {
@@ -1022,6 +1092,7 @@ mod local_data_tests {
                         mapped,
                         ..AbilitiesOfPlayer::default()
                     },
+                    spell_says: (node.id == PYLON).then(|| lowercase_crc32(PYLON_STANDS)),
                     ..scene.clone()
                 };
                 let mut starts = false;
@@ -1041,9 +1112,8 @@ mod local_data_tests {
                         }
                     }
                 }
-                let open = STARTS_NOT_YET.contains(&&*node.id);
-                if starts == open {
-                    wrong.push(format!("{}: starts {starts}, plays {played:?}", node.id));
+                if !starts {
+                    wrong.push(format!("{} does not start, plays {played:?}", node.id));
                 }
             }
             wrong

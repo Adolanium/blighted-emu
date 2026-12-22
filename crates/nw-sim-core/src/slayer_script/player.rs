@@ -189,6 +189,12 @@ const ALC_DIVISOR: i64 = 0xb20;
 /// server state of its own, so it is clear (Inferred).
 const ALC_SERVER_STATE_CAME: i64 = 0xef2;
 
+/// Whether the body hangs on a grapple: the interface's entry `0x618` (`0x14484b1d0`, then
+/// `FUN_144840640`, its only writer) sets it and takes the turn of the body back as it clears
+/// it. A start (the ctx's entry `0x630`) needs the character's `grapple_bone`, which the server
+/// does not have, so the host refuses it and the byte stays clear.
+const ALC_ON_GRAPPLE: i64 = 0xddb;
+
 /// Whether no transition step of a sequence may run its check (`FUN_14460a5d0` asks it through
 /// the interface's entry `0x538`, `0x1448415f0`; the entry `0x540`, `0x14484a1d0`, sets it, and
 /// no other code of the ALC does): clear at first (Inferred).
@@ -346,7 +352,12 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 81] = [
+pub const HOST_FUNCTIONS: [u64; 86] = [
+    super::extras::LEAVE_INTERACTION,
+    super::extras::PAY_MANA,
+    super::extras::GATHERING_TOOL_AWAY,
+    super::extras::GATHERING_TAG,
+    super::extras::LEAVE_CRAFTING,
     super::extras::ANALYTICS_EVENT,
     super::extras::ANALYTICS_SENDS.1,
     super::extras::TOOL_OUT,
@@ -924,6 +935,12 @@ impl PlayerHost {
         self.held_status_effects = held;
     }
 
+    /// Whether the player holds a status effect of the category with the CRC `category`.
+    pub(super) fn holds_effect_of(&self, category: u32) -> bool {
+        let mut held = self.held_status_effects.iter();
+        held.any(|effect| effect.categories.contains(&category))
+    }
+
     /// Takes the status effect ends the script asked for since the last take, in order, for the
     /// server's status effects to apply.
     pub fn take_status_effect_ends(&mut self) -> Vec<StatusEffectEnd> {
@@ -1113,12 +1130,7 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STATUS_EFFECT_CATEGORY_HELD)) => {
                 own_effects_unasked(STATUS_EFFECT_CATEGORY_HELD, arguments)?;
                 let category = status_effect_crc(machine, arguments)?;
-                let held = category != NO_CATEGORY
-                    && machine
-                        .host
-                        .held_status_effects
-                        .iter()
-                        .any(|effect| effect.categories.contains(&category));
+                let held = category != NO_CATEGORY && machine.host.holds_effect_of(category);
                 Ok(Returned::integer(Value::Bits(u128::from(held))))
             }
             Target::Code(Code::Function(STATUS_EFFECT_END)) => {
@@ -1470,6 +1482,7 @@ pub fn make_player(
     }
     host.fill(alc.at(ALC_DIVISOR), DWORD, float(1.0))?;
     host.fill(alc.at(ALC_SERVER_STATE_CAME), BYTE, Value::Bits(0))?;
+    host.fill(alc.at(ALC_ON_GRAPPLE), BYTE, Value::Bits(0))?;
     host.fill(alc.at(ALC_COLLISION_IGNORES), DWORD, Value::Bits(0))?;
     host.fill(
         transform.at(TRANSFORM_INTERFACE),
@@ -3117,6 +3130,7 @@ pub(super) mod local_data_tests {
                     learned: vec![crc(HELD), crc(OTHER)],
                     on: vec![crc(PASSIVE)],
                     mapped: [None, Some(crc(HELD)), Some(crc(OTHER))],
+                    tracked_spell_lives: false,
                 },
                 placing_housing: true,
                 in_housing_plot: true,
