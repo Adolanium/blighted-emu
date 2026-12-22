@@ -3454,19 +3454,12 @@ pub(super) mod tests {
             &mut self,
             _sphere: ([f32; 3], f32),
             _effects: &[String],
-            _source_at: (u64, u64),
+            _source: u64,
             _skip: &[u64],
         ) -> Vec<u64> {
             Vec::new()
         }
-        fn end_effects(
-            &mut self,
-            _players: &[u64],
-            _effects: &[String],
-            _source: u64,
-            _now_ms: u64,
-        ) {
-        }
+        fn end_effects(&mut self, _players: &[u64], _effects: &[String], _source: u64) {}
         fn health(&self, _entity: u64) -> Option<u32> {
             None
         }

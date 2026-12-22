@@ -1632,10 +1632,9 @@ mod tests {
 
             let mut after = world_with_spawns(Vec::new());
             after.content = Arc::clone(&content);
-            after.server_ms = USED_MS + RAN_MS;
             let mut admit = admit_at(1, 0.0, true);
             admit.progression.status_effects = kept.clone();
-            after.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            after.admit(&admit, NOW, USED_MS + RAN_MS).expect("admit");
             let entity = after.by_connection[&connection(1)];
             let player = after.world.get::<Player>(entity).expect("player");
             assert_eq!(
@@ -1652,9 +1651,10 @@ mod tests {
 
             let mut ended = world_with_spawns(Vec::new());
             ended.content = Arc::clone(&content);
-            ended.server_ms = USED_MS + DURATION_MS;
             admit.progression.status_effects = kept;
-            ended.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            ended
+                .admit(&admit, NOW, USED_MS + DURATION_MS)
+                .expect("admit");
             let entity = ended.by_connection[&connection(1)];
             let player = ended.world.get::<Player>(entity).expect("player");
             assert!(

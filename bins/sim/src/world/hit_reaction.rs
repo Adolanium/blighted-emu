@@ -493,7 +493,7 @@ impl SimWorld {
                 "upper-body hit reaction"
             );
             if melee_unblocked {
-                self.add_sprint_delay(entity, attacker, &effect::STAGGER_SPRINT_DELAYS, now_ms);
+                self.add_sprint_delay(entity, attacker, &effect::STAGGER_SPRINT_DELAYS);
             }
             return;
         };
@@ -526,7 +526,7 @@ impl SimWorld {
                 ReactionAction::Stagger => &effect::STAGGER_SPRINT_DELAYS,
                 ReactionAction::Knockdown => &effect::KNOCKDOWN_SPRINT_DELAYS,
             };
-            self.add_sprint_delay(entity, attacker, delays, now_ms);
+            self.add_sprint_delay(entity, attacker, delays);
         }
     }
 
@@ -542,8 +542,9 @@ impl SimWorld {
 
     /// Puts on player `entity` the sprint delay of `delays` (fast, normal, slow) for its equip
     /// load (none when overburdened, or when `delays` has none for its load), from `attacker`'s
-    /// hit at `now_ms`.
-    fn add_sprint_delay(&mut self, entity: Entity, attacker: u64, delays: &[&str], now_ms: u64) {
+    /// hit now.
+    fn add_sprint_delay(&mut self, entity: Entity, attacker: u64, delays: &[&str]) {
+        let server_ms = self.server_ms;
         let rules = &self.content.status_effects;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -558,7 +559,7 @@ impl SimWorld {
         if let Some(delay) = delay
             && !player
                 .status_effects
-                .add_by_id(rules, delay, effect::POTENCY, attacker, now_ms)
+                .add_by_id(rules, delay, effect::POTENCY, attacker, server_ms)
         {
             tracing::debug!(player = number, delay, "sprint delay not in the data");
         }
@@ -611,7 +612,47 @@ pub(super) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+    use nw_formats::objectstream::lowercase_crc32;
+
     use super::*;
+    use crate::world::tests::{NOW, join, runner_world};
+
+    /// The retail `Sprint_Delay_Combat_Timer_Light` row lasts 0.85 s. The sim's own clock gave
+    /// it an end in the year 2000, so the next tick took it off.
+    #[test]
+    fn a_hit_keeps_a_light_player_from_sprinting_for_its_delay() {
+        const DELAY: &str = effect::STAGGER_SPRINT_DELAYS[0];
+        const DELAY_S: f64 = 0.85;
+        const DELAY_MS: u64 = 850;
+        const SERVER_MS: u64 = 849_398_400_000;
+        const PLAYER: u64 = 1;
+        const ATTACKER: u64 = 2;
+        let mut world = runner_world();
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: DELAY.to_owned(),
+                    base_duration_s: Some(DELAY_S),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.tracked.set_equip_load(EquipLoad::Fast);
+        world.server_ms = SERVER_MS;
+        world.add_sprint_delay(entity, ATTACKER, &effect::STAGGER_SPRINT_DELAYS);
+        let mut held_at = |server_ms: u64| {
+            world.server_ms = server_ms;
+            world.tick_status_effects(NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(DELAY))
+        };
+        assert!(held_at(SERVER_MS + DELAY_MS - 1));
+        assert!(!held_at(SERVER_MS + DELAY_MS));
+    }
 
     /// A hit that no block, grit or effect met.
     const PLAIN: HitFacts = HitFacts {

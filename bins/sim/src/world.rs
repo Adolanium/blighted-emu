@@ -1807,7 +1807,7 @@ pub struct SimWorld {
     /// When the abilities of each mob's status effects fire again ([`passives`]), by entity
     /// number of the mobs that hold effects.
     mob_passives: HashMap<u64, passives::PassiveReady>,
-    /// The server time of the last tick (ms since 2000-01-01).
+    /// The server time (ms since 2000-01-01) of the newest tick, admit or handoff.
     server_ms: u64,
 }
 
@@ -2156,6 +2156,7 @@ impl SimWorld {
         now_ms: u64,
         server_time: u64,
     ) -> Result<Option<Outgoing>, WorldError> {
+        self.server_ms = server_time;
         // A login of a character whose body stays takes it over: with the same entity number
         // (the director's release, [`Self::lingering_number`]) the viewers keep it and get
         // `playerConnected` 1 (Observed: 194 retail flips back with no stop and no new card).
@@ -2333,6 +2334,7 @@ impl SimWorld {
         now_ms: u64,
         server_time: u64,
     ) -> Result<Option<Outgoing>, WorldError> {
+        self.server_ms = server_time;
         // The player keeps the id the giver's client knows it by.
         if let Err(refusal) = nw_messages::adopt_raw_id(self.raw_ids, offer.entity, offer.gde_ref) {
             tracing::warn!(player = offer.entity, %refusal, "handoff id not adopted");
@@ -3768,6 +3770,7 @@ impl SimWorld {
     /// Returns [`MessageError`] when a message cannot be encoded.
     pub fn tick(&mut self, now_ms: u64, server_time: u64) -> Result<TickOutput, MessageError> {
         self.last_now_ms = now_ms;
+        self.server_ms = server_time;
         let ghosts_started = Instant::now();
         let ttl = self.settings.ghost_ttl_ms;
         self.ghosts
@@ -3813,7 +3816,6 @@ impl SimWorld {
         groups.play(PlayGroup::Dungeon);
         self.tick_item_effects(server_time);
         self.tick_stamina(now_ms);
-        self.server_ms = server_time;
         self.hold_jailed(now_ms);
         self.tick_day_phase();
         groups.play(PlayGroup::Effects);
