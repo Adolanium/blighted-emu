@@ -870,41 +870,11 @@
           ]
         },
         {
-          "name": "Realm data pack",
-          "proof": "tests",
-          "checks": [
-            {
-              "check": "`content-tool realm-pack make` reads the 15 capture-made tables (the town crafting stations too), scrubs a copy (owner states set to the values of a structure no one owns, turret players cleared, the capturing player's ids in the tutorial bodies zeroed, capture file names and tool notes removed, unread retail times removed) and writes `realm-data-<build>.zip` with a manifest, `SHA256SUMS` and a review report. The content folder is only read.",
-              "proof": "tests"
-            },
-            {
-              "check": "The privacy scan stops the make on a named field, an owner state with a company or owner, a war roster with players, the capturing player's ids anywhere, a Steam ID, an email, an ID written as text, a capture file or folder name, or a name-shaped run of words in any binary field (UTF-8 and UTF-16); one-word text that is no game string goes into the review report.",
-              "proof": "tests"
-            },
-            {
-              "check": "`content-tool realm-pack install` checks the client build, the pack format, every checksum, that every table loads and that every replicated state decodes, and writes nothing when a check fails (the error names the pack version and its server commit); a table that differs is kept and the others are written, unless `--replace`.",
-              "proof": "tests"
-            },
-            {
-              "check": "`just realm-data <zip>` installs a pack zip into the topic folders of the content folder (`NW_CONTENT_DIR`) and records each table in the folder's manifest, then builds the derived tables (`content build --derived`: creature animations, catacomb tiles, dungeon scripts, effect areas and, with `Server.pak`, the AI data) when they are not fresh, or again with `--rebuild`. A relative zip path starts at the folder the command runs in. With no zip it stops and names the zip of the build.",
-              "proof": "tests"
-            },
-            {
-              "check": "A war turret with a scrubbed owner member still spawns and names no company.",
-              "proof": "tests"
-            },
-            {
-              "check": "A fresh clone of `dev` with the install tables built by the README steps from a New World install, and a pack installed by `just realm-data`, runs the starting-zone quest walk of the sim with the same result as the content folder of the maintainer's PC (2026-11-14).",
-              "proof": "tests"
-            }
-          ]
-        },
-        {
           "name": "Content folder layout",
           "proof": "tests",
           "checks": [
             {
-              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, pack, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
+              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, capture, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
               "proof": "tests"
             },
             {
@@ -948,7 +918,7 @@
               "proof": "none"
             },
             {
-              "check": "`content-tool check-tables` (2026-12-10, tests only): reads every JSON table of the content folder and reports a file that is missing or is no JSON, a loader error, a missing or repeated id, a link to a row or level that is not there, a place off the map, a changed size since the manifest, and with `--pack` a pack row that a merge lost. It writes nothing.",
+              "check": "`content-tool check-tables` (2026-12-10, tests only): reads every JSON table of the content folder and reports a file that is missing or is no JSON, a loader error, a missing or repeated id, a link to a row or level that is not there, a place off the map, and a changed size since the manifest. It writes nothing.",
               "proof": "tests"
             },
             {
@@ -1871,7 +1841,7 @@
               "proof": "tests"
             },
             {
-              "check": "The player sequence table is mined again for this build (tests only, 2026-11-17): 391 retail ledgers whose weapon items were checked against the attacks only one weapon sends. The old table took its weapon from item numbers of other builds in many ledgers (the spear had the great sword's values, the rapier's block was the ice gauntlet's). The new one adds jumps, falls, landings, draw and sheathe ends and the block's second-slot state. Not settled: the dagger and the sickle (no checked data), side and back jumps, a second dodge set per equip load. The realm data pack still holds the old table.",
+              "check": "The player sequence table is mined again for this build (tests only, 2026-11-17): 391 retail ledgers whose weapon items were checked against the attacks only one weapon sends. The old table took its weapon from item numbers of other builds in many ledgers (the spear had the great sword's values, the rapier's block was the ice gauntlet's). The new one adds jumps, falls, landings, draw and sheathe ends and the block's second-slot state. Not settled: the dagger and the sickle (no checked data), side and back jumps, a second dodge set per equip load.",
               "proof": "tests"
             },
             {
