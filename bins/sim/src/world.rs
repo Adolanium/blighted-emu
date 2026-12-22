@@ -256,10 +256,7 @@ use statics::{
     chest_gather_started, facet_of, interactor_target,
 };
 
-pub use attack::{
-    Blow, ChargePlay, INPUT_RECORD_MS, KeyAttack, KeyFire, homing_body_among,
-    names_answered_charge, record_share, start_attack_motion,
-};
+pub use attack::{Blow, INPUT_RECORD_MS};
 pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{GmChat, answer_lines};
 pub use mount::MountDash;

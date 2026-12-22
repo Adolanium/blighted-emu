@@ -1411,7 +1411,7 @@ mod tests {
         /// The item class names of the program (`FUN_145cb58a0`), and some with their numbers:
         /// the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
         const ITEM_CLASSES: usize = 181;
-        const NAMED: [(&str, u32); 9] = [
+        const NAMED: [(&str, u32); 11] = [
             ("invalid", 0),
             ("equippabletwohand", 8),
             ("equippablemainhand", 9),
