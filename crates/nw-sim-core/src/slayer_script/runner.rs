@@ -246,10 +246,10 @@ mod local_data_tests {
     use super::super::layers::local_data_tests::{BODY, script};
     use super::super::machine::Arguments;
     use super::super::motion::BodyStep;
-    use super::super::player::WornItem;
     use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
+    use super::super::player::{PAPERDOLL_SWAPS_BARRED, WornItem};
     use super::super::steps::StepAction;
-    use super::super::value::{Address, QWORD, Value};
+    use super::super::value::{Address, BYTE, QWORD, Value};
     use super::*;
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
@@ -820,6 +820,67 @@ mod local_data_tests {
                 .flat_map(|run| run.join().unwrap())
                 .collect()
         })
+    }
+
+    /// The live record that stopped a player who came into a fight (2026-12-22, base layer in
+    /// state 25): the script bars loadout swaps while the fight goes on.
+    #[test]
+    fn a_fight_bars_loadout_swaps() {
+        const STATE: u32 = 25;
+        const LIVE_FRAME_S: f32 = 0.034;
+        const FIGHTS: [bool; 5] = [false, false, true, true, false];
+        let gear = gear(MAIN_HAND_1);
+        let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+        Start::State(STATE).on(&mut runner).unwrap();
+        let mut record = InputRecord {
+            mask: 2273,
+            u16_after_mask: 36,
+            bit_0: Some(33_555_696),
+            bit_5: Some(LIVE_FRAME_S),
+            bit_6: Some([0.0, 0.3]),
+            bit_7: Some(InputPosition {
+                x: 3270.5466,
+                y: 5733.8965,
+                z_raw: 26705,
+            }),
+            row_14: Some(1),
+            ..InputRecord::default()
+        };
+        record.slots.count = 19;
+        record.slots.values = vec![
+            8_796_093_038_592,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4_294_967_296,
+            288_793_326_239_350_784,
+            144_115_189_149_597_696,
+            0,
+        ];
+        let barred = FIGHTS.map(|in_combat| {
+            let facts = RunnerFacts {
+                control: CONTROL_FREE,
+                body: BODY,
+                gear: &gear,
+                state: PlayerState {
+                    in_combat,
+                    ..Scene::default().state
+                },
+                spell_place: None,
+                gathering_type: "",
+                cooldowns: PlayerCooldowns::default(),
+                buses: PlayerBuses::default(),
+                status_effects: Vec::new(),
+                hit: None,
+                builder: nw_messages::BUILDER_IDLE,
+            };
+            runner.step(&record, LIVE_FRAME_S, facts).unwrap();
+            let barred = runner.objects.paperdoll.at(PAPERDOLL_SWAPS_BARRED);
+            runner.machine.read(barred, BYTE).unwrap() == Value::Bits(1)
+        });
+        assert_eq!(barred, FIGHTS);
     }
 
     /// Every state and every sequence of the script runs from its start to its end, and the
