@@ -18,6 +18,7 @@ pub mod footing;
 pub mod grid;
 pub mod interest;
 pub mod level_ground;
+pub mod map_cut;
 pub mod movement;
 pub mod new_player;
 mod round_bottom;
@@ -33,9 +34,7 @@ pub mod way_search;
 pub use among::{AmongCharacters, CharacterBody};
 pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, walk_within};
 pub use camera_check::CameraView;
-pub use cells::{
-    CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
-};
+pub use cells::{CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, level_bounds};
 pub use character::{
     Character, CharacterInput, Intent, JumpScale, MountPace, MountPaces, Posture, Sprint180Root,
     TraversalClip, landing_place, out_of_solid,

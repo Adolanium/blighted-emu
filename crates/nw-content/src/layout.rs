@@ -136,6 +136,8 @@ const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level whose world and quest volume files place the quests of `quest-guide`.
 const QUEST_GUIDE_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels of the map cut: the sims share only the open world.
+const MAP_CUT_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
 /// The topic folder of a content file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -426,6 +428,8 @@ content_files! {
     LEADERBOARDS: BuildFile = "leaderboards", Services, "leaderboards.json", Scope::Build, Derived;
     /// The name key of every territory (social).
     TERRITORY_NAMES: BuildFile = "territory-names", Services, "territory-names.json", Scope::Build, Derived;
+    /// The blocks of the open world that the sims share (world-director).
+    MAP_CUT: BuildFile = "map-cut", Services, "map-cut.json", Scope::Build, Derived;
 }
 
 /// A content file of a step: one file per build, or the step's levels of a level file.
@@ -523,6 +527,8 @@ pub enum Step {
     Leaderboards,
     /// `territory-names`.
     TerritoryNames,
+    /// `map-cut`.
+    MapCut,
     /// `creature-animations`.
     CreatureAnimations,
     /// `catacomb-tiles`.
@@ -621,7 +627,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 36] = [
+pub const STEPS: [StepSpec; 37] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -842,6 +848,19 @@ pub const STEPS: [StepSpec; 36] = [
         levels: StepLevels::None,
         outputs: &[StepFile::Build(TERRITORY_NAMES)],
         inputs: &[StepFile::Build(BUNDLE)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::MapCut,
+        command: "map-cut",
+        levels: StepLevels::Named(&MAP_CUT_LEVELS),
+        outputs: &[StepFile::Build(MAP_CUT)],
+        inputs: &[
+            StepFile::Level(WORLD),
+            StepFile::Level(ROADS),
+            StepFile::Level(QUEST_VOLUMES),
+        ],
         needs_game_dir: false,
         needs_server_pak: false,
     },

@@ -58,6 +58,7 @@ pub mod level_doors;
 pub mod loot;
 pub mod loot_limits;
 pub mod manifest;
+pub mod map_cut;
 pub mod meta_achievements;
 pub mod mission_weights;
 pub mod mob_prefabs;
