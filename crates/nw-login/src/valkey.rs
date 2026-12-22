@@ -4,10 +4,13 @@
 
 use std::sync::LazyLock;
 
+use nw_bus::LayerWish;
 use nw_protocol::launcher_api::LauncherSession;
 use redis::aio::ConnectionManager;
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use crate::layers::{LayerReport, LayerStore, WISH_SECONDS};
 use crate::queue::{
     ENTRY_TICKET_SECONDS, EntryRecord, QueueAction, QueueSettings, QueueStatus, QueueStore,
     QueueTime,
@@ -37,6 +40,12 @@ const QUEUE_ENTRY_PREFIX: &str = "nw:qe:";
 pub const ENTRY_RECORD_PREFIX: &str = "nw:et:";
 /// Free player slots of a world (`<prefix><world>`), written by `world-director`.
 const QUEUE_FREE_SLOTS_PREFIX: &str = "nw:qs:";
+/// Live layers of a world (`<prefix><world>`), written by `world-director`.
+const LAYERS_PREFIX: &str = "nw:ls:";
+/// The measured times to the layers of an account (`<prefix><world>:<account>`).
+const LAYER_PINGS_PREFIX: &str = "nw:lp:";
+/// The layer an account asked for by hand (`<prefix><world>:<account>`).
+const LAYER_CHOICE_PREFIX: &str = "nw:lc:";
 /// Entry of an account (`<prefix><world>:<account>`).
 const QUEUE_ACCOUNT_PREFIX: &str = "nw:qa:";
 const QUEUE_SCRIPT: &str = include_str!("queue_script.lua");
@@ -260,6 +269,101 @@ impl DiscordStateStore for Valkey {
     }
 }
 
+/// The key of an account in a world.
+fn account_key(prefix: &str, world: Uuid, account: Uuid) -> String {
+    format!("{prefix}{world}:{account}")
+}
+
+/// A stored JSON text; the default without one.
+fn from_json<T: DeserializeOwned + Default>(text: Option<String>) -> Result<T, StoreError> {
+    text.map_or_else(
+        || Ok(T::default()),
+        |text| serde_json::from_str(&text).map_err(StoreError::unavailable),
+    )
+}
+
+impl Valkey {
+    /// The wish of `account` for `world`; `read_choice` is the command that reads the layer asked
+    /// for by hand.
+    async fn read_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        read_choice: &str,
+    ) -> Result<LayerWish, StoreError> {
+        let choice: Option<String> = self
+            .query(redis::cmd(read_choice).arg(account_key(LAYER_CHOICE_PREFIX, world, account)))
+            .await?;
+        let pings: Option<String> = self
+            .query(redis::cmd("GET").arg(account_key(LAYER_PINGS_PREFIX, world, account)))
+            .await?;
+        Ok(LayerWish {
+            layer: from_json(choice)?,
+            pings: from_json(pings)?,
+        })
+    }
+}
+
+impl LayerStore for Valkey {
+    async fn set_layers(
+        &self,
+        world: Uuid,
+        layers: &[LayerReport],
+        ttl_ms: u64,
+    ) -> Result<(), StoreError> {
+        let text = serde_json::to_string(layers).map_err(StoreError::unavailable)?;
+        self.query(
+            redis::cmd("SET")
+                .arg(format!("{LAYERS_PREFIX}{world}"))
+                .arg(text)
+                .arg("PX")
+                .arg(ttl_ms),
+        )
+        .await
+    }
+
+    async fn layers(&self, world: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+        from_json(
+            self.query(redis::cmd("GET").arg(format!("{LAYERS_PREFIX}{world}")))
+                .await?,
+        )
+    }
+
+    async fn set_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        wish: &LayerWish,
+    ) -> Result<(), StoreError> {
+        let pings = serde_json::to_string(&wish.pings).map_err(StoreError::unavailable)?;
+        self.query::<()>(
+            redis::cmd("SET")
+                .arg(account_key(LAYER_PINGS_PREFIX, world, account))
+                .arg(pings)
+                .arg("EX")
+                .arg(WISH_SECONDS),
+        )
+        .await?;
+        let choice = serde_json::to_string(&wish.layer).map_err(StoreError::unavailable)?;
+        self.query(
+            redis::cmd("SET")
+                .arg(account_key(LAYER_CHOICE_PREFIX, world, account))
+                .arg(choice)
+                .arg("EX")
+                .arg(WISH_SECONDS),
+        )
+        .await
+    }
+
+    async fn wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        self.read_wish(world, account, "GET").await
+    }
+
+    async fn take_wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        self.read_wish(world, account, "GETDEL").await
+    }
+}
+
 impl QueueStore for Valkey {
     async fn update(
         &self,
@@ -398,6 +502,7 @@ pub(crate) mod tests {
         contract::queue_store_clock(valkey().await).await;
         contract::take_entry(valkey().await).await;
         contract::free_slots(valkey().await).await;
+        contract::layers(valkey().await).await;
     }
 
     /// Parallel joins on one world.

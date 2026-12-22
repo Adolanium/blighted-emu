@@ -44,6 +44,10 @@ request_timeout_seconds = 10
 # The most web requests in progress at one time. More requests wait for a free place, until
 # request_timeout_seconds runs out.
 max_connections = 4096
+# The NATS message bus of the servers. Needed only when a [[world]] has [[world.layers]]: the
+# world director says there which layer a player gets. Keep it on an address that only your
+# servers can reach.
+# nats_url = "nats://127.0.0.1:4222"
 # How much edge-http logs: "error", "warn", "info", "debug" or "trace", or a filter per module,
 # for example "info,nw_login=debug".
 log_filter = "info"
@@ -385,3 +389,16 @@ queue_requests_per_minute = 30
 [world.database]
 url = "postgres://nw@127.0.0.1:5432/nw_world_1"
 max_connections = 5
+
+# One [[world.layers]] section for each layer of this world that runs on a machine of its own.
+# A layer is a whole copy of the open world with its own players. The sims make the layers (the
+# layers key of config/sim.toml); most servers need no section here, also with several layers.
+# The launcher measures the way to each machine, and the game client connects to the gateway of
+# the layer that the player gets. A layer without a section uses the rep_address above. With a
+# section, nats_url at the top of this file must be set.
+# [[world.layers]]
+# number = 2
+# The public IPv4 address and UDP port of the rep-gateway on that machine (its udp_listen).
+# rep_address = "203.0.113.20:33435"
+# The public IPv4 address and port of its ping_listen.
+# ping_address = "203.0.113.20:80"

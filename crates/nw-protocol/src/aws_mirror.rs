@@ -83,6 +83,9 @@ pub fn dynamodb_host(region: &str) -> String {
     format!("{DYNAMODB_SERVICE}{HOST_SEPARATOR}{region}{HOST_SEPARATOR}{AWS_DOMAIN}")
 }
 
+/// The path of the region ping.
+pub const PING_PATH: &str = "/ping";
+
 /// Whether `host` (lower case) is a DynamoDB host, the target of the region ping.
 pub fn is_dynamodb_host(host: &str) -> bool {
     is_service_host(host, DYNAMODB_SERVICE)
