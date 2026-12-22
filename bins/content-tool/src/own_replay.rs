@@ -176,8 +176,6 @@ pub struct KeyWindow {
     pub start_ms: u64,
     /// What the client did in it.
     pub motion: Motion,
-    /// An action started in its warm-up: its script can still move retail's body in the window.
-    pub acted_before: bool,
     /// Retail's own place at its start, m.
     pub start: Position,
     /// Retail's own place's motion in the window (end less start), m.
@@ -272,12 +270,14 @@ impl MobBodies {
 /// The server's character against retail's own controller. Each window starts `window_ms` of
 /// warm-up earlier at retail's own place, so the character is at speed when the window opens;
 /// then the window compares the character's motion with retail's, both by retail's input records
-/// alone (the keys and the look direction), on the mount of `riding` when retail rode. The moves
-/// of the player's script are not replayed: a window with an action is [`Motion::Acting`].
-/// Retail's server
+/// alone (the keys and the look direction), on the mount of `riding` when retail rode. Retail's server
 /// ran the client's own controller, so a controller that is the client's moves as retail's place
 /// did. Windows with a server move, and windows in which the body got on or off its mount, are
 /// left out.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's parts, each read once per window"
+)]
 pub fn key_windows(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     retail: &[PlayerSample],
@@ -325,7 +325,6 @@ pub fn key_windows(
         let mut body = TrackedBody::new(warm_at);
         let mut body_begin = warm_at;
         let (mut keys, mut acted, mut swam) = (false, false, false);
-        let mut acted_before = false;
         let (mut rode, mut walked) = (false, false);
         for (index, (time_ms, record, view)) in records[first..]
             .iter()
@@ -355,13 +354,11 @@ pub fn key_windows(
                 player_height_m: body.capsule_shape().height_m(),
             };
             let ground = &ground;
-            let intent = input.character.intent;
-            let action = input.action_started || intent.dodge;
             if *time_ms >= start_ms {
-                acted |= action;
+                let intent = input.character.intent;
                 keys |= intent.forward != 0 || intent.right != 0;
+                acted |= input.action_started || intent.dodge;
             } else {
-                acted_before |= action;
                 body_begin = body.position();
             }
             body.record(input, ground, sea_level_m);
@@ -383,7 +380,6 @@ pub fn key_windows(
             windows.push(KeyWindow {
                 start_ms,
                 motion,
-                acted_before,
                 start: begin,
                 retail: motion_of(begin, end),
                 body: motion_of(body_begin, body.position()),
@@ -409,8 +405,8 @@ mod tests {
     const MEDIAN: f32 = 0.5;
     const NINETIETH: f32 = 0.9;
 
-    /// One ledger as the replays read it: retail's own places, the input records and the mobs'
-    /// bodies.
+    /// One ledger as the replays read it: retail's own places, the input records and
+    /// the mobs' bodies.
     struct Run {
         retail: Vec<PlayerSample>,
         records: Vec<(u64, InputRecord, sim::camera::RecordView)>,
@@ -419,14 +415,16 @@ mod tests {
 
     /// The run of `ledger`.
     fn run_of(ledger: &str) -> Run {
-        let creatures = CreatureAnimations::load(&repo_layout())
+        let layout = repo_layout();
+        let creatures = CreatureAnimations::load(&layout)
             .expect("run `content-tool creature-animations` first");
         let bytes = read_ledger(&local_data().join(ledger)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
+        let records = input_records(&bytes);
         Run {
             mobs: MobBodies::of(&trace.mobs, &creatures),
             retail: trace.player,
-            records: input_records(&bytes),
+            records,
         }
     }
 
@@ -448,15 +446,16 @@ mod tests {
     /// The most error of one motion's windows, m: median and 90th percentile.
     type MotionLimit = (Motion, [f32; 2]);
     /// The retail captures of the tutorial (a new character, ship to beach), each with the most
-    /// error of its windows' motion by the keys, per motion: the result
+    /// error of its windows' motion by the keys alone, per motion: the result
     /// of 2026-12-09 by the keys alone plus 0.02. Lower one when a change brings the error down;
     /// a change that passes one is a step back.
-    const LEDGERS: [(&str, [MotionLimit; 3]); 2] = [
+    const LEDGERS: [(&str, [MotionLimit; 4]); 2] = [
         (
             "captures/own/newchar-retail-2026-09-18/ledger.bin",
             [
                 (Motion::Still, [0.02, 4.40]),
                 (Motion::Walking, [0.21, 0.97]),
+                (Motion::Acting, [1.12, 3.70]),
                 (Motion::Swimming, [0.02, 1.37]),
             ],
         ),
@@ -465,6 +464,7 @@ mod tests {
             [
                 (Motion::Still, [0.02, 0.02]),
                 (Motion::Walking, [0.29, 1.49]),
+                (Motion::Acting, [0.46, 2.08]),
                 (Motion::Swimming, [0.02, 0.29]),
             ],
         ),
@@ -485,7 +485,7 @@ mod tests {
             for (motion, [most_median, most_ninetieth]) in limits {
                 let mut horizontal: Vec<f32> = windows
                     .iter()
-                    .filter(|window| window.motion == motion && !window.acted_before)
+                    .filter(|window| window.motion == motion)
                     .map(KeyWindow::error_m)
                     .collect();
                 horizontal.sort_by(f32::total_cmp);
