@@ -276,6 +276,8 @@ pub(super) fn script_state(
         },
         attributes: around.attributes,
         in_group: player.social.group().is_some(),
+        charge_over_time: player.abilities.charge.drains(),
+        combo_points: player.combo.whole(),
         riding: player.mount.rides(),
         mount: around.mount,
         points: traversal_points(&player.tracked, around.obstacles),
@@ -287,7 +289,7 @@ pub(super) fn script_state(
         performance_grade: around.performance.grade,
         performance_instrument: around.performance.instrument,
         emote_allowed: around.emote_allowed,
-        stealthed: player.stealthed_sent,
+        stealthed: player.stealthed,
         in_tutorial: around.in_tutorial,
         encumbrance: around.encumbrance,
         windows: PlayerWindows {
@@ -306,7 +308,6 @@ pub(super) fn script_state(
         homing: player.script.homes(),
         road: around.road,
         interaction: around.gather_place,
-        ..PlayerState::default()
     }
 }
 
@@ -369,7 +370,7 @@ pub(super) struct LastStep {
     pub(super) went_mps: [f32; 3],
     /// The velocity of the body's own motion in it, without the road's share, m/s
     /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
-    pub(super) own_mps: [f32; 2],
+    pub(super) own_mps: [f32; 3],
 }
 
 /// The state a record's body is in: its number, and its time on the client's clock, µs.
@@ -390,7 +391,6 @@ pub(super) fn script_body(
     last: LastStep,
 ) -> PlayerBody {
     let feet = tracked.position();
-    let [speed_x, speed_y] = last.own_mps;
     let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
     let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
         (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
@@ -425,7 +425,7 @@ pub(super) fn script_body(
         },
         ground_normal: [-slope[0] / length, -slope[1] / length, 1.0 / length],
         on_character: false,
-        velocity: [speed_x, speed_y, tracked.rise_mps()],
+        velocity: last.own_mps,
         output_velocity: [last.asked_mps[0], last.asked_mps[1], 0.0],
         moved_velocity: last.went_mps,
         terrain_height_m: ground.height_at(feet.x, feet.y),

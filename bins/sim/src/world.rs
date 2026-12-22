@@ -31,6 +31,7 @@ use nw_bus::{
 use nw_common::logging::PLAY_TARGET;
 use nw_content::equip_load::EquipLoads;
 use nw_content::mutations::MutationCatalog;
+use nw_content::player_items::PlayerItems;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::shop::ShopCatalog;
@@ -188,6 +189,7 @@ mod salvage;
 mod schedule_gate;
 mod script_events;
 mod script_facts;
+mod script_slices;
 mod script_step;
 mod scripts;
 mod seasonal_spawns;
@@ -256,10 +258,7 @@ use statics::{
     chest_gather_started, facet_of, interactor_target,
 };
 
-pub use attack::{
-    Blow, ChargePlay, INPUT_RECORD_MS, KeyAttack, KeyFire, homing_body_among,
-    names_answered_charge, record_share, start_attack_motion,
-};
+pub use attack::{Blow, INPUT_RECORD_MS};
 pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{GmChat, answer_lines};
 pub use mount::MountDash;
@@ -294,13 +293,6 @@ use nw_protocol::store_api::StoreTable;
 /// (Observed: 129 retail removals in 60 open-world ledgers came 59,918 to 60,070 ms after the
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
 pub(crate) const LINGER_MS: u64 = 60_000;
-
-/// The status effects of the dagger stealth (`Ability_Dagger_Stealth`): a player that holds
-/// one is stealthed (retail own, `WEAPON-CODEX` and the dagger capture).
-pub(crate) const STEALTH_EFFECTS: [&str; 2] = [
-    "Status_Dagger_Stealth_OOC",
-    "Status_Dagger_Stealth_InCombat",
-];
 
 /// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
 /// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
@@ -1173,8 +1165,8 @@ struct Player {
     interact_enabled: bool,
     /// Its client and the others last got its body as prone in the align-to-terrain state.
     prone_sent: bool,
-    /// Its client and the others last got it as stealthed.
-    stealthed_sent: bool,
+    /// It is stealthed, as its client and the others have it.
+    stealthed: bool,
     /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
     /// as not connected.
     left_ms: Option<u64>,
@@ -1321,6 +1313,10 @@ struct Player {
     status_effects: status_effects::StatusEffects,
     /// When its passive abilities fire again ([`passives`]).
     passives: passives::PassiveReady,
+    /// Since when it plays the fragments its passive abilities wait for.
+    plays: passives::PlayWindows,
+    /// Its combo points.
+    combo: abilities::ComboPoints,
     /// The fall its body is in ([`fall_damage`]).
     fall: fall_damage::FallTrack,
     /// The health its client last got (a card or a vitals change).
@@ -2671,23 +2667,26 @@ impl SimWorld {
             return Err(MoveError::Dead);
         }
         let limits = self.move_limits_of(entity);
-        let (result, last_good, jump) = {
-            let mut body = self
-                .world
-                .get_mut::<Body>(entity)
-                .ok_or(MoveError::NotInWorld)?;
-            let jump = body.motion.jump(next, now_ms);
-            (
-                body.motion
-                    .try_move(&limits, &*self.ground, &self.settings.bounds, next, now_ms),
-                body.motion.position(),
-                jump,
-            )
-        };
-        let grounded = self
-            .ground
-            .height_at(next.x, next.y)
-            .is_none_or(|height| next.z >= height - GROUNDED_SLACK_M);
+        let mut motion = self
+            .world
+            .get::<Body>(entity)
+            .ok_or(MoveError::NotInWorld)?
+            .motion;
+        let jump = motion.jump(next, now_ms);
+        let (result, grounded) = self
+            .over_player_ground_at(entity, next, |ground, next, _| {
+                (
+                    motion.try_move(&limits, ground, &self.settings.bounds, next, now_ms),
+                    ground
+                        .floor_at(next.x, next.y, next.z)
+                        .is_none_or(|floor| next.z >= floor - GROUNDED_SLACK_M),
+                )
+            })
+            .ok_or(MoveError::NotInWorld)?;
+        let last_good = motion.position();
+        if let Some(mut body) = self.world.get_mut::<Body>(entity) {
+            body.motion = motion;
+        }
         if let Err(refusal) = result {
             let suspect =
                 if refusal == MoveRefusal::TooFast && anti_cheat::is_teleport(&limits, jump) {
@@ -5908,20 +5907,29 @@ impl SimWorld {
         }
     }
 
-    /// The stealth state of `player` follows its dagger stealth effects: on with the first of
-    /// them, off when the last goes (retail own: each on 49 to 101 ms before its
-    /// `+Status_Dagger_Stealth_*`, each off 64 to 82 ms before its `-`).
-    fn step_stealth(player: &mut Player) {
-        let stealthed = STEALTH_EFFECTS.iter().any(|id| {
-            player
-                .status_effects
-                .holds(nw_formats::objectstream::lowercase_crc32(id))
+    /// The rune charge and the combo points of `player` come to `now_ms` and server time
+    /// `server_ms`, by the weapon of `items` it has in its hand.
+    fn step_gauges(player: &mut Player, items: &PlayerItems, (now_ms, server_ms): (u64, u64)) {
+        player.abilities.charge.step(now_ms);
+        let rule = player.gear.as_ref().and_then(|gear| {
+            let drawn = gear.worn_item(gear.drawn()?)?;
+            items.get(drawn)?.combo
         });
-        if stealthed != player.stealthed_sent {
+        if let Some(change) = player.combo.step(rule, server_ms) {
+            player
+                .extra_members
+                .push(nw_messages::player_components::combo_points_member(change));
+        }
+    }
+
+    /// The script of `player` starts or ends its stealth (retail own: each change came 49 to
+    /// 101 ms before its `Status_Dagger_Stealth_*` effect's).
+    fn set_stealth(player: &mut Player, stealthed: bool) {
+        if stealthed != player.stealthed {
+            player.stealthed = stealthed;
             player
                 .extra_members
                 .push(nw_messages::stealth_member(stealthed));
-            player.stealthed_sent = stealthed;
         }
     }
 
@@ -6116,6 +6124,8 @@ impl SimWorld {
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         let lead = self.settings.own_state_lead;
+        let data = Arc::clone(&self.combat.data);
+        let items = data.player_items();
         for (mut player, body, vitals) in self
             .world
             .query::<(&mut Player, &Body, &Vitals)>()
@@ -6129,7 +6139,7 @@ impl SimWorld {
             );
             Self::step_block(&mut player, vitals);
             Self::step_prone(&mut player);
-            Self::step_stealth(&mut player);
+            Self::step_gauges(&mut player, items, (now_ms, server_time));
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -6579,7 +6589,7 @@ impl SimWorld {
                     block: nw_messages::PlayerBlock::default(),
                     interact_enabled: true,
                     prone_sent: false,
-                    stealthed_sent: false,
+                    stealthed: false,
                     left_ms: None,
                     public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
                         tracing::warn!(%error, "first public states do not read");
@@ -6711,6 +6721,8 @@ impl SimWorld {
                     item_effects: item_calls::ItemEffects::default(),
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
+                    plays: passives::PlayWindows::default(),
+                    combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
                     deaths_door_sent: false,
@@ -8622,7 +8634,6 @@ mod tests {
     const SPEED_MPS: f32 = 5.0;
     const BURST_SECONDS: f32 = 1.0;
     const GROUND_TOLERANCE_M: f32 = 2.0;
-    const MAX_ABOVE_GROUND_M: f32 = 150.0;
     const LEVEL_M: f32 = 14_336.0;
     pub(super) const CELL_M: f32 = 2048.0;
     /// The first column of the second sim of two (columns 3 to 6).
@@ -8661,14 +8672,8 @@ mod tests {
             interest_radius_m: RADIUS,
             max_visible_players,
             max_players,
-            limits: MoveLimits::new(
-                SPEED_MPS,
-                0.0,
-                BURST_SECONDS,
-                GROUND_TOLERANCE_M,
-                MAX_ABOVE_GROUND_M,
-            )
-            .expect("limits"),
+            limits: MoveLimits::new(SPEED_MPS, 0.0, BURST_SECONDS, GROUND_TOLERANCE_M)
+                .expect("limits"),
             bounds: grid().bounds(),
             handoff_margin_m: MARGIN_M,
             handoff_retry_ms: RETRY_MS,
@@ -13118,37 +13123,53 @@ mod tests {
         );
     }
 
-    /// Live 2026-12-03 (`vm-try-20261203-rubber1`, record 4797): a pad's left stick read 0.008
-    /// back while its right stick turned the camera, and the others saw the pad player turn
-    /// round; the client's body turns only from a tilt of 0.10 (`AnyNavInput`).
+    /// The turn to the stick (`FUN_14489b230`) skips only an input below 1.19e-7: at rest the body
+    /// keeps the run's facing, and the push of record 4797 (live 2026-12-03,
+    /// `vm-try-20261203-rubber1`) turns it to that push or not at all. The tilt of 0.10 is the limit
+    /// of the script's move test (`FUN_141bd7820`), not of the turn.
     #[test]
-    fn another_player_sees_no_turn_from_a_pad_stick_barely_off_its_rest() {
+    fn another_player_sees_a_pad_stick_near_its_rest_turn_the_body_only_to_its_push() {
         /// The left stick pushed all the way right (right, forward).
         const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        const STICK_AT_REST: [f32; 2] = [0.0, 0.0];
         /// The stick of record 4797: right at rest, forward -0.008 (the scaled byte 127).
         const STICK_NOISE: [f32; 2] = [0.0, -0.007_812_5];
         const VIEW: LookDir = LookDir {
             yaw: 1.0,
             pitch: 0.3,
         };
-        let mut world = two_players();
-        let mut before = ClientControls::new(InputDevice::Pad);
-        let records = 1..=TURN_RECORDS;
-        let run = seen_pad_records(&mut world, VIEW, STICK_RIGHT, records, &mut before);
-        let right = Some(nw_messages::alc::rotation_bytes(
-            VIEW.yaw - std::f32::consts::FRAC_PI_2,
-        ));
-        assert_eq!(last_child(&run, ROTATION_CHILD), right, "it runs right");
-        let records = TURN_RECORDS + 1..=2 * TURN_RECORDS;
-        for (record, state) in seen_pad_records(&mut world, VIEW, STICK_NOISE, records, &mut before)
-            .into_iter()
-            .enumerate()
-        {
-            let rotation = last_child(&[state], ROTATION_CHILD);
-            assert!(
-                rotation.is_none() || rotation == right,
-                "it keeps the run's facing, record {record}: {rotation:?}"
+        /// The step of a sent rotation, radians.
+        const YAW_SLACK: f32 = 0.02;
+        let right = VIEW.yaw - std::f32::consts::FRAC_PI_2;
+        for (stick, most_turn) in [
+            (STICK_AT_REST, 0.0),
+            // to the camera's back, a quarter turn on from the right
+            (STICK_NOISE, std::f32::consts::FRAC_PI_2),
+        ] {
+            let mut world = two_players();
+            let mut before = ClientControls::new(InputDevice::Pad);
+            let records = 1..=TURN_RECORDS;
+            let run = seen_pad_records(&mut world, VIEW, STICK_RIGHT, records, &mut before);
+            assert_eq!(
+                last_child(&run, ROTATION_CHILD),
+                Some(nw_messages::alc::rotation_bytes(right)),
+                "it runs right"
             );
+            let records = TURN_RECORDS + 1..=2 * TURN_RECORDS;
+            for (record, state) in seen_pad_records(&mut world, VIEW, stick, records, &mut before)
+                .into_iter()
+                .enumerate()
+            {
+                let Some(rotation) = last_child(&[state], ROTATION_CHILD) else {
+                    continue;
+                };
+                let yaw = nw_messages::alc::rotation_yaw(&rotation).expect("a rotation");
+                let turned = right - yaw;
+                assert!(
+                    (-YAW_SLACK..=most_turn + YAW_SLACK).contains(&turned),
+                    "stick {stick:?}, record {record}: it turned {turned}"
+                );
+            }
         }
     }
 
@@ -13268,8 +13289,9 @@ mod tests {
                 test_combat(),
                 Arc::default(),
             );
-            join(&mut world, 1, 0.0);
-            join(&mut world, 2, 5.0);
+            // inside the level: at x 0 a step west leaves it
+            join(&mut world, 1, CELL_M / 2.0);
+            join(&mut world, 2, CELL_M / 2.0 + 5.0);
             tick(&mut world, NOW);
             let (a, b) = (connection(1), connection(2));
             let entity = world.by_connection[&a];
@@ -13383,7 +13405,8 @@ mod tests {
                 test_combat(),
                 Arc::default(),
             );
-            join(&mut world, 1, 0.0);
+            // inside the level: at x 0 a step west leaves it
+            join(&mut world, 1, CELL_M / 2.0);
             let a = connection(1);
             let card_ms = NOW + OWN_CARD_DELAY_MS;
             tick(&mut world, card_ms);
@@ -13504,14 +13527,9 @@ mod tests {
         const CONFIG_BURST_SECONDS: f32 = 8.0;
         let peak_over_floor = |controls: &ClientControls, on_pad: bool| -> f32 {
             let mut world_settings = settings(MANY, MAX_PLAYERS);
-            world_settings.limits = MoveLimits::new(
-                SPEED_MPS,
-                0.0,
-                CONFIG_BURST_SECONDS,
-                GROUND_TOLERANCE_M,
-                MAX_ABOVE_GROUND_M,
-            )
-            .expect("limits");
+            world_settings.limits =
+                MoveLimits::new(SPEED_MPS, 0.0, CONFIG_BURST_SECONDS, GROUND_TOLERANCE_M)
+                    .expect("limits");
             let mut world = SimWorld::new(
                 world_settings,
                 WorldIds::random(0).expect("ids"),
@@ -18098,6 +18116,44 @@ mod tests {
 
     /// The left stick pushed all the way forward (right, forward).
     const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+    /// The client's frame time in its traces: 33 records in 1.096 s (20261216b, 18:26:25.452 UTC,
+    /// records 2503 to 2536).
+    const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+    /// How far the client's body is from its start after each record of a forward start from
+    /// standing still, m. client trace on our server, not retail: `ownaction-body-20261216b`,
+    /// 18:29:23.584 UTC, records 7847 (the press) to 7857.
+    const CLIENT_START_M: [f32; 11] = [
+        0.022, 0.067, 0.133, 0.221, 0.332, 0.463, 0.619, 0.797, 0.978, 1.160, 1.342,
+    ];
+    /// The records of [`CLIENT_START_M`].
+    const CLIENT_START_RECORDS: u16 = 11;
+    /// The client's step in each record at full run, m: the last one of [`CLIENT_START_M`].
+    const CLIENT_RUN_STEP_M: f32 = 0.182;
+
+    /// How far the client is from its start after `record` records of forward ([`CLIENT_START_M`],
+    /// then at full run).
+    fn client_start_m(record: u16) -> f32 {
+        let traced = record.min(CLIENT_START_RECORDS);
+        let Some(last) = traced.checked_sub(1) else {
+            return 0.0;
+        };
+        CLIENT_START_M[usize::from(last)] + f32::from(record - traced) * CLIENT_RUN_STEP_M
+    }
+
+    /// The place of a client that runs east from `start`, after `record` ([`client_start_m`]).
+    fn client_at(start: Position, record: u16) -> Position {
+        Position {
+            x: start.x + client_start_m(record),
+            ..start
+        }
+    }
+
+    /// The velocity of that client in `record`.
+    fn client_velocity(record: u16) -> [f32; 2] {
+        let step_m = client_start_m(record) - client_start_m(record - 1);
+        [step_m / CLIENT_FRAME_S, 0.0]
+    }
+
     /// The boom of the tests' client camera.
     const TEST_BOOM_M: f32 = 4.0;
 
@@ -18188,13 +18244,14 @@ mod tests {
 
     #[test]
     fn records_that_arrive_together_each_move_the_body_by_their_keys() {
-        // A client runs east (yaw -90°), two records per input, newest first, as live: the
-        // server's body follows the client's own run record by record.
+        // a client runs east (yaw -90°), two records per input, newest first, as live: the
+        // server's body follows the client's own start (`CLIENT_START_M`)
         const EAST: LookDir = LookDir {
             yaw: -std::f32::consts::FRAC_PI_2,
             pitch: 0.2,
         };
-        const RECORDS: u16 = 16;
+        const RECORDS: u16 = 10;
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
         let mut world = world();
         let a = connection(1);
         join(&mut world, 1, CELL_M / 2.0);
@@ -18206,30 +18263,24 @@ mod tests {
             .motion
             .position();
         face(&mut world, entity, EAST.yaw);
-        let mut client = nw_sim_core::Character::new(start);
         let mut sent = Vec::new();
         let mut last = start;
         for counter in 1..=RECORDS {
-            client.step(
-                nw_sim_core::CharacterInput {
-                    intent: nw_sim_core::Intent::of_keys(true, false, false, false),
-                    yaw: EAST.yaw,
-                    dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                },
-                &NoGround,
-                OCEAN_LEVEL_M,
-            );
+            let client = client_at(start, counter);
             let before = if counter == 1 { standing() } else { running() };
             sent.insert(
                 0,
-                camera_record(
-                    counter,
-                    client.position(),
-                    EAST,
-                    client.velocity(),
-                    &running(),
-                    &before,
-                ),
+                InputRecord {
+                    bit_5: Some(CLIENT_FRAME_S),
+                    ..camera_record(
+                        counter,
+                        client,
+                        EAST,
+                        client_velocity(counter),
+                        &running(),
+                        &before,
+                    )
+                },
             );
             if counter % 2 == 1 {
                 continue;
@@ -18241,9 +18292,8 @@ mod tests {
                 .expect("new records");
             assert!(result.is_ok(), "record {counter}: {result:?}");
             assert!(
-                body.horizontal_distance(client.position()) < 0.05,
-                "record {counter}: {body:?} vs {:?}",
-                client.position()
+                body.horizontal_distance(client) <= limit_m,
+                "record {counter}: {body:?} vs {client:?}"
             );
             last = body;
         }
@@ -18252,6 +18302,158 @@ mod tests {
         assert_eq!(
             world.move_from_input(&a, &sent[2..4], NOW + 2 * ONE_SECOND_MS),
             None
+        );
+    }
+
+    /// The floor of Myrddin's prison at the place of a retail run, m: 234 m over the terrain.
+    const PRISON_FLOOR_M: f32 = 358.917;
+
+    /// Player 1 logged in at that place.
+    fn prison_world() -> SimWorld {
+        use nw_world::collision::{Body as Solid, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        const TERRAIN_M: f32 = 124.96;
+        const HALF_THICK_M: f32 = 0.5;
+        let mut admit = admit_at(1, CELL_M / 2.0, true);
+        admit.position.z = PRISON_FLOOR_M;
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = admit.position.x;
+        place[1][3] = admit.position.y;
+        place[2][3] = PRISON_FLOOR_M - HALF_THICK_M;
+        let floor = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [CELL_M, CELL_M, HALF_THICK_M],
+            }],
+            bodies: vec![Solid { geometry: 0, place }],
+            ..LevelCollision::default()
+        });
+        let mut world = runner_world();
+        world.ground = Arc::new(LevelGround::new(FlatGround(TERRAIN_M), Arc::new(floor)));
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(1)];
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        world
+    }
+
+    /// The old move check put the player on the terrain far below; retail's stood at this height
+    /// (`99e_msq_06_myrddinsprison`, 1790443616937 ms).
+    #[test]
+    fn a_login_far_over_the_terrain_stays_on_its_floor() {
+        let at = prison_world().positions()[0].position;
+        assert!((at.z - PRISON_FLOOR_M).abs() < 0.01, "{at:?}");
+    }
+
+    /// The old move check refused each step there; retail's player ran (the same capture). The
+    /// steps are the client's own start ([`CLIENT_START_M`]).
+    #[test]
+    fn a_player_runs_on_a_floor_far_over_the_terrain() {
+        const RECORDS: u16 = 10;
+        const NORTH: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.2,
+        };
+        let mut world = prison_world();
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        face(&mut world, entity, NORTH.yaw);
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
+        let start = world.positions()[0].position;
+        let mut before = standing();
+        for counter in 1..=RECORDS {
+            let record = InputRecord {
+                bit_5: Some(CLIENT_FRAME_S),
+                ..camera_record(counter, start, NORTH, [0.0; 2], &running(), &before)
+            };
+            before = running();
+            let arrived =
+                NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, _) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert_eq!(result, Ok(GroundCheck::Checked), "record {counter}");
+            let body = world.positions()[0].position;
+            let client = Position {
+                y: start.y + client_start_m(counter),
+                ..start
+            };
+            assert!(
+                body.horizontal_distance(client) <= limit_m && (body.z - client.z).abs() <= limit_m,
+                "record {counter}: {body:?} vs {client:?}"
+            );
+        }
+    }
+
+    /// client trace on our server, not retail: `ownaction-body-20261216b`, 18:26:25.592 UTC.
+    /// Forward goes up in record 2507 and down again in record 2520, while the stop still plays:
+    /// the client stands in the press record and starts in the next one.
+    #[test]
+    fn a_start_out_of_a_playing_stop_waits_a_record_as_the_client() {
+        const EAST: LookDir = LookDir {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.2,
+        };
+        /// The records of the run before the release (2472 to 2506).
+        const RUN_RECORDS: u16 = 35;
+        /// The place in the records of the trace of the press (2520).
+        const PRESS: usize = 13;
+        /// How far the client is from its place of record 2506 after the records 2507 to 2528, m.
+        const CLIENT_M: [f32; 22] = [
+            0.161, 0.301, 0.423, 0.525, 0.605, 0.666, 0.707, 0.728, 0.729, 0.729, 0.729, 0.729,
+            0.729, 0.729, 0.752, 0.796, 0.862, 0.951, 1.063, 1.196, 1.352, 1.529,
+        ];
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
+        let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
+        let a = connection(1);
+        join(&mut world, 1, CELL_M / 2.0);
+        let entity = world.by_connection[&a];
+        face(&mut world, entity, EAST.yaw);
+        let mut before = standing();
+        let mut step = |counter: u16, controls: ClientControls| {
+            let body = world.world.get::<Body>(entity).expect("body");
+            let record = InputRecord {
+                bit_5: Some(CLIENT_FRAME_S),
+                ..camera_record(
+                    counter,
+                    body.motion.position(),
+                    EAST,
+                    [0.0; 2],
+                    &controls,
+                    &before,
+                )
+            };
+            before = controls;
+            let arrived =
+                NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, body) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert!(result.is_ok(), "record {counter}: {result:?}");
+            body
+        };
+        let released = (1..=RUN_RECORDS)
+            .map(|counter| step(counter, running()))
+            .last()
+            .expect("a run");
+        let ours: Vec<f32> = (RUN_RECORDS + 1..)
+            .zip(0..CLIENT_M.len())
+            .map(|(counter, traced)| {
+                let controls = if traced < PRESS {
+                    standing()
+                } else {
+                    running()
+                };
+                step(counter, controls).horizontal_distance(released)
+            })
+            .collect();
+        assert!(
+            ours.iter()
+                .zip(CLIENT_M)
+                .all(|(ours, client)| (ours - client).abs() <= limit_m),
+            "ours {ours:.3?}, the client {CLIENT_M:.3?}"
         );
     }
 
@@ -19124,8 +19326,8 @@ mod tests {
     /// Fix plan 2026-12-11 (lead probe): in the 700 ms the closed inventory's camera glides back
     /// ([`LOADOUT_CAMERA_SETTLE_MS`]) ours stood for 21 records and then ran, 21 records behind
     /// the client. The hold kept the whole input from the body, not only the view. Each record of
-    /// the glide moves the body with the client's, for the keys and for a pad's stick, within
-    /// the retail correction threshold.
+    /// the glide moves the body as the client's own ([`CLIENT_START_M`], a keyboard), for the keys
+    /// and for a pad's stick pushed all the way, within the retail correction threshold.
     #[test]
     fn a_player_whose_inventory_just_closed_moves_with_its_client() {
         const EAST: LookDir = LookDir {
@@ -19134,22 +19336,10 @@ mod tests {
         };
         const RECORDS: u16 = 30;
         let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
-        let keyboard = (
-            nw_sim_core::Intent::of_keys(true, false, false, false),
-            EAST.yaw,
-            running(),
-            standing(),
-        );
-        let (stick, stick_yaw) = nw_sim_core::Intent::default()
-            .with_stick(Some(STICK_FORWARD))
-            .toward_stick(EAST.yaw);
-        let pad = (
-            stick,
-            stick_yaw,
-            pad_running(),
-            ClientControls::new(InputDevice::Pad),
-        );
-        for (device, (intent, yaw, moving, at_rest)) in [("keyboard", keyboard), ("pad", pad)] {
+        for (device, moving, at_rest) in [
+            ("keyboard", running(), standing()),
+            ("pad", pad_running(), ClientControls::new(InputDevice::Pad)),
+        ] {
             let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
             let a = connection(1);
             join(&mut world, 1, CELL_M / 2.0);
@@ -19171,41 +19361,38 @@ mod tests {
                     .expect("loadout");
             }
             face(&mut world, entity, EAST.yaw);
-            let mut client = nw_sim_core::Character::new(start);
+            let mut last = start;
             for counter in 1..=RECORDS {
-                client.step(
-                    nw_sim_core::CharacterInput {
-                        intent,
-                        yaw,
-                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                    },
-                    &NoGround,
-                    OCEAN_LEVEL_M,
-                );
+                let client = client_at(start, counter);
                 let before = if counter == 1 { &at_rest } else { &moving };
-                let record = camera_record(
-                    counter,
-                    client.position(),
-                    EAST,
-                    client.velocity(),
-                    &moving,
-                    before,
-                );
+                let record = InputRecord {
+                    bit_5: Some(CLIENT_FRAME_S),
+                    ..camera_record(
+                        counter,
+                        client,
+                        EAST,
+                        client_velocity(counter),
+                        &moving,
+                        before,
+                    )
+                };
                 let arrived = closed + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
                 let (result, body) = world
                     .move_from_input(&a, &[record], arrived)
                     .expect("a new record");
                 assert!(result.is_ok(), "{device} record {counter}: {result:?}");
-                let gap_m = body.horizontal_distance(client.position());
+                // past the trace only the step counts: the client's ground was not flat
+                let gap_m = if counter <= CLIENT_START_RECORDS {
+                    body.horizontal_distance(client)
+                } else {
+                    (body.horizontal_distance(last) - CLIENT_RUN_STEP_M).abs()
+                };
                 assert!(
                     gap_m <= limit_m,
                     "{device} record {counter}: {gap_m} m from the client, {body:?}"
                 );
+                last = body;
             }
-            assert!(
-                client.position().x > start.x,
-                "{device}: the client ran east"
-            );
         }
     }
 
@@ -19519,6 +19706,7 @@ mod tests {
     #[test]
     fn a_login_saved_in_the_air_arrives_on_the_ground() {
         const GROUND_M: f32 = 20.0;
+        const IN_THE_AIR_M: f32 = 200.0;
         let mut world = SimWorld::new(
             settings(MANY, MAX_PLAYERS),
             WorldIds::random(0).expect("ids"),
@@ -19528,7 +19716,7 @@ mod tests {
             Arc::default(),
         );
         let mut in_the_air = admit_at(1, 0.0, true);
-        in_the_air.position.z = GROUND_M + MAX_ABOVE_GROUND_M + 1.0;
+        in_the_air.position.z = GROUND_M + IN_THE_AIR_M;
         world.admit(&in_the_air, NOW, SERVER_TIME).expect("admit");
         let departure = world.leave(&connection(1)).expect("left");
         assert_eq!(departure.position.z, GROUND_M);

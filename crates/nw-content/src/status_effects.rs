@@ -1099,6 +1099,11 @@ impl StatusEffectRules {
             .filter(move |rule| rule.has_category(category))
     }
 
+    /// The effects the client puts on itself (`IsClientPredicted`), in no set order.
+    pub fn client_predicted(&self) -> impl Iterator<Item = &StatusEffectRule> {
+        self.by_crc.values().filter(|rule| rule.client_predicted)
+    }
+
     /// The number of effects.
     pub fn len(&self) -> usize {
         self.by_crc.len()

@@ -120,7 +120,8 @@ pub struct TraversalFacts {
 
 impl TraversalFacts {
     /// The obstacles of `ground` ahead of a body whose feet stand at `feet` and whose way is
-    /// `way` (a unit vector in the ground plane; a zero way finds none). The face is the first
+    /// `way` (a unit vector in the ground plane; a zero way finds none). The face of the first
+    /// two is the first
     /// place along the way, within the mantle's range, where the floor stands at least the
     /// step-up's lowest height over the feet and a wall stands at half that rise. Its rise is
     /// then measured against each type's own limits (Observed params, Inferred tests):
@@ -136,8 +137,12 @@ impl TraversalFacts {
     ///   `FUN_144168a60` the face's normal, negated, as its way, and the top's height).
     #[must_use]
     pub fn ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Self {
-        let Some((edge, rise_m, into_face)) = face_ahead(ground, feet, way) else {
-            return Self::default();
+        let mantle = mantle_ahead(ground, feet, way);
+        let Some((edge, rise_m)) = face_ahead(ground, feet, way) else {
+            return Self {
+                mantle,
+                ..Self::default()
+            };
         };
         let face_m = (edge.x - feet.x).hypot(edge.y - feet.y);
         let ledge = Ledge {
@@ -158,14 +163,6 @@ impl TraversalFacts {
                 length_m: Some(length_m),
                 ..ledge
             });
-        let mantle = mantle_top(ground, feet, way).and_then(|top_m| {
-            let edge = mantle_edge(ground, feet, way, top_m)?;
-            top_holds_body(ground, edge, into_face, top_m).then(|| Ledge {
-                face_m: (edge.x - feet.x).hypot(edge.y - feet.y),
-                rise_m: top_m - feet.z,
-                length_m: None,
-            })
-        });
         Self {
             step_up,
             vault,
@@ -220,13 +217,12 @@ pub(crate) fn edge_between(
 }
 
 /// The face of the first obstacle along `way` from `feet` within the mantle's detection range
-/// and the sphere's radius: its edge (at the feet's height), its top's rise over the feet and
-/// the way into it (its normal in the ground plane, negated).
+/// and the sphere's radius: its edge (at the feet's height) and its top's rise over the feet.
 fn face_ahead(
     ground: &(impl Ground + ?Sized),
     feet: Position,
     way: [f32; 2],
-) -> Option<(Position, f32, [f32; 2])> {
+) -> Option<(Position, f32)> {
     if way == [0.0, 0.0] {
         return None;
     }
@@ -247,14 +243,38 @@ fn face_ahead(
                 z: feet.z + rise_m / 2.0,
                 ..position
             };
-            if let Some([normal_x, normal_y]) = ground.wall(face(feet), face(at)) {
-                let into_face = [-normal_x, -normal_y];
-                return Some((edge_between(before, at, rises), rise_m, into_face));
+            if ground.wall(face(feet), face(at)).is_some() {
+                return Some((edge_between(before, at, rises), rise_m));
             }
         }
         before = at;
     }
     None
+}
+
+/// The mantle ahead of a body whose feet stand at `feet` and whose way is `way`. It asks for no
+/// wall lower down (`FUN_14415f540` has no such test). Inferred: the way into the face is
+/// that of the wall half the ledge cast's radius under the edge, and the body's own where none
+/// stands there.
+fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Ledge> {
+    if way == [0.0, 0.0] {
+        return None;
+    }
+    let top_m = mantle_top(ground, feet, way)?;
+    let edge = mantle_edge(ground, feet, way, top_m)?;
+    let edge_top_m = mantle_floor(ground, feet, &edge).unwrap_or(top_m);
+    let under_edge = |at: Position| Position {
+        z: edge_top_m - MANTLE_LEDGE_CAST_RADIUS_M / 2.0,
+        ..at
+    };
+    let into_face = ground
+        .wall(under_edge(feet), under_edge(along(edge, way, PROBE_STEP_M)))
+        .map_or(way, |[normal_x, normal_y]| [-normal_x, -normal_y]);
+    top_holds_body(ground, edge, into_face, top_m).then(|| Ledge {
+        face_m: (edge.x - feet.x).hypot(edge.y - feet.y),
+        rise_m: top_m - feet.z,
+        length_m: None,
+    })
 }
 
 /// The top of a mantle ahead of a body whose feet stand at `feet` and whose way is `way`: the

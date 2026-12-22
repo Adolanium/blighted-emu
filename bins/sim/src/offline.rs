@@ -97,8 +97,8 @@ impl OfflineSim {
         })
     }
 
-    /// Admits a new game master character at `at`, at `level` when given; returns its login
-    /// messages.
+    /// Admits a new game master character at `at`, its body at the yaw `facing` and at `level`
+    /// when given; returns its login messages.
     ///
     /// # Errors
     ///
@@ -106,6 +106,7 @@ impl OfflineSim {
     pub fn admit(
         &mut self,
         at: Position,
+        facing: Option<f32>,
         level: Option<u32>,
     ) -> Result<Vec<Outgoing>, OfflineError> {
         let admit = Admit {
@@ -119,7 +120,7 @@ impl OfflineSim {
                 y: at.y,
                 z: at.z,
             },
-            facing: None,
+            facing,
             login: true,
             handoffs: 0,
             bundles_sent: 0,
@@ -276,7 +277,7 @@ mod tests {
     fn an_offline_player_joins_and_each_tick_steps_the_clock_one_sim_tick() {
         let (_, _, world) = retail_config_and_world("offline-join");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        let login = sim.admit(RETAIL_PLACE, Some(LEVEL)).expect("admit");
+        let login = sim.admit(RETAIL_PLACE, None, Some(LEVEL)).expect("admit");
         assert!(
             login
                 .iter()
@@ -301,7 +302,7 @@ mod tests {
     fn a_database_call_gets_no_answer_offline_and_is_counted() {
         let (_, _, world) = retail_config_and_world("offline-unanswered");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        sim.admit(RETAIL_PLACE, None).expect("admit");
+        sim.admit(RETAIL_PLACE, None, None).expect("admit");
         let request = GuildsRequest {
             header: FacetHeader {
                 target: 1,
@@ -326,7 +327,7 @@ mod tests {
         const NOT_READ_TYPE: u64 = 8_100;
         let (_, _, world) = retail_config_and_world("offline-wire-counts");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        sim.admit(RETAIL_PLACE, None).expect("admit");
+        sim.admit(RETAIL_PLACE, None, None).expect("admit");
         let envelope = |index, body: Vec<u8>| {
             Envelope::message(TypeId::FileSlot(index), body)
                 .encode()

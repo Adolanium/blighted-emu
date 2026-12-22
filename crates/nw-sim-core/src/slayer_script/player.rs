@@ -264,7 +264,8 @@ const FACET_RESIZE: u64 = 0x1_4486_4ac0;
 /// - the ctx's entry `0xb58` (`FUN_14488bfe0`): puts on the player the status effect whose id
 ///   CRC is at the second argument's `+8`, while the ALC's entity is the local player and has a
 ///   body (the ALC's entries `0x1c0` and `0x50`): `FUN_14401d530` finds the effect in the
-///   status effect database of the entity's `StatusEffectsComponent` and stacks it. The
+///   status effect database of the entity's `StatusEffectsComponent` and stacks it when it is
+///   `IsClientPredicted`: the script's next question finds it, in the same record. The
 ///   server's status effects put it on: the host keeps the CRC for them
 ///   ([`PlayerHost::take_status_effects`]).
 const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
@@ -304,9 +305,9 @@ const STATUS_EFFECT_CATEGORY_HELD: u64 = 0x1_4489_84a0;
 ///   second argument's `+8`, while the entity is the local player (a false third argument) and
 ///   the component's entity ref names an entity: one stack of it (a true fourth argument,
 ///   `FUN_14403d230`) or all of it (`FUN_14403d0a0`). The component ends it only when its data
-///   is `IsClientPredicted` and the entity holds it (the table's entry `0x10`). The host keeps
-///   the end for the server's status effects ([`PlayerHost::take_status_effect_ends`]), which
-///   apply that rule.
+///   is `IsClientPredicted` and the entity holds it (the table's entry `0x10`), at once. The
+///   host keeps the end for the server's status effects
+///   ([`PlayerHost::take_status_effect_ends`]), which apply that rule.
 const STATUS_EFFECT_END: u64 = 0x1_448a_2760;
 /// - the ctx's entry `0x788` (`FUN_14489a220`): whether an input is held, through an option
 ///   that turns a hold into a toggle (its sixth argument, the option's name: the script names
@@ -1007,6 +1008,44 @@ impl PlayerHost {
         self.held_status_effects = held;
     }
 
+    /// Puts one stack of the status effect `id` on the player, for the script's next questions,
+    /// when it is one the client puts on itself.
+    fn hold_predicted(&mut self, id: u32) {
+        let Some(effect) = self.components.tables.predicted_effects.get(&id) else {
+            return;
+        };
+        let held = &mut self.held_status_effects;
+        if let Some(held) = held.iter_mut().find(|held| held.id == id) {
+            held.stacks = held.stacks.saturating_add(1).min(effect.most_stacks);
+        } else {
+            held.push(HeldStatusEffect {
+                id,
+                categories: effect.categories.clone(),
+                stacks: 1,
+            });
+        }
+    }
+
+    /// Ends a status effect as `end` says, for the script's next questions, when it is one the
+    /// client ends itself.
+    fn end_predicted(&mut self, end: StatusEffectEnd) {
+        if !self
+            .components
+            .tables
+            .predicted_effects
+            .contains_key(&end.id)
+        {
+            return;
+        }
+        self.held_status_effects.retain_mut(|held| {
+            if held.id != end.id {
+                return true;
+            }
+            held.stacks = held.stacks.saturating_sub(1);
+            end.one_stack && held.stacks > 0
+        });
+    }
+
     /// Whether the player holds a status effect of the category with the CRC `category`.
     pub(super) fn holds_effect_of(&self, category: u32) -> bool {
         let mut held = self.held_status_effects.iter();
@@ -1217,6 +1256,7 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STATUS_EFFECT_PUT_ON)) => {
                 let id = status_effect_crc(machine, arguments)?;
                 machine.host.status_effects.push(id);
+                machine.host.hold_predicted(id);
                 Ok(Returned::integer(Value::Bits(0)))
             }
             Target::Code(Code::Function(STATUS_EFFECT_HELD)) => {
@@ -1238,10 +1278,9 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STATUS_EFFECT_END)) => {
                 let id = status_effect_crc(machine, arguments)?;
                 let one_stack = flag(arguments.integers[STATUS_EFFECT_ONE_STACK])?;
-                machine
-                    .host
-                    .status_effect_ends
-                    .push(StatusEffectEnd { id, one_stack });
+                let end = StatusEffectEnd { id, one_stack };
+                machine.host.status_effect_ends.push(end);
+                machine.host.end_predicted(end);
                 Ok(Returned::integer(Value::Bits(0)))
             }
             Target::Code(Code::Function(STACK_CONFIG_FLAG)) => {
@@ -2575,12 +2614,15 @@ mod tests {
 
 #[cfg(all(test, feature = "local-data"))]
 pub(super) mod local_data_tests {
+    use std::sync::Arc;
+
     use nw_messages::client_input::{Bit8, InputPosition, InputRecord};
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
     use nw_messages::client_keys::{ClientControls, InputDevice};
 
     use super::*;
     use crate::slayer_script::buses::{self, PlayerBuses, PlayerGameModes, Warfare};
+    use crate::slayer_script::components::{ComponentTables, PredictedEffect, set_tables};
     use crate::slayer_script::items::ItemUse;
     use crate::slayer_script::layers::local_data_tests::template;
     use crate::slayer_script::steps::{StepAction, take_steps};
@@ -3731,6 +3773,46 @@ pub(super) mod local_data_tests {
                 argument: STATUS_EFFECT_OWN_ARGUMENT,
             })
         ));
+    }
+
+    /// A predicted status effect counts in the record the script puts it on or ends it
+    /// (`FUN_14401d530`, `FUN_14403d0a0`, `FUN_14403d230`), up to its most stacks; another
+    /// effect waits for the server.
+    #[test]
+    fn a_predicted_status_effect_counts_at_once() {
+        const PUT_ON: i64 = 0xb58;
+        const END: i64 = 0xb60;
+        const STACKS: i64 = 0x1358;
+        const MOST_STACKS: u8 = 2;
+        const ONE_STACK: [Value; 2] = [Value::Bits(0), Value::Bits(1)];
+        let (mut machine, objects) = player_machine();
+        let predicted = PredictedEffect {
+            categories: vec![STUN_CATEGORY],
+            most_stacks: MOST_STACKS,
+        };
+        set_tables(
+            &mut machine.host,
+            Arc::new(ComponentTables {
+                predicted_effects: [(MORTAR_EFFECT, predicted)].into(),
+                ..ComponentTables::default()
+            }),
+        );
+        let mut call = |slot, crc, more: &[Value]| {
+            let answer = named_ctx_slot(&mut machine, &objects, slot, crc, more).unwrap();
+            low_byte(answer.integer)
+        };
+        let mut stacks = Vec::new();
+        for _ in 0..=MOST_STACKS {
+            call(PUT_ON, MORTAR_EFFECT, &[]);
+            stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        }
+        call(END, MORTAR_EFFECT, &ONE_STACK);
+        stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        call(END, MORTAR_EFFECT, &[Value::Bits(0), Value::Bits(0)]);
+        stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        call(PUT_ON, HEAVY_EFFECT, &[]);
+        stacks.push(call(STACKS, HEAVY_EFFECT, &[Value::Bits(0)]));
+        assert_eq!(stacks, [1, 2, 2, 1, 0, 0]);
     }
 
     /// A status effect end the script asks for (the ctx's entry `0xb60`) goes to the server's

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
@@ -21,10 +22,12 @@ use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
+use nw_content::player_items::ComboRule;
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::CastKind;
 use nw_messages::paperdoll::slot;
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
+use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, ComboPointsChange};
+use nw_messages::time_synch::NS_PER_MS;
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::slayer_script::components::{
     AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
@@ -155,19 +158,67 @@ pub(super) struct RuneCharge {
     points: f32,
     /// The whole percent the client has; `None` before the first send.
     sent: Option<u8>,
+    /// The drain that runs.
+    drain: Option<ChargeDrain>,
+}
+
+/// A drain of the charge: the beast form's, which starts with the form (`FUN_141b26120`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChargeDrain {
+    /// Points it takes in a second.
+    per_s: f32,
+    /// Points that may still come back while it runs.
+    regains: f32,
+    /// When it last took some.
+    drained_ms: u64,
 }
 
 impl RuneCharge {
+    /// Starts to drain the share `share_per_s` of the most a second from `now_ms` on, and lets
+    /// the share `regained_share` come back until it ends. A drain that runs goes on
+    /// (`FUN_1467daa30`).
+    pub(super) fn start_drain(&mut self, share_per_s: f32, regained_share: f32, now_ms: u64) {
+        self.drain.get_or_insert(ChargeDrain {
+            per_s: share_per_s * MAX_CHARGE,
+            regains: regained_share * MAX_CHARGE,
+            drained_ms: now_ms,
+        });
+    }
+
+    /// Whether a drain runs.
+    pub(super) const fn drains(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    /// Drains up to `now_ms`; the drain ends with the charge (`FUN_1468970f0`).
+    pub(super) fn step(&mut self, now_ms: u64) {
+        let Some(drain) = &mut self.drain else {
+            return;
+        };
+        let gone = Duration::from_millis(now_ms.saturating_sub(drain.drained_ms));
+        drain.drained_ms = now_ms;
+        let lost = drain.per_s * gone.as_secs_f32();
+        self.add(-lost);
+        if self.points <= 0.0 {
+            self.drain = None;
+        }
+    }
+
     /// The charge now, points.
     pub(super) const fn points(&self) -> f32 {
         self.points
     }
 
-    /// Adds `points` (a hit's rune charge), up to the most of one gain and of the charge
-    /// (`FUN_146836050`).
+    /// Adds `points` (a hit's rune charge), up to the most of one gain and of the charge; while
+    /// a drain runs, no more than it lets come back (`FUN_146836050`).
     pub(super) fn gain(&mut self, points: f32) {
+        let mut points = points.min(MOST_CHARGE_PER_GAIN);
+        if let Some(drain) = &mut self.drain {
+            points = points.min(drain.regains).min(MAX_CHARGE - self.points);
+            drain.regains -= points.max(0.0);
+        }
         if points > 0.0 {
-            self.add(points.min(MOST_CHARGE_PER_GAIN));
+            self.add(points);
         }
     }
 
@@ -200,6 +251,78 @@ pub(super) fn charge_member(percent: u8) -> BundleMember {
             class: CHARGE_TYPE_INDEX,
             body: vec![CHARGE_SLOT, CHARGE_CHILD, percent],
         },
+    }
+}
+
+/// The combo points of a player: the script gives them at the hits of the drawn weapon, and
+/// they clear a time after the last one ([`ComboRule`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ComboPoints {
+    now: ComboState,
+    /// What the client has. The card has none of each.
+    sent: ComboState,
+    /// How long the points of the drawn weapon stay, ms.
+    clear_ms: u64,
+}
+
+/// The points, the most, and the server time they clear.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ComboState {
+    points: f32,
+    most: u32,
+    clears_ms: Option<u64>,
+}
+
+impl ComboPoints {
+    /// The whole points.
+    pub(super) fn whole(&self) -> u32 {
+        // A few points, never below 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = self.now.points as u32;
+        whole
+    }
+
+    /// Adds `points` at server time `server_ms`, between none and the most; `restarts` starts
+    /// the time they stay again (`FUN_143bb9ee0`).
+    pub(super) fn add(&mut self, points: f32, restarts: bool, server_ms: u64) {
+        // A few points.
+        #[allow(clippy::cast_precision_loss)]
+        let most = self.now.most as f32;
+        self.now.points = (self.now.points + points).clamp(0.0, most);
+        if self.now.points == 0.0 {
+            self.now.clears_ms = None;
+        } else if restarts {
+            self.now.clears_ms = Some(server_ms + self.clear_ms);
+        }
+    }
+
+    /// The drawn weapon gives the points of `rule`, and those whose time is over at `server_ms`
+    /// clear. Gives what the client does not have yet. Observed (`WEAPON-CODEX` and a dagger
+    /// capture): the most goes out as the daggers come out, and 0 as they go away.
+    pub(super) fn step(
+        &mut self,
+        rule: Option<ComboRule>,
+        server_ms: u64,
+    ) -> Option<ComboPointsChange> {
+        let rule = rule.unwrap_or(ComboRule {
+            most: 0,
+            clear_ms: 0,
+        });
+        self.clear_ms = rule.clear_ms;
+        if rule.most != self.now.most || self.now.clears_ms.is_some_and(|at| at <= server_ms) {
+            self.now = ComboState {
+                most: rule.most,
+                ..ComboState::default()
+            };
+        }
+        let (now, sent) = (self.now, self.sent);
+        self.sent = now;
+        (now != sent).then(|| ComboPointsChange {
+            points: (now.points != sent.points).then_some(now.points),
+            most: (now.most != sent.most).then_some(now.most),
+            clears_ns: (now.clears_ms != sent.clears_ms)
+                .then(|| now.clears_ms.unwrap_or_default() * NS_PER_MS),
+        })
     }
 }
 
@@ -1545,6 +1668,40 @@ mod tests {
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
+
+    /// One gain gives 6 points at most. While the charge drains, half of the most may come back,
+    /// a second drain changes nothing, and the drain ends with the charge (`FUN_146836050`,
+    /// `FUN_1467daa30`, `FUN_1468970f0`; the numbers are the upgraded beast form's of
+    /// `FUN_141b26120` and the client's own value of `FUN_14616d7b0`).
+    #[test]
+    fn the_rune_charge_drains_and_half_of_it_may_come_back() {
+        const BIG_HIT: f32 = 50.0;
+        const ONE_GAIN: f32 = 6.0;
+        const SHARE_PER_S: f32 = 0.05;
+        const HALF: f32 = 0.5;
+        const FULL_DRAIN_MS: u64 = 20_000;
+        const HITS: u8 = 20;
+        let near = |charge: &RuneCharge, points: f32| (charge.points() - points).abs() < 0.001;
+        let mut charge = RuneCharge::default();
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+        charge.add(MAX_CHARGE);
+        charge.start_drain(SHARE_PER_S, HALF, 0);
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, MAX_CHARGE), "a full charge gains nothing");
+        charge.step(FULL_DRAIN_MS * 3 / 4);
+        assert!(near(&charge, MAX_CHARGE / 4.0));
+        charge.start_drain(1.0, 1.0, FULL_DRAIN_MS * 3 / 4);
+        for _ in 0..HITS {
+            charge.gain(BIG_HIT);
+        }
+        assert!(near(&charge, MAX_CHARGE * 3.0 / 4.0));
+        assert!(charge.drains());
+        charge.step(FULL_DRAIN_MS * 3 / 2);
+        assert!(near(&charge, 0.0) && !charge.drains());
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+    }
 
     /// The script's asks change the player's own state in order, and what the world must do
     /// comes back. A free use counts until the script gives the uses back.

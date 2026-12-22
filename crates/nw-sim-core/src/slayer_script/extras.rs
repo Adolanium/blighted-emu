@@ -137,8 +137,8 @@ pub(super) const CAMP_TURNED: u64 = 0x1_447d_09a0;
 pub(super) const ALIGN_TO_INTERACTION: u64 = 0x1_4484_d9b0;
 /// The ctx's entries that only the client's own parts carry out:
 ///
-/// - `0xb90` (`0x1448a1090`) drops the predicted status effects (`FUN_144036cd0`), and the
-///   server predicts none.
+/// - `0xb90` (`0x1448a1090`) drops the predicted status effects (`FUN_144036cd0`); the server
+///   gives the script its own list of effects anew for each record.
 /// - `0x1270` (`0x1448a2a40`) and `0x1278` (`0x1448a26d0`) go to the client facet of the
 ///   `InteractorComponent`.
 /// - `0x1298` (`0x144891110`) ends the client's repeat of its last craft.
@@ -300,8 +300,8 @@ pub(super) const GUARD: u64 = 0x1_4488_ba20;
 /// takes `+0xdc`, and `+0xe0` 0).
 pub(super) const GRIT_FULL: u64 = 0x1_448a_2c10;
 /// The ctx's entry `0xae8` (`FUN_1448a68b0`): (ctx, on, degrees by xmm2); a flag and the cosine of
-/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`. What reads
-/// them is Unknown.
+/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`
+/// (`0x141784ef0`), whose contact step `FUN_141741b30` stops the body by them.
 pub(super) const CONTROLLER_ARC: u64 = 0x1_448a_68b0;
 const ARC_DEGREES: usize = 2;
 const GUARD_ALIAS: usize = 2;
@@ -675,9 +675,9 @@ fn controller_arc(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<Returned, MachineError> {
-    let on = asked_on(arguments)?;
     let degrees = arguments.floats[ARC_DEGREES].float()?;
-    Ok(tell(machine, StepAction::ControllerArc(on, degrees)))
+    let arc = asked_on(arguments)?.then_some(degrees);
+    Ok(tell(machine, StepAction::HaltArc(arc)))
 }
 
 /// Runs [`STATUS_EFFECT_STACKS`].

@@ -1148,7 +1148,7 @@ mod tests {
 
     #[test]
     fn a_teleport_is_far_longer_than_the_budget_and_far_faster_than_the_limit() {
-        let limits = MoveLimits::new(RUN_MPS, RUN_MARGIN, BURST_S, 2.0, 64.0).expect("limits");
+        let limits = MoveLimits::new(RUN_MPS, RUN_MARGIN, BURST_S, 2.0).expect("limits");
         let budget = limits.max_budget_m();
         let jump = |cost_m, elapsed_ms| Jump { cost_m, elapsed_ms };
         assert!(is_teleport(&limits, jump(budget * 10.0, 100)));

@@ -1438,6 +1438,8 @@ pub struct Character {
     walking: bool,
     vertical: Vertical,
     jump_held: bool,
+    /// How fast gravity pulls it down in the air while its script moves it, m/s.
+    script_fall_mps: f32,
     /// The jump under way started on the move (not a standing jump).
     moving_jump: bool,
     /// The speed a moving jump holds on the ground plane ([`Character::holds_jump_speed`]).
@@ -1497,6 +1499,8 @@ pub struct Character {
     combat_s: f32,
     /// Its weapon is drawn: it faces the camera and strafes ([`Character::set_faces_camera`]).
     faces_camera: bool,
+    /// Where its scripted step stops ([`Character::set_halt_arc`]).
+    halt_arc: Option<HaltArc>,
     /// Right-click is a shield/weapon block rather than a ranged/throw aim
     /// ([`Character::set_blocks_not_aims`]).
     blocks_not_aims: bool,
@@ -1683,6 +1687,10 @@ pub struct ScriptedStep {
     pub move_m: [f32; 2],
     /// The body's yaw, rad, counter-clockwise seen from above.
     pub yaw: f32,
+    /// The move up, m: the clip's root and what the script adds.
+    pub lift_m: f32,
+    /// The share of gravity that pulls the body off the floor; 0: it keeps its height.
+    pub gravity: f32,
 }
 
 /// What moves a body in one record.
@@ -2327,6 +2335,14 @@ fn clip_to_planes(want: [f32; 2], planes: &[SidePlane]) -> [f32; 2] {
         .unwrap_or([0.0, 0.0])
 }
 
+/// The arc of [`Character::set_halt_arc`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct HaltArc {
+    cosine: f32,
+    /// It stopped the body, which stays until the script sets the arc again.
+    halted: bool,
+}
+
 /// A step of [`slide_along_solids`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slide {
@@ -2336,6 +2352,8 @@ pub struct Slide {
     pub stepped: bool,
     /// Whether a character's body took part of the step.
     pub met_character: bool,
+    /// The lowest cosine between the step's way and the outward side of what took part of it.
+    pub against: Option<f32>,
 }
 
 /// Where the capsule of `shape` at `from` goes on its step to `to` on the ground plane, sliding
@@ -2387,6 +2405,7 @@ pub fn slide_along_solids(
         end: to,
         stepped: false,
         met_character: false,
+        against: None,
     };
     if step_m <= f32::EPSILON {
         return slide;
@@ -2434,6 +2453,12 @@ pub fn slide_along_solids(
         let clipped = moved != part;
         slid |= clipped;
         slide.met_character |= clipped && planes.iter().any(|(.., of_character)| *of_character);
+        if clipped {
+            let cosines = planes
+                .iter()
+                .map(|(push, ..)| (push[0] * step[0] + push[1] * step[1]) / step_m);
+            slide.against = cosines.chain(slide.against).reduce(f32::min);
+        }
         at.x += moved[0];
         at.y += moved[1];
         if moved == [0.0, 0.0] {
@@ -2617,6 +2642,7 @@ impl Character {
             walking: false,
             vertical: Vertical::Grounded,
             jump_held: false,
+            script_fall_mps: 0.0,
             moving_jump: false,
             jump_speed_mps: 0.0,
             jump_liftoff_vel: [0.0, 0.0],
@@ -2641,6 +2667,7 @@ impl Character {
             road_boost_on: false,
             combat_s: 0.0,
             faces_camera: false,
+            halt_arc: None,
             blocks_not_aims: false,
             base_idle: false,
             was_blocking: false,
@@ -2815,14 +2842,6 @@ impl Character {
         matches!(self.vertical, Vertical::Grounded)
     }
 
-    /// Its velocity up, m/s: 0 on a floor and before a jump lifts.
-    pub const fn rise_mps(&self) -> f32 {
-        match self.vertical {
-            Vertical::Grounded | Vertical::WindUp { .. } => 0.0,
-            Vertical::Jumping(rise) | Vertical::Falling(rise) => rise,
-        }
-    }
-
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
     pub const fn is_lifted(&self) -> bool {
         matches!(self.vertical, Vertical::Jumping(_) | Vertical::Falling(_))
@@ -2914,6 +2933,25 @@ impl Character {
         self.action_motion
             .and_then(|motion| motion.facing)
             .is_some_and(|facing| matches!(facing.aim, FacingAim::Input { .. }))
+    }
+
+    /// A scripted step stops at what it meets at `degrees` or more between its way and the
+    /// outward side, and stays there while it touches anything, the floor too; `None`: it slides
+    /// (Observed: `FUN_141741b30`).
+    pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
+        self.halt_arc = degrees.map(|degrees| HaltArc {
+            cosine: degrees.to_radians().cos(),
+            halted: false,
+        });
+    }
+
+    /// Whether its arc stops the scripted step that `slide` took.
+    fn halts(&mut self, slide: &Slide) -> bool {
+        let grounded = self.is_grounded();
+        self.halt_arc.as_mut().is_some_and(|arc| {
+            arc.halted |= slide.against.is_some_and(|cosine| cosine <= arc.cosine);
+            arc.halted && (grounded || slide.against.is_some())
+        })
     }
 
     /// Whether it faces the camera and strafes, as a body with its weapon drawn does; a body
@@ -3280,14 +3318,22 @@ impl Character {
         }
         let jumping = matches!(self.vertical, Vertical::Jumping(_));
         self.update_road_boost(ground, dt_s);
-        if driven.is_none() {
+        // A mount's jump and a jump pad's have no lift of the script yet read from the client.
+        let height_step = scripted
+            .filter(|_| self.mount.is_none() && self.jump_pad.is_none() && self.launch.is_none());
+        if height_step.is_some() {
+            self.jump_held = intent.jump;
+        } else if driven.is_none() {
             // No jump starts in a dodge (`Jump`: `Not IfFragmentPlaying UseHostActionFragment`;
             // Observed, Linux newchar 94.9 s: a jump pressed in a roll on the tutorial ship, and
             // retail's own place stayed at 89.45 to 89.47 m).
             self.start_jump(intent.jump, blocked_jump);
         }
         let start = self.position;
-        self.traversal_way = self.heading;
+        self.traversal_way = match self.body_yaw {
+            Some(yaw) if distance <= f32::EPSILON => yaw_axes(yaw).0,
+            _ => self.heading,
+        };
         let free = Position {
             x: start.x + self.heading[0] * distance,
             y: start.y + self.heading[1] * distance,
@@ -3308,7 +3354,8 @@ impl Character {
         let mut next = slide.end;
         let climbs = (climbs, slide.stepped);
         self.wall_slid = false;
-        if driven.is_some() && next != free {
+        let halts = scripted.is_some() && self.halts(&slide);
+        if halts || (driven.is_some() && next != free) {
             // An attack's motion halts on what it meets (`SetHaltMotionOnCollision`, the attack
             // actions of `playeractions_attack.actionlist`: `MaxAngleToHaltMotion` 170).
             next = Position { z: free.z, ..start };
@@ -3335,6 +3382,9 @@ impl Character {
         }
         let distance = start.horizontal_distance(next);
         match self.vertical {
+            _ if let Some(step) = height_step => {
+                self.script_height(&mut next, (step, intent.jump), dt_s, ground, (swim, climbs));
+            }
             Vertical::Grounded => self.walk(&mut next, distance, ground, (swim, climbs)),
             Vertical::WindUp { left, standing } => {
                 if standing {
@@ -4721,6 +4771,48 @@ impl Character {
         next.z = floor_at(next).unwrap_or(floor);
     }
 
+    /// The height of a record to `next` that the script's `step` moves, `jumps` in one of its
+    /// jumps. Observed (`FUN_142a29f70`): the body goes up by the clip's root and what the script
+    /// adds, and down by a speed that grows by gravity's share while it is off the floor and
+    /// gravity is on, and is 0 else. So a jump holds its height over a drop until its clip lifts
+    /// it.
+    fn script_height(
+        &mut self,
+        next: &mut Position,
+        (step, jumps): (ScriptedStep, bool),
+        dt_s: f32,
+        ground: &(impl Ground + ?Sized),
+        swim_climbs: (f32, (bool, bool)),
+    ) {
+        let start = self.position;
+        let on_floor = self.vertical == Vertical::Grounded;
+        // Inferred: a clip that shakes the root on the floor does not lift the body off it.
+        let lifts = step.lift_m > 0.0 && (jumps || step.gravity <= 0.0);
+        self.script_fall_mps = if on_floor || step.gravity <= 0.0 {
+            0.0
+        } else {
+            self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
+        };
+        if on_floor && !lifts {
+            let distance = start.horizontal_distance(*next);
+            self.walk(next, distance, ground, swim_climbs);
+            return;
+        }
+        *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
+        next.z += step.lift_m - self.script_fall_mps * dt_s;
+        let landed = self.lands(next, ground);
+        let rise_mps = if dt_s > 0.0 {
+            (next.z - start.z) / dt_s
+        } else {
+            0.0
+        };
+        self.vertical = match (landed, jumps) {
+            (true, _) => Vertical::Grounded,
+            (false, true) => Vertical::Jumping(rise_mps),
+            (false, false) => Vertical::Falling(rise_mps),
+        };
+    }
+
     /// One record in the air: up by `rise`, pulled down by `pull` (its rising pull to the top,
     /// when the top comes in the record, and its falling pull after it), and onto the floor of
     /// `ground` when it reaches it. Where no floor is known at all (no height data), it stays at
@@ -4750,16 +4842,22 @@ impl Character {
         next.z += rise * rising_s - pull.rising_mps2 * rising_s * rising_s / 2.0
             + rise_at_top * falling_s
             - pull.falling_mps2 * falling_s * falling_s / 2.0;
+        (!self.lands(next, ground)).then_some(rise_at_top - pull.falling_mps2 * falling_s)
+    }
+
+    /// Whether a record in the air to `next` ends on a floor of `ground` ([`Self::fly`]), and
+    /// puts `next` on it.
+    fn lands(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) -> bool {
         let feet_m = self.position.z.max(next.z);
         match ground.floor_at(next.x, next.y, feet_m + STEP_UP_M - FLOOR_SEARCH_ABOVE_M) {
             Some(floor) if next.z <= floor => {
                 next.z = floor;
-                None
+                true
             }
-            Some(_) => Some(rise_at_top - pull.falling_mps2 * falling_s),
+            Some(_) => false,
             None => {
                 next.z = self.position.z;
-                None
+                true
             }
         }
     }
@@ -4851,13 +4949,14 @@ mod tests {
         }
     }
 
-    /// The script's step moves and turns the body, whatever the keys and the look ask, and a
-    /// jump that the script started keeps the step's way.
+    /// The script's step moves and turns the body, whatever the keys and the look ask.
     #[test]
     fn a_script_s_step_moves_and_turns_the_body() {
         const STEP: ScriptedStep = ScriptedStep {
             move_m: [0.1, 0.0],
             yaw: 1.0,
+            lift_m: 0.0,
+            gravity: 1.0,
         };
         let mut character = Character::new(origin());
         let went = character.step_scripted(input(1, -1), STEP, &Flat, SEA);
@@ -4867,11 +4966,85 @@ mod tests {
         );
         assert_eq!(character.body_yaw(), Some(STEP.yaw));
         assert!((character.velocity()[0] - 0.1 / DT).abs() < 1e-3);
+    }
 
-        let mut press = input(0, 0);
-        press.intent.jump = true;
-        character.step_scripted(press, STEP, &Flat, SEA);
-        assert!(character.is_jumping());
+    /// An attack's arc stops the body at a wall it meets square and holds it there; at a slant,
+    /// or with no arc, the body slides (`FUN_141741b30`, with the attacks' own 170 degrees).
+    #[test]
+    fn a_halt_arc_stops_a_lunge_at_a_wall() {
+        const HALT_DEG: f32 = 170.0;
+        const RECORDS: usize = 20;
+        const STEP_M: f32 = 0.1;
+        let wall = blocks(&[Block {
+            face: [1.0, 0.0],
+            turn: -std::f32::consts::FRAC_PI_2,
+            half_width_m: 20.0,
+            half_depth_m: 1.0,
+            bottom_m: 0.0,
+            top_m: 5.0,
+        }]);
+        let lunge = |arc: Option<f32>, slant_deg: f32| {
+            let mut character = Character::new(origin());
+            character.set_halt_arc(arc);
+            let (sin, cos) = slant_deg.to_radians().sin_cos();
+            let step = ScriptedStep {
+                move_m: [STEP_M * cos, STEP_M * sin],
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            for _ in 0..RECORDS {
+                character.step_scripted(input(0, 0), step, &wall, SEA);
+            }
+            let away = ScriptedStep {
+                move_m: [-STEP_M, 0.0],
+                ..step
+            };
+            let at = character.position();
+            character.step_scripted(input(0, 0), away, &wall, SEA);
+            (at.y - origin().y, character.position() == at)
+        };
+        let (along, held) = lunge(Some(HALT_DEG), 5.0);
+        assert!(along < 0.1 && held, "{along}");
+        let (along, held) = lunge(None, 5.0);
+        assert!(along > 0.1 && !held, "{along}");
+        let (along, held) = lunge(Some(HALT_DEG), 30.0);
+        assert!(along > 0.5 && !held, "{along}");
+    }
+
+    /// A scripted jump keeps its height over an edge while its clip gives no lift and gravity is
+    /// off, goes up by the clip alone, and falls by gravity's share from 0 on
+    /// (`FUN_142a29f70`).
+    #[test]
+    fn a_scripted_jump_goes_up_and_down_by_its_script() {
+        const LIFT_M: f32 = 0.168;
+        let step = |lift_m: f32, gravity: f32| ScriptedStep {
+            move_m: [0.1, 0.0],
+            yaw: 0.0,
+            lift_m,
+            gravity,
+        };
+        let mut character = Character::new(origin());
+        let mut jump = input(0, 0);
+        jump.intent.jump = true;
+        let mut height_after = |step| {
+            character.step_scripted(jump, step, &Cliff, SEA);
+            character.position().z
+        };
+        assert_eq!(height_after(step(0.0, 0.0)), 0.0);
+        assert!((height_after(step(LIFT_M, 0.0)) - LIFT_M).abs() < CLOSE);
+        let fall_m = FALL_GRAVITY_MPS2 * DT * DT;
+        assert!((height_after(step(0.0, 1.0)) - (LIFT_M - fall_m)).abs() < CLOSE);
+        assert!((height_after(step(0.0, 1.0)) - (LIFT_M - 3.0 * fall_m)).abs() < CLOSE);
+    }
+
+    /// A floor at 0 m that ends 5 cm east, over a floor 5 m lower.
+    struct Cliff;
+
+    impl Ground for Cliff {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            Some(if x < 0.05 { 0.0 } else { -5.0 })
+        }
     }
 
     /// A dodge key starts no dodge of the body's own: the script's clip rolls it.
@@ -4883,6 +5056,8 @@ mod tests {
         let still = ScriptedStep {
             move_m: [0.0; 2],
             yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
         };
         assert_eq!(
             character.step_scripted(press, still, &Flat, SEA),

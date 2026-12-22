@@ -247,8 +247,6 @@ pub struct SimConfig {
     pub max_visible_players: usize,
     /// How far a position may be below the ground, in metres.
     pub ground_tolerance_m: f32,
-    /// How far a position may be above the ground, in metres.
-    pub max_height_above_ground_m: f32,
     /// The run speed of the datasheets (`ServerValidatedCanRun`), in metres per second.
     pub run_speed_mps: f32,
     /// How much faster than `run_speed_mps` a move may be, as a share (1.2 is 120 % more).
@@ -615,12 +613,11 @@ impl SimConfig {
         if !(self.interest_radius_m.is_finite() && self.interest_radius_m > 0.0) {
             return invalid("interest_radius_m", "must be a finite number above 0");
         }
-        let band = [self.ground_tolerance_m, self.max_height_above_ground_m];
-        if band
-            .iter()
-            .any(|value| !(value.is_finite() && *value >= 0.0))
-        {
-            return invalid("ground", "tolerances must be finite numbers of at least 0");
+        if !(self.ground_tolerance_m.is_finite() && self.ground_tolerance_m >= 0.0) {
+            return invalid(
+                "ground_tolerance_m",
+                "must be a finite number of at least 0",
+            );
         }
         if self.save_interval_ms == 0 || self.heartbeat_interval_ms == 0 {
             return invalid("intervals", "must be above 0");
@@ -810,7 +807,6 @@ impl SimConfig {
             self.speed_margin,
             self.burst_seconds,
             self.ground_tolerance_m,
-            self.max_height_above_ground_m,
         )
     }
 }
@@ -834,8 +830,6 @@ pub(crate) mod tests {
     const BOOSTED_SPRINT_MPS: f32 = 6.325;
     /// The longest gap between two captured movement messages (movement numbers note, section 3).
     const LONGEST_HONEST_GAP_S: f32 = 2.5;
-    /// The largest captured fall (movement numbers note, Check section).
-    const LARGEST_CAPTURED_FALL_M: f32 = 128.6;
     /// The committed view: more players than retail's 45-vs-45 war showed one client (180).
     const COMMITTED_VISIBLE_PLAYERS: usize = 200;
 
@@ -1079,7 +1073,6 @@ pub(crate) mod tests {
         let config = committed();
         assert_eq!(config.level, "newworld_vitaeeterna");
         assert_eq!(config.max_visible_players, COMMITTED_VISIBLE_PLAYERS);
-        assert!(config.max_height_above_ground_m > LARGEST_CAPTURED_FALL_M);
     }
 
     #[test]

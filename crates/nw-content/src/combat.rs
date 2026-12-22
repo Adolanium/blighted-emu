@@ -18,7 +18,7 @@ use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{DamageData, SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
-use crate::player_items::PlayerItems;
+use crate::player_items::{ComboRule, PlayerItems};
 use crate::player_sequences::PlayerSequences;
 use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
@@ -921,6 +921,8 @@ pub struct CombatSource {
     pub gathering_types: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `AmmoType`) of the weapons that shoot.
     pub ammo_types: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
+    pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
@@ -1130,6 +1132,17 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
+                .collect(),
+            combo_rules: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let most = u32::try_from(row.max_num_combo_points?).ok()?;
+                    let clear_s = u32::try_from(row.combo_points_clear_duration?).ok()?;
+                    let clear_ms = (f64::from(clear_s) * MS_PER_SECOND) as u64;
+                    (most > 0).then(|| (row.weapon_id.clone(), ComboRule { most, clear_ms }))
+                })
                 .collect(),
             consumables: tables
                 .consumable_item_definitions
@@ -2621,6 +2634,7 @@ mod tests {
             weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
+            combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,
