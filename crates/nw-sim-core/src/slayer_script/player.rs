@@ -467,10 +467,13 @@ const ENCUMBERED_MOST_ARGUMENT: u8 = 4;
 const CTX_PLAYER_COMPONENT: i64 = 0x68;
 const PLAYER_COMPONENT_INTERFACE: i64 = 0x98;
 const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
-/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the terrain height at the
-/// body, at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the
-/// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
-const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
+/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the water's surface at the body,
+/// at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the least
+/// positive float, and nothing else writes it. The surface is the first of the three fields of a
+/// `region.waterqt` cell (`FUN_146a0f1d0`; the floor is `FUN_146a0f1b0`, the flags
+/// `FUN_146a0f180`). The ctx's entry `0x1020` asks it: the swim test `FUN_1421ad840` wants the
+/// feet 1.4 m under it.
+const WATER_HEIGHT: u64 = 0x1_4483_fc30;
 
 /// A flag of the ALC's client facet (the facet maker `FUN_1448394e0` makes the
 /// `ActionListComponentClientFacet`, `FUN_14482c2b0`, and stores it at [`FACETED_FACET`]; the
@@ -828,8 +831,8 @@ pub struct PlayerHost {
     stack_config: KeyStack,
     /// The component interfaces the server answers ([`super::components`]).
     pub(super) components: super::components::Components,
-    /// The terrain's height at the body, none where the server has no terrain.
-    terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    water_height_m: Option<f32>,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
     /// The ctx's interactor handler, once the ctx is made.
@@ -893,7 +896,7 @@ impl PlayerHost {
             components: super::components::Components::default(),
             item_facts: BTreeMap::new(),
             tag_lists: BTreeMap::new(),
-            terrain_height_m: None,
+            water_height_m: None,
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }
@@ -1283,11 +1286,11 @@ impl Host for PlayerHost {
                     &asked,
                 )
             }
-            Target::Code(Code::Function(GROUND_HEIGHT)) => {
-                let terrain = machine.host.terrain_height_m.unwrap_or(f32::MIN_POSITIVE);
+            Target::Code(Code::Function(WATER_HEIGHT)) => {
+                let water = machine.host.water_height_m.unwrap_or(f32::MIN_POSITIVE);
                 Ok(Returned {
                     integer: Value::Bits(0),
-                    float: float(terrain.max(f32::MIN_POSITIVE)),
+                    float: float(water.max(f32::MIN_POSITIVE)),
                 })
             }
             Target::Code(Code::Function(FACET_RESIZE)) => {
@@ -1375,8 +1378,8 @@ pub struct PlayerBody {
     pub output_velocity: [f32; 3],
     /// How far the body went in the last step, over its time, m/s.
     pub moved_velocity: [f32; 3],
-    /// The terrain's height at the body, none where there is no terrain.
-    pub terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    pub water_height_m: Option<f32>,
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
@@ -1808,7 +1811,7 @@ pub fn set_body(
     ] {
         host.fill(at.at(field), VECTOR, floats([x, y, z, 0.0]))?;
     }
-    host.terrain_height_m = body.terrain_height_m;
+    host.water_height_m = body.water_height_m;
     let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
     let rows = [
         [right_x, forward_x, 0.0, x],
@@ -2519,7 +2522,7 @@ pub(super) mod local_data_tests {
         velocity: [1.5, -2.0, 0.0],
         output_velocity: [1.25, -1.75, 0.5],
         moved_velocity: [1.0, -1.5, 0.25],
-        terrain_height_m: Some(83.5),
+        water_height_m: Some(83.5),
         yaw: 0.5,
     };
 
@@ -3298,11 +3301,11 @@ pub(super) mod local_data_tests {
             let answer = machine.call(target, &Arguments::integers(&[table]));
             answer.unwrap().float.float().unwrap()
         };
-        let terrain = BODY.terrain_height_m.unwrap();
-        assert_eq!(number(&mut machine, GROUND), terrain);
+        let water = BODY.water_height_m.unwrap();
+        assert_eq!(number(&mut machine, GROUND), water);
         assert_eq!(
             number(&mut machine, GROUND_BELOW),
-            terrain - (BODY.place[2] - BODY.ground_distance_m)
+            water - (BODY.place[2] - BODY.ground_distance_m)
         );
         for (degrees, steeper) in [
             (GROUND_ANGLE_DEGREES - 1.0, ON),

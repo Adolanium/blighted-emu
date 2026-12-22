@@ -44,8 +44,9 @@ use super::gear::{Gear, HandMove, ItemReason};
 use super::ice_pylons::PYLON_INSTANCE_TYPE;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
-    BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
-    road_under, script_abilities, script_body, script_gear, script_state,
+    BodyClock, LastStep, Surroundings, along_ground, control_byte, ground_normal,
+    held_status_effects, mapped_abilities, road_under, script_abilities, script_body, script_gear,
+    script_state,
 };
 use super::{Player, SimWorld, duel, unix_ns};
 
@@ -1013,17 +1014,25 @@ pub(super) fn run_body(
     } else {
         ground
     };
+    let normal = player
+        .tracked
+        .is_grounded()
+        .then(|| ground_normal(ground.ground, from));
     let tracked = player
         .tracked
         .record_scripted(input, step, ground, facts.sea_level_m);
     let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
+    let asked_mps = step.move_m.map(|part| part * per_s);
+    let went_mps = [
+        (tracked.position.x - from.x) * per_s,
+        (tracked.position.y - from.y) * per_s,
+        (tracked.position.z - from.z) * per_s,
+    ];
     player.script.last = LastStep {
-        asked_mps: step.move_m.map(|part| part * per_s),
-        went_mps: [
-            (tracked.position.x - from.x) * per_s,
-            (tracked.position.y - from.y) * per_s,
-            (tracked.position.z - from.z) * per_s,
-        ],
+        output_mps: normal.map_or([asked_mps[0], asked_mps[1], went_mps[2]], |normal| {
+            along_ground(asked_mps, normal)
+        }),
+        went_mps,
         own_mps: [
             own_mps[0] / (1.0 + road_boost),
             own_mps[1] / (1.0 + road_boost),

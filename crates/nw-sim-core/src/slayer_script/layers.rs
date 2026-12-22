@@ -230,7 +230,7 @@ pub(super) mod local_data_tests {
         velocity: [0.0, 0.0, 0.0],
         output_velocity: [0.0, 0.0, 0.0],
         moved_velocity: [0.0, 0.0, 0.0],
-        terrain_height_m: Some(0.0),
+        water_height_m: Some(0.0),
         yaw: 0.0,
     };
 
