@@ -586,7 +586,11 @@ impl SimWorld {
             .held_weapon(entity)
             .is_some_and(|(weapon, _)| weapon.spread_shot);
         if spread && self.expect_spread_shot(entity, &attack) {
-            return Vec::new();
+            return self
+                .spread_shot_fired(entity, now_ms)
+                .map_or_else(Vec::new, |early| {
+                    self.spreadshot(connection, &early, now_ms)
+                });
         }
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Vec::new();

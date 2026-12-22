@@ -563,6 +563,15 @@ const PHASING_BEFORE_HANDOFF_MS: u64 = 73;
 /// later moves miss the distance check too, and area tasks never see the player (live run of
 /// 2026-09-14). The honest case — one unlucky refused move — resynchronises on the next input.
 const REFUSED_RESYNC_MS: u64 = 1_000;
+/// The farthest a client's camera may be from the server's body, m (Inferred: the longest boom, 8 m
+/// ([`nw_sim_core::camera_check::ZOOM_BOOMS_M`]), and the way a fast body makes in a few records).
+const CAMERA_FARTHEST_M: f32 = 15.0;
+/// Whether the camera of a player whose body the server has at `body` may stand at `camera`. It
+/// only turns an aim, and it is the client's word.
+fn may_hold_camera(body: Position, camera: Position) -> bool {
+    camera.distance(body) <= CAMERA_FARTHEST_M
+}
+
 /// How long the client camera still glides back after the inventory closes, while its view is
 /// not yet the player's look (retail 2026-09-18: 663 ms, 870114 to 870777).
 const LOADOUT_CAMERA_SETTLE_MS: u64 = 700;
@@ -1316,6 +1325,8 @@ struct Player {
     passives: passives::PassiveReady,
     /// Since when it plays the fragments its passive abilities wait for.
     plays: passives::PlayWindows,
+    /// The spread shots its script fired and its client asked for ([`attack::SpreadShots`]).
+    spread: attack::SpreadShots,
     /// What its abilities that stand by themselves give it ([`standing`]).
     standing: standing::StandingState,
     /// Its combo points.
@@ -3029,7 +3040,9 @@ impl SimWorld {
                     seen.view.map(|view| view.yaw),
                     player.script.homing_yaw(),
                 );
-                player.camera = seen.camera;
+                player.camera = seen
+                    .camera
+                    .filter(|camera| may_hold_camera(player.tracked.position(), *camera));
             }
             if let Some(aim) = record.row_3_position {
                 let at = Position {
@@ -6728,6 +6741,7 @@ impl SimWorld {
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
                     plays: passives::PlayWindows::default(),
+                    spread: attack::SpreadShots::default(),
                     standing: standing::StandingState::default(),
                     combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
@@ -18463,6 +18477,33 @@ mod tests {
                 .all(|(ours, client)| (ours - client).abs() <= limit_m),
             "ours {ours:.3?}, the client {CLIENT_M:.3?}"
         );
+    }
+
+    /// A camera on its longest boom counts; one that a client puts far off or high up does not.
+    #[test]
+    fn a_camera_far_from_the_body_turns_no_aim() {
+        use nw_sim_core::camera_check::{CAMERA_RISE_M, ZOOM_BOOMS_M};
+        let body = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let longest_m = ZOOM_BOOMS_M.iter().copied().fold(0.0, f32::max);
+        let behind = Position {
+            y: body.y - longest_m,
+            z: body.z + CAMERA_RISE_M,
+            ..body
+        };
+        assert!(may_hold_camera(body, behind));
+        let far = Position {
+            y: body.y + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        let high = Position {
+            z: body.z + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        assert!(!may_hold_camera(body, far) && !may_hold_camera(body, high));
     }
 
     /// The camera is the client's data: a client that moves its camera to the side does not

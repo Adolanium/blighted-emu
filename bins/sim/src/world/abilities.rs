@@ -1634,7 +1634,11 @@ fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) 
     let within_reach = |at: Position| {
         let distance_m = at.horizontal_distance(caster.from);
         if distance_m <= reach_m || distance_m <= f32::EPSILON {
-            return at;
+            // The aim point is the client's word: its height stays within the reach too.
+            return Position {
+                z: at.z.clamp(caster.from.z - reach_m, caster.from.z + reach_m),
+                ..at
+            };
         }
         let share = reach_m / distance_m;
         let (x, y) = (
@@ -2846,6 +2850,18 @@ mod tests {
         };
         let clamped = aimed_point(&*world.ground, &far, REACH_M, NOW);
         assert!((clamped.horizontal_distance(from) - REACH_M).abs() < 0.01);
+        let high = Caster {
+            aim: Some((
+                Position {
+                    z: from.z + 2.0 * REACH_M,
+                    ..aim
+                },
+                NOW,
+            )),
+            ..world.caster(entity).expect("caster")
+        };
+        let lowered = aimed_point(&*world.ground, &high, REACH_M, NOW);
+        assert!((lowered.z - (from.z + REACH_M)).abs() < 0.01);
     }
 
     /// Ground that rises northward from the caster: `RISE` metres per metre.

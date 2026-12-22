@@ -27,6 +27,7 @@ use nw_messages::{
 };
 use nw_sim_core::Position;
 
+use super::attack::SpreadReach;
 use super::crafting::CARD_COMPONENT;
 use super::gear::ItemReason;
 use super::slots::Slot;
@@ -531,28 +532,21 @@ impl SimWorld {
     }
 
     /// The quest objects of player `entity` that the pellets of its spread shot `request` name
-    /// by their capitals' ids, within `range_m` of it, by their slot keys, each once (Observed:
+    /// by their capitals' ids and can meet ([`SpreadReach`]), by their slot keys, each once (Observed:
     /// retail newchar 2026-09-18 1059.215 s, the 2719 pellets named the growth
     /// `03a797e418179389` from 10.9 m; 2071 and 2724 on it at 1059.245 s).
     pub(super) fn quest_objects_of_pellets(
         &self,
         entity: Entity,
         request: &SpreadshotRequestMsg,
-        range_m: f32,
+        reach: &SpreadReach,
     ) -> Vec<u64> {
-        let Some(from) = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-        else {
-            return Vec::new();
-        };
         let named: Vec<u64> = request.pellet_hits().map(|hit| hit.facet_entity).collect();
         let objects = &self.content.quest_objects;
         self.quest_object_places(entity)
             .into_iter()
-            .filter(|(number, at, _)| {
-                at.horizontal_distance(from) <= range_m
+            .filter(|(number, at, body)| {
+                reach.meets(&*self.ground, *at, *body)
                     && quest_object_index(*number)
                         .and_then(|index| objects.get(index)?.id)
                         .is_some_and(|id| named.contains(&id))

@@ -46,7 +46,7 @@ use nw_messages::{
 };
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
-    CharacterBody, Damage, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
+    CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
     mob_hit, player_hit, weapon_damage_scale,
 };
 
@@ -60,11 +60,12 @@ use super::hit_shape::{
     placed_volumes, turn,
 };
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
-use super::passives::{EventCause, HitAim, HitMods};
-use super::projectile::{Shot, ShotHit};
+use super::passives::{EventCause, HitAim, HitMods, space_between};
+use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
+use super::turrets::point_on;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
@@ -276,6 +277,105 @@ const fn record_target_lock(record_flags: u64) -> bool {
 /// score ([`super::InputTime`], [`super::anti_cheat::Suspect::ClockAhead`]).
 fn shot_records(attack: &BasicAttack, frame_s: f32) -> u64 {
     attack.next_attack_from_ms() / nearest_ms(f64::from(frame_s)).max(u64::from(INPUT_RECORD_MS))
+}
+
+/// How long a shot of the script and the request of its client wait for each other, ms (Inferred:
+/// the records and the requests of a client come on two channels, and records come in batches).
+const SPREAD_WAIT_MS: u64 = 1_000;
+/// The most shots or requests that wait.
+const SPREAD_WAITING: usize = 4;
+/// How far a primary shot spreads per metre (Inferred: twice the disc of
+/// `BlunderbussPrimaryFire_Spread`, 0.53 m at 10 m, for the discs of its other clips).
+const PRIMARY_SPREAD_PER_M: f32 = 0.106;
+/// How far a blast spreads per metre (Inferred: its custom shots fan out about 30 degrees to
+/// each side).
+const BLAST_SPREAD_PER_M: f32 = 0.577;
+/// How far a target may stand off the line of the shot besides (Inferred: the client shows a
+/// character where it stood 100 to 200 ms ago, and aims from its camera, a metre off the body).
+const SPREAD_SLACK_M: f32 = 2.0;
+
+/// The spread shots of a player: the script fires each, and the request of its client names what
+/// the pellets met. Neither lands alone.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SpreadShots {
+    /// When the script fired each shot that has no request yet.
+    fired_ms: Vec<u64>,
+    /// The requests whose shot the script did not fire yet, with when they came.
+    early: Vec<(SpreadshotRequestMsg, u64)>,
+}
+
+impl SpreadShots {
+    /// Drops what waited too long at `now_ms`.
+    fn drop_old(&mut self, now_ms: u64) {
+        let waits = |since_ms: u64| since_ms + SPREAD_WAIT_MS > now_ms;
+        self.fired_ms.retain(|fired_ms| waits(*fired_ms));
+        self.early.retain(|(_, came_ms)| waits(*came_ms));
+    }
+
+    /// The script fires a shot at `now_ms`: the request that waited for it.
+    fn fired(&mut self, now_ms: u64) -> Option<SpreadshotRequestMsg> {
+        self.drop_old(now_ms);
+        if self.fired_ms.len() < SPREAD_WAITING {
+            self.fired_ms.push(now_ms);
+        }
+        (!self.early.is_empty()).then(|| self.early.remove(0).0)
+    }
+
+    /// Whether the script fired the shot of `request` by `now_ms`; else the request waits for it.
+    fn take(&mut self, request: &SpreadshotRequestMsg, now_ms: u64) -> bool {
+        self.drop_old(now_ms);
+        if self.fired_ms.is_empty() {
+            if self.early.len() < SPREAD_WAITING {
+                self.early.push((request.clone(), now_ms));
+            }
+            return false;
+        }
+        self.fired_ms.remove(0);
+        true
+    }
+}
+
+/// Where the pellets of a spread shot can go, from the server's own body and the look of its
+/// player: the client names its targets, and one outside is refused.
+pub(super) struct SpreadReach {
+    /// The place the shooter stands at.
+    from: Position,
+    line: AimLine,
+    range_m: f32,
+    spread_per_m: f32,
+}
+
+impl SpreadReach {
+    /// Whether a pellet can meet a body `body` that stands at `at`: in range, near enough to the
+    /// line of the shot, with no solid of `ground` between.
+    pub(super) fn meets(&self, ground: &dyn Ground, at: Position, body: Capsule) -> bool {
+        if at.horizontal_distance(self.from) > self.range_m {
+            return false;
+        }
+        let upright = |foot: Position, share: f32, height_m: f32| Position {
+            z: foot.z + height_m * share,
+            ..foot
+        };
+        let muzzle = muzzle_of(self.from);
+        let middle = upright(at, HALF, body.height_m);
+        let ahead = point_on(muzzle, self.line, 1.0);
+        let along_m = ((middle.x - muzzle.x) * (ahead.x - muzzle.x)
+            + (middle.y - muzzle.y) * (ahead.y - muzzle.y)
+            + (middle.z - muzzle.z) * (ahead.z - muzzle.z))
+            .max(0.0);
+        let off_m = space_between(point_on(muzzle, self.line, along_m), middle);
+        let body_m = body.radius_m.max(body.height_m * HALF);
+        if off_m > body_m + SPREAD_SLACK_M + self.spread_per_m * along_m {
+            return false;
+        }
+        // Over a low wall the heads still see each other.
+        [HALF, 1.0].into_iter().any(|share| {
+            let end = upright(at, share, body.height_m);
+            ground
+                .first_solid(upright(self.from, share, PLAYER_CAPSULE.height_m), end)
+                .is_none_or(|(solid, _)| space_between(solid, end) <= body_m + SPREAD_SLACK_M)
+        })
+    }
 }
 
 /// The pellets of a shot with the Nine effect (`Blunderbuss_Nine`): its radb shots have 2
@@ -1627,7 +1727,10 @@ impl SimWorld {
 
     /// The player of `shooter` fires the spread shot `request` at `now_ms` with the spread-shot
     /// weapon it wears (ranged note): the answer goes to the shooter at once, then each pellet that
-    /// hit a living mob in range lands as one hit. Retail trusts the targets the client names. The
+    /// hit a living mob or a PvP foe lands as one hit. The client only names the targets: the
+    /// script of the player on this server must fire the shot too ([`SpreadShots`]; a request
+    /// that comes first waits for it), and each target must be where the shot can go from the
+    /// player's own body and look ([`SpreadReach`]). The
     /// answer names the radb shot of the clip the client fired ([`BasicAttack::ranged_attack`]):
     /// an Azoth Shrapnel Blast's while its strike plays, as its strike picked it by the upgrades
     /// the player holds ([`Vitals::shrapnel_blast`]); else the primary shot clip's whose
@@ -1659,10 +1762,10 @@ impl SimWorld {
         let shrapnel_blast = vitals.shrapnel_blast;
         let number = player.number;
         let position = body.motion.position();
-        let data = Arc::clone(&self.combat.data);
-        let Some(player) = self.world.get::<Player>(entity) else {
-            return refused(AttackRefusal::NotInWorld);
+        let Some(look) = player.view else {
+            return refused(AttackRefusal::NoAim);
         };
+        let data = Arc::clone(&self.combat.data);
         let held = player.gear.as_ref().and_then(|gear| {
             let (item, gear_score) = gear.main_weapon()?;
             let weapon = *data.weapon_of_item(item)?;
@@ -1718,11 +1821,13 @@ impl SimWorld {
             );
             return refused(AttackRefusal::TooFast);
         }
-        let fired = self
-            .world
-            .get_mut::<Player>(entity)
-            .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
-            .unwrap_or(false);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return refused(AttackRefusal::NotInWorld);
+        };
+        if !player.spread.take(request, now_ms) {
+            return Vec::new();
+        }
+        let fired = player.gear.as_mut().is_some_and(|gear| gear.fire(now_ms));
         if !fired {
             return refused(AttackRefusal::NoAmmo);
         }
@@ -1747,9 +1852,22 @@ impl SimWorld {
         for viewer in self.seers_of(entity) {
             self.send_reliable(viewer, &processed);
         }
+        let reach = SpreadReach {
+            from: position,
+            line: AimLine {
+                yaw: look.yaw,
+                pitch: look.pitch,
+            },
+            range_m,
+            spread_per_m: if shrapnel_blast.is_some() {
+                BLAST_SPREAD_PER_M
+            } else {
+                PRIMARY_SPREAD_PER_M
+            },
+        };
         let mut results =
-            self.pellets_on_objects(shooter, request, (&row.damage_id, range_m), now_ms);
-        for object in self.quest_objects_of_pellets(entity, request, range_m) {
+            self.pellets_on_objects(shooter, request, (&row.damage_id, &reach), now_ms);
+        for object in self.quest_objects_of_pellets(entity, request, &reach) {
             results.push(self.hit_paced(
                 shooter,
                 object,
@@ -1759,10 +1877,25 @@ impl SimWorld {
                 now_ms,
             ));
         }
-        let on_mobs: Vec<Result<AttackOutcome, AttackRefusal>> = request
+        let places = self.attack_places(entity);
+        let body_of = |target: u64| {
+            places
+                .iter()
+                .find(|(number, _, _)| *number == target)
+                .map_or(PLAYER_CAPSULE, |(_, _, body)| *body)
+        };
+        let foes = self.foe_places(entity);
+        let on_bodies: Vec<Result<AttackOutcome, AttackRefusal>> = request
             .pellet_targets()
             .into_iter()
             .map(|target| {
+                if let Some((_, at, body)) = foes.iter().find(|(foe, _, _)| *foe == target) {
+                    if !reach.meets(&*self.ground, *at, *body) {
+                        return Err(self.out_of_reach(entity, now_ms));
+                    }
+                    let pace = Pace::of(false);
+                    return self.hit_paced(shooter, target, &row.damage_id, None, pace, now_ms);
+                }
                 if spawn_index(target).is_none() {
                     return Err(AttackRefusal::UnknownTarget);
                 }
@@ -1775,7 +1908,7 @@ impl SimWorld {
                 if view.returning {
                     return Err(AttackRefusal::Returning);
                 }
-                if view.position.horizontal_distance(position) > range_m {
+                if !reach.meets(&*self.ground, view.position, body_of(target)) {
                     return Err(self.out_of_reach(entity, now_ms));
                 }
                 self.strike(
@@ -1799,7 +1932,7 @@ impl SimWorld {
                 )
             })
             .collect();
-        results.extend(on_mobs);
+        results.extend(on_bodies);
         results
     }
 
@@ -2073,6 +2206,16 @@ impl SimWorld {
         self.tick_shot_entities(now_ms);
         results.extend(self.projectile_flights_due(now_ms));
         results
+    }
+
+    /// The script of player `entity` fires the spread shot of `attack` at `now_ms`: the request
+    /// that waited for it.
+    pub(super) fn spread_shot_fired(
+        &mut self,
+        entity: Entity,
+        now_ms: u64,
+    ) -> Option<SpreadshotRequestMsg> {
+        self.world.get_mut::<Player>(entity)?.spread.fired(now_ms)
     }
 
     /// The script of player `entity` fires `attack` with a spread-shot weapon: whether the shot
@@ -4574,6 +4717,76 @@ mod tests {
         world.world.get::<Player>(entity)?.gear.as_ref()?.drawn()
     }
 
+    /// The yaw of a shooter that looks west, at the mob.
+    const LOOKS_WEST: f32 = std::f32::consts::FRAC_PI_2;
+
+    /// Player 1 of `world` looks at the mob, its script fires a shot and its client asks for
+    /// `request` at `now_ms`.
+    fn fire_spread(
+        world: &mut SimWorld,
+        request: &SpreadshotRequestMsg,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
+            yaw: LOOKS_WEST,
+            pitch: 0.0,
+        });
+        assert!(world.spread_shot_fired(entity, now_ms).is_none());
+        world.spreadshot(&connection(1), request, now_ms)
+    }
+
+    /// A client cannot name what its shot cannot meet: a mob behind the player's back takes
+    /// nothing.
+    #[test]
+    fn a_pellet_on_a_mob_behind_the_player_is_refused() {
+        let mut world = shooter_at(MOB_X + 6.0);
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
+            yaw: -LOOKS_WEST,
+            pitch: 0.0,
+        });
+        assert!(world.spread_shot_fired(entity, NOW).is_none());
+        assert_eq!(
+            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            [Err(AttackRefusal::OutOfReach)]
+        );
+    }
+
+    /// A request without a shot of the server's own script does nothing; it waits for the shot,
+    /// and for no more than [`SPREAD_WAIT_MS`].
+    #[test]
+    fn a_shot_request_waits_for_the_script_s_shot() {
+        let mut world = shooter_at(MOB_X + 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let look = nw_messages::LookDir {
+            yaw: LOOKS_WEST,
+            pitch: 0.0,
+        };
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(look);
+        let request = shot(2);
+        assert!(world.spreadshot(&connection(1), &request, NOW).is_empty());
+        assert_eq!(
+            world.spread_shot_fired(entity, NOW + 1).as_ref(),
+            Some(&request)
+        );
+        assert!(matches!(
+            world
+                .spreadshot(&connection(1), &request, NOW + 1)
+                .as_slice(),
+            [Ok(AttackOutcome::Hit { .. })]
+        ));
+        let mut world = shooter_at(MOB_X + 2.0);
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(look);
+        assert!(world.spreadshot(&connection(1), &request, NOW).is_empty());
+        assert!(
+            world
+                .spread_shot_fired(entity, NOW + SPREAD_WAIT_MS)
+                .is_none()
+        );
+    }
+
     /// The hand follows the client's own weapon keys only: a shot request while the blade is in
     /// the hand is refused and takes nothing in hand.
     #[test]
@@ -4587,7 +4800,7 @@ mod tests {
         }
         world.tick_hands(NOW + LONG_AFTER_MS, SERVER_TIME);
         assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2), "the blade");
-        let results = world.spreadshot(&connection(1), &shot(2), NOW + LONG_AFTER_MS);
+        let results = fire_spread(&mut world, &shot(2), NOW + LONG_AFTER_MS);
         assert!(
             matches!(results.as_slice(), [Err(AttackRefusal::NotWeaponAttack)]),
             "{results:?}"
@@ -4650,15 +4863,15 @@ mod tests {
         records: u16,
         between: impl FnOnce(&mut SimWorld),
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let first = world.spreadshot(
-            &connection(1),
+        let first = fire_spread(
+            &mut world,
             &shot_at_frame(ONE_HIT_PELLETS, FIRST_SHOT_FRAME),
             NOW,
         );
         assert!(first.iter().all(Result::is_ok), "{first:?}");
         between(&mut world);
-        world.spreadshot(
-            &connection(1),
+        fire_spread(
+            &mut world,
             &shot_at_frame(ONE_HIT_PELLETS, FIRST_SHOT_FRAME + records),
             NOW,
         )
@@ -4706,25 +4919,24 @@ mod tests {
     #[test]
     fn the_shot_gap_counts_the_client_records_not_the_arrival() {
         let mut world = shooter_at(MOB_X + 2.0);
-        let first = world.spreadshot(&connection(1), &shot_at_frame(2, 100), NOW);
+        let first = fire_spread(&mut world, &shot_at_frame(2, 100), NOW);
         assert!(first.iter().all(Result::is_ok), "{first:?}");
         // Both arrive in one tick: the network held the first back.
-        let second = world.spreadshot(&connection(1), &shot_at_frame(2, 100 + SHOT_RECORDS), NOW);
+        let second = fire_spread(&mut world, &shot_at_frame(2, 100 + SHOT_RECORDS), NOW);
         assert!(
             matches!(second.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
             "{second:?}"
         );
         // The counter wraps.
         let mut world = shooter_at(MOB_X + 2.0);
-        world.spreadshot(&connection(1), &shot_at_frame(2, u16::MAX), NOW);
+        fire_spread(&mut world, &shot_at_frame(2, u16::MAX), NOW);
         assert_eq!(
-            world
-                .spreadshot(
-                    &connection(1),
-                    &shot_at_frame(2, SHOT_RECORDS - 2),
-                    NOW + SHOT_GAP_MS
-                )
-                .as_slice(),
+            fire_spread(
+                &mut world,
+                &shot_at_frame(2, SHOT_RECORDS - 2),
+                NOW + SHOT_GAP_MS
+            )
+            .as_slice(),
             [Err(AttackRefusal::TooFast)]
         );
     }
@@ -4735,7 +4947,7 @@ mod tests {
         const EIGHT: usize = 8;
         let mut world = shooter_at(MOB_X + 2.0);
         let request = shot(SIX);
-        let results = world.spreadshot(&connection(1), &request, NOW);
+        let results = fire_spread(&mut world, &request, NOW);
         assert_eq!(results.len(), SIX - 1, "the missed pellet does nothing");
         assert!(results.iter().all(|result| matches!(
             result,
@@ -4763,17 +4975,16 @@ mod tests {
             vec![ServerMessage::DamageDealt(pellet); SIX - 1]
         );
         assert_eq!(
-            world
-                .spreadshot(
-                    &connection(1),
-                    &shot_at_frame(EIGHT, SHOT_RECORDS - 1),
-                    NOW + SHOT_GAP_MS
-                )
-                .as_slice(),
+            fire_spread(
+                &mut world,
+                &shot_at_frame(EIGHT, SHOT_RECORDS - 1),
+                NOW + SHOT_GAP_MS
+            )
+            .as_slice(),
             [Err(AttackRefusal::TooFast)]
         );
-        world.spreadshot(
-            &connection(1),
+        fire_spread(
+            &mut world,
             &shot_at_frame(EIGHT, SHOT_RECORDS),
             NOW + SHOT_GAP_MS,
         );
@@ -4904,7 +5115,7 @@ mod tests {
             *range_m = TABLE_RANGE_M;
         });
         world.take_messages();
-        let pellets = world.spreadshot(&connection(1), &shot(ONE_HIT_PELLETS), NOW);
+        let pellets = fire_spread(&mut world, &shot(ONE_HIT_PELLETS), NOW);
         assert!(
             matches!(pellets.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
             "{pellets:?}"
@@ -4971,7 +5182,7 @@ mod tests {
     fn a_shot_without_a_spread_shot_weapon_is_refused() {
         let mut world = fight();
         assert_eq!(
-            world.spreadshot(&connection(1), &shot(1), NOW).as_slice(),
+            fire_spread(&mut world, &shot(1), NOW).as_slice(),
             [Err(AttackRefusal::NotWeaponAttack)]
         );
         assert!(messages_to(&world.take_messages(), 1).is_empty());
@@ -4983,12 +5194,12 @@ mod tests {
         const SPREAD_RANGE_M: f32 = 14.0;
         let mut world = shooter_at(MOB_X + SPREAD_RANGE_M - 1.0);
         assert!(matches!(
-            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            fire_spread(&mut world, &shot(2), NOW).as_slice(),
             [Ok(AttackOutcome::Hit { .. })]
         ));
         let mut world = shooter_at(MOB_X + SPREAD_RANGE_M + 1.0);
         assert_eq!(
-            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            fire_spread(&mut world, &shot(2), NOW).as_slice(),
             [Err(AttackRefusal::OutOfReach)]
         );
     }
