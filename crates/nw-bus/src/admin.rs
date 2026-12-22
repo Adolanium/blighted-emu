@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::id::BusId;
+use crate::layer::LayerId;
 use crate::message::{Point, StaffHolds};
 
 /// Before a number in [`AdminAction::WearItem`]'s item: the number is a client item index.
@@ -31,6 +32,18 @@ pub enum AdminAction {
         entity: u64,
         /// Where to, in metres.
         to: Point,
+        /// The layer to move it to; `None` keeps it on its own.
+        #[serde(default)]
+        layer: Option<LayerId>,
+    },
+    /// A game master's chat line that names a player who is not on its sim, sent to every sim
+    /// ([`crate::subject::sims_admin`]): the sim that has the player runs it and answers
+    /// ([`AdminReply::Lines`], [`AdminReply::Place`]); the others do not answer.
+    ChatLine {
+        /// The player's name.
+        player: String,
+        /// The line.
+        line: String,
     },
     /// Saves the player and closes its connection.
     Kick {
@@ -244,6 +257,16 @@ pub enum AdminAction {
     /// Ends the director's maintenance: [`AdminReply::Done`] when one ran,
     /// [`AdminReply::NotMine`] when none did.
     CancelMaintenance,
+    /// The director gives a block of a layer to another sim of the layer while the world runs:
+    /// [`AdminReply::Done`]; the players in it go with it and nobody logs out.
+    MoveBlock {
+        /// The layer.
+        layer: LayerId,
+        /// The block.
+        block: u16,
+        /// The sim that takes it.
+        to: BusId,
+    },
 }
 
 /// One running event of a sim.
@@ -307,6 +330,18 @@ pub enum AdminReply {
         /// The events.
         running: Vec<RunningEvent>,
     },
+    /// The answer lines of an [`AdminAction::ChatLine`].
+    Lines {
+        /// The lines.
+        lines: Vec<String>,
+    },
+    /// Where the player of an [`AdminAction::ChatLine`] is that wants to go to it.
+    Place {
+        /// Where it stands.
+        at: Point,
+        /// Its layer; `None` on a sim that all layers share.
+        layer: Option<LayerId>,
+    },
 }
 
 #[cfg(test)]
@@ -326,6 +361,7 @@ mod tests {
                     y: 2.0,
                     z: 3.0,
                 },
+                layer: Some(LayerId::FIRST),
             },
         };
         assert_eq!(
@@ -381,6 +417,11 @@ mod tests {
             },
             AdminAction::StartMaintenance { countdown_s: 300 },
             AdminAction::CancelMaintenance,
+            AdminAction::MoveBlock {
+                layer: LayerId::FIRST,
+                block: 4,
+                to: BusId::try_from("sim-2".to_owned()).expect("id"),
+            },
         ] {
             let command = AdminCommand {
                 action,

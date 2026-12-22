@@ -11,18 +11,19 @@
 //! offline (level) object, so a dynamic id must keep bit 0 clear. A mob that respawns gets a new
 //! id and a new card (GDE id note).
 //!
-//! The ids carry no entity number, so a registry maps them both ways. It is process-wide: the
-//! sims of one process share it, and a sim that takes a player or shows another sim's entity
-//! adopts the owner's id ([`adopt_raw_id`]) so the entity keeps one id. Each user of an entry
+//! The ids carry no entity number, so a registry maps them both ways. A sim world that shares its
+//! process with others has a registry of its own ([`IdRealm`]): the same entity number is another
+//! entity in each of them. Every other user of a process shares one. A sim that takes a player or
+//! shows another sim's entity adopts the owner's id ([`adopt_raw_id`]) so the entity keeps one id. Each user of an entry
 //! holds it ([`IdHolder`]); the entry goes when its last holder releases it
 //! ([`release_raw_id`]), so the table holds only the entities in some sim or view now.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, PoisonError, RwLock};
-
 use thiserror::Error;
 
 /// Bytes of a raw id field.
@@ -142,9 +143,48 @@ impl Registry {
     }
 }
 
-fn registry() -> &'static RwLock<Registry> {
-    static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(RwLock::default)
+/// The ids of one sim world: the layers a process runs hold mobs and objects of the same numbers,
+/// and each of them is another entity with an id of its own. The functions of this module use the
+/// realm their thread is in ([`IdRealm::enter`]), and the ids the process shares outside of one.
+#[derive(Debug, Clone, Default)]
+pub struct IdRealm(Arc<RwLock<Registry>>);
+
+thread_local! {
+    static REALM: RefCell<Option<IdRealm>> = const { RefCell::new(None) };
+}
+
+/// Puts the realm of before back when the work in a realm ends, also by a panic.
+struct RealmBefore(Option<IdRealm>);
+
+impl Drop for RealmBefore {
+    fn drop(&mut self) {
+        REALM.set(self.0.take());
+    }
+}
+
+impl IdRealm {
+    /// Runs `work` with the ids of this realm on this thread.
+    pub fn enter<R>(&self, work: impl FnOnce() -> R) -> R {
+        let _before = RealmBefore(REALM.replace(Some(self.clone())));
+        work()
+    }
+}
+
+/// Runs `work` on the registry of this thread's realm.
+fn with_registry<R>(work: impl FnOnce(&RwLock<Registry>) -> R) -> R {
+    static SHARED: OnceLock<RwLock<Registry>> = OnceLock::new();
+    REALM.with_borrow(|realm| match realm {
+        Some(realm) => work(&realm.0),
+        None => work(SHARED.get_or_init(RwLock::default)),
+    })
+}
+
+fn read<R>(work: impl FnOnce(&Registry) -> R) -> R {
+    with_registry(|ids| work(&ids.read().unwrap_or_else(PoisonError::into_inner)))
+}
+
+fn write<R>(work: impl FnOnce(&mut Registry) -> R) -> R {
+    with_registry(|ids| work(&mut ids.write().unwrap_or_else(PoisonError::into_inner)))
 }
 
 /// Whether `id` has the retail dynamic form: bit 0 of the first byte clear and no zero half.
@@ -222,18 +262,8 @@ fn random_dynamic_id() -> [u8; RAW_ID_LEN] {
 ///
 /// Panics when the operating system has no random source.
 pub fn raw_id_of_entity(number: u64) -> [u8; RAW_ID_LEN] {
-    if let Some(entry) = registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_number
-        .get(&number)
-    {
-        return entry.id;
-    }
-    registry()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .id_of(number, None)
+    read(|ids| ids.by_number.get(&number).map(|entry| entry.id))
+        .unwrap_or_else(|| write(|ids| ids.id_of(number, None)))
 }
 
 /// The raw id of entity `number` ([`raw_id_of_entity`]), held by `holder` until it releases it.
@@ -242,33 +272,28 @@ pub fn raw_id_of_entity(number: u64) -> [u8; RAW_ID_LEN] {
 ///
 /// Panics when the operating system has no random source.
 pub fn hold_raw_id(holder: IdHolder, number: u64) -> [u8; RAW_ID_LEN] {
-    if let Some(entry) = registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_number
-        .get(&number)
-        .filter(|entry| entry.holders.contains(&holder))
-    {
-        return entry.id;
-    }
-    registry()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .id_of(number, Some(holder))
+    read(|ids| {
+        ids.by_number
+            .get(&number)
+            .filter(|entry| entry.holders.contains(&holder))
+            .map(|entry| entry.id)
+    })
+    .unwrap_or_else(|| write(|ids| ids.id_of(number, Some(holder))))
 }
 
 /// `holder` no longer has entity `number`; the entry goes when no holder is left.
 pub fn release_raw_id(holder: IdHolder, number: u64) {
-    let mut ids = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let Some(entry) = ids.by_number.get_mut(&number) else {
-        return;
-    };
-    entry.holders.retain(|held| *held != holder);
-    if entry.holders.is_empty()
-        && let Some(entry) = ids.by_number.remove(&number)
-    {
-        ids.forget_id(&entry.id);
-    }
+    write(|ids| {
+        let Some(entry) = ids.by_number.get_mut(&number) else {
+            return;
+        };
+        entry.holders.retain(|held| *held != holder);
+        if entry.holders.is_empty()
+            && let Some(entry) = ids.by_number.remove(&number)
+        {
+            ids.forget_id(&entry.id);
+        }
+    });
 }
 
 /// Gives entity `number` a new id, as a respawn does (GDE id note: a respawned mob is a new
@@ -278,56 +303,42 @@ pub fn release_raw_id(holder: IdHolder, number: u64) {
 ///
 /// Panics when the operating system has no random source.
 pub fn renew_raw_id(number: u64) -> [u8; RAW_ID_LEN] {
-    let mut ids = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let holders = ids
-        .by_number
-        .get(&number)
-        .map(|entry| entry.holders.clone())
-        .unwrap_or_default();
-    let id = ids.fresh_id();
-    ids.insert(number, id, holders);
-    id
+    write(|ids| {
+        let holders = ids
+            .by_number
+            .get(&number)
+            .map(|entry| entry.holders.clone())
+            .unwrap_or_default();
+        let id = ids.fresh_id();
+        ids.insert(number, id, holders);
+        id
+    })
 }
 
-/// Whether `holder` holds the entry of entity `number`: the registry is process-wide, so
-/// another holder may keep an entry that `holder` released.
+/// Whether `holder` holds the entry of entity `number`: others share the registry, so another
+/// holder may keep an entry that `holder` released.
 pub fn holds_raw_id(holder: IdHolder, number: u64) -> bool {
-    registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_number
-        .get(&number)
-        .is_some_and(|entry| entry.holders.contains(&holder))
+    read(|ids| {
+        ids.by_number
+            .get(&number)
+            .is_some_and(|entry| entry.holders.contains(&holder))
+    })
 }
 
 /// Entries in the registry now.
 pub fn raw_id_count() -> usize {
-    registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_number
-        .len()
+    read(|ids| ids.by_number.len())
 }
 
 /// The entity number of raw id `id`; `None` for an id this process neither made nor adopted.
 pub fn entity_of_raw_id(id: &[u8; RAW_ID_LEN]) -> Option<u64> {
-    registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_id
-        .get(id)
-        .copied()
+    read(|ids| ids.by_id.get(id).copied())
 }
 
 /// The entity number of facet entity `facet` (the first 8 bytes of its raw id, little-endian);
 /// `None` for a facet entity of no id this process made or adopted.
 pub fn entity_of_facet(facet: u64) -> Option<u64> {
-    registry()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .by_facet
-        .get(&facet)
-        .copied()
+    read(|ids| ids.by_facet.get(&facet).copied())
 }
 
 /// Gives entity `number` the id `id` that its owner made (a handoff or another sim's ghost),
@@ -346,25 +357,26 @@ pub fn adopt_raw_id(
     if !is_dynamic_raw_id(&id) {
         return Err(RawIdError::NotDynamic);
     }
-    let mut ids = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let taken = ids
-        .by_id
-        .get(&id)
-        .or_else(|| ids.by_facet.get(&facet_of_raw_id(&id)))
-        .copied();
-    if let Some(other) = taken.filter(|other| *other != number) {
-        return Err(RawIdError::IdTaken { other });
-    }
-    let (adopted, mut holders) = match ids.by_number.get(&number) {
-        Some(entry) if entry.id == id => (Adopted::Same, entry.holders.clone()),
-        Some(entry) => (Adopted::Renewed, entry.holders.clone()),
-        None => (Adopted::New, Vec::new()),
-    };
-    if !holders.contains(&holder) {
-        holders.push(holder);
-    }
-    ids.insert(number, id, holders);
-    Ok(adopted)
+    write(|ids| {
+        let taken = ids
+            .by_id
+            .get(&id)
+            .or_else(|| ids.by_facet.get(&facet_of_raw_id(&id)))
+            .copied();
+        if let Some(other) = taken.filter(|other| *other != number) {
+            return Err(RawIdError::IdTaken { other });
+        }
+        let (adopted, mut holders) = match ids.by_number.get(&number) {
+            Some(entry) if entry.id == id => (Adopted::Same, entry.holders.clone()),
+            Some(entry) => (Adopted::Renewed, entry.holders.clone()),
+            None => (Adopted::New, Vec::new()),
+        };
+        if !holders.contains(&holder) {
+            holders.push(holder);
+        }
+        ids.insert(number, id, holders);
+        Ok(adopted)
+    })
 }
 
 /// The entity number of an id that a client process sees (a spawn card, its own entry id), held
@@ -372,18 +384,19 @@ pub fn adopt_raw_id(
 /// [`SEEN_NUMBER_BASE`] up. A test client keys the entities it sees by these numbers; every
 /// client of one process agrees on them.
 pub fn number_of_seen_raw_id(holder: IdHolder, id: &[u8; RAW_ID_LEN]) -> u64 {
-    let mut ids = registry().write().unwrap_or_else(PoisonError::into_inner);
-    let number = match ids.by_id.get(id) {
-        Some(number) => *number,
-        None => {
-            let number = SEEN_NUMBER_BASE + ids.next_seen;
-            ids.next_seen += 1;
-            ids.insert(number, *id, Vec::new());
-            number
-        }
-    };
-    ids.id_of(number, Some(holder));
-    number
+    write(|ids| {
+        let number = match ids.by_id.get(id) {
+            Some(number) => *number,
+            None => {
+                let number = SEEN_NUMBER_BASE + ids.next_seen;
+                ids.next_seen += 1;
+                ids.insert(number, *id, Vec::new());
+                number
+            }
+        };
+        ids.id_of(number, Some(holder));
+        number
+    })
 }
 
 /// The entity number of facet entity `facet` for a test that copies retail bytes: the number the
@@ -449,6 +462,27 @@ mod tests {
         assert_eq!(entity_of_raw_id(&id), Some(number));
         assert_eq!(entity_of_facet(facet_of_raw_id(&id)), Some(number));
         assert_ne!(raw_id_of_entity(number + 1), id);
+    }
+
+    /// Two layers of one process: the same number is another entity in each, and the end of the
+    /// work in a realm gives the thread its ids of before back.
+    #[test]
+    fn a_number_has_another_id_in_each_realm() {
+        let number = TEST_BASE + SPAWNS + 50;
+        let (first, second) = (IdRealm::default(), IdRealm::default());
+        let shared = raw_id_of_entity(number);
+        let in_first = first.enter(|| {
+            let mine = raw_id_of_entity(number);
+            let other = second.enter(|| raw_id_of_entity(number));
+            assert_ne!(mine, other);
+            assert_eq!(entity_of_raw_id(&other), None, "not an id of this layer");
+            assert_eq!(raw_id_of_entity(number), mine, "back in the first realm");
+            mine
+        });
+        assert_ne!(in_first, shared);
+        assert_eq!(first.enter(|| raw_id_of_entity(number)), in_first);
+        assert_eq!(raw_id_of_entity(number), shared);
+        assert_eq!(first.enter(raw_id_count), 1);
     }
 
     #[test]
