@@ -198,8 +198,8 @@ pub mod test_support {
     use std::sync::{Arc, OnceLock};
 
     use nw_content::combat::{
-        AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, LevelRow, MobType,
-        WeaponRow,
+        AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, Impact, ImpactRow,
+        LevelRow, MobType, WeaponRow,
     };
     use nw_content::fragment_states::FragmentStates;
     use nw_content::gameplay_config::KeyStack;
@@ -351,6 +351,20 @@ pub mod test_support {
         )
     }
 
+    /// The impact of a row that pulls `metres`, whatever the hit's outcome.
+    pub fn pulling(metres: f64) -> ImpactRow {
+        let pull = Impact {
+            push_m: [0.0, -metres, 0.0],
+            ..Impact::default()
+        };
+        ImpactRow {
+            index: 0,
+            hit: pull,
+            blocked: pull,
+            crit: pull,
+        }
+    }
+
     /// The source of [`test_data`], for tests that add rows. The starter sword that every test
     /// player wears ([`TUTORIAL_SWORD`]) is a [`SWORD`] of the test sword's row: its item class
     /// puts the sword's action lists on.
@@ -427,7 +441,7 @@ pub mod test_support {
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
-            pull: nw_content::combat::PullRow::default(),
+            impact: ImpactRow::default(),
         }
     }
 
@@ -468,7 +482,7 @@ pub mod test_support {
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,
-                pull: nw_content::combat::PullRow::default(),
+                impact: ImpactRow::default(),
             })
             .collect()
     }

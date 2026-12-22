@@ -117,11 +117,11 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// layer (0x5f8 to 0x638) and the kept velocity and its brake (0x650 to 0x668). They are build
 /// roots, so that the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 47] = [
+const ALC_INTERFACE_ENTRIES: [u64; 48] = [
     0x538, 0x540, 0x50, 0x70, 0x90, 0xD0, 0x190, 0x1D8, 0x210, 0x320, 0x330, 0x338, 0x340, 0x348,
     0x350, 0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x448, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0,
     0x5D0, 0x5F8, 0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658,
-    0x660, 0x668, 0x670, 0x6F0, 0x798, 0x828, 0x8F0,
+    0x660, 0x668, 0x670, 0x6F0, 0x798, 0x828, 0x8A0, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
@@ -139,8 +139,15 @@ const INPUT_HISTORY_ENTRIES: [u64; 7] = [0x20, 0x30, 0x60, 0x70, 0x98, 0xA8, 0x1
 /// the bit sets of the tags at its `+0xa8` and of the sequence markers at its `+0xc8`, the list
 /// of the inputs that wait for a release at its `+0xf8` (the ctx's entry `0x790` walks it), and the
 /// part at its `+0x100` (its entry 0x48, `FUN_142399cb0`, keeps 16 bytes at the part's
-/// `+0xd0`). Their entries are build roots.
-const DATA_PART_TABLES: [u64; 4] = [0x1_4805_9B08, 0x1_4805_9B88, 0x1_4805_9BE0, 0x1_4805_9C18];
+/// `+0xd0`), and the part the move to an interaction uses (the ctx's entry `0x1280`,
+/// `FUN_14489bc00`). Their entries are build roots.
+const DATA_PART_TABLES: [u64; 5] = [
+    0x1_4805_9B08,
+    0x1_4805_9B88,
+    0x1_4805_9BE0,
+    0x1_4805_9C18,
+    0x1_4805_9C88,
+];
 /// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
 /// call: the state's number (0x8), the place (0x20), the move velocity at the state's `+0x480`
@@ -152,9 +159,9 @@ const DATA_PART_TABLES: [u64; 4] = [0x1_4805_9B08, 0x1_4805_9B88, 0x1_4805_9BE0,
 /// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
 /// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 22] = [
-    0x8, 0x20, 0x28, 0x30, 0x38, 0x48, 0x70, 0x98, 0xA0, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8,
-    0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x240,
+const BODY_STATE_ENTRIES: [u64; 23] = [
+    0x18, 0x8, 0x20, 0x28, 0x30, 0x38, 0x48, 0x70, 0x98, 0xA0, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0,
+    0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,

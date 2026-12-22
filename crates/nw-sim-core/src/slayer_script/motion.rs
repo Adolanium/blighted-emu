@@ -26,6 +26,10 @@ const BODY_ASKED: i64 = 0x4d0;
 const BODY_ASKED_ON: i64 = 0x520;
 /// The added velocity in the world, m/s: the entry `0x70` adds to it, `0x142a2fbf0` clears it.
 const BODY_ADDED: i64 = 0x570;
+/// The added move in the world, m: the entry `0x68` (`0x142a22f50`) adds to it and sets
+/// [`BODY_ASKED_ON`]. The push of a hit adds its part of each record here
+/// (`ReactionMotion::OnUpdate`, `FUN_1448a1e70`, by the ALC's interface entry `0x328`).
+const BODY_ADDED_MOVE: i64 = 0x540;
 
 /// The fields of the ALC, whose interface is at its `+0x98`. The clip scale of the interface's entry `0x5f8` (`0x14484b0f0`): whether it is on, the scale
 /// of each axis of the clip's root (right, forward, up) and the share of its turn. The entry
@@ -78,6 +82,8 @@ pub struct ScriptMotion {
     /// The velocity in the world that adds to every other motion, m/s: what the script added
     /// and the kept velocity after its brake.
     pub added_mps: [f32; 3],
+    /// The move in the world that adds to every other motion, m: the push of a hit.
+    pub added_m: [f32; 3],
     /// How the clip's root moves the body; `None`: it does not.
     pub clip: Option<ClipScale>,
     /// The share of gravity that moves the body.
@@ -102,6 +108,7 @@ impl ScriptMotion {
     #[must_use]
     pub fn body_step(&self, clip: ClipStep, velocity_mps: [f32; 2], frame_s: f32) -> ScriptedStep {
         let [added_x, added_y, _] = self.added_mps;
+        let [pushed_x, pushed_y, _] = self.added_m;
         let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
             (Some(scale), _) => {
                 let right_m = clip.local_m[0] * scale.scale[0];
@@ -123,7 +130,10 @@ impl ScriptMotion {
             }
         };
         ScriptedStep {
-            move_m: [move_m[0] + added_x * frame_s, move_m[1] + added_y * frame_s],
+            move_m: [
+                move_m[0] + added_x * frame_s + pushed_x,
+                move_m[1] + added_y * frame_s + pushed_y,
+            ],
             yaw: wrap_angle(self.yaw_rad + turn_rad),
         }
     }
@@ -159,6 +169,7 @@ pub(super) fn reset(
     fill_floats(host, body.at(BODY_ASKED), [0.0; 4])?;
     host.fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(0))?;
     fill_floats(host, body.at(BODY_ADDED), [0.0; 4])?;
+    fill_floats(host, body.at(BODY_ADDED_MOVE), [0.0; 4])?;
     host.fill(alc.at(CLIP_ON), BYTE, Value::Bits(0))?;
     fill_floats(host, alc.at(CLIP_SCALE), [1.0; 4])?;
     host.fill(alc.at(CLIP_TURN_SHARE), DWORD, Value::of_float(1.0))?;
@@ -181,6 +192,7 @@ pub(super) fn take_motion(
     let asked = is_on(machine, body.at(BODY_ASKED_ON))?;
     let asked_mps = read_floats(machine, body.at(BODY_ASKED))?;
     let added = read_floats(machine, body.at(BODY_ADDED))?;
+    let [push_x, push_y, push_z, _] = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
     let kept = braked(
         read_floats(machine, alc.at(KEPT))?,
         read_floats(machine, alc.at(KEPT_BRAKE))?,
@@ -207,6 +219,7 @@ pub(super) fn take_motion(
         yaw_rad: 2.0 * sin.atan2(cos),
         asked_mps: asked.then_some([asked_mps[0], asked_mps[1], asked_mps[2]]),
         added_mps: [added[0] + x, added[1] + y, added[2] + z],
+        added_m: [push_x, push_y, push_z],
         clip,
         gravity,
     })
@@ -284,6 +297,7 @@ mod tests {
         yaw_rad: std::f32::consts::FRAC_PI_2,
         asked_mps: None,
         added_mps: [0.0; 3],
+        added_m: [0.0; 3],
         clip: None,
         gravity: ALL_GRAVITY,
     };
@@ -333,6 +347,17 @@ mod tests {
         };
         let step = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
         near(step, [0.3, 0.2], REST.yaw_rad);
+    }
+
+    /// The push of a hit moves the body by its metres, whatever the record's time.
+    #[test]
+    fn a_push_moves_the_body_by_its_metres() {
+        let motion = ScriptMotion {
+            added_m: [0.5, 0.0, 0.0],
+            ..REST
+        };
+        let step = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
+        near(step, [0.5, 0.0], REST.yaw_rad);
     }
 
     /// A body for which nothing asks a velocity brakes at 20 m/s².

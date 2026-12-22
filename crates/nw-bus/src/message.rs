@@ -1971,6 +1971,10 @@ pub struct Hit {
     /// A hit on a player: its damage row forces it.
     #[serde(default)]
     pub forced: bool,
+    /// A mob's hit on a player: the key of its damage row (the CRC-32 of the table's and of the
+    /// row's lowercase id), which says how it moves the player.
+    #[serde(default)]
+    pub row: Option<(u32, u32)>,
 }
 
 /// A kill of a mob that credits a player of another sim (the mob's sim gives each credited
@@ -3048,6 +3052,7 @@ mod tests {
             stagger_milli: 0,
             breakout_milli: 0,
             forced: false,
+            row: None,
         });
         round_trip(Hit {
             target: CONNECTION,
@@ -3063,6 +3068,7 @@ mod tests {
             stagger_milli: 50_000,
             breakout_milli: 0,
             forced: true,
+            row: Some((7, 9)),
         });
     }
 

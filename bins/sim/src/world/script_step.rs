@@ -250,6 +250,8 @@ pub(super) struct PlayerScript {
     homing: Option<HomingRun>,
     /// The answer to the ray the script asked for in its last record.
     spell_place: Option<SpellPlace>,
+    /// How many hits the client was told of ([`HitReactionState::count`]).
+    pub(super) hits_told: u8,
     /// The errors its code stopped with, each written to the log in full once.
     faults: BTreeSet<String>,
 }
@@ -276,6 +278,11 @@ impl PlayerScript {
         self.no_reaction = false;
         self.homing = None;
         self.spell_place = None;
+    }
+
+    /// Whether a homing moves the player.
+    pub(super) const fn homes(&self) -> bool {
+        self.homing.is_some()
     }
 
     /// Whether the player has a runner at `now_ms` or may get one ([`RUNNER_GAP_MS`]).

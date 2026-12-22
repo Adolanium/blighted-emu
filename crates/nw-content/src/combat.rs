@@ -17,7 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::{SpellData, VitalsBaseData};
+use crate::generated::{DamageData, SpellData, VitalsBaseData};
 use crate::player_abilities::{AbilityList, PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
@@ -697,51 +697,110 @@ pub struct AttackRow {
     pub stun_breakout: f64,
     /// `ForceAttackToHit`: its hit is forced.
     pub forced: bool,
-    /// How far its hit pulls its target toward the attacker ([`PullRow`]).
-    pub pull: PullRow,
+    /// How its hit moves its target ([`ImpactRow`]).
+    pub impact: ImpactRow,
 }
 
-/// How far a hit of a `DamageData` row pulls its target toward the attacker, in metres, by the
-/// hit's outcome: the minus of a negative `ImpactDistanceY`, `BlockImpactDistanceY` and
-/// `CritImpactDistanceY` cell, else 0.
+/// How a hit of a `DamageData` row moves and stuns the player it hits, by the hit's outcome, and
+/// how far it pulls a mob.
 ///
-/// Observed (the damage tables of build 25810808): the cells are metres toward the attacker.
-/// The great axe's Reap pull rows hold -2, -4 and -6 (`GreatAxe_JudgementsReach_Pull`,
-/// `_upgrade`, `_upgrade2`) for pull capsules of its fragment 2.7 to 3.0 m, 4.2 to 4.5 m and 5.8
-/// to 6.1 m ahead: each pull ends about a metre or less in front of the attacker. The brute's
-/// `Attack_Pull_1` to `Attack_Pull_8` step -1, -3 ... -17, one row for each 2 m of distance,
-/// and their block cells are 0: a blocked hit of them does not pull. A positive cell (a push) is
-/// not read: its unit is Unknown (Wind Chill's 15 on a hit each 0.2 s cannot be metres).
+/// Observed (the damage tables of build 25810808): the cells are metres, and a negative
+/// `ImpactDistanceY` is toward the attacker. The great axe's Reap pull rows hold -2, -4 and -6
+/// (`GreatAxe_JudgementsReach_Pull`, `_upgrade`, `_upgrade2`) for pull capsules of its fragment
+/// 2.7 to 3.0 m, 4.2 to 4.5 m and 5.8 to 6.1 m ahead: each pull ends about a metre or less in
+/// front of the attacker. The brute's `Attack_Pull_1` to `Attack_Pull_8` step -1, -3 ... -17, one
+/// row for each 2 m of distance, and their block cells are 0: a blocked hit of them does not
+/// pull. Observed (`FUN_1448a1e70`, `ReactionMotion::OnUpdate`): the client moves a player by the
+/// push over its reaction, the more of it the longer the reaction plays.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct PullRow {
-    /// From `ImpactDistanceY`.
-    pub hit_m: f64,
-    /// From `BlockImpactDistanceY`: the hit was blocked.
-    pub blocked_m: f64,
-    /// From `CritImpactDistanceY`: the hit was a crit.
-    pub crit_m: f64,
+pub struct ImpactRow {
+    /// Its place in its table: how the client names the row (`damageTableRow`).
+    pub index: u16,
+    /// A plain hit's.
+    pub hit: Impact,
+    /// A blocked hit's.
+    pub blocked: Impact,
+    /// A crit's.
+    pub crit: Impact,
 }
 
-impl PullRow {
-    /// The pull of the cells `hit`, `blocked` and `crit` (`ImpactDistanceY`,
-    /// `BlockImpactDistanceY`, `CritImpactDistanceY`).
-    fn of_cells(hit: Option<f64>, blocked: Option<f64>, crit: Option<f64>) -> Self {
-        let pull = |cell: Option<f64>| cell.map_or(0.0, |metres| (-metres).max(0.0));
+/// How a hit moves and stuns its target.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Impact {
+    /// The push, metres: to the right of the hit's way, along it and up (`ImpactDistanceX`, `Y`
+    /// and `Z`); 0 for an empty cell.
+    pub push_m: [f64; 3],
+    /// How the push fades (`ImpactDecayRate`); 0 for an empty cell, as the client reads it
+    /// (`FUN_14677e190`).
+    pub decay: f64,
+    /// `HitStun`, frames of 1/30 s; 0 for an empty cell.
+    pub stun: u32,
+}
+
+impl Impact {
+    /// How far it pulls its target toward the attacker, metres; 0 for a push.
+    pub fn pull_m(&self) -> f64 {
+        let [_, along_m, _] = self.push_m;
+        (-along_m).max(0.0)
+    }
+
+    /// The impact of a row's cells of one outcome.
+    fn of_cells(push_m: [Option<f64>; 3], decay: Option<f64>, stun: Option<i64>) -> Self {
         Self {
-            hit_m: pull(hit),
-            blocked_m: pull(blocked),
-            crit_m: pull(crit),
+            push_m: push_m.map(Option::unwrap_or_default),
+            decay: decay.unwrap_or_default(),
+            stun: stun
+                .and_then(|frames| u32::try_from(frames).ok())
+                .unwrap_or(0),
+        }
+    }
+}
+
+impl ImpactRow {
+    /// The impacts of row `row`, the `index`th of its table.
+    fn of_row(index: usize, row: &DamageData) -> Self {
+        Self {
+            // The client's own row number has 16 bits.
+            index: u16::try_from(index).unwrap_or(u16::MAX),
+            hit: Impact::of_cells(
+                [
+                    row.impact_distance_x,
+                    row.impact_distance_y,
+                    row.impact_distance_z,
+                ],
+                row.impact_decay_rate,
+                row.hit_stun,
+            ),
+            blocked: Impact::of_cells(
+                [
+                    row.block_impact_distance_x,
+                    row.block_impact_distance_y,
+                    row.block_impact_distance_z,
+                ],
+                row.block_impact_decay_rate,
+                row.block_hit_stun,
+            ),
+            crit: Impact::of_cells(
+                [
+                    row.crit_impact_distance_x,
+                    row.crit_impact_distance_y,
+                    row.crit_impact_distance_z,
+                ],
+                row.crit_impact_decay_rate,
+                row.crit_hit_stun,
+            ),
         }
     }
 
-    /// The pull of a hit that was `blocked` or a `crit`.
-    pub fn of_hit(&self, blocked: bool, crit: bool) -> f64 {
-        if blocked {
-            self.blocked_m
-        } else if crit {
-            self.crit_m
+    /// The impact of a hit that was `blocked` or a `crit`: the client takes a crit's cells over
+    /// a blocked hit's (`FUN_14683ebe0`).
+    pub fn of_hit(&self, blocked: bool, crit: bool) -> Impact {
+        if crit {
+            self.crit
+        } else if blocked {
+            self.blocked
         } else {
-            self.hit_m
+            self.hit
         }
     }
 }
@@ -1160,8 +1219,11 @@ impl CombatSource {
             attacks: tables
                 .damage_data
                 .iter()
-                .flat_map(|table| table.rows.iter().map(move |row| (table, row)))
-                .map(|(table, row)| AttackRow {
+                .flat_map(|table| {
+                    let rows = table.rows.iter().enumerate();
+                    rows.map(move |(index, row)| (table, index, row))
+                })
+                .map(|(table, index, row)| AttackRow {
                     damage_id: row.damage_id.clone(),
                     coefficient: row.dmg_coef.unwrap_or(PLAIN_MOD),
                     can_crit: row.can_crit.unwrap_or(true),
@@ -1210,11 +1272,7 @@ impl CombatSource {
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
-                    pull: PullRow::of_cells(
-                        row.impact_distance_y,
-                        row.block_impact_distance_y,
-                        row.crit_impact_distance_y,
-                    ),
+                    impact: ImpactRow::of_row(index, row),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -1340,6 +1398,8 @@ pub struct CombatData {
     table_attacks: HashMap<(String, String), AttackRow>,
     /// The heart rune charge of every attack row, by its row key (a hit names its row so).
     rune_charges: HashMap<RowKey, RuneChargeRow>,
+    /// The impact of every attack row, by its row key.
+    impacts: HashMap<RowKey, ImpactRow>,
     /// The ability each item grants while worn (its stats row's `EquipAbility`), by lower-case
     /// item id.
     item_equip_abilities: HashMap<String, String>,
@@ -1436,6 +1496,11 @@ impl CombatData {
             .attacks
             .iter()
             .map(|row| (RowKey::of(&row.table, &row.damage_id), row.rune_charge))
+            .collect();
+        let impacts = source
+            .attacks
+            .iter()
+            .map(|row| (RowKey::of(&row.table, &row.damage_id), row.impact))
             .collect();
         let player_table = rows.damage_table.to_lowercase();
         let player_rows = source
@@ -1616,6 +1681,7 @@ impl CombatData {
             item_pvp_damage,
             table_attacks,
             rune_charges,
+            impacts,
             item_equip_abilities,
             spell_names: source
                 .mob_spells
@@ -1820,6 +1886,11 @@ impl CombatData {
     /// The heart rune charge of the attack row of key `row` (all 0 for a row it does not know).
     pub fn rune_charge(&self, row: RowKey) -> RuneChargeRow {
         self.rune_charges.get(&row).copied().unwrap_or_default()
+    }
+
+    /// The impact of the attack row of key `row`; `None` for a row it does not know.
+    pub fn impact(&self, row: RowKey) -> Option<ImpactRow> {
+        self.impacts.get(&row).copied()
     }
 
     /// This data with the basic attacks of the weapon stances, `attacks`.
@@ -2089,19 +2160,26 @@ mod tests {
         assert_eq!(creature_hit_stun(None, None), 0, "no stun");
     }
 
-    /// Build 25810808: Reap's pull row `GreatAxe_JudgementsReach_Pull` (-2 in all three cells),
-    /// the brute's `Attack_Pull_2` (-5, block 0, crit -5) and Wind Chill's push
+    /// Build 25810808: the brute's `Attack_Pull_2` (-5, block 0, crit -5) and Wind Chill's push
     /// `IceMagic_WindChill` (15, block 12).
     #[test]
-    fn a_rows_negative_impact_cells_pull_by_outcome_and_a_push_is_not_read() {
-        let reap = PullRow::of_cells(Some(-2.0), Some(-2.0), Some(-2.0));
-        assert!((reap.of_hit(false, false) - 2.0).abs() < 1e-9);
-        let brute = PullRow::of_cells(Some(-5.0), Some(0.0), Some(-5.0));
-        assert!((brute.of_hit(false, true) - 5.0).abs() < 1e-9, "a crit");
-        assert!(brute.of_hit(true, false).abs() < 1e-9, "a blocked hit");
-        let wind_chill = PullRow::of_cells(Some(15.0), Some(12.0), Some(15.0));
-        assert_eq!(wind_chill, PullRow::default(), "a push");
-        assert_eq!(PullRow::of_cells(None, None, None), PullRow::default());
+    fn a_rows_impact_goes_by_the_hits_outcome() {
+        let along = |metres| Impact {
+            push_m: [0.0, metres, 0.0],
+            ..Impact::default()
+        };
+        let row = |hit, blocked, crit| ImpactRow {
+            index: 0,
+            hit: along(hit),
+            blocked: along(blocked),
+            crit: along(crit),
+        };
+        let brute = row(-5.0, 0.0, -5.0);
+        assert!((brute.of_hit(false, true).pull_m() - 5.0).abs() < 1e-9);
+        assert!(brute.of_hit(true, false).pull_m().abs() < 1e-9, "blocked");
+        let wind_chill = row(15.0, 12.0, 15.0);
+        assert!(wind_chill.of_hit(false, false).pull_m().abs() < 1e-9);
+        assert_eq!(wind_chill.of_hit(true, false), along(12.0), "a push");
     }
 
     #[test]
@@ -2668,7 +2746,7 @@ mod tests {
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
                     forced: false,
-                    pull: PullRow::default(),
+                    impact: ImpactRow::default(),
                 })
                 .to_vec(),
             vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],

@@ -899,7 +899,7 @@ mod tests {
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
-            pull: nw_content::combat::PullRow::default(),
+            impact: nw_content::combat::ImpactRow::default(),
         }
     }
 

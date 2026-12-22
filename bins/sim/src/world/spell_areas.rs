@@ -1504,11 +1504,7 @@ mod tests {
         source.attacks.push(nw_content::combat::AttackRow {
             damage_id: PULL_ROW.to_owned(),
             can_crit: false,
-            pull: nw_content::combat::PullRow {
-                hit_m: PULL_M,
-                blocked_m: PULL_M,
-                crit_m: PULL_M,
-            },
+            impact: crate::combat::test_support::pulling(PULL_M),
             ..plain.clone()
         });
         source.attacks.push(nw_content::combat::AttackRow {

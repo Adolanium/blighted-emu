@@ -594,6 +594,8 @@ pub(super) struct MobHitStyle {
 /// player ([`super::hit_reaction`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Blow {
+    /// Its damage row, which says how it moves the player ([`nw_content::combat::ImpactRow`]).
+    pub row: Option<RowKey>,
     /// The stamina its block takes.
     pub stamina: f32,
     /// A projectile's hit: only a weapon with `CanBlockRanged` blocks it.
@@ -651,6 +653,7 @@ impl MobHitStyle {
     /// What a block does with the hit.
     pub(super) const fn blow(self) -> Blow {
         Blow {
+            row: self.row,
             stamina: self.block_stamina,
             ranged: self.ranged,
             blockable: self.blockable,
@@ -1662,7 +1665,7 @@ impl SimWorld {
                 self.player_hit_effects(target, number, row_key, hit.amount);
             }
             if view.owner.is_none() {
-                let pull_m = row.pull.of_hit(block.is_some(), hit.crit);
+                let pull_m = row.impact.of_hit(block.is_some(), hit.crit).pull_m();
                 self.pull_mob(entity, target, pull_m, pull_to);
             }
         }
@@ -1715,7 +1718,7 @@ impl SimWorld {
     /// Mob `mob` of this sim goes up to `metres` over the floor toward `centre`, the centre of
     /// the spell area that pulled it, and stops there; with no `centre`, toward player `entity`
     /// that pulled it, and stops where its body meets the player's
-    /// ([`nw_content::combat::PullRow`]). Inferred: a pull does not carry a mob through its
+    /// ([`nw_content::combat::ImpactRow`]). Inferred: a pull does not carry a mob through its
     /// puller (Reap's pulls end a metre or less in front of the player from the far end of its
     /// pull capsule), and an area's pull gathers its mobs at its centre (the Gravity Well
     /// vortex's `GreatAxe_GravityWell_Vortex`, 7 m in a 4 m area).
@@ -2634,6 +2637,9 @@ impl SimWorld {
                 stagger_milli: Hit::milli_of(mob_blow.map_or(player_stagger, |blow| blow.stagger)),
                 breakout_milli: mob_blow.map_or(0, |blow| Hit::milli_of(blow.breakout)),
                 forced: mob_blow.is_some_and(|blow| blow.forced),
+                row: mob_blow
+                    .and_then(|blow| blow.row)
+                    .map(|row| (row.table, row.row)),
             },
         }
     }
@@ -4328,6 +4334,7 @@ mod tests {
             stagger_milli: Hit::milli_of(stagger),
             breakout_milli: 0,
             forced: false,
+            row: None,
         };
         // The world's mobs think with the AI of its combat settings.
         let hit_bar = |ai, remote: bool| {
@@ -6061,6 +6068,7 @@ mod tests {
     /// A blockable blow of `stamina`.
     const fn blow(stamina: f32, ranged: bool) -> Blow {
         Blow {
+            row: None,
             stamina,
             ranged,
             blockable: true,
@@ -6869,7 +6877,7 @@ mod tests {
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,
-                pull: nw_content::combat::PullRow::default(),
+                impact: nw_content::combat::ImpactRow::default(),
             });
         }
         let mut world = fight();
@@ -6899,11 +6907,7 @@ mod tests {
             let mut row = source.attacks[0].clone();
             row.damage_id = PULL_ROW.to_owned();
             row.can_crit = false;
-            row.pull = nw_content::combat::PullRow {
-                hit_m: metres,
-                blocked_m: metres,
-                crit_m: metres,
-            };
+            row.impact = crate::combat::test_support::pulling(metres);
             source.attacks.push(row);
             let mut world = fight_at(MOB_X + PLAYER_GAP_M);
             replace_combat(

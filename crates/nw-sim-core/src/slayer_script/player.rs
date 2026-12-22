@@ -236,6 +236,9 @@ const ALC_ENTITY: u64 = 0x1_433b_6dd0;
 ///   script as that player's own client runs it, so it answers true.
 const ALC_LOCAL_PLAYER: u64 = 0x1_4484_1b90;
 const TRUE: u128 = 1;
+/// - `FUN_1416b0170`: (entity reference); the entity reference of the entity's
+///   `GameTransformComponent`, which is the entity's own: the same one.
+const ENTITY_OF_TRANSFORM: u64 = 0x1_416b_0170;
 /// - the client facet's character resize (`FUN_144864ac0`, from the ALC's entry `0x5c0`,
 ///   `FUN_144848e20`): it asks the entity's character controller for the shape of the resize
 ///   type at its second argument (`CharacterControllerResizeTypes`), with the radius and half
@@ -343,7 +346,20 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 68] = [
+pub const HOST_FUNCTIONS: [u64; 81] = [
+    super::extras::ANALYTICS_EVENT,
+    super::extras::ANALYTICS_SENDS.1,
+    super::extras::TOOL_OUT,
+    super::extras::SHOW_LOADOUT,
+    super::extras::MUSIC,
+    super::extras::TOOL_AWAY,
+    super::extras::CRAFTING_TAG,
+    super::extras::CLIENT_SCREEN[8],
+    super::extras::CLIENT_SCREEN[9],
+    super::extras::CLIENT_SCREEN[10],
+    super::hands::CONSUME_SLOT_SET,
+    super::hands::CONSUME_SLOT_CLEARED,
+    ENTITY_OF_TRANSFORM,
     super::extras::CLIENT_SCREEN[0],
     super::extras::CLIENT_SCREEN[1],
     super::extras::CLIENT_SCREEN[2],
@@ -1057,6 +1073,9 @@ impl Host for PlayerHost {
                     alc.at(FACETED_OWN_ENTITY),
                 )))
             }
+            Target::Code(Code::Function(ENTITY_OF_TRANSFORM)) => {
+                Ok(Returned::integer(arguments.integers[0]))
+            }
             Target::Code(Code::Function(ALC_LOCAL_PLAYER)) => {
                 Ok(Returned::integer(Value::Bits(TRUE)))
             }
@@ -1478,6 +1497,16 @@ pub fn make_player(
         floats([NO_MOVE_SCALE; 4]),
     )?;
     host.fill(paperdoll.at(PAPERDOLL_LIMITS_FOUND), BYTE, Value::Bits(1))?;
+    host.fill(
+        paperdoll.at(super::hands::CONSUME_SLOT),
+        DWORD,
+        Value::Bits(super::hands::NO_CONSUME_SLOT),
+    )?;
+    host.fill(
+        paperdoll.at(super::hands::TOOL_IS_OUT),
+        BYTE,
+        Value::Bits(0),
+    )?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
     let animations = super::animations::make(&mut machine.host)?;

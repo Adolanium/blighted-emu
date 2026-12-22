@@ -289,6 +289,14 @@ impl SimWorld {
                         None => tracing::warn!(player = number, "script item use without a slot"),
                     }
                 }
+                StepAction::AddCharge(points) => {
+                    if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                        player.abilities.charge.add(*points);
+                    }
+                }
+                // The gather moves the tool ([`super::gathering`]), and the client tells of its
+                // loadout window itself.
+                StepAction::ToolOut | StepAction::ToolAway | StepAction::ShowLoadout(_) => {}
                 other => {
                     tracing::warn!(player = number, step = ?event.step, action = ?other, "script event with no effect on the world");
                 }

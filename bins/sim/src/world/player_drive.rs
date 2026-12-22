@@ -487,6 +487,39 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
     assert_no_error(&errors);
 }
 
+/// The push of a hit moves the player its way by most of its metres, once, and a hit with no
+/// push does not.
+#[test]
+fn the_push_of_a_hit_moves_the_player_once() {
+    const PUSH_M: f32 = 3.0;
+    const DECAY: f32 = 0.8;
+    const LEVEL: i32 = 3;
+    const STUN_FRAMES: f32 = 30.0;
+    const NEAR_M: f32 = 0.5;
+    let went_m = |along_m: f32| {
+        let mut drive = Drive::new(&[], false);
+        drive.hold(&[], REST);
+        let from = drive.at();
+        drive.player_mut().script.hit = Some(PlayerHit {
+            reactions: 1,
+            power_level: LEVEL,
+            way: [1.0, 0.0, 0.0],
+            push_m: [0.0, along_m, 0.0],
+            push_decay: DECAY,
+            stun_frames: STUN_FRAMES,
+            ..PlayerHit::default()
+        });
+        drive.hold(&[], 2 * REST);
+        assert_no_error(&drive.errors);
+        drive.at().x - from.x
+    };
+    let pushed_m = went_m(PUSH_M) - went_m(0.0);
+    assert!(
+        (pushed_m - PUSH_M).abs() < NEAR_M,
+        "pushed {pushed_m} m of {PUSH_M}"
+    );
+}
+
 /// A player who dies plays on with no script error until it stands again.
 #[test]
 fn a_dead_player_plays_with_no_script_error() {

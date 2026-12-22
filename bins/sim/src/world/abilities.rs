@@ -199,8 +199,13 @@ impl RuneCharge {
     /// Adds `points` (a hit's rune charge), up to the most.
     pub(super) fn gain(&mut self, points: f32) {
         if points > 0.0 {
-            self.points = (self.points + points).min(MAX_CHARGE);
+            self.add(points);
         }
+    }
+
+    /// Changes the charge by `points`, between none and the most.
+    pub(super) fn add(&mut self, points: f32) {
+        self.points = (self.points + points).clamp(0.0, MAX_CHARGE);
     }
 
     /// The whole percent to send when it changed since the last send.

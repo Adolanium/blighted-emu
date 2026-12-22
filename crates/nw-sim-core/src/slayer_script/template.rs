@@ -71,8 +71,18 @@ const SERVER_ANSWERS: [(i64, u64); 4] = [(0x318, YES), (0x320, NO), (0x820, YES)
 const YES: u64 = 0x1_4029_fa20;
 const NO: u64 = 0x1_4029_4ab0;
 
-/// Builds the template with the client's code on `machine`, and gives the ctx's table the
-/// server's answers ([`SERVER_ANSWERS`]); gives the template's address.
+/// Where the client finds its `CameraShakeDataManager` (`DAT_14a32ab18`, a pointer to the
+/// manager's own pointer), and the mark that it was looked up (`DAT_14a32ab20`: below 0 once it
+/// was, the lowest number for the first look). A push (ctx `0xec0`, `FUN_1448a17d0`) starts the
+/// hit's camera shake with its table's slot `0x18`; the server's manager only answers there.
+const CAMERA_SHAKES: i64 = 0x1_4a32_ab18;
+const CAMERA_SHAKES_FOUND: i64 = 0x1_4a32_ab20;
+const FOUND: u128 = 0x8000_0000;
+const SHAKE_STARTS: i64 = 0x18;
+
+/// Builds the template with the client's code on `machine`, gives the ctx's table the server's
+/// answers ([`SERVER_ANSWERS`]) and the client's camera shakes no effect ([`CAMERA_SHAKES`]);
+/// gives the template's address.
 ///
 /// # Errors
 ///
@@ -91,7 +101,22 @@ pub fn build_template<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, 
     for (slot, answer) in SERVER_ANSWERS {
         machine.write(ctx_table.at(slot), QWORD, Value::Bits(u128::from(answer)))?;
     }
+    make_camera_shakes(machine)?;
     machine.read(module.at(MODULE_TEMPLATE), QWORD)?.address()
+}
+
+/// Puts a camera shake manager that does nothing at [`CAMERA_SHAKES`].
+fn make_camera_shakes<H: Host>(machine: &mut Machine<'_, H>) -> Result<(), MachineError> {
+    let program = |offset| Address {
+        region: Region::Program,
+        offset,
+    };
+    let [held, manager, table] = std::array::from_fn(|_| machine.allocate());
+    machine.write(table.at(SHAKE_STARTS), QWORD, Value::Bits(u128::from(YES)))?;
+    machine.write(manager, QWORD, Value::Address(table))?;
+    machine.write(held, QWORD, Value::Address(manager))?;
+    machine.write(program(CAMERA_SHAKES), QWORD, Value::Address(held))?;
+    machine.write(program(CAMERA_SHAKES_FOUND), DWORD, Value::Bits(FOUND))
 }
 
 /// Makes the times of the template's sequences of `animations` ([`super::animations`]), so that

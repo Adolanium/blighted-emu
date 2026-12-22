@@ -39,6 +39,7 @@ use nw_content::player_attacks::{hit_stun_ms, stance_key};
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::{CageWorld, EngineTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::player_components::{HitReactionState, hit_reaction_member};
 use nw_sim_core::cage_body::{BodyFacts, Damage, GritLevel};
 use nw_sim_core::slayer_script::components::PlayerHit;
 use nw_sim_core::{EquipLoad, yaw_gap, yaw_toward};
@@ -291,15 +292,15 @@ fn reaction_end_ms(stun_ms: u64) -> u64 {
     stun_ms.saturating_sub(u64::from(INPUT_RECORD_MS))
 }
 
-/// The level unit vector from the attacker at `from` to the player at `to`; none when they stand
-/// on one point.
+/// The unit vector from the attacker at `from` to the player at `to`; none when they stand on
+/// one point.
 fn way_of_hit(from: Position, to: Position) -> [f32; 3] {
-    let (x, y) = (to.x - from.x, to.y - from.y);
-    let length = x.hypot(y);
+    let way = [to.x - from.x, to.y - from.y, to.z - from.z];
+    let length = way.map(|part| part * part).iter().sum::<f32>().sqrt();
     if length <= f32::EPSILON {
         return [0.0; 3];
     }
-    [x / length, y / length, 0.0]
+    way.map(|part| part / length)
 }
 
 impl SimWorld {
@@ -323,6 +324,7 @@ impl SimWorld {
         let data = Arc::clone(&self.combat.data);
         let [x, y, z] = self.attacker_position(attacker);
         let from = Position { x, y, z };
+        let attacker_level = self.attacker_level(attacker);
         let rules = &self.content.status_effects;
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
@@ -391,10 +393,25 @@ impl SimWorld {
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
+            let impact_row = blow.row.and_then(|row| Some((row, data.impact(row)?)));
             let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                 return;
             };
-            player.script.hit = Some(PlayerHit {
+            let impact = impact_row
+                .map(|(_, impact)| impact.of_hit(hit.blocked, blow.critical))
+                .unwrap_or_default();
+            // The stun a level disparity set holds for each outcome (`FUN_14683ebe0`).
+            let stun = match impact_row {
+                Some((_, own)) if own.hit.stun == blow.hit_stun => impact.stun,
+                _ => blow.hit_stun,
+            };
+            // Metres and rates of a table cell.
+            #[allow(clippy::cast_possible_truncation, reason = "a push of a few metres")]
+            let (push_m, push_decay) = (
+                impact.push_m.map(|metres| metres as f32),
+                impact.decay as f32,
+            );
+            let taken = PlayerHit {
                 reactions,
                 power_level: blow.power_level.try_into().unwrap_or(i32::MAX),
                 blocked: hit.blocked,
@@ -406,12 +423,29 @@ impl SimWorld {
                 forced: blow.forced,
                 hit_volume: None,
                 angle_deg,
+                no_push: false,
                 way: at.map_or([0.0; 3], |at| way_of_hit(from, at)),
-                // The unit of a row's push is Unknown ([`nw_content::combat::PullRow`]), and the
-                // client gets none.
-                push: [0.0; 3],
-                stun: blow.hit_stun as f32,
-            });
+                push_m,
+                push_decay,
+                stun_frames: stun as f32,
+            };
+            // The client runs the same script: it must hear of the hit to move with the server.
+            if let Some((row, impact)) = impact_row {
+                let count = player.script.hits_told.checked_add(1).unwrap_or(1);
+                player.script.hits_told = count;
+                let state = HitReactionState {
+                    count,
+                    damage_table: row.table,
+                    damage_row: impact.index,
+                    way: taken.way,
+                    push_m,
+                    stun_to_breakout: f32::from(reactions),
+                    flags: taken.flags(),
+                    attacker_level,
+                };
+                player.extra_members.push(hit_reaction_member(&state));
+            }
+            player.script.hit = Some(taken);
             if action.is_none() && !hit.upper_body(blow.power_level) {
                 return;
             }
@@ -498,6 +532,16 @@ impl SimWorld {
             };
             self.add_sprint_delay(entity, attacker, delays, now_ms);
         }
+    }
+
+    /// The level of `attacker`, a mob or a player; 0 for one that is not here.
+    fn attacker_level(&mut self, attacker: u64) -> u8 {
+        let level = self.mobs.level(attacker).or_else(|| {
+            let entity = self.player_by_number(attacker)?;
+            let player = self.world.get::<Player>(entity)?;
+            Some(self.content.progression.level_of(player.experience))
+        });
+        level.map_or(0, |level| u8::try_from(level).unwrap_or(u8::MAX))
     }
 
     /// Puts on player `entity` the sprint delay of `delays` (fast, normal, slow) for its equip

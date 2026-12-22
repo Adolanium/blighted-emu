@@ -12,7 +12,8 @@ use super::facets::{CACHE_HOUSING, EMOTE_PLAYS, EMOTES_BLOCKED, FACET, OWN_LOOK,
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::{FACETED_FACET, NO_ENTITY, PlayerHost, make_component_alone};
 use super::steps::{StepAction, StepEvent, low_dword};
-use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
+use super::value::{Address, BYTE, Code, DWORD, QWORD, Region, Value};
+use nw_formats::objectstream::lowercase_crc32;
 
 /// `FUN_14304e590`: (`EmoteControllerComponent`, on): bars the emotes and ends the one that
 /// plays, or allows them again. A ctx entry (`0x14488c600`) jumps to it.
@@ -85,8 +86,16 @@ pub(super) const EFFECT_PREDICTION: u64 = 0x1_4488_c620;
 /// `FUN_1448a7a80`: `Hud.LocalPlayer.HasReticleTarget`) and a particle effect (`0x17c0`,
 /// `FUN_1448a99e0`: `SequenceEventParticleEffect`), and the rate at which the client takes in the
 /// server's corrections of its own place (the ALC's slot `0x1b0`: `+0x1c14`, read by
-/// `FUN_144870090`, "ApplyCorrectionSlowDownEnd", alone). The server does nothing for them.
-pub(super) const CLIENT_SCREEN: [u64; 8] = [
+/// `FUN_144870090`, "ApplyCorrectionSlowDownEnd", alone). Three more: the camera while the player
+/// climbs (`0x700`, `FUN_1448913b0`: `IJavelinCameraManager`), the interaction the
+/// input record names, told to the `InteractorComponent`'s client facet (`0x1258`:
+/// `FUN_144911820`) and the action maps of the client's own keys (`0x938`, `FUN_14489b1c0`:
+/// (ctx, name, on) for the local player; that they are action maps is Inferred). The server does
+/// nothing for them.
+pub(super) const CLIENT_SCREEN: [u64; 11] = [
+    0x1_4489_13b0,
+    0x1_4489_2550,
+    0x1_4489_b1c0,
     0x1_4484_9970,
     0x1_4488_c640,
     0x1_4489_1360,
@@ -96,6 +105,39 @@ pub(super) const CLIENT_SCREEN: [u64; 8] = [
     0x1_448a_7a80,
     0x1_448a_99e0,
 ];
+/// The ctx's entry `0x310` (`0x14488bfc0`): (ctx, name); makes an event of the game's analytics
+/// in the object at the ctx's `+0x180` (`FUN_143315710`, `FireAnalyticsManager`) and gives the
+/// object, whose entry `0x18` (`0x143327aa0`) sends it. The server's object sends nothing.
+pub(super) const ANALYTICS_EVENT: u64 = 0x1_4488_bfc0;
+const CTX_ANALYTICS: i64 = 0x180;
+pub(super) const ANALYTICS_SENDS: (i64, u64) = (0x18, 0x1_4332_7aa0);
+/// The ctx's entry `0x16a8` (`FUN_1448ab4b0`): (ctx); takes out the tool for the thing the
+/// player gathers: `FUN_1448fe3b0` calls the paperdoll interface's entry `0x318`
+/// ([`super::hands::tool_out`]) with the gathering type.
+pub(super) const TOOL_OUT: u64 = 0x1_448a_b4b0;
+/// The cache field of the `FishingComponent`: its client facet plays the steps the ctx's entry
+/// `0x16e8` (`FUN_1448a66b0`) names (`Fishing: Action - CastStartAction`), and tells the server
+/// itself. The server has no client facet, so the steps end there.
+const CACHE_FISHING: i64 = 0x78;
+/// The ctx's entry `0xf08` (`FUN_1448a6d60`): (ctx, open); the player's loadout window is open or
+/// not (`PlayerComponent` `+0x27c`), and the local player tells the server.
+pub(super) const SHOW_LOADOUT: u64 = 0x1_448a_6d60;
+/// The ctx's entry `0x16d8` (`FUN_144895450`): (ctx, step); the steps of the client's action
+/// `HandleMusicalPerformance` (`FUN_142b15f60`). Steps 1 and 3 do nothing.
+pub(super) const MUSIC: u64 = 0x1_4489_5450;
+const MUSIC_EVENT: u32 = 0;
+const MUSIC_INSTRUMENT_OUT: u32 = 2;
+const MUSIC_INSTRUMENT_AWAY: u32 = 4;
+/// The ctx's entry `0x16d0` (`FUN_1448acfa0`): (ctx); the tool in the hands goes away
+/// ([`super::hands::tool_away`]).
+pub(super) const TOOL_AWAY: u64 = 0x1_448a_cfa0;
+/// The ctx's entry `0x12b0` (`FUN_144893f60`): (ctx, name out); the name of the open crafting
+/// station's animation tag ([`components::PlayerState::crafting_tag`]), its CRC alone; gives the
+/// name's address.
+pub(super) const CRAFTING_TAG: u64 = 0x1_4489_3f60;
+const NAME_TABLE: i64 = 0x1_47ef_9d90;
+const NAME_TEXT_AT: i64 = 0xc;
+const NAME_TEXT_BYTES: u32 = 0xb;
 /// `FUN_1414259e0`: (out); a new entity id. The script makes one for each particle effect it
 /// starts; the server makes no such entity, so it gives the id of none.
 pub(super) const NEW_ENTITY_ID: u64 = 0x1_4142_59e0;
@@ -204,6 +246,10 @@ pub(super) fn make(
         Value::Bits(0),
     )?;
     make_component_alone(host, component(components::CACHE_GATHERING)?)?;
+    make_component_alone(host, component(CACHE_FISHING)?)?;
+    let analytics = host.object();
+    components::make_table(host, analytics, &[ANALYTICS_SENDS])?;
+    host.fill(ctx.at(CTX_ANALYTICS), QWORD, Value::Address(analytics))?;
     let status_effects = component(CACHE_STATUS_EFFECTS)?;
     components::make_table(
         host,
@@ -244,6 +290,21 @@ pub(super) fn answer(
         _ if CLIENT_SCREEN.contains(&function) => Ok(Returned::integer(Value::Bits(0))),
         NEW_ENTITY_ID => new_entity_id(machine, arguments),
         TAKE_ITEM => take_item(machine, arguments),
+        SHOW_LOADOUT => {
+            asked_on(arguments).map(|open| tell(machine, StepAction::ShowLoadout(open)))
+        }
+        MUSIC => music(machine, arguments),
+        ANALYTICS_EVENT => arguments.integers[0]
+            .address()
+            .and_then(|ctx| machine.read(ctx.at(CTX_ANALYTICS), QWORD))
+            .map(Returned::integer),
+        _ if function == ANALYTICS_SENDS.1 => Ok(Returned::integer(Value::Bits(0))),
+        TOOL_OUT => {
+            super::hands::tool_out(machine, arguments).map(|()| tell(machine, StepAction::ToolOut))
+        }
+        TOOL_AWAY => super::hands::tool_away(machine, arguments)
+            .map(|()| tell(machine, StepAction::ToolAway)),
+        CRAFTING_TAG => crafting_tag(machine, arguments),
         LOAD_AMMO => load_ammo(machine, arguments),
         MANA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::ManaRegen(!on))),
         HITS_FORGOTTEN => named(machine, arguments.integers[ASKED])
@@ -456,6 +517,44 @@ fn set_stealth(
         tell(machine, StepAction::Stealth(on));
     }
     Ok(Returned::integer(Value::Bits(0)))
+}
+
+/// Runs [`MUSIC`].
+fn music(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let action = match low_dword(arguments.integers[ASKED])? {
+        MUSIC_EVENT => StepAction::MusicEvent,
+        MUSIC_INSTRUMENT_OUT => {
+            super::hands::tool_out(machine, arguments)?;
+            StepAction::InstrumentOut
+        }
+        MUSIC_INSTRUMENT_AWAY => {
+            super::hands::tool_away(machine, arguments)?;
+            StepAction::InstrumentAway
+        }
+        _ => return Ok(Returned::integer(Value::Bits(0))),
+    };
+    Ok(tell(machine, action))
+}
+
+/// Runs [`CRAFTING_TAG`].
+fn crafting_tag(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let name = arguments.integers[ASKED].memory()?;
+    let tag = machine.host.components.state.crafting_tag;
+    let crc = tag.map_or(0, lowercase_crc32);
+    let table = Address {
+        region: Region::Program,
+        offset: NAME_TABLE,
+    };
+    machine.write(name, QWORD, Value::Address(table))?;
+    machine.write(name.at(NAME_CRC_AT), DWORD, Value::Bits(u128::from(crc)))?;
+    machine.fill_bytes(name.at(NAME_TEXT_AT), 0, NAME_TEXT_BYTES)?;
+    Ok(Returned::integer(Value::Address(name)))
 }
 
 /// Tells the server of `action`; the answer of a function that gives nothing.

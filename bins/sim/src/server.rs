@@ -41,6 +41,7 @@ use nw_common::sim_metrics::{
 };
 use nw_common::time::{unix_ms, unix_seconds};
 use nw_content::leaderboards::RotationCalendar;
+use nw_content::status_effects::RowKey;
 use nw_db::{AccountSkins, collect_account_skins};
 use nw_db::{
     CompanyListing, clear_new_account_titles, company_listings, earn_account_titles, stored_players,
@@ -1474,6 +1475,7 @@ impl Loop {
                 hit.attacker,
                 hit.amount,
                 crate::world::Blow {
+                    row: hit.row.map(|(table, row)| RowKey { table, row }),
                     stamina: block_stamina,
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,

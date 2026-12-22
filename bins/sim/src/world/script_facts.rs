@@ -243,6 +243,8 @@ pub(super) fn script_state(
         },
         reactions_in_a_row: vitals.reaction_count.count(),
         gathering_item_valid: around.gathering_item_valid,
+        homing: player.script.homes(),
+        ..PlayerState::default()
     }
 }
 

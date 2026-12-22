@@ -14,6 +14,8 @@
 //! every captured body only bits 0 to 2 are set, so one slot byte of 0 is a whole empty body.
 //! Component 0 (the spawn card) and 16 (`ALCReplicatedState`) are not in the table.
 
+use std::convert::Infallible;
+
 use crate::abilities::{ABILITY_COMPONENT, ABILITY_TYPE_INDEX, AbilityState};
 use crate::achievements::{ACHIEVEMENT_TYPE_INDEX, AchievementState};
 use crate::appearance::PlayerLook;
@@ -165,7 +167,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (ATTRIBUTE_COMPONENT, ATTRIBUTE_TYPE_INDEX),
     (28, COMBAT_STATUS_TYPE_INDEX),
     (29, 6234),
-    (31, 1927),
+    (REACTION_TRACKING_COMPONENT, REACTION_TRACKING_TYPE_INDEX),
     (32, 2895),
     (crate::loot::LOOT_TRACKER_COMPONENT, LOOT_TRACKER_TYPE_INDEX),
     (34, 4913),
@@ -295,6 +297,12 @@ const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
 const ITEM_SKINNING_TYPE_INDEX: u64 = 3765;
 /// Type index of `MB::ReactionTrackingReplicatedState` (component 31).
 const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
+/// The own player component of the reaction tracking state (Observed: own only).
+const REACTION_TRACKING_COMPONENT: u64 = 31;
+/// Its children, and the ones a hit sets: all but child 1, `damagingGDEID` (Observed: the hit
+/// changes of 986 retail ledgers).
+const REACTION_TRACKING_CHILDREN: u8 = 9;
+const REACTION_TRACKING_OF_A_HIT: u16 = 0b1_1111_1101;
 
 /// The classes of the player components that the card of another player carries, besides the
 /// card and the position. Retail sends these in every card of another player and never the own
@@ -1206,6 +1214,64 @@ pub fn name_tag_member(hide_level: u32) -> BundleMember {
     }
 }
 
+/// A hit on the client's own player: the client's script plays the reaction and the push of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitReactionState {
+    /// `reactionRefCount`: the number of the hit, never 0 (the client opens the hit's window
+    /// for a count above 0).
+    pub count: u8,
+    /// `damageTableId`: the CRC-32 of the damage table's lowercase id.
+    pub damage_table: u32,
+    /// `damageTableRow`: the row's place in the table.
+    pub damage_row: u16,
+    /// `damagedDir`: the unit vector from the attacker to the player.
+    pub way: [f32; 3],
+    /// `impactDist`, metres: to the right of the way, along it and up.
+    pub push_m: [f32; 3],
+    /// `stunToBreakout`: the player's reaction count.
+    pub stun_to_breakout: f32,
+    /// `reactionFlags`: how the hit was met.
+    pub flags: u8,
+    /// `attackerLevel`.
+    pub attacker_level: u8,
+}
+
+/// The reaction tracking state of the hit `hit`: slot 0 with the children of a hit
+/// ([`REACTION_TRACKING_OF_A_HIT`]).
+pub fn hit_reaction_member(hit: &HitReactionState) -> BundleMember {
+    let mut writer = Writer::new();
+    writer.u8(crate::slots::SLOT_0);
+    let vector = |vector: [f32; 3]| {
+        let halves = vector.map(|part| crate::alc::half_bits(part).to_be_bytes());
+        halves.concat()
+    };
+    let Ok(()) = write_children(
+        &mut writer,
+        REACTION_TRACKING_OF_A_HIT,
+        REACTION_TRACKING_CHILDREN,
+        |writer, child| -> Result<(), Infallible> {
+            match child {
+                0 => writer.u8(hit.count),
+                2 => writer.u32(hit.damage_table),
+                3 => writer.u16(hit.damage_row),
+                4 => writer.bytes(&vector(hit.way)),
+                5 => writer.bytes(&vector(hit.push_m)),
+                6 => writer.u32(hit.stun_to_breakout.to_bits()),
+                7 => writer.u8(hit.flags),
+                _ => writer.u8(hit.attacker_level),
+            };
+            Ok(())
+        },
+    );
+    BundleMember {
+        component: REACTION_TRACKING_COMPONENT,
+        state: MemberState::Recorded {
+            class: REACTION_TRACKING_TYPE_INDEX,
+            body: writer.finish(),
+        },
+    }
+}
+
 /// The own player component of the vitals.
 pub const PLAYER_VITALS_COMPONENT: u64 = 41;
 /// The own player component of the stamina.
@@ -1975,6 +2041,30 @@ mod tests {
     /// Retail `newchar-retail-2026-09-18`: the own name tag `01 01 00000001` 49 ms after a
     /// gather's accept (1792696195640) and `01 01 00000000` 77 ms after the client's end of it
     /// (1792696195973).
+    /// Retail ledger 1791046961715: a hit of row 3 of table `722a3c2c` that pushes 1 m. Retail
+    /// left the attacker's level out of it; ours goes with it (child byte `03` and the level).
+    #[test]
+    fn the_hit_reaction_member_is_retails() {
+        const RETAIL: &str = "01fd01722a3c2c0003b660bb4cae2700003c0000003f8000000100";
+        const LAST_CHILDREN: usize = 4;
+        let hit = HitReactionState {
+            count: 1,
+            damage_table: 0x722a_3c2c,
+            damage_row: 3,
+            way: [0xb660, 0xbb4c, 0xae27].map(crate::alc::half_value),
+            push_m: [0.0, 1.0, 0.0],
+            stun_to_breakout: 1.0,
+            flags: 0,
+            attacker_level: 9,
+        };
+        let MemberState::Recorded { body, .. } = hit_reaction_member(&hit).state else {
+            panic!("a recorded body");
+        };
+        let same = &RETAIL[..RETAIL.len() - LAST_CHILDREN];
+        let ours: String = body.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(ours, format!("{same}030009"));
+    }
+
     #[test]
     fn the_name_tag_member_carries_the_retail_bodies() {
         const RETAIL_GATHERING_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x01];
