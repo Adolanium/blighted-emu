@@ -128,6 +128,10 @@ spawners without `m_spawnOnInitialize`, whose `m_sliceAsset` is in their server 
 with its slice id, its spawner's place and its bodies: those of every state, and apart from them
 those of its `Healthy` and its `Depleted` entity (5.2). (Observed)
 
+**Later finding.** The file format has changed since. The current schema is
+`COLLISION_SCHEMA_VERSION` in `crates/nw-world/src/collision.rs`; rebuild the files with
+`just collision` when the sim refuses them. The schema numbers in this note are of that day.
+
 ### 4.1 Variant capitals (Observed)
 
 A capital with a `variantName` (41,005 in the open world: `master_bush` 8,263,
@@ -193,7 +197,7 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
   players and mobs on `LevelGround` (`crates/nw-sim-core/src/level_ground.rs`): the higher of
   the terrain and the structure floor; `Ground::blocked` is the terrain's or a solid on a line,
   too steep to stand on.
-- The player body moves by its keys, the slayer engine's root motion
+- The player body moves by its keys, the root motion of the client's own script
   (`crates/nw-sim-core/src/slayer_script/runner.rs`) and the level physics
   (`crates/nw-sim-core/src/tracking.rs`); the camera never places it.
 - `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. The

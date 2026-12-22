@@ -212,6 +212,10 @@ component 16. Mob ALC stays at 5 (the most common non-player value).
 
 ## 7. Values this server must send
 
+**Later finding.** The id rows below are wrong. `characterId` is the character UUID, sent as
+dashed text with flag `0x05`, not the entity raw id
+([the `+0xe8` check](2026-09-10-facet-e8-check.md) section 6).
+
 | Field | Value |
 |---|---|
 | Slot-1 card GdeRef | `raw_id_of_entity(player)`: number in both 8-byte halves |

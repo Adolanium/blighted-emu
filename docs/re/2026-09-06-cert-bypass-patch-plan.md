@@ -56,6 +56,9 @@ satisfy the real client's post-registration world handoff (the M4-M6
 replication path, which until now was only exercised by `nw-testclient`,
 not the real game).
 
+**Later finding.** This blocker is solved. The patched client enters the world
+(`2026-09-08-world-entry-live.md`).
+
 ## The patch
 
 One function sets the OpenSSL verify state:

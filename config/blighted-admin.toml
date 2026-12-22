@@ -4,7 +4,7 @@
 #
 # This file holds no secret. In server mode, the global database password and the Discord client
 # secret come from the environment variables that the [access] keys name. A GitHub token for the
-# to-do import comes from the variable that studio.github_token_env names. The live panel gives
+# issue import of the Issues page comes from the variable that studio.github_token_env names. The live panel gives
 # its bot batches the NW_SECRET_ lines of live.bot_env_file.
 # config/servers.env.example lists every variable the servers read.
 #
@@ -95,7 +95,7 @@ control_fifo = "local-data/logs/live/control"
 # The longest wait, in seconds, for every sim to start again after Apply. Each sim reads the
 # world files at its start. From a slow disk with a cold cache, that can take several minutes.
 restart_timeout_s = 600
-# The GitHub API that the to-do import reads issues from. Left out, it is
+# The GitHub API that the Issues page imports a GitHub issue from. Left out, it is
 # "https://api.github.com".
 # github_api_url = "https://api.github.com"
 # The name of the environment variable that holds a GitHub token. You need it only for the

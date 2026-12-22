@@ -266,7 +266,7 @@ Source for table names: https://github.com/giniedp/nw-buddy/blob/main/libs/nw-da
 
 1. Which Lumberyard version did Azoth fork from? Does the networking layer derive from GridMate or CryNetwork, or is it custom?
 2. Does `NewWorld.exe` hold server-side logic for any `*ServerFacet` component, or only reflection stubs?
-3. ~~Does `assets/server/server.pak` still ship? What is in it?~~ Answered 2026-09-08: it is `assets/Server.pak`, removed from the current build, recovered from the 2024-02-13 build via Steam depot rollback. Holds only mob AI behavior trees (no protocol/schema). See the table in section 2.2.1 and memory `server-pak-retrieved`.
+3. ~~Does `assets/server/server.pak` still ship? What is in it?~~ Answered 2026-09-08: it is `assets/Server.pak`, removed from the current build, recovered from the 2024-02-13 build via Steam depot rollback. Holds only mob AI behavior trees (no protocol/schema). See the table in section 2.2.1.
 4. What do the `.luac` scripts do (UI only, or game rules)? Which Lua version?
 5. What is the binary format of `.actionlist`? Is it an ObjectStream? How does the AI runtime execute it?
 6. Are behavior tree assets and navmeshes in the paks? Under which paths?
