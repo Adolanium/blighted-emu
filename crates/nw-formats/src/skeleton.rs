@@ -242,6 +242,7 @@ mod tests {
     fn a_pose_moves_the_children_with_the_root() {
         let skeleton = Skeleton::parse(&skeleton_bytes()).expect("skeleton");
         let mut clip = Caf {
+            asset_flags: 0,
             ticks_per_frame: 1,
             seconds_per_tick: 1.0 / 30.0,
             start_frame: 0,

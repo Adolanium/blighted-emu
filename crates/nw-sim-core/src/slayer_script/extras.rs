@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What is left of the player's script: its stealth and its bar on emotes, which it sets
+//! itself, the stacks of a status effect, the housing plot, and the parts of the ctx that only
+//! draw, for which the server has nothing to do; and what the script tells the player's gauges,
+//! which the server keeps ([`StepAction`]).
+//!
+//! **Observed** (build 25810808, C text of the named functions) unless an item says otherwise.
+
+use super::MachineError;
+use super::buses::Interaction;
+use super::components::{self, CACHE_MOUNT, MOUNT_INTERFACE, flag};
+use super::facets::{CACHE_HOUSING, EMOTE_PLAYS, EMOTES_BLOCKED, FACET, OWN_LOOK, STEALTH_LOOK};
+use super::machine::{Arguments, Machine, Returned, Target};
+use super::player::{FACETED_FACET, NO_ENTITY, PlayerHost, make_component_alone};
+use super::steps::{StepAction, StepEvent, low_dword};
+use super::value::{Address, BYTE, Code, DWORD, QWORD, Region, Value};
+use nw_formats::objectstream::lowercase_crc32;
+
+/// `FUN_14304e590`: (`EmoteControllerComponent`, on): bars the emotes and ends the one that
+/// plays, or allows them again. A ctx entry (`0x14488c600`) jumps to it.
+pub(super) const EMOTE_BARRED: u64 = 0x1_4304_e590;
+/// `FUN_1440402e0`: (`StealthInvisibilityComponent`, on): the ctx's entry `0x1810` turns the
+/// stealth on and off.
+pub(super) const SET_STEALTH: u64 = 0x1_4404_02e0;
+
+/// The interface of the `PlayerHousingComponent` at `+0x98` (its constructor `FUN_14356a2f0`
+/// stores the table `0x1481f6000`), and its slot `0x8` (`0x143589fd0`, ctx `0x13d0`): a byte
+/// the server's state of the component sets (`FUN_143588eb0`): the player is in a housing plot
+/// (Inferred).
+const HOUSING_INTERFACE: i64 = 0x98;
+const HOUSING_IN_PLOT: (i64, u64) = (0x8, 0x1_4358_9fd0);
+
+/// The cache field of the `StatusEffectsComponent`, and its interface at `+0x98` (its
+/// constructor `FUN_144013840` stores the table `0x1482f8078`).
+const CACHE_STATUS_EFFECTS: i64 = 0xc8;
+const STATUS_EFFECTS_INTERFACE: i64 = 0x98;
+/// Slot `0x120` of the interface: (interface, id CRC by address): the stacks of the status
+/// effect (ctx `0x1358`; `FUN_14401d530` keeps the count under the row's `StackMax`).
+const STATUS_EFFECT_STACKS: (i64, u64) = (0x120, 0x1_4402_8af0);
+/// How many predicted effects wait for the server's word (`FUN_144036cd0`, ctx `0xb90`, drops
+/// those it has). The server predicts none.
+const PREDICTED_EFFECTS: i64 = 0x158;
+
+/// The ctx's handler of the mount's bus (`FUN_142acfe30`), which is the interface of the
+/// `MountComponent`: its entry `0x1668` asks it whether the mount dashes.
+const CTX_MOUNT: i64 = 0x138;
+
+/// The ctx's handlers that move the client's own view and its drawn meshes: the camera (bus
+/// `FUN_14284fa20`, `JavCameraControllerRequestInterface`; entry `0x1460` asks whether it is in
+/// a state), the camera limits (entry `0x898`), the lean of the body (entry `0x1750`) and the
+/// mesh of the entity (entry `0x5f8`; bus `FUN_140cae050`). The entries do nothing, or say no,
+/// without a handler, and the server draws nothing, so it has none (Inferred for the limits,
+/// which ask only for the local player, and the lean, which goes with the pose blend).
+const CTX_DRAWN: [i64; 4] = [0xc8, 0x118, 0x188, 0x198];
+/// The ctx's entries that only draw or shake: the controller's rumble (`0xb48`), the word to
+/// the `IGameCameraManager` (`0x6f0`), and the start and the stop of an animation of the held
+/// item's own mesh (`0x8f8`, `0x900`). The server does nothing for them.
+pub(super) const RUMBLE: u64 = 0x1_4488_c440;
+pub(super) const CAMERA_STATE: u64 = 0x1_4488_ba70;
+pub(super) const ITEM_ANIMATION_STARTS: u64 = 0x1_448a_44d0;
+pub(super) const ITEM_ANIMATION_STOPS: u64 = 0x1_448a_be20;
+/// The ctx's entry `0x1638` (`FUN_14489c970`): the held item's mesh plays the animation. The
+/// script asks it only before it starts the animation, and the server plays none.
+pub(super) const ITEM_ANIMATION_PLAYS: u64 = 0x1_4489_c970;
+
+/// The ctx's entries for the sounds of an item's change of hand: the name of the sound its row
+/// gives it (`0x1790`, `FUN_1448943c0`: 0 for none), its start (`0x17b8`, `FUN_1448925f0`) and a
+/// switch of it (`0x1770`, `FUN_144892160`). The server plays none.
+pub(super) const ITEM_SOUND: u64 = 0x1_4489_43c0;
+pub(super) const ITEM_SOUND_STARTS: u64 = 0x1_4489_25f0;
+pub(super) const ITEM_SOUND_SWITCHES: u64 = 0x1_4489_2160;
+/// The ctx's entry `0x12c8` (`FUN_1448a7940`): shows the aim mark. The ctx's entry `0x6a0`
+/// (`FUN_144891f20`): (ctx, number, on); sets a flag of the game's data manager for the local
+/// player (its entry `0x178`; that it is for the screen is Inferred). The ctx's entry `0xaa8`
+/// (`0x14488c620`): (ctx, on); tells the client facet of the `StatusEffectsComponent` alone
+/// (`FUN_144023d50`), which predicts. The server does nothing for them.
+pub(super) const AIM_MARK_SHOWN: u64 = 0x1_448a_7940;
+pub(super) const LOCAL_PLAYER_FLAG: u64 = 0x1_4489_1f20;
+pub(super) const EFFECT_PREDICTION: u64 = 0x1_4488_c620;
+
+/// The ctx's entries that end in the client's own screen: the word to the
+/// `IJavelinCameraManager` (`0xab0`, `0x6f8`: `FUN_141026110`), two flags of the
+/// `InteractorComponent`'s client facet (`0x690`, `FUN_1448a8d50`; that the component is this one
+/// is Inferred), a flag and a length of the ALC's client facet, whose own frame casts a ray
+/// with them (`0xfd8`, `FUN_14488c220`; `FUN_144870400`), the reload mark and the target at the
+/// aim mark (`0x8e0`, `FUN_1448ab630`: `Hud.LocalPlayer.ReticleReloadState`; `0x12b8`,
+/// `FUN_1448a7a80`: `Hud.LocalPlayer.HasReticleTarget`) and a particle effect (`0x17c0`,
+/// `FUN_1448a99e0`: `SequenceEventParticleEffect`), and the rate at which the client takes in the
+/// server's corrections of its own place (the ALC's slot `0x1b0`: `+0x1c14`, read by
+/// `FUN_144870090`, "ApplyCorrectionSlowDownEnd", alone). Three more: the camera while the player
+/// climbs (`0x700`, `FUN_1448913b0`: `IJavelinCameraManager`), the interaction the
+/// input record names, told to the `InteractorComponent`'s client facet (`0x1258`:
+/// `FUN_144911820`) and the action maps of the client's own keys (`0x938`, `FUN_14489b1c0`:
+/// (ctx, name, on) for the local player; that they are action maps is Inferred). The server does
+/// nothing for them.
+pub(super) const CLIENT_SCREEN: [u64; 11] = [
+    0x1_4489_13b0,
+    0x1_4489_2550,
+    0x1_4489_b1c0,
+    0x1_4484_9970,
+    0x1_4488_c640,
+    0x1_4489_1360,
+    0x1_448a_8d50,
+    0x1_4488_c220,
+    0x1_448a_b630,
+    0x1_448a_7a80,
+    0x1_448a_99e0,
+];
+/// The ctx's entry `0x310` (`0x14488bfc0`): (ctx, name); makes an event of the game's analytics
+/// in the object at the ctx's `+0x180` (`FUN_143315710`, `FireAnalyticsManager`) and gives the
+/// object, whose entry `0x18` (`0x143327aa0`) sends it. The server's object sends nothing.
+pub(super) const ANALYTICS_EVENT: u64 = 0x1_4488_bfc0;
+const CTX_ANALYTICS: i64 = 0x180;
+pub(super) const ANALYTICS_SENDS: (i64, u64) = (0x18, 0x1_4332_7aa0);
+/// The ctx's entry `0x16a8` (`FUN_1448ab4b0`): (ctx); takes out the tool for the thing the
+/// player gathers: `FUN_1448fe3b0` calls the paperdoll interface's entry `0x318`
+/// ([`super::hands::tool_out`]) with the gathering type.
+pub(super) const TOOL_OUT: u64 = 0x1_448a_b4b0;
+/// The cache field of the `FishingComponent`: its client facet plays the steps the ctx's entry
+/// `0x16e8` (`FUN_1448a66b0`) names (`Fishing: Action - CastStartAction`), and tells the server
+/// itself. The server has no client facet, so the steps end there.
+const CACHE_FISHING: i64 = 0x78;
+/// The ctx's entry `0xf08` (`FUN_1448a6d60`): (ctx, open); the player's loadout window is open or
+/// not (`PlayerComponent` `+0x27c`), and the local player tells the server.
+pub(super) const SHOW_LOADOUT: u64 = 0x1_448a_6d60;
+/// The ctx's entry `0x16d8` (`FUN_144895450`): (ctx, step); the steps of the client's action
+/// `HandleMusicalPerformance` (`FUN_142b15f60`). Steps 1 and 3 do nothing.
+pub(super) const MUSIC: u64 = 0x1_4489_5450;
+const MUSIC_EVENT: u32 = 0;
+const MUSIC_INSTRUMENT_OUT: u32 = 2;
+const MUSIC_INSTRUMENT_AWAY: u32 = 4;
+/// The ctx's entry `0x16d0` (`FUN_1448acfa0`): (ctx); the tool in the hands goes away
+/// ([`super::hands::tool_away`]).
+pub(super) const TOOL_AWAY: u64 = 0x1_448a_cfa0;
+/// The ctx's entry `0x16b0` (`FUN_144892850`): (ctx); a gathering that stops puts its tool away.
+/// `FUN_1448fe440` keeps the tool while the player holds a status effect of the category
+/// `AzothStaff`: it asks the entity's bus `FUN_14265fdd0` with the entry `0x20`, as the ctx's
+/// entry `0x1348` asks the `StatusEffectsComponent` (Inferred: the bus is that component's; the
+/// effect rules' own category test `FUN_1467a1400` asks it the same way).
+pub(super) const GATHERING_TOOL_AWAY: u64 = 0x1_4489_2850;
+const KEEPS_TOOL_CATEGORY: &str = "AzothStaff";
+/// The ctx's entry `0xf20` (`FUN_14488c9c0`): (ctx, cost id, 1); pays the mana of the cost row
+/// (`FUN_1468029a0`, table `ManaCosts_Player`) at once (`FUN_1468a2610`). The third argument is
+/// not read.
+pub(super) const PAY_MANA: u64 = 0x1_4488_c9c0;
+/// The ctx's entry `0x12b0` (`FUN_144893f60`): (ctx, name out); the name of the open crafting
+/// station's animation tag ([`components::PlayerState::crafting_tag`]), its CRC alone; gives the
+/// name's address.
+pub(super) const CRAFTING_TAG: u64 = 0x1_4489_3f60;
+/// The ctx's entry `0x16c8` (`FUN_144893ac0`): (ctx, name out); the name of the animation tag
+/// of the gathering ([`components::PlayerState::gathering_tag`]). `FUN_1448fee10` picks it from
+/// the `GatheringComponent`: the row's `GatheringFragment` (`+0xd8`) when one player is enough
+/// or as many gather (`+0xe0`) as it needs (`+0xe4`), else its `IdleFragment` (`+0xdc`).
+pub(super) const GATHERING_TAG: u64 = 0x1_4489_3ac0;
+/// The ctx's entry `0x12a0` (`FUN_144891130`): (ctx); closes the crafting station that is open
+/// (the byte `+0x2ed` of the `CraftingComponent`, which `FUN_142e6b210` clears).
+pub(super) const LEAVE_CRAFTING: u64 = 0x1_4489_1130;
+const NAME_TABLE: i64 = 0x1_47ef_9d90;
+const NAME_TEXT_AT: i64 = 0xc;
+const NAME_TEXT_BYTES: u32 = 0xb;
+/// `FUN_1414259e0`: (out); a new entity id. The script makes one for each particle effect it
+/// starts; the server makes no such entity, so it gives the id of none.
+pub(super) const NEW_ENTITY_ID: u64 = 0x1_4142_59e0;
+
+/// The cache field of the `HomingComponent`, whose client facet the ctx's entry `0xb30`
+/// (`FUN_1448957c0`) tells to forget its target. The server has no client facet, and its homing
+/// looks for a target at each start ([`StepAction::Homing`]).
+const CACHE_HOMING: i64 = 0x120;
+
+/// The ctx's entry `0x8c8` (`FUN_144890f60`): (ctx, slot, count); takes the count from the item
+/// in the paperdoll slot (the paperdoll's entry `0x260`, `FUN_1467acae0`).
+pub(super) const TAKE_ITEM: u64 = 0x1_4489_0f60;
+/// The ctx's entry `0x8d8` (`FUN_1448a7660`): (ctx, count, full); the ammo loaded in the active
+/// weapon is the count, or with the last argument the weapon state's byte `+0x30` (the
+/// paperdoll interface's entry `0x340`: the most it holds, Inferred from the script, which asks
+/// for it when the loaded ammo is 0). It is never more than the ammo the player carries
+/// (`FUN_146929ec0`).
+pub(super) const LOAD_AMMO: u64 = 0x1_448a_7660;
+const LOAD_FULL: usize = 2;
+/// The ctx's entry `0xf18` (`0x144891760`): (ctx, on); stops the mana's return, or lets it go on:
+/// one more or one less in the `ManaComponent`'s count of stops (`+0x1cc`, its entry `0x128`
+/// `0x14692bf50`; the return `FUN_14676cbb0` runs while the count is under 1).
+pub(super) const MANA_STOPS: u64 = 0x1_4489_1760;
+/// The ctx's entry `0xf98` (`0x144890ba0`): (ctx, ability); the hit count of the ability, if its
+/// row counts hits, starts again from none (the `AbilityComponent`'s entry `0x128`,
+/// `0x1467a3fe0`, and `FUN_146979360`).
+pub(super) const HITS_FORGOTTEN: u64 = 0x1_4489_0ba0;
+
+/// The ctx's entry `0xa78` (`0x144891720`): (ctx, on); bars the player's interactions, or lets
+/// them go on: the `InteractorComponent`'s entry `0x108` (`FUN_144917c90`) sets
+/// [`INTERACTOR_FREE`] to the opposite.
+pub(super) const INTERACTION_BARRED: u64 = 0x1_4489_1720;
+/// The ctx's entry `0x1268` (`FUN_144890d10`): (ctx); the local player ends its interaction: the
+/// entry `0x28` (`FUN_14490ff60`) of the `InteractorComponent`'s interface at `+0x98` (table
+/// `0x148399098`) clears it, or does nothing with none.
+pub(super) const LEAVE_INTERACTION: u64 = 0x1_4489_0d10;
+/// The ctx's entry `0xb08` (`0x1448919f0`): (ctx, on); stops the stamina's return, or lets it go
+/// on: one more or one less in the `StaminaComponent`'s count of stops (its entry `0x118`,
+/// `0x14692bf70`), the same count as the step `DisableStaminaRegen`'s.
+pub(super) const STAMINA_STOPS: u64 = 0x1_4489_19f0;
+/// The `StaminaComponent`'s entry `0x120`: (component, on); the stamina comes back at the rate of
+/// a block, or at its own: one more or one less in its count (`+0x374`), which the return
+/// `FUN_14676ccf0` reads. The ctx's entry `0xb18` (`0x1448a9000`) calls it.
+pub(super) const BLOCK_REGEN_RATE: (i64, u64) = (0x120, 0x1_4692_def0);
+/// The ctx's entry `0xb10` (`FUN_1448a8ca0`): (ctx, seconds); the seconds until the stamina comes
+/// back (component `+0xbc`, which a spend sets to the delay of the vitals row,
+/// `FUN_14694b160`). The client keeps its own value while it runs old records again; the server
+/// does not.
+pub(super) const STAMINA_DELAY: u64 = 0x1_448a_8ca0;
+/// The ctx's entry `0xf80` (`FUN_14488ba20`): (ctx, on, slot alias); tells the
+/// `DamageReceiverComponent` (cache `+0x160`, its entry `0x108`) that the item of the alias
+/// guards. The block's start and end call it (`FUN_1423e9dd0`: with the off hand's alias for a
+/// shield).
+pub(super) const GUARD: u64 = 0x1_4488_ba20;
+/// The ctx's entry `0xef8` (`0x1448a2c10`): (ctx); the grit is full again (`GritComponent` `+0xd8`
+/// takes `+0xdc`, and `+0xe0` 0).
+pub(super) const GRIT_FULL: u64 = 0x1_448a_2c10;
+/// The ctx's entry `0xae8` (`FUN_1448a68b0`): (ctx, on, degrees by xmm2); a flag and the cosine of
+/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`. What reads
+/// them is Unknown.
+pub(super) const CONTROLLER_ARC: u64 = 0x1_448a_68b0;
+const ARC_DEGREES: usize = 2;
+const GUARD_ALIAS: usize = 2;
+const DELAY_SECONDS: usize = 1;
+
+/// The ALC interface's entry `0x68` (`FUN_144841d80`): a byte of the ALC's client facet
+/// (`+0x408`), which the ctx's entry `0x848` asks. While it is set the script plays no effect of
+/// a dodge and the ctx's entry `0xb10` keeps the stamina's delay, so it says that the client runs
+/// old records again (Inferred). The server runs each record once.
+pub(super) const RUNS_AGAIN: u64 = 0x1_4484_1d80;
+/// The ctx's entry `0x12c0` (`FUN_1448a8310`): shows the loaded ammo at the aim mark.
+pub(super) const AIM_MARK_AMMO: u64 = 0x1_448a_8310;
+
+/// The ctx's entry `0xb28` (`FUN_1448a0970`): (ctx, cost, share, tag, multiplier, seconds); takes
+/// the stamina of the cost row, by its name, times the multiplier, and times the seconds when
+/// the share flag is set. The server knows the row, the abilities that change it and the equip
+/// load.
+pub(super) const PAY_STAMINA: u64 = 0x1_448a_0970;
+/// The ALC interface's entry `0x310` (`FUN_144849dd0`): (interface, kind, add, source); one more
+/// or one less on the collision ignore count of the kind. A count stays in 0..=255; past either
+/// end the client writes a log line and keeps it.
+pub(super) const COUNT_COLLISION_IGNORE: u64 = 0x1_4484_9dd0;
+/// Where the interface has the first of the counts, one byte each.
+const COLLISION_IGNORES_AT: i64 = 0xa8d;
+
+/// The CRC in a name object.
+const NAME_CRC_AT: i64 = 0x8;
+
+/// The ctx's `InteractorComponent`, and its byte that says the player may interact.
+const CTX_INTERACTOR: i64 = 0xd0;
+pub(super) const INTERACTOR_FREE: i64 = 0xb0;
+
+/// The argument after the object a function is called on.
+const ASKED: usize = 1;
+
+/// Fills the ctx at `ctx` and the components `component` finds by their cache field.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when an object cannot be written.
+pub(super) fn make(
+    host: &mut PlayerHost,
+    ctx: Address,
+    component: impl Fn(i64) -> Result<Address, MachineError>,
+) -> Result<(), MachineError> {
+    for field in CTX_DRAWN {
+        host.fill(ctx.at(field), QWORD, Value::Bits(0))?;
+    }
+    let mount = component(CACHE_MOUNT)?.at(MOUNT_INTERFACE);
+    host.fill(ctx.at(CTX_MOUNT), QWORD, Value::Address(mount))?;
+    host.fill(
+        component(CACHE_HOMING)?.at(FACETED_FACET),
+        QWORD,
+        Value::Bits(0),
+    )?;
+    make_component_alone(host, component(components::CACHE_GATHERING)?)?;
+    make_component_alone(host, component(CACHE_FISHING)?)?;
+    let analytics = host.object();
+    components::make_table(host, analytics, &[ANALYTICS_SENDS])?;
+    host.fill(ctx.at(CTX_ANALYTICS), QWORD, Value::Address(analytics))?;
+    let status_effects = component(CACHE_STATUS_EFFECTS)?;
+    components::make_table(
+        host,
+        status_effects.at(STATUS_EFFECTS_INTERFACE),
+        &[STATUS_EFFECT_STACKS],
+    )?;
+    let predicted = status_effects.at(PREDICTED_EFFECTS);
+    host.fill(predicted, QWORD, Value::Bits(0))?;
+    components::make_table(
+        host,
+        component(CACHE_HOUSING)?.at(HOUSING_INTERFACE),
+        &[HOUSING_IN_PLOT],
+    )
+}
+
+/// The answer to a call of this module; `None` for any other call.
+pub(super) fn answer(
+    machine: &mut Machine<'_, PlayerHost>,
+    target: Target,
+    arguments: &Arguments,
+) -> Option<Result<Returned, MachineError>> {
+    let Target::Code(Code::Function(function)) = target else {
+        return None;
+    };
+    Some(match function {
+        RUMBLE
+        | CAMERA_STATE
+        | ITEM_ANIMATION_STARTS
+        | ITEM_ANIMATION_STOPS
+        | ITEM_ANIMATION_PLAYS
+        | ITEM_SOUND
+        | ITEM_SOUND_STARTS
+        | ITEM_SOUND_SWITCHES
+        | AIM_MARK_SHOWN
+        | AIM_MARK_AMMO
+        | LOCAL_PLAYER_FLAG
+        | EFFECT_PREDICTION => Ok(Returned::integer(Value::Bits(0))),
+        _ if CLIENT_SCREEN.contains(&function) => Ok(Returned::integer(Value::Bits(0))),
+        NEW_ENTITY_ID => new_entity_id(machine, arguments),
+        TAKE_ITEM => take_item(machine, arguments),
+        SHOW_LOADOUT => {
+            asked_on(arguments).map(|open| tell(machine, StepAction::ShowLoadout(open)))
+        }
+        MUSIC => music(machine, arguments),
+        ANALYTICS_EVENT => arguments.integers[0]
+            .address()
+            .and_then(|ctx| machine.read(ctx.at(CTX_ANALYTICS), QWORD))
+            .map(Returned::integer),
+        _ if function == ANALYTICS_SENDS.1 => Ok(Returned::integer(Value::Bits(0))),
+        TOOL_OUT => {
+            super::hands::tool_out(machine, arguments).map(|()| tell(machine, StepAction::ToolOut))
+        }
+        TOOL_AWAY => super::hands::tool_away(machine, arguments)
+            .map(|()| tell(machine, StepAction::ToolAway)),
+        LEAVE_INTERACTION => {
+            if machine.host.buses.interaction != Interaction::None {
+                tell(machine, StepAction::LeaveInteraction);
+            }
+            Ok(Returned::integer(Value::Bits(0)))
+        }
+        GATHERING_TOOL_AWAY => {
+            let keeps = lowercase_crc32(KEEPS_TOOL_CATEGORY);
+            if machine.host.holds_effect_of(keeps) {
+                Ok(Returned::integer(Value::Bits(0)))
+            } else {
+                super::hands::tool_away(machine, arguments)
+                    .map(|()| tell(machine, StepAction::ToolAway))
+            }
+        }
+        PAY_MANA => pay_mana(machine, arguments),
+        CRAFTING_TAG => {
+            let tag = machine.host.components.state.crafting_tag;
+            give_name(machine, arguments, tag.map(lowercase_crc32))
+        }
+        GATHERING_TAG => {
+            let tag = machine.host.components.state.gathering_tag;
+            give_name(machine, arguments, tag)
+        }
+        LEAVE_CRAFTING => {
+            if machine.host.components.state.crafting_tag.is_some() {
+                tell(machine, StepAction::LeaveCrafting);
+            }
+            Ok(Returned::integer(Value::Bits(0)))
+        }
+        LOAD_AMMO => load_ammo(machine, arguments),
+        MANA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::ManaRegen(!on))),
+        HITS_FORGOTTEN => named(machine, arguments.integers[ASKED])
+            .map(|ability| tell(machine, StepAction::HitsForgotten(ability))),
+        EMOTE_BARRED => bar_emotes(machine, arguments),
+        SET_STEALTH => set_stealth(machine, arguments),
+        INTERACTION_BARRED => bar_interaction(machine, arguments),
+        STAMINA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::StaminaRegen(!on))),
+        STAMINA_DELAY => arguments.floats[DELAY_SECONDS]
+            .float()
+            .map(|seconds| tell(machine, StepAction::StaminaDelay(seconds))),
+        RUNS_AGAIN => Ok(flag(false)),
+        PAY_STAMINA => pay_stamina(machine, arguments),
+        COUNT_COLLISION_IGNORE => count_collision_ignore(machine, arguments),
+        GUARD => guard(machine, arguments),
+        GRIT_FULL => {
+            let grit = &mut machine.host.components.state.grit;
+            grit.now = grit.most;
+            Ok(tell(machine, StepAction::GritFull))
+        }
+        CONTROLLER_ARC => controller_arc(machine, arguments),
+        _ if function == BLOCK_REGEN_RATE.1 => {
+            asked_on(arguments).map(|on| tell(machine, StepAction::BlockRegenRate(on)))
+        }
+        _ if function == HOUSING_IN_PLOT.1 => Ok(flag(machine.host.buses.in_housing_plot)),
+        _ if function == STATUS_EFFECT_STACKS.1 => status_effect_stacks(machine, arguments),
+        _ => return None,
+    })
+}
+
+/// Whether the argument after the object is on.
+fn asked_on(arguments: &Arguments) -> Result<bool, MachineError> {
+    truth_of(arguments.integers[ASKED])
+}
+
+/// Whether a flag argument is on.
+pub(super) fn truth_of(argument: Value) -> Result<bool, MachineError> {
+    Ok(argument.bits()? & u128::from(u8::MAX) != 0)
+}
+
+/// The CRC in the name object `argument` points to.
+pub(super) fn named(
+    machine: &mut Machine<'_, PlayerHost>,
+    argument: Value,
+) -> Result<u32, MachineError> {
+    low_dword(machine.read(argument.memory()?.at(NAME_CRC_AT), DWORD)?)
+}
+
+/// Runs [`NEW_ENTITY_ID`].
+fn new_entity_id(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let out = arguments.integers[0];
+    machine.write(out.memory()?, QWORD, Value::Bits(NO_ENTITY))?;
+    Ok(Returned::integer(out))
+}
+
+/// Runs [`TAKE_ITEM`].
+fn take_item(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [_, slot, count, _] = arguments.integers;
+    let action = StepAction::TakeItem {
+        slot: low_dword(slot)?,
+        count: low_dword(count)?,
+    };
+    Ok(tell(machine, action))
+}
+
+/// Runs [`LOAD_AMMO`].
+fn load_ammo(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let count = if truth_of(arguments.integers[LOAD_FULL])? {
+        None
+    } else {
+        Some(low_dword(arguments.integers[ASKED])? as u8)
+    };
+    Ok(tell(machine, StepAction::LoadAmmo(count)))
+}
+
+/// Runs [`INTERACTION_BARRED`].
+fn bar_interaction(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let free = u128::from(!asked_on(arguments)?);
+    let ctx = arguments.integers[0].address()?;
+    let interactor = machine.read(ctx.at(CTX_INTERACTOR), QWORD)?.address()?;
+    machine.write(interactor.at(INTERACTOR_FREE), BYTE, Value::Bits(free))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+fn count_collision_ignore(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [interface, kind, add, _] = arguments.integers;
+    let kind = kind.bits()? as u8;
+    let at = interface
+        .memory()?
+        .at(COLLISION_IGNORES_AT + i64::from(kind));
+    let count = machine.read(at, BYTE)?.bits()? as u8;
+    let count = if add.bits()? & u128::from(u8::MAX) != 0 {
+        count.saturating_add(1)
+    } else {
+        count.saturating_sub(1)
+    };
+    machine.write(at, BYTE, Value::Bits(count.into()))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+fn pay_stamina(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [_, cost, share, _] = arguments.integers;
+    let cost = named(machine, cost)?;
+    let stacked = |number: usize| {
+        arguments
+            .stack
+            .get(number)
+            .copied()
+            .ok_or(MachineError::NoArgument(number as u8))?
+            .part(0, DWORD)?
+            .float()
+    };
+    let multiplier = stacked(0)?;
+    let seconds = if share.bits()? & u128::from(u8::MAX) != 0 {
+        Some(stacked(1)?)
+    } else {
+        None
+    };
+    Ok(tell(
+        machine,
+        StepAction::PayStamina {
+            cost,
+            multiplier,
+            seconds,
+        },
+    ))
+}
+
+/// Runs [`GUARD`].
+fn guard(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let alias = arguments.integers[GUARD_ALIAS].bits()? & u128::from(u32::MAX);
+    let guards = asked_on(arguments)?.then_some(alias as u32);
+    Ok(tell(machine, StepAction::Guard(guards)))
+}
+
+/// Runs [`CONTROLLER_ARC`].
+fn controller_arc(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let on = asked_on(arguments)?;
+    let degrees = arguments.floats[ARC_DEGREES].float()?;
+    Ok(tell(machine, StepAction::ControllerArc(on, degrees)))
+}
+
+/// Runs [`STATUS_EFFECT_STACKS`].
+fn status_effect_stacks(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let id = arguments.integers[ASKED].memory()?;
+    let id = machine.read(id, DWORD)?.bits()?;
+    let held = &machine.host.held_status_effects;
+    let stacks = held
+        .iter()
+        .filter(|effect| u128::from(effect.id) == id)
+        .map(|effect| u128::from(effect.stacks))
+        .sum();
+    Ok(Returned::integer(Value::Bits(stacks)))
+}
+
+/// Runs [`EMOTE_BARRED`]: tells the server of the emote it ends.
+fn bar_emotes(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let emotes = arguments.integers[0].memory()?;
+    let on = asked_on(arguments)?;
+    let barred = Value::Bits(u128::from(on));
+    machine.write(emotes.at(EMOTES_BLOCKED), BYTE, barred)?;
+    let plays = emotes.at(EMOTE_PLAYS);
+    if on && machine.read(plays, DWORD)?.bits()? != 0 {
+        machine.write(plays, DWORD, Value::Bits(0))?;
+        tell(machine, StepAction::Emote(None));
+    }
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+/// Runs [`SET_STEALTH`]: tells the server of a change.
+fn set_stealth(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let on = asked_on(arguments)?;
+    let state = &mut machine.host.components.state;
+    if state.stealthed != on {
+        state.stealthed = on;
+        let facet = arguments.integers[0].memory()?.at(FACET);
+        let facet = machine.read(facet, QWORD)?.address()?;
+        let look = Value::Bits(if on { OWN_LOOK } else { 0 });
+        machine.write(facet.at(STEALTH_LOOK), BYTE, look)?;
+        tell(machine, StepAction::Stealth(on));
+    }
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+/// Runs [`PAY_MANA`].
+fn pay_mana(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let id = machine.c_string(arguments.integers[ASKED].memory()?)?;
+    let action = StepAction::PayMana {
+        cost: lowercase_crc32(&String::from_utf8_lossy(&id)),
+        offhand: false,
+    };
+    Ok(tell(machine, action))
+}
+
+/// Runs [`MUSIC`].
+fn music(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let action = match low_dword(arguments.integers[ASKED])? {
+        MUSIC_EVENT => StepAction::MusicEvent,
+        MUSIC_INSTRUMENT_OUT => {
+            super::hands::tool_out(machine, arguments)?;
+            StepAction::InstrumentOut
+        }
+        MUSIC_INSTRUMENT_AWAY => {
+            super::hands::tool_away(machine, arguments)?;
+            StepAction::InstrumentAway
+        }
+        _ => return Ok(Returned::integer(Value::Bits(0))),
+    };
+    Ok(tell(machine, action))
+}
+
+/// Writes the name of `crc` alone where the second argument says, and gives that address.
+fn give_name(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+    crc: Option<u32>,
+) -> Result<Returned, MachineError> {
+    let name = arguments.integers[ASKED].memory()?;
+    let crc = crc.unwrap_or_default();
+    let table = Address {
+        region: Region::Program,
+        offset: NAME_TABLE,
+    };
+    machine.write(name, QWORD, Value::Address(table))?;
+    machine.write(name.at(NAME_CRC_AT), DWORD, Value::Bits(u128::from(crc)))?;
+    machine.fill_bytes(name.at(NAME_TEXT_AT), 0, NAME_TEXT_BYTES)?;
+    Ok(Returned::integer(Value::Address(name)))
+}
+
+/// Tells the server of `action`; the answer of a function that gives nothing.
+pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) -> Returned {
+    components::steps(&mut machine.host).push(StepEvent { step: None, action });
+    Returned::integer(Value::Bits(0))
+}
+
+#[cfg(all(test, feature = "local-data"))]
+mod local_data_tests {
+    use super::super::buses::PlayerBuses;
+    use super::super::components::local_data_tests::{call, holds};
+    use super::super::layers::local_data_tests::player;
+    use super::super::player::{ALC_INTERFACE, HeldStatusEffect, collision_ignores};
+    use super::super::steps::take_steps;
+    use super::*;
+
+    /// A ctx entry with the integer and float arguments it gets.
+    type ScriptCall<'a> = (i64, &'a [(usize, Value)], &'a [(usize, f32)]);
+
+    const CTX_CAN_INTERACT: i64 = 0x1248;
+    const CTX_BAR_INTERACTION: i64 = 0xa78;
+    const CTX_STAMINA_STOPS: i64 = 0xb08;
+    const CTX_STAMINA_DELAY: i64 = 0xb10;
+    const CTX_BLOCK_REGEN_RATE: i64 = 0xb18;
+    const CTX_GUARD: i64 = 0xf80;
+    const CTX_GRIT_FULL: i64 = 0xef8;
+    const OFF_HAND: u32 = 0x37;
+    const ON: Value = Value::Bits(1);
+    const OFF: Value = Value::Bits(0);
+
+    /// A gathering that stops puts the tool away, but not while an azoth staff effect holds it.
+    #[test]
+    fn a_stopped_gathering_puts_the_tool_away() {
+        const CTX_TOOL_OUT: i64 = 0x16a8;
+        const CTX_GATHERING_TOOL_AWAY: i64 = 0x16b0;
+        const EFFECT: u32 = 0x5678;
+        let (mut machine, objects) = player();
+        let mut told = |entry, categories: Vec<u32>| {
+            machine.host.set_status_effects(vec![HeldStatusEffect {
+                id: EFFECT,
+                categories,
+                stacks: 1,
+            }]);
+            call(&mut machine, objects.ctx, entry, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            events.map(|event| event.action).collect::<Vec<_>>()
+        };
+        let staff = lowercase_crc32(KEEPS_TOOL_CATEGORY);
+        assert_eq!(told(CTX_TOOL_OUT, vec![]), [StepAction::ToolOut]);
+        assert_eq!(told(CTX_GATHERING_TOOL_AWAY, vec![staff]), []);
+        assert_eq!(
+            told(CTX_GATHERING_TOOL_AWAY, vec![]),
+            [StepAction::ToolAway]
+        );
+    }
+
+    /// The end of an interaction goes to the server, but not with none.
+    #[test]
+    fn the_script_ends_the_interaction() {
+        const CTX_LEAVE_INTERACTION: i64 = 0x1268;
+        let (mut machine, objects) = player();
+        for (interaction, asked) in [
+            (Interaction::None, vec![]),
+            (Interaction::Entity, vec![StepAction::LeaveInteraction]),
+        ] {
+            let buses = PlayerBuses {
+                interaction,
+                ..PlayerBuses::default()
+            };
+            machine.host.set_buses(buses).unwrap();
+            call(&mut machine, objects.ctx, CTX_LEAVE_INTERACTION, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            assert_eq!(events.map(|event| event.action).collect::<Vec<_>>(), asked);
+        }
+    }
+
+    /// The mana of a cost row goes at once to the server, by the row's id.
+    #[test]
+    fn the_script_pays_the_mana_of_a_cost_row() {
+        const CTX_PAY_MANA: i64 = 0xf20;
+        const COST: &str = "IceMagic_IcePylon";
+        let (mut machine, objects) = player();
+        let id = machine.host.text(COST).unwrap();
+        call(&mut machine, objects.ctx, CTX_PAY_MANA, &[(ASKED, id)], &[]);
+        let events = take_steps(&mut machine.host);
+        let cost = lowercase_crc32(COST);
+        let offhand = false;
+        assert_eq!(events[0].action, StepAction::PayMana { cost, offhand });
+    }
+
+    /// The end of a grapple finds a body that hangs on none.
+    #[test]
+    fn a_grapple_ends_for_a_player_on_none() {
+        const CTX_GRAPPLE_ENDS: i64 = 0x1290;
+        let (mut machine, objects) = player();
+        super::super::motion::reset(&mut machine.host, &objects, 0.0).unwrap();
+        call(&mut machine, objects.ctx, CTX_GRAPPLE_ENDS, &[], &[]);
+        assert!(take_steps(&mut machine.host).is_empty());
+    }
+
+    /// The script reads the animation tags of the crafting station and of the gathering, and
+    /// closes the station only while one is open.
+    #[test]
+    fn the_script_reads_the_work_tags_and_leaves_the_station() {
+        const CTX_LEAVE_CRAFTING: i64 = 0x12a0;
+        const CTX_CRAFTING_TAG: i64 = 0x12b0;
+        const CTX_GATHERING_TAG: i64 = 0x16c8;
+        const STATION: &str = "Smelter";
+        const GATHERS: u32 = 0x1234;
+        const NONE: u32 = 0;
+        let (mut machine, objects) = player();
+        let ctx = objects.ctx;
+        let states = [
+            (None, None, [NONE, NONE], vec![]),
+            (
+                Some(STATION),
+                Some(GATHERS),
+                [lowercase_crc32(STATION), GATHERS],
+                vec![StepAction::LeaveCrafting],
+            ),
+        ];
+        for (crafting_tag, gathering_tag, tags, asked) in states {
+            let state = &mut machine.host.components.state;
+            (state.crafting_tag, state.gathering_tag) = (crafting_tag, gathering_tag);
+            for (slot, crc) in [CTX_CRAFTING_TAG, CTX_GATHERING_TAG].into_iter().zip(tags) {
+                let name = Value::Address(machine.host.object());
+                let given = call(&mut machine, ctx, slot, &[(1, name)], &[]);
+                assert_eq!(given.integer, name);
+                let at = name.memory().unwrap().at(NAME_CRC_AT);
+                let read = machine.read(at, DWORD).unwrap();
+                assert_eq!(read, Value::Bits(u128::from(crc)), "slot {slot:#x}");
+            }
+            call(&mut machine, ctx, CTX_LEAVE_CRAFTING, &[], &[]);
+            let events = take_steps(&mut machine.host).into_iter();
+            assert_eq!(events.map(|event| event.action).collect::<Vec<_>>(), asked);
+        }
+    }
+
+    /// The script bars the interactions, and lets them go on.
+    #[test]
+    fn the_script_bars_the_interactions() {
+        let (mut machine, objects) = player();
+        assert!(holds(&mut machine, &objects, CTX_CAN_INTERACT, &[]));
+        for (barred, free) in [(ON, false), (OFF, true)] {
+            call(
+                &mut machine,
+                objects.ctx,
+                CTX_BAR_INTERACTION,
+                &[(ASKED, barred)],
+                &[],
+            );
+            assert_eq!(
+                holds(&mut machine, &objects, CTX_CAN_INTERACT, &[]),
+                free,
+                "{barred:?}"
+            );
+        }
+    }
+
+    /// What the script does to the stamina, the guard and the grit comes to the server in order.
+    #[test]
+    fn the_script_tells_the_server_of_the_gauges_and_the_guard() {
+        const DELAY_S: f32 = 1.5;
+        let (mut machine, objects) = player();
+        let alias = Value::Bits(u128::from(OFF_HAND));
+        let calls: [ScriptCall<'_>; 7] = [
+            (CTX_STAMINA_STOPS, &[(ASKED, ON)], &[]),
+            (CTX_GUARD, &[(ASKED, ON), (GUARD_ALIAS, alias)], &[]),
+            (CTX_BLOCK_REGEN_RATE, &[(ASKED, ON)], &[]),
+            (CTX_GUARD, &[(ASKED, OFF), (GUARD_ALIAS, alias)], &[]),
+            (CTX_STAMINA_STOPS, &[(ASKED, OFF)], &[]),
+            (CTX_STAMINA_DELAY, &[], &[(DELAY_SECONDS, DELAY_S)]),
+            (CTX_GRIT_FULL, &[], &[]),
+        ];
+        for (entry, integers, floats) in calls {
+            call(&mut machine, objects.ctx, entry, integers, floats);
+        }
+        let told: Vec<StepAction> = take_steps(&mut machine.host)
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(
+            told,
+            [
+                StepAction::StaminaRegen(false),
+                StepAction::Guard(Some(OFF_HAND)),
+                StepAction::BlockRegenRate(true),
+                StepAction::Guard(None),
+                StepAction::StaminaRegen(true),
+                StepAction::StaminaDelay(DELAY_S),
+                StepAction::GritFull,
+            ]
+        );
+    }
+
+    /// A collision ignore counts up and down for its own kind, and never under 0.
+    #[test]
+    fn a_collision_ignore_never_counts_under_zero() {
+        const PLAYER_TO_PLAYER: Value = Value::Bits(1);
+        let (mut machine, objects) = player();
+        let interface = Value::Address(objects.alc.at(ALC_INTERFACE));
+        let mut count = |on: Value| {
+            let counter = Target::Code(Code::Function(COUNT_COLLISION_IGNORE));
+            machine
+                .call(
+                    counter,
+                    &Arguments::integers(&[interface, PLAYER_TO_PLAYER, on]),
+                )
+                .unwrap();
+            let ignores = collision_ignores(&mut machine, &objects).unwrap();
+            assert_eq!(ignores.actor_to_actor, 0);
+            ignores.player_to_player
+        };
+        assert_eq!(
+            [OFF, ON, ON, OFF, OFF, OFF].map(&mut count),
+            [0, 1, 2, 1, 0, 0]
+        );
+    }
+}

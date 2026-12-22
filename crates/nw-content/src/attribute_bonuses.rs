@@ -149,19 +149,15 @@ impl AttributeBonuses {
         self
     }
 
-    /// The free cooldowns that `abilities` (any case) give each use of the cooldown of
-    /// `cooldown` (any case): the sum of their `NumFreeCooldownsPerUse` for it.
-    pub fn free_cooldowns<'a>(
+    /// Each cooldown id that one of `abilities` (any case) gives free uses of, with their count.
+    pub fn free_cooldowns_of<'a>(
         &self,
         abilities: impl IntoIterator<Item = &'a str>,
-        cooldown: &str,
-    ) -> u32 {
+    ) -> impl Iterator<Item = (&str, u32)> {
         abilities
             .into_iter()
             .filter_map(|ability| self.free_cooldowns.get(&ability.to_lowercase()))
-            .filter(|(id, _)| id.eq_ignore_ascii_case(cooldown))
-            .map(|(_, count)| count)
-            .sum()
+            .map(|(id, count)| (id.as_str(), *count))
     }
 
     /// These bonuses with the `OnEquipStatusEffect` of their threshold abilities among
@@ -289,10 +285,17 @@ mod tests {
             (SHOOT_MORE.to_owned(), (STANCE.to_owned(), 2)),
             (DOUBLE_TRAP.to_owned(), (TRAPS.to_owned(), 1)),
         ]);
-        assert_eq!(bonuses.free_cooldowns([STANCE], STANCE), 2);
-        assert_eq!(bonuses.free_cooldowns([STANCE, SHOOT_MORE], STANCE), 4);
-        assert_eq!(bonuses.free_cooldowns([STANCE, DOUBLE_TRAP], TRAPS), 1);
-        assert_eq!(bonuses.free_cooldowns([STANCE, SHOOT_MORE], TRAPS), 0);
+        let free = |abilities: &[&'static str], cooldown: &str| -> u32 {
+            bonuses
+                .free_cooldowns_of(abilities.iter().copied())
+                .filter(|(id, _)| *id == cooldown)
+                .map(|(_, count)| count)
+                .sum()
+        };
+        assert_eq!(free(&[STANCE], STANCE), 2);
+        assert_eq!(free(&[STANCE, SHOOT_MORE], STANCE), 4);
+        assert_eq!(free(&[STANCE, DOUBLE_TRAP], TRAPS), 1);
+        assert_eq!(free(&[STANCE, SHOOT_MORE], TRAPS), 0);
     }
 
     #[test]

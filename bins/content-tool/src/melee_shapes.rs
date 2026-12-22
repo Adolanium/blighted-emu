@@ -41,7 +41,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::rigid::{Quat, Rigid, quat_from_euler_deg, rotate};
 use nw_formats::skeleton::Skeleton;
 /// Seconds as whole milliseconds: the runner's one rule for the times of the lists.
-pub use nw_sim_core::cage_runner::list_ms as ms;
+pub use nw_sim_core::tick::nearest_ms as ms;
 
 /// The player's skeleton.
 pub const PLAYER_SKELETON: &str = "objects/characters/player/male/player_male.chr";
@@ -474,7 +474,7 @@ pub fn root_path_on(
         step_s,
         steps
             .into_iter()
-            .map(|step| (step.time_s, step.offset))
+            .map(|step| (step.time_s, [step.offset[0], step.offset[1]]))
             .collect(),
     ))
 }
@@ -488,25 +488,38 @@ pub fn root_path_on(
 ///
 /// Returns why when the clip file is missing or has no frame time.
 pub fn root_yaws(bodies: &Bodies, body_clip: &AnimClip, length_s: f64) -> Result<Vec<f32>, String> {
-    let (_, steps) = root_steps_on(
+    let (_, steps) = root_steps(bodies, body_clip, length_s)?;
+    Ok(steps.into_iter().map(|step| step.yaw_rad).collect())
+}
+
+/// The seconds between two steps of the root of `body_clip` over a fragment of `length_s`, and
+/// the steps ([`root_path`], [`root_yaws`]), with how the clip lifts the body.
+///
+/// # Errors
+///
+/// Returns why when the clip file is missing or has no frame time.
+pub fn root_steps(
+    bodies: &Bodies,
+    body_clip: &AnimClip,
+    length_s: f64,
+) -> Result<(f64, Vec<RootStep>), String> {
+    root_steps_on(
         &bodies.player,
         bodies.root_clip(&body_clip.name)?,
         body_clip,
         length_s,
-    )?;
-    Ok(steps.into_iter().map(|step| step.yaw_rad).collect())
+    )
 }
 
-/// One step of a clip's root ([`root_steps_on`]).
-struct RootStep {
+/// One step of a clip's root ([`root_steps`]).
+pub struct RootStep {
     /// The fragment time, s.
     time_s: f64,
-    /// The ground-plane offset from the root's place at the fragment's start, m (x right, y
-    /// forward).
-    offset: [f32; 2],
+    /// The offset from the root's place at the fragment's start, m (x right, y forward, z up).
+    pub offset: [f32; 3],
     /// The yaw turned from the root's facing at the fragment's start, rad, counter-clockwise
     /// seen from above; steps go on without a jump at a half turn.
-    yaw_rad: f32,
+    pub yaw_rad: f32,
 }
 
 /// The steps of the root of `body_clip`, whose clip file is `body`, on `skeleton`, over a
@@ -534,10 +547,7 @@ fn root_steps_on(
             .first()
             .copied()
             .unwrap_or_default();
-        (
-            [root.translation[0], root.translation[1]],
-            yaw_of(root.rotation),
-        )
+        (root.translation, yaw_of(root.rotation))
     };
     let duration_s = f64::from(body.duration_s());
     // The root's move and yaw over one whole turn of a looping clip.
@@ -547,20 +557,20 @@ fn root_steps_on(
             root_of_frame(body.frame_at(body.duration_s())),
         );
         (
-            [last.0[0] - first.0[0], last.0[1] - first.0[1]],
+            std::array::from_fn(|axis| last.0[axis] - first.0[axis]),
             half_turn_wrapped(last.1 - first.1),
         )
     });
     let root_at = |time_s: f64| {
         let (at, yaw) = root_of_frame(frame_of(body_clip, body, time_s));
-        lap.map_or((at, yaw), |(moved, turned)| {
+        lap.map_or((at, yaw), |(moved, turned): ([f32; 3], f32)| {
             let clip_s =
                 body_clip.anim_start_s + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
             // A few turns of a clip of a second or two.
             #[allow(clippy::cast_possible_truncation)]
             let laps = (clip_s / duration_s).floor() as f32;
             (
-                [at[0] + moved[0] * laps, at[1] + moved[1] * laps],
+                std::array::from_fn(|axis| at[axis] + moved[axis] * laps),
                 yaw + turned * laps,
             )
         })
@@ -575,7 +585,7 @@ fn root_steps_on(
         });
         steps.push(RootStep {
             time_s,
-            offset: [at[0] - start[0], at[1] - start[1]],
+            offset: std::array::from_fn(|axis| at[axis] - start[axis]),
             yaw_rad,
         });
         if time_s >= length_s {
@@ -781,6 +791,7 @@ pub(crate) mod test_support {
             ],
         };
         let mut clip = Caf {
+            asset_flags: 0,
             ticks_per_frame: 1,
             seconds_per_tick: 1.0 / 30.0,
             start_frame: 0,
@@ -1128,7 +1139,10 @@ mod tests {
     fn the_clip_folders_follow_the_animation_list_and_its_includes_in_order() {
         const MALE: &str = "objects/characters/player/male/player_male.chrparams";
         const SHARED: &str = "objects/characters/player/player_shared.chrparams";
-        let list = |sources: Vec<AnimationSource>| AnimationList { sources };
+        let list = |sources: Vec<AnimationSource>| AnimationList {
+            sources,
+            pose_tokens: Vec::new(),
+        };
         let lists = HashMap::from([
             (
                 MALE.to_owned(),
@@ -1169,5 +1183,34 @@ mod tests {
             [PROP_CLIP_FOLDER],
             "a list the paks do not hold names no folder"
         );
+    }
+
+    /// The axe's walk stop, cut (`player_axe.adb`, build 25810808): its body clip plays once on
+    /// the first layer and its pose loops on the second, and retail ends it as a stop with no
+    /// loop ([`ends_in_loop`]); a loop on the first layer still loops whatever the later
+    /// layers play.
+    #[test]
+    fn only_a_loop_on_the_first_animation_layer_makes_a_fragment_loop() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Nav_Stop><Fragment BlendOutDuration="0.2" Tags="1H_Melee+Axe+Stand+Run">
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="cmbt_walk_stop_1h_f"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="raxe_pose_add" flags="Loop"/></AnimLayer>
+ </Fragment></Nav_Stop>
+ <Speed_Loop><Fragment Tags="MagicStaff+Fire">
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_loop" flags="Loop"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_end"/></AnimLayer>
+ </Fragment></Speed_Loop>
+</FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let stop = adb
+            .best("Nav_Stop", &["1H_Melee", "Axe", "Stand", "Run"])
+            .expect("stop");
+        assert!(!ends_in_loop(stop), "a looping pose on a later layer");
+        let looped = adb
+            .best("Speed_Loop", &["MagicStaff", "Fire"])
+            .expect("loop");
+        assert!(ends_in_loop(looped), "a loop on the first layer");
     }
 }

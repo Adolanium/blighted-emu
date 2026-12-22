@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the script of a player does to the world: its melee hits, shots, casts and item uses
+//! ([`StepAction`]), landed in their order at the place the body had in their input record.
+//!
+//! **Observed** (build 25810808, C text of the `CAGEDamage` step): the client hits once each
+//! update while the window is open, a target takes one hit per damage key and run of the
+//! sequence, and a new pulse frees the targets again. So each event sweeps its shapes from the
+//! time of the event before to its own.
+//!
+//! A hit whose row no table has a shape path for sweeps the step's own shape at the body, not at
+//! the joint it names: the path of that joint is **Unknown** to the server, and each such hit is
+//! in the log.
+
+use std::sync::Arc;
+
+use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
+use nw_common::logging::PLAY_TARGET;
+use nw_content::combat::CombatData;
+use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind};
+use nw_content::player_slayer::PlayerSlayer;
+use nw_content::script_hits::PlayedSequence;
+use nw_formats::mannequin::CastKind;
+use nw_formats::rigid::{Rigid, quat_from_euler_deg};
+use nw_sim_core::slayer_script::layers::Layer;
+use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAction, StepEvent};
+use nw_sim_core::tick::nearest_ms;
+
+use crate::combat::{AttackOutcome, AttackRefusal};
+
+use super::abilities::fresh_aim;
+use super::attack::{Aim, Pace, PlayerSwing, Vitals};
+use super::hit_shape::{MetVolume, PLAYER_CAPSULE, SweptShape, bodies_overlap, body_frame};
+use super::{Player, Position, SimWorld};
+
+/// The hits a player's script keeps to know which targets each met: more than the hits of the
+/// sequences that play at one time.
+const KEPT_HITS: usize = 32;
+/// Half, from a size to its extent on each side.
+const HALF: f32 = 0.5;
+
+/// What the script of a player asked of the world in one input record.
+#[derive(Debug, Clone)]
+pub(super) struct ScriptBatch {
+    /// The player.
+    pub(super) entity: Entity,
+    /// Where its body stood after the record.
+    pub(super) at: Position,
+    /// The way its body faced, rad.
+    pub(super) yaw: f32,
+    /// The record's frame time, s.
+    pub(super) frame_s: f32,
+    /// What its layers played, the sequences of the record first, then those it ended.
+    pub(super) layers: Vec<Layer>,
+    /// The events, in order.
+    pub(super) events: Vec<StepEvent>,
+}
+
+/// The layers a record's events can come from: those it left (`after`), then those it ended or
+/// went on from (`before`), each moved on by the record's frame.
+pub(super) fn event_layers(before: &[Layer], after: &[Layer], frame_s: f32) -> Vec<Layer> {
+    let ended = before
+        .iter()
+        .filter(|old| {
+            !after
+                .iter()
+                .any(|new| new.layer == old.layer && new.run == old.run)
+        })
+        .map(|old| Layer {
+            time_s: old.time_s + frame_s,
+            ..*old
+        });
+    after
+        .iter()
+        .copied()
+        .chain(ended)
+        .filter(|layer| layer.sequence.is_some())
+        .collect()
+}
+
+/// A melee hit of a script: one damage key in one run of a sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptHit {
+    mark: u32,
+    key: u32,
+    /// The time of its sequence it swept to last, ms.
+    swept_ms: u64,
+    /// The targets it met.
+    met: Vec<u64>,
+}
+
+/// The melee hits a player's script made lately, oldest first.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ScriptHitsMade(Vec<ScriptHit>);
+
+impl ScriptHitsMade {
+    /// The hit `key` of the run `mark` at `to_ms` of its sequence, which counts from `from_ms`
+    /// when it is new; `new_pulse` frees its targets. Gives the hit and the span to sweep.
+    fn go_on(
+        &mut self,
+        (mark, key): (u32, u32),
+        new_pulse: bool,
+        [from_ms, to_ms]: [u64; 2],
+    ) -> (&mut ScriptHit, [u64; 2]) {
+        let known = self
+            .0
+            .iter()
+            .position(|hit| (hit.mark, hit.key) == (mark, key));
+        let place = known.unwrap_or_else(|| {
+            if self.0.len() == KEPT_HITS {
+                self.0.remove(0);
+            }
+            self.0.push(ScriptHit {
+                mark,
+                key,
+                swept_ms: from_ms,
+                met: Vec::new(),
+            });
+            self.0.len() - 1
+        });
+        let hit = &mut self.0[place];
+        if new_pulse {
+            hit.met.clear();
+        }
+        // A loop's time starts over.
+        let span = [hit.swept_ms.min(to_ms), to_ms];
+        hit.swept_ms = to_ms;
+        (hit, span)
+    }
+}
+
+/// The shape of the hit `step` itself; `None` for the weapon's own shape, which the step does
+/// not size.
+fn own_shape(step: &DamageStep) -> Option<ShapeKind> {
+    match step.shape {
+        HitShape::Weapon => None,
+        HitShape::Sphere => Some(ShapeKind::Sphere {
+            radius_m: step.radius_m,
+        }),
+        HitShape::Capsule | HitShape::OtherCapsule => Some(ShapeKind::Capsule {
+            radius_m: step.radius_m,
+            half_height_m: step.half_height_m,
+        }),
+        HitShape::Box => Some(ShapeKind::Box {
+            half_extents_m: step.box_m.map(|size| size * HALF),
+        }),
+    }
+}
+
+/// The shapes of a hit from the start of its span to its end, in the space of the body.
+fn swept_in_body(shapes: &[MeleeShape], [from_ms, to_ms]: [u64; 2]) -> Vec<SweptShape> {
+    shapes
+        .iter()
+        .filter_map(|shape| {
+            let [opens, closes] = shape.window_ms;
+            Some(SweptShape {
+                shape: shape.shape,
+                from: shape.pose_at(from_ms.clamp(opens, closes))?,
+                to: shape.pose_at(to_ms.clamp(opens, closes))?,
+            })
+        })
+        .collect()
+}
+
+/// The sequence of `layer` as the hit tables name it.
+fn played<'a>(slayer: &'a PlayerSlayer, layer: &Layer) -> Option<PlayedSequence<'a>> {
+    let sequence = layer.sequence?;
+    Some(PlayedSequence {
+        fragment: slayer.fragment_name(sequence)?,
+        tags: slayer.sequence_tags(sequence),
+    })
+}
+
+/// The time of `layer` in its sequence, ms.
+fn layer_ms(layer: &Layer) -> u64 {
+    nearest_ms(f64::from(layer.time_s))
+}
+
+impl SimWorld {
+    /// Lands what the scripts of the players asked of the world since the last call, at `now_ms`.
+    pub(super) fn script_batches_due(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let mut results = Vec::new();
+        for batch in std::mem::take(&mut self.script_batches) {
+            results.extend(self.land_script_batch(&batch, now_ms));
+        }
+        results
+    }
+
+    fn land_script_batch(
+        &mut self,
+        batch: &ScriptBatch,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let entity = batch.entity;
+        let Some((connection, number)) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| (player.connection.clone(), player.number))
+        else {
+            return Vec::new();
+        };
+        let data = Arc::clone(&self.combat.data);
+        let Some(slayer) = data.player_sequences().slayer_shared() else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for event in &batch.events {
+            // The dead hit nothing.
+            if self
+                .world
+                .get::<Vitals>(entity)
+                .is_none_or(|vitals| vitals.health.is_dead())
+            {
+                break;
+            }
+            match &event.action {
+                StepAction::Hit {
+                    damage,
+                    mark,
+                    new_pulse,
+                } => results.extend(self.script_hit(
+                    (batch, &connection),
+                    (&data, &slayer),
+                    (damage, *mark, *new_pulse),
+                    now_ms,
+                )),
+                StepAction::Shoot(shot) => results.extend(self.script_shot(
+                    (batch, &connection),
+                    (&data, &slayer),
+                    shot,
+                    now_ms,
+                )),
+                StepAction::Cast {
+                    spell,
+                    takes_durability,
+                } => {
+                    let Some(row) = data.script_spell(*spell) else {
+                        tracing::warn!(player = number, spell, step = ?event.step, "script spell unknown");
+                        continue;
+                    };
+                    // A step that casts a spell with a channel time pays over it
+                    // ([`StepAction::CastGoesOn`]); a cast without a step pays at once.
+                    if event.step.is_none() || data.script_channel_s(*spell).is_none() {
+                        self.pay_spell(entity, row.mana_cost.unwrap_or_default());
+                    }
+                    if *takes_durability {
+                        self.wear_weapon(number);
+                    }
+                    let action = batch
+                        .layers
+                        .iter()
+                        .find_map(|layer| played(&slayer, layer))
+                        .map_or("", |sequence| sequence.fragment);
+                    results.extend(self.cast_ability_spell(
+                        entity,
+                        action,
+                        row,
+                        CastKind::Plain,
+                        now_ms,
+                    ));
+                }
+                StepAction::CastGoesOn(spell, seconds) => {
+                    if let Some(channel_s) = data.script_channel_s(*spell) {
+                        let cost = data
+                            .script_spell(*spell)
+                            .and_then(|row| row.mana_cost)
+                            .unwrap_or_default();
+                        self.pay_spell(entity, cost / channel_s * seconds);
+                    }
+                }
+                StepAction::WeaponUsed(_) => self.wear_weapon(number),
+                StepAction::GritFull => {
+                    if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+                        vitals.grit.fill();
+                    }
+                }
+                StepAction::SummonMount => self.summon(entity, now_ms),
+                StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
+                StepAction::UseItem => {
+                    let quick_slot = self
+                        .world
+                        .get::<Player>(entity)
+                        .and_then(|player| player.script.quick_slot);
+                    match quick_slot {
+                        Some(quick_slot) => self.drink(number, quick_slot, now_ms, self.server_ms),
+                        None => tracing::warn!(player = number, "script item use without a slot"),
+                    }
+                }
+                StepAction::AddCharge(points) => {
+                    if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                        player.abilities.charge.add(*points);
+                    }
+                }
+                // The gather moves the tool ([`super::gathering`]), and the client tells of its
+                // loadout window itself.
+                StepAction::ToolOut | StepAction::ToolAway | StepAction::ShowLoadout(_) => {}
+                other => {
+                    tracing::warn!(player = number, step = ?event.step, action = ?other, "script event with no effect on the world");
+                }
+            }
+        }
+        results
+    }
+
+    /// Takes `cost` mana of player `entity`.
+    fn pay_spell(&mut self, entity: Entity, cost: f32) {
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.abilities.mana.add(-cost);
+        }
+    }
+
+    /// Lands one melee hit event.
+    fn script_hit(
+        &mut self,
+        (batch, connection): (&ScriptBatch, &ConnectionRef),
+        (data, slayer): (&CombatData, &PlayerSlayer),
+        (damage, mark, new_pulse): (&DamageStep, u32, bool),
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let entity = batch.entity;
+        let Some(row) = data.player_row(damage.row) else {
+            tracing::warn!(attacker = ?connection, row = damage.row, "script hit of an unknown row");
+            return Vec::new();
+        };
+        if damage.allies_only {
+            tracing::warn!(attacker = ?connection, row, "script hit on allies has no effect");
+            return Vec::new();
+        }
+        let frame_ms = nearest_ms(f64::from(batch.frame_s));
+        let id = (damage.row, damage.key);
+        // The run of the event's own mark first, then any layer whose sequence has the hit.
+        let mut layers: Vec<&Layer> = batch.layers.iter().collect();
+        layers.sort_by_key(|layer| layer.run != mark);
+        let to_ms = layers.first().map_or(0, |layer| layer_ms(layer));
+        let found = layers.iter().find_map(|layer| {
+            let at_ms = layer_ms(layer);
+            let span = [at_ms.saturating_sub(frame_ms), at_ms];
+            let shapes = data.script_hits().melee(played(slayer, layer)?, id, span);
+            (!shapes.is_empty()).then_some((shapes, span))
+        });
+        let known = found.is_some();
+        let (shapes, first) =
+            found.unwrap_or_else(|| (Vec::new(), [to_ms.saturating_sub(frame_ms), to_ms]));
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return Vec::new();
+        };
+        let (hit, span) = player
+            .script
+            .hits_made
+            .go_on((mark, damage.key), new_pulse, first);
+        let met = hit.met.clone();
+        let mut swept = swept_in_body(&shapes, span);
+        if !known {
+            tracing::debug!(
+                attacker = ?connection,
+                row,
+                joint = damage.joint,
+                shape = ?damage.shape,
+                layers = ?batch.layers,
+                "script hit without a shape path"
+            );
+            // The joint's own place is not known: the shape goes at the middle of the body.
+            let middle_m = PLAYER_CAPSULE.height_m * HALF;
+            let place = Rigid::translation([0.0, 0.0, middle_m]).then_local(
+                &Rigid::translation(damage.offset_m)
+                    .then_local(&Rigid::rotation(quat_from_euler_deg(damage.rotation_deg))),
+            );
+            swept.extend(own_shape(damage).map(|shape| SweptShape {
+                shape,
+                from: place,
+                to: place,
+            }));
+        }
+        let frame = body_frame(batch.at, batch.yaw);
+        for shape in &mut swept {
+            shape.from = frame.then_local(&shape.from);
+            shape.to = frame.then_local(&shape.to);
+        }
+        let places = self.attack_places(entity);
+        let mut touched: Vec<(u64, Option<MetVolume>)> = Vec::new();
+        for (target, at, body) in &places {
+            if met.contains(target) || touched.iter().any(|(other, _)| other == target) {
+                continue;
+            }
+            let hit_box = self.mobs.hit_box(*target);
+            let Some(shape) = swept.iter().find(|shape| {
+                bodies_overlap(batch.at, PLAYER_CAPSULE, *at, *body)
+                    || hit_box.as_ref().map_or_else(
+                        || shape.touches(*at, *body),
+                        |hit_box| shape.touches_box(hit_box),
+                    )
+            }) else {
+                continue;
+            };
+            let volume = self.met_volume(*target, *at, |volume| shape.gap_to(volume));
+            touched.push((*target, volume));
+        }
+        tracing::debug!(
+            attacker = ?connection,
+            row,
+            mark,
+            ?span,
+            shapes = swept.len(),
+            yaw = batch.yaw,
+            at = ?batch.at,
+            ?touched,
+            targets = places.len(),
+            "script hit"
+        );
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let (hit, _) = player
+                .script
+                .hits_made
+                .go_on((mark, damage.key), false, span);
+            hit.met.extend(touched.iter().map(|(target, _)| *target));
+        }
+        touched
+            .into_iter()
+            .map(|(target, volume)| {
+                self.hit_paced(
+                    connection,
+                    target,
+                    row,
+                    None,
+                    Pace::of(false).on(volume),
+                    now_ms,
+                )
+            })
+            .collect()
+    }
+
+    /// Fires one shot event along the player's aim. The hit scan of a weapon with a spread shot
+    /// lands by its client's own shot request ([`SimWorld::spreadshot`]), which takes its ammo.
+    fn script_shot(
+        &mut self,
+        (batch, connection): (&ScriptBatch, &ConnectionRef),
+        (data, slayer): (&CombatData, &PlayerSlayer),
+        shot: &RangedStep,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let entity = batch.entity;
+        let Some(attack) = batch
+            .layers
+            .iter()
+            .find_map(|layer| data.script_hits().shot(played(slayer, layer)?, shot.row))
+        else {
+            tracing::warn!(
+                attacker = ?connection,
+                name = shot.name,
+                row = shot.row,
+                layers = ?batch.layers,
+                "script shot without a shot in the tables"
+            );
+            return Vec::new();
+        };
+        let spread = self
+            .held_weapon(entity)
+            .is_some_and(|(weapon, _)| weapon.spread_shot);
+        if spread && self.expect_spread_shot(entity, &attack) {
+            return Vec::new();
+        }
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return Vec::new();
+        };
+        if let Some(taken) = shot.takes_ammo.filter(|_| shot.ammo_slot.is_none())
+            && let Some(gear) = player.gear.as_mut()
+        {
+            gear.take_loaded(Some(taken), now_ms);
+        }
+        let aim = Aim {
+            facing: player.view.map(|view| view.yaw),
+            pitch: player.view.map(|view| view.pitch),
+            lock_target: None,
+            point: fresh_aim(player.aim, now_ms),
+            camera: player.camera,
+        };
+        let aim = Aim {
+            lock_target: self
+                .world
+                .get::<Vitals>(entity)
+                .and_then(Vitals::lock_target),
+            ..aim
+        };
+        tracing::info!(
+            target: PLAY_TARGET,
+            attacker = ?connection,
+            action = attack.action,
+            damage_row = attack.damage_row,
+            "script shot"
+        );
+        debug_assert!(!matches!(attack.hit, AttackHit::Melee { .. }));
+        let shot = PlayerSwing {
+            attacker: connection.clone(),
+            aim,
+            attack,
+        };
+        self.land(&shot, now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARK: u32 = 4;
+    const KEY: u32 = 9;
+    const TARGET: u64 = 77;
+
+    /// A hit goes on from where it swept to and keeps its targets; a pulse frees them, and
+    /// another run is another hit.
+    #[test]
+    fn a_hit_goes_on_in_its_run() {
+        let mut made = ScriptHitsMade::default();
+        let (hit, span) = made.go_on((MARK, KEY), false, [100, 133]);
+        assert_eq!(span, [100, 133]);
+        hit.met.push(TARGET);
+        let (hit, span) = made.go_on((MARK, KEY), false, [150, 166]);
+        assert_eq!((span, hit.met.as_slice()), ([133, 166], &[TARGET][..]));
+        assert!(made.go_on((MARK, KEY), true, [166, 200]).0.met.is_empty());
+        assert!(made.go_on((MARK + 1, KEY), false, [0, 33]).0.met.is_empty());
+    }
+
+    /// The hits kept stay bounded.
+    #[test]
+    fn old_hits_are_forgotten() {
+        let mut made = ScriptHitsMade::default();
+        for mark in 0..100 {
+            made.go_on((mark, KEY), false, [0, 33]);
+        }
+        assert_eq!(made.0.len(), KEPT_HITS);
+        assert_eq!(made.0.last().map(|hit| hit.mark), Some(99));
+    }
+
+    /// An event of a sequence that ended in its record still finds the sequence, a frame on;
+    /// one that goes on is there once.
+    #[test]
+    fn the_ended_sequence_comes_after_the_new_one() {
+        const FRAME_S: f32 = 0.5;
+        let layer = |sequence, run| Layer {
+            layer: 0,
+            state: Some(1),
+            sequence: Some(sequence),
+            time_s: 1.0,
+            run,
+        };
+        let (old, new) = (layer(10, 1), layer(11, 2));
+        let moved = Layer {
+            time_s: 1.0 + FRAME_S,
+            ..old
+        };
+        assert_eq!(event_layers(&[old], &[new], FRAME_S), [new, moved]);
+        assert_eq!(event_layers(&[old], &[moved], FRAME_S), [moved]);
+    }
+}

@@ -8,11 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 metrics.workspace = true
 nw-content.workspace = true
 nw-formats.workspace = true
 nw-messages.workspace = true
 nw-world.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -30,3 +32,4 @@ workspace = true
 nw-content = { workspace = true, features = ["test-util"] }
 postcard.workspace = true
 proptest.workspace = true
+serde_json.workspace = true

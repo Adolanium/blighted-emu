@@ -188,9 +188,12 @@ pub enum ToolError {
     /// The recipes of the player's Slayer sequences cannot be read.
     #[error(transparent)]
     SlayerRecipes(#[from] crate::slayer_recipes::SlayerRecipesError),
-    /// The player grid table cannot be written.
+    /// The player script table cannot be read, written or listed.
     #[error(transparent)]
-    PlayerCage(#[from] nw_content::player_cage::PlayerCageError),
+    PlayerScript(#[from] crate::player_script::PlayerScriptError),
+    /// The player script table file cannot be read.
+    #[error(transparent)]
+    PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
     FtueEntities(#[from] FtueEntitiesError),

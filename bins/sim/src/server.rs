@@ -41,6 +41,7 @@ use nw_common::sim_metrics::{
 };
 use nw_common::time::{unix_ms, unix_seconds};
 use nw_content::leaderboards::RotationCalendar;
+use nw_content::status_effects::RowKey;
 use nw_db::{AccountSkins, collect_account_skins};
 use nw_db::{
     CompanyListing, clear_new_account_titles, company_listings, earn_account_titles, stored_players,
@@ -1100,13 +1101,6 @@ impl Loop {
         };
         for call in dispatched.calls {
             match call {
-                LoopCall::InputAttacks(results) => {
-                    let attacks_started = Instant::now();
-                    for result in results {
-                        self.attack_result(result);
-                    }
-                    input_part(InputPart::Attack, attacks_started);
-                }
                 LoopCall::Attacks(results) => {
                     for result in results {
                         self.attack_result(result);
@@ -1481,6 +1475,7 @@ impl Loop {
                 hit.attacker,
                 hit.amount,
                 crate::world::Blow {
+                    row: hit.row.map(|(table, row)| RowKey { table, row }),
                     stamina: block_stamina,
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,
@@ -1488,6 +1483,7 @@ impl Loop {
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),
                     breakout: hit.breakout(),
+                    forced: hit.forced,
                     // A mob's hit from another sim: a mob's hit never rolls a crit.
                     critical: false,
                 },
@@ -2522,9 +2518,7 @@ impl Loop {
 
 /// Work of a client message that needs the server loop ([`client_message`]).
 pub enum LoopCall {
-    /// The attacks of an input message (timed as [`InputPart::Attack`]).
-    InputAttacks(Vec<Result<AttackOutcome, AttackRefusal>>),
-    /// Other attacks (a spread shot, a turret).
+    /// Attacks (a spread shot, a turret).
     Attacks(Vec<Result<AttackOutcome, AttackRefusal>>),
     /// A game master's kick of the player of an entity, answered in the GM chat.
     Kick(u64),
@@ -2571,7 +2565,7 @@ pub fn client_message(
     let is_input = envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
     match envelope.type_index() {
         Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) => {
-            calls.extend(client_input(world, connection, &envelope.body, &now_ms));
+            client_input(world, connection, &envelope.body, &now_ms);
         }
         Some(REQUEST_RESPAWN_TYPE_INDEX) => {
             respawn_request(world, connection, &envelope.body, &now_ms)
@@ -2885,23 +2879,21 @@ pub fn client_message(
     Some(Dispatched { is_input, calls })
 }
 
-/// Reads the player's input message ([`SimWorld::client_input`]) and counts its move; its
-/// attacks go to the loop.
+/// Reads the player's input message ([`SimWorld::client_input`]) and counts its move.
 fn client_input(
     world: &mut SimWorld,
     connection: &ConnectionRef,
     body: &[u8],
     now_ms: &impl Fn() -> u64,
-) -> Option<LoopCall> {
+) {
     let Ok(input) = ClientInputMsg::decode(body) else {
         unread_message();
-        return None;
+        return;
     };
     let outcome = world.client_input(connection, &input, now_ms());
     if let Some((result, next)) = outcome.moved {
         count_move(connection, result, next);
     }
-    Some(LoopCall::InputAttacks(outcome.attacks))
 }
 
 /// The player fires a spread shot (ranged note); its attacks go to the loop.

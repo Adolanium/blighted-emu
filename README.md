@@ -195,15 +195,15 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
 | `levels/ftue_v2/entities.json` | capture | `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
-| `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: the player script runner reads its input names |
+| `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: it holds the input names of the player's script, and its hits, spells, cooldowns and weapon accuracy |
 | `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
 | `combat/player-sequences.json` | capture | No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
 | `combat/spell-slices.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
 | `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
 | `combat/player-slayer.json` | install | `content-tool player-slayer` | The server takes the player's animation numbers from the capture-made table only |
-| `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim does not start: the player script runner needs it |
-| `combat/player-cage.json` | install | `content-tool player-cage` | The sim does not start: the player script runner needs it |
+| `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs; a table of another build is refused) | The player's Slayer script cannot run on the server |
+| `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim runs without it: only its tests read it |
 | `combat/shot-entities.json` | capture | No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
 | `mobs/mob-prefabs.json` | capture | `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |

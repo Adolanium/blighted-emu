@@ -33,6 +33,9 @@ pub mod component {
     pub const VITALS: u64 = 0xeeef_fb82_abaf_e4b1;
     /// The XOR of the player prefab's main entity `RootPlayer` and its child `Stats`.
     pub const STATS_CHILD: u64 = 0x3caa_c368_06e0_2db3;
+    /// The XOR of the player prefab's main entity `RootPlayer` and its child `Inventory`
+    /// (`slices/player.dynamicslice`, build 25810808), which holds the `PaperdollComponent`.
+    pub const INVENTORY_CHILD: u64 = 0x3390_f4d0_0323_708d;
     /// `InteractorComponent` (live-tutorial note, section 7).
     pub const INTERACTOR: u64 = 0x6c57_18db_fe6d_f612;
     /// `GatherableControllerComponent` of the tutorial's ruin chest (live-tutorial note,

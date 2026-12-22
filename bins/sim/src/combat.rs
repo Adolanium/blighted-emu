@@ -8,6 +8,7 @@ use nw_content::combat::CombatData;
 
 use crate::mob_ai::MobAi;
 use crate::mobs::VitalsSpawn;
+use crate::player_scripts::PlayerScripts;
 
 /// Why an attack did not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -155,6 +156,8 @@ pub struct CombatSettings {
     pub spawns: Arc<[VitalsSpawn]>,
     /// The mob AI: the trees and slices of the game's own data.
     pub ai: Arc<MobAi>,
+    /// The script of every player.
+    pub scripts: Arc<PlayerScripts>,
     /// A player this near wakes a mob.
     pub wake_radius_m: f32,
     /// An awake mob without a target and with no player near for this long falls asleep.
@@ -195,16 +198,16 @@ pub mod test_support {
     use std::sync::{Arc, OnceLock};
 
     use nw_content::combat::{
-        AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, LevelRow, MobType,
-        WeaponRow,
+        AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, Impact, ImpactRow,
+        LevelRow, MobType, WeaponRow,
     };
-    use nw_content::fragment_states::FragmentStates;
-    use nw_content::player_abilities::{FragmentShield, PlayerAbilities};
+    use nw_content::gameplay_config::KeyStack;
+    use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
-    use nw_content::player_cage::PlayerCage;
     use nw_content::player_slayer::PlayerSlayer;
 
     use crate::player_content::TUTORIAL_SWORD;
+    use crate::player_scripts::{PlayerScripts, ScriptSource};
 
     /// The vitals id of the test mob type.
     pub const TEST_MOB: &str = "Test_Boar";
@@ -243,31 +246,50 @@ pub mod test_support {
             .expect("player sequence table")
     }
 
-    /// The installed tables of the player script runner, read once for all tests.
+    /// The installed tables of the player's script, read once for all tests.
     struct RunnerTables {
-        cage: Arc<PlayerCage>,
-        states: Arc<FragmentStates>,
         abilities: PlayerAbilities,
         slayer: Arc<PlayerSlayer>,
     }
 
-    /// The runner tables of the repo layout (`player-cage`, `fragment-states`,
-    /// `player-abilities`, `player-slayer`), as the sim reads them at its start.
+    /// The fragment that a layer's `sequence` plays; empty for a layer at rest or a sequence of no
+    /// known fragment.
+    pub fn fragment_of(sequence: Option<u32>) -> String {
+        sequence
+            .and_then(|sequence| runner_tables().slayer.fragment_name(sequence))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The runner tables of the repo layout (`player-abilities`, `player-slayer`), as the sim
+    /// reads them at its start.
     fn runner_tables() -> &'static RunnerTables {
         static TABLES: OnceLock<RunnerTables> = OnceLock::new();
         TABLES.get_or_init(|| {
             let layout = nw_content::layout::repo_layout();
             RunnerTables {
-                cage: Arc::new(PlayerCage::load(&layout).expect("player grid")),
-                states: Arc::new(FragmentStates::load(&layout).expect("fragment states")),
                 abilities: PlayerAbilities::load(&layout).expect("player abilities"),
                 slayer: Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
             }
         })
     }
 
+    /// The players' script of the installed table, shared by all tests of a process: with the
+    /// input names of the retail ability table, no remote config and no component rows.
+    pub fn test_scripts() -> Arc<PlayerScripts> {
+        static SCRIPTS: OnceLock<Arc<PlayerScripts>> = OnceLock::new();
+        Arc::clone(SCRIPTS.get_or_init(|| {
+            Arc::new(PlayerScripts::new(ScriptSource {
+                layout: nw_content::layout::repo_layout(),
+                inputs: runner_tables().abilities.inputs.clone(),
+                stack_config: KeyStack::default(),
+                tables: Arc::default(),
+            }))
+        }))
+    }
+
     /// `data` with the installed runner tables ([`runner_tables`]): its players play the game's
-    /// action lists, as in the sim. Its sequence table keeps its rows.
+    /// script, as in the sim. Its sequence table keeps its rows.
     pub fn with_runner_tables(data: CombatData) -> CombatData {
         let tables = runner_tables();
         let sequences = data
@@ -275,35 +297,7 @@ pub mod test_support {
             .clone()
             .with_slayer(Arc::clone(&tables.slayer));
         data.with_player_abilities(tables.abilities.clone())
-            .with_player_cage(Arc::clone(&tables.cage), Arc::clone(&tables.states))
             .with_player_sequences(sequences)
-    }
-
-    /// The fragments of the dodge rolls.
-    const ROLL_FRAGMENT_PREFIX: &str = "Dodge_Roll";
-    /// The end of a roll's `Invulnerability` clip, ms after the roll starts.
-    pub const ROLL_SHIELD_END_MS: u64 = 500;
-
-    /// `data` whose roll rows (`Dodge_Roll`, `_Fast` and `_Slow`) carry the roll's
-    /// `Invulnerability` clip of the client data, 0 to 0.5 s with the immune text (`player.adb`,
-    /// build 25810808; [`FragmentShield`]): an installed table built by a content tool that kept
-    /// no such clip has none.
-    pub fn with_roll_shields(data: CombatData) -> CombatData {
-        let mut cage = PlayerCage::clone(data.player_cage());
-        for row in cage
-            .lists
-            .iter_mut()
-            .flat_map(|list| list.list.fragments.iter_mut())
-            .filter(|row| row.name.starts_with(ROLL_FRAGMENT_PREFIX))
-        {
-            row.shields = vec![FragmentShield {
-                start_ms: 0,
-                end_ms: Some(ROLL_SHIELD_END_MS),
-                shows_immune: true,
-            }];
-        }
-        let states = Arc::clone(data.fragment_states());
-        data.with_player_cage(Arc::new(cage), states)
     }
 
     /// Rows with the default config ids: one plain mob type, one level, the sword, the player,
@@ -321,6 +315,20 @@ pub mod test_support {
                 .expect("test combat data")
                 .with_player_attacks(test_player_attacks()),
         )
+    }
+
+    /// The impact of a row that pulls `metres`, whatever the hit's outcome.
+    pub fn pulling(metres: f64) -> ImpactRow {
+        let pull = Impact {
+            push_m: [0.0, -metres, 0.0],
+            ..Impact::default()
+        };
+        ImpactRow {
+            index: 0,
+            hit: pull,
+            blocked: pull,
+            crit: pull,
+        }
     }
 
     /// The source of [`test_data`], for tests that add rows. The starter sword that every test
@@ -368,6 +376,7 @@ pub mod test_support {
                 (TUTORIAL_SWORD.to_owned(), rows.weapon_id.clone()),
             ],
             item_classes: vec![(TUTORIAL_SWORD.to_owned(), SWORD.item_class.to_owned())],
+            weapon_tags: vec![(rows.weapon_id.clone(), TEST_SWORD_STANCE.to_owned())],
             ranged_profiles: vec![(
                 TEST_RANGED_WEAPON.to_owned(),
                 crate::mob_ai::test_support::TEST_RANGED_PROFILE.to_owned(),
@@ -397,7 +406,8 @@ pub mod test_support {
             creature_hit_stun: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
-            pull: nw_content::combat::PullRow::default(),
+            forced: false,
+            impact: ImpactRow::default(),
         }
     }
 
@@ -437,7 +447,8 @@ pub mod test_support {
                 creature_hit_stun: 0,
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
-                pull: nw_content::combat::PullRow::default(),
+                forced: false,
+                impact: ImpactRow::default(),
             })
             .collect()
     }
@@ -622,7 +633,12 @@ pub(crate) mod tests {
 
     /// The committed config's combat settings on the test rows.
     pub(crate) fn test_combat() -> CombatSettings {
-        committed().combat_settings(Arc::new(test_data()), Arc::from([]), test_mob_ai())
+        committed().combat_settings(
+            Arc::new(test_data()),
+            Arc::from([]),
+            test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        )
     }
 
     /// The test AI: the test mob type runs the test tree (`mob_ai::test_support`).

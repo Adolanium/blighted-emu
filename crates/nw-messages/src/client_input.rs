@@ -565,6 +565,21 @@ impl Bit8 {
         )
     }
 
+    /// The two kind bytes of a body (steps 4 and 5): the kind and the second kind
+    /// ([`NO_SECOND_KIND`] when the body does not name its kind twice). The client writes them
+    /// from bytes `+0x30` and `+0x31` of its interaction object (`FUN_1435e7850`, build
+    /// 25810808), which the record holds at `+0x140`. `None` for an empty body or one too short.
+    pub fn kinds(&self) -> Option<[u8; 2]> {
+        let Self::Body(body) = self else {
+            return None;
+        };
+        let mut reader = Reader::new(body);
+        reader.raw_id().ok()?;
+        reader.u64().ok()?;
+        reader.u64().ok()?;
+        Some([reader.u8().ok()?, reader.u8().ok()?])
+    }
+
     /// The interaction of a body; `None` for an empty one or a body too short.
     pub fn interaction(&self) -> Option<InteractionRequest> {
         let Self::Body(body) = self else {
@@ -1516,6 +1531,18 @@ impl ClientInputMsg {
         filled
     }
 
+    /// The records as the client sends them, newest first, each after the one before it on the
+    /// wire (the part of the body after the record count): what the client's record reader
+    /// `FUN_142a26d30` reads, one record after another.
+    pub fn records_bytes(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        let mut carried = Carried::default();
+        for record in &self.records {
+            record.write(&mut writer, &mut carried)?;
+        }
+        Ok(writer.finish())
+    }
+
     /// The newest position: that of the first record that has one. The client sends the newest
     /// record first (the counter after the mask falls by one per record in the live capture);
     /// the later records repeat older inputs.
@@ -1578,11 +1605,7 @@ impl BodyCodec for ClientInputMsg {
             count: u64::try_from(self.records.len()).unwrap_or(u64::MAX),
             limit: u64::from(u8::MAX),
         })?;
-        writer.u8(count);
-        let mut carried = Carried::default();
-        for record in &self.records {
-            record.write(&mut writer, &mut carried)?;
-        }
+        writer.u8(count).bytes(&self.records_bytes()?);
         Ok(writer.finish())
     }
 
@@ -3060,6 +3083,12 @@ mod tests {
         assert_eq!(request.kind, GATHER_KIND);
         assert_eq!(request.target_entity, 0x5489_ec38_c63e_125b);
         assert_eq!(request.gatherable, Some(SINGLE_STONE), "SingleStone");
+        assert_eq!(
+            Bit8::Body(RETAIL_START.to_vec()).kinds(),
+            Some([GATHER_KIND, GATHER_KIND]),
+            "a gather names its kind twice"
+        );
+        assert_eq!(Bit8::Empty.kinds(), None);
         let cut = Bit8::Body(RETAIL_START[..40].to_vec())
             .interaction()
             .expect("a request");

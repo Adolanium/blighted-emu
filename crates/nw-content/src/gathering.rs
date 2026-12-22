@@ -69,19 +69,16 @@ pub struct Gatherable {
     pub tradeskill: Option<String>,
     /// It needs its tradeskill's tool (`Restriction` ToolRequired).
     pub tool_required: bool,
-    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action (chopping,
-    /// cutting, dressing, mining, the Azoth staff). Retail put the drawn weapon away for 1,351
-    /// of 1,449 gathers by hand and for none of 827 with a tool (721 ledgers).
-    pub by_hand: bool,
+    /// `GatheringType`: the tool's action that takes it (chopping, cutting, dressing, mining, the
+    /// Azoth staff).
+    pub gathering_type: Option<String>,
     /// `GameEventID`: the game event of a gather of it (`MSQ_CorruptedNodule_1_interact` for a
     /// quest nodule, which a quest's `TaskGameEvent` counts).
     pub game_event: Option<String>,
-    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state
-    /// ([`crate::player_cage::PlayerCage::gather_tag`]).
+    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state.
     pub action: Option<String>,
     /// `GatheringFragment`: the fragment the gatherer plays in place of the gather's own
-    /// (`FUN_14440e3e0` reads the column; the runner's `start_fragment` holds the retail
-    /// starts that show it).
+    /// (`FUN_14440e3e0` reads the column).
     pub fragment: Option<String>,
 }
 
@@ -101,6 +98,16 @@ pub struct Gatherables {
 }
 
 impl Gatherable {
+    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action. Retail put
+    /// the drawn weapon away for 1,351 of 1,449 gathers by hand and for none of 827 with a tool
+    /// (721 ledgers).
+    #[must_use]
+    pub fn by_hand(&self) -> bool {
+        self.gathering_type
+            .as_deref()
+            .is_none_or(|kind| kind == BY_HAND)
+    }
+
     /// It is a corpse to skin (`Tradeskill` Skinning).
     pub fn skinning(&self) -> bool {
         self.tradeskill.as_deref() == Some(SKINNING)
@@ -163,10 +170,7 @@ impl Gatherables {
                 loot_container: row.is_loot_container.unwrap_or_default(),
                 tradeskill: row.tradeskill.clone(),
                 tool_required: row.restriction.as_deref() == Some(TOOL_REQUIRED),
-                by_hand: row
-                    .gathering_type
-                    .as_deref()
-                    .is_none_or(|kind| kind == BY_HAND),
+                gathering_type: row.gathering_type.clone(),
                 game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
                 action: row.gathering_action.clone(),
                 fragment: row
@@ -927,7 +931,7 @@ mod tests {
             loot_container: false,
             tradeskill: tradeskill.map(str::to_owned),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,
@@ -999,7 +1003,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,

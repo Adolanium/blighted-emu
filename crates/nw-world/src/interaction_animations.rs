@@ -5,7 +5,7 @@
 //! slice's interaction (`HousingItemLieOnBed`, `HousingItemSitOnChair`, ...). A request of kind
 //! `PlayInteractionAnimation` (64) names the object; the start fragment of its row of
 //! `javelindata_interactionanimations` (`PlayerMannequinFragmentStartInteraction`) is the one the
-//! player's `InteractionAnimation` plays ([`nw_content::player_cage::INTERACTION_SOURCE`]).
+//! player's `InteractionAnimation` plays.
 //!
 //! Observed (pak slices of build 25810808): the field's name CRC `5d8732b6` is the lowercase
 //! CRC-32 of `InteractionAnimationID` (the datasheet's column name); the inn bed slice

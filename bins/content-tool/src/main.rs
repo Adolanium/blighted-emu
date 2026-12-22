@@ -54,7 +54,7 @@ use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
-use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
+use content_tool::player_script::{PlayerScriptReport, build_player_script, write_listing};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -87,7 +87,7 @@ use nw_content::layout::{
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
     LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_BUILDS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
+    PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
     QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
     SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step,
     StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
@@ -95,6 +95,7 @@ use nw_content::layout::{
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::player_attacks::write_stances;
+use nw_content::player_script::PlayerScript;
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
 use nw_world::WorldFile;
@@ -286,8 +287,8 @@ enum Command {
     /// Builds the player attack table (each weapon stance's basic attacks, dodge and item uses)
     /// from the game paks and the merged content bundle.
     PlayerAttacks,
-    /// Builds the player ability table (each weapon ability list's active abilities: hit,
-    /// markers, cooldowns, mana cost, spells) from the game paks and the merged content bundle.
+    /// Builds the player ability table (the input names, and the hits, spells, cooldowns
+    /// and weapon accuracy of the fragments) from the game paks and the merged content bundle.
     PlayerAbilities,
     /// Reads the recipes of the player's Slayer sequences (bases, clips, tags, names) out of the
     /// game program `Bin64/NewWorld.exe`, with the clip names and entries of the game paks.
@@ -295,9 +296,14 @@ enum Command {
     /// Builds the player's Slayer sequence table (which sequence number the client plays for a
     /// fragment and a tag state) from the game paks and the sequence recipes.
     PlayerSlayer,
-    /// Builds the player grid table (every action list of the player grid with its alias map,
-    /// the grid's aliases and transition rules) from the game paks and the merged content bundle.
-    PlayerCage,
+    /// Reads the player Slayer script's compiled functions out of the game program
+    /// `Bin64/NewWorld.exe`, as programs the server runs.
+    PlayerScript,
+    /// Writes the player script table as JSON lists, every value in full.
+    PlayerScriptListing {
+        /// The JSON file to write.
+        out: PathBuf,
+    },
     /// Makes the layouts of many runs of a generated game mode (the catacombs) and checks their
     /// tile slices against the paks; prints the counts and the first run's map.
     CatacombCheck {
@@ -758,8 +764,10 @@ fn run_step(
         }
         Step::PlayerAbilities => {
             let out = layout.file(PLAYER_ABILITIES);
-            let rows = BundleRows::of(&ContentBundle::load(layout)?.tables);
-            let (table, report) = build_abilities(&read_sources(&source()?, &rows)?);
+            let tables = ContentBundle::load(layout)?.tables;
+            let rows = BundleRows::of(&tables);
+            let (table, report) =
+                build_abilities(&read_sources(&source()?, &rows)?, &rows, &tables);
             table.write(&out)?;
             print_player_abilities(&report, &out);
             vec![FileRef::build(PLAYER_ABILITIES)]
@@ -790,20 +798,12 @@ fn run_step(
             print_player_slayer(&report, &out);
             vec![FileRef::build(PLAYER_SLAYER)]
         }
-        Step::PlayerCage => {
-            let out = layout.file(PLAYER_CAGE);
-            let tables = ContentBundle::load(layout)?.tables;
-            let rows = BundleRows::of(&tables);
-            let source = source()?;
-            let (table, report) = build_cage(
-                &read_sources(&source, &rows)?,
-                &rows,
-                &tables,
-                read_source_tags(&source)?,
-            );
-            table.write(&out)?;
-            print_player_cage(&report, &out);
-            vec![FileRef::build(PLAYER_CAGE)]
+        Step::PlayerScript => {
+            let out = layout.file(PLAYER_SCRIPT);
+            let (table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            table.write(layout.client_build(), &out)?;
+            print_player_script(&report, &out);
+            vec![FileRef::build(PLAYER_SCRIPT)]
         }
         Step::DungeonGates => {
             let tables = ContentBundle::load(layout)?.tables;
@@ -1130,7 +1130,16 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::PlayerAbilities => with_build_levels(Step::PlayerAbilities)?,
         Command::SlayerRecipes => with_build_levels(Step::SlayerRecipes)?,
         Command::PlayerSlayer => with_build_levels(Step::PlayerSlayer)?,
-        Command::PlayerCage => with_build_levels(Step::PlayerCage)?,
+        Command::PlayerScript => with_build_levels(Step::PlayerScript)?,
+        Command::PlayerScriptListing { out } => {
+            let table = PlayerScript::load(&layout)?;
+            write_listing(&table, &out)?;
+            println!(
+                "player-script-listing: {} functions -> {}",
+                table.functions.len(),
+                out.display()
+            );
+        }
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
@@ -1670,26 +1679,29 @@ fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
     );
 }
 
-fn print_player_cage(report: &PlayerCageReport, out: &Path) {
+fn print_player_script(report: &PlayerScriptReport, out: &Path) {
     println!(
-        "player-cage: {} lists, {} actions, {} fragment entries, {} rules, {} gather tags, {} station tags -> {}",
-        report.lists,
-        report.actions,
-        report.fragments,
-        report.rules,
-        report.source_tags.0,
-        report.source_tags.1,
+        "player-script: {} roots, {} functions, {} built-ins, {} animations, {} data bytes -> {}",
+        report.roots,
+        report.functions,
+        report.built_ins,
+        report.animations,
+        report.data_bytes,
         out.display()
     );
-    for (what, why) in &report.skipped {
-        println!("  skipped {what}: {why}");
+    for address in &report.left_out {
+        println!("player-script: left out {address:#x}: it uses a value the reader cannot give");
     }
 }
 
 fn print_player_abilities(report: &PlayerAbilitiesReport, out: &Path) {
     println!(
-        "player-abilities: {} input actions -> {}",
+        "player-abilities: {} input actions, {} hits, {} spells, {} cooldowns, {} accuracy values -> {}",
         report.inputs,
+        report.hits,
+        report.spells,
+        report.cooldowns,
+        report.accuracy,
         out.display()
     );
     for (part, why) in &report.skipped {

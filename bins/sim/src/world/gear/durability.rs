@@ -57,6 +57,11 @@ impl Stack {
         self.item.max_durability > 0 && self.item.durability < self.item.max_durability
     }
 
+    /// Whether it has durability and none is left.
+    const fn is_broken(&self) -> bool {
+        self.max_durability_known() && self.item.durability == 0
+    }
+
     /// Takes `amount` of its durability, down to 0 (a broken item stays usable: the client
     /// switch `javelin.disable-broken-equipment` is 0); whether it changed.
     fn wear(&mut self, amount: u32) -> bool {
@@ -68,6 +73,12 @@ impl Stack {
 }
 
 impl Gear {
+    /// Whether the item worn in `slot_id` is broken: it has durability and none is left.
+    pub(in crate::world) fn worn_broken(&self, slot_id: u32) -> bool {
+        self.worn_stacks()
+            .any(|(worn, stack)| worn == slot_id && stack.is_broken())
+    }
+
     /// Marks a change of an item's own values: the client and the next save get it.
     fn item_changed(&mut self) {
         self.changed = true;

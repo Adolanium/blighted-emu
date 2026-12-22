@@ -94,6 +94,10 @@ impl CharacterBody {
     }
 }
 
+/// How far apart two capsules still touch, m (Inferred: the skin a physics engine keeps between
+/// two bodies at rest against each other).
+const TOUCH_SLACK_M: f32 = 0.02;
+
 /// A ground with `characters` standing on it.
 #[derive(Debug, Clone, Copy)]
 pub struct AmongCharacters<'a, G: ?Sized> {
@@ -107,6 +111,16 @@ pub struct AmongCharacters<'a, G: ?Sized> {
 }
 
 impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
+    /// Whether the player's capsule with its feet at `at` touches a character's capsule: a step
+    /// into one ends where the two meet, so [`TOUCH_SLACK_M`] past that still touches.
+    pub fn touches(&self, at: Position) -> bool {
+        self.characters.iter().any(|body| {
+            body.spans(at.z, at.z + self.player_height_m)
+                && body.middle_distance_m(at.x, at.y)
+                    <= body.radius_m + PLAYER_RADIUS_M + TOUCH_SLACK_M
+        })
+    }
+
     /// The outward unit normal at the first touch of the player's capsule with a character's
     /// capsule on the line from `from` to `to`, a wall test with the capsule's
     /// [`PLAYER_RADIUS_M`] ahead of the step: the step itself
@@ -381,6 +395,23 @@ mod tests {
             characters,
             player_height_m: CapsuleShape::Default.height_m(),
         }
+    }
+
+    /// The capsules touch where a step into the character ends, and no more 5 cm off, or over it.
+    #[test]
+    fn a_player_at_the_end_of_a_step_into_a_character_touches_it() {
+        const OFF_M: f32 = 0.05;
+        const OVER_M: f32 = 2.0;
+        let bodies = [BODY];
+        let among = among_body(&bodies);
+        let touch_x = BODY.x - BODY.radius_m - PLAYER_RADIUS_M;
+        assert!(among.touches(to(touch_x, 0.0)));
+        assert!(!among.touches(to(touch_x - OFF_M, 0.0)));
+        let over = Position {
+            z: OVER_M,
+            ..to(touch_x, 0.0)
+        };
+        assert!(!among.touches(over));
     }
 
     /// A wall test of a step from `from` to `to`, with the capsule's radius ahead of it.

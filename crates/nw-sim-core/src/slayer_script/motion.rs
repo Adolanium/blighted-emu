@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What a player's script asked of its body in one record: the turn, the asked velocity, the
+//! velocity kept from a sequence's start and how much of the clip's root moves and turns it.
+//!
+//! The script's ctx entries (`0x9f0`, `0xa18` turn; `0xa00`, `0xa08` move by the keys; `0xa20`,
+//! `0x930` scale the clip's root; `0x9c0` keep the velocity) end in setters of the ALC's
+//! interface and of its body state, which the client's frame step `FUN_144838490` then joins
+//! (`FUN_14483af10`, `FUN_14484d4c0`, `FUN_142a29f70`). The machine runs the setters. The server
+//! clears their fields before a record ([`reset`]) and reads them after it ([`take_motion`]).
+//!
+//! **Observed** (build 25810808, C text and machine code of the named functions).
+
+use super::MachineError;
+use super::components;
+use super::machine::{Arguments, Machine, Returned};
+use super::player::{ALC_BODY_STATE, ALC_INTERFACE, PlayerHost, PlayerObjects};
+use super::steps::low_dword;
+use super::value::{Address, BYTE, DWORD, QWORD, Value};
+use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
+
+/// The body's rotation, a quaternion: the body state's entry `0x28` gives its address and
+/// `0x48` (`FUN_142a2d9f0`) turns it.
+const BODY_ROTATION: i64 = 0x470;
+/// The asked velocity in the world, m/s: the entry `0x98` writes it and sets
+/// [`BODY_ASKED_ON`]. The body state's per-frame start `0x142a2fbf0` clears both.
+const BODY_ASKED: i64 = 0x4d0;
+const BODY_ASKED_ON: i64 = 0x520;
+/// The added velocity in the world, m/s: the entry `0x70` adds to it, `0x142a2fbf0` clears it.
+const BODY_ADDED: i64 = 0x570;
+/// The added move in the world, m: the entry `0x68` (`0x142a22f50`) adds to it and sets
+/// [`BODY_ASKED_ON`]. The push of a hit adds its part of each record here
+/// (`ReactionMotion::OnUpdate`, `FUN_1448a1e70`, by the ALC's interface entry `0x328`).
+const BODY_ADDED_MOVE: i64 = 0x540;
+
+/// The fields of the ALC, whose interface is at its `+0x98`. The clip scale of the interface's entry `0x5f8` (`0x14484b0f0`): whether it is on, the scale
+/// of each axis of the clip's root (right, forward, up) and the share of its turn. The entry
+/// `0x638` (`0x14484b4d0`) then sets the layer whose clip it is.
+const CLIP_ON: i64 = 0xdd8;
+const CLIP_SCALE: i64 = 0xdb0;
+const CLIP_TURN_SHARE: i64 = 0xdc0;
+const CLIP_LAYER: i64 = 0xdd4;
+/// Whether gravity is off (the entry `0x5b0`, `0x14484a1c0`) and the share of gravity that
+/// moves the body (the entry `0x5a0`, `0x14484a640`), which `FUN_142a29f70` reads.
+const GRAVITY_OFF: i64 = 0xb24;
+const GRAVITY_SHARE: i64 = 0xb1c;
+/// The kept velocity in the world, m/s, and its brake for each world axis, m/s² (the entries
+/// `0x640` to `0x670`).
+const KEPT: i64 = 0x1590;
+const KEPT_BRAKE: i64 = 0x15a0;
+
+/// The interface's entry `0x358` (`FUN_144843190`): keeps the time of the last turn, which the
+/// script does not read.
+const TURN_TIME: u64 = 0x1_4484_3190;
+/// The interface's entry `0x6a0` (`FUN_144839ef0`): the end of a push (`FUN_1448a1da0`) takes the
+/// ctx out of the ALC's list at `+0x16e0`; the start of one (`FUN_1448a17d0`) calls it too, and
+/// it does nothing then. The script does not read the list.
+const PUSH_LIST: u64 = 0x1_4483_9ef0;
+/// The interface's entry `0x328` (`0x144834870`): (interface, move, label); adds a move in the
+/// world, m, to the body, by the body state's entry `0x68` ([`BODY_ADDED_MOVE`]).
+const ADD_MOVE: u64 = 0x1_4483_4870;
+/// The body state's entry `0x88`: (body, out); gives the velocity the script added so far in the
+/// record ([`BODY_ADDED`]). The air control of a jump reads it (the ctx's entry `FUN_144892f30`).
+const ADDED_NOW: u64 = 0x1_42a2_7aa0;
+/// The body state's entry `0x10` gives the size of the character (the body's `+0x5f4`, which
+/// `FUN_144838490` copies from the ALC's `+0xb20`; the character resize `FUN_144864ac0` takes the
+/// radius and the height times it). `FUN_142a29f70` moves the body by its velocity times the
+/// size, so a push (`FUN_1448a17d0`) is divided by it. A player keeps the ALC maker's 1.
+const CHARACTER_SIZE: u64 = 0x1_42a2_7b10;
+const PLAYER_SIZE: f32 = 1.0;
+
+/// The brake of a body for which nothing asks a velocity, m/s² (`0x147f9feb0`, which
+/// `FUN_142a29f70` keeps at `0x14a33e590`).
+const REST_BRAKE_MPS2: [f32; 4] = [20.0; 4];
+/// The brake of the kept velocity before the script sets one: the same constant.
+const KEPT_BRAKE_AT_FIRST: [f32; 4] = REST_BRAKE_MPS2;
+/// Gravity as it is.
+const ALL_GRAVITY: f32 = 1.0;
+/// The bytes from one float to the next.
+const FLOAT_BYTES: i64 = 4;
+
+/// How much of the clip's root moves the body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipScale {
+    /// The share of the root's move on each axis of the body: right, forward and up.
+    pub scale: [f32; 3],
+    /// The share of the root's turn.
+    pub turn_share: f32,
+    /// The layer that plays the clip.
+    pub layer: u32,
+}
+
+/// What the script asked of the body in one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptMotion {
+    /// The body's yaw after the script's turns, rad, counter-clockwise seen from above.
+    pub yaw_rad: f32,
+    /// The velocity in the world the keys ask for, m/s; `None`: no key motion runs.
+    pub asked_mps: Option<[f32; 3]>,
+    /// The velocity in the world that adds to every other motion, m/s: what the script added
+    /// and the kept velocity after its brake.
+    pub added_mps: [f32; 3],
+    /// The move in the world that adds to every other motion, m: the push of a hit.
+    pub added_m: [f32; 3],
+    /// How the clip's root moves the body; `None`: it does not.
+    pub clip: Option<ClipScale>,
+    /// The share of gravity that moves the body.
+    pub gravity: f32,
+}
+
+/// What the clip a layer plays does with the body in one record.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClipStep {
+    /// The move of its root in the body's frame, right, forward and up, m.
+    pub local_m: [f32; 3],
+    /// The turn of its root, rad, counter-clockwise seen from above.
+    pub turn_rad: f32,
+}
+
+/// How the body goes in one record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyStep {
+    /// Its whole move and its yaw.
+    pub step: ScriptedStep,
+    /// The velocity in the world of its own motion, m/s: the clip's root, the keys or the brake,
+    /// with nothing that adds to it. It is the one the next record starts from: the frame's
+    /// start `FUN_142a2fbf0` takes the body's last velocity (`+0x500`) from the last frame's
+    /// asked one ([`BODY_ASKED`]).
+    pub own_mps: [f32; 2],
+}
+
+impl ScriptMotion {
+    /// The body's step of a record of `frame_s` seconds, of a body whose own motion went at
+    /// `velocity_mps` ([`BodyStep::own_mps`]), with the step `clip` of the clip of [`Self::clip`]'s layer. The client's frame joins it
+    /// (`FUN_14483ed60`, `FUN_142a29f70`): the clip's root, scaled per axis and turned by the
+    /// body's yaw, moves the body in place of the keys; with neither, the body's own velocity
+    /// brakes at [`REST_BRAKE_MPS2`]; the added velocity comes on top.
+    #[must_use]
+    pub fn body_step(&self, clip: ClipStep, velocity_mps: [f32; 2], frame_s: f32) -> BodyStep {
+        let [added_x, added_y, _] = self.added_mps;
+        let [pushed_x, pushed_y, _] = self.added_m;
+        let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
+            (Some(scale), _) => {
+                let right_m = clip.local_m[0] * scale.scale[0];
+                let forward_m = clip.local_m[1] * scale.scale[1];
+                let (forward, right) = yaw_axes(self.yaw_rad);
+                (
+                    [
+                        right[0] * right_m + forward[0] * forward_m,
+                        right[1] * right_m + forward[1] * forward_m,
+                    ],
+                    clip.turn_rad * scale.turn_share,
+                )
+            }
+            (None, Some([x, y, _])) => ([x * frame_s, y * frame_s], 0.0),
+            (None, None) => {
+                let [x, y] = velocity_mps;
+                let [x, y, _] = braked([x, y, 0.0, 0.0], REST_BRAKE_MPS2, frame_s);
+                ([x * frame_s, y * frame_s], 0.0)
+            }
+        };
+        let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
+        BodyStep {
+            step: ScriptedStep {
+                move_m: [
+                    move_m[0] + added_x * frame_s + pushed_x,
+                    move_m[1] + added_y * frame_s + pushed_y,
+                ],
+                yaw: wrap_angle(self.yaw_rad + turn_rad),
+            },
+            own_mps: move_m.map(|part| part * per_s),
+        }
+    }
+}
+
+/// Fills the fields the ALC's constructor sets once.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a field cannot be filled.
+pub(super) fn make(host: &mut PlayerHost, objects: &PlayerObjects) -> Result<(), MachineError> {
+    let alc = objects.alc;
+    fill_floats(host, alc.at(KEPT), [0.0; 4])?;
+    fill_floats(host, alc.at(KEPT_BRAKE), KEPT_BRAKE_AT_FIRST)?;
+    host.fill(alc.at(GRAVITY_OFF), BYTE, Value::Bits(0))?;
+    host.fill(alc.at(GRAVITY_SHARE), DWORD, Value::of_float(ALL_GRAVITY))
+}
+
+/// Clears what the last record asked and turns the body to `yaw_rad`, as the client's frame
+/// starts.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a field cannot be filled.
+pub(super) fn reset(
+    host: &mut PlayerHost,
+    objects: &PlayerObjects,
+    yaw_rad: f32,
+) -> Result<(), MachineError> {
+    let PlayerObjects { alc, body, .. } = objects;
+    let (sin, cos) = (yaw_rad / 2.0).sin_cos();
+    fill_floats(host, body.at(BODY_ROTATION), [0.0, 0.0, sin, cos])?;
+    fill_floats(host, body.at(BODY_ASKED), [0.0; 4])?;
+    host.fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(0))?;
+    fill_floats(host, body.at(BODY_ADDED), [0.0; 4])?;
+    fill_floats(host, body.at(BODY_ADDED_MOVE), [0.0; 4])?;
+    host.fill(alc.at(CLIP_ON), BYTE, Value::Bits(0))?;
+    fill_floats(host, alc.at(CLIP_SCALE), [1.0; 4])?;
+    host.fill(alc.at(CLIP_TURN_SHARE), DWORD, Value::of_float(1.0))?;
+    host.fill(alc.at(CLIP_LAYER), DWORD, Value::Bits(0))
+}
+
+/// Reads what the script asked of the body in a record of `frame_s` seconds and brakes the kept
+/// velocity, as `FUN_14484d4c0` does before it adds it.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a field cannot be read or filled.
+pub(super) fn take_motion(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    frame_s: f32,
+) -> Result<ScriptMotion, MachineError> {
+    let PlayerObjects { alc, body, .. } = *objects;
+    let [_, _, sin, cos] = read_floats(machine, body.at(BODY_ROTATION))?;
+    let asked = is_on(machine, body.at(BODY_ASKED_ON))?;
+    let asked_mps = read_floats(machine, body.at(BODY_ASKED))?;
+    let added = read_floats(machine, body.at(BODY_ADDED))?;
+    let [push_x, push_y, push_z, _] = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
+    let kept = braked(
+        read_floats(machine, alc.at(KEPT))?,
+        read_floats(machine, alc.at(KEPT_BRAKE))?,
+        frame_s,
+    );
+    let [x, y, z] = kept;
+    fill_floats(&mut machine.host, alc.at(KEPT), [x, y, z, 0.0])?;
+    let clip = if is_on(machine, alc.at(CLIP_ON))? {
+        let [right, forward, up, _] = read_floats(machine, alc.at(CLIP_SCALE))?;
+        Some(ClipScale {
+            scale: [right, forward, up],
+            turn_share: machine.read(alc.at(CLIP_TURN_SHARE), DWORD)?.float()?,
+            layer: low_dword(machine.read(alc.at(CLIP_LAYER), DWORD)?)?,
+        })
+    } else {
+        None
+    };
+    let gravity = if is_on(machine, alc.at(GRAVITY_OFF))? {
+        0.0
+    } else {
+        machine.read(alc.at(GRAVITY_SHARE), DWORD)?.float()?
+    };
+    Ok(ScriptMotion {
+        yaw_rad: 2.0 * sin.atan2(cos),
+        asked_mps: asked.then_some([asked_mps[0], asked_mps[1], asked_mps[2]]),
+        added_mps: [added[0] + x, added[1] + y, added[2] + z],
+        added_m: [push_x, push_y, push_z],
+        clip,
+        gravity,
+    })
+}
+
+/// The answer to a function the table leaves out: nothing for [`TURN_TIME`] and [`PUSH_LIST`],
+/// the player's size for [`CHARACTER_SIZE`], the move for [`ADD_MOVE`], the added velocity
+/// for [`ADDED_NOW`]; `None` for any other function.
+pub(super) fn answer(
+    machine: &mut Machine<'_, PlayerHost>,
+    function: u64,
+    arguments: &Arguments,
+) -> Option<Result<Returned, MachineError>> {
+    match function {
+        ADD_MOVE => Some(add_move(machine, arguments)),
+        ADDED_NOW => Some(added_now(machine, arguments)),
+        TURN_TIME | PUSH_LIST => Some(Ok(Returned::integer(Value::Bits(0)))),
+        CHARACTER_SIZE => Some(Ok(components::float(PLAYER_SIZE))),
+        _ => None,
+    }
+}
+
+/// The velocity `kept` after `frame_s` of its brake: it falls along its own way by the length of
+/// that way times `brake` on each axis, and stops when the fall is more than it
+/// (`FUN_14484d4c0`).
+fn braked(kept: [f32; 4], brake: [f32; 4], frame_s: f32) -> [f32; 3] {
+    let [x, y, z, _] = kept;
+    let speed = length([x, y, z]);
+    if speed <= f32::EPSILON {
+        return [0.0; 3];
+    }
+    let way = [x / speed, y / speed, z / speed];
+    let fall = length([way[0] * brake[0], way[1] * brake[1], way[2] * brake[2]]) * frame_s;
+    let left = (speed - fall).max(0.0);
+    way.map(|part| part * left)
+}
+
+fn length([x, y, z]: [f32; 3]) -> f32 {
+    (x * x + y * y + z * z).sqrt()
+}
+
+fn is_on(machine: &mut Machine<'_, PlayerHost>, at: Address) -> Result<bool, MachineError> {
+    Ok(machine.read(at, BYTE)?.bits()? != 0)
+}
+
+fn fill_floats(host: &mut PlayerHost, at: Address, values: [f32; 4]) -> Result<(), MachineError> {
+    for (value, number) in values.into_iter().zip(0..) {
+        host.fill(at.at(number * FLOAT_BYTES), DWORD, Value::of_float(value))?;
+    }
+    Ok(())
+}
+
+/// Adds the move the call gives to the body's ([`ADD_MOVE`]).
+fn add_move(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let alc = arguments.integers[0].address()?.at(-ALC_INTERFACE);
+    let body = machine.read(alc.at(ALC_BODY_STATE), QWORD)?.address()?;
+    let moved = read_floats(machine, arguments.integers[1].address()?)?;
+    let mut sum = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
+    for (sum, part) in sum.iter_mut().zip(moved) {
+        *sum += part;
+    }
+    fill_floats(&mut machine.host, body.at(BODY_ADDED_MOVE), sum)?;
+    machine
+        .host
+        .fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(1))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+/// Writes the added velocity where the call asks for it ([`ADDED_NOW`]).
+fn added_now(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let body = arguments.integers[0].address()?;
+    let out = arguments.integers[1].address()?;
+    let added = read_floats(machine, body.at(BODY_ADDED))?;
+    for (value, number) in added.into_iter().zip(0..) {
+        machine.write(out.at(number * FLOAT_BYTES), DWORD, Value::of_float(value))?;
+    }
+    Ok(Returned::integer(Value::Address(out)))
+}
+
+fn read_floats(
+    machine: &mut Machine<'_, PlayerHost>,
+    at: Address,
+) -> Result<[f32; 4], MachineError> {
+    let mut values = [0.0; 4];
+    for (value, number) in values.iter_mut().zip(0..) {
+        *value = machine.read(at.at(number * FLOAT_BYTES), DWORD)?.float()?;
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BRAKE: [f32; 4] = [20.0, 20.0, 20.0, 20.0];
+
+    /// A kept velocity of 5 m/s that brakes at 20 m/s² is 3 m/s after 0.1 s, the same way.
+    #[test]
+    fn a_kept_velocity_falls_along_its_way() {
+        let left = braked([3.0, 4.0, 0.0, 0.0], BRAKE, 0.1);
+        assert!((left[0] - 1.8).abs() < 1e-5, "{left:?}");
+        assert!((left[1] - 2.4).abs() < 1e-5, "{left:?}");
+    }
+
+    /// The brake stops the body and does not turn it round.
+    #[test]
+    fn a_kept_velocity_stops_at_zero() {
+        assert_eq!(braked([0.5, 0.0, 0.0, 0.0], BRAKE, 0.1), [0.0; 3]);
+        assert_eq!(braked([0.0; 4], BRAKE, 0.1), [0.0; 3]);
+    }
+
+    const FRAME_S: f32 = 0.1;
+    const REST: ScriptMotion = ScriptMotion {
+        yaw_rad: std::f32::consts::FRAC_PI_2,
+        asked_mps: None,
+        added_mps: [0.0; 3],
+        added_m: [0.0; 3],
+        clip: None,
+        gravity: ALL_GRAVITY,
+    };
+
+    fn near(step: ScriptedStep, move_m: [f32; 2], yaw: f32) {
+        let far = |got: f32, want: f32| (got - want).abs() > 1e-5;
+        assert!(
+            !far(step.move_m[0], move_m[0])
+                && !far(step.move_m[1], move_m[1])
+                && !far(step.yaw, yaw),
+            "{step:?}"
+        );
+    }
+
+    /// The clip's root moves the body along its facing at the asked scale and turns it by its
+    /// share, in place of the keys.
+    #[test]
+    fn a_clip_moves_the_body_in_place_of_the_keys() {
+        let clip = ClipStep {
+            local_m: [0.0, 0.5, 0.0],
+            turn_rad: 0.2,
+        };
+        let motion = ScriptMotion {
+            asked_mps: Some([9.0, 9.0, 0.0]),
+            clip: Some(ClipScale {
+                scale: [1.0, 2.0, 1.0],
+                turn_share: 0.5,
+                layer: 0,
+            }),
+            ..REST
+        };
+        // Yaw a quarter turn counter-clockwise faces down x.
+        near(
+            motion.body_step(clip, [0.0; 2], FRAME_S).step,
+            [-1.0, 0.0],
+            REST.yaw_rad + 0.1,
+        );
+    }
+
+    /// The keys' velocity and the added velocity move the body together.
+    #[test]
+    fn the_added_velocity_comes_on_top_of_the_keys() {
+        let motion = ScriptMotion {
+            asked_mps: Some([3.0, 0.0, 0.0]),
+            added_mps: [0.0, 2.0, 0.0],
+            ..REST
+        };
+        let step = motion
+            .body_step(ClipStep::default(), [0.0; 2], FRAME_S)
+            .step;
+        near(step, [0.3, 0.2], REST.yaw_rad);
+    }
+
+    /// The push of a hit moves the body by its metres, whatever the record's time.
+    #[test]
+    fn a_push_moves_the_body_by_its_metres() {
+        let motion = ScriptMotion {
+            added_m: [0.5, 0.0, 0.0],
+            ..REST
+        };
+        let went = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
+        near(went.step, [0.5, 0.0], REST.yaw_rad);
+        assert_eq!(went.own_mps, [0.0; 2], "the next record does not keep it");
+    }
+
+    /// A body for which nothing asks a velocity brakes at 20 m/s².
+    #[test]
+    fn a_body_with_no_motion_brakes() {
+        let step = REST
+            .body_step(ClipStep::default(), [5.0, 0.0], FRAME_S)
+            .step;
+        near(step, [0.3, 0.0], REST.yaw_rad);
+        let step = REST
+            .body_step(ClipStep::default(), [1.0, 0.0], FRAME_S)
+            .step;
+        near(step, [0.0, 0.0], REST.yaw_rad);
+    }
+}

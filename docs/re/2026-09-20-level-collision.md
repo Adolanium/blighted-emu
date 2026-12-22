@@ -194,7 +194,7 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
   the terrain and the structure floor; `Ground::blocked` is the terrain's or a solid on a line,
   too steep to stand on.
 - The player body moves by its keys, the slayer engine's root motion
-  (`crates/nw-sim-core/src/cage_runner.rs`) and the level physics
+  (`crates/nw-sim-core/src/slayer_script/runner.rs`) and the level physics
   (`crates/nw-sim-core/src/tracking.rs`); the camera never places it.
 - `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. The
   player capsule (radius 0.41 m) slides along the level's solids (`slide_along_solids`,
