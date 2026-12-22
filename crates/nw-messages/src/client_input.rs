@@ -678,8 +678,10 @@ pub struct InputRecord {
     pub bit_6: Option<[f32; 2]>,
     /// Bit 7: the position.
     pub bit_7: Option<InputPosition>,
-    /// The group after the position (`FUN_14416eb00`): `None` for the end tag 3, else the tag and
-    /// its 17 bytes.
+    /// The climb that starts in the record (`FUN_14416eb00`, reader `FUN_14416fc40`): `None` for
+    /// the end tag 3, else its kind (0 step up, 1 vault, 2 mantle) and 17 bytes: its move, the
+    /// place the client found (x and y as `f32`, the height as `u16`), and as `u16` the length of
+    /// the top, the turn to the face and the height of the landing.
     pub after_position: Option<(u8, [u8; AFTER_POSITION_LEN])>,
     /// Bit 8.
     pub bit_8: Option<Bit8>,

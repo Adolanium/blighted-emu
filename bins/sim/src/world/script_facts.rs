@@ -24,6 +24,7 @@ use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
+use nw_sim_core::steering::yaw_gap;
 use nw_sim_core::traversal::{Ledge, TraversalFacts};
 use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
@@ -189,13 +190,15 @@ pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> Roa
 /// at the height of the top. A step-up's and a vault's is as far as the detection's sphere
 /// travels to the face (Inferred: the client compares it with the test's `MaxXYRange` and its
 /// heights); a mantle's is the ledge itself (Observed: `FUN_14415f540` hands on where its ledge
-/// cast touches).
+/// cast touches). Each turns the body's front to its face (Observed: the end of
+/// `FUN_14415f540`, `FUN_1441601e0` and `FUN_144160ad0`).
 fn traversal_points(
     tracked: &TrackedBody,
     obstacles: TraversalFacts,
 ) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
     let feet = tracked.position();
     let [way_x, way_y] = tracked.traversal_way();
+    let front = tracked.body_yaw().unwrap_or_default();
     let point = |ledge: Ledge, reach_m: f32| TraversalPoint {
         place: [
             way_x.mul_add(reach_m, feet.x),
@@ -203,6 +206,8 @@ fn traversal_points(
             feet.z + ledge.rise_m,
         ],
         length_m: ledge.length_m.unwrap_or_default(),
+        turn_rad: yaw_gap(front, (-ledge.into_face[0]).atan2(ledge.into_face[1])),
+        landing_m: ledge.landing_m,
     };
     [
         obstacles.step_up.map(|ledge| point(ledge, ledge.reach_m())),
@@ -513,10 +518,15 @@ mod tests {
     fn an_obstacle_ahead_is_a_place_on_the_body_s_way() {
         const RISE_M: f32 = 1.0;
         const LENGTH_M: f32 = 0.5;
+        const LANDING_M: f32 = 0.2;
+        const TURN_RAD: f32 = 0.3;
+        const TOLERANCE_RAD: f32 = 1e-5;
         let ledge = Ledge {
             face_m: 0.6,
             rise_m: RISE_M,
             length_m: Some(LENGTH_M),
+            into_face: [-TURN_RAD.sin(), TURN_RAD.cos()],
+            landing_m: LANDING_M,
         };
         let feet = Position {
             x: 10.0,
@@ -540,7 +550,8 @@ mod tests {
                 feet.z + RISE_M
             ]
         );
-        assert_eq!(vault.length_m, LENGTH_M);
+        assert_eq!((vault.length_m, vault.landing_m), (LENGTH_M, LANDING_M));
+        assert!((vault.turn_rad - TURN_RAD).abs() < TOLERANCE_RAD);
     }
 
     /// A slope up to the north: its normal leans south and has length 1.

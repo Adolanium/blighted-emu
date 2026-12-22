@@ -1536,6 +1536,55 @@ mod local_data_tests {
         );
     }
 
+    /// The client's body faces the wall as a climb starts. The yaws are the client's own trace
+    /// after the first record of two mantles and a step-up (live 2026-12-22 18:37:11 UTC, record
+    /// 4181; 2026-12-19, record 15101 at 04:18:44 UTC and record 3323 at 04:03:08 UTC).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_climb_faces_the_wall_as_on_the_client() {
+        use nw_formats::mannequin_motion::Traversal;
+        use nw_sim_core::movement::Position;
+        use nw_sim_core::steering::yaw_gap;
+        use nw_sim_core::traversal::TraversalFacts;
+        /// The feet and the yaw before the climb, its kind and the yaw after its first record.
+        const CLIMBS: [([f32; 3], f32, Traversal, f32); 3] = [
+            (
+                [7_369.003, 3_747.562, 112.002],
+                -3.136,
+                Traversal::Mantle,
+                2.914,
+            ),
+            (
+                [9_209.538, 956.46, 65.275],
+                2.977_6,
+                Traversal::Mantle,
+                3.091_2,
+            ),
+            (
+                [7_183.023, 3_110.954, 40.132],
+                2.329_9,
+                Traversal::StepUp,
+                2.724_7,
+            ),
+        ];
+        /// The place is rounded to 1 mm and the angle travels as 16 bits.
+        const TOLERANCE_RAD: f32 = 0.01;
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
+        for ([x, y, z], yaw, kind, faces) in CLIMBS {
+            let ledge = TraversalFacts::ahead(&ground, Position { x, y, z }, yaw_axes(yaw).0)
+                .of(kind)
+                .unwrap_or_else(|| panic!("no {kind:?} at {x}, {y}"));
+            let [into_x, into_y] = ledge.into_face;
+            let wall = (-into_x).atan2(into_y);
+            assert!(
+                yaw_gap(wall, faces).abs() < TOLERANCE_RAD,
+                "{kind:?} at {x}, {y}: {wall} for {faces}"
+            );
+        }
+    }
+
     /// Live 2026-12-09 (player record 5419 at 20:38:46 UTC, 7756 at 20:40:04 UTC): the server's
     /// body met a ledge first and slid along it, and its detection looked along the slide. The
     /// client mantled into the face along its keys; the server jumped and pulled it back down.

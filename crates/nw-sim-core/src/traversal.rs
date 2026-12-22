@@ -110,6 +110,11 @@ pub struct Ledge {
     /// How far its top runs along the way before it drops (a vault's obstacle), m; `None` for a
     /// step-up's or a mantle's.
     pub length_m: Option<f32>,
+    /// The way into the face, a unit vector in the ground plane.
+    pub into_face: [f32; 2],
+    /// How high the landing past a vault's obstacle lies over the feet, m; 0 for one under them
+    /// and for a step-up or a mantle (Observed: `FUN_144160ad0`).
+    pub landing_m: f32,
 }
 
 impl Ledge {
@@ -148,7 +153,12 @@ impl TraversalFacts {
     #[must_use]
     pub fn ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Self {
         let mantle = mantle_ahead(ground, feet, way);
-        let Some((edge, rise_m)) = face_ahead(ground, feet, way) else {
+        let Some(Face {
+            edge,
+            rise_m,
+            into_face,
+        }) = face_ahead(ground, feet, way)
+        else {
             return Self {
                 mantle,
                 ..Self::default()
@@ -159,6 +169,8 @@ impl TraversalFacts {
             face_m,
             rise_m,
             length_m: None,
+            into_face,
+            landing_m: 0.0,
         };
         let top_m = feet.z + rise_m;
         let within = |range_m: f32| ledge.reach_m() <= range_m;
@@ -167,10 +179,11 @@ impl TraversalFacts {
             && high_cast_free(ground, feet, way);
         let step_up = (low && top_holds_body(ground, edge, way, top_m)).then_some(ledge);
         let vault = low
-            .then(|| vault_length(ground, feet, edge, way, top_m))
+            .then(|| vault_top(ground, feet, edge, way, top_m))
             .flatten()
-            .map(|length_m| Ledge {
-                length_m: Some(length_m),
+            .map(|top| Ledge {
+                length_m: Some(top.length_m),
+                landing_m: top.landing_m.max(0.0),
                 ..ledge
             });
         Self {
@@ -226,13 +239,19 @@ pub(crate) fn edge_between(
     at(above)
 }
 
+/// The face of an obstacle.
+struct Face {
+    /// Its edge, at the feet's height.
+    edge: Position,
+    /// How high its top stands over the feet, m.
+    rise_m: f32,
+    /// The way into it, a unit vector in the ground plane.
+    into_face: [f32; 2],
+}
+
 /// The face of the first obstacle along `way` from `feet` within the mantle's detection range
-/// and the sphere's radius: its edge (at the feet's height) and its top's rise over the feet.
-fn face_ahead(
-    ground: &(impl Ground + ?Sized),
-    feet: Position,
-    way: [f32; 2],
-) -> Option<(Position, f32)> {
+/// and the sphere's radius.
+fn face_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Face> {
     if way == [0.0, 0.0] {
         return None;
     }
@@ -253,8 +272,12 @@ fn face_ahead(
                 z: feet.z + rise_m / 2.0,
                 ..position
             };
-            if ground.wall(face(feet), face(at)).is_some() {
-                return Some((edge_between(before, at, rises), rise_m));
+            if let Some([normal_x, normal_y]) = ground.wall(face(feet), face(at)) {
+                return Some(Face {
+                    edge: edge_between(before, at, rises),
+                    rise_m,
+                    into_face: [-normal_x, -normal_y],
+                });
             }
         }
         before = at;
@@ -313,8 +336,9 @@ fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) 
     let ledge = sphere(at_top(behind), top.point, MANTLE_LEDGE_CAST_RADIUS_M).meets(ground)?;
     let [ahead_x, ahead_y] = [ledge.point.x - feet.x, ledge.point.y - feet.y];
     let into_face = [-ledge.normal[0], -ledge.normal[1]];
+    let level = into_face[0].hypot(into_face[1]);
     if ahead_x * way[0] + ahead_y * way[1] < 0.0
-        || into_face == [0.0, 0.0]
+        || level == 0.0
         || !top_holds_body(ground, ledge.point, into_face, ledge.point.z)
     {
         return None;
@@ -333,6 +357,8 @@ fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) 
         face_m: ahead_x.hypot(ahead_y),
         rise_m: ledge.point.z - feet.z,
         length_m: None,
+        into_face: into_face.map(|axis| axis / level),
+        landing_m: 0.0,
     })
 }
 
@@ -556,17 +582,25 @@ pub(crate) fn top_holds_body(
     })
 }
 
-/// The length of the vault's top from the edge `edge` along `way`: the first place within
+/// The top of a vault's obstacle.
+struct VaultTop {
+    /// How far it runs along the way, m.
+    length_m: f32,
+    /// How high the landing past it lies over the feet, m.
+    landing_m: f32,
+}
+
+/// The vault's top from the edge `edge` along `way`: it ends at the first place within
 /// [`VAULT_MAX_LENGTH_M`] where the floor drops more than [`PLATFORM_HEIGHT_M`] below the top at
 /// `top_m`, when it is at least [`VAULT_MIN_LENGTH_M`] and the landing a capsule radius past it
 /// lies within [`VAULT_MAX_LANDING_DIFF_M`] of the feet at `feet`; `None` otherwise.
-fn vault_length(
+fn vault_top(
     ground: &(impl Ground + ?Sized),
     feet: Position,
     edge: Position,
     way: [f32; 2],
     top_m: f32,
-) -> Option<f32> {
+) -> Option<VaultTop> {
     let search_feet_m = top_m + PLATFORM_HEIGHT_M - FLOOR_SEARCH_ABOVE_M;
     let floor = |at: &Position| ground.floor_at(at.x, at.y, search_feet_m);
     let drops = |at: &Position| floor(at).is_none_or(|floor| floor < top_m - PLATFORM_HEIGHT_M);
@@ -582,9 +616,12 @@ fn vault_length(
             let far = edge_between(before, at, drops);
             let length_m = (far.x - edge.x).hypot(far.y - edge.y);
             let landing = along(far, way, PLAYER_RADIUS_M);
-            let lands = floor(&landing)
-                .is_some_and(|floor| (floor - feet.z).abs() <= VAULT_MAX_LANDING_DIFF_M);
-            return (length_m >= VAULT_MIN_LENGTH_M && lands).then_some(length_m);
+            let landing_m = floor(&landing)? - feet.z;
+            return (length_m >= VAULT_MIN_LENGTH_M && landing_m.abs() <= VAULT_MAX_LANDING_DIFF_M)
+                .then_some(VaultTop {
+                    length_m,
+                    landing_m,
+                });
         }
         before = at;
     }
