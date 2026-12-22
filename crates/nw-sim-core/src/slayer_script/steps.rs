@@ -498,9 +498,15 @@ pub enum StepAction {
     },
     /// The heart rune's charge changes by this.
     AddCharge(f32),
-    /// The heart rune's charge changes over time by this share of its most (Inferred: the client
-    /// keeps the amount, clears a count beside it and starts a timer).
-    ChargeOverTime(f32),
+    /// The heart rune's charge goes to a share of its most over some time. Inferred: the beast
+    /// form asks for (10 %, 0) or, with its upgrade, (5 %, 50 %) (`FUN_141b26120`), 10 seconds
+    /// each as shares of a second; the client itself reads only the second.
+    ChargeOverTime {
+        /// The share of its most that goes each second.
+        share_per_s: f32,
+        /// The share it ends at.
+        share: f32,
+    },
     /// The combo points of the weapon change by this, and stay between none and the most.
     AddComboPoints {
         /// How many.

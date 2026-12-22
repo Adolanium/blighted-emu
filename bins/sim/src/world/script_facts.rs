@@ -241,6 +241,8 @@ pub(super) fn script_state(
             now: player.abilities.charge.points(),
             most: MAX_CHARGE,
         },
+        charge_over_time: player.abilities.charge.changes(),
+        combo_points: player.combo.whole(),
         riding: player.mount.rides(),
         mount: around.mount,
         points: traversal_points(&player.tracked, around.obstacles),
@@ -250,7 +252,7 @@ pub(super) fn script_state(
         fast_travel: player.travel.fast_travel_channels() && player.mount.rides(),
         performance_stage: around.performance as u8,
         emote_allowed: around.emote_allowed,
-        stealthed: player.stealthed_sent,
+        stealthed: player.stealthed,
         in_tutorial: around.in_tutorial,
         encumbrance: around.encumbrance,
         windows: PlayerWindows {

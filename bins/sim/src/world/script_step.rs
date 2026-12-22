@@ -465,14 +465,15 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina, the loaded ammo, the worn stacks and the place of
-/// a spell of `player` at `now_ms`, and gives back the other events, in order. A cost over time is its table cost a second
-/// (`FUN_1446146f0`).
+/// Applies what the script asks of the stamina, the loaded ammo, the worn stacks, the place of a
+/// spell, the rune charge, the combo points and the stealth of `player` at `now_ms` and server
+/// time `server_ms`, and gives back the other events, in order. A cost over time is its table
+/// cost a second (`FUN_1446146f0`).
 fn spend_costs(
     player: &mut Player,
     events: Vec<StepEvent>,
     (data, tables): (&CombatData, &ComponentTables),
-    now_ms: u64,
+    (now_ms, server_ms): (u64, u64),
 ) -> Vec<StepEvent> {
     /// The whole cost, paid at once.
     const AT_ONCE: f32 = 1.0;
@@ -525,6 +526,17 @@ fn spend_costs(
                     SpellPlace::Failed
                 });
             }
+            StepAction::AddCharge(points) => player.abilities.charge.add(points),
+            StepAction::ChargeOverTime { share_per_s, share } => {
+                player
+                    .abilities
+                    .charge
+                    .change_over_time(share_per_s, share, now_ms);
+            }
+            StepAction::AddComboPoints { points, restarts } => {
+                player.combo.add(points, restarts, server_ms);
+            }
+            StepAction::Stealth(on) => SimWorld::set_stealth(player, on),
             _ => others.push(event),
         }
     }
@@ -726,7 +738,7 @@ pub(super) fn run_record(
             server_ms,
         },
     );
-    let events = spend_costs(player, events, (data, tables), now_ms);
+    let events = spend_costs(player, events, (data, tables), facts.at_ms);
     for id in status_effects {
         player
             .status_effects
@@ -1255,11 +1267,81 @@ mod tests {
             pay(NO_ROW, 1.0, None),
         ];
         assert_eq!(
-            spend_costs(&mut player, events, (&data, &tables), 0),
+            spend_costs(&mut player, events, (&data, &tables), (0, 0)),
             [used]
         );
         let left = full - STAMINA * (HALF + FRAME_S);
         assert!((player.stamina.current() - left).abs() < f32::EPSILON);
+    }
+
+    /// The script's stealth goes to the client once each way (retail own, `WEAPON-CODEX`: one
+    /// change on, one off), and the beast form empties the charge at its rate
+    /// (`FUN_141b26120`, `FUN_1467daa30`).
+    #[test]
+    fn the_script_changes_the_stealth_and_the_charge() {
+        const POINTS: f32 = 80.0;
+        const HALF: f32 = 0.5;
+        const SHARE_PER_S: f32 = 0.1;
+        const EMPTY_MS: u64 = 8_000;
+        let event = |action| StepEvent { step: None, action };
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let data = Arc::clone(&world.combat.data);
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        player.extra_members.clear();
+        let costs = (&*data, &ComponentTables::default());
+        let asked = vec![
+            event(StepAction::Stealth(true)),
+            event(StepAction::Stealth(true)),
+            event(StepAction::Stealth(false)),
+            event(StepAction::AddCharge(POINTS)),
+            event(StepAction::ChargeOverTime {
+                share_per_s: SHARE_PER_S,
+                share: 0.0,
+            }),
+        ];
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
+        assert_eq!(
+            player.extra_members,
+            [true, false].map(nw_messages::stealth_member)
+        );
+        let mut at = |now_ms| {
+            player.abilities.charge.step(now_ms);
+            player.abilities.charge.points()
+        };
+        assert!((at(EMPTY_MS / 2) - POINTS * HALF).abs() < f32::EPSILON);
+        assert!(at(EMPTY_MS).abs() < f32::EPSILON);
+    }
+
+    /// The daggers' points stop at their most and clear a time after the last one
+    /// (`MaxNumComboPoints`, `ComboPointsClearDuration`); the most goes out as the weapon comes
+    /// out, and 0 as it goes away (retail own, `WEAPON-CODEX`).
+    #[test]
+    fn combo_points_stay_for_their_time() {
+        use nw_content::player_items::ComboRule;
+
+        const RULE: ComboRule = ComboRule {
+            most: 3,
+            clear_ms: 8_000,
+        };
+        const HITS: u64 = 5;
+        const HIT_MS: u64 = 100;
+        let mut combo = super::super::abilities::ComboPoints::default();
+        let drawn = combo.step(Some(RULE), 0).expect("the most");
+        assert_eq!((drawn.points, drawn.most), (None, Some(RULE.most)));
+        assert_eq!(combo.step(Some(RULE), 0), None);
+        for hit in 1..=HITS {
+            combo.add(1.0, true, hit * HIT_MS);
+        }
+        assert_eq!(combo.whole(), RULE.most);
+        let clears_ms = HITS * HIT_MS + RULE.clear_ms;
+        assert!(combo.step(Some(RULE), clears_ms - 1).is_some());
+        assert_eq!(combo.whole(), RULE.most);
+        let cleared = combo.step(Some(RULE), clears_ms).expect("the clear");
+        assert_eq!((cleared.points, cleared.most), (Some(0.0), None));
+        let away = combo.step(None, clears_ms).expect("the weapon goes away");
+        assert_eq!(away.most, Some(0));
     }
 
     /// The ray of a spell no table has fails, and the end of the aim takes its answer back; an
@@ -1288,11 +1370,11 @@ mod tests {
             }),
         ];
         let costs = (&*data, &ComponentTables::default());
-        assert!(spend_costs(&mut player, asked, costs, 0).is_empty());
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
         assert_eq!(player.script.spell_place, Some(SpellPlace::Failed));
         assert!(!worn(&player));
         let ended = vec![event(StepAction::AimEnds)];
-        assert!(spend_costs(&mut player, ended, costs, 0).is_empty());
+        assert!(spend_costs(&mut player, ended, costs, (0, 0)).is_empty());
         assert_eq!(player.script.spell_place, None);
     }
 

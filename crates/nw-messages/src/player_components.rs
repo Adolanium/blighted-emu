@@ -297,8 +297,14 @@ const STEALTH_TYPE_INDEX: u64 = 6883;
 /// The player component of the stealth state (retail own and other players: 8).
 const STEALTH_COMPONENT: u64 = 8;
 
-/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState` (component 1).
+/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState`: slot 0 child 0 the
+/// points, child 1 the most, child 2 when they clear.
 const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
+/// The player component of the points state.
+const POINTS_ACCUMULATOR_COMPONENT: u64 = 1;
+const POINTS_CHILD: u8 = 1;
+const MOST_POINTS_CHILD: u8 = 1 << 1;
+const POINTS_CLEAR_CHILD: u8 = 1 << 2;
 /// Type index of `MB::MagicComponentReplicatedState` (component 32).
 const MAGIC_TYPE_INDEX: u64 = 2895;
 /// Type index of `Javelin::InstancedSlayerScriptReplicatedState` (component 29).
@@ -1248,6 +1254,51 @@ pub fn stealth_member(stealthed: bool) -> BundleMember {
     child_0_member(STEALTH_COMPONENT, STEALTH_TYPE_INDEX, u8::from(stealthed))
 }
 
+/// What changed of a player's combo points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ComboPointsChange {
+    /// The points.
+    pub points: Option<f32>,
+    /// The most the drawn weapon gives, 0 for a weapon with none.
+    pub most: Option<u32>,
+    /// When they clear, server time in ns; 0 with no points.
+    pub clears_ns: Option<u64>,
+}
+
+/// The combo points state with `change`, big-endian (retail own, `WEAPON-CODEX` and a dagger
+/// capture: `010200000006` as the dagger comes out, `01053f800000…` at a hit, `0104…` at a hit
+/// with all 6, `0105` and zeros 10 s after the last).
+pub fn combo_points_member(change: ComboPointsChange) -> BundleMember {
+    let children = [
+        (
+            POINTS_CHILD,
+            change.points.map(|points| points.to_be_bytes().to_vec()),
+        ),
+        (
+            MOST_POINTS_CHILD,
+            change.most.map(|most| most.to_be_bytes().to_vec()),
+        ),
+        (
+            POINTS_CLEAR_CHILD,
+            change.clears_ns.map(|ns| ns.to_be_bytes().to_vec()),
+        ),
+    ];
+    let mut body = vec![crate::slots::SLOT_0, 0];
+    for (child, value) in children {
+        if let Some(value) = value {
+            body[1] |= child;
+            body.extend(value);
+        }
+    }
+    BundleMember {
+        component: POINTS_ACCUMULATOR_COMPONENT,
+        state: MemberState::Recorded {
+            class: POINTS_ACCUMULATOR_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
 /// The name tag state with `replicatedHideLevel` `hide_level` ([`NAME_TAG_IDLE`],
 /// [`NAME_TAG_GATHERING`]): slot 0, child 0, the big-endian value. Retail sends the own player
 /// and the other players near the same change (29 changes on 5 other players in 3 sessions,
@@ -1809,6 +1860,31 @@ mod tests {
         };
         let read = BundlePayload::decode(&payload.encode().expect("payload")).expect("read");
         assert_eq!(read.groups[0].members, members);
+    }
+
+    /// Retail bodies of `WEAPON-CODEX`.
+    #[test]
+    fn combo_points_are_written_as_retail() {
+        let body = |change| match combo_points_member(change).state {
+            MemberState::Recorded { body, .. } => hex::encode(body),
+            other => panic!("not recorded: {other:?}"),
+        };
+        let most = ComboPointsChange {
+            most: Some(6),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(most), "010200000006");
+        let hit = ComboPointsChange {
+            points: Some(1.0),
+            clears_ns: Some(842_860_677_457_992_457),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(hit), "01053f8000000bb271520b075b09");
+        let full = ComboPointsChange {
+            points: None,
+            ..hit
+        };
+        assert_eq!(body(full), "01040bb271520b075b09");
     }
 
     /// The first bodies of the new character of newchar-retail-2026-09-18 (open-world card,

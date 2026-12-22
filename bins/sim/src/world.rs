@@ -31,6 +31,7 @@ use nw_bus::{
 use nw_common::logging::PLAY_TARGET;
 use nw_content::equip_load::EquipLoads;
 use nw_content::mutations::MutationCatalog;
+use nw_content::player_items::PlayerItems;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::shop::ShopCatalog;
@@ -291,13 +292,6 @@ use nw_protocol::store_api::StoreTable;
 /// (Observed: 129 retail removals in 60 open-world ledgers came 59,918 to 60,070 ms after the
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
 pub(crate) const LINGER_MS: u64 = 60_000;
-
-/// The status effects of the dagger stealth (`Ability_Dagger_Stealth`): a player that holds
-/// one is stealthed (retail own, `WEAPON-CODEX` and the dagger capture).
-pub(crate) const STEALTH_EFFECTS: [&str; 2] = [
-    "Status_Dagger_Stealth_OOC",
-    "Status_Dagger_Stealth_InCombat",
-];
 
 /// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
 /// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
@@ -1170,8 +1164,8 @@ struct Player {
     interact_enabled: bool,
     /// Its client and the others last got its body as prone in the align-to-terrain state.
     prone_sent: bool,
-    /// Its client and the others last got it as stealthed.
-    stealthed_sent: bool,
+    /// It is stealthed, as its client and the others have it.
+    stealthed: bool,
     /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
     /// as not connected.
     left_ms: Option<u64>,
@@ -1318,6 +1312,8 @@ struct Player {
     status_effects: status_effects::StatusEffects,
     /// When its passive abilities fire again ([`passives`]).
     passives: passives::PassiveReady,
+    /// Its combo points.
+    combo: abilities::ComboPoints,
     /// The fall its body is in ([`fall_damage`]).
     fall: fall_damage::FallTrack,
     /// The health its client last got (a card or a vitals change).
@@ -5908,20 +5904,29 @@ impl SimWorld {
         }
     }
 
-    /// The stealth state of `player` follows its dagger stealth effects: on with the first of
-    /// them, off when the last goes (retail own: each on 49 to 101 ms before its
-    /// `+Status_Dagger_Stealth_*`, each off 64 to 82 ms before its `-`).
-    fn step_stealth(player: &mut Player) {
-        let stealthed = STEALTH_EFFECTS.iter().any(|id| {
-            player
-                .status_effects
-                .holds(nw_formats::objectstream::lowercase_crc32(id))
+    /// The rune charge and the combo points of `player` come to `now_ms` and server time
+    /// `server_ms`, by the weapon of `items` it has in its hand.
+    fn step_gauges(player: &mut Player, items: &PlayerItems, (now_ms, server_ms): (u64, u64)) {
+        player.abilities.charge.step(now_ms);
+        let rule = player.gear.as_ref().and_then(|gear| {
+            let drawn = gear.worn_item(gear.drawn()?)?;
+            items.get(drawn)?.combo
         });
-        if stealthed != player.stealthed_sent {
+        if let Some(change) = player.combo.step(rule, server_ms) {
+            player
+                .extra_members
+                .push(nw_messages::player_components::combo_points_member(change));
+        }
+    }
+
+    /// The script of `player` starts or ends its stealth (retail own: each change came 49 to
+    /// 101 ms before its `Status_Dagger_Stealth_*` effect's).
+    fn set_stealth(player: &mut Player, stealthed: bool) {
+        if stealthed != player.stealthed {
+            player.stealthed = stealthed;
             player
                 .extra_members
                 .push(nw_messages::stealth_member(stealthed));
-            player.stealthed_sent = stealthed;
         }
     }
 
@@ -6116,6 +6121,8 @@ impl SimWorld {
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         let lead = self.settings.own_state_lead;
+        let data = Arc::clone(&self.combat.data);
+        let items = data.player_items();
         for (mut player, body, vitals) in self
             .world
             .query::<(&mut Player, &Body, &Vitals)>()
@@ -6129,7 +6136,7 @@ impl SimWorld {
             );
             Self::step_block(&mut player, vitals);
             Self::step_prone(&mut player);
-            Self::step_stealth(&mut player);
+            Self::step_gauges(&mut player, items, (now_ms, server_time));
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -6579,7 +6586,7 @@ impl SimWorld {
                     block: nw_messages::PlayerBlock::default(),
                     interact_enabled: true,
                     prone_sent: false,
-                    stealthed_sent: false,
+                    stealthed: false,
                     left_ms: None,
                     public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
                         tracing::warn!(%error, "first public states do not read");
@@ -6711,6 +6718,7 @@ impl SimWorld {
                     item_effects: item_calls::ItemEffects::default(),
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
+                    combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
                     deaths_door_sent: false,

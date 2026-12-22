@@ -210,9 +210,10 @@ const CACHE_CHARGE: i64 = 0x140;
 /// charge (ctx `0x10b8` `FUN_144890fb0`).
 const CHARGE_ADD: (i64, u64) = (0x108, 0x1_4694_afc0);
 const CHARGE_ADDED: usize = 1;
-/// Slot `0x120` of that table: (component, unread, share of the most) (ctx `0x10c0`
+/// Slot `0x120` of that table: (component, share per second, share of the most) (ctx `0x10c0`
 /// `FUN_144891070`).
 const CHARGE_OVER_TIME: (i64, u64) = (0x120, 0x1_467d_aa30);
+const CHARGE_SHARE_PER_S: usize = 1;
 const CHARGE_SHARE: usize = 2;
 /// Slot `0x128` of that table: whether that change still runs (ctx `0x10d0` `0x14489c590`).
 const CHARGE_RUNS: (i64, u64) = (0x128, 0x1_4684_bcb0);
@@ -1132,11 +1133,7 @@ pub(super) fn answer(
         }
         _ if method == CHARGE_RUNS.1 => flag(state.charge_over_time),
         _ if method == CHARGE_OVER_TIME.1 => {
-            return Some(
-                arguments.floats[CHARGE_SHARE]
-                    .float()
-                    .map(|share| super::extras::tell(machine, StepAction::ChargeOverTime(share))),
-            );
+            return Some(charge_over_time(machine, arguments));
         }
         _ if method == POINTS_NOW.1 => {
             Returned::integer(Value::Bits(u128::from(state.combo_points)))
@@ -1192,6 +1189,18 @@ fn close_hit_window(
     let hits = machine.read(record.at(RECORD_HITS), DWORD)?;
     machine.write(record.at(RECORD_SEEN), DWORD, hits)?;
     Ok(Returned::integer(hits))
+}
+
+/// Answers [`CHARGE_OVER_TIME`].
+fn charge_over_time(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let action = StepAction::ChargeOverTime {
+        share_per_s: arguments.floats[CHARGE_SHARE_PER_S].float()?,
+        share: arguments.floats[CHARGE_SHARE].float()?,
+    };
+    Ok(super::extras::tell(machine, action))
 }
 
 /// Answers [`POINTS_ADD`].
@@ -1949,14 +1958,26 @@ pub(super) mod local_data_tests {
             &[(2, PERCENT)],
             &[(1, 5.0)],
         );
-        call(&mut machine, ctx, CTX_CHARGE_OVER_TIME, &[], &[(2, 50.0)]);
+        call(
+            &mut machine,
+            ctx,
+            CTX_CHARGE_OVER_TIME,
+            &[],
+            &[(1, 25.0), (2, 50.0)],
+        );
         let told: Vec<StepAction> = super::super::steps::take_steps(&mut machine.host)
             .into_iter()
             .map(|step| step.action)
             .collect();
         assert_eq!(
             told,
-            [StepAction::AddCharge(5.0), StepAction::ChargeOverTime(0.5)]
+            [
+                StepAction::AddCharge(5.0),
+                StepAction::ChargeOverTime {
+                    share_per_s: 0.25,
+                    share: 0.5
+                }
+            ]
         );
     }
 

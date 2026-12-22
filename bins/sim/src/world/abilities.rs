@@ -21,10 +21,12 @@ use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
+use nw_content::player_items::ComboRule;
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::CastKind;
 use nw_messages::paperdoll::slot;
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
+use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, ComboPointsChange};
+use nw_messages::time_synch::NS_PER_MS;
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::slayer_script::components::{
     AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
@@ -34,6 +36,7 @@ use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
 use super::attack::Aim;
+use super::gates::seconds_ms;
 use super::gear::Gear;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::points::Attributes;
@@ -151,9 +154,57 @@ pub(super) struct RuneCharge {
     points: f32,
     /// The whole percent the client has; `None` before the first send.
     sent: Option<u8>,
+    /// The change over time that runs.
+    over_time: Option<ChargeRun>,
+}
+
+/// A change of the charge over some seconds: the beast form's, which takes it (`FUN_141b26120`
+/// asks for it as the form starts). Inferred: the charge changes evenly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChargeRun {
+    /// The points at its start and at its end.
+    points: [f32; 2],
+    start_ms: u64,
+    ms: u64,
 }
 
 impl RuneCharge {
+    /// The charge goes to the share `share` of the most, `share_per_s` a second from `now_ms` on. One that
+    /// runs goes on (Observed: `FUN_1467daa30`).
+    pub(super) fn change_over_time(&mut self, share_per_s: f32, share: f32, now_ms: u64) {
+        if self.over_time.is_none() {
+            let end = (share * MAX_CHARGE).clamp(0.0, MAX_CHARGE);
+            self.over_time = Some(ChargeRun {
+                points: [self.points, end],
+                start_ms: now_ms,
+                ms: seconds_ms((self.points - end).abs() / (share_per_s * MAX_CHARGE)),
+            });
+        }
+    }
+
+    /// Whether a change over time runs.
+    pub(super) const fn changes(&self) -> bool {
+        self.over_time.is_some()
+    }
+
+    /// The change over time comes to `now_ms`.
+    pub(super) fn step(&mut self, now_ms: u64) {
+        let Some(run) = self.over_time else {
+            return;
+        };
+        let gone_ms = now_ms.saturating_sub(run.start_ms);
+        let [from, to] = run.points;
+        if gone_ms >= run.ms {
+            self.points = to;
+            self.over_time = None;
+        } else {
+            // Some ten thousand ms.
+            #[allow(clippy::cast_precision_loss)]
+            let share = gone_ms as f32 / run.ms as f32;
+            self.points = from + (to - from) * share;
+        }
+    }
+
     /// The charge now, points.
     pub(super) const fn points(&self) -> f32 {
         self.points
@@ -195,6 +246,78 @@ pub(super) fn charge_member(percent: u8) -> BundleMember {
             class: CHARGE_TYPE_INDEX,
             body: vec![CHARGE_SLOT, CHARGE_CHILD, percent],
         },
+    }
+}
+
+/// The combo points of a player: the script gives them at the hits of the drawn weapon, and
+/// they clear a time after the last one ([`ComboRule`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ComboPoints {
+    now: ComboState,
+    /// What the client has. The card has none of each.
+    sent: ComboState,
+    /// How long the points of the drawn weapon stay, ms.
+    clear_ms: u64,
+}
+
+/// The points, the most, and the server time they clear.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ComboState {
+    points: f32,
+    most: u32,
+    clears_ms: Option<u64>,
+}
+
+impl ComboPoints {
+    /// The whole points.
+    pub(super) fn whole(&self) -> u32 {
+        // A few points, never below 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = self.now.points as u32;
+        whole
+    }
+
+    /// Adds `points` at server time `server_ms`, between none and the most; `restarts` starts
+    /// the time they stay again (`FUN_143bb9ee0`).
+    pub(super) fn add(&mut self, points: f32, restarts: bool, server_ms: u64) {
+        // A few points.
+        #[allow(clippy::cast_precision_loss)]
+        let most = self.now.most as f32;
+        self.now.points = (self.now.points + points).clamp(0.0, most);
+        if self.now.points == 0.0 {
+            self.now.clears_ms = None;
+        } else if restarts {
+            self.now.clears_ms = Some(server_ms + self.clear_ms);
+        }
+    }
+
+    /// The drawn weapon gives the points of `rule`, and those whose time is over at `server_ms`
+    /// clear. Gives what the client does not have yet. Observed (`WEAPON-CODEX` and a dagger
+    /// capture): the most goes out as the daggers come out, and 0 as they go away.
+    pub(super) fn step(
+        &mut self,
+        rule: Option<ComboRule>,
+        server_ms: u64,
+    ) -> Option<ComboPointsChange> {
+        let rule = rule.unwrap_or(ComboRule {
+            most: 0,
+            clear_ms: 0,
+        });
+        self.clear_ms = rule.clear_ms;
+        if rule.most != self.now.most || self.now.clears_ms.is_some_and(|at| at <= server_ms) {
+            self.now = ComboState {
+                most: rule.most,
+                ..ComboState::default()
+            };
+        }
+        let (now, sent) = (self.now, self.sent);
+        self.sent = now;
+        (now != sent).then(|| ComboPointsChange {
+            points: (now.points != sent.points).then_some(now.points),
+            most: (now.most != sent.most).then_some(now.most),
+            clears_ns: (now.clears_ms != sent.clears_ms)
+                .then(|| now.clears_ms.unwrap_or_default() * NS_PER_MS),
+        })
     }
 }
 
