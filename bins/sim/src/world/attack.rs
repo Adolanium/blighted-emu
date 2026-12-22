@@ -3152,19 +3152,7 @@ impl SimWorld {
         let player = self.world.get::<Player>(entity)?;
         // The progression counts levels from 0; the damage rule from 1.
         let level = content.progression.level_of(player.experience) + 1;
-        let mut values = [0; ATTRIBUTE_COUNT];
-        for (index, value) in values.iter_mut().enumerate() {
-            let id = u32::try_from(index).unwrap_or(u32::MAX);
-            *value = player
-                .attributes
-                .value(&content.progression.points, id)
-                .saturating_add(
-                    player
-                        .status_effects
-                        .attribute_bonus(&content.status_effects, index),
-                );
-        }
-        Some((level, values))
+        Some((level, player.attribute_values(content)))
     }
 
     /// The share the equip load of player `entity` adds to the damage of its hits

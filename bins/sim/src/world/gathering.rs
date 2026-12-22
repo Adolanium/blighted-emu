@@ -90,6 +90,7 @@ use nw_messages::{
     entity_of_raw_id,
 };
 use nw_sim_core::Position;
+use nw_sim_core::slayer_script::components::{GatheringWork, InteractionPlace};
 
 use super::abilities::held_abilities;
 use super::crafting::unowned;
@@ -381,6 +382,8 @@ pub(super) struct OpenGather {
     /// Its object is instanced ([`nw_content::gathering::InstancedGathers`]): the gather is the
     /// gatherer's own.
     instanced: bool,
+    /// Where its gatherer goes ([`gather_place`]), for a gatherable that aligns its gatherer.
+    place: Option<InteractionPlace>,
     /// It gathers a group node ([`GroupWork`]), which holds its work and its end.
     group: bool,
 }
@@ -474,24 +477,78 @@ impl GatherImpacts {
 }
 
 /// What the player's script reads of its open gather ([`super::script_step`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ScriptGather<'a> {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ScriptGather {
     /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
     /// ([`super::gear::Gear::hold_tool`]).
     pub(super) tool_slot: Option<u32>,
-    /// The gatherable's gathering type ([`Gatherable::gathering_type`]).
-    pub(super) kind: Option<&'a str>,
+    /// The gatherable's action and type.
+    pub(super) work: GatheringWork,
     /// The tag of the animation the gather plays ([`Gatherables::gathering_tag`]).
     pub(super) tag: Option<u32>,
+    /// Where its gatherer goes.
+    pub(super) place: Option<InteractionPlace>,
+}
+
+/// How far a gatherer stands from the object's gather radius with a tool, m (`One Handed
+/// Gathering Distance` of `playerbaseattributes.pbadb`, which `FUN_144900530` reads and
+/// `FUN_144900050` gives). The two-handed one, 1.45 m, is for an item that goes in the slot
+/// `two-hand`; no tool does.
+const TOOL_REACH_M: f32 = 0.95;
+/// The same with no tool, for the `Restriction`s of [`NO_TOOL_RESTRICTIONS`]; 0 for any other
+/// (`FUN_144901500`).
+const HAND_REACH_M: f32 = 1.0;
+/// `NoToolNecessary`, `ToolOptional` and `ItemRequired`.
+const NO_TOOL_RESTRICTIONS: [u8; 3] = [1, 3, 4];
+
+/// Where a gatherer at `from` goes to gather the object at `thing` of gather radius `radius_m`
+/// and way up `up`, with `reach_m` more between them (`FUN_144901500`): on the line from the
+/// object to it, at its own height, turned to a point `radius_m` beside the object; `None` on
+/// the object itself, where the line has no way.
+fn gather_place(
+    from: Position,
+    thing: Position,
+    (radius_m, up): (f32, [f32; 3]),
+    reach_m: f32,
+) -> Option<InteractionPlace> {
+    let away = [from.x - thing.x, from.y - thing.y];
+    let distance_m = away[0].hypot(away[1]);
+    if distance_m == 0.0 {
+        return None;
+    }
+    let away = away.map(|part| part / distance_m);
+    let stand_m = radius_m + reach_m;
+    let stand = [
+        away[0].mul_add(stand_m, thing.x),
+        away[1].mul_add(stand_m, thing.y),
+        from.z,
+    ];
+    let beside = [
+        -up[2] * away[1],
+        up[2] * away[0],
+        up[0] * away[1] - up[1] * away[0],
+    ];
+    let way = [
+        beside[0].mul_add(radius_m, thing.x - stand[0]),
+        beside[1].mul_add(radius_m, thing.y - stand[1]),
+        beside[2] * radius_m,
+    ];
+    let length = way.iter().map(|part| part * part).sum::<f32>().sqrt();
+    (length > 0.0).then(|| InteractionPlace {
+        way: way.map(|part| part / length),
+        stand,
+        thing: [thing.x, thing.y, from.z],
+        keeps_off: radius_m > 0.0,
+    })
 }
 
 /// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player's
 /// script reads it, with the rows of `gatherables`; `None` when the player gathers nothing.
-pub(super) fn script_gather<'a>(
-    open: &'a [OpenGather],
+pub(super) fn script_gather(
+    open: &[OpenGather],
     gatherables: &nw_content::gathering::Gatherables,
     number: u64,
-) -> Option<ScriptGather<'a>> {
+) -> Option<ScriptGather> {
     let gather = open.iter().find(|gather| gather.number == number)?;
     let together = open
         .iter()
@@ -499,11 +556,20 @@ pub(super) fn script_gather<'a>(
         .count();
     Some(ScriptGather {
         tool_slot: tool_slot(&gather.gatherable),
-        kind: gather.gatherable.gathering_type.as_deref(),
+        work: GatheringWork {
+            action_tag: gather.gatherable.action_tag(),
+            kind: gather
+                .gatherable
+                .gathering_type
+                .as_deref()
+                .map_or(0, lowercase_crc32),
+            restriction: gatherables.restriction(&gather.gatherable),
+        },
         tag: gatherables.gathering_tag(
             lowercase_crc32(&gather.gatherable.id),
             u32::try_from(together).unwrap_or(u32::MAX),
         ),
+        place: gather.place,
     })
 }
 
@@ -745,6 +811,12 @@ impl SimWorld {
             let chance = self.instant_gather_chance(entity, &gatherable);
             self.dice.chance(chance)
         };
+        let place = self
+            .content
+            .gatherables
+            .aligns(&gatherable)
+            .then(|| self.gathered_thing((mob, object), point, request.gatherable))
+            .flatten();
         let started: Result<u8, ()> = match (mob, point) {
             (None, _) if let Some(object) = object => {
                 // One player gathers a start object at a time.
@@ -840,6 +912,17 @@ impl SimWorld {
         }
         let started = gather_started(request.target_entity, &mut player.gathers, run);
         player.extra_members.extend(started);
+        let place = place.and_then(|(thing, spot)| {
+            let restriction = self.content.gatherables.restriction(&gatherable);
+            let reach_m = if tool_efficiency.is_some() {
+                TOOL_REACH_M
+            } else if NO_TOOL_RESTRICTIONS.contains(&restriction) {
+                HAND_REACH_M
+            } else {
+                0.0
+            };
+            gather_place(position, thing, spot, reach_m)
+        });
         let waits_for_impact = tool_efficiency.is_some()
             && request
                 .gatherable
@@ -858,6 +941,7 @@ impl SimWorld {
             efficiency,
             end_ms: now_ms.saturating_add(duration_ms),
             waits_for_impact,
+            place,
             gatherers,
             instanced,
             group: group.is_some(),
@@ -873,6 +957,30 @@ impl SimWorld {
             self.gate_switch_started(object);
             self.encounter_objects.gather_started(object);
         }
+    }
+
+    /// Where the thing of a gather of gatherable `kind` (the CRC-32 of its lowercase id) stands:
+    /// the mob, the start object or switch, or the level's `point`; with its gather radius, m, and
+    /// its way up. A corpse has no radius (906 of 910 creature slices of build 25810808 hold 0).
+    fn gathered_thing(
+        &self,
+        (mob, object): (Option<u64>, Option<u64>),
+        point: Option<(usize, Position)>,
+        kind: Option<u32>,
+    ) -> Option<(Position, (f32, [f32; 3]))> {
+        if let Some(mob) = mob {
+            let (at, _) = self.mobs.places(mob)?;
+            return Some((at, (0.0, crate::player_content::UP)));
+        }
+        if let Some((point, at)) = point {
+            return Some((at, self.content.gather_spots.at(point)));
+        }
+        let object = object?;
+        let at = self
+            .encounter_objects
+            .place_of(object)
+            .or_else(|| self.gate_switch_place(object))?;
+        Some((at, self.content.gather_spots.of_kind(kind?)))
     }
 
     /// Player `number` gathers water at `now_ms` (interaction kind 15; craft2 report, retail
@@ -918,6 +1026,7 @@ impl SimWorld {
             efficiency: HAND_EFFICIENCY,
             end_ms: now_ms.saturating_add(duration_ms),
             waits_for_impact: false,
+            place: None,
             gatherers: NO_GATHERERS,
             instanced: false,
             group: false,
@@ -2812,6 +2921,30 @@ pub(crate) mod tests {
 
     /// The retail threshold effects of Strength 25 and 250 and Constitution 50 (build 25810808)
     /// add mining efficiency, yield and luck to a player that holds their abilities.
+    /// A gatherer 3 m east of a beech (`BeechTree_a`, `GatheringRadius` 0.85) goes to 1.8 m from
+    /// it and turns to 0.85 m beside it; one on the tree has no way to go (`FUN_144901500`).
+    #[test]
+    fn a_gatherer_goes_to_the_gather_radius_and_turns_beside_the_tree() {
+        const BEECH_RADIUS_M: f32 = 0.85;
+        const NEAR: f32 = 1e-5;
+        let at = |x: f32, z: f32| Position { x, y: 0.0, z };
+        let spot = (BEECH_RADIUS_M, crate::player_content::UP);
+        let place = super::gather_place(at(3.0, 1.0), at(0.0, 0.0), spot, super::TOOL_REACH_M)
+            .expect("a place");
+        let length = 1.8_f32.hypot(BEECH_RADIUS_M);
+        for (got, wanted) in [
+            (place.stand, [1.8, 0.0, 1.0]),
+            (place.way, [-1.8 / length, BEECH_RADIUS_M / length, 0.0]),
+            (place.thing, [0.0, 0.0, 1.0]),
+        ] {
+            for (got, wanted) in got.into_iter().zip(wanted) {
+                assert!((got - wanted).abs() < NEAR, "{place:?}");
+            }
+        }
+        assert!(place.keeps_off);
+        assert!(super::gather_place(at(0.0, 1.0), at(0.0, 0.0), spot, 0.0).is_none());
+    }
+
     #[test]
     fn the_attribute_threshold_effects_add_gathering_efficiency_yield_and_luck() {
         use nw_content::attribute_bonuses::AttributeBonuses;
@@ -3743,8 +3876,13 @@ pub(crate) mod tests {
             script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
             Some(ScriptGather {
                 tool_slot: Some(MINING_SLOT),
-                kind: Some(MINING_ACTION),
+                work: GatheringWork {
+                    action_tag: MINING_ACTION,
+                    kind: lowercase_crc32(MINING_ACTION),
+                    ..GatheringWork::default()
+                },
                 tag: None,
+                place: None,
             })
         );
         assert_eq!(

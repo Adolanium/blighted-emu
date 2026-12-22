@@ -20,8 +20,8 @@ use nw_content::fishing::FishingRules;
 use nw_content::game_mode_rewards::ModeRewards;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::gathering::{
-    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRules, Gatherables,
-    InstancedGathers, ToolEfficiencies,
+    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRadii, GatherRules,
+    Gatherables, InstancedGathers, ToolEfficiencies,
 };
 use nw_content::instances::InstanceCatalog;
 use nw_content::interact_tags::{InteractTags, gatherable_tags, variant_tags};
@@ -1161,6 +1161,8 @@ pub struct PlayerContent {
     pub gatherables: Gatherables,
     /// The gatherable points of the sim's level, by gatherable: a gather needs one in reach.
     pub gather_points: PlacedPoints,
+    /// The gather radius and the up way of the objects on those points.
+    pub gather_spots: GatherSpots,
     /// The lore points of the sim's level, by lore id: a lore read needs one in reach.
     pub lore_points: PlacedPoints,
     /// The time of day of the sim level's spawns, gatherable points and encounter slices.
@@ -1791,6 +1793,71 @@ impl<'a> CapitalsOnPoints<'a> {
     }
 }
 
+/// The way up of an object that stands straight.
+pub(crate) const UP: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// The objects on the gatherable points of a level, as their gatherers go to them, by the index
+/// of the point.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherSpots {
+    /// The gather radius of each, m; 0 for a point of no known radius (Inferred: the class's own
+    /// first value, `FUN_143361f40`).
+    radii_m: Vec<f32>,
+    /// The way up of each capital that does not stand straight.
+    tilted: HashMap<usize, [f32; 3]>,
+    /// The radii of the variants.
+    radii: GatherRadii,
+}
+
+impl GatherSpots {
+    /// The objects on `points`: a point's own radius, or else that of the variant of the capital
+    /// on it, or else the one that all variants of its gatherable have.
+    fn of(points: &[GatherablePoint], capitals: &[Capital], radii: GatherRadii) -> Self {
+        let on_points = CapitalsOnPoints::of(capitals);
+        let mut tilted = HashMap::new();
+        let radii_m = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                if let Some(radius_m) = point.radius_m {
+                    return radius_m;
+                }
+                let capitals = on_points.on(point.position);
+                if let Some(capital) = capitals.first() {
+                    let up = nw_formats::rigid::rotate(capital.rotation, UP);
+                    if up != UP {
+                        tilted.insert(index, up);
+                    }
+                }
+                capitals
+                    .iter()
+                    .find_map(|capital| radii.of_variant(capital.variant_name.as_deref()?))
+                    .or_else(|| radii.of_kind(point.gatherable_id))
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self {
+            radii_m,
+            tilted,
+            radii,
+        }
+    }
+
+    /// The gather radius, m, and the way up of an object of the gatherable whose lowercase id has
+    /// the CRC-32 `crc` on no point of the level.
+    pub fn of_kind(&self, crc: u32) -> (f32, [f32; 3]) {
+        (self.radii.of_kind(crc).unwrap_or_default(), UP)
+    }
+
+    /// The gather radius, m, and the way up of the object on point `index`.
+    pub fn at(&self, index: usize) -> (f32, [f32; 3]) {
+        (
+            self.radii_m.get(index).copied().unwrap_or_default(),
+            self.tilted.get(&index).copied().unwrap_or(UP),
+        )
+    }
+}
+
 /// The [`CAPITAL_ON_POINT_M`] cell of `position`.
 fn on_point_cell(position: [f32; 3]) -> [i64; 3] {
     // A world coordinate over a centimetre fits an i64.
@@ -2101,6 +2168,11 @@ impl PlayerContent {
                 level_gatherables
                     .iter()
                     .map(|point| (point.gatherable_id, Position::of_point(point.position))),
+            ),
+            gather_spots: GatherSpots::of(
+                level_gatherables,
+                &level.capitals,
+                GatherRadii::from_tables(tables),
             ),
             time_of_day: TimedPlaces::of(level),
             lore_points: PlacedPoints::of(

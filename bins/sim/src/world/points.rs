@@ -22,6 +22,7 @@ use super::attack::Vitals;
 use super::progression::{TerritoryRefusal, territory_pool_of_standing};
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, send_now};
+use crate::player_content::PlayerContent;
 
 /// The `m_chosenMagnifyBehavior` retail sends (5 for the new character of newchar 2026-09-18
 /// and the level 66 character of NH-MSQ-2.1; the client sets it with 6397, which this server
@@ -217,6 +218,19 @@ impl Attributes {
                 Some((id, self.value(rules, id)))
             })
             .collect()
+    }
+}
+
+impl Player {
+    /// The value of each attribute, by its number, with the points its held effects add (food).
+    pub(super) fn attribute_values(&self, content: &PlayerContent) -> [u32; ATTRIBUTE_COUNT] {
+        let effects = &self.status_effects;
+        std::array::from_fn(|index| {
+            let id = u32::try_from(index).unwrap_or(u32::MAX);
+            self.attributes
+                .value(&content.progression.points, id)
+                .saturating_add(effects.attribute_bonus(&content.status_effects, index))
+        })
     }
 }
 

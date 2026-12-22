@@ -26,8 +26,9 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerMusic};
-use nw_content::music::{MUSIC_TRADESKILL, Song};
+use nw_content::music::{MUSIC_TRADESKILL, MusicRules, Song};
 use nw_content::music_charts::ChartNote;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::gde::AssetId;
 use nw_messages::items::FullList;
 use nw_messages::list_delta::{ListChange, ReplicatedList};
@@ -420,12 +421,27 @@ impl Performances {
         })
     }
 
-    /// The stage of the performance `performer` plays in; `Unknown` (0) for none.
-    pub(super) fn stage_of(&self, performer: u64) -> PerformanceStage {
-        self.by_number
+    /// What the script reads of the performance `performer` plays in, with the songs of `music`.
+    pub(super) fn script_performance(
+        &self,
+        performer: u64,
+        music: &MusicRules,
+    ) -> ScriptPerformance {
+        let own = self
+            .by_number
             .values()
-            .find(|performance| performance.played_by(performer))
-            .map_or(PerformanceStage::Unknown, |performance| performance.stage)
+            .find(|performance| performance.played_by(performer));
+        own.map_or_else(ScriptPerformance::default, |performance| {
+            let scored = performance.score.0 > 0;
+            let score = f64::from(performance.performance_score());
+            let grade = scored.then(|| music.grade(score)).flatten();
+            let sheet = performance.sheet.and_then(|sheet| music.sheet(sheet));
+            ScriptPerformance {
+                stage: performance.stage,
+                grade: grade.map(|(_, grade)| lowercase_crc32(&grade.name)),
+                instrument: sheet.and_then(|sheet| music.instrument_slot(&sheet.instrument)),
+            }
+        })
     }
 
     /// The performance of performer `performer`.
@@ -434,6 +450,28 @@ impl Performances {
             .iter_mut()
             .find(|(_, performance)| performance.played_by(performer))
             .map(|(number, performance)| (*number, performance))
+    }
+}
+
+/// What a player's script reads of the performance the player plays in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScriptPerformance {
+    /// The stage; `Unknown` (0) for none.
+    pub(super) stage: PerformanceStage,
+    /// The lowercase CRC-32 of the grade of its score, once it has one.
+    pub(super) grade: Option<u32>,
+    /// The paperdoll slot of the picked sheet's instrument.
+    pub(super) instrument: Option<u32>,
+}
+
+impl Default for ScriptPerformance {
+    /// A player's that plays in none.
+    fn default() -> Self {
+        Self {
+            stage: PerformanceStage::Unknown,
+            grade: None,
+            instrument: None,
+        }
     }
 }
 

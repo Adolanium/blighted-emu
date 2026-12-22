@@ -142,6 +142,10 @@ pub(super) struct AbilityRecord {
 /// rune list tests `IfChargeAmount Equal 100`, a full charge).
 pub(super) const MAX_CHARGE: f32 = 100.0;
 
+/// The most charge of one gain: `javelin.heartgem-max-charge-per-gain`, the client's own value
+/// (`FUN_14616d7b0`), which no config layer of ours sets.
+const MOST_CHARGE_PER_GAIN: f32 = 6.0;
+
 /// A player's heart rune charge (`MB::ChargeComponentReplicatedState`, own component 48): the
 /// damage rows' `AttackRuneCharge` and `HitRuneCharge` points fill it (Observed: player attack
 /// rows hold 0.3 to 2 points a hit, mob rows 0.1625 for the player they hit, and retail's own
@@ -159,10 +163,11 @@ impl RuneCharge {
         self.points
     }
 
-    /// Adds `points` (a hit's rune charge), up to the most.
+    /// Adds `points` (a hit's rune charge), up to the most of one gain and of the charge
+    /// (`FUN_146836050`).
     pub(super) fn gain(&mut self, points: f32) {
         if points > 0.0 {
-            self.add(points);
+            self.add(points.min(MOST_CHARGE_PER_GAIN));
         }
     }
 
@@ -447,6 +452,7 @@ impl AbilityRun {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
                 StepAction::CooldownReady(ability) => self.ready(ability, record),
+                StepAction::GainCharge(points) => self.charge.gain(points),
                 StepAction::TakeFreeUse(ability) => {
                     *self.free_uses_taken.entry(ability).or_default() += 1;
                 }
