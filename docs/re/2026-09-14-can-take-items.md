@@ -77,20 +77,11 @@ server builds the bag's first list is **Unknown** (the loot table is `FTUE_Arche
 enumeration of the `perk_data` datasheets reproduces it (sorted/unsorted sheet orders and row
 positions all miss). Records go out without perks until the rule is known.
 
-## 5. The Ghidra setup
+## 5. Where the C text is
 
-**Observed.** The project `<re-scratch>/ghidra-25810808/NewWorld25810808.gpr` holds an analyzed
-`NewWorld.exe` of build `25810808`. Ghidra 12.1.4 runs it headless; the Java scripts are in
-`tools/ghidra/scripts/` (find a string's xrefs and decompile the owners, decompile
-at an address, dump bytes, resolve a vtable's owner class). Example:
-
-```
-$GHIDRA/support/analyzeHeadless <re-scratch>/ghidra-25810808 NewWorld25810808 \
-    -process NewWorld.exe -noanalysis -scriptPath tools/ghidra/scripts \
-    -postScript FindAndDecompile.java "PlayerTradeComponent - CanTakeItems" out.txt
-```
-
-Jython is not installed in this Ghidra; Java scripts work.
+**Observed.** The full function sweep of build `25810808` holds the C text of 354,577 of the
+354,594 functions of `NewWorld.exe` ([note](2026-09-16-full-function-sweep.md)). Read it there: a
+new Ghidra run is not needed.
 
 ## 6. Consequence
 
