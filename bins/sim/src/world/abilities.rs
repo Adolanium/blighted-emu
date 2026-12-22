@@ -1197,7 +1197,7 @@ impl SimWorld {
 
     /// The living players but `caster` and its PvP foes ([`SimWorld::pvp_foes`]), with their
     /// bodies, as a shot meets them (by entity bits).
-    fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
+    pub(super) fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
         let mut query = self.world.query::<(Entity, &super::Body, &super::Vitals)>();
         let living: Vec<(Entity, Position)> = query
             .iter(&self.world)

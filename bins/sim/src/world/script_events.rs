@@ -21,13 +21,15 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind};
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::script_hits::PlayedSequence;
+use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::CastKind;
-use nw_formats::rigid::{Rigid, quat_from_euler_deg};
+use nw_formats::rigid::{Rigid, quat_from_euler_deg, rotate};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAction, StepEvent};
 use nw_sim_core::tick::nearest_ms;
 
 use crate::combat::{AttackOutcome, AttackRefusal};
+use crate::mobs::Capsule;
 
 use super::abilities::fresh_aim;
 use super::attack::{Aim, Pace, PlayerSwing, Vitals};
@@ -149,6 +151,32 @@ fn own_shape(step: &DamageStep) -> Option<ShapeKind> {
             half_extents_m: step.box_m.map(|size| size * HALF),
         }),
     }
+}
+
+/// Where the client casts the shape of the hit `step` on its joint, with the camera `pitch_rad`
+/// down (Observed, `FUN_1446050d0`): the look's pitch turns the offset about the joint's x and
+/// goes on after the step's own turn; the shape's end as its middle comes last.
+fn cast_place(step: &DamageStep, pitch_rad: f32) -> Rigid {
+    let tilt = quat_from_euler_deg([-pitch_rad.to_degrees(), 0.0, 0.0]);
+    let half_length_m = match own_shape(step) {
+        Some(ShapeKind::Capsule { half_height_m, .. }) if step.end_as_center => half_height_m,
+        Some(ShapeKind::Box { half_extents_m }) if step.end_as_center => half_extents_m[2],
+        _ => 0.0,
+    };
+    Rigid::translation(rotate(tilt, step.offset_m))
+        .then_local(&Rigid::rotation(quat_from_euler_deg(step.rotation_deg)))
+        .then_local(&Rigid::rotation(tilt))
+        .then_local(&Rigid::translation([0.0, 0.0, half_length_m]))
+}
+
+/// The change from a hit's place with a level look, as the tables hold it, to its place with the
+/// camera `pitch_rad` down; `None` for a step that does not use the pitch.
+fn pitch_change(step: &DamageStep, pitch_rad: f32) -> Option<Rigid> {
+    step.camera_pitch.then(|| {
+        cast_place(step, 0.0)
+            .inverse()
+            .then_local(&cast_place(step, pitch_rad))
+    })
 }
 
 /// The shapes of a hit from the start of its span to its end, in the space of the body.
@@ -348,8 +376,9 @@ impl SimWorld {
             tracing::warn!(attacker = ?connection, row = damage.row, "script hit of an unknown row");
             return Vec::new();
         };
-        if damage.allies_only {
-            tracing::warn!(attacker = ?connection, row, "script hit on allies has no effect");
+        // Only `Sacrifice_DeathsDoor` hits its own player: the client asks for that death itself
+        // ([`SimWorld::give_up_deaths_door`]).
+        if damage.hits_self {
             return Vec::new();
         }
         let frame_ms = nearest_ms(f64::from(batch.frame_s));
@@ -375,6 +404,7 @@ impl SimWorld {
             .hits_made
             .go_on((mark, damage.key), new_pulse, first);
         let met = hit.met.clone();
+        let pitch_rad = player.view.map_or(0.0, |view| view.pitch);
         let mut swept = swept_in_body(&shapes, span);
         if !known {
             tracing::debug!(
@@ -397,12 +427,22 @@ impl SimWorld {
                 to: place,
             }));
         }
+        if let Some(change) = pitch_change(damage, pitch_rad) {
+            for shape in &mut swept {
+                shape.from = shape.from.then_local(&change);
+                shape.to = shape.to.then_local(&change);
+            }
+        }
         let frame = body_frame(batch.at, batch.yaw);
         for shape in &mut swept {
             shape.from = frame.then_local(&shape.from);
             shape.to = frame.then_local(&shape.to);
         }
-        let places = self.attack_places(entity);
+        let places = if damage.allies_only {
+            self.friends_by_number(entity)
+        } else {
+            self.attack_places(entity)
+        };
         let mut touched: Vec<(u64, Option<MetVolume>)> = Vec::new();
         for (target, at, body) in &places {
             if met.contains(target) || touched.iter().any(|(other, _)| other == target) {
@@ -440,6 +480,17 @@ impl SimWorld {
                 .go_on((mark, damage.key), false, span);
             hit.met.extend(touched.iter().map(|(target, _)| *target));
         }
+        if damage.allies_only {
+            // The rows of these hits deal no damage: their abilities put their effects on the
+            // friend (`1H_Flail_Ability_Blast_Ally`: `Status_Flail_AuraBlast_Haste_Ally`).
+            let row = data
+                .attack(row)
+                .map(|row| RowKey::of(&row.table, &row.damage_id));
+            for (friend, _) in touched {
+                self.run_passives((entity, friend), &[Trigger::Hit], (row, 0), now_ms);
+            }
+            return Vec::new();
+        }
         touched
             .into_iter()
             .map(|(target, volume)| {
@@ -451,6 +502,17 @@ impl SimWorld {
                     Pace::of(false).on(volume),
                     now_ms,
                 )
+            })
+            .collect()
+    }
+
+    /// The friends of `entity` ([`SimWorld::friend_places`]) by their player numbers.
+    fn friends_by_number(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
+        self.friend_places(entity)
+            .into_iter()
+            .filter_map(|(friend, at, body)| {
+                let friend = self.world.get::<Player>(Entity::from_bits(friend))?;
+                Some((friend.number, at, body))
             })
             .collect()
     }
@@ -544,6 +606,44 @@ mod tests {
         assert_eq!((span, hit.met.as_slice()), ([133, 166], &[TARGET][..]));
         assert!(made.go_on((MARK, KEY), true, [166, 200]).0.met.is_empty());
         assert!(made.go_on((MARK + 1, KEY), false, [0, 33]).0.met.is_empty());
+    }
+
+    /// The client turns the offset of a pitched hit, not only the shape (`FUN_1446050d0`): with
+    /// the look straight up, a shape ahead of the joint is over it, and its length points back.
+    #[test]
+    fn a_look_up_lifts_a_pitched_hit() {
+        const AHEAD_M: f32 = 2.0;
+        const HALF_LENGTH_M: f32 = 0.75;
+        const TOLERANCE_M: f32 = 1.0e-5;
+        let step = |camera_pitch| DamageStep {
+            key: KEY,
+            row: 0,
+            hits_self: false,
+            scale: [1.0; 3],
+            offset_m: [0.0, AHEAD_M, 0.0],
+            rotation_deg: [0.0; 3],
+            shape: HitShape::Capsule,
+            radius_m: 1.0,
+            half_height_m: HALF_LENGTH_M,
+            box_m: [0.0; 3],
+            attached: 0,
+            joint: 0,
+            weapon_slot: 0,
+            ammo_slot: 0,
+            through_walls: false,
+            end_as_center: true,
+            camera_pitch,
+            takes_durability: true,
+            allies_only: false,
+        };
+        let look_up = -std::f32::consts::FRAC_PI_2;
+        assert!(pitch_change(&step(false), look_up).is_none());
+        let level = cast_place(&step(true), 0.0);
+        let place = level.then_local(&pitch_change(&step(true), look_up).unwrap());
+        let expected = [0.0, -HALF_LENGTH_M, AHEAD_M];
+        for (got, want) in place.apply([0.0; 3]).into_iter().zip(expected) {
+            assert!((got - want).abs() < TOLERANCE_M, "{place:?}");
+        }
     }
 
     /// The hits kept stay bounded.
