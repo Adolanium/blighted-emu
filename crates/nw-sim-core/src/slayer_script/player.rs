@@ -622,6 +622,11 @@ const PAPERDOLL_MOVE_SCALE: i64 = 0x268c;
 const PAPERDOLL_LOAD_MOVE_SCALES: i64 = 0x26c8;
 const PAPERDOLL_LIMITS_FOUND: i64 = 0x2820;
 const NO_MOVE_SCALE: f32 = 1.0;
+/// Whether the player may not swap loadouts, a byte. Its setter is the table's entry `0x1e0`
+/// (`0x146927eb0`), which the action lists' `DisableLoadoutSwapping` (`FUN_142aee360`) calls
+/// too, and the swap's test `FUN_14679e160` refuses while it is set. The script sets it in a
+/// fight with the loadout screen closed (`FUN_14248a190`, through the ctx's entry `0xf78`).
+pub(super) const PAPERDOLL_SWAPS_BARRED: i64 = 0x2afa;
 /// The paperdoll's weapon states, one for each of [`AMMO_SLOTS`] (`0x1485175a8`): the loaded
 /// ammo is the byte at a state's `+0x10` (the interface's entry `0x338`, `0x146801950`, gives
 /// it for the slot, which the ctx's entry `0x10a8` asks; `FUN_1467ad0e0` takes the ammo of a
@@ -1516,6 +1521,7 @@ pub fn make_player(
         floats([NO_MOVE_SCALE; 4]),
     )?;
     host.fill(paperdoll.at(PAPERDOLL_LIMITS_FOUND), BYTE, Value::Bits(1))?;
+    host.fill(paperdoll.at(PAPERDOLL_SWAPS_BARRED), BYTE, Value::Bits(0))?;
     host.fill(
         paperdoll.at(super::hands::CONSUME_SLOT),
         DWORD,

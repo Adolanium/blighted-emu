@@ -171,11 +171,11 @@ const BODY_STATE_ENTRIES: [u64; 23] = [
 /// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,
 /// `FUN_14682f420`), whether a slot is active (0x140, `FUN_14684ed80`), the scale of the body's
 /// moves (0x1b8, `0x1467f7f30`; 0x1c0, `0x146765f80`, sets it by the equip load and 0x1c8,
-/// `0x1467d5da0`, sets it back to 1) and whether a slot is
-/// sheathed (0x220, `FUN_14684eb40`, which asks the interface). Its entries 0x130,
+/// `0x1467d5da0`, sets it back to 1), the setter that bars loadout swaps (0x1e0, `0x146927eb0`)
+/// and whether a slot is sheathed (0x220, `FUN_14684eb40`, which asks the interface). Its entries 0x130,
 /// the item in a slot, and 0x200 to 0x218, the use tests of that item, the server answers.
 const PAPERDOLL_TABLE: u64 = 0x1_4853_A220;
-const PAPERDOLL_ENTRIES: [u64; 6] = [0x118, 0x140, 0x1B8, 0x1C0, 0x1C8, 0x220];
+const PAPERDOLL_ENTRIES: [u64; 7] = [0x118, 0x140, 0x1B8, 0x1C0, 0x1C8, 0x1E0, 0x220];
 /// The function table of the paperdoll's interface at its offset 0x98 (the constructor stores
 /// it), and the entries of it the ctx calls: the item of an alias's slot (0x48,
 /// `FUN_146800250`), the slot an alias holds now (0x78, `FUN_1467eb620`, from the active map),
