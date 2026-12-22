@@ -51,7 +51,7 @@ const ABILITY_HITS_IN_A_ROW: (i64, u64) = (0x1b0, 0x1_4682_5da0);
 /// `FUN_1448ab7c0`): for each ability that names it in its list at the row's `+0x3e8`, the
 /// handler keeps the time the seconds at `+0x408` are over while a layer plays the action, and
 /// drops it when none does. The action goes on (`0xfa8`, `FUN_1448909f0`, each record): each such
-/// ability whose time came activates, once. The columns are `InAction` and `InActionTime`
+/// ability whose time came activates, once. The columns are `InSequence` and `InSequenceTime`
 /// (Inferred from the seconds and the columns' order).
 const ABILITY_ACTION_CHANGES: (i64, u64) = (0x110, 0x1_4693_5600);
 const ABILITY_ACTION_GOES_ON: (i64, u64) = (0x138, 0x1_4688_0e60);

@@ -545,14 +545,15 @@ pub enum StepAction {
     /// From now on the body stops at what it meets at this angle or more, degrees, between its
     /// way and the outward side; or it slides again.
     HaltArc(Option<f32>),
-    /// The player starts or leaves the action of the name CRC: the seconds (`InActionTime`) of
-    /// each ability that names it in its `InAction` start now while a layer plays it, and stop
-    /// when none does.
+    /// The player starts or leaves the fragment of the name CRC: the seconds (`InSequenceTime`)
+    /// of each ability that names it in its `InSequence` start now while a layer plays it, and
+    /// stop when none does (`FUN_146935600`; `FUN_1467a25c0`: a character with a script has the
+    /// sequence columns, the others `InAction`).
     ActionChanges(u32),
-    /// The action of the name CRC goes on for the record: each ability that names it in its
-    /// `InAction` and whose seconds are over activates, once.
+    /// The fragment of the name CRC goes on for the record: each ability that names it in its
+    /// `InSequence` and whose seconds are over activates, once.
     ActionGoesOn(u32),
-    /// The action of the name CRC is done: each ability that names it in its `AfterAction`
+    /// The fragment of the name CRC is done: each ability that names it in its `AfterSequence`
     /// activates.
     AfterAction(u32),
     /// Grit goes on or off, with the damage row it is for (its id CRC, 0 for none).

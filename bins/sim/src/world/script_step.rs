@@ -1013,12 +1013,19 @@ pub(super) fn run_body(
             own_mps[2],
         ],
     };
+    let playing = run
+        .layers
+        .iter()
+        .filter_map(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .map(lowercase_crc32)
+        .collect();
     let batch = (!events.is_empty()).then_some(ScriptBatch {
         entity,
         at: tracked.position,
         yaw: step.yaw,
         frame_s,
         layers,
+        playing,
         events,
     });
     BodyRun {

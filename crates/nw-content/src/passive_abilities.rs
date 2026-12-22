@@ -44,6 +44,10 @@
 //! ([`ALWAYS_ON_TRIGGERS`]; **Inferred**: the row names no event, and its effects only change a
 //! hit). An active ability's own row (`IsActiveAbility`) is no passive.
 //!
+//! A row can also need or follow what the holder plays: `InSequence` with `InSequenceTime`,
+//! `OnInActionLongEnough` and `AfterSequence` ([`Condition::PlaysFor`],
+//! [`Trigger::PlayedLongEnough`], [`Trigger::AfterSequence`]; Observed in the client's code).
+//!
 //! A row with any other condition column ([`PassiveAbility::unread_conditions`]) never fires:
 //! the engine cannot tell whether it holds. Effect columns the engine does not carry out are
 //! listed in [`PassiveAbility::unread_effects`].
@@ -142,6 +146,12 @@ pub enum Trigger {
     /// `Global_Tools_HasteOnGather`, the `EquipAbility` of `PerkID_Tools_HasteOnGather`,
     /// self-applies `Status_Perk_Tool_HasteOnGather`).
     GatheringComplete,
+    /// The holder played a fragment of the row's `InSequence` for its `InSequenceTime`
+    /// (`OnInActionLongEnough`), once in each play (Observed: `FUN_146880e60`).
+    PlayedLongEnough,
+    /// The holder's play of a fragment of the row's `AfterSequence` ended. Only a row with no
+    /// other trigger starts so (Observed: `FUN_1467664f0`).
+    AfterSequence,
 }
 
 impl Trigger {
@@ -370,6 +380,21 @@ pub enum Condition {
     /// The consumable the event used is none of these items (`IsNotConsumableIds`), by CRC-32
     /// of the lowercase item id.
     NotUsedConsumable(Vec<u32>),
+    /// The holder has played one of these fragments (`InSequence`), by CRC-32 of the lowercase
+    /// name, for this long (`InSequenceTime`). Observed (`FUN_1467a25c0`): a character that runs
+    /// a compiled script checks these columns, and `InAction` with `InActionTime` count for the
+    /// others only; every row that fills `InAction` fills `InSequence` too.
+    PlaysFor {
+        /// The fragments.
+        fragments: Vec<u32>,
+        /// How long, ms.
+        ms: u64,
+    },
+    /// The play that ended was of one of these fragments (`AfterSequence`), by CRC-32 of the
+    /// lowercase name.
+    PlayEnded(Vec<u32>),
+    /// The holder is in combat (`IsInCombatState`) or is not (`IsNotInCombatState`).
+    InCombat(bool),
 }
 
 /// Which cooldowns a cooldown effect changes (`CDRImmediatelyOptions`).
@@ -519,6 +544,7 @@ impl PassiveAbility {
             (row.on_executed, Trigger::Executed),
             (row.on_contributed_kill, Trigger::ContributedKill),
             (row.on_gathering_complete, Trigger::GatheringComplete),
+            (row.on_in_action_long_enough, Trigger::PlayedLongEnough),
         ]
         .into_iter()
         .filter(|(set, _)| *set == Some(true))
@@ -528,6 +554,8 @@ impl PassiveAbility {
         let effects = effects_of(row);
         let triggers = if !triggers.is_empty() {
             triggers
+        } else if filled(row.after_sequence.as_deref()).is_some() {
+            vec![Trigger::AfterSequence]
         } else if row.is_active_ability != Some(true)
             && !effects.is_empty()
             && effects.iter().all(Effect::changes_hit)
@@ -539,18 +567,23 @@ impl PassiveAbility {
         let stackable = row.is_stackable_ability == Some(true);
         Some(Self {
             id: row.ability_id.clone(),
-            triggers,
             requires: [&row.required_ability_id, &row.required_equipped_ability_id]
                 .into_iter()
                 .filter_map(|cell| filled(cell.as_deref()))
                 .map(str::to_owned)
                 .collect(),
             helps: filled(row.required_equipped_ability_id.as_deref()).map(str::to_owned),
-            conditions: conditions_of(row),
+            conditions: conditions_of(row)
+                .into_iter()
+                .chain(
+                    triggers
+                        .contains(&Trigger::AfterSequence)
+                        .then(|| Condition::PlayEnded(crcs_of(row.after_sequence.as_deref()))),
+                )
+                .collect(),
+            triggers,
             effects,
-            // An activation cooldown is a few seconds.
-            cooldown_ms: (row.activation_cooldown.unwrap_or_default().max(0.0) * MS_PER_SECOND)
-                .round() as u64,
+            cooldown_ms: seconds_cell_ms(row.activation_cooldown),
             stack_max: if stackable {
                 row.is_stackable_max
                     .and_then(|max| u32::try_from(max).ok())
@@ -583,6 +616,11 @@ fn perform_trigger(cell: Option<&str>) -> Option<Trigger> {
         AFTER_PERFORM => Some(Trigger::AfterPerformed),
         _ => None,
     }
+}
+
+/// The milliseconds of a cell of a few seconds; 0 for an empty one.
+fn seconds_cell_ms(cell: Option<f64>) -> u64 {
+    (cell.unwrap_or_default().max(0.0) * MS_PER_SECOND).round() as u64
 }
 
 /// The CRC-32 of each lowercase id of a list cell.
@@ -776,6 +814,21 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     if !modes.is_empty() {
         conditions.push(Condition::NotInGameModes(modes));
     }
+    let fragments = crcs_of(row.in_sequence.as_deref());
+    if !fragments.is_empty() {
+        conditions.push(Condition::PlaysFor {
+            fragments,
+            ms: seconds_cell_ms(row.in_sequence_time),
+        });
+    }
+    for (cell, in_combat) in [
+        (row.is_in_combat_state, true),
+        (row.is_not_in_combat_state, false),
+    ] {
+        if cell == Some(true) {
+            conditions.push(Condition::InCombat(in_combat));
+        }
+    }
     conditions
 }
 
@@ -890,12 +943,10 @@ fn count(cell: Option<i64>) -> bool {
     cell.is_some_and(|count| count != 0)
 }
 
-/// The condition columns of the combat rows that the engine does not check: action and
-/// sequence windows of the CAGE actions, slayer script conditions, hit counters, grit, markers,
+/// The condition columns of the combat rows that the engine does not check: slayer script
+/// conditions, hit counters, grit, markers,
 /// crowds, ammo and cooldown checks.
 const UNREAD_CONDITIONS: &[Filled] = &[
-    ("InAction", |row| text(&row.in_action)),
-    ("InSequence", |row| text(&row.in_sequence)),
     ("SlayerScriptCondition", |row| {
         text(&row.slayer_script_condition)
     }),
@@ -931,12 +982,6 @@ const UNREAD_CONDITIONS: &[Filled] = &[
     ("LoadedAmmoCount", |row| count(row.loaded_ammo_count)),
     ("OnEventConditionalActivationChance", |row| {
         row.on_event_conditional_activation_chance == Some(true)
-    }),
-    ("IsInCombatState", |row| {
-        row.is_in_combat_state == Some(true)
-    }),
-    ("IsNotInCombatState", |row| {
-        row.is_not_in_combat_state == Some(true)
     }),
     ("MyAfflictionType", |row| text(&row.my_affliction_type)),
 ];
@@ -1066,6 +1111,17 @@ impl PassiveAbilities {
             helpers,
             hits,
         }
+    }
+
+    /// The fragments of each `InSequence` condition of the abilities.
+    pub fn play_conditions(&self) -> impl Iterator<Item = &[u32]> {
+        self.abilities
+            .iter()
+            .flat_map(|ability| &ability.conditions)
+            .filter_map(|condition| match condition {
+                Condition::PlaysFor { fragments, .. } => Some(fragments.as_slice()),
+                _ => None,
+            })
     }
 
     /// The ability of id `id` (case does not matter).
@@ -1416,14 +1472,13 @@ mod tests {
 
     #[test]
     fn a_row_with_an_unread_condition_never_fires() {
-        // Retail row: the cooldown cut needs the Clear Out action window.
+        // Retail row, with a condition on a grit the engine does not follow.
         let ability = PassiveAbility::of_row(&row(serde_json::json!({
             "ability_id": "Upgrade_WarHammer_ClearOut_CDRonHit",
             "cdr_immediately_options": "AbilitySpecific",
             "cooldown_id": "Ability_WarHammer_ClearOut",
             "cooldown_timer": -0.05,
-            "in_action": "Ability_WarHammer_ClearOut",
-            "in_action_time": 0.1,
+            "has_grit_active": true,
             "on_hit": true
         })))
         .expect("passive");
@@ -1434,8 +1489,54 @@ mod tests {
                 seconds: -0.05,
             }]
         );
-        assert_eq!(ability.unread_conditions, ["InAction"]);
+        assert_eq!(ability.unread_conditions, ["HasGritActive"]);
         assert!(!ability.fires());
+    }
+
+    #[test]
+    fn a_play_window_and_a_play_end_are_conditions() {
+        // Retail rows (build 25810808).
+        let blocks = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Passive_Greatsword_Def_5",
+            "in_action": "Block_Upperbody",
+            "in_action_time": 2.0,
+            "in_sequence": "Block_UpperBody_Raise,Block_UpperBody",
+            "in_sequence_time": 2.0,
+            "is_in_combat_state": true,
+            "on_in_action_long_enough": true,
+            "stamina": 5
+        })))
+        .expect("passive");
+        assert_eq!(blocks.triggers, [Trigger::PlayedLongEnough]);
+        assert_eq!(
+            blocks.conditions,
+            [
+                Condition::PlaysFor {
+                    fragments: ["Block_UpperBody_Raise", "Block_UpperBody"]
+                        .map(lowercase_crc32)
+                        .to_vec(),
+                    ms: 2_000,
+                },
+                Condition::InCombat(true),
+            ]
+        );
+        assert!(blocks.fires());
+        let dodges = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Global_Common_CDRonDodge",
+            "after_action": "Dodge",
+            "after_sequence": "Dodge_Roll,Dodge_Roll_Fast,Dodge_Roll_Slow",
+            "stamina": 5
+        })))
+        .expect("passive");
+        assert_eq!(dodges.triggers, [Trigger::AfterSequence]);
+        assert_eq!(
+            dodges.conditions,
+            [Condition::PlayEnded(
+                ["Dodge_Roll", "Dodge_Roll_Fast", "Dodge_Roll_Slow"]
+                    .map(lowercase_crc32)
+                    .to_vec()
+            )]
+        );
     }
 
     #[test]

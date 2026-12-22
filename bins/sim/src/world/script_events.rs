@@ -17,6 +17,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_common::logging::PLAY_TARGET;
 use nw_content::combat::CombatData;
+use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind};
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::script_hits::PlayedSequence;
@@ -31,6 +32,7 @@ use crate::combat::{AttackOutcome, AttackRefusal};
 use super::abilities::fresh_aim;
 use super::attack::{Aim, Pace, PlayerSwing, Vitals};
 use super::hit_shape::{MetVolume, PLAYER_CAPSULE, SweptShape, bodies_overlap, body_frame};
+use super::passives::EventCause;
 use super::{Player, Position, SimWorld};
 
 /// The hits a player's script keeps to know which targets each met: more than the hits of the
@@ -52,6 +54,8 @@ pub(super) struct ScriptBatch {
     pub(super) frame_s: f32,
     /// What its layers played, the sequences of the record first, then those it ended.
     pub(super) layers: Vec<Layer>,
+    /// The fragments its layers play after the record, by the CRC-32 of the lowercase name.
+    pub(super) playing: Vec<u32>,
     /// The events, in order.
     pub(super) events: Vec<StepEvent>,
 }
@@ -292,10 +296,24 @@ impl SimWorld {
                         None => tracing::warn!(player = number, "script item use without a slot"),
                     }
                 }
-                StepAction::AddCharge(points) => {
+                StepAction::ActionChanges(_) => {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                        player.abilities.charge.add(*points);
+                        let book = &self.content.passive_abilities;
+                        player.plays.changed(book, &batch.playing, now_ms);
                     }
+                }
+                StepAction::ActionGoesOn(_) => {
+                    let waits = self
+                        .world
+                        .get::<Player>(entity)
+                        .is_some_and(|player| player.plays.any());
+                    if waits {
+                        let cause = EventCause::default();
+                        self.run_own_passives(entity, (Trigger::PlayedLongEnough, cause), now_ms);
+                    }
+                }
+                StepAction::AfterAction(fragment) => {
+                    self.play_ended_passives(entity, *fragment, now_ms);
                 }
                 // The gather moves the tool ([`super::gathering`]), and the client tells of its
                 // loadout window itself.
@@ -598,6 +616,7 @@ mod tests {
                 yaw: 0.0,
                 frame_s: 0.0,
                 layers: Vec::new(),
+                playing: Vec::new(),
                 events: vec![StepEvent { step: None, action }],
             };
             world.land_script_batch(&batch, NOW);

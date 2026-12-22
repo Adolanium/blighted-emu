@@ -120,6 +120,10 @@ pub(super) struct PassiveEvent<'a> {
     pub(super) game_mode: Option<&'a str>,
     /// This sim's instance is mutated.
     pub(super) mutated: bool,
+    /// The holder is in combat.
+    pub(super) in_combat: bool,
+    /// The fragments the holder plays; `None` for a mob, which runs no compiled script.
+    pub(super) plays: Option<&'a PlayWindows>,
     /// What the event applied or used.
     pub(super) cause: EventCause,
 }
@@ -136,6 +140,9 @@ pub(super) struct EventCause {
     /// The consumable item the holder used (`OnUsedConsumable`), by CRC-32 of the lowercase
     /// item id ([`Condition::UsedConsumable`], [`Condition::NotUsedConsumable`]).
     pub(super) consumable: Option<u32>,
+    /// The fragment whose play ended, by CRC-32 of the lowercase name
+    /// ([`Condition::PlayEnded`]).
+    pub(super) ended: Option<u32>,
 }
 
 impl EventCause {
@@ -144,6 +151,54 @@ impl EventCause {
         Self {
             consumable: Some(lowercase_crc32(item)),
             ..Self::default()
+        }
+    }
+}
+
+/// Since when a player plays a fragment of each `InSequence` list
+/// ([`Condition::PlaysFor`]). Observed (`FUN_146935600`): the client keeps such a time from the
+/// first layer that plays one to the end of the last, and `FUN_146880e60` takes the list's time
+/// away once the ability of [`Trigger::PlayedLongEnough`] ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PlayWindows {
+    /// Each open list, with the server time of its start; `None` once its ability ran.
+    open: HashMap<Vec<u32>, Option<u64>>,
+}
+
+impl PlayWindows {
+    /// The layers play the fragments `playing` from `now_ms` on, for the lists of `book`.
+    pub(super) fn changed(&mut self, book: &PassiveAbilities, playing: &[u32], now_ms: u64) {
+        let plays = |list: &[u32]| list.iter().any(|fragment| playing.contains(fragment));
+        self.open.retain(|list, _| plays(list));
+        for list in book.play_conditions().filter(|list| plays(list)) {
+            if !self.open.contains_key(list) {
+                self.open.insert(list.to_vec(), Some(now_ms));
+            }
+        }
+    }
+
+    /// Whether a list is open.
+    pub(super) fn any(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    /// Whether one of `fragments` plays for `ms` at `now_ms`.
+    fn plays_for(&self, fragments: &[u32], ms: u64, now_ms: u64) -> bool {
+        self.open
+            .get(fragments)
+            .copied()
+            .flatten()
+            .is_some_and(|since| since + ms <= now_ms)
+    }
+
+    /// The lists of `ability` count no more in this play.
+    fn spend(&mut self, ability: &PassiveAbility) {
+        for condition in &ability.conditions {
+            if let Condition::PlaysFor { fragments, .. } = condition
+                && let Some(since) = self.open.get_mut(fragments)
+            {
+                *since = None;
+            }
         }
     }
 }
@@ -315,7 +370,7 @@ pub(super) fn fired<'a>(
                 && ability
                     .conditions
                     .iter()
-                    .all(|condition| holds(condition, event, book, (rules, effects)));
+                    .all(|condition| holds(condition, event, book, (rules, effects), now_ms));
             fires.then(|| Fired {
                 ability,
                 copies: copies[id].min(ability.stack_max),
@@ -333,6 +388,7 @@ fn holds(
         &StatusEffectRules,
         (Option<&StatusEffects>, Option<&StatusEffects>),
     ),
+    now_ms: u64,
 ) -> bool {
     let traits = event.row.and_then(|row| book.hit(row));
     let named = |names: &[String], name: Option<&str>| {
@@ -431,6 +487,14 @@ fn holds(
             .cause
             .consumable
             .is_some_and(|item| !items.contains(&item)),
+        Condition::PlaysFor { fragments, ms } => event
+            .plays
+            .is_some_and(|plays| plays.plays_for(fragments, *ms, now_ms)),
+        Condition::PlayEnded(fragments) => event
+            .cause
+            .ended
+            .is_some_and(|fragment| fragments.contains(&fragment)),
+        Condition::InCombat(in_combat) => event.in_combat == *in_combat,
     }
 }
 
@@ -605,6 +669,8 @@ impl SimWorld {
             equip_load: facts.equip_load,
             game_mode: self.instance_run.as_ref().map(|run| run.game_mode()),
             mutated: self.instance_mutation().is_some(),
+            in_combat: player.combat.in_combat(),
+            plays: Some(&player.plays),
             cause,
         };
         fired(
@@ -841,6 +907,9 @@ impl SimWorld {
             }
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.passives.fired(ability, now_ms);
+                if triggers.contains(&Trigger::PlayedLongEnough) {
+                    player.plays.spend(ability);
+                }
             }
         }
         if knockback_m > 0.0 && spawn_index(mob).is_some() {
@@ -883,6 +952,8 @@ impl SimWorld {
             equip_load: None,
             game_mode: self.instance_run.as_ref().map(|run| run.game_mode()),
             mutated: self.instance_mutation().is_some(),
+            in_combat: true,
+            plays: None,
             cause: EventCause::default(),
         };
         let unfired = PassiveReady::default();
@@ -1044,6 +1115,16 @@ impl SimWorld {
         self.run_own_passives(entity, (trigger, cause), now_ms);
     }
 
+    /// The play of fragment `fragment` (CRC-32 of the lowercase name) by player `entity` ended at
+    /// `now_ms` ([`Trigger::AfterSequence`]).
+    pub(super) fn play_ended_passives(&mut self, entity: Entity, fragment: u32, now_ms: u64) {
+        let cause = EventCause {
+            ended: Some(fragment),
+            ..EventCause::default()
+        };
+        self.run_own_passives(entity, (Trigger::AfterSequence, cause), now_ms);
+    }
+
     /// The heal of `healed` points that player `healer` gave player `target` at `now_ms` fires
     /// the healer's `OnHealed` passives, the target being the other side. Observed
     /// (`general-other-01`, findings 2026-10-31 ability use wire): retail sent the healer a
@@ -1199,6 +1280,8 @@ mod tests {
             equip_load: None,
             game_mode: None,
             mutated: false,
+            in_combat: false,
+            plays: None,
             cause: EventCause::default(),
         }
     }
