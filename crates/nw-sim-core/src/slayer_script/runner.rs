@@ -240,7 +240,7 @@ mod local_data_tests {
 
     use super::super::CONTROL_FREE;
     use super::super::buses::PlayerAbilities as AbilitiesOfPlayer;
-    use super::super::components::{ComponentTables, Gauge, PlayerVitals};
+    use super::super::components::{ComponentTables, Gauge, PlayerVitals, PredictedEffect};
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
@@ -257,13 +257,19 @@ mod local_data_tests {
     const RECORDS_PER_S: u64 = 30;
     const MS_PER_S: u64 = 1_000;
     const FRAME_S: f32 = 1.0 / RECORDS_PER_S as f32;
+    /// The effect a roll puts on its player at its end (`FUN_1423ed7d0`).
+    const DODGE_END_EFFECT: u32 = 0xc372_dd6a;
 
     static TEMPLATE: OnceLock<RunnerTemplate> = OnceLock::new();
 
     fn template() -> &'static RunnerTemplate {
         TEMPLATE.get_or_init(|| {
             let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::default()).unwrap()
+            let tables = ComponentTables {
+                predicted_effects: [(DODGE_END_EFFECT, PredictedEffect::default())].into(),
+                ..ComponentTables::default()
+            };
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::new(tables)).unwrap()
         })
     }
 
@@ -663,6 +669,22 @@ mod local_data_tests {
         }
         let top = heights.iter().copied().fold(0.0, f32::max);
         assert!((top - RETAIL_TOP_M).abs() < LEVEL_M, "top {top} m");
+    }
+
+    /// A run goes on at full speed after a roll: the roll gives the player a predicted effect at
+    /// its end, and the sprint's start clip is left out while it is held (`FUN_1423ed7d0`,
+    /// `FUN_142402bb0`). The own client traces have it in 203 of 203 rolls straight on.
+    #[test]
+    fn a_run_after_a_roll_has_no_start() {
+        const ROLL: u32 = 4840;
+        const SPRINT: u32 = 3049;
+        const DODGE: &[ClientKey] = &[ClientKey::Forward, ClientKey::Dodge];
+        const RUN: &[ClientKey] = &[ClientKey::Forward];
+        let records = play(
+            &PlayerGear::default(),
+            &[REST, (24, RUN), (2, DODGE), (24, RUN)],
+        );
+        assert_eq!(base(&records), [IDLE, SPRINT_START, ROLL, SPRINT]);
     }
 
     /// A standing jump leaves the floor, comes back to it and ends in the idle.

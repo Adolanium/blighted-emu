@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nw_content::generated::Tables;
+use nw_content::status_effects::StatusEffectRules;
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
@@ -655,6 +656,18 @@ pub struct ComponentTables {
     pub modes_without_mounts: BTreeSet<String>,
     /// The rider's sequences of each mount type.
     pub rider_sequences: RiderSequences,
+    /// The status effects the client puts on and ends itself (`IsClientPredicted`), by the
+    /// lowercase CRC-32 of their id.
+    pub predicted_effects: BTreeMap<u32, PredictedEffect>,
+}
+
+/// A status effect the client puts on itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PredictedEffect {
+    /// The lowercase CRC-32 of each of its categories.
+    pub categories: Vec<u32>,
+    /// `StackMax`.
+    pub most_stacks: u8,
 }
 
 impl ComponentTables {
@@ -693,6 +706,17 @@ impl ComponentTables {
             rider_sequences: RiderSequences::from_rows(
                 tables.mount_type_data.iter().flat_map(|table| &table.rows),
             ),
+            predicted_effects: StatusEffectRules::from_tables(tables)
+                .client_predicted()
+                .map(|rule| {
+                    let categories = rule.categories.iter();
+                    let effect = PredictedEffect {
+                        categories: categories.map(|name| lowercase_crc32(name)).collect(),
+                        most_stacks: rule.stack_max,
+                    };
+                    (rule.crc, effect)
+                })
+                .collect(),
         }
     }
 }
