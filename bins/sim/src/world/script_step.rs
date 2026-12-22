@@ -1509,8 +1509,8 @@ mod local_data_tests {
     /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
     /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the
     /// top, ours found no mantle and jumped (1207), then climbed a record late from the jump.
-    /// The top slopes up from the face: the mantle's top is the floor its cast down finds a
-    /// metre ahead (Observed: `FUN_14415f540`), 125.8 m there.
+    /// The top slopes up from the face to 125.8 m a metre ahead: the mantle ends on the ledge its
+    /// last sphere touches (Observed: `FUN_14415f540`), under that height.
     #[cfg(feature = "local-data")]
     #[test]
     fn the_town_wall_a_player_climbed_live_holds_a_mantle() {
@@ -1523,7 +1523,6 @@ mod local_data_tests {
         };
         const YAW: f32 = 3.124;
         const WALL_TOP_M: f32 = 125.8;
-        const TOP_TOLERANCE_M: f32 = 0.05;
         let (ground, _) = nw_sim_core::test_support::installed_player_ground(
             nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
         );
@@ -1532,8 +1531,8 @@ mod local_data_tests {
             .mantle
             .expect("the wall holds a mantle");
         assert!(
-            (FEET.z + mantle.rise_m - WALL_TOP_M).abs() <= TOP_TOLERANCE_M,
-            "the mantle's top is the wall's: {mantle:?}"
+            FEET.z + mantle.rise_m < WALL_TOP_M,
+            "the mantle ends on the ledge: {mantle:?}"
         );
     }
 

@@ -24,7 +24,7 @@ use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
-use nw_sim_core::traversal::TraversalFacts;
+use nw_sim_core::traversal::{Ledge, TraversalFacts};
 use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
 use super::Player;
@@ -185,25 +185,30 @@ pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> Roa
     }
 }
 
-/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. The
-/// place is as far as the detection's sphere travels to the face, at the height of the top
-/// (Inferred: the client compares it with the test's `MaxXYRange` and its heights).
+/// The places where the body of `tracked` meets the obstacles ahead, in the script's order, each
+/// at the height of the top. A step-up's and a vault's is as far as the detection's sphere
+/// travels to the face (Inferred: the client compares it with the test's `MaxXYRange` and its
+/// heights); a mantle's is the ledge itself (Observed: `FUN_14415f540` hands on where its ledge
+/// cast touches).
 fn traversal_points(
     tracked: &TrackedBody,
     obstacles: TraversalFacts,
 ) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
     let feet = tracked.position();
     let [way_x, way_y] = tracked.traversal_way();
-    [obstacles.step_up, obstacles.vault, obstacles.mantle].map(|ledge| {
-        ledge.map(|ledge| TraversalPoint {
-            place: [
-                way_x.mul_add(ledge.reach_m(), feet.x),
-                way_y.mul_add(ledge.reach_m(), feet.y),
-                feet.z + ledge.rise_m,
-            ],
-            length_m: ledge.length_m.unwrap_or_default(),
-        })
-    })
+    let point = |ledge: Ledge, reach_m: f32| TraversalPoint {
+        place: [
+            way_x.mul_add(reach_m, feet.x),
+            way_y.mul_add(reach_m, feet.y),
+            feet.z + ledge.rise_m,
+        ],
+        length_m: ledge.length_m.unwrap_or_default(),
+    };
+    [
+        obstacles.step_up.map(|ledge| point(ledge, ledge.reach_m())),
+        obstacles.vault.map(|ledge| point(ledge, ledge.reach_m())),
+        obstacles.mantle.map(|ledge| point(ledge, ledge.face_m)),
+    ]
 }
 
 /// The vitals, gauges and windows of `player` at `now_ms`.
@@ -402,7 +407,6 @@ mod tests {
     use nw_content::combat::CombatSource;
     use nw_content::generated::Tables;
     use nw_content::table::Table;
-    use nw_sim_core::traversal::Ledge;
 
     use super::*;
 
