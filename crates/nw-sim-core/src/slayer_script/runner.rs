@@ -244,6 +244,7 @@ mod local_data_tests {
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
     use super::super::machine::Arguments;
+    use super::super::motion::BodyStep;
     use super::super::player::WornItem;
     use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
     use super::super::steps::StepAction;
@@ -267,7 +268,10 @@ mod local_data_tests {
     /// the clip's root with its own lift, the keys, and gravity off the floor.
     fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
         let motion = &step.motion;
-        let along = motion.body_step(
+        let BodyStep {
+            step: along,
+            own_mps,
+        } = motion.body_step(
             step.clip_step,
             [body.velocity[0], body.velocity[1]],
             FRAME_S,
@@ -294,7 +298,7 @@ mod local_data_tests {
             ],
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
             ground_distance_m: height,
-            velocity: went,
+            velocity: [own_mps[0], own_mps[1], went[2]],
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
@@ -803,11 +807,7 @@ mod local_data_tests {
         const LONG: u16 = 90;
         const TAP: u16 = 3;
         // these play with no error but do not start; cause unknown, a start fails the test too
-        const STARTS_NOT_YET: [&str; 3] = [
-            "Ability_Blunderbuss_MortarShot",
-            "IceMagic_IcePylon",
-            "Ability_Musket_ShootersStance",
-        ];
+        const STARTS_NOT_YET: [&str; 2] = ["Ability_Blunderbuss_MortarShot", "IceMagic_IcePylon"];
         let bundle = ContentBundle::load(&repo_layout()).unwrap();
         let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
         let builds: PlayerBuilds =

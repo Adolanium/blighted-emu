@@ -3,6 +3,7 @@
 //! with each, as the client would see it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bevy_ecs::entity::Entity;
@@ -23,6 +24,7 @@ use nw_messages::paperdoll::slot;
 use nw_messages::{
     ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice, MOUNT_FACET,
 };
+use nw_sim_core::character::ROAD_SPRINT_SPEED_MOD;
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
 use nw_world::WorldFile;
@@ -68,12 +70,28 @@ const RIDING_FLAG_BIT: u32 = 22;
 const CHAIN: usize = 4;
 const CHAIN_REST: usize = 14;
 
-/// A flat floor at a height.
-struct Floor(f32);
+/// A flat floor at a height, with road everywhere or nowhere.
+struct Floor {
+    height_m: f32,
+    road_share: f32,
+}
+
+impl Floor {
+    const fn at(height_m: f32) -> Self {
+        Self {
+            height_m,
+            road_share: 0.0,
+        }
+    }
+}
 
 impl Ground for Floor {
     fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-        Some(self.0)
+        Some(self.height_m)
+    }
+
+    fn road_share(&self, _: f32, _: f32) -> f32 {
+        self.road_share
     }
 
     fn blocked(&self, _: Position, _: Position) -> bool {
@@ -167,7 +185,8 @@ impl Drive {
     /// its reach when `mob`.
     fn new(items: &[&str], mob: bool) -> Self {
         let installed = installed();
-        let mut combat = crate::config::tests::committed().combat_settings(
+        let config = crate::config::tests::committed();
+        let mut combat = config.combat_settings(
             Arc::clone(&installed.data),
             Arc::from([]),
             Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
@@ -181,9 +200,11 @@ impl Drive {
             })
             .into_iter()
             .collect();
-        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        let mut settings = settings(MANY, MAX_PLAYERS);
+        settings.limits = config.move_limits().expect("the server's limits");
+        let mut world = world_with_combat(settings, combat);
         world.content = Arc::clone(&installed.content);
-        world.ground = Arc::new(Floor(FLOOR_M));
+        world.ground = Arc::new(Floor::at(FLOOR_M));
         world.set_table(&table(&["sim-a"])).expect("table");
         join(&mut world, PLAYER, PLAYER_X);
         let entity = world.player_by_number(PLAYER).expect("player");
@@ -410,15 +431,41 @@ fn a_player_with_a_magic_weapon_plays_with_no_script_error() {
     plays(11..15);
 }
 
+/// The errors that `play` finds with each weapon, given its item and its class. The weapons play
+/// on [`WEAPON_THREADS`] threads.
+fn each_weapon(play: impl Fn(&str, &str) -> Vec<String> + Sync) -> Vec<String> {
+    const WEAPON_THREADS: usize = 6;
+    let weapons = &installed().weapons;
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..WEAPON_THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut errors = Vec::new();
+                    while let Some((item, class)) =
+                        weapons.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        errors.extend(play(item, class));
+                    }
+                    errors
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("the weapon's test"))
+            .collect()
+    })
+}
+
 /// Each active ability of each weapon tree plays, and an attack after it.
 #[test]
 fn every_ability_plays_with_no_script_error() {
     use ClientKey as Key;
     const KEYS: [Key; 3] = [Key::Ability1, Key::Ability2, Key::Ability3];
-    let mut errors = Vec::new();
-    let installed = installed();
-    let content = &installed.content;
-    for (item, class) in &installed.weapons {
+    let content = &installed().content;
+    let errors = each_weapon(|item, class| {
+        let mut errors = Vec::new();
         let tree = content
             .kill_rewards
             .weapon_mastery(item)
@@ -442,7 +489,8 @@ fn every_ability_plays_with_no_script_error() {
             }
             errors.extend(drive.errors);
         }
-    }
+        errors
+    });
     assert_no_error(&errors);
 }
 
@@ -454,8 +502,7 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
     const REACTION: &str = "r_";
     const FULL_BODY_LEVEL: i32 = 3;
     const POWER_LEVELS: std::ops::RangeInclusive<i32> = 0..=6;
-    let mut errors = Vec::new();
-    for (item, class) in &installed().weapons {
+    let errors = each_weapon(|item, class| {
         let mut drive = Drive::new(&[item], false);
         drive.tap(ClientKey::Weapon1, REST);
         drive.ends("draw");
@@ -482,9 +529,35 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
                 }
             }
         }
-        errors.extend(drive.errors);
-    }
+        drive.errors
+    });
     assert_no_error(&errors);
+}
+
+/// A long sprint goes faster on a road, by the share of the road's effect.
+#[test]
+fn a_sprint_on_a_road_is_faster() {
+    const TO_FULL_SPEED: usize = 200;
+    const SHARE_NEAR: f32 = 0.01;
+    let sprint_m = |road_share: f32| {
+        let mut drive = Drive::new(&[], false);
+        drive.world.ground = Arc::new(Floor {
+            road_share,
+            ..Floor::at(FLOOR_M)
+        });
+        drive.hold(&[ClientKey::Forward], TO_FULL_SPEED);
+        let from = drive.at();
+        drive.hold(&[ClientKey::Forward], REST);
+        drive.ends("sprint");
+        assert_no_error(&drive.errors);
+        from.horizontal_distance(drive.at())
+    };
+    let (on, off) = (sprint_m(1.0), sprint_m(0.0));
+    let faster = on / off - 1.0;
+    assert!(
+        (faster - ROAD_SPRINT_SPEED_MOD).abs() < SHARE_NEAR,
+        "{on} m on a road, {off} m off it"
+    );
 }
 
 /// The push of a hit moves the player its way by most of its metres, once, and a hit with no
@@ -510,6 +583,7 @@ fn the_push_of_a_hit_moves_the_player_once() {
             ..PlayerHit::default()
         });
         drive.hold(&[], 2 * REST);
+        drive.ends("push");
         assert_no_error(&drive.errors);
         drive.at().x - from.x
     };
@@ -638,6 +712,8 @@ fn each_action_of_a_player_shows_its_effect() {
     const SPRINT: usize = 300;
     const RAN_M: f32 = 10.0;
     const SPRINTED_M: f32 = 45.0;
+    const STEERED: usize = 8;
+    const STEERED_M: f32 = 0.1;
     let weapons = [0, 4].map(|weapon| installed().weapons[weapon].0.as_str());
     let mut drive = Drive::new(&weapons, false);
     let shows = |played: &[String], fragment: &str| {
@@ -659,6 +735,22 @@ fn each_action_of_a_player_shows_its_effect() {
         assert!(ran_m > least_m, "ran {ran_m} m in {records} records");
     }
     shows(&drive.ends("sprint"), "Sprint");
+    drive.hold(&[], REST);
+    let from = drive.at();
+    drive.tap(Key::Jump, 0);
+    drive.hold(&[Key::Left], STEERED);
+    let (up_m, aside_m) = (drive.at().z - from.z, from.horizontal_distance(drive.at()));
+    assert!(up_m > 0.0, "it is in the air: {up_m} m");
+    assert!(aside_m > STEERED_M, "steered {aside_m} m in the air");
+    drive.hold(&[], REST);
+    shows(&drive.ends("jump"), "Jump");
+    let from = drive.at();
+    drive.hold(&[Key::Forward], REST);
+    drive.hold(&[Key::Forward, Key::Jump], STEERED);
+    assert!(drive.at().z > from.z, "it is in the air");
+    drive.hold(&[Key::Forward], REST);
+    shows(&drive.ends("running jump"), "Jump");
+    drive.hold(&[], REST);
     drive.hold(&[Key::Forward, Key::Dodge], TAP);
     drive.hold(&[], REST);
     shows(&drive.ends("dodge"), "Dodge");
@@ -675,7 +767,7 @@ fn each_action_of_a_player_shows_its_effect() {
         .world
         .request_respawn(&connection(PLAYER), None, drive.now_ms)
         .expect("respawn");
-    drive.world.ground = Arc::new(Floor(back.z));
+    drive.world.ground = Arc::new(Floor::at(back.z));
     drive.hold(&[], REST);
     shows(&drive.ends("respawn"), "Idle");
     assert!(back.horizontal_distance(drive.at()) < 1.0);

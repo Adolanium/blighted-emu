@@ -15,14 +15,14 @@ use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
 use nw_sim_core::among::AmongCharacters;
-use nw_sim_core::character::{ScriptedStep, yaw_axes};
+use nw_sim_core::character::{ROAD_SPRINT_SPEED_MOD, ScriptedStep, yaw_axes};
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit, SpellPlace};
 use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
 use nw_sim_core::slayer_script::layers::Layer;
-use nw_sim_core::slayer_script::motion::{ClipStep, ScriptMotion};
+use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
 use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps};
@@ -42,7 +42,7 @@ use super::gear::{Gear, HandMove, ItemReason};
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
-    script_abilities, script_body, script_gear, script_state,
+    road_under, script_abilities, script_body, script_gear, script_state,
 };
 use super::slayer::{PULL_ANGLE_DEG, PULL_POWER_LEVEL};
 use super::{Player, SimWorld, duel, unix_ns};
@@ -84,6 +84,10 @@ const DODGE_FRAGMENTS: [&str; 6] = [
 /// musket shot (449 loads) are two of them: `0x400` is `GenericTagA` (Power Shot), `0x1000` is
 /// `GenericTagC` (Powder Burn).
 const WIRE_TAGS: u32 = 13;
+/// The status effect of a sprint on a road, which the script puts on (`FUN_14248b3d0`), and what
+/// the fragments of a sprint start with: it makes the sprint [`ROAD_SPRINT_SPEED_MOD`] faster.
+const ROAD_HASTE: &str = "Traversal_RoadSprintBoost_Haste";
+const SPRINT_FRAGMENTS: &str = "Sprint";
 /// The fragments that jump the body, on foot and on each kind of mount.
 const JUMP_FRAGMENTS: [&str; 12] = [
     "Jump",
@@ -442,6 +446,7 @@ fn spend_costs(
                 }
             }
             StepAction::StaminaRegen(runs) => player.stamina.script_regen(runs),
+            StepAction::BlockRegenRate(on) => player.stamina.script_block_rate(on),
             StepAction::StaminaDelay(delay_s) => {
                 let delay = Duration::try_from_secs_f32(delay_s).unwrap_or_default();
                 player.stamina.script_delay(delay);
@@ -576,6 +581,7 @@ pub(super) fn run_record(
             performance: facts.world.performance,
             emote_allowed: emote_allowed(content, player, facts.record),
             in_tutorial: facts.world.in_tutorial,
+            road: road_under(ground.ground, feet),
         },
         now_ms,
     );
@@ -833,9 +839,19 @@ pub(super) fn run_body(
             .as_ref()
             .is_some_and(|gear| gear.drawn().is_some()),
     );
-    let asked = run
-        .motion
-        .body_step(run.clip_step, player.tracked.velocity(), frame_s);
+    let mut motion = run.motion;
+    let mut road_boost = 0.0;
+    if fragment.starts_with(SPRINT_FRAGMENTS)
+        && player.status_effects.holds(lowercase_crc32(ROAD_HASTE))
+        && let Some(asked_mps) = &mut motion.asked_mps
+    {
+        road_boost = ROAD_SPRINT_SPEED_MOD;
+        *asked_mps = asked_mps.map(|part| part * (1.0 + road_boost));
+    }
+    let BodyStep {
+        step: asked,
+        own_mps,
+    } = motion.body_step(run.clip_step, player.script.last.own_mps, frame_s);
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input),
@@ -880,6 +896,7 @@ pub(super) fn run_body(
             (tracked.position.y - from.y) * per_s,
             (tracked.position.z - from.z) * per_s,
         ],
+        own_mps: own_mps.map(|part| part / (1.0 + road_boost)),
     };
     let batch = (!events.is_empty()).then_some(ScriptBatch {
         entity,

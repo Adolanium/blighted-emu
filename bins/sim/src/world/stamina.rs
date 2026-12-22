@@ -36,6 +36,10 @@ const BLOCKED_DELAY_MS: u64 = 967;
 const REGEN_PER_SECOND: f32 = 100.0 / 3.0;
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
+/// Stamina that regen gives per second while a script asks for the rate of a block
+/// (`m_blockRegenRate` 10, `m_blockRegenRateIsPercentage` off, `slices/player.dynamicslice`;
+/// `FUN_14676ccf0` takes it in place of `m_regenRate` 33.33).
+const BLOCK_REGEN_PER_SECOND: f32 = 10.0;
 /// The regen multiple with no effect that changes it (`multRegen` of the first state).
 const PLAIN_REGEN_SCALE: f32 = 1.0;
 /// How long `winded` counts down after a spend that exhausts the player. Observed (component 42
@@ -70,6 +74,8 @@ pub(super) struct Stamina {
     block_held: bool,
     /// The script's stops of the regen that run ([`Stamina::script_regen`]).
     regen_stops: i32,
+    /// The script's asks for the regen rate of a block ([`Stamina::script_block_rate`]).
+    block_rates: i32,
     /// A hit reaction that started while the player blocked holds the regen until then
     /// (`DisableStaminaRegen` of the `Reaction` action, [`Stamina::hold_regen_until`]).
     regen_held_until_ms: Option<u64>,
@@ -94,6 +100,7 @@ impl Default for Stamina {
             regen_starting: false,
             block_held: false,
             regen_stops: 0,
+            block_rates: 0,
             regen_held_until_ms: None,
             exhausted: false,
             regen_scale: PLAIN_REGEN_SCALE,
@@ -161,8 +168,16 @@ impl Stamina {
         }
     }
 
-    /// The script that stopped the regen is gone, and its stops with it: the delay starts again.
+    /// The script asks for the regen rate of a block, or no longer. The client counts the asks
+    /// (`0x14692def0`: +1 and -1).
+    pub(super) const fn script_block_rate(&mut self, on: bool) {
+        self.block_rates += if on { 1 } else { -1 };
+    }
+
+    /// The script that stopped the regen is gone, and its stops and its asks for the rate of a
+    /// block with it: the delay starts again.
     pub(super) fn drop_script_stops(&mut self) {
+        self.block_rates = 0;
         if std::mem::take(&mut self.regen_stops) > 0 {
             self.block_released();
         }
@@ -256,8 +271,13 @@ impl Stamina {
         }
         self.regen_held_until_ms = None;
         if self.cur < MAX_STAMINA && !self.block_held && self.regen_stops <= 0 {
+            let per_second = if self.block_rates > 0 {
+                BLOCK_REGEN_PER_SECOND
+            } else {
+                REGEN_PER_SECOND
+            };
             #[allow(clippy::cast_precision_loss, reason = "a tick is a few ms")]
-            let step = REGEN_PER_SECOND * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
+            let step = per_second * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
             self.cur = (self.cur + step).min(MAX_STAMINA);
             self.change.cur = Some(self.cur);
             self.note_full();
@@ -348,6 +368,27 @@ mod tests {
         assert_eq!(stamina.current(), MAX_STAMINA - COST, "the delay");
         run(&mut stamina, now, now + REGEN_DELAY_MS);
         assert!(stamina.current() > MAX_STAMINA - COST);
+    }
+
+    /// The regen runs at the rate of a block while the script asks for it.
+    #[test]
+    fn the_script_asks_for_the_regen_rate_of_a_block() {
+        const COST: f32 = 80.0;
+        let gained = |asks: bool| {
+            let mut stamina = Stamina::default();
+            stamina.pay(COST);
+            stamina.script_block_rate(true);
+            stamina.script_block_rate(asks);
+            if !asks {
+                assert_eq!(stamina.block_rates, 0);
+            }
+            run(&mut stamina, NOW, NOW + 2 * REGEN_DELAY_MS);
+            stamina.current() - (MAX_STAMINA - COST)
+        };
+        let (plain, blocking) = (gained(false), gained(true));
+        assert!(plain > 0.0);
+        let expected = plain * BLOCK_REGEN_PER_SECOND / REGEN_PER_SECOND;
+        assert!((blocking - expected).abs() < CLOSE, "{blocking} of {plain}");
     }
 
     /// Retail (`CATACOMBS6`, component 42, 136.121 s): the exhausting spend sends `cur` 0 and

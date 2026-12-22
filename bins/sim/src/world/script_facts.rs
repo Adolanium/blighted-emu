@@ -16,7 +16,7 @@ use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::buses::PlayerAbilities;
 use nw_sim_core::slayer_script::components::{
-    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows,
+    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, RoadUnder,
 };
 use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
 use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
@@ -25,7 +25,7 @@ use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
 use nw_sim_core::traversal::TraversalFacts;
-use nw_sim_core::{EquipLoad, Footing, TrackedBody};
+use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
 use super::Player;
 use super::abilities::MAX_CHARGE;
@@ -165,6 +165,18 @@ pub(super) struct Surroundings {
     pub(super) emote_allowed: Option<u32>,
     /// It is in the tutorial.
     pub(super) in_tutorial: bool,
+    /// The road under it.
+    pub(super) road: RoadUnder,
+}
+
+/// The road of `ground` under feet at `feet`.
+pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> RoadUnder {
+    RoadUnder {
+        share: ground.road_share(feet.x, feet.y),
+        off_terrain_m: ground
+            .height_at(feet.x, feet.y)
+            .map_or(f32::INFINITY, |terrain| (feet.z - terrain).abs()),
+    }
 }
 
 /// The places where the body of `tracked` meets the obstacles ahead, in the script's order. The
@@ -244,6 +256,7 @@ pub(super) fn script_state(
         reactions_in_a_row: vitals.reaction_count.count(),
         gathering_item_valid: around.gathering_item_valid,
         homing: player.script.homes(),
+        road: around.road,
         ..PlayerState::default()
     }
 }
@@ -302,6 +315,9 @@ pub(super) struct LastStep {
     pub(super) asked_mps: [f32; 2],
     /// How far the body went in it, over its time, m/s.
     pub(super) went_mps: [f32; 3],
+    /// The velocity of the body's own motion in it, without the road's share, m/s
+    /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
+    pub(super) own_mps: [f32; 2],
 }
 
 /// The state a record's body is in: its number, and its time on the client's clock, µs.
@@ -322,7 +338,7 @@ pub(super) fn script_body(
     last: LastStep,
 ) -> PlayerBody {
     let feet = tracked.position();
-    let [speed_x, speed_y] = tracked.velocity();
+    let [speed_x, speed_y] = last.own_mps;
     let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
     let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
         (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
@@ -483,7 +499,7 @@ mod tests {
             rise_m: RISE_M,
             length_m: Some(LENGTH_M),
         };
-        let feet = nw_sim_core::Position {
+        let feet = Position {
             x: 10.0,
             y: 20.0,
             z: 30.0,
@@ -521,7 +537,7 @@ mod tests {
                 Some(y * RISE)
             }
         }
-        let feet = nw_sim_core::Position {
+        let feet = Position {
             x: 1.0,
             y: NORTH_M,
             z: NORTH_M * RISE,

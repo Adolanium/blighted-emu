@@ -65,8 +65,15 @@ pub(super) const INSTANCE_OWNER: i64 = 0x10;
 /// which writes the script's own inputs (`PlayerActionMapDisabled`, the virtual ones) into the
 /// input record from what the client's screen shows. The server has no screen, and a player's
 /// records come with these inputs, so it must leave: the first holds and the second does not
-/// (Inferred).
-const SERVER_ANSWERS: [(i64, u64); 4] = [(0x318, YES), (0x320, NO), (0x820, YES), (0x838, NO)];
+/// (Inferred). `0xa58` asks for the road under the player, which the server's own map answers
+/// ([`super::components::ON_ROAD`]).
+const SERVER_ANSWERS: [(i64, u64); 5] = [
+    (0x318, YES),
+    (0x320, NO),
+    (0x820, YES),
+    (0x838, NO),
+    (0xa58, super::components::ON_ROAD),
+];
 /// The client's functions that only answer yes and no.
 const YES: u64 = 0x1_4029_fa20;
 const NO: u64 = 0x1_4029_4ab0;

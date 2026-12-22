@@ -104,7 +104,7 @@ const MOST_RECORDS: u8 = 0xfe;
 /// `+0xc38`) gives it; the client's facet sets it to its own actor state (`FUN_14485cc10`
 /// through `FUN_144849dc0`), which the ALC's constructor `FUN_14482c2b0` builds at its `+0xae0`
 /// with `FUN_142a1e9c0` (0x6b0 bytes).
-const ALC_BODY_STATE: i64 = 0xcd0;
+pub(super) const ALC_BODY_STATE: i64 = 0xcd0;
 /// The body state's table (its constructor `FUN_142a1e9c0` sets it), and the fields its entries
 /// the ctx calls read (findings 2026-12-10 and 2026-12-06 name the state's fields):
 const BODY_TABLE: i64 = 0x1_480f_f208;

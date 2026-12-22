@@ -174,6 +174,10 @@ pub(super) const INTERACTION_BARRED: u64 = 0x1_4489_1720;
 /// on: one more or one less in the `StaminaComponent`'s count of stops (its entry `0x118`,
 /// `0x14692bf70`), the same count as the step `DisableStaminaRegen`'s.
 pub(super) const STAMINA_STOPS: u64 = 0x1_4489_19f0;
+/// The `StaminaComponent`'s entry `0x120`: (component, on); the stamina comes back at the rate of
+/// a block, or at its own: one more or one less in its count (`+0x374`), which the return
+/// `FUN_14676ccf0` reads. The ctx's entry `0xb18` (`0x1448a9000`) calls it.
+pub(super) const BLOCK_REGEN_RATE: (i64, u64) = (0x120, 0x1_4692_def0);
 /// The ctx's entry `0xb10` (`FUN_1448a8ca0`): (ctx, seconds); the seconds until the stamina comes
 /// back (component `+0xbc`, which a spend sets to the delay of the vitals row,
 /// `FUN_14694b160`). The client keeps its own value while it runs old records again; the server
@@ -326,6 +330,9 @@ pub(super) fn answer(
             Ok(tell(machine, StepAction::GritFull))
         }
         CONTROLLER_ARC => controller_arc(machine, arguments),
+        _ if function == BLOCK_REGEN_RATE.1 => {
+            asked_on(arguments).map(|on| tell(machine, StepAction::BlockRegenRate(on)))
+        }
         _ if function == HOUSING_IN_PLOT.1 => Ok(flag(machine.host.buses.in_housing_plot)),
         _ if function == STATUS_EFFECT_STACKS.1 => status_effect_stacks(machine, arguments),
         _ => return None,
@@ -578,6 +585,7 @@ mod local_data_tests {
     const CTX_BAR_INTERACTION: i64 = 0xa78;
     const CTX_STAMINA_STOPS: i64 = 0xb08;
     const CTX_STAMINA_DELAY: i64 = 0xb10;
+    const CTX_BLOCK_REGEN_RATE: i64 = 0xb18;
     const CTX_GUARD: i64 = 0xf80;
     const CTX_GRIT_FULL: i64 = 0xef8;
     const OFF_HAND: u32 = 0x37;
@@ -611,9 +619,10 @@ mod local_data_tests {
         const DELAY_S: f32 = 1.5;
         let (mut machine, objects) = player();
         let alias = Value::Bits(u128::from(OFF_HAND));
-        let calls: [ScriptCall<'_>; 6] = [
+        let calls: [ScriptCall<'_>; 7] = [
             (CTX_STAMINA_STOPS, &[(ASKED, ON)], &[]),
             (CTX_GUARD, &[(ASKED, ON), (GUARD_ALIAS, alias)], &[]),
+            (CTX_BLOCK_REGEN_RATE, &[(ASKED, ON)], &[]),
             (CTX_GUARD, &[(ASKED, OFF), (GUARD_ALIAS, alias)], &[]),
             (CTX_STAMINA_STOPS, &[(ASKED, OFF)], &[]),
             (CTX_STAMINA_DELAY, &[], &[(DELAY_SECONDS, DELAY_S)]),
@@ -631,6 +640,7 @@ mod local_data_tests {
             [
                 StepAction::StaminaRegen(false),
                 StepAction::Guard(Some(OFF_HAND)),
+                StepAction::BlockRegenRate(true),
                 StepAction::Guard(None),
                 StepAction::StaminaRegen(true),
                 StepAction::StaminaDelay(DELAY_S),

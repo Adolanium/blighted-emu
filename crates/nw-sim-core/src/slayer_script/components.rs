@@ -167,6 +167,17 @@ const MANA_COST_OUT: usize = 3;
 /// entity. Its one use in the ctx is the mana cost (`FUN_144894680`, ctx `0xff0`), with the
 /// entity id of the `VitalsComponent` (`+0x58`) and the stat [`STAT_MANA_COST`].
 pub(super) const STAT_MULTIPLIER: u64 = 0x1_4257_4620;
+/// Whether the road under the player (`FUN_145c52f40`: the terrain's `roads` layer, 0 when the
+/// player is farther from the terrain than the asked height) compares with a value: the ctx's
+/// entry `0xa58` (`FUN_144899640`: test, value, height). The server has no client terrain, so
+/// [`super::template`] puts the function of the action lists' same test there, `IfOnRoad`
+/// (`FUN_142c41000`), which the table does not hold, and the host answers for it. The tests are
+/// equal, less, at most, greater and at least; the client's margin (`DAT_147f41070`) is
+/// [`f32::EPSILON`].
+pub(super) const ON_ROAD: u64 = 0x1_42c4_1000;
+const ROAD_TEST: usize = 1;
+const ROAD_ASKED: usize = 2;
+const ROAD_HEIGHT: usize = 3;
 /// The stat number of the mana cost (`FUN_144894680`).
 const STAT_MANA_COST: u128 = 0x33;
 /// The multiplier's stat argument, the address of a byte (r9).
@@ -440,6 +451,15 @@ pub struct PlayerWindows {
     pub armor_dyeing: bool,
 }
 
+/// The road under a player.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RoadUnder {
+    /// The share of road at its place, 0 to 1.
+    pub share: f32,
+    /// How far its feet are above or below the terrain, m.
+    pub off_terrain_m: f32,
+}
+
 /// The server's state of a player that the script reads from the player's components, but for
 /// its hits ([`set_hit`]) and cooldowns ([`set_cooldowns`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -494,6 +514,8 @@ pub struct PlayerState {
     pub crafting_tag: Option<&'static str>,
     /// Where it stands for the interaction it starts, if the thing has a place to stand at.
     pub interaction: Option<InteractionPlace>,
+    /// The road under it.
+    pub road: RoadUnder,
 }
 
 impl Default for PlayerState {
@@ -525,6 +547,7 @@ impl Default for PlayerState {
             combo_points: 0,
             crafting_tag: None,
             interaction: None,
+            road: RoadUnder::default(),
         }
     }
 }
@@ -711,6 +734,7 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
         STAMINA_INTERFACE,
         &[STAMINA_NOW, STAMINA_MOST],
     ),
+    (CACHE_STAMINA, 0, &[super::extras::BLOCK_REGEN_RATE]),
     (CACHE_MANA, 0, &[MANA_COST]),
     (CACHE_MANA, MANA_INTERFACE, &[MANA_NOW, MANA_MOST]),
     (CACHE_GRIT, 0, &[GRIT_NOW, GRIT_MOST]),
@@ -1047,6 +1071,7 @@ pub(super) fn answer(
         _ if method == MANA_MOST.1 => float(state.mana.most),
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
+        ON_ROAD => return Some(on_road(state.road, arguments)),
         _ if method == HIT_WINDOW_CLOSES.1 => return Some(close_hit_window(machine, arguments)),
         // The server's script has no placement ([`super::player`]'s `BUILDER_PLACING`).
         _ if method == BUILDER_STOPS_PLACING.1 => Returned::integer(Value::Bits(0)),
@@ -1167,6 +1192,22 @@ fn stat_multiplier(
     let scale = Value::of_float(machine.host.components.state.mana_cost_scale);
     machine.write(arguments.integers[0].memory()?, DWORD, scale)?;
     Ok(flag(true))
+}
+
+/// Answers [`ON_ROAD`] with the road `road`: no road for a player farther from the terrain than
+/// the asked height.
+fn on_road(road: RoadUnder, arguments: &Arguments) -> Result<Returned, MachineError> {
+    let asked = arguments.floats[ROAD_ASKED].float()?;
+    let near = road.off_terrain_m <= arguments.floats[ROAD_HEIGHT].float()?;
+    let share = if near { road.share } else { 0.0 };
+    Ok(flag(match arguments.integers[ROAD_TEST].bits()? {
+        0 => (share - asked).abs() <= f32::EPSILON,
+        1 => share < asked - f32::EPSILON,
+        2 => share < asked + f32::EPSILON,
+        3 => asked + f32::EPSILON < share,
+        4 => asked - f32::EPSILON < share,
+        _ => false,
+    }))
 }
 
 /// Answers [`COOLDOWN_END`].

@@ -542,6 +542,8 @@ pub enum StepAction {
     ToolAway,
     /// Stamina comes back (true) or not.
     StaminaRegen(bool),
+    /// Stamina comes back at the rate of a block (true) or at its own.
+    BlockRegenRate(bool),
     /// Stamina comes back after the seconds.
     StaminaDelay(f32),
     /// The item in the slot alias guards the player, or nothing does.
@@ -683,7 +685,7 @@ pub(super) fn answer(
         return Some(Ok(Returned::integer(arguments.integers[0])));
     }
     let Some((class, part)) = entry(function) else {
-        return super::motion::answer(function)
+        return super::motion::answer(machine, function, arguments)
             .or_else(|| super::abilities::answer(machine, function, arguments));
     };
     let mut answered = || {
