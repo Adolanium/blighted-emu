@@ -178,6 +178,14 @@ pub(super) const ON_ROAD: u64 = 0x1_42c4_1000;
 const ROAD_TEST: usize = 1;
 const ROAD_ASKED: usize = 2;
 const ROAD_HEIGHT: usize = 3;
+/// Whether the player's combat status is as asked: the ctx's entry `0x858` (`FUN_144896d10`:
+/// in combat, and also in combat with a player) finds the `CombatStatusComponent` by the client's
+/// own component bus (`FUN_142ac1490`), which the server does not run; with no component it says
+/// "no" to both. [`super::template`] puts the function of the action lists' same test there,
+/// `IfCombatStatus` (`FUN_142c02600`), as for [`ON_ROAD`].
+pub(super) const COMBAT_STATUS: u64 = 0x1_42c0_2600;
+const COMBAT_ASKED: usize = 1;
+const COMBAT_WITH_PLAYER_ASKED: usize = 2;
 /// The stat number of the mana cost (`FUN_144894680`).
 const STAT_MANA_COST: u128 = 0x33;
 /// The multiplier's stat argument, the address of a byte (r9).
@@ -488,6 +496,8 @@ pub struct PlayerState {
     pub points: [Option<TraversalPoint>; TRAVERSAL_KINDS],
     /// Its settings, a bit for each (message 2515).
     pub settings: u32,
+    /// It is in combat.
+    pub in_combat: bool,
     /// A fast travel channels.
     pub fast_travel: bool,
     /// The stage of the performance it plays in (`MusicalPerformanceState`), 0 for none.
@@ -537,6 +547,7 @@ impl Default for PlayerState {
             mount: None,
             points: [None; TRAVERSAL_KINDS],
             settings: 0,
+            in_combat: false,
             fast_travel: false,
             performance_stage: 0,
             emote_allowed: None,
@@ -1076,6 +1087,7 @@ pub(super) fn answer(
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
         ON_ROAD => return Some(on_road(state.road, arguments)),
+        COMBAT_STATUS => return Some(combat_status(state.in_combat, arguments)),
         _ if method == HIT_WINDOW_CLOSES.1 => return Some(close_hit_window(machine, arguments)),
         // The server's script has no placement ([`super::player`]'s `BUILDER_PLACING`).
         _ if method == BUILDER_STOPS_PLACING.1 => Returned::integer(Value::Bits(0)),
@@ -1196,6 +1208,15 @@ fn stat_multiplier(
     let scale = Value::of_float(machine.host.components.state.mana_cost_scale);
     machine.write(arguments.integers[0].memory()?, DWORD, scale)?;
     Ok(flag(true))
+}
+
+/// Answers [`COMBAT_STATUS`] for a player that is `in_combat`. The sim keeps no combat with
+/// players apart, so the script never hears of one.
+fn combat_status(in_combat: bool, arguments: &Arguments) -> Result<Returned, MachineError> {
+    let asked = |index: usize| Ok(arguments.integers[index].bits()? & u128::from(u8::MAX) != 0);
+    Ok(flag(
+        asked(COMBAT_ASKED)? == in_combat && !asked(COMBAT_WITH_PLAYER_ASKED)?,
+    ))
 }
 
 /// Answers [`ON_ROAD`] with the road `road`: no road for a player farther from the terrain than
@@ -1538,6 +1559,31 @@ pub(super) mod local_data_tests {
         };
         give(&mut machine, &objects, of_vitals(dead));
         assert!(holds(&mut machine, &objects, CTX_DEAD, &alive));
+    }
+
+    /// The combat question of the script's own heal out of combat (`FUN_14248c0f0`) gets the
+    /// server's combat status, and never a combat with a player.
+    #[test]
+    fn the_script_reads_the_combat_status() {
+        const CTX_COMBAT_STATUS: i64 = 0x858;
+        let (mut machine, objects) = player();
+        for in_combat in [false, true] {
+            let state = PlayerState {
+                in_combat,
+                ..PlayerState::default()
+            };
+            give(&mut machine, &objects, state);
+            for asked in [false, true] {
+                for (with_player, answer) in [(false, asked == in_combat), (true, false)] {
+                    let values = [asked, with_player].map(|on| Value::Bits(u128::from(on)));
+                    assert_eq!(
+                        holds(&mut machine, &objects, CTX_COMBAT_STATUS, &values),
+                        answer,
+                        "in combat {in_combat}, asked {asked}, with a player {with_player}"
+                    );
+                }
+            }
+        }
     }
 
     /// The client's own health share is the server's health over its most health.

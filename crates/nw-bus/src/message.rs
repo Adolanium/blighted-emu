@@ -220,6 +220,9 @@ pub struct Admit {
     pub entity: u64,
     /// Where the player appears.
     pub position: Point,
+    /// Where its body faces there (yaw, radians); `None` at a start point.
+    #[serde(default)]
+    pub facing: Option<f32>,
     /// Whether to send the login messages; a resumed player already has them.
     pub login: bool,
     /// The handoff count the player starts with: 0, or the count of a resume.
@@ -2571,6 +2574,7 @@ mod tests {
             name: "Ada".to_owned(),
             entity: CONNECTION,
             position: POINT,
+            facing: Some(1.5),
             login: true,
             handoffs: 0,
             bundles_sent: 0,

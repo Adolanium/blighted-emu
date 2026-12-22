@@ -5,9 +5,13 @@
 //!
 //! **Observed** (build 25810808; findings 2026-12-03 cage engine, sections 3 and 7):
 //! - The functions the runtime calls on the script object are read from the script
-//!   constructor alone ([`roots`]): of each member it builds, entries 2 to 5 of a state's
-//!   function table (its body, its condition and its two answers about other states), entry 2
-//!   of a sequence's or another member's table (its play function), and the function entry 1
+//!   constructor alone ([`roots`]): of each member it builds, every entry of its function
+//!   table after its set-up ([`MEMBER_SET_UP_ENTRY`]), so that none can be missed: a state's 2
+//!   (its body: `FUN_14608c230`, `FUN_14608d970`), 3 to 5 (its condition and its two answers
+//!   about other states), 6 (`FUN_14608d970`, when a sequence takes over within a frame) and 7
+//!   (no call of it in the runtime's code; one empty function for every state), and a
+//!   sequence's or another member's 2 (its play function, `FUN_14608c600` and others). Entry 0
+//!   is the destructor, which the server never runs. The function entry 1
 //!   of a plain member object's table runs (a sequence step names such an object). Entry 1 of
 //!   a state's, a sequence's or another member's table is its set-up: the member's register
 //!   call puts it on a list, and the template's set-up runs entry 1 of each member of the lists.
@@ -57,8 +61,7 @@ use nw_sim_core::slayer_script::steps::is_host_step;
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
 
 use crate::slayer_recipes::{
-    GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
-    script_constructor,
+    GAME_PROGRAM, ProgramImage, SlayerRecipesError, member_code, placed_objects, script_constructor,
 };
 use crate::source::GameSource;
 use program::{Program, Unwind};
@@ -256,10 +259,6 @@ const LEA_MODRM_MASK: u8 = 0xC7;
 const LEA_RIP_MODRM: u8 = 0x05;
 const LEA_DISPLACEMENT: usize = 3;
 const LEA_BYTES: usize = 7;
-/// The entries of a member's function table the runtime calls, by the member's kind: a
-/// sequence's and another member's entry 2, a state's entries 2 to 5.
-const SEQUENCE_ENTRIES: Range<u64> = 2..3;
-const STATE_ENTRIES: Range<u64> = 2..6;
 /// The entry of a member's function table that sets the member up when the template is built.
 const MEMBER_SET_UP_ENTRY: u64 = 1;
 /// The heads of the lists of registrars the template's set-up walks (`DAT_14a3278f8`,
@@ -355,7 +354,9 @@ pub fn build_player_script(
     let image = ProgramImage::parse(bytes)?;
     let mut program = Program::new(&image)?;
     let unwind = program.unwind_owners()?;
-    let (mut roots, set_ups) = roots(&image)?;
+    let code = code_range(&image)?;
+    let loads = table_loads(&image)?;
+    let (mut roots, set_ups) = roots(&image, &code, &loads)?;
     roots.extend(&set_ups);
     roots.retain(|root| !host_answers(*root));
     let mut texts = Texts::default();
@@ -368,7 +369,7 @@ pub fn build_player_script(
         &mut done,
         in_read_area,
     )?;
-    let (mut runtime, step_classes) = runtime_roots(&image, &unwind, &done)?;
+    let (mut runtime, step_classes) = runtime_roots(&image, &unwind, &done, &code, &loads)?;
     runtime.retain(|root| !host_answers(*root));
     translate_all(
         &mut program,
@@ -379,7 +380,7 @@ pub fn build_player_script(
         in_read_area,
     )?;
     roots.extend(runtime);
-    let mut build = build_roots(&image, &unwind)?;
+    let mut build = build_roots(&image, &unwind, &code, &loads)?;
     build.extend(set_ups);
     build.extend(step_classes.iter().map(|class| class.maker));
     loop {
@@ -442,6 +443,12 @@ pub fn build_player_script(
     for address in folded_addresses_named(&functions, program.folded()) {
         unread.push(format!(
             "{address:#x} a static constant that a translated function names"
+        ));
+    }
+    let read: BTreeSet<u64> = functions.iter().map(|function| function.address).collect();
+    for address in roots.difference(&read) {
+        unread.push(format!(
+            "{address:#x} the runtime calls it and the table lacks it"
         ));
     }
     if !unread.is_empty() {
@@ -598,7 +605,11 @@ fn registrar_tables(code: &[Instruction]) -> Vec<u64> {
 
 /// The functions the runtime calls on the script object, and the members' set-ups, read from
 /// the script constructor.
-fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerScriptError> {
+fn roots(
+    image: &ProgramImage,
+    code: &Range<u64>,
+    loads: &HashMap<u64, Vec<u64>>,
+) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerScriptError> {
     let mut constructors: BTreeMap<u64, u64> = BTreeMap::new();
     for placed in placed_objects(&script_constructor(image)) {
         constructors
@@ -617,21 +628,19 @@ fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerS
     let mut plain = BTreeSet::new();
     let constructors: BTreeSet<u64> = constructors.into_values().collect();
     for constructor in constructors {
-        let code = until_return(image, constructor);
-        for table in registrar_tables(&code) {
+        let constructor_code = until_return(image, constructor);
+        for table in registrar_tables(&constructor_code) {
             set_ups.insert(entry(table, MEMBER_SET_UP_ENTRY)?);
         }
-        let Some(member) = member_code(&code) else {
+        let Some(member) = member_code(&constructor_code) else {
             plain.insert(constructor);
             continue;
         };
-        let entries = match member.kind {
-            MemberKind::State => STATE_ENTRIES,
-            MemberKind::Sequence | MemberKind::Other => SEQUENCE_ENTRIES,
-        };
-        for number in entries {
-            functions.insert(entry(member.table, number)?);
-        }
+        functions.extend(
+            table_entries(image, code, loads, member.table)
+                .into_iter()
+                .skip(MEMBER_SET_UP_ENTRY as usize + 1),
+        );
         set_ups.insert(entry(member.table, MEMBER_SET_UP_ENTRY)?);
     }
     for constructor in plain {
@@ -741,12 +750,12 @@ fn host_answers(function: u64) -> bool {
 /// code ([`RUNTIME_CONTAINER_CODE`]); the readers of the script's records ([`RECORD_READERS`]);
 /// and the client functions the host runs
 /// ([`HOST_RUNS`]). What the server's host answers ([`host_answers`]) is none of them.
-fn build_roots(image: &ProgramImage, unwind: &Unwind) -> Result<BTreeSet<u64>, PlayerScriptError> {
-    let (code_start, code_bytes) = image
-        .section(program::CODE_SECTION)
-        .ok_or(PlayerScriptError::Program("no code section"))?;
-    let code = code_start..code_start + code_bytes.len() as u64;
-    let loads = table_loads(image)?;
+fn build_roots(
+    image: &ProgramImage,
+    unwind: &Unwind,
+    code: &Range<u64>,
+    loads: &HashMap<u64, Vec<u64>>,
+) -> Result<BTreeSet<u64>, PlayerScriptError> {
     let entry = |table: u64, number: u64| {
         image
             .u64_at(table + number * program::ENTRY_BYTES)
@@ -764,18 +773,18 @@ fn build_roots(image: &ProgramImage, unwind: &Unwind) -> Result<BTreeSet<u64>, P
         roots.insert(entry(TEMPLATE_TABLE, number)?);
     }
     for table in TEMPLATE_CLASS_TABLES {
-        roots.extend(loaders(&loads, unwind, table)?);
+        roots.extend(loaders(loads, unwind, table)?);
     }
-    roots.extend(table_entries(image, &code, &loads, CTX_TABLE));
+    roots.extend(table_entries(image, code, loads, CTX_TABLE));
     for (table, offsets) in OBJECT_ENTRIES {
         for offset in offsets {
             roots.insert(entry(table, offset / program::ENTRY_BYTES)?);
         }
     }
     for table in DATA_PART_TABLES {
-        roots.extend(table_entries(image, &code, &loads, table));
+        roots.extend(table_entries(image, code, loads, table));
     }
-    roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
+    roots.extend(loaders(loads, unwind, CTX_TABLE)?);
     roots.extend(RUNTIME_CONTAINER_CODE);
     roots.extend(STEP_CLASS_CODE);
     roots.extend(RECORD_READERS);
@@ -934,6 +943,14 @@ fn table_loads(image: &ProgramImage) -> Result<HashMap<u64, Vec<u64>>, PlayerScr
         }
     }
     Ok(loads)
+}
+
+/// The addresses of the program's code section.
+fn code_range(image: &ProgramImage) -> Result<Range<u64>, PlayerScriptError> {
+    let (start, code) = image
+        .section(program::CODE_SECTION)
+        .ok_or(PlayerScriptError::Program("no code section"))?;
+    Ok(start..start + code.len() as u64)
 }
 
 /// The code addresses of the function table at `table`: to the first entry that is no code
@@ -1148,21 +1165,18 @@ fn runtime_roots(
     image: &ProgramImage,
     unwind: &Unwind,
     done: &BTreeMap<u64, function::Translated>,
+    code: &Range<u64>,
+    loads: &HashMap<u64, Vec<u64>>,
 ) -> Result<(BTreeSet<u64>, Vec<StepClass>), PlayerScriptError> {
-    let (code_start, code_bytes) = image
-        .section(program::CODE_SECTION)
-        .ok_or(PlayerScriptError::Program("no code section"))?;
-    let code = code_start..code_start + code_bytes.len() as u64;
-    let loads = table_loads(image)?;
     let mut tables = TEMPLATE_CLASS_TABLES.to_vec();
     tables.push(RUNTIME_TABLE);
-    let step_tables = step_tables(image, &code, &loads, &step_types(done)?)?;
-    let step_classes = step_classes(image, &code, (&loads, unwind), &step_tables)?;
+    let step_tables = step_tables(image, code, loads, &step_types(done)?)?;
+    let step_classes = step_classes(image, code, (loads, unwind), &step_tables)?;
     tables.extend(step_tables.into_values());
     let mut roots = BTreeSet::new();
     for table in tables {
-        roots.extend(table_entries(image, &code, &loads, table));
-        roots.extend(loaders(&loads, unwind, table)?);
+        roots.extend(table_entries(image, code, loads, table));
+        roots.extend(loaders(loads, unwind, table)?);
     }
     Ok((roots, step_classes))
 }
@@ -1461,8 +1475,7 @@ mod tests {
             std::fs::read(nw_formats::local_data::game_dir().join(GAME_PROGRAM)).unwrap(),
         )
         .unwrap();
-        let (code_start, code_bytes) = image.section(program::CODE_SECTION).unwrap();
-        let code = code_start..code_start + code_bytes.len() as u64;
+        let code = code_range(&image).unwrap();
         let ctx_entries = table_entries(&image, &code, &table_loads(&image).unwrap(), CTX_TABLE);
         assert!(!ctx_entries.is_empty());
         for (object_table, offsets) in OBJECT_ENTRIES {

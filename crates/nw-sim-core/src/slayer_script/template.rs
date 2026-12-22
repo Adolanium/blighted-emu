@@ -66,13 +66,16 @@ pub(super) const INSTANCE_OWNER: i64 = 0x10;
 /// input record from what the client's screen shows. The server has no screen, and a player's
 /// records come with these inputs, so it must leave: the first holds and the second does not
 /// (Inferred). `0xa58` asks for the road under the player, which the server's own map answers
-/// ([`super::components::ON_ROAD`]).
-const SERVER_ANSWERS: [(i64, u64); 5] = [
+/// ([`super::components::ON_ROAD`]), and `0x858` for its combat status, which the sim keeps
+/// ([`super::components::COMBAT_STATUS`]), and `0x1538` for its war ([`super::buses::IN_WAR`]).
+const SERVER_ANSWERS: [(i64, u64); 7] = [
     (0x318, YES),
     (0x320, NO),
     (0x820, YES),
     (0x838, NO),
     (0xa58, super::components::ON_ROAD),
+    (0x858, super::components::COMBAT_STATUS),
+    (0x1538, super::buses::IN_WAR),
 ];
 /// The client's functions that only answer yes and no.
 const YES: u64 = 0x1_4029_fa20;
