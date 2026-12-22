@@ -3345,7 +3345,7 @@ pub(super) mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,

@@ -189,6 +189,10 @@ pub(super) const MOUNT_INTERFACE: i64 = 0x118;
 /// (table `0x148538298`).
 const CACHE_PLAYER: i64 = 0x0;
 const PLAYER_INTERFACE: i64 = 0x98;
+/// Slot `0x58` of the interface: whether the client's own part of the component (`+0x80`) is
+/// told of a heavy reaction (ctx `0xf10` `FUN_14488e990`). The server has no such part, so it is
+/// false (Inferred: the part is the client's facet).
+const PLAYER_CLIENT_PART: (i64, u64) = (0x58, 0x1_4684_df60);
 /// Slot `0x68` of the interface: (interface, share): whether the bag's weight is above that
 /// share of the encumbrance limit (ctx `0x1330` `FUN_144897990`).
 const PLAYER_ENCUMBERED: (i64, u64) = (0x68, 0x1_4684_e520);
@@ -211,6 +215,9 @@ const PLAYER_TRANSMOG: i64 = 0x280;
 const PLAYER_MOUNT_ATTACHMENTS: i64 = 0x281;
 const PLAYER_ARMOR_DYEING: i64 = 0x282;
 
+/// `ReactionTrackingComponent` slot `0x108` (ctx `0xee0`, `FUN_144890c70`): closes the hit window:
+/// the seen reactions of the live record are the reactions it has.
+const HIT_WINDOW_CLOSES: (i64, u64) = (0x108, 0x1_467a_4e70);
 /// Slot `0x108` of the `BuilderComponent`'s own table `0x14837cb40`: it ends the placement of a
 /// structure (ctx `0xa90` `FUN_14488e9e0`, as a reaction starts).
 const BUILDER_STOPS_PLACING: (i64, u64) = (0x108, 0x1_447c_8460);
@@ -633,10 +640,12 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
     (CACHE_MAGIC, 0, super::spells::METHODS),
     (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
     (facets::CACHE_BUILDER, 0, &[BUILDER_STOPS_PLACING]),
+    (CACHE_REACTION_TRACKING, 0, &[HIT_WINDOW_CLOSES]),
     (
         CACHE_PLAYER,
         PLAYER_INTERFACE,
         &[
+            PLAYER_CLIENT_PART,
             PLAYER_ENCUMBERED,
             PLAYER_LOGGED_ON,
             PLAYER_LOADOUT_OPEN,
@@ -928,6 +937,7 @@ pub(super) fn answer(
         _ if method == MANA_MOST.1 => float(state.mana.most),
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
+        _ if method == HIT_WINDOW_CLOSES.1 => return Some(close_hit_window(machine, arguments)),
         // The server's script has no placement ([`super::player`]'s `BUILDER_PLACING`).
         _ if method == BUILDER_STOPS_PLACING.1 => Returned::integer(Value::Bits(0)),
         _ if method == GRIT_NOW.1 => float(state.grit.now),
@@ -941,6 +951,7 @@ pub(super) fn answer(
                     .map(|share| flag(share >= 0.0 && state.encumbrance > share)),
             );
         }
+        _ if method == PLAYER_CLIENT_PART.1 => flag(false),
         _ if method == PLAYER_LOGGED_ON.1 => flag(true),
         _ if method == PLAYER_LOADOUT_OPEN.1 => flag(state.windows.loadout),
         ALC_SERVER_STATE => return Some(own_state(machine, arguments)),
@@ -972,6 +983,17 @@ fn own_state(
         .address()?;
     let slot = ALC_OWN_STATE_ENTRY;
     machine.call(Target::Slot { table, slot }, arguments)
+}
+
+/// Answers [`HIT_WINDOW_CLOSES`].
+fn close_hit_window(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let record = arguments.integers[0].memory()?.at(REACTION_LIVE_RECORD);
+    let hits = machine.read(record.at(RECORD_HITS), DWORD)?;
+    machine.write(record.at(RECORD_SEEN), DWORD, hits)?;
+    Ok(Returned::integer(hits))
 }
 
 /// Answers [`MANA_COST`].
@@ -1133,6 +1155,7 @@ pub(super) mod local_data_tests {
     const CTX_ENCUMBERED: i64 = 0x1330;
     const CTX_LOGGED_OFF: i64 = 0x13d8;
     const CTX_REACTIONS: i64 = 0x14b0;
+    const CTX_HIT_WINDOW_CLOSES: i64 = 0xee0;
     const CTX_LOADOUT: i64 = 0x14d0;
     const CTX_MOUNTED: i64 = 0x1580;
     const CTX_MOUNT_CHOICE: i64 = 0x1598;
@@ -1659,6 +1682,9 @@ pub(super) mod local_data_tests {
             ..forced.clone()
         };
         set_hit(&mut machine.host, &objects.components, Some(&closed)).unwrap();
+        assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
+        set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();
+        call(&mut machine, objects.ctx, CTX_HIT_WINDOW_CLOSES, &[], &[]);
         assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
         set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();
         set_hit(&mut machine.host, &objects.components, None).unwrap();

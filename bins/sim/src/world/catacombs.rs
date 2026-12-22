@@ -3345,7 +3345,7 @@ mod retail_room_tests {
         assert_eq!(lowercase_crc32(LEVER_GATHERABLE), RETAIL_CRC);
         let gatherables = Gatherables::from_tables(&bundle.tables);
         let lever = gatherables.get(RETAIL_CRC).expect("the lever's gatherable");
-        assert_eq!((lever.gather_ms, lever.by_hand), (PULL_MS, true));
+        assert_eq!((lever.gather_ms, lever.by_hand()), (PULL_MS, true));
         let tiles = tiles();
         let prop = |slot: &str| {
             tiles

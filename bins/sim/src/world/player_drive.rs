@@ -10,6 +10,7 @@ use nw_content::ContentBundle;
 use nw_content::character_points::PointRule;
 use nw_content::combat::CombatData;
 use nw_content::gameplay_config::{GameplayConfig, KeyStack};
+use nw_content::kill_rewards::KillRewards;
 use nw_content::layout::repo_layout;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
@@ -30,17 +31,22 @@ use super::gathering::tests::{place_nodes, request};
 use super::level_flow::AchievementRules;
 use super::progression::Masteries;
 use super::tests::{
-    MANY, MAX_PLAYERS, NOW, SERVER_TIME, camera_record, connection, join, settings, test_spawn,
-    world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, camera_record, connection, join, settings, table,
+    test_spawn, world_with_combat,
 };
 use super::{Body, Player, SimWorld, Vitals, gear};
+use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
 
 const PLAYER: u64 = 1;
-/// Where the player joins, on x, and a mob in front of it.
-const PLAYER_X: f32 = 10.0;
-const MOB_X: f32 = 8.0;
+/// Where a mob stands, on x: in a cell of this sim, far from its borders; and the player that
+/// looks at it.
+const MOB_X: f32 = CELL_M / 2.0;
+const PLAYER_X: f32 = MOB_X + 2.0;
+const MOB: &str = "Wolf_Timber_12MB10c";
+/// A level at which its bites do not kill the player.
+const MOB_LEVEL: u32 = 1;
 /// Toward the mob.
 const VIEW: LookDir = LookDir {
     yaw: std::f32::consts::FRAC_PI_2,
@@ -62,12 +68,12 @@ const RIDING_FLAG_BIT: u32 = 22;
 const CHAIN: usize = 4;
 const CHAIN_REST: usize = 14;
 
-/// A flat floor.
-struct Floor;
+/// A flat floor at a height.
+struct Floor(f32);
 
 impl Ground for Floor {
     fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-        Some(FLOOR_M)
+        Some(self.0)
     }
 
     fn blocked(&self, _: Position, _: Position) -> bool {
@@ -105,6 +111,7 @@ fn installed() -> &'static Installed {
             .with_player_attacks(PlayerAttacks::load(&layout).expect("attacks"))
             .with_player_abilities(abilities)
             .with_player_sequences(sequences);
+        let rewards = KillRewards::from_tables(&bundle.tables);
         let mut weapons: Vec<(String, String)> = Vec::new();
         for weapon in crate::combat::test_support::WEAPONS {
             let item = bundle
@@ -113,7 +120,8 @@ fn installed() -> &'static Installed {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .find(|row| {
-                    row.item_stats_ref.is_some()
+                    rewards.weapon_mastery(&row.item_id).is_some()
+                        && row.item_stats_ref.is_some()
                         && row
                             .item_class
                             .as_deref()
@@ -162,13 +170,21 @@ impl Drive {
         let mut combat = crate::config::tests::committed().combat_settings(
             Arc::clone(&installed.data),
             Arc::from([]),
-            crate::combat::tests::test_mob_ai(),
+            Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
             Arc::clone(&installed.scripts),
         );
-        combat.spawns = mob.then(|| test_spawn(MOB_X)).into_iter().collect();
+        combat.spawns = mob
+            .then(|| VitalsSpawn {
+                vitals_id: lowercase_crc32(MOB),
+                level: MOB_LEVEL,
+                ..test_spawn(MOB_X)
+            })
+            .into_iter()
+            .collect();
         let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.content = Arc::clone(&installed.content);
-        world.ground = Arc::new(Floor);
+        world.ground = Arc::new(Floor(FLOOR_M));
+        world.set_table(&table(&["sim-a"])).expect("table");
         join(&mut world, PLAYER, PLAYER_X);
         let entity = world.player_by_number(PLAYER).expect("player");
         let kits = &installed.content.kits;
@@ -295,6 +311,7 @@ impl Drive {
             .expect("vitals");
         let most = vitals.health.max();
         vitals.health.take(most);
+        vitals.dead_since_ms = Some(self.now_ms);
     }
 
     /// The full body's fragments that started since the last call, after what the player did,
@@ -434,11 +451,12 @@ fn every_ability_plays_with_no_script_error() {
 /// ([`super::hit_reaction`]).
 #[test]
 fn a_hit_player_plays_its_reaction_with_no_script_error() {
+    const REACTION: &str = "r_";
     const FULL_BODY_LEVEL: i32 = 3;
     const POWER_LEVELS: std::ops::RangeInclusive<i32> = 0..=6;
     let mut errors = Vec::new();
     for (item, class) in &installed().weapons {
-        let mut drive = Drive::new(&[item], true);
+        let mut drive = Drive::new(&[item], false);
         drive.tap(ClientKey::Weapon1, REST);
         drive.ends("draw");
         for power_level in POWER_LEVELS {
@@ -458,7 +476,7 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
                 assert_no_error(&drive.errors);
                 if !blocked && power_level >= FULL_BODY_LEVEL {
                     assert!(
-                        played.iter().any(|fragment| fragment.contains("eact")),
+                        played.iter().any(|fragment| fragment.starts_with(REACTION)),
                         "{what}: {played:?}"
                     );
                 }
@@ -554,7 +572,7 @@ fn a_gatherer_plays_with_no_script_error() {
         let Some(action) = gatherable.action.as_deref() else {
             continue;
         };
-        if gatherable.by_hand && !gatherable.tool_required && !gatherable.skinning() {
+        if gatherable.by_hand() && !gatherable.tool_required && !gatherable.skinning() {
             let first = by_action.entry(action).or_insert(&gatherable.id);
             *first = (*first).min(&gatherable.id);
         }
@@ -577,4 +595,97 @@ fn a_gatherer_plays_with_no_script_error() {
     }
     assert!(gathered > 0, "nothing was gathered of {by_action:?}");
     assert_no_error(&errors);
+}
+
+/// What a player sees of its actions: the body runs and sprints, dodges, draws and swaps its
+/// weapons, falls dead and stands again at its respawn point.
+#[test]
+fn each_action_of_a_player_shows_its_effect() {
+    use ClientKey as Key;
+    const SPRINT: usize = 300;
+    const RAN_M: f32 = 10.0;
+    const SPRINTED_M: f32 = 45.0;
+    let weapons = [0, 4].map(|weapon| installed().weapons[weapon].0.as_str());
+    let mut drive = Drive::new(&weapons, false);
+    let shows = |played: &[String], fragment: &str| {
+        assert!(
+            played.iter().any(|played| played.starts_with(fragment)),
+            "{fragment}: {played:?}"
+        );
+    };
+    let held = |drive: &Drive| {
+        let gear = drive.player().gear.as_ref().expect("gear");
+        gear.main_weapon().map(|(item, _)| item.to_owned())
+    };
+    drive.hold(&[], TAP);
+    shows(&drive.ends("log in"), "Idle");
+    for (records, least_m) in [(REST, RAN_M), (SPRINT, SPRINTED_M)] {
+        let from = drive.at();
+        drive.hold(&[Key::Forward], records);
+        let ran_m = from.horizontal_distance(drive.at());
+        assert!(ran_m > least_m, "ran {ran_m} m in {records} records");
+    }
+    shows(&drive.ends("sprint"), "Sprint");
+    drive.hold(&[Key::Forward, Key::Dodge], TAP);
+    drive.hold(&[], REST);
+    shows(&drive.ends("dodge"), "Dodge");
+    for (key, weapon) in [Key::Weapon1, Key::Weapon2].into_iter().zip(weapons) {
+        drive.tap(key, REST);
+        drive.ends("draw");
+        assert_eq!(held(&drive).as_deref(), Some(weapon));
+    }
+    drive.kill();
+    drive.hold(&[], REST);
+    shows(&drive.ends("die"), "r_Death");
+    drive.now_ms += drive.world.combat.min_respawn_ms;
+    let back = drive
+        .world
+        .request_respawn(&connection(PLAYER), None, drive.now_ms)
+        .expect("respawn");
+    drive.world.ground = Arc::new(Floor(back.z));
+    drive.hold(&[], REST);
+    shows(&drive.ends("respawn"), "Idle");
+    assert!(back.horizontal_distance(drive.at()) < 1.0);
+    drive.hold(&[Key::Forward], REST);
+    shows(&drive.ends("run again"), "Sprint");
+    let ran_m = back.horizontal_distance(drive.at());
+    assert_no_error(&drive.errors);
+    assert!(ran_m > RAN_M, "ran {ran_m} m from the respawn point");
+}
+
+/// A tap and a hold of the attack key hurt the mob in reach, with each weapon, and the hold more
+/// but for the bow and the guns. A blunderbuss hurts by its client's pellet message
+/// ([`super::attack`]), which no key sends.
+#[test]
+fn the_light_and_the_heavy_attack_of_each_weapon_hurt_a_mob() {
+    use ClientKey as Key;
+    const RANGED: &str = "Ranged";
+    const PELLETS: &str = "Blunderbuss";
+    let mut lost = Vec::new();
+    let weapons = installed().weapons.iter();
+    for (item, class) in weapons.filter(|(_, class)| !class.contains(PELLETS)) {
+        let hurt = |keys: &[Key], records: usize| {
+            let mut drive = Drive::new(&[item], true);
+            drive.tap(Key::Weapon1, REST);
+            drive.ends("draw");
+            let health = |drive: &Drive| {
+                let mob = drive.world.mobs.health(crate::mobs::mob_entity(0));
+                mob.unwrap_or_default()
+            };
+            let full = health(&drive);
+            drive.hold(keys, records);
+            drive.hold(&[], REST);
+            let played = drive.ends(class);
+            assert_no_error(&drive.errors);
+            (full - health(&drive), played)
+        };
+        lost.push((class, hurt(&[Key::Attack], TAP), hurt(&[Key::Attack], HOLD)));
+    }
+    for (class, (light, tapped), (heavy, held)) in &lost {
+        let ranged = class.ends_with(RANGED);
+        assert!(
+            *light > 0 && (heavy > light || ranged && heavy == light),
+            "{class}: light {light} {tapped:?}, heavy {heavy} {held:?}"
+        );
+    }
 }

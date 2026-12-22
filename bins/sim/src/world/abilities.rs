@@ -250,6 +250,8 @@ pub(super) struct Mana {
     empty_ms: Option<u64>,
     /// Mana back per second.
     regen_per_s: f32,
+    /// The script's stops of the regen that run ([`Mana::script_regen`]).
+    regen_stops: i32,
 }
 
 impl Default for Mana {
@@ -261,6 +263,7 @@ impl Default for Mana {
             regen_ms: None,
             empty_ms: None,
             regen_per_s: MANA_REGEN_PER_S,
+            regen_stops: 0,
         }
     }
 }
@@ -278,8 +281,13 @@ impl Mana {
     }
 
     /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max; an
-    /// empty mana waits [`MANA_REGEN_DELAY_ON_EMPTY_MS`] first.
+    /// empty mana waits [`MANA_REGEN_DELAY_ON_EMPTY_MS`] first, and none comes back while a stop
+    /// of the script runs.
     fn regen(&mut self, now_ms: u64) {
+        if self.regen_stops > 0 {
+            self.regen_ms = Some(now_ms);
+            return;
+        }
         if self.current <= 0.0 {
             let refill_ms = *self.empty_ms.get_or_insert(now_ms) + MANA_REGEN_DELAY_ON_EMPTY_MS;
             if now_ms < refill_ms {
@@ -298,6 +306,17 @@ impl Mana {
         let back = self.regen_per_s * (steps * MANA_STEP_MS) as f32 / MS_PER_S;
         self.current = (self.current + back).min(self.max);
         self.empty_ms = None;
+    }
+
+    /// The script ends one of its stops of the regen (`runs`) or adds one: the component counts
+    /// them (`0x14692bf50`), and the regen goes on while the count is under 1.
+    fn script_regen(&mut self, runs: bool) {
+        self.regen_stops += if runs { -1 } else { 1 };
+    }
+
+    /// The script that stopped the regen is gone, and its stops with it.
+    pub(super) const fn drop_script_stops(&mut self) {
+        self.regen_stops = 0;
     }
 
     /// Sets the mana a saved player had, from 0 to the max (a login).
@@ -382,8 +401,6 @@ pub(super) struct AbilityRun {
     /// The running actions whose fragment's cast clips paid their spell's mana: the other cast
     /// clips of that fragment pay none.
     clips_paid: HashSet<ActionRef>,
-    /// A raycast cast placed the spell of the newest ability start (`IfSpellSpawnLocationState`).
-    spell_placed: bool,
     /// The move markers of the running fragments after the newest record.
     markers: MoveMarkers,
     /// What the world must do, until the next tick takes it ([`AbilityRun::take_events`]).
@@ -406,15 +423,6 @@ pub(super) struct AbilityRun {
 }
 
 impl AbilityRun {
-    /// A raycast cast placed the spell of the newest ability start: the action that starts on
-    /// the placed spell may start (`IfSpellSpawnLocationState`). Observed: the life staff's
-    /// `Ability_Life_Staff_HealingWave_Loop` starts on it after the click of
-    /// `Ability_Life_Staff_HealingWave` (retail `general-other-01`: the click at 79.458 s, the
-    /// spell at 79.792 s, the 0.333 s of the cast fragment's `CAGE-CastSpell` clip).
-    pub(super) const fn spell_placed(&self) -> bool {
-        self.spell_placed
-    }
-
     /// What the world must do since the last call, in order.
     pub(super) fn take_events(&mut self) -> Vec<AbilityEvent> {
         std::mem::take(&mut self.events)
@@ -475,6 +483,7 @@ impl AbilityRun {
                         self.mana.add(-cost);
                     }
                 }
+                StepAction::ManaRegen(runs) => self.mana.script_regen(runs),
                 StepAction::Cooldown { ability, endless } => {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
@@ -486,7 +495,6 @@ impl AbilityRun {
                     self.free_uses_taken.remove(&ability);
                 }
                 StepAction::AbilityStarts(ability) => {
-                    self.spell_placed = false;
                     self.events.push(AbilityEvent::Performed { ability });
                 }
                 StepAction::AbilityEnds(ability) => {
@@ -650,6 +658,7 @@ impl AbilityRun {
                 })
                 .collect(),
             free_uses,
+            free_uses_taken: self.free_uses_taken.clone(),
             ..PlayerCooldowns::default()
         }
     }
@@ -2062,6 +2071,31 @@ mod tests {
             filled.contains(&cage_sources::OFF_HAND),
             gear.off_hand_weapon().is_some()
         );
+    }
+
+    /// No mana comes back while one stop of the script runs, nor for that time after it.
+    #[test]
+    fn a_stop_of_the_script_holds_the_mana() {
+        const HALF_MANA: f32 = 50.0;
+        const SECOND_MS: u64 = 1_000;
+        let mut mana = Mana {
+            current: HALF_MANA,
+            ..Mana::default()
+        };
+        mana.regen(0);
+        mana.script_regen(false);
+        mana.script_regen(false);
+        mana.regen(SECOND_MS);
+        mana.script_regen(true);
+        mana.regen(2 * SECOND_MS);
+        assert!((mana.current - HALF_MANA).abs() < f32::EPSILON);
+        mana.script_regen(true);
+        mana.regen(3 * SECOND_MS);
+        assert!((mana.current - (HALF_MANA + MANA_REGEN_PER_S)).abs() < 1e-3);
+        mana.script_regen(false);
+        mana.drop_script_stops();
+        mana.regen(4 * SECOND_MS);
+        assert!((mana.current - (HALF_MANA + 2.0 * MANA_REGEN_PER_S)).abs() < 1e-3);
     }
 
     #[test]

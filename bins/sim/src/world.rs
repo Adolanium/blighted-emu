@@ -10856,7 +10856,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,
@@ -11021,7 +11021,7 @@ mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
             action: None,
             fragment: None,
@@ -11243,7 +11243,7 @@ mod tests {
                     loot_container: false,
                     tradeskill: Some("Skinning".to_owned()),
                     tool_required: true,
-                    by_hand: false,
+                    gathering_type: Some("Mining".to_owned()),
                     game_event: None,
                     action: None,
                     fragment: None,
@@ -11666,7 +11666,7 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(event.to_owned()),
             action: None,
             fragment: None,
@@ -14437,7 +14437,7 @@ mod tests {
         let vein = gatherables
             .iter()
             .filter(|gatherable| {
-                !gatherable.by_hand
+                !gatherable.by_hand()
                     && gatherable.action.as_deref() == Some("Mining")
                     && gatherable.fragment.is_none()
                     && !gatherable.loot_container
@@ -14843,7 +14843,7 @@ mod tests {
         let of_action = |action: &str, by_hand: bool| {
             first_gatherable(
                 &|gatherable| {
-                    gatherable.by_hand == by_hand
+                    gatherable.by_hand() == by_hand
                         && gatherable.action.as_deref() == Some(action)
                         && gatherable.fragment.is_none()
                         && !gatherable.loot_container
@@ -14858,7 +14858,7 @@ mod tests {
             .iter()
             .find(|gatherable| {
                 gatherable.id == LARGE_CHEST
-                    && gatherable.by_hand
+                    && gatherable.by_hand()
                     && gatherable.loot_container
                     && gatherable.action.as_deref() == Some(LOOT_CONTAINER)
                     && gatherable.fragment.is_none()
@@ -14873,7 +14873,7 @@ mod tests {
         // Each gatherable of the fragment is a quest's scroll (a loot container with a game
         // event, taken by hand: 20 of 20 in the data).
         let pondered = first_gatherable(
-            &|gatherable| gatherable.by_hand && gatherable.fragment.as_deref() == Some(PONDERING),
+            &|gatherable| gatherable.by_hand() && gatherable.fragment.as_deref() == Some(PONDERING),
             &format!("by hand of gathering fragment {PONDERING}"),
         );
         // Each case runs in a new world: the player asks for `kind`, `open` starts its use, and
@@ -16582,7 +16582,7 @@ mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(TORCH_EVENT.to_owned()),
             action: None,
             fragment: None,

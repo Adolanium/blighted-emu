@@ -161,6 +161,13 @@ impl Stamina {
         }
     }
 
+    /// The script that stopped the regen is gone, and its stops with it: the delay starts again.
+    pub(super) fn drop_script_stops(&mut self) {
+        if std::mem::take(&mut self.regen_stops) > 0 {
+            self.block_released();
+        }
+    }
+
     /// A step of the script sets the seconds until the stamina comes back.
     pub(super) fn script_delay(&mut self, delay: Duration) {
         self.delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);

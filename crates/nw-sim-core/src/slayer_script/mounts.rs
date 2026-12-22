@@ -21,7 +21,7 @@ use super::extras::tell;
 use super::machine::{Arguments, Machine, Returned};
 use super::player::PlayerHost;
 use super::steps::StepAction;
-use super::value::{Address, DWORD, QWORD, Value};
+use super::value::{Address, DWORD, QWORD, Region, Value};
 use crate::character::MountNow;
 
 /// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
@@ -39,6 +39,10 @@ const KIND: (i64, u64) = (0x78, 0x1_438e_c770);
 /// Slot `0xa0`: it dashes (bit 0 of `+0x2e8`, which the replicated state sets,
 /// `FUN_1438edeb0`).
 const DASHING: (i64, u64) = (0xa0, 0x1_438e_f080);
+/// Slot `0xa8`: (interface, on): the script starts or ends the dash (ctx `0x1658`
+/// `FUN_1448a00a0`). The server's mount dashes by the same rule of its own, the dash key and the
+/// stamina, and [`DASHING`] reads that back.
+const SET_DASH: (i64, u64) = (0xa8, 0x1_438f_f350);
 /// Slot `0xb0`: it walks.
 const WALKING: (i64, u64) = (0xb0, 0x1_438e_f2f0);
 /// Slot `0xb8`: it walks by the second kind of `MountSetWalking` (bit 2 of `+0x2e8`). The server
@@ -79,6 +83,7 @@ pub(super) const METHODS: &[(i64, u64)] = &[
     ID,
     KIND,
     DASHING,
+    SET_DASH,
     WALKING,
     MADE_TO_WALK,
     AREA_WALK,
@@ -247,6 +252,31 @@ pub(super) fn set(host: &mut PlayerHost, mount: Option<&RiddenMount>) -> Result<
     Ok(())
 }
 
+/// The client's switch setting `javelin.mount-road-following-feature-enabled`, which a ride asks
+/// each update (`FUN_14489fb70`), and the function that reads a switch setting the first time it
+/// is asked. It has no default text, so it is off (no value of it is in the retail config;
+/// Inferred: retail had it off), and the object holds the off already.
+const ROAD_FOLLOWING: i64 = 0x1_49f2_5f68;
+const SETTING_IS_READ: u64 = 0x1_407c_f3b0;
+/// The function that reads a number setting the first time it is asked, and where a setting
+/// holds its value.
+const NUMBER_IS_READ: u64 = 0x1_40fa_4570;
+const SETTING_VALUE: i64 = 0xc;
+/// The client's number settings of a ride. The retail config names none of them; an unset one
+/// reads 0.
+/// - `javelin.mount-speed-max-speed-scale` caps the speed a mount keeps in a sharp turn
+///   (`FUN_14488f510`). Retail's value is **Unknown**: 0 would stop the mount in each sharp
+///   turn, so the server sets no cap;
+/// - `javelin.mount-override-max-speed` takes the place of a higher run speed when it is over 0
+///   (`FUN_144890640`);
+/// - `javelin.mount-force-walk-area-speed-bonus` adds to the walk speed in an area that makes a
+///   mount walk (`FUN_144890640`).
+const NUMBERS: [(i64, f32); 3] = [
+    (0x1_49f2_5bd0, f32::MAX),
+    (0x1_49f2_5b18, 0.0),
+    (0x1_49f2_5c88, 0.0),
+];
+
 const fn surface_offset(surface: MountSurface) -> i64 {
     MOVEMENT_SURFACES + surface as i64 * SURFACE_STRIDE
 }
@@ -289,6 +319,26 @@ pub(super) fn answer(
     function: u64,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
+    if function == SETTING_IS_READ {
+        let road = Address {
+            region: Region::Program,
+            offset: ROAD_FOLLOWING,
+        };
+        return (arguments.integers[0] == Value::Address(road)).then(|| Ok(flag(false)));
+    }
+    if function == NUMBER_IS_READ {
+        let Value::Address(setting) = arguments.integers[0] else {
+            return None;
+        };
+        let (_, number) = *NUMBERS
+            .iter()
+            .find(|(at, _)| setting.region == Region::Program && setting.offset == *at)?;
+        return Some(
+            machine
+                .write(setting.at(SETTING_VALUE), DWORD, Value::of_float(number))
+                .map(|()| Returned::integer(Value::Bits(0))),
+        );
+    }
     if !METHODS.iter().any(|(_, method)| *method == function) {
         return None;
     }
@@ -322,6 +372,7 @@ pub(super) fn answer(
             ));
         }
         _ if function == DASHING.1 => flag(now.is_some_and(|now| now.dashing)),
+        _ if function == SET_DASH.1 => Returned::integer(Value::Bits(0)),
         _ if function == WALKING.1 => flag(mount.is_some_and(|mount| mount.walking)),
         _ if function == MADE_TO_WALK.1 || function == AREA_WALK.1 => flag(false),
         _ if function == TYPE_ROW.1 => {

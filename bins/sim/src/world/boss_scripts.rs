@@ -1896,7 +1896,7 @@ mod tests {
                     loot_container: false,
                     tradeskill: None,
                     tool_required: false,
-                    by_hand: true,
+                    gathering_type: None,
                     game_event: Some(SOUL_EVENT.to_owned()),
                     action: None,
                     fragment: None,

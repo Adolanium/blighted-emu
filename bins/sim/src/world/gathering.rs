@@ -484,6 +484,8 @@ pub(super) struct CageGather<'a> {
     /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
     /// ([`super::gear::Gear::hold_tool`]).
     pub(super) tool_slot: Option<u32>,
+    /// The gatherable's gathering type ([`Gatherable::gathering_type`]).
+    pub(super) kind: Option<&'a str>,
 }
 
 /// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player
@@ -495,6 +497,7 @@ pub(super) fn cage_gather(open: &[OpenGather], number: u64) -> Option<CageGather
             action: gather.gatherable.action.as_deref(),
             fragment: gather.gatherable.fragment.as_deref(),
             tool_slot: tool_slot(&gather.gatherable),
+            kind: gather.gatherable.gathering_type.as_deref(),
         })
 }
 
@@ -724,7 +727,7 @@ impl SimWorld {
             return;
         }
         let tool_efficiency =
-            (!gatherable.by_hand).then(|| self.gather_efficiency(entity, &gatherable));
+            (!gatherable.by_hand()).then(|| self.gather_efficiency(entity, &gatherable));
         let needed = request.gatherable.map_or(ONE_GATHERER, |crc| {
             self.content.gatherables.gatherers_needed(crc)
         });
@@ -3196,7 +3199,7 @@ pub(crate) mod tests {
     const KEY: &str = "0402_0401_BileSoakedMeat";
     pub(crate) const PICK: &str = "2hPickT1";
     const MINING_EVENT: &str = "Gather_MiningT1";
-    /// The vein's `GatheringAction`.
+    /// The vein's `GatheringAction` and `GatheringType`.
     const MINING_ACTION: &str = "Mining";
     /// `Gather_MiningT1`'s Mining experience (build 25810808).
     const MINING_REWARD: f64 = 64.0;
@@ -3217,7 +3220,7 @@ pub(crate) mod tests {
             loot_container: false,
             tradeskill: (!by_hand).then(|| "Mining".to_owned()),
             tool_required: !by_hand,
-            by_hand,
+            gathering_type: (!by_hand).then(|| MINING_ACTION.to_owned()),
             game_event: (!by_hand).then(|| MINING_EVENT.to_owned()),
             action: (!by_hand).then(|| MINING_ACTION.to_owned()),
             fragment: None,
@@ -3713,6 +3716,7 @@ pub(crate) mod tests {
                 action: Some(MINING_ACTION),
                 fragment: None,
                 tool_slot: Some(MINING_SLOT),
+                kind: Some(MINING_ACTION),
             })
         );
         assert_eq!(

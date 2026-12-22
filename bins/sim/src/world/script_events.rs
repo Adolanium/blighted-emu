@@ -233,14 +233,21 @@ impl SimWorld {
                     shot,
                     now_ms,
                 )),
-                StepAction::Cast { spell, .. } => {
+                StepAction::Cast {
+                    spell,
+                    takes_durability,
+                } => {
                     let Some(row) = data.script_spell(*spell) else {
                         tracing::warn!(player = number, spell, step = ?event.step, "script spell unknown");
                         continue;
                     };
-                    // A spell with a channel time pays over it ([`StepAction::CastGoesOn`]).
-                    if data.script_channel_s(*spell).is_none() {
+                    // A step that casts a spell with a channel time pays over it
+                    // ([`StepAction::CastGoesOn`]); a cast without a step pays at once.
+                    if event.step.is_none() || data.script_channel_s(*spell).is_none() {
                         self.pay_spell(entity, row.mana_cost.unwrap_or_default());
+                    }
+                    if *takes_durability {
+                        self.wear_weapon(number);
                     }
                     let action = batch
                         .layers

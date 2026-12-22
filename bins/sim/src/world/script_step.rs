@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
+use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::music::PerformanceStage;
@@ -18,7 +19,7 @@ use nw_sim_core::character::{ScriptedStep, yaw_axes};
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
-use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
+use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit, SpellPlace};
 use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{ClipStep, ScriptMotion};
@@ -37,7 +38,7 @@ use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, held_abil
 use super::attack::Vitals;
 use super::camps::CampBuild;
 use super::gathering::cage_gather;
-use super::gear::{Gear, HandMove};
+use super::gear::{Gear, HandMove, ItemReason};
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
@@ -123,6 +124,8 @@ pub(super) struct WorldFacts {
     pub(super) encumbrance: f32,
     /// It wears the tool of the object it gathers, or the object needs none.
     pub(super) gathering_item_valid: bool,
+    /// The `GatheringType` of the object it gathers; empty for none.
+    pub(super) gathering_type: String,
     /// The stage of the performance it plays in; `Unknown` (0) for none.
     pub(super) performance: PerformanceStage,
     /// It is in the tutorial.
@@ -245,6 +248,8 @@ pub(super) struct PlayerScript {
     pub(super) quick_slot: Option<u32>,
     /// The homing that runs.
     homing: Option<HomingRun>,
+    /// The answer to the ray the script asked for in its last record.
+    spell_place: Option<SpellPlace>,
     /// The errors its code stopped with, each written to the log in full once.
     faults: BTreeSet<String>,
 }
@@ -270,6 +275,7 @@ impl PlayerScript {
         self.block_disabled = false;
         self.no_reaction = false;
         self.homing = None;
+        self.spell_place = None;
     }
 
     /// Whether the player has a runner at `now_ms` or may get one ([`RUNNER_GAP_MS`]).
@@ -298,8 +304,8 @@ impl PlayerScript {
             .fold(Shields::NONE, |sum, shown| sum.and(Shields::one(*shown)))
     }
 
-    /// Takes the immunities, the grit, the guard and the reaction switch out of `events` and gives back the
-    /// others, in order.
+    /// Takes the immunities, the grit, the guard, the reaction switch and the forgotten hits out
+    /// of `events` and gives back the others, in order.
     fn note_states(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
         let mut others = Vec::new();
         for event in events {
@@ -313,6 +319,9 @@ impl PlayerScript {
                 StepAction::Grit(on, _) => self.grit = on,
                 StepAction::NoReaction(on) => self.no_reaction = on,
                 StepAction::Guard(alias) => self.guards = alias.is_some(),
+                StepAction::HitsForgotten(ability) => {
+                    self.hits_in_a_row.remove(&ability);
+                }
                 _ => others.push(event),
             }
         }
@@ -401,13 +410,13 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina and the loaded ammo of `player` at `now_ms`, and
-/// gives back the other events, in order. A cost over time is its table cost a second
+/// Applies what the script asks of the stamina, the loaded ammo, the worn stacks and the place of
+/// a spell of `player` at `now_ms`, and gives back the other events, in order. A cost over time is its table cost a second
 /// (`FUN_1446146f0`).
 fn spend_costs(
     player: &mut Player,
     events: Vec<StepEvent>,
-    tables: &ComponentTables,
+    (data, tables): (&CombatData, &ComponentTables),
     now_ms: u64,
 ) -> Vec<StepEvent> {
     /// The whole cost, paid at once.
@@ -434,6 +443,31 @@ fn spend_costs(
                 if let Some(gear) = player.gear.as_mut() {
                     gear.take_loaded(count, now_ms);
                 }
+            }
+            // The server counts no carried ammo, so nothing holds a load back.
+            StepAction::LoadAmmo(count) => {
+                if let Some(gear) = player.gear.as_mut() {
+                    gear.load_held(count.map_or(AmmoLoad::Full, AmmoLoad::Count), now_ms);
+                }
+            }
+            StepAction::TakeItem { slot, count } => {
+                if let Some(gear) = player.gear.as_mut() {
+                    for _ in 0..count {
+                        if gear.use_one(slot, ItemReason::Use).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            StepAction::AimEnds => player.script.spell_place = None,
+            // The place is as far as the spell goes ([`super::abilities`]), so the ray of a known
+            // spell always has one.
+            StepAction::AimSpell(spell) | StepAction::PlaceSpell(spell) => {
+                player.script.spell_place = Some(if data.script_spell(spell).is_some() {
+                    SpellPlace::Passed
+                } else {
+                    SpellPlace::Failed
+                });
             }
             _ => others.push(event),
         }
@@ -583,6 +617,8 @@ pub(super) fn run_record(
             body,
             gear: &gear,
             state,
+            spell_place: player.script.spell_place.take(),
+            gathering_type: &facts.world.gathering_type,
             cooldowns,
             buses,
             status_effects: held_status_effects(&player.status_effects, rules),
@@ -630,7 +666,7 @@ pub(super) fn run_record(
             server_ms,
         },
     );
-    let events = spend_costs(player, events, tables, now_ms);
+    let events = spend_costs(player, events, (data, tables), now_ms);
     for id in status_effects {
         player
             .status_effects
@@ -684,6 +720,8 @@ fn input_way(input: TrackInput) -> Option<f32> {
 /// the layers played.
 fn note_fault(player: &mut Player, record: &InputRecord, counter: u16, error: &str) {
     player.script.stopped();
+    player.stamina.drop_script_stops();
+    player.abilities.mana.drop_script_stops();
     let known = !player.script.faults.insert(error.to_owned());
     if known {
         tracing::debug!(
@@ -889,6 +927,10 @@ impl SimWorld {
             gathering_item_valid: gather
                 .and_then(|gather| gather.tool_slot)
                 .is_none_or(|slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some())),
+            gathering_type: gather
+                .and_then(|gather| gather.kind)
+                .unwrap_or_default()
+                .to_owned(),
             performance: self.performances.stage_of(number),
             in_tutorial: self.tutorials.contains_key(&number),
         })
@@ -897,8 +939,11 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nw_messages::gear::Hands;
 
+    use super::super::gear::tests::gear_with_staff;
     use super::super::tests::{connection, join, runner_world};
     use super::*;
 
@@ -918,6 +963,7 @@ mod tests {
                 interaction: Interaction::None,
                 encumbrance: rest.encumbrance,
                 gathering_item_valid: true,
+                gathering_type: String::new(),
                 performance: PerformanceStage::Unknown,
                 in_tutorial: false,
             }
@@ -1047,6 +1093,7 @@ mod tests {
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
         let entity = world.by_connection[&connection(1)];
+        let data = Arc::clone(&world.combat.data);
         let mut player = world.world.get_mut::<Player>(entity).expect("the player");
         let tables = ComponentTables {
             stamina_costs: BTreeMap::from([(COST, STAMINA)]),
@@ -1071,9 +1118,46 @@ mod tests {
             pay(COST, 1.0, Some(FRAME_S)),
             pay(NO_ROW, 1.0, None),
         ];
-        assert_eq!(spend_costs(&mut player, events, &tables, 0), [used]);
+        assert_eq!(
+            spend_costs(&mut player, events, (&data, &tables), 0),
+            [used]
+        );
         let left = full - STAMINA * (HALF + FRAME_S);
         assert!((player.stamina.current() - left).abs() < f32::EPSILON);
+    }
+
+    /// The ray of a spell no table has fails, and the end of the aim takes its answer back; an
+    /// item the script takes leaves its slot, no more than are there.
+    #[test]
+    fn the_script_s_ray_is_answered_and_its_item_is_taken() {
+        const NO_SPELL: u32 = 9;
+        const MORE_THAN_THERE: u32 = 1_000_000;
+        let event = |action| StepEvent { step: None, action };
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let data = Arc::clone(&world.combat.data);
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        player.gear = Some(gear_with_staff());
+        let worn = |player: &Player| {
+            let gear = player.gear.as_ref().expect("the gear");
+            gear.worn_item(slot::MAIN_HAND_OPTION_1).is_some()
+        };
+        assert!(worn(&player));
+        let asked = vec![
+            event(StepAction::PlaceSpell(NO_SPELL)),
+            event(StepAction::TakeItem {
+                slot: slot::MAIN_HAND_OPTION_1,
+                count: MORE_THAN_THERE,
+            }),
+        ];
+        let costs = (&*data, &ComponentTables::default());
+        assert!(spend_costs(&mut player, asked, costs, 0).is_empty());
+        assert_eq!(player.script.spell_place, Some(SpellPlace::Failed));
+        assert!(!worn(&player));
+        let ended = vec![event(StepAction::AimEnds)];
+        assert!(spend_costs(&mut player, ended, costs, 0).is_empty());
+        assert_eq!(player.script.spell_place, None);
     }
 
     /// Grit and the reaction switch each keep their last state.

@@ -16,10 +16,10 @@ use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::buses::PlayerAbilities;
 use nw_sim_core::slayer_script::components::{
-    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, SpellPlace,
+    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows,
 };
 use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
-use nw_sim_core::slayer_script::items::{ItemFacts, ItemUse};
+use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
 use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
@@ -110,6 +110,11 @@ pub(super) fn script_gear(items: &PlayerItems, gear: &Gear, equip_load: EquipLoa
                     } else {
                         item.gathers.clone()
                     },
+                    ammo: item
+                        .ammo_type
+                        .as_deref()
+                        .and_then(AmmoType::of)
+                        .unwrap_or_default(),
                 },
                 loaded_ammo,
             })
@@ -204,7 +209,10 @@ pub(super) fn script_state(
             now: player.stamina.current(),
             most: MAX_STAMINA,
         },
-        mana: player.abilities.mana.current,
+        mana: Gauge {
+            now: player.abilities.mana.current,
+            most: player.abilities.mana.max,
+        },
         mana_cost_scale: MANA_COST_SCALE,
         grit: Gauge {
             now: vitals.grit.value_at(now_ms),
@@ -214,11 +222,6 @@ pub(super) fn script_state(
         charge: Gauge {
             now: player.abilities.charge.points(),
             most: MAX_CHARGE,
-        },
-        spell_place: if player.abilities.spell_placed() {
-            SpellPlace::Passed
-        } else {
-            SpellPlace::None
         },
         riding: player.mount.rides(),
         mount: around.mount,
