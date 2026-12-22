@@ -40,21 +40,18 @@
 //! - The jump: a moving jump holds its speed from the press to the landing; from the landing
 //!   the keys move the body (the jump's sprint landing, `Land_SprintV2`, hands over to `Sprint`
 //!   before its clip motion marker).
-//! - The traversals: a jump press steps up onto an obstacle up to 1.25 m high (`StepUp`), and a
-//!   jump press, a jump or a fall climbs one up to 3 m high (`Mantle`).
 
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds, TurnRates};
 use nw_content::status_effects::{JumpKind, JumpModifier};
-use nw_formats::mannequin_motion::Traversal;
 
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
 use crate::movement::{CapsuleContact, Ground, Position};
 use crate::round_bottom::RoundBottom;
 use crate::steering::turn_toward;
-use crate::traversal::{TraversalFacts, edge_between, high_cast_free, top_holds_body};
+use crate::traversal::{edge_between, high_cast_free, top_holds_body};
 
 /// The forward speed by default, m/s (`playeractions_sprint.actionlist`
 /// `ServerValidatedCanSprint` `Speed` 5.5; retail newchar forward 5.498 m/s, median of 360 steady
@@ -349,8 +346,6 @@ const POSTURE_CHANGE_S: [(Posture, Posture, f32); 5] = [
     (Posture::Prone, Posture::Stand, 0.766_666_65),
     (Posture::Prone, Posture::Crouch, 0.8),
 ];
-/// Frames per second of the player clips' root motion (`Xform` bone keys at 30 fps).
-const CLIP_FPS: f32 = 30.0;
 /// Minimum duration of `JumpDelayTimer` after landing from a jump (`bundle.bin` `JumpDelayTimer`:
 /// `0.17..0.20 s`; live 2026-12-05 `live-20261205e` c=1416 `+2` ticks, `live-20261205f` c=733
 /// `+3..4` ticks and c=1780 `+3` ticks: client ignored jump presses within `0.20 s` of landing
@@ -385,160 +380,6 @@ const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
 /// fit 0.085 s best (8.7 degrees root mean square; each 10-degree size alone 0.080 to 0.100 s),
 /// where the old two rates (42 m/s² under a right angle, 84 past it) gave 9.9 degrees.
 const KEY_TURN_BLEND_S: f32 = 0.085;
-/// The forward root of the step-up clip (`unarmed_stepup`, anim start 0.05 s, 0.75 s): frame and
-/// distance, m; linear between keys.
-const STEP_UP_FORWARD_ROOT: [(u8, f32); 15] = [
-    (0, 0.0),
-    (4, 0.0),
-    (5, 0.02),
-    (6, 0.05),
-    (7, 0.13),
-    (8, 0.22),
-    (9, 0.31),
-    (10, 0.41),
-    (11, 0.52),
-    (12, 0.62),
-    (13, 0.7),
-    (14, 0.79),
-    (15, 0.87),
-    (16, 0.96),
-    (22, 0.96),
-];
-/// The lift of the step-up clip: frame and share of the obstacle's height (the clip's root
-/// rises 1.0 m; `TraversalFixUp` `FixupZ` fits it to the obstacle's top). Observed, retail
-/// `12a_msq_15_defeatnavigator` 164.93 s: a jump at a 1.14 m box put the own place on its top
-/// (91.42 m) 0.4 s after the press, where this lift is whole at 0.37 s.
-const STEP_UP_LIFT_ROOT: [(u8, f32); 11] = [
-    (0, 0.0),
-    (3, 0.0),
-    (4, 0.08),
-    (5, 0.18),
-    (6, 0.28),
-    (7, 0.51),
-    (8, 0.72),
-    (9, 0.88),
-    (10, 0.98),
-    (11, 1.0),
-    (22, 1.0),
-];
-/// The forward root of the low mantle clip (`unarmed_mantle_low`, joint `Xform`): frame and
-/// distance, m; linear between keys. Observed (60 retail own `Mantle_Low` climbs, 2026-12-09):
-/// from 100 ms to 600 ms after the climb's first record every climb went 0.45 m on (the root
-/// 0.46 m), the speed at the press aside ([`MANTLE_KEPT_S`]); the obstacle's depth does not
-/// scale it.
-const MANTLE_LOW_FORWARD_ROOT: [(u8, f32); 15] = [
-    (0, 0.0),
-    (3, 0.014),
-    (6, 0.056),
-    (9, 0.124),
-    (12, 0.219),
-    (15, 0.338),
-    (18, 0.472),
-    (21, 0.59),
-    (24, 0.693),
-    (27, 0.782),
-    (30, 0.861),
-    (33, 0.927),
-    (36, 0.97),
-    (39, 0.993),
-    (42, 1.0),
-];
-/// The lift of the low mantle: record of the climb and share of the obstacle's height. Observed
-/// (the 60 retail climbs of [`MANTLE_LOW_FORWARD_ROOT`], median per record): the body rose 14%
-/// in the climb's first record and stood on the top 18 records (600 ms) after it. The clip's own
-/// root (1.25 m in 19 frames) rises later (18% at 100 ms where retail rose 45%); why is Unknown.
-const MANTLE_LOW_LIFT: [(u8, f32); 19] = [
-    (0, 0.14),
-    (1, 0.17),
-    (2, 0.33),
-    (3, 0.45),
-    (4, 0.5),
-    (5, 0.54),
-    (6, 0.6),
-    (7, 0.64),
-    (8, 0.68),
-    (9, 0.74),
-    (10, 0.78),
-    (11, 0.82),
-    (12, 0.87),
-    (13, 0.9),
-    (14, 0.93),
-    (15, 0.96),
-    (16, 0.98),
-    (17, 0.99),
-    (18, 1.0),
-];
-/// The forward root of the high mantle clip (`unarmed_mantle_high`, joint `Xform`): frame and
-/// distance, m. Observed (40 retail own `Mantle_High` climbs, 2026-12-09): the body held still
-/// from 367 ms to 700 ms as the root does, and went 0.30 to 0.42 m on from 800 ms to 1,200 ms
-/// (the root 0.35 m).
-const MANTLE_HIGH_FORWARD_ROOT: [(u8, f32); 16] = [
-    (0, 0.0),
-    (3, 0.065),
-    (6, 0.15),
-    (9, 0.228),
-    (11, 0.25),
-    (21, 0.25),
-    (24, 0.273),
-    (27, 0.332),
-    (30, 0.412),
-    (33, 0.514),
-    (36, 0.626),
-    (39, 0.73),
-    (42, 0.818),
-    (45, 0.905),
-    (48, 0.973),
-    (51, 1.0),
-];
-/// The lift of the high mantle clip (its root rises 2.5 m; `TraversalFixUp` fits it to the
-/// obstacle): frame and share. Observed (the 40 retail climbs of [`MANTLE_HIGH_FORWARD_ROOT`],
-/// median per record): within 0.02 of this share in every record, on the top 37 records after
-/// the climb's first.
-const MANTLE_HIGH_LIFT: [(u8, f32); 14] = [
-    (0, 0.0),
-    (3, 0.024),
-    (6, 0.068),
-    (9, 0.128),
-    (12, 0.216),
-    (15, 0.328),
-    (18, 0.448),
-    (21, 0.564),
-    (24, 0.668),
-    (27, 0.768),
-    (30, 0.872),
-    (33, 0.952),
-    (36, 0.996),
-    (37, 1.0),
-];
-/// The keys of a clip's root: frame and value, linear between keys ([`clip_root`]).
-type ClipKeys = &'static [(u8, f32)];
-/// How long a mantle keeps the speed of its press, s. Observed (the retail climbs of
-/// [`MANTLE_LOW_FORWARD_ROOT`] and [`MANTLE_HIGH_FORWARD_ROOT`]): a climb pressed at 4 m/s or
-/// more went 0.43 to 0.48 m past the clip's root in its first three records and no farther; one
-/// pressed under 1.5 m/s went 0.0 to 0.07 m past it.
-const MANTLE_KEPT_S: f32 = 0.1;
-/// How long the vault's `HorizontalFixup` carries the body over the obstacle, s, by the clip the
-/// runner plays (`Vault` `TraversalFixUp` with `AnimationMarkerName` `HorizontalFixup`,
-/// `BaseAnimationLength`: 1.25 for `Vault_Low`, 0.8 for `Vault` (`Vault_HigherThan_1.05`,
-/// `MovingBackwards`), 0.45 for `Vault_Low_Thin`). Own rule, as the mantle's: the clips' roots are
-/// not read, so the body goes evenly over that time.
-const VAULT_LOW_XY_S: f32 = 1.25;
-/// See [`VAULT_LOW_XY_S`].
-const VAULT_HIGH_XY_S: f32 = 0.8;
-/// See [`VAULT_LOW_XY_S`].
-const VAULT_LOW_THIN_XY_S: f32 = 0.45;
-/// How long the vault lifts the body to the obstacle's top, s, by the clip the runner plays (the
-/// first `Vault` `TraversalFixUp`, `ScaleZ`, `BaseAnimationLengthZ`: 0.65 for `Vault_Low`, 0.9
-/// for `Vault`, 1.1 for `Vault_Low_Thin`). Own rule: the lift goes evenly over that time.
-const VAULT_LOW_Z_S: f32 = 0.65;
-/// See [`VAULT_LOW_Z_S`].
-const VAULT_HIGH_Z_S: f32 = 0.9;
-/// See [`VAULT_LOW_Z_S`].
-const VAULT_LOW_THIN_Z_S: f32 = 1.1;
-/// The fastest speed the step-up keeps of the body's (`StepUp` `InheritVelocityMaxSpeed` 6), m/s.
-const STEP_UP_KEPT_MAX_MPS: f32 = 6.0;
-/// How fast the kept speed falls in the step-up (`StepUp` `Decel` 20), m/s².
-const STEP_UP_KEPT_DECEL_MPS2: f32 = 20.0;
 /// The rounding of a speed taken back from a step's length, m/s (a sprint's 5.5 m/s step on flat
 /// ground measures 5.4999995).
 const SPEED_ROUNDING_MPS: f32 = 1e-3;
@@ -1102,100 +943,6 @@ impl Mounted {
     }
 }
 
-/// The root of a clip of root keys `keys` (frame and distance) at `at_s` seconds, m: linear
-/// between its keys, its last key after them.
-fn clip_root(keys: &[(u8, f32)], at_s: f32) -> f32 {
-    let frame = at_s * CLIP_FPS;
-    keys.windows(2)
-        .find(|pair| frame < f32::from(pair[1].0))
-        .map_or(keys[keys.len() - 1].1, |pair| {
-            let ((from, start), (to, end)) = (pair[0], pair[1]);
-            let share = (frame - f32::from(from)) / f32::from(to - from);
-            start + (end - start) * share.max(0.0)
-        })
-}
-
-/// How long a clip of root keys `keys` moves, s.
-fn clip_length_s(keys: &[(u8, f32)]) -> f32 {
-    f32::from(keys[keys.len() - 1].0) / CLIP_FPS
-}
-
-/// A jump's step-up under way (`StepUp`): the clip's root and the speed it keeps move the body
-/// along the way it pressed, onto the obstacle's top.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StepUp {
-    /// The jump's step-up, or a mantle.
-    climb: Climb,
-    /// The direction of the step-up (a unit vector in the ground plane).
-    direction: [f32; 2],
-    /// The height of its feet at the press, m.
-    from_m: f32,
-    /// The obstacle's height over its feet, m.
-    rise_m: f32,
-    /// The speed it keeps, m/s.
-    kept_mps: f32,
-    /// Seconds since the press.
-    at_s: f32,
-}
-
-/// What a traversal climbs with.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "ClimbForm", into = "ClimbForm")]
-enum Climb {
-    /// The jump's step-up (`StepUp`): its clip's root and the speed it keeps.
-    StepUp,
-    /// A mantle (`Mantle`: `ClearMotion`, `FixupZ` onto the obstacle's top): along its way by
-    /// the clip's forward root (`forward`) and the press's speed for [`MANTLE_KEPT_S`], up by the
-    /// clip's lift (`lift`, a share of the obstacle's height), both read at the start of each
-    /// record of the climb; it ends where the runner ends the action, or at the end of the root.
-    Mantle { forward: ClipKeys, lift: ClipKeys },
-    /// A vault (`Vault`: `ClearMotion`, `AnimationDrivenMotion` with `DisableGravity`, then
-    /// `TraversalFixUp` onto the top and `HorizontalFixup` over it): the body goes evenly over
-    /// `xy_s` to `reach_m` ahead (the obstacle's face, its length and a capsule radius past it)
-    /// and up to the top over `z_s`; it ends where the runner ends the action, or at the later of
-    /// the two times, and falls to the floor there.
-    Vault { xy_s: f32, z_s: f32, reach_m: f32 },
-}
-
-/// The carried form of a [`Climb`] (a handoff carries the body): a mantle by the clip whose
-/// roots it reads ([`TraversalClip::mantle_roots`]).
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-enum ClimbForm {
-    StepUp,
-    Mantle(TraversalClip),
-    Vault { xy_s: f32, z_s: f32, reach_m: f32 },
-}
-
-impl From<Climb> for ClimbForm {
-    fn from(climb: Climb) -> Self {
-        match climb {
-            Climb::StepUp => Self::StepUp,
-            Climb::Mantle { forward, .. } => {
-                let (high_forward, _) = TraversalClip::MantleHigh.mantle_roots();
-                Self::Mantle(if std::ptr::eq(forward, high_forward) {
-                    TraversalClip::MantleHigh
-                } else {
-                    TraversalClip::MantleLow
-                })
-            }
-            Climb::Vault { xy_s, z_s, reach_m } => Self::Vault { xy_s, z_s, reach_m },
-        }
-    }
-}
-
-impl From<ClimbForm> for Climb {
-    fn from(form: ClimbForm) -> Self {
-        match form {
-            ClimbForm::StepUp => Self::StepUp,
-            ClimbForm::Mantle(clip) => {
-                let (forward, lift) = clip.mantle_roots();
-                Self::Mantle { forward, lift }
-            }
-            ClimbForm::Vault { xy_s, z_s, reach_m } => Self::Vault { xy_s, z_s, reach_m },
-        }
-    }
-}
-
 /// The carried form of a body's place (a handoff carries the body): x, y, z in metres.
 mod position_form {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1213,135 +960,6 @@ mod position_form {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Position, D::Error> {
         let [x, y, z] = <[f32; 3]>::deserialize(from)?;
         Ok(Position { x, y, z })
-    }
-}
-
-/// The carried form of a [`Traversal`] (a handoff carries the body; the type is
-/// `nw-formats`'s): its `TraversalTypes` number.
-mod traversal_form {
-    use nw_formats::mannequin_motion::Traversal;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::TraversalClip;
-
-    const STEP_UP: u8 = 0;
-    const VAULT: u8 = 1;
-    const MANTLE: u8 = 2;
-    const INVALID: u8 = 3;
-
-    const fn number(traversal: Traversal) -> u8 {
-        match traversal {
-            Traversal::StepUp => STEP_UP,
-            Traversal::Vault => VAULT,
-            Traversal::Mantle => MANTLE,
-            Traversal::Invalid => INVALID,
-        }
-    }
-
-    const fn of(number: u8) -> Traversal {
-        match number {
-            STEP_UP => Traversal::StepUp,
-            VAULT => Traversal::Vault,
-            MANTLE => Traversal::Mantle,
-            _ => Traversal::Invalid,
-        }
-    }
-
-    #[allow(clippy::ref_option, reason = "the signature `serde(with)` asks for")]
-    pub(super) fn serialize<S: Serializer>(
-        traversal: &Option<Traversal>,
-        to: S,
-    ) -> Result<S::Ok, S::Error> {
-        traversal.map(number).serialize(to)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        from: D,
-    ) -> Result<Option<Traversal>, D::Error> {
-        Ok(Option::<u8>::deserialize(from)?.map(of))
-    }
-
-    /// A started traversal and its clip.
-    pub(super) mod start {
-        use nw_formats::mannequin_motion::Traversal;
-        use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-        use super::{TraversalClip, number, of};
-
-        #[allow(clippy::ref_option, reason = "the signature `serde(with)` asks for")]
-        pub(in super::super) fn serialize<S: Serializer>(
-            start: &Option<(Traversal, TraversalClip)>,
-            to: S,
-        ) -> Result<S::Ok, S::Error> {
-            start
-                .map(|(traversal, clip)| (number(traversal), clip))
-                .serialize(to)
-        }
-
-        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
-            from: D,
-        ) -> Result<Option<(Traversal, TraversalClip)>, D::Error> {
-            Ok(Option::<(u8, TraversalClip)>::deserialize(from)?
-                .map(|(traversal, clip)| (of(traversal), clip)))
-        }
-    }
-}
-
-/// The clip the runner plays for its vault or mantle (`Vault` and `Mantle`
-/// `ChangeActionFragment`): it sets the climb's times. The runner, not the body, picks it, so the
-/// body climbs in the time of the clip the client plays (live 2026-12-08, client trace: a 2.37 m
-/// wall that the runner and the client both climbed with `Mantle_Low`, the body in the high
-/// clip's time by its own height rule).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum TraversalClip {
-    /// `Vault_Low`, the vault action's own fragment.
-    #[default]
-    VaultLow,
-    /// `Vault`: an obstacle over 1.05 m, or a vault moving back.
-    Vault,
-    /// `Vault_Low_Thin`: an obstacle 1.05 to 1.3 m high and under 0.5 m long.
-    VaultLowThin,
-    /// `Mantle_Low`, the mantle action's own fragment.
-    MantleLow,
-    /// `Mantle_High`: an obstacle 2.2 to 5 m high within 1.5 m.
-    MantleHigh,
-}
-
-impl TraversalClip {
-    /// The clip of the fragment `fragment`; `None` for a fragment of no vault or mantle.
-    #[must_use]
-    pub fn of(fragment: &str) -> Option<Self> {
-        [
-            ("Vault_Low", Self::VaultLow),
-            ("Vault", Self::Vault),
-            ("Vault_Low_Thin", Self::VaultLowThin),
-            ("Mantle_Low", Self::MantleLow),
-            ("Mantle_High", Self::MantleHigh),
-        ]
-        .into_iter()
-        .find(|(name, _)| fragment.eq_ignore_ascii_case(name))
-        .map(|(_, clip)| clip)
-    }
-
-    /// The seconds of a vault's `HorizontalFixup` and of its lift ([`VAULT_LOW_XY_S`],
-    /// [`VAULT_LOW_Z_S`]); a mantle's clip gives the vault action's own fragment.
-    const fn vault_seconds(self) -> (f32, f32) {
-        match self {
-            Self::Vault => (VAULT_HIGH_XY_S, VAULT_HIGH_Z_S),
-            Self::VaultLowThin => (VAULT_LOW_THIN_XY_S, VAULT_LOW_THIN_Z_S),
-            Self::VaultLow | Self::MantleLow | Self::MantleHigh => (VAULT_LOW_XY_S, VAULT_LOW_Z_S),
-        }
-    }
-
-    /// The forward root and the lift of a mantle's clip ([`MANTLE_LOW_FORWARD_ROOT`],
-    /// [`MANTLE_LOW_LIFT`]); a vault's clip gives the mantle action's own fragment.
-    const fn mantle_roots(self) -> (ClipKeys, ClipKeys) {
-        match self {
-            Self::MantleHigh => (&MANTLE_HIGH_FORWARD_ROOT, &MANTLE_HIGH_LIFT),
-            Self::VaultLow | Self::Vault | Self::VaultLowThin | Self::MantleLow => {
-                (&MANTLE_LOW_FORWARD_ROOT, &MANTLE_LOW_LIFT)
-            }
-        }
     }
 }
 
@@ -1432,9 +1050,6 @@ pub struct Character {
     speed_mps: f32,
     /// The direction of its motion (a unit vector in the ground plane).
     heading: [f32; 2],
-    /// The direction its last record's motion went before a wall turned it: the way its
-    /// traversal detection looks ([`Character::traversal_way`]).
-    traversal_way: [f32; 2],
     walking: bool,
     vertical: Vertical,
     jump_held: bool,
@@ -1449,14 +1064,6 @@ pub struct Character {
     jump_liftoff_vel: [f32; 2],
     /// Seconds left of `JumpDelayTimer` after landing from a jump ([`JUMP_DELAY_S`]).
     jump_delay_s: f32,
-    /// The jump's step-up under way.
-    step_up: Option<StepUp>,
-    /// The traversal action its runner runs (`Vault`, `Mantle`, `StepUp`).
-    #[serde(with = "traversal_form")]
-    traversal: Option<Traversal>,
-    /// A traversal action its runner started that the body did not take up yet.
-    #[serde(with = "traversal_form::start")]
-    traversal_start: Option<(Traversal, TraversalClip)>,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
     dodge_held: bool,
@@ -2638,7 +2245,6 @@ impl Character {
             position,
             speed_mps: 0.0,
             heading: [0.0, 1.0],
-            traversal_way: [0.0, 1.0],
             walking: false,
             vertical: Vertical::Grounded,
             jump_held: false,
@@ -2647,9 +2253,6 @@ impl Character {
             jump_speed_mps: 0.0,
             jump_liftoff_vel: [0.0, 0.0],
             jump_delay_s: 0.0,
-            step_up: None,
-            traversal: None,
-            traversal_start: None,
             swimming: false,
             dodge_held: false,
             dash_s: 0.0,
@@ -2729,7 +2332,6 @@ impl Character {
             kept: None,
         });
         self.dodge = None;
-        self.step_up = None;
         self.posture = Posture::Stand;
         self.posture_change_s = 0.0;
     }
@@ -2804,14 +2406,6 @@ impl Character {
         self.heading
     }
 
-    /// The way its traversal detection looks ([`TraversalFacts::ahead`]): its last record's
-    /// motion before a wall turned it into a slide. Observed: the client's detection reads the
-    /// controller's velocity (`FUN_1441651a0`), and live (2026-12-09, records 5419 and 7756) the
-    /// client mantled a ledge into the wall it slid along, where the slide's way held no ledge.
-    pub const fn traversal_way(&self) -> [f32; 2] {
-        self.traversal_way
-    }
-
     /// How it holds itself.
     pub const fn posture(&self) -> Posture {
         self.posture
@@ -2820,16 +2414,10 @@ impl Character {
     /// Whether it is in a jump or the jump's step-up (the client's camera does not follow a
     /// jump up and down).
     pub const fn is_jumping(&self) -> bool {
-        self.step_up.is_some()
-            || matches!(
-                self.vertical,
-                Vertical::WindUp { .. } | Vertical::Jumping { .. }
-            )
-    }
-
-    /// Whether it is in the jump's step-up onto an obstacle.
-    pub const fn is_stepping_up(&self) -> bool {
-        self.step_up.is_some()
+        matches!(
+            self.vertical,
+            Vertical::WindUp { .. } | Vertical::Jumping { .. }
+        )
     }
 
     /// Whether it is in a land dodge.
@@ -2983,18 +2571,6 @@ impl Character {
         self.base_idle = base_idle;
     }
 
-    /// The traversal action its runner runs (`Vault`, `Mantle` or `StepUp` of
-    /// `playeractions_traversal.actionlist`), with the clip it plays: a new one starts the
-    /// body's climb over the obstacle ahead in the next record ([`TraversalFacts::ahead`], the
-    /// obstacle the runner's `IfTraversal` read), and a vault ends when its action does. The
-    /// runner, not the body, decides the climb: the body and the client's animation then match.
-    pub fn set_traversal(&mut self, traversal: Option<Traversal>, clip: TraversalClip) {
-        if traversal.is_some() && traversal != self.traversal {
-            self.traversal_start = traversal.map(|traversal| (traversal, clip));
-        }
-        self.traversal = traversal;
-    }
-
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.equip_load
@@ -3062,7 +2638,6 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
         self.dodge = None;
-        self.step_up = None;
     }
 
     /// Turns its body to face `yaw` (radians, the camera yaw convention): a server move that
@@ -3080,7 +2655,6 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Falling(0.0);
         self.dodge = None;
-        self.step_up = None;
     }
 
     /// Moves it by one input record over `ground` with the sea at `sea_level_m` (the water of
@@ -3160,31 +2734,6 @@ impl Character {
         match scripted {
             Some(step) => self.body_yaw = Some(step.yaw),
             None => self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s),
-        }
-        if let Some((traversal, clip)) = self.traversal_start.take() {
-            self.start_traversal(traversal, clip, intent, ground);
-        }
-        if self.traversal.is_none()
-            && self.step_up.is_some_and(|step_up| {
-                matches!(step_up.climb, Climb::Vault { .. } | Climb::Mantle { .. })
-            })
-        {
-            self.step_up = None;
-            self.settle_after_climb(ground);
-        }
-        if let Some(step_up) = self.step_up {
-            self.jump_held = intent.jump;
-            self.keys_moved = false;
-            self.just_dodged = false;
-            self.dodge_braking = false;
-            self.moving_back = false;
-            self.sprint_180_step = None;
-            self.sprint_180_braking = false;
-            self.sprint_180_exit = 0;
-            self.stop_ticks = 0;
-            self.stopped_from_short = false;
-            self.was_accelerating = false;
-            return self.step_up_step(step_up, dt_s, ground);
         }
         if intent.walk_toggle {
             self.walking = !self.walking;
@@ -3330,10 +2879,6 @@ impl Character {
             self.start_jump(intent.jump, blocked_jump);
         }
         let start = self.position;
-        self.traversal_way = match self.body_yaw {
-            Some(yaw) if distance <= f32::EPSILON => yaw_axes(yaw).0,
-            _ => self.heading,
-        };
         let free = Position {
             x: start.x + self.heading[0] * distance,
             y: start.y + self.heading[1] * distance,
@@ -4472,148 +4017,6 @@ impl Character {
                 ))
     }
 
-    /// Starts the climb of the traversal action `traversal` its runner started (with the vault
-    /// clip `clip`) over the obstacle of that type ahead ([`TraversalFacts::ahead`] along
-    /// [`Character::traversal_way`], the way the climb then moves): the step-up's clip and kept
-    /// speed, the mantle's even move onto the top, or the vault's over it. Live 2026-12-09
-    /// (records 5424 to 5455): a vault that moved along a wall slide's way went beside the
-    /// ledge, stuck and fell; the client climbed straight in. No obstacle of that type ahead: no climb (the runner read the same facts
-    /// before the body moved, so this holds only where the two were built apart).
-    fn start_traversal(
-        &mut self,
-        traversal: Traversal,
-        clip: TraversalClip,
-        intent: Intent,
-        ground: &(impl Ground + ?Sized),
-    ) {
-        let at = self.position;
-        let Some(ledge) = TraversalFacts::ahead(ground, at, self.traversal_way).of(traversal)
-        else {
-            return;
-        };
-        let onto_top_m = ledge.face_m + PLAYER_RADIUS_M;
-        let (climb, kept_mps) = match traversal {
-            Traversal::StepUp => (Climb::StepUp, self.speed_mps.min(STEP_UP_KEPT_MAX_MPS)),
-            Traversal::Mantle => {
-                let (forward, lift) = clip.mantle_roots();
-                (
-                    Climb::Mantle { forward, lift },
-                    self.speed_mps.min(STEP_UP_KEPT_MAX_MPS),
-                )
-            }
-            Traversal::Vault => {
-                let (xy_s, z_s) = clip.vault_seconds();
-                (
-                    Climb::Vault {
-                        xy_s,
-                        z_s,
-                        reach_m: onto_top_m + ledge.length_m.unwrap_or_default(),
-                    },
-                    0.0,
-                )
-            }
-            Traversal::Invalid => return,
-        };
-        self.jump_held = intent.jump;
-        self.vertical = Vertical::Grounded;
-        self.step_up = Some(StepUp {
-            climb,
-            direction: self.traversal_way,
-            from_m: at.z,
-            rise_m: ledge.rise_m,
-            kept_mps,
-            at_s: 0.0,
-        });
-    }
-
-    /// Puts the body down after a climb: on the floor of `ground` within the plain step
-    /// ([`STEP_UP_M`]) below its feet, or into a fall from where it is (a vault's far side).
-    fn settle_after_climb(&mut self, ground: &(impl Ground + ?Sized)) {
-        let at = self.position;
-        match ground.floor_at(at.x, at.y, at.z) {
-            Some(floor) if at.z - floor <= STEP_UP_M => {
-                self.position.z = floor;
-                self.vertical = Vertical::Grounded;
-            }
-            _ => self.vertical = Vertical::Falling(0.0),
-        }
-    }
-
-    /// One record of the climb `step_up` (`ClearMotion`, then its clip's root, the speed it
-    /// keeps and `TraversalFixUp`; a mantle by [`Climb::Mantle`]): along its way by the root and
-    /// the kept speed, up by the lift's share of the obstacle; at the clip's end the body stands
-    /// on the floor of `ground` there and the keys move it on. Gives its motion in the ground
-    /// plane.
-    fn step_up_step(
-        &mut self,
-        step_up: StepUp,
-        dt_s: f32,
-        ground: &(impl Ground + ?Sized),
-    ) -> [f32; 2] {
-        let end_s = step_up.at_s + dt_s;
-        let (distance, lift, length_s) = match step_up.climb {
-            Climb::StepUp => (
-                clip_root(&STEP_UP_FORWARD_ROOT, end_s)
-                    - clip_root(&STEP_UP_FORWARD_ROOT, step_up.at_s)
-                    + step_up.kept_mps * dt_s,
-                clip_root(&STEP_UP_LIFT_ROOT, end_s),
-                clip_length_s(&STEP_UP_FORWARD_ROOT),
-            ),
-            Climb::Mantle { forward, lift } => {
-                let kept_mps = if step_up.at_s + dt_s / 2.0 < MANTLE_KEPT_S {
-                    step_up.kept_mps
-                } else {
-                    0.0
-                };
-                (
-                    clip_root(forward, step_up.at_s)
-                        - clip_root(forward, (step_up.at_s - dt_s).max(0.0))
-                        + kept_mps * dt_s,
-                    clip_root(lift, step_up.at_s),
-                    clip_length_s(forward),
-                )
-            }
-            Climb::Vault { xy_s, z_s, reach_m } => {
-                let along = |at_s: f32| (at_s / xy_s).min(1.0);
-                (
-                    reach_m * (along(end_s) - along(step_up.at_s)),
-                    (end_s / z_s).min(1.0),
-                    xy_s.max(z_s),
-                )
-            }
-        };
-        let start = self.position;
-        let mut next = Position {
-            x: start.x + step_up.direction[0] * distance,
-            y: start.y + step_up.direction[1] * distance,
-            z: step_up.from_m + step_up.rise_m * lift,
-        };
-        self.heading = step_up.direction;
-        self.speed_mps = distance / dt_s;
-        let over = end_s + dt_s / 2.0 >= length_s;
-        let kept_mps = match step_up.climb {
-            Climb::StepUp => (step_up.kept_mps - STEP_UP_KEPT_DECEL_MPS2 * dt_s).max(0.0),
-            Climb::Mantle { .. } | Climb::Vault { .. } => step_up.kept_mps,
-        };
-        self.step_up = (!over).then_some(StepUp {
-            kept_mps,
-            at_s: end_s,
-            ..step_up
-        });
-        let vaults = matches!(step_up.climb, Climb::Vault { .. });
-        if over
-            && !vaults
-            && let Some(floor) = ground.floor_at(next.x, next.y, next.z)
-        {
-            next.z = floor;
-        }
-        self.position = next;
-        if over && vaults {
-            self.settle_after_climb(ground);
-        }
-        [next.x - start.x, next.y - start.y]
-    }
-
     /// Starts a jump on a new press of the jump key while it stands on a floor, unless
     /// `blocked` (wading, swimming or in a dodge) or `JumpDelayTimer` is still active after a
     /// landing ([`JUMP_DELAY_S`]).
@@ -4866,7 +4269,6 @@ impl Character {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::BlockAhead;
 
     /// One input record at 30 Hz.
     const DT: f32 = 1.0 / 30.0;
@@ -7106,368 +6508,6 @@ mod tests {
         }
     }
 
-    /// The distance from the box's face at which the tests' climbs start, m: within the
-    /// step-up's detection range (the sphere's travel).
-    const CLIMB_FROM_M: f32 = 0.7;
-
-    /// Runs `character` with `keys` up to [`CLIMB_FROM_M`] from the box's face.
-    fn run_to_box(character: &mut Character, keys: CharacterInput, ground: &BlockAhead) {
-        while character.position().x < BlockAhead::FACE_X - CLIMB_FROM_M {
-            character.step(keys, ground, SEA);
-        }
-    }
-
-    /// Steps `character` through its traversal with `keys`; gives the seconds it took, the
-    /// record that started it included (the climb moves in its start record).
-    fn traverse(
-        character: &mut Character,
-        keys: CharacterInput,
-        ground: &(impl Ground + ?Sized),
-    ) -> f32 {
-        let mut seconds = DT;
-        while character.is_stepping_up() {
-            character.step(keys, ground, SEA);
-            seconds += DT;
-        }
-        seconds
-    }
-
-    /// Live 2026-12-11 (client trace records 59115 to 59124): in `StepUp_Automatic`, the step-up
-    /// of a walk with no jump key, the client climbed along its way onto the top while a side key
-    /// was held; ours walked by the keys and did not rise. The sim gives that action the body's
-    /// step-up climb (`world::TRAVERSAL_ACTIONS`): onto the top along its way, and the side key
-    /// does not steer it off that way.
-    #[test]
-    fn the_walk_s_automatic_step_up_climbs_along_its_way_with_keyboard_and_controller() {
-        /// A top inside `StepUp_Automatic`'s `MaxHeight` 0.65 m.
-        const STEP_M: f32 = 0.4;
-        /// Side drift a climb may show, m.
-        const SIDE_DRIFT_M: f32 = 0.05;
-        let ground = BlockAhead::endless(STEP_M);
-        for (run_keys, side_keys) in devices(0, 1, |_| ()).into_iter().zip(devices(1, 0, |_| ())) {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            let start = character.position();
-            character.set_traversal(Some(Traversal::StepUp), TraversalClip::default());
-            character.step(side_keys, &ground, SEA);
-            assert!(character.is_stepping_up(), "the step-up starts");
-            while character.is_stepping_up() {
-                assert!(
-                    (character.position().y - start.y).abs() < SIDE_DRIFT_M,
-                    "the side key does not steer the climb: {:?}",
-                    character.position()
-                );
-                character.step(side_keys, &ground, SEA);
-            }
-            assert!(
-                character.position().x > BlockAhead::FACE_X,
-                "over the face: {:?}",
-                character.position()
-            );
-            assert!(
-                (character.position().z - STEP_M).abs() < CLOSE,
-                "on the top: {:?}",
-                character.position()
-            );
-        }
-    }
-
-    #[test]
-    fn the_runner_s_step_up_climbs_a_high_obstacle_with_keyboard_and_controller() {
-        // Retail `12a_msq_15_defeatnavigator` 164.93 s: a jump at a 1.14 m box stood on its top
-        // 0.4 s after the press.
-        const BOX_M: f32 = 1.14;
-        const ON_TOP_S: f32 = 0.4;
-        const CLOSE_M: f32 = 0.05;
-        let ground = BlockAhead::endless(BOX_M);
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            character.set_traversal(Some(Traversal::StepUp), TraversalClip::VaultLow);
-            character.step(jump_keys, &ground, SEA);
-            assert!(character.is_stepping_up(), "the step-up starts");
-            let mut seconds = 0.0;
-            while character.is_stepping_up() {
-                character.step(jump_keys, &ground, SEA);
-                seconds += DT;
-                if (ON_TOP_S - DT / 2.0..ON_TOP_S + DT / 2.0).contains(&seconds) {
-                    assert!(
-                        (character.position().z - BOX_M).abs() < CLOSE_M,
-                        "on the top at 0.4 s: {:?}",
-                        character.position()
-                    );
-                }
-            }
-            assert!(
-                character.position().x > BlockAhead::FACE_X,
-                "{:?}",
-                character.position()
-            );
-            assert!((character.position().z - BOX_M).abs() < CLOSE, "on the box");
-            assert!(character.is_grounded());
-        }
-    }
-
-    #[test]
-    fn with_no_obstacle_of_its_type_ahead_the_body_does_not_climb_and_jumps() {
-        // A box too high for any climb: the runner's mantle finds nothing, the jump is plain.
-        const TOO_HIGH_M: f32 = 3.5;
-        let tall = BlockAhead::endless(TOO_HIGH_M);
-        let mut character = Character::new(origin());
-        run_to_box(&mut character, input(0, 1), &tall);
-        character.set_traversal(Some(Traversal::Mantle), TraversalClip::VaultLow);
-        character.step(keyed(0, 1, |keys| keys.jump = true), &tall, SEA);
-        assert!(!character.is_stepping_up() && character.is_jumping());
-    }
-
-    #[test]
-    fn the_runner_s_mantle_climbs_a_wall_up_to_three_metres_with_keyboard_and_controller() {
-        const WALL_M: f32 = 2.5;
-        let ground = BlockAhead::endless(WALL_M);
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleHigh);
-            character.step(jump_keys, &ground, SEA);
-            assert!(character.is_stepping_up(), "the mantle starts at the press");
-            let seconds = traverse(&mut character, jump_keys, &ground);
-            assert!(
-                (seconds - clip_length_s(&MANTLE_HIGH_FORWARD_ROOT)).abs() <= DT,
-                "{seconds}"
-            );
-            assert!(
-                character.position().x > BlockAhead::FACE_X,
-                "{:?}",
-                character.position()
-            );
-            assert!(
-                (character.position().z - WALL_M).abs() < CLOSE,
-                "on the top"
-            );
-            assert!(character.is_grounded());
-        }
-    }
-
-    #[test]
-    fn a_climb_the_runner_starts_in_the_air_lands_on_the_top_with_keyboard_and_controller() {
-        // A 1.1 m box out of reach at the press: the jump lifts until a climb's obstacle is in
-        // reach, as the runner's `IsJumping` climbs read it.
-        const BOX_M: f32 = 1.1;
-        const FROM_BOX_M: f32 = 1.3;
-        let ground = BlockAhead::endless(BOX_M);
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            while character.position().x < BlockAhead::FACE_X - FROM_BOX_M {
-                character.step(run_keys, &ground, SEA);
-            }
-            character.step(jump_keys, &ground, SEA);
-            assert!(!character.is_stepping_up(), "no climb at the press");
-            while !character.is_stepping_up() {
-                assert!(character.is_jumping(), "it jumps until the climb");
-                let facts =
-                    TraversalFacts::ahead(&ground, character.position(), character.heading());
-                let climb = [Traversal::Mantle, Traversal::StepUp]
-                    .into_iter()
-                    .find(|traversal| facts.of(*traversal).is_some());
-                character.set_traversal(climb, TraversalClip::VaultLow);
-                character.step(run_keys, &ground, SEA);
-            }
-            traverse(&mut character, run_keys, &ground);
-            assert!(
-                character.position().x > BlockAhead::FACE_X,
-                "{:?}",
-                character.position()
-            );
-            assert!((character.position().z - BOX_M).abs() < CLOSE, "on the box");
-        }
-    }
-
-    #[test]
-    fn the_runner_s_vault_carries_the_body_over_a_fence_with_keyboard_and_controller() {
-        const FENCE_M: f32 = 0.9;
-        const FENCE_LENGTH_M: f32 = 0.3;
-        let ground = BlockAhead {
-            height: FENCE_M,
-            length: Some(FENCE_LENGTH_M),
-        };
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            let from = character.position();
-            character.set_traversal(Some(Traversal::Vault), TraversalClip::VaultLow);
-            character.step(jump_keys, &ground, SEA);
-            assert!(character.is_stepping_up(), "the vault starts");
-            let mut highest = from.z;
-            while character.is_stepping_up() {
-                character.step(run_keys, &ground, SEA);
-                highest = highest.max(character.position().z);
-            }
-            assert!((highest - FENCE_M).abs() < CLOSE, "over the top: {highest}");
-            assert!(
-                character.position().x > BlockAhead::FACE_X + FENCE_LENGTH_M,
-                "past the fence: {:?}",
-                character.position()
-            );
-            for _ in 0..SETTLE {
-                character.step(run_keys, &ground, SEA);
-            }
-            assert!(
-                character.position().z.abs() < CLOSE,
-                "down on the far floor"
-            );
-        }
-    }
-
-    #[test]
-    fn a_vault_ends_when_its_action_does() {
-        let ground = BlockAhead {
-            height: 0.9,
-            length: Some(0.3),
-        };
-        let mut character = Character::new(origin());
-        run_to_box(&mut character, input(0, 1), &ground);
-        character.set_traversal(Some(Traversal::Vault), TraversalClip::VaultLow);
-        character.step(keyed(0, 1, |keys| keys.jump = true), &ground, SEA);
-        character.step(input(0, 1), &ground, SEA);
-        assert!(character.is_stepping_up());
-        character.set_traversal(None, TraversalClip::VaultLow);
-        character.step(input(0, 1), &ground, SEA);
-        assert!(
-            !character.is_stepping_up(),
-            "the body leaves the vault with its action"
-        );
-    }
-
-    #[test]
-    fn the_climb_clip_comes_from_the_runner_s_fragment() {
-        assert_eq!(
-            TraversalClip::of("Vault_Low"),
-            Some(TraversalClip::VaultLow)
-        );
-        assert_eq!(TraversalClip::of("Vault"), Some(TraversalClip::Vault));
-        assert_eq!(
-            TraversalClip::of("Vault_Low_Thin"),
-            Some(TraversalClip::VaultLowThin)
-        );
-        assert_eq!(
-            TraversalClip::of("Mantle_Low"),
-            Some(TraversalClip::MantleLow)
-        );
-        assert_eq!(
-            TraversalClip::of("Mantle_High"),
-            Some(TraversalClip::MantleHigh)
-        );
-        assert_eq!(TraversalClip::of("StepUp"), None);
-    }
-
-    #[test]
-    fn a_mantle_climbs_in_the_time_of_the_runner_s_clip_not_the_wall_s_height() {
-        // A wall the body would call high (over 2.2 m) that the runner climbs with its low clip,
-        // as the runner and the client did live (2026-12-08, a 2.37 m town wall).
-        const WALL_M: f32 = 2.37;
-        let ground = BlockAhead::endless(WALL_M);
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
-            character.step(jump_keys, &ground, SEA);
-            let seconds = traverse(&mut character, jump_keys, &ground);
-            assert!(
-                (seconds - clip_length_s(&MANTLE_LOW_FORWARD_ROOT)).abs() <= DT,
-                "{seconds}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_low_mantle_rises_and_goes_on_as_retail_climbs_did() {
-        // The 60 retail own `Mantle_Low` climbs of `MANTLE_LOW_LIFT`: 14% of the height in the
-        // first record, 45% in the fourth, on the top in the nineteenth; the speed of the press
-        // only in the first three records, then the clip's root alone.
-        const WALL_M: f32 = 1.6;
-        const CLOSE_M: f32 = 0.01;
-        const KEPT_RECORDS: usize = 3;
-        let ground = BlockAhead::endless(WALL_M);
-        for (run_keys, jump_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(0, 1, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            run_to_box(&mut character, run_keys, &ground);
-            let press_mps = character.speed_mps;
-            character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
-            let mut places = vec![character.position()];
-            character.step(jump_keys, &ground, SEA);
-            places.push(character.position());
-            while character.is_stepping_up() {
-                character.step(jump_keys, &ground, SEA);
-                places.push(character.position());
-            }
-            let share = |record: usize| places[record + 1].z / WALL_M;
-            for (record, expected) in [(0, 0.14), (3, 0.45), (18, 1.0)] {
-                assert!(
-                    (share(record) - expected).abs() < CLOSE_M,
-                    "{record}: {places:?}"
-                );
-            }
-            let forward = |record: usize| places[record + 1].x - places[record].x;
-            let root = |record: usize| {
-                let at_s = record as f32 * DT;
-                clip_root(&MANTLE_LOW_FORWARD_ROOT, at_s)
-                    - clip_root(&MANTLE_LOW_FORWARD_ROOT, (at_s - DT).max(0.0))
-            };
-            for record in 0..KEPT_RECORDS {
-                assert!(
-                    (forward(record) - root(record) - press_mps * DT).abs() < CLOSE_M,
-                    "{record}: {places:?}"
-                );
-            }
-            for record in KEPT_RECORDS..places.len() - 2 {
-                assert!(
-                    (forward(record) - root(record)).abs() < CLOSE_M,
-                    "{record}: {places:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_mantle_ends_where_the_runner_ends_its_action_on_the_top() {
-        // Live 2026-12-09: the client left `Mantle_Low` for `Sprint` 30 records after the press;
-        // the body stands on the top there and the keys move it on.
-        const WALL_M: f32 = 1.6;
-        const ACTION_RECORDS: usize = 30;
-        let ground = BlockAhead::endless(WALL_M);
-        let mut character = Character::new(origin());
-        run_to_box(&mut character, input(0, 1), &ground);
-        character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
-        let jump = keyed(0, 1, |keys| keys.jump = true);
-        for _ in 0..ACTION_RECORDS {
-            character.step(jump, &ground, SEA);
-        }
-        assert!(character.is_stepping_up());
-        character.set_traversal(None, TraversalClip::MantleLow);
-        character.step(input(0, 1), &ground, SEA);
-        assert!(!character.is_stepping_up());
-        assert!(character.is_grounded(), "{:?}", character.position());
-        assert!((character.position().z - WALL_M).abs() < CLOSE);
-    }
-
     #[test]
     fn a_jump_pressed_in_a_dodge_does_not_start_with_keyboard_and_controller() {
         for (dodge_keys, jump_keys) in devices(1, 0, |keys| keys.dodge = true)
@@ -8380,75 +7420,6 @@ mod tests {
         // A record moves at the speed of the record before, so the slide builds one record
         // later than the push into the face.
         assert!(at.x > 0.5, "it slid east along the face: {at:?}");
-    }
-
-    #[test]
-    fn a_body_sliding_along_a_ledge_looks_for_its_climb_along_its_keys() {
-        // Live 2026-12-09 20:38 and 20:40 UTC (records 5419 and 7756): the server's body met a ledge about
-        // 1.6 m high first and slid along it. Its detection looked along the slide and found no
-        // mantle; the client mantled into the face along its keys.
-        const LEDGE_M: f32 = 1.6;
-        const FACE_Y: f32 = 3.0;
-        /// The face turned 30 degrees.
-        const TURN: f32 = std::f32::consts::FRAC_PI_6;
-        const KEYS_WAY: [f32; 2] = [0.0, 1.0];
-        const RECORDS: usize = 90;
-        const SLID_RECORDS: usize = 2;
-        let ground = walled(LEDGE_M, FACE_Y, TURN);
-        let along = |way: [f32; 2], other: [f32; 2]| way[0] * other[0] + way[1] * other[1];
-        for forward in devices(1, 0, |_| ()) {
-            let mut character = Character::new(origin());
-            // The first record of the slide still holds the way to the face; the second goes
-            // along it.
-            let mut slid_records = 0;
-            for _ in 0..RECORDS {
-                character.step(forward, &ground, SEA);
-                slid_records = if character.wall_slid {
-                    slid_records + 1
-                } else {
-                    0
-                };
-                if slid_records == SLID_RECORDS {
-                    break;
-                }
-            }
-            assert!(character.wall_slid, "{forward:?} slid along the face");
-            assert!(
-                along(character.heading(), KEYS_WAY) < 1.0 - CLOSE,
-                "{forward:?} moves along the face: {:?}",
-                character.heading()
-            );
-            assert!(
-                (along(character.traversal_way(), KEYS_WAY) - 1.0).abs() < CLOSE,
-                "{forward:?} looks along its keys: {:?}",
-                character.traversal_way()
-            );
-            let at = character.position();
-            assert!(
-                TraversalFacts::ahead(&ground, at, character.traversal_way())
-                    .mantle
-                    .is_some(),
-                "{forward:?} finds the ledge along its keys"
-            );
-            assert!(
-                TraversalFacts::ahead(&ground, at, character.heading())
-                    .mantle
-                    .is_none(),
-                "{forward:?} finds none along the slide"
-            );
-            character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
-            character.step(forward, &ground, SEA);
-            traverse(&mut character, forward, &ground);
-            let on_top = character.position();
-            assert!(
-                (on_top.z - LEDGE_M).abs() < CLOSE,
-                "{forward:?} on the top: {on_top:?}"
-            );
-            assert!(
-                (on_top.x - at.x).abs() < CLOSE && on_top.y > at.y,
-                "{forward:?} climbed along its keys: {at:?} to {on_top:?}"
-            );
-        }
     }
 
     #[test]

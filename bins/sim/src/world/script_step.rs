@@ -14,9 +14,10 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
+use nw_sim_core::Posture;
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::character::{ROAD_SPRINT_SPEED_MOD, ScriptedStep, yaw_axes};
-use nw_sim_core::movement::Ground;
+use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit, SpellPlace};
@@ -28,7 +29,6 @@ use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps};
 use nw_sim_core::tracking::{TrackInput, Tracked};
 use nw_sim_core::traversal::TraversalFacts;
-use nw_sim_core::{Posture, TraversalClip};
 
 use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
@@ -126,17 +126,8 @@ const JUMP_FRAGMENTS: [&str; 12] = [
     "MountJump_Turkey",
     "MountJump_Grunt",
 ];
-/// The fragments that climb the body over an obstacle.
-const TRAVERSAL_FRAGMENTS: [(&str, Traversal); 8] = [
-    ("Vault", Traversal::Vault),
-    ("Vault_Low", Traversal::Vault),
-    ("Vault_High_Thin", Traversal::Vault),
-    ("Vault_Low_Thin", Traversal::Vault),
-    ("Mantle_High", Traversal::Mantle),
-    ("Mantle_Low", Traversal::Mantle),
-    ("StepUp", Traversal::StepUp),
-    ("StepUp_Low", Traversal::StepUp),
-];
+/// The least speed on an axis that a climb's search goes along, m/s (`0x147fdfc80`).
+const CLIMB_WAY_MIN_MPS: f32 = 1e-4;
 /// Microseconds in a millisecond of the input clock.
 const US_PER_MS: u64 = 1_000;
 
@@ -545,6 +536,32 @@ fn spend_costs(
     others
 }
 
+/// The way a climb's search looks (`FUN_1441651a0`): along the velocity the script's own step
+/// had in the record before, without the parts that were added to it, or along the body when it
+/// had none.
+fn climb_way([x, y, _]: [f32; 3], yaw: f32) -> [f32; 2] {
+    let speed = x.hypot(y);
+    if x.abs() <= CLIMB_WAY_MIN_MPS && y.abs() <= CLIMB_WAY_MIN_MPS {
+        yaw_axes(yaw).0
+    } else {
+        [x / speed, y / speed]
+    }
+}
+
+/// The ledge of the climb that `record` starts. The client names it only there
+/// (`FUN_14416eb00`), so a ledge it did not take is no climb.
+fn named_climb(
+    record: &InputRecord,
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    way: [f32; 2],
+) -> TraversalFacts {
+    let climb = record
+        .after_position
+        .map_or(Traversal::Invalid, |(kind, _)| Traversal::from_kind(kind));
+    TraversalFacts::only(climb, ground, feet, way)
+}
+
 /// Runs one input record of `player` on its script, made of `template` at its first one, over
 /// the level and the characters of `ground`: the server's facts go in, and what the script did
 /// to the player's own state (mana, cooldowns, status effects, immunity, move markers, hands)
@@ -632,7 +649,12 @@ pub(super) fn run_record(
             gathering_tag: facts.world.gathering_tag,
             at_station: facts.world.at_station,
             crafting_tag: facts.world.crafting_tag,
-            obstacles: TraversalFacts::ahead(ground.ground, feet, player.tracked.traversal_way()),
+            obstacles: named_climb(
+                facts.record,
+                ground.ground,
+                feet,
+                climb_way(body.velocity, body.yaw),
+            ),
             mount: player.mount.script_mount(
                 &content.mounts,
                 player.tracked.mount_now(),
@@ -935,13 +957,6 @@ pub(super) fn run_body(
     intent.jump = JUMP_FRAGMENTS
         .iter()
         .any(|jump| fragment.eq_ignore_ascii_case(jump));
-    let traversal = TRAVERSAL_FRAGMENTS
-        .iter()
-        .find(|(name, _)| fragment.eq_ignore_ascii_case(name))
-        .map(|&(_, traversal)| traversal);
-    player
-        .tracked
-        .set_traversal(traversal, TraversalClip::of(fragment).unwrap_or_default());
     player.tracked.set_faces_camera(
         player
             .gear
@@ -1583,6 +1598,50 @@ mod local_data_tests {
                 "{kind:?} at {x}, {y}: {wall} for {faces}"
             );
         }
+    }
+
+    /// A climb's search goes along the script's own velocity on the ground, and along the body
+    /// when there is none (`FUN_1441651a0`): a jump straight up looks ahead.
+    #[test]
+    fn a_climb_s_search_goes_along_the_script_s_velocity() {
+        const SPEED_MPS: f32 = 5.5;
+        const RISE_MPS: f32 = 3.0;
+        let east = climb_way([SPEED_MPS, 0.0, RISE_MPS], 0.0);
+        assert!((east[0] - 1.0).abs() < f32::EPSILON && east[1].abs() < f32::EPSILON);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        assert_eq!(climb_way([0.0, 0.0, RISE_MPS], yaw), yaw_axes(yaw).0);
+    }
+
+    /// Live 2026-12-22 18:37:09.958 UTC, record 4126: the client fell past a ledge in its jump
+    /// (state 13), named no climb and did none. In record 4127, 0.2 m on, it named a mantle and
+    /// played `Mantle_Low` (2901).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_ledge_the_client_did_not_take_is_no_climb() {
+        use nw_messages::client_input::AFTER_POSITION_LEN;
+        const MANTLE: u8 = 2;
+        const FEET: Position = Position {
+            x: 7_369.385,
+            y: 3_748.018,
+            z: 112.039,
+        };
+        const YAW: f32 = 2.80;
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
+        let way = yaw_axes(YAW).0;
+        assert!(
+            TraversalFacts::ahead(&ground, FEET, way).mantle.is_some(),
+            "the ledge is there"
+        );
+        let mut record = InputRecord::default();
+        assert_eq!(
+            named_climb(&record, &ground, FEET, way),
+            TraversalFacts::default()
+        );
+        record.after_position = Some((MANTLE, [0; AFTER_POSITION_LEN]));
+        let named = named_climb(&record, &ground, FEET, way);
+        assert!(named.mantle.is_some() && named.step_up.is_none() && named.vault.is_none());
     }
 
     /// Live 2026-12-09 (player record 5419 at 20:38:46 UTC, 7756 at 20:40:04 UTC): the server's
