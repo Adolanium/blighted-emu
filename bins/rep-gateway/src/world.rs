@@ -1078,7 +1078,9 @@ mod bus_tests {
         bus.flush().await.expect("flush");
         let (world, _events) = start_one(&bus, settings.clone()).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldUnavailable)
         );
         let asked = tokio::time::timeout(WAIT, joins.next())
@@ -1107,7 +1109,9 @@ mod bus_tests {
         let settings = settings();
         let (world, _events) = start_one(&bus, settings.clone()).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldUnavailable)
         );
         let sim = id("sim");
@@ -1116,7 +1120,9 @@ mod bus_tests {
         };
         director(&bus, settings.world_id, joined(&sim), refused).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Ok(Admission { game_master: false })
         );
 
@@ -1133,7 +1139,9 @@ mod bus_tests {
         )
         .await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldRefused)
         );
     }
@@ -1147,7 +1155,10 @@ mod bus_tests {
         let mut inputs = inputs_of(&bus, settings.world_id, &sim).await;
         let (world, mut events) = start_one(&bus, settings.clone()).await;
         world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
         world.left(CONNECTION);
         world.unknown(UNKNOWN_CONNECTION, &sim);
@@ -1197,7 +1208,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&first), joined(&first)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &second).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let route = GatewayOutput::Route {
             connection: CONNECTION,
             sim: second.clone(),
@@ -1219,7 +1233,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&lost), joined(&other)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))
             .await
@@ -1232,7 +1249,10 @@ mod bus_tests {
         };
         director(&bus, refusing.world_id, joined(&lost), refused).await;
         let (world, mut events) = start_one(&bus, refusing.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(refusing.world_id);
         bus.publish(tables, &table_of(&[])).await.expect("table");
         assert_eq!(
@@ -1298,7 +1318,10 @@ mod bus_tests {
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
         for connection in CONNECTIONS {
-            world.join(connection, &record()).await.expect("join");
+            world
+                .join(connection, &record(), LayerWish::default())
+                .await
+                .expect("join");
         }
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))

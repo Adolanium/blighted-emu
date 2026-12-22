@@ -167,6 +167,8 @@ mod tests {
     /// A mob number that both layers have.
     const MOB: u64 = 1 << 34;
     const TYPE: u64 = 7;
+    /// The parts of the work each world gives the pool.
+    const PARTS: usize = 8;
 
     /// Two layers of one process: each has its own id for the same mob, its own counts and its
     /// own line on the metrics page, also in the work it gives to the tick threads and in its
@@ -181,9 +183,9 @@ mod tests {
         let ids = worlds.each_ref().map(|world| {
             world.enter(|| {
                 let on_the_loop = raw_id_of_entity(MOB);
-                let mut items = [MOB; 8];
+                let mut items = [MOB; PARTS];
                 let on_the_threads =
-                    crate::tick_pool::map_parts(&mut items, items.len(), JoinSite::Think, |part| {
+                    crate::tick_pool::map_parts(&mut items, PARTS, JoinSite::Think, |part| {
                         counts(|counts| counts.wire.count(Way::Sent, TYPE));
                         metrics::counter!(METRIC).increment(1);
                         raw_id_of_entity(part[0])
@@ -197,7 +199,7 @@ mod tests {
             "the same number is another mob on each layer"
         );
         let sent = |world: &WorldScope| world.enter(|| counts(|c| c.wire.get(Way::Sent, TYPE)));
-        assert_eq!(worlds.each_ref().map(sent), [8, 8]);
+        assert_eq!(worlds.each_ref().map(sent), [PARTS as u64; 2]);
 
         let task = worlds[1].enter(|| {
             follow(async {
@@ -211,7 +213,10 @@ mod tests {
             .block_on(task);
         assert_eq!(id, ids[1], "the task has the ids of its layer");
         let scrape = Scrape::parse(&shown.render());
-        assert_eq!(scrape.total(METRIC, Some((LAYER_LABEL, "1"))) as u64, 8);
+        assert_eq!(
+            scrape.total(METRIC, Some((LAYER_LABEL, "1"))) as usize,
+            PARTS
+        );
         assert_eq!(scrape.total(METRIC, Some((LAYER_LABEL, "2"))) as u64, 9);
         assert!(WorldScope::here().is_none(), "the thread is out of both");
     }

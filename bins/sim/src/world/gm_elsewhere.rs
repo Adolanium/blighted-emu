@@ -11,7 +11,7 @@ use super::gm_chat::{Command, Outcome, answer_lines, read};
 use super::{Player, SimWorld};
 
 /// What the sim of a named player does with a line of another sim.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Elsewhere {
     /// The answer.
     Reply(AdminReply),
@@ -138,7 +138,7 @@ mod tests {
     fn the_game_master_hears_what_the_other_sim_said() {
         let mut here = world();
         let who = connection(GM);
-        let mut heard = |here: &mut SimWorld, reply| {
+        let heard = |here: &mut SimWorld, reply| {
             here.answered_elsewhere(&who, reply, NOW);
             answers(here, GM).pop().expect("an answer").body
         };

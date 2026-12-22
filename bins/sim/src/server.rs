@@ -3901,7 +3901,7 @@ mod tests {
     };
     use nw_reflect::TypeId;
     use nw_sim_core::test_support::NoGround;
-    use nw_sim_core::{CellBounds, CellGrid, CellOwners};
+    use nw_sim_core::{CellBounds, CellGrid};
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
@@ -5823,7 +5823,8 @@ mod tests {
             backstory: None,
             phasing_sequence: 0,
             client_context: 1,
-            enter_level: false,
+            enters_from: None,
+            layer: nw_bus::PlayerLayer::default(),
             items: None,
             inventory: PlayerInventory::default(),
             drawn_weapon: None,

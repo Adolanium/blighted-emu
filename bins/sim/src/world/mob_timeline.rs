@@ -16,7 +16,7 @@
 //! reactions and its death come from the timeline as for every creature, and a reaction's start
 //! goes back to its tree ([`MobTrack::take_reaction`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations, ReactionPace};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
@@ -2180,7 +2180,7 @@ mod tests {
         let mut plain_track = MobTrack::default();
         plain_track.advance(START, &fighting, Some(&plain));
         plain_track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let step = plains
+        let step = plain_track
             .advance(START + SPAWN_MS, &fighting, Some(&plain))
             .step;
         assert_eq!(fragment_of(step), Some(plain.combat_idle.fragment));
@@ -2241,7 +2241,7 @@ mod tests {
         let mut sailor_track = MobTrack::default();
         sailor_track.advance(START, &fighting, Some(&sailor));
         sailor_track.attacked();
-        let step = sailors
+        let step = sailor_track
             .advance(START + TICK_MS, &fighting, Some(&sailor))
             .step
             .expect("the attack starts");

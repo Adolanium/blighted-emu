@@ -309,7 +309,7 @@ pub struct ScriptLog {
 }
 
 /// The sim's answer to an [`AdminCommand`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AdminReply {
     /// Done.
     Done,

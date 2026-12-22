@@ -8073,7 +8073,6 @@ mod syndicate_chain {
     const START_MS: u64 = 1_000_000;
     /// The cell size of the test's one-sim table, metres.
     const CELL_M: f32 = 2048.0;
-    const TABLE_VERSION: u64 = 1;
     /// A hit that kills any wolf of the encounter at once.
     const KILLING_HIT: u32 = 1_000_000;
     const HIT_THREAT: u64 = 1;
@@ -8091,7 +8090,7 @@ mod syndicate_chain {
     /// The table of one sim, `world`, that owns every cell of its level.
     fn own_every_cell(world: &mut SimWorld) {
         let bounds = world.settings.bounds;
-        let grid = super::super::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
+        let grid = nw_sim_core::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
         let size = (grid.columns(), grid.rows());
         let table = nw_bus::CellTable::one_sim(world.me.clone(), size, CELL_M);
         world.set_table(&table).expect("table");
