@@ -139,6 +139,11 @@ const ENVIRONMENT_HOLD: u128 = 1;
 const ALLOCATE_ENTRY: i64 = 8;
 const FREE_ENTRY: i64 = 0x10;
 
+/// The hash of a 64-bit number that a hash table takes for a pointer key (`FUN_1414a1220`): the
+/// two halves of its product with [`HASH_FACTOR`], added.
+const HASH_NUMBER: u64 = 0x1_414a_1220;
+const HASH_FACTOR: u64 = 0xde5f_b9d2_6304_58e9;
+
 /// A library function of the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Library {
@@ -212,6 +217,8 @@ pub enum Library {
     NetworkToHostShort,
     /// [`NETWORK_TO_HOST_LONG`]: (a 32-bit integer); its four bytes in reverse order.
     NetworkToHostLong,
+    /// [`HASH_NUMBER`]: (number or pointer).
+    HashNumber,
 }
 
 /// A runtime function of one single.
@@ -262,6 +269,21 @@ impl OfTwoSingles {
     }
 }
 
+/// The hash [`HASH_NUMBER`] gives `number`.
+const fn hash_number(number: u64) -> u64 {
+    let product = number as u128 * HASH_FACTOR as u128;
+    (product as u64).wrapping_add((product >> u64::BITS) as u64)
+}
+
+/// A number for `address`, one per place: the client's own pointers differ from run to run, so
+/// its code depends on no more of them.
+fn number_of(address: Address) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    address.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The environment: its object, made the first time the code asks for it, and its variables,
 /// by name CRC: the holder of each.
 #[derive(Debug, Clone, Default)]
@@ -297,7 +319,8 @@ impl Library {
             | Self::ToUpper
             | Self::ToLower
             | Self::NetworkToHostShort
-            | Self::NetworkToHostLong => 1,
+            | Self::NetworkToHostLong
+            | Self::HashNumber => 1,
             Self::AlignedAllocate | Self::CompareCaseless => 2,
             Self::FindVariable | Self::SystemResize | Self::MemorySet | Self::MemoryCopy => 3,
             Self::AddVariable
@@ -331,6 +354,7 @@ impl Library {
             SYSTEM_RESIZE => Self::SystemResize,
             OPERATOR_NEW => Self::OperatorNew,
             SINE_COSINE => Self::SineCosine,
+            HASH_NUMBER => Self::HashNumber,
             _ => return None,
         })
     }
@@ -383,6 +407,15 @@ impl Library {
             Self::AtExit => {
                 machine.exit_functions.push(argument(0));
                 Ok(done)
+            }
+            Self::HashNumber => {
+                let number = match argument(0) {
+                    Value::Address(address) => number_of(address),
+                    other => other.bits()? as u64,
+                };
+                Ok(Returned::integer(Value::Bits(u128::from(hash_number(
+                    number,
+                )))))
             }
             Self::NameCrc => {
                 if argument(0) == Value::Bits(0) {
@@ -702,6 +735,8 @@ mod tests {
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),
+            animations: Vec::new(),
+            step_classes: Vec::new(),
         }
     }
 
@@ -799,6 +834,20 @@ mod tests {
         for (x, result) in [(2.5, 3.0), (-2.5, -3.0), (2.4, 2.0)] {
             assert_eq!(f64::from_bits(run(ROUND, f64::to_bits(x), 0.0)), result);
         }
+    }
+
+    #[test]
+    fn a_number_s_hash_adds_the_halves_of_the_product() {
+        const TWO_TO_32: u64 = 1 << u32::BITS;
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let mut hash = |number: u64| {
+            let arguments = Arguments::integers(&[Value::Bits(number.into())]);
+            let done = Library::HashNumber.run(&mut machine, &arguments).unwrap();
+            done.integer.bits().unwrap() as u64
+        };
+        assert_eq!(hash(1), HASH_FACTOR);
+        assert_eq!(hash(TWO_TO_32), HASH_FACTOR.rotate_left(u32::BITS));
     }
 
     #[test]

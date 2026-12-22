@@ -40,7 +40,7 @@ use crate::player_attacks::{
 /// Milliseconds per second.
 const MS_PER_S: u64 = 1_000;
 /// A root that turns less than this, rad, does not turn the body ([`row_root`]).
-const STILL_ROOT_YAW_RAD: f32 = 0.001;
+pub(crate) const STILL_ROOT_YAW_RAD: f32 = 0.001;
 /// The client's input profile: the actions of every input number.
 const INPUT_PROFILE: &str = "libs/config/defaultprofile.xml";
 /// The clip that moves a running action on to another, and its parameters.

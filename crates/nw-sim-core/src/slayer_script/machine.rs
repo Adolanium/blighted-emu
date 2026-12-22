@@ -819,10 +819,13 @@ impl<'s, H: Host> Machine<'s, H> {
             size,
         } = run.function.nodes[node as usize]
         {
-            return match value_of(self, run, value)? {
-                Value::Unset => Ok(Some(Value::Unset)),
-                whole => match whole.part(offset, size) {
-                    Err(MachineError::PartOfAddress(_)) => Ok(None),
+            // A part of a part: the rest of a rest is one too (`FUN_1423ed7d0` stores a byte over
+            // a pointer at `rsp+0x20` and reads the four bytes at `rsp+0x24` on a later path).
+            return match self.unless_address_rest(run, value, value_of)? {
+                None => Ok(None),
+                Some(Value::Unset) => Ok(Some(Value::Unset)),
+                Some(whole) => match whole.part(offset, size) {
+                    Err(MachineError::PartOfAddress(_)) | Ok(Value::LowAddress(_)) => Ok(None),
                     part => part.map(Some),
                 },
             };

@@ -34,6 +34,14 @@ const LAYER_SEQUENCE: i64 = 0x58;
 const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
 const LAYER_TIME: i64 = 0x188;
+/// The animations a layer plays: the first and the end pointer of a vector of its own, whose
+/// parts hold the animation's item (its first field gives the record with the animation's index),
+/// and the animation's time before the last update and after it, seconds (`FUN_14608d970`).
+const PLAYED_START: i64 = 0x78;
+const PLAYED_END: i64 = 0x80;
+const PLAYED_BYTES: i64 = 0x60;
+const PLAYED_BEFORE: i64 = 0x1c;
+const PLAYED_NOW: i64 = 0x20;
 /// The state number of a layer with no state.
 const NO_STATE: i128 = -1;
 
@@ -119,6 +127,49 @@ pub fn layers<H: Host>(
                     .map_err(|_| MachineError::NotBits(state))?,
                 sequence,
                 time_s,
+            })
+        })
+        .collect()
+}
+
+/// An animation that a layer plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Played {
+    /// Its index in the script's animations.
+    pub(super) animation: u32,
+    /// Its time before the last update and after it, seconds.
+    pub(super) before_s: f32,
+    pub(super) now_s: f32,
+}
+
+/// The animations that layer `layer` of the script instance `instance` plays, in the order of
+/// its sequence.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a field cannot be read.
+pub(super) fn played<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+    layer: u32,
+) -> Result<Vec<Played>, MachineError> {
+    let layer = machine
+        .read(instance.at(LAYERS_START), QWORD)?
+        .address()?
+        .at(i64::from(layer) * LAYER_BYTES);
+    let Value::Address(start) = machine.read(layer.at(PLAYED_START), QWORD)? else {
+        return Ok(Vec::new());
+    };
+    let end = machine.read(layer.at(PLAYED_END), QWORD)?.address()?;
+    (0..(end.offset - start.offset) / PLAYED_BYTES)
+        .map(|number| {
+            let part = start.at(number * PLAYED_BYTES);
+            let item = machine.read(part, QWORD)?.address()?;
+            let record = machine.read(item, QWORD)?.address()?;
+            Ok(Played {
+                animation: number_at(machine, record)?,
+                before_s: machine.read(part.at(PLAYED_BEFORE), DWORD)?.float()?,
+                now_s: machine.read(part.at(PLAYED_NOW), DWORD)?.float()?,
             })
         })
         .collect()

@@ -41,7 +41,7 @@ use crate::character::{CapsuleShape, PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
 /// Where the ALC holds its interface: the table the ALC maker `FUN_14482b130` sets at
 /// `+0x98` (`param_1[0x13]`), [`ALC_INTERFACE_TABLE`]. The ctx calls the ALC through it.
-const ALC_INTERFACE: i64 = 0x98;
+pub(super) const ALC_INTERFACE: i64 = 0x98;
 /// The table of the ALC's interface.
 const ALC_INTERFACE_TABLE: i64 = 0x1_4838_7b70;
 /// Where the ALC holds the script owner: the Slayer set-up `FUN_144840e50` passes this field to
@@ -174,12 +174,11 @@ const ALC_COLLISION_IGNORES: i64 = 0xb25;
 /// The number of collision ignore counts.
 const COLLISION_IGNORE_KINDS: usize = 4;
 
-/// Whether the ALC divides by its `+0xb20`: `FUN_14483c950` gives one over that float while
-/// this byte is set, else one. The ALC maker `FUN_14482b130` clears it, and no client code sets
-/// it (the writers of the ALC's `+0xb24` to `+0xb2a`, and of its interface's `+0xa8c` to
-/// `+0xa92`, are the maker, `FUN_14486d870` at `+0xb24` and `FUN_14486e790` at `+0xb25` to
-/// `+0xb28`).
+/// Whether the ALC divides by its float at [`ALC_DIVISOR`]: `FUN_14483c950` gives one over it
+/// while this byte is set, else one. The ALC maker `FUN_14482b130` clears the byte and sets the
+/// float to 1; the script sets the byte through `FUN_14484aea0`.
 const ALC_DIVIDES: i64 = 0xb2a;
+const ALC_DIVISOR: i64 = 0xb20;
 
 /// Whether a server state with a new count at its `+0xd` came since the last step (the ALC's
 /// interface entry `0x798`, `FUN_14483fd30`, reads it). Only the local client's handler of the
@@ -189,6 +188,11 @@ const ALC_DIVIDES: i64 = 0xb2a;
 /// `0x144800000..0x1448c0000` and in the decompiled code). The server's script gets no
 /// server state of its own, so it is clear (Inferred).
 const ALC_SERVER_STATE_CAME: i64 = 0xef2;
+
+/// Whether no transition step of a sequence may run its check (`FUN_14460a5d0` asks it through
+/// the interface's entry `0x538`, `0x1448415f0`; the entry `0x540`, `0x14484a1d0`, sets it, and
+/// no other code of the ALC does): clear at first (Inferred).
+const ALC_TRANSITIONS_BARRED: i64 = 0xb1a;
 
 /// Where the ALC holds its game transform component: `FUN_144843310` sets it from the component
 /// cache's `GameTransformComponent` (cache field `0x118`, `FUN_1406e0330`).
@@ -339,7 +343,12 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 31] = [
+pub const HOST_FUNCTIONS: [u64; 51] = [
+    super::extras::COUNT_COLLISION_IGNORE,
+    super::extras::PAY_STAMINA,
+    super::extras::RUNS_AGAIN,
+    super::step_classes::CLASS_SYSTEM,
+    super::step_classes::EACH_CLASS,
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -367,6 +376,21 @@ pub const HOST_FUNCTIONS: [u64; 31] = [
     super::extras::ITEM_ANIMATION_STOPS,
     super::extras::RUMBLE,
     super::extras::SET_STEALTH,
+    super::extras::STAMINA_STOPS,
+    super::extras::STAMINA_DELAY,
+    super::extras::GUARD,
+    super::extras::GRIT_FULL,
+    super::extras::INTERACTION_BARRED,
+    super::extras::EFFECT_PREDICTION,
+    super::extras::AIM_MARK_SHOWN,
+    super::extras::AIM_MARK_AMMO,
+    super::extras::LOCAL_PLAYER_FLAG,
+    super::extras::ITEM_SOUND_STARTS,
+    super::extras::ITEM_SOUND_SWITCHES,
+    super::extras::ITEM_SOUND,
+    super::extras::CONTROLLER_ARC,
+    super::hands::SHEATHE,
+    super::hands::SET_ACTIVE,
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
     super::components::STAT_MULTIPLIER,
@@ -512,7 +536,7 @@ const RESIZE_HALF_LINES: [(CapsuleShape, i64); 3] = [
 /// the slot of a slot alias, which asks the interface's entry `0x78` (`FUN_1467eb620`): client
 /// code the machine runs, on the active map and the items in the slots.
 const PAPERDOLL_TABLE: i64 = 0x1_4853_a220;
-const PAPERDOLL_INTERFACE: i64 = 0x98;
+pub(super) const PAPERDOLL_INTERFACE: i64 = 0x98;
 const PAPERDOLL_INTERFACE_TABLE: i64 = 0x1_4853_a6d8;
 /// The paperdoll's slot maps, one bit per slot id in a qword: the active map (`+0x1c8`), the
 /// sheathe map (`+0x1d0`) and the attached map (`+0x1d8`). The replica reader `FUN_146772d80`
@@ -520,7 +544,7 @@ const PAPERDOLL_INTERFACE_TABLE: i64 = 0x1_4853_a6d8;
 /// `itemSlotsAttachmentStatus` (the field names: the replica's constructor `FUN_14670e8e0`) with
 /// the other two and sets each bit that differs (the interface's entry `0xa8` and the table's
 /// entry `0x248`). The server fills them with the maps it sends the client.
-const PAPERDOLL_ACTIVE: i64 = 0x1c8;
+pub(super) const PAPERDOLL_ACTIVE: i64 = 0x1c8;
 /// The paperdoll's slot database (its asset's data, which the constructor's `FUN_1469272f0`
 /// keeps), from the slot database the player slice names
 /// ([`nw_content::player_script::PlayerScript::paperdoll_slots`]): its list of slot data from
@@ -533,8 +557,8 @@ const SLOT_DATABASE_END: i64 = 0x58;
 const SLOT_DATA_BYTES: i64 = 0x10;
 const SLOT_DATA_SLOT: i64 = 0x8;
 const SLOT_DATA_FLAGS: i64 = 0xc;
-const PAPERDOLL_SHEATHED_MAP: i64 = 0x1d0;
-const PAPERDOLL_ATTACHED: i64 = 0x1d8;
+pub(super) const PAPERDOLL_SHEATHED_MAP: i64 = 0x1d0;
+pub(super) const PAPERDOLL_ATTACHED: i64 = 0x1d8;
 /// The paperdoll's equip load category, a byte: the paperdoll's update `FUN_146957d50` stores
 /// there what its interface's entry `0x100` (`FUN_1467f7da0`) gives: 3 above the overburdened
 /// percent (`+0x2774`), 2 from the slow percent (`+0x2770`), 1 from the normal percent
@@ -984,6 +1008,9 @@ impl Host for PlayerHost {
             .or_else(|| super::buses::answer(machine, target, arguments))
             .or_else(|| super::extras::answer(machine, target, arguments))
             .or_else(|| super::items::answer(machine, target, arguments))
+            .or_else(|| super::hands::answer(machine, target, arguments))
+            .or_else(|| super::animations::answer(machine, target, arguments))
+            .or_else(|| super::step_classes::answer(machine, target, arguments))
         {
             return answered;
         }
@@ -1378,9 +1405,15 @@ pub fn make_player(
     })?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
-    for clear in [ALC_DIVIDES, ALC_IGNORED_BY_AI, ALC_NOT_FIRST_TIME] {
+    for clear in [
+        ALC_DIVIDES,
+        ALC_TRANSITIONS_BARRED,
+        ALC_IGNORED_BY_AI,
+        ALC_NOT_FIRST_TIME,
+    ] {
         host.fill(alc.at(clear), BYTE, Value::Bits(0))?;
     }
+    host.fill(alc.at(ALC_DIVISOR), DWORD, float(1.0))?;
     host.fill(alc.at(ALC_SERVER_STATE_CAME), BYTE, Value::Bits(0))?;
     host.fill(alc.at(ALC_COLLISION_IGNORES), DWORD, Value::Bits(0))?;
     host.fill(
@@ -1417,7 +1450,8 @@ pub fn make_player(
     host.fill(paperdoll.at(PAPERDOLL_LIMITS_FOUND), BYTE, Value::Bits(1))?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
-    let instance = make_instance(machine, ctx)?;
+    let animations = super::animations::make(&mut machine.host)?;
+    let instance = make_instance(machine, ctx, Value::Address(animations))?;
     let owner = machine.read(instance.at(super::template::INSTANCE_OWNER), QWORD)?;
     machine.host.fill(alc.at(ALC_SCRIPT_OWNER), QWORD, owner)?;
     let objects = PlayerObjects {
@@ -2286,7 +2320,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "local-data"))]
-mod local_data_tests {
+pub(super) mod local_data_tests {
     use std::sync::OnceLock;
 
     use nw_content::layout::repo_layout;
@@ -2372,8 +2406,8 @@ mod local_data_tests {
     }
 
     /// Main-hand options 1 and 2 and off-hand option 1.
-    const MAIN_HAND_1: u32 = 0x18;
-    const MAIN_HAND_2: u32 = 0x19;
+    pub(in crate::slayer_script) const MAIN_HAND_1: u32 = 0x18;
+    pub(in crate::slayer_script) const MAIN_HAND_2: u32 = 0x19;
     const OFF_HAND_1: u32 = 0x1b;
     const LOADED_ARROWS: u8 = 3;
     /// A weapon the player may have in the hand, which is nothing to use.
@@ -2394,7 +2428,7 @@ mod local_data_tests {
     /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`
     /// selected and in the hand and the other weapon slots sheathed, as the server sends the
     /// maps.
-    fn gear(drawn: u32) -> PlayerGear {
+    pub(in crate::slayer_script) fn gear(drawn: u32) -> PlayerGear {
         let classes = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         PlayerGear {
             active: SlotBits::of([drawn, OFF_HAND_1]),
@@ -2404,7 +2438,10 @@ mod local_data_tests {
                 WornItem {
                     slot: MAIN_HAND_1,
                     classes: classes(&["EquippableMainHand", "Sword", "Melee"]),
-                    facts: HELD_WEAPON,
+                    facts: ItemFacts {
+                        tags: classes(&["1H_Melee", "Sword"]),
+                        ..HELD_WEAPON
+                    },
                     loaded_ammo: 0,
                 },
                 WornItem {
@@ -2968,6 +3005,9 @@ mod local_data_tests {
         const HAS_ABILITY: i64 = 0x10f0;
         const ABILITY_INPUT: i64 = 0x1100;
         const IN_GAME_MODE: i64 = 0x15b0;
+        const GAME_MODE_FLAG: i64 = 0x15c8;
+        const IN_FLAG: u32 = 10;
+        const OUT_FLAG: u32 = 3;
         const TOUCHES: i64 = 0x13c0;
         const AUTO_TRAVERSE: i64 = 0x1400;
         const PLACING_HOUSING: i64 = 0x1410;
@@ -3011,6 +3051,7 @@ mod local_data_tests {
                 game_modes: PlayerGameModes {
                     modes: vec!["OutpostRush".to_owned()],
                     warfare: Some(Warfare::Invasion),
+                    flags: [0, 1 << (IN_FLAG % 8), 0, 0, 0, 0],
                 },
                 touches_character: true,
             })
@@ -3043,6 +3084,19 @@ mod local_data_tests {
             ("War", OFF),
         ] {
             assert_eq!(ask(&mut machine, IN_GAME_MODE, mode, &[]), inside, "{mode}");
+        }
+        for (flag, on) in [(IN_FLAG, ON), (OUT_FLAG, OFF)] {
+            let number = machine.allocate();
+            machine
+                .write(number, QWORD, Value::Bits(u128::from(flag)))
+                .unwrap();
+            let answer = ctx_slot(
+                &mut machine,
+                &objects,
+                GAME_MODE_FLAG,
+                &[Value::Address(number)],
+            );
+            assert_eq!(low_byte(answer), on, "{flag}");
         }
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), ON);
         assert_eq!(plain(&mut machine, AUTO_TRAVERSE, &[]), ON);

@@ -19,6 +19,7 @@ use nw_content::generated::Tables;
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
+use super::extras::INTERACTOR_FREE;
 use super::facets::{self, FacetObjects, TRAVERSAL_KINDS, TraversalPoint};
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::mounts::{self, MountRows, RiddenMount, RiderSequences};
@@ -108,10 +109,6 @@ const HIT_RANGED: u8 = 0x40;
 /// `slayer-ctx/cache-components.tsv`; the ctx constructor `FUN_144889e30` puts it at ctx
 /// `+0xd0`).
 const CACHE_INTERACTOR: i64 = 0x68;
-/// The `InteractorComponent`'s byte that says it has a valid interaction (ctx `0x1248`
-/// `FUN_144896ba0` reads it with `FUN_1406cb420`). Inferred: the same read as
-/// `ActionConditionIfHasValidInteraction` (`FUN_142c1e050`).
-const INTERACTOR_VALID: i64 = 0xb0;
 
 /// The cache field of the `StaminaComponent` (ctor `FUN_14671b180`), and its interface at
 /// `+0x150` (table `0x1485440f8`; ctx `0x1000` `FUN_144895110`, `0x1008` `FUN_144895130`).
@@ -383,8 +380,6 @@ pub struct PlayerState {
     pub windows: PlayerWindows,
     /// Its hit reactions in a row.
     pub reactions_in_a_row: u8,
-    /// It has a valid interaction.
-    pub interaction: bool,
     /// Its item is valid for the thing it gathers.
     pub gathering_item_valid: bool,
 }
@@ -413,7 +408,6 @@ impl Default for PlayerState {
             encumbrance: 0.0,
             windows: PlayerWindows::default(),
             reactions_in_a_row: 0,
-            interaction: false,
             gathering_item_valid: false,
         }
     }
@@ -545,8 +539,6 @@ pub struct Components {
 pub struct ComponentObjects {
     /// The `ReactionTrackingComponent`.
     reactions: Address,
-    /// The `InteractorComponent`.
-    interactor: Address,
     /// The `GritComponent`.
     grit: Address,
     /// The `PlayerComponent`.
@@ -637,12 +629,14 @@ pub(super) fn make(
     }
     let objects = ComponentObjects {
         reactions: component(CACHE_REACTION_TRACKING)?,
-        interactor: component(CACHE_INTERACTOR)?,
         grit: component(CACHE_GRIT)?,
         player: component(CACHE_PLAYER)?,
         gathering: component(CACHE_GATHERING)?,
         facets: facets::make(host, component)?,
     };
+    // The script bars the interactions and lets them go on (ctx `0xa78`; the ctx's entry `0x1248`
+    // reads it back): free at the start (Inferred).
+    write_flag(host, component(CACHE_INTERACTOR)?.at(INTERACTOR_FREE), true)?;
     set_hit(host, &objects, None)?;
     set_state(host, &objects, PlayerState::default())?;
     Ok(objects)
@@ -732,7 +726,6 @@ pub fn set_state(
         Value::of_float(f32::from(state.reactions_in_a_row)),
     )?;
     for (at, flag) in [
-        (objects.interactor.at(INTERACTOR_VALID), state.interaction),
         (objects.grit.at(GRIT_ACTIVE), state.grit_active),
         (objects.player.at(PLAYER_IN_STORE), state.windows.store),
         (
@@ -1025,7 +1018,6 @@ pub(super) mod local_data_tests {
     const CTX_DEATHS_DOOR: i64 = 0x1328;
     const CTX_HEALTH_SHARE: i64 = 0x1370;
     const CTX_HIT_FORCED: i64 = 0x11a0;
-    const CTX_VALID_INTERACTION: i64 = 0x1248;
     const CTX_STAMINA: i64 = 0x1000;
     const CTX_STAMINA_SHARE: i64 = 0x1008;
     const CTX_MANA: i64 = 0xfe8;
@@ -1292,7 +1284,7 @@ pub(super) mod local_data_tests {
         type Change = fn(&mut PlayerState);
         let passed = Value::Bits(u128::from((SpellPlace::Passed as i32).cast_unsigned()));
         let failed = Value::Bits(u128::from((SpellPlace::Failed as i32).cast_unsigned()));
-        let tests: [(i64, Option<Value>, Change); 8] = [
+        let tests: [(i64, Option<Value>, Change); 7] = [
             (CTX_IN_STORE, None, |state| state.windows.store = true),
             (CTX_MOUNT_CHOICE, None, |state| {
                 state.windows.mount_choice = true;
@@ -1307,9 +1299,6 @@ pub(super) mod local_data_tests {
             }),
             (CTX_GATHERING_ITEM, None, |state| {
                 state.gathering_item_valid = true;
-            }),
-            (CTX_VALID_INTERACTION, None, |state| {
-                state.interaction = true
             }),
         ];
         let (mut machine, objects) = player();

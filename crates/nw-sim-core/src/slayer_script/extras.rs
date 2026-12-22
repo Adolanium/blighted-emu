@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What is left of the player's script: its stealth and its bar on emotes, which it sets
 //! itself, the stacks of a status effect, the housing plot, and the parts of the ctx that only
-//! draw, for which the server has nothing to do.
+//! draw, for which the server has nothing to do; and what the script tells the player's gauges,
+//! which the server keeps ([`StepAction`]).
 //!
 //! **Observed** (build 25810808, C text of the named functions) unless an item says otherwise.
 
@@ -60,6 +61,77 @@ pub(super) const ITEM_ANIMATION_STOPS: u64 = 0x1_448a_be20;
 /// script asks it only before it starts the animation, and the server plays none.
 pub(super) const ITEM_ANIMATION_PLAYS: u64 = 0x1_4489_c970;
 
+/// The ctx's entries for the sounds of an item's change of hand: the name of the sound its row
+/// gives it (`0x1790`, `FUN_1448943c0`: 0 for none), its start (`0x17b8`, `FUN_1448925f0`) and a
+/// switch of it (`0x1770`, `FUN_144892160`). The server plays none.
+pub(super) const ITEM_SOUND: u64 = 0x1_4489_43c0;
+pub(super) const ITEM_SOUND_STARTS: u64 = 0x1_4489_25f0;
+pub(super) const ITEM_SOUND_SWITCHES: u64 = 0x1_4489_2160;
+/// The ctx's entry `0x12c8` (`FUN_1448a7940`): shows the aim mark. The ctx's entry `0x6a0`
+/// (`FUN_144891f20`): (ctx, number, on); sets a flag of the game's data manager for the local
+/// player (its entry `0x178`; that it is for the screen is Inferred). The ctx's entry `0xaa8`
+/// (`0x14488c620`): (ctx, on); tells the client facet of the `StatusEffectsComponent` alone
+/// (`FUN_144023d50`), which predicts. The server does nothing for them.
+pub(super) const AIM_MARK_SHOWN: u64 = 0x1_448a_7940;
+pub(super) const LOCAL_PLAYER_FLAG: u64 = 0x1_4489_1f20;
+pub(super) const EFFECT_PREDICTION: u64 = 0x1_4488_c620;
+
+/// The ctx's entry `0xa78` (`0x144891720`): (ctx, on); bars the player's interactions, or lets
+/// them go on: the `InteractorComponent`'s entry `0x108` (`FUN_144917c90`) sets
+/// [`INTERACTOR_FREE`] to the opposite.
+pub(super) const INTERACTION_BARRED: u64 = 0x1_4489_1720;
+/// The ctx's entry `0xb08` (`0x1448919f0`): (ctx, on); stops the stamina's return, or lets it go
+/// on: one more or one less in the `StaminaComponent`'s count of stops (its entry `0x118`,
+/// `0x14692bf70`), the same count as the step `DisableStaminaRegen`'s.
+pub(super) const STAMINA_STOPS: u64 = 0x1_4489_19f0;
+/// The ctx's entry `0xb10` (`FUN_1448a8ca0`): (ctx, seconds); the seconds until the stamina comes
+/// back (component `+0xbc`, which a spend sets to the delay of the vitals row,
+/// `FUN_14694b160`). The client keeps its own value while it runs old records again; the server
+/// does not.
+pub(super) const STAMINA_DELAY: u64 = 0x1_448a_8ca0;
+/// The ctx's entry `0xf80` (`FUN_14488ba20`): (ctx, on, slot alias); tells the
+/// `DamageReceiverComponent` (cache `+0x160`, its entry `0x108`) that the item of the alias
+/// guards. The block's start and end call it (`FUN_1423e9dd0`: with the off hand's alias for a
+/// shield).
+pub(super) const GUARD: u64 = 0x1_4488_ba20;
+/// The ctx's entry `0xef8` (`0x1448a2c10`): (ctx); the grit is full again (`GritComponent` `+0xd8`
+/// takes `+0xdc`, and `+0xe0` 0).
+pub(super) const GRIT_FULL: u64 = 0x1_448a_2c10;
+/// The ctx's entry `0xae8` (`FUN_1448a68b0`): (ctx, on, degrees by xmm2); a flag and the cosine of
+/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`. What reads
+/// them is Unknown.
+pub(super) const CONTROLLER_ARC: u64 = 0x1_448a_68b0;
+const ARC_DEGREES: usize = 2;
+const GUARD_ALIAS: usize = 2;
+const DELAY_SECONDS: usize = 1;
+
+/// The ALC interface's entry `0x68` (`FUN_144841d80`): a byte of the ALC's client facet
+/// (`+0x408`), which the ctx's entry `0x848` asks. While it is set the script plays no effect of
+/// a dodge and the ctx's entry `0xb10` keeps the stamina's delay, so it says that the client runs
+/// old records again (Inferred). The server runs each record once.
+pub(super) const RUNS_AGAIN: u64 = 0x1_4484_1d80;
+/// The ctx's entry `0x12c0` (`FUN_1448a8310`): shows the loaded ammo at the aim mark.
+pub(super) const AIM_MARK_AMMO: u64 = 0x1_448a_8310;
+
+/// The ctx's entry `0xb28` (`FUN_1448a0970`): (ctx, cost, share, tag, multiplier, seconds); takes
+/// the stamina of the cost row, by its name, times the multiplier, and times the seconds when
+/// the share flag is set. The server knows the row, the abilities that change it and the equip
+/// load.
+pub(super) const PAY_STAMINA: u64 = 0x1_448a_0970;
+/// The ALC interface's entry `0x310` (`FUN_144849dd0`): (interface, kind, add, source); one more
+/// or one less on the collision ignore count of the kind. A count stays in 0..=255; past either
+/// end the client writes a log line and keeps it.
+pub(super) const COUNT_COLLISION_IGNORE: u64 = 0x1_4484_9dd0;
+/// Where the interface has the first of the counts, one byte each.
+const COLLISION_IGNORES_AT: i64 = 0xa8d;
+
+/// The CRC in a name object.
+const NAME_CRC_AT: i64 = 0x8;
+
+/// The ctx's `InteractorComponent`, and its byte that says the player may interact.
+const CTX_INTERACTOR: i64 = 0xd0;
+pub(super) const INTERACTOR_FREE: i64 = 0xb0;
+
 /// The argument after the object a function is called on.
 const ASKED: usize = 1;
 
@@ -107,9 +179,31 @@ pub(super) fn answer(
         | CAMERA_STATE
         | ITEM_ANIMATION_STARTS
         | ITEM_ANIMATION_STOPS
-        | ITEM_ANIMATION_PLAYS => Ok(Returned::integer(Value::Bits(0))),
+        | ITEM_ANIMATION_PLAYS
+        | ITEM_SOUND
+        | ITEM_SOUND_STARTS
+        | ITEM_SOUND_SWITCHES
+        | AIM_MARK_SHOWN
+        | AIM_MARK_AMMO
+        | LOCAL_PLAYER_FLAG
+        | EFFECT_PREDICTION => Ok(Returned::integer(Value::Bits(0))),
         EMOTE_BARRED => bar_emotes(machine, arguments),
         SET_STEALTH => set_stealth(machine, arguments),
+        INTERACTION_BARRED => bar_interaction(machine, arguments),
+        STAMINA_STOPS => asked_on(arguments).map(|on| tell(machine, StepAction::StaminaRegen(!on))),
+        STAMINA_DELAY => arguments.floats[DELAY_SECONDS]
+            .float()
+            .map(|seconds| tell(machine, StepAction::StaminaDelay(seconds))),
+        RUNS_AGAIN => Ok(flag(false)),
+        PAY_STAMINA => pay_stamina(machine, arguments),
+        COUNT_COLLISION_IGNORE => count_collision_ignore(machine, arguments),
+        GUARD => guard(machine, arguments),
+        GRIT_FULL => {
+            let grit = &mut machine.host.components.state.grit;
+            grit.now = grit.most;
+            Ok(tell(machine, StepAction::GritFull))
+        }
+        CONTROLLER_ARC => controller_arc(machine, arguments),
         _ if function == HOUSING_IN_PLOT.1 => Ok(flag(machine.host.buses.in_housing_plot)),
         _ if function == STATUS_EFFECT_STACKS.1 => status_effect_stacks(machine, arguments),
         _ => return None,
@@ -119,6 +213,90 @@ pub(super) fn answer(
 /// Whether the argument after the object is on.
 fn asked_on(arguments: &Arguments) -> Result<bool, MachineError> {
     Ok(arguments.integers[ASKED].bits()? & u128::from(u8::MAX) != 0)
+}
+
+/// Runs [`INTERACTION_BARRED`].
+fn bar_interaction(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let free = u128::from(!asked_on(arguments)?);
+    let ctx = arguments.integers[0].address()?;
+    let interactor = machine.read(ctx.at(CTX_INTERACTOR), QWORD)?.address()?;
+    machine.write(interactor.at(INTERACTOR_FREE), BYTE, Value::Bits(free))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+fn count_collision_ignore(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [interface, kind, add, _] = arguments.integers;
+    let kind = kind.bits()? as u8;
+    let at = interface
+        .memory()?
+        .at(COLLISION_IGNORES_AT + i64::from(kind));
+    let count = machine.read(at, BYTE)?.bits()? as u8;
+    let count = if add.bits()? & u128::from(u8::MAX) != 0 {
+        count.saturating_add(1)
+    } else {
+        count.saturating_sub(1)
+    };
+    machine.write(at, BYTE, Value::Bits(count.into()))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
+fn pay_stamina(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [_, cost, share, _] = arguments.integers;
+    let cost = machine
+        .read(cost.memory()?.at(NAME_CRC_AT), DWORD)?
+        .bits()? as u32;
+    let stacked = |number: usize| {
+        arguments
+            .stack
+            .get(number)
+            .copied()
+            .ok_or(MachineError::NoArgument(number as u8))?
+            .part(0, DWORD)?
+            .float()
+    };
+    let multiplier = stacked(0)?;
+    let seconds = if share.bits()? & u128::from(u8::MAX) != 0 {
+        Some(stacked(1)?)
+    } else {
+        None
+    };
+    Ok(tell(
+        machine,
+        StepAction::PayStamina {
+            cost,
+            multiplier,
+            seconds,
+        },
+    ))
+}
+
+/// Runs [`GUARD`].
+fn guard(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let alias = arguments.integers[GUARD_ALIAS].bits()? & u128::from(u32::MAX);
+    let guards = asked_on(arguments)?.then_some(alias as u32);
+    Ok(tell(machine, StepAction::Guard(guards)))
+}
+
+/// Runs [`CONTROLLER_ARC`].
+fn controller_arc(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let on = asked_on(arguments)?;
+    let degrees = arguments.floats[ARC_DEGREES].float()?;
+    Ok(tell(machine, StepAction::ControllerArc(on, degrees)))
 }
 
 /// Runs [`STATUS_EFFECT_STACKS`].
@@ -172,7 +350,109 @@ fn set_stealth(
     Ok(Returned::integer(Value::Bits(0)))
 }
 
-/// Tells the server of `action`.
-fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) {
+/// Tells the server of `action`; the answer of a function that gives nothing.
+pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) -> Returned {
     components::steps(&mut machine.host).push(StepEvent { step: None, action });
+    Returned::integer(Value::Bits(0))
+}
+
+#[cfg(all(test, feature = "local-data"))]
+mod local_data_tests {
+    use super::super::components::local_data_tests::{call, holds};
+    use super::super::layers::local_data_tests::player;
+    use super::super::player::{ALC_INTERFACE, collision_ignores};
+    use super::super::steps::take_steps;
+    use super::*;
+
+    /// A ctx entry with the integer and float arguments it gets.
+    type ScriptCall<'a> = (i64, &'a [(usize, Value)], &'a [(usize, f32)]);
+
+    const CTX_CAN_INTERACT: i64 = 0x1248;
+    const CTX_BAR_INTERACTION: i64 = 0xa78;
+    const CTX_STAMINA_STOPS: i64 = 0xb08;
+    const CTX_STAMINA_DELAY: i64 = 0xb10;
+    const CTX_GUARD: i64 = 0xf80;
+    const CTX_GRIT_FULL: i64 = 0xef8;
+    const OFF_HAND: u32 = 0x37;
+    const ON: Value = Value::Bits(1);
+    const OFF: Value = Value::Bits(0);
+
+    /// The script bars the interactions, and lets them go on.
+    #[test]
+    fn the_script_bars_the_interactions() {
+        let (mut machine, objects) = player();
+        assert!(holds(&mut machine, &objects, CTX_CAN_INTERACT, &[]));
+        for (barred, free) in [(ON, false), (OFF, true)] {
+            call(
+                &mut machine,
+                objects.ctx,
+                CTX_BAR_INTERACTION,
+                &[(ASKED, barred)],
+                &[],
+            );
+            assert_eq!(
+                holds(&mut machine, &objects, CTX_CAN_INTERACT, &[]),
+                free,
+                "{barred:?}"
+            );
+        }
+    }
+
+    /// What the script does to the stamina, the guard and the grit comes to the server in order.
+    #[test]
+    fn the_script_tells_the_server_of_the_gauges_and_the_guard() {
+        const DELAY_S: f32 = 1.5;
+        let (mut machine, objects) = player();
+        let alias = Value::Bits(u128::from(OFF_HAND));
+        let calls: [ScriptCall<'_>; 6] = [
+            (CTX_STAMINA_STOPS, &[(ASKED, ON)], &[]),
+            (CTX_GUARD, &[(ASKED, ON), (GUARD_ALIAS, alias)], &[]),
+            (CTX_GUARD, &[(ASKED, OFF), (GUARD_ALIAS, alias)], &[]),
+            (CTX_STAMINA_STOPS, &[(ASKED, OFF)], &[]),
+            (CTX_STAMINA_DELAY, &[], &[(DELAY_SECONDS, DELAY_S)]),
+            (CTX_GRIT_FULL, &[], &[]),
+        ];
+        for (entry, integers, floats) in calls {
+            call(&mut machine, objects.ctx, entry, integers, floats);
+        }
+        let told: Vec<StepAction> = take_steps(&mut machine.host)
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(
+            told,
+            [
+                StepAction::StaminaRegen(false),
+                StepAction::Guard(Some(OFF_HAND)),
+                StepAction::Guard(None),
+                StepAction::StaminaRegen(true),
+                StepAction::StaminaDelay(DELAY_S),
+                StepAction::GritFull,
+            ]
+        );
+    }
+
+    /// A collision ignore counts up and down for its own kind, and never under 0.
+    #[test]
+    fn a_collision_ignore_never_counts_under_zero() {
+        const PLAYER_TO_PLAYER: Value = Value::Bits(1);
+        let (mut machine, objects) = player();
+        let interface = Value::Address(objects.alc.at(ALC_INTERFACE));
+        let mut count = |on: Value| {
+            let counter = Target::Code(Code::Function(COUNT_COLLISION_IGNORE));
+            machine
+                .call(
+                    counter,
+                    &Arguments::integers(&[interface, PLAYER_TO_PLAYER, on]),
+                )
+                .unwrap();
+            let ignores = collision_ignores(&mut machine, &objects).unwrap();
+            assert_eq!(ignores.actor_to_actor, 0);
+            ignores.player_to_player
+        };
+        assert_eq!(
+            [OFF, ON, ON, OFF, OFF, OFF].map(&mut count),
+            [0, 1, 2, 1, 0, 0]
+        );
+    }
 }

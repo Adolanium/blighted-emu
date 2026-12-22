@@ -473,6 +473,24 @@ pub enum StepAction {
     },
     /// Stamina comes back (true) or not.
     StaminaRegen(bool),
+    /// Stamina comes back after the seconds.
+    StaminaDelay(f32),
+    /// The item in the slot alias guards the player, or nothing does.
+    Guard(Option<u32>),
+    /// The grit is full again.
+    GritFull,
+    /// A flag and an angle, degrees, of the character's controller, whose use is Unknown.
+    ControllerArc(bool, f32),
+    /// The player starts or leaves the action of the name CRC: the seconds (`InActionTime`) of
+    /// each ability that names it in its `InAction` start now while a layer plays it, and stop
+    /// when none does.
+    ActionChanges(u32),
+    /// The action of the name CRC goes on for the record: each ability that names it in its
+    /// `InAction` and whose seconds are over activates, once.
+    ActionGoesOn(u32),
+    /// The action of the name CRC is done: each ability that names it in its `AfterAction`
+    /// activates.
+    AfterAction(u32),
     /// Grit goes on or off, with the damage row it is for (its id CRC, 0 for none).
     Grit(bool, u32),
     /// The player takes no reaction to hits (true) or does.

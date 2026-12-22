@@ -87,8 +87,8 @@ pub struct ScriptMotion {
 /// What the clip a layer plays does with the body in one record.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ClipStep {
-    /// The move of its root in the body's frame, right and forward, m.
-    pub local_m: [f32; 2],
+    /// The move of its root in the body's frame, right, forward and up, m.
+    pub local_m: [f32; 3],
     /// The turn of its root, rad, counter-clockwise seen from above.
     pub turn_rad: f32,
 }
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn a_clip_moves_the_body_in_place_of_the_keys() {
         let clip = ClipStep {
-            local_m: [0.0, 0.5],
+            local_m: [0.0, 0.5, 0.0],
             turn_rad: 0.2,
         };
         let motion = ScriptMotion {

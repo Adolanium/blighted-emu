@@ -444,6 +444,8 @@ mod tests {
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),
+            animations: Vec::new(),
+            step_classes: Vec::new(),
             functions: vec![Function {
                 address: 0x10,
                 nodes: vec![

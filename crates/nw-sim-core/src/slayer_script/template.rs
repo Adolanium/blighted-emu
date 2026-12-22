@@ -44,6 +44,13 @@ const OWNER_IN_NODE: i64 = 0x10;
 const OWNER_NAME: i64 = 0x8;
 const OWNER_INSTANCE: i64 = 0x18;
 const OWNER_CTX: i64 = 0x20;
+/// The owner's animations ([`super::animations`]): the instance's set-up takes the times of its
+/// sequences from them (`FUN_1460895e0`), and none for 0.
+const OWNER_ANIMATIONS: i64 = 0x28;
+/// Makes the times of the template's sequences and of their clips, or finds them made
+/// (`FUN_146082de0`): (template, animations, 0). It keeps them in the template by the id of the
+/// animation set.
+const SEQUENCE_TIMES: u64 = 0x1_4608_2de0;
 /// Where the instance holds its owner.
 pub(super) const INSTANCE_OWNER: i64 = 0x10;
 
@@ -62,9 +69,30 @@ pub fn build_template<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, 
     machine.read(module.at(MODULE_TEMPLATE), QWORD)?.address()
 }
 
+/// Makes the times of the template's sequences of `animations` ([`super::animations`]), so that
+/// every instance finds them made.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code, a built-in it calls or the host fails.
+pub(super) fn make_sequence_times<H: Host>(
+    machine: &mut Machine<'_, H>,
+    template: Address,
+    animations: Address,
+) -> Result<(), MachineError> {
+    let arguments = [
+        Value::Address(template),
+        Value::Address(animations),
+        Value::Bits(0),
+    ];
+    machine.run(SEQUENCE_TIMES, &Arguments::integers(&arguments))?;
+    Ok(())
+}
+
 /// Makes the script instance for `ctx` the way the Slayer system makes it for the action list
 /// component, with the client's code on `machine` and the template the module holds
-/// ([`build_template`]); gives the instance's address.
+/// ([`build_template`]); `animations` are the owner's (0 for none). Gives the instance's
+/// address.
 ///
 /// # Errors
 ///
@@ -72,6 +100,7 @@ pub fn build_template<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, 
 pub fn make_instance<H: Host>(
     machine: &mut Machine<'_, H>,
     ctx: Address,
+    animations: Value,
 ) -> Result<Address, MachineError> {
     let module = Address {
         region: Region::Program,
@@ -86,6 +115,7 @@ pub fn make_instance<H: Host>(
     )?;
     machine.write(owner.at(OWNER_NAME), DWORD, name)?;
     machine.write(owner.at(OWNER_CTX), QWORD, Value::Address(ctx))?;
+    machine.write(owner.at(OWNER_ANIMATIONS), QWORD, animations)?;
     let instance = machine
         .run(
             INSTANCE_MAKER,
@@ -102,7 +132,7 @@ mod tests {
     use nw_content::player_script::PlayerScript;
 
     use super::*;
-    use crate::slayer_script::{ObjectId, Returned, Target};
+    use crate::slayer_script::{ObjectId, Returned, Target, step_classes};
 
     /// The template's function table (`0x148052118`), which its constructor sets at its start.
     const TEMPLATE_TABLE: u64 = 0x1_4805_2118;
@@ -148,11 +178,12 @@ mod tests {
             Err(MachineError::NoField { object, offset })
         }
         fn call(
-            _: &mut Machine<'_, Self>,
+            machine: &mut Machine<'_, Self>,
             target: Target,
-            _: &Arguments,
+            arguments: &Arguments,
         ) -> Result<Returned, MachineError> {
-            Err(MachineError::NoCall(target))
+            step_classes::answer(machine, target, arguments)
+                .unwrap_or(Err(MachineError::NoCall(target)))
         }
     }
 
@@ -174,8 +205,8 @@ mod tests {
         );
     }
 
-    /// The client's code makes the instance for a ctx with no host: no read or call of the
-    /// ctx, and the instance holds what findings section 3.1 names.
+    /// The client's code makes the instance for a ctx with no host but the class system's
+    /// answers: no read or call of the ctx, and the instance holds what findings section 3.1 names.
     #[test]
     fn the_client_code_makes_the_instance() {
         let script = PlayerScript::load(&repo_layout()).unwrap();
@@ -185,7 +216,7 @@ mod tests {
             region: Region::Object(CTX),
             offset: 0,
         };
-        let instance = make_instance(&mut machine, ctx).unwrap();
+        let instance = make_instance(&mut machine, ctx, Value::Bits(0)).unwrap();
         let mut field = |object: Address, offset: i64| machine.read(object.at(offset), QWORD);
         assert_eq!(field(instance, 0), Ok(program(RUNTIME_TABLE)));
         assert_eq!(

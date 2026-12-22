@@ -241,7 +241,6 @@ pub(super) fn script_state(
             transmog: false,
         },
         reactions_in_a_row: vitals.reaction_count.count(),
-        interaction: player.interaction.is_some(),
         gathering_item_valid: around.gathering_item_valid,
     }
 }

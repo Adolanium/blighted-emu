@@ -68,6 +68,9 @@ const STORE_OPCODES_ONE: [u8; 4] = [0x88, 0x89, 0xc6, 0xc7];
 /// Bytes after a `rip`-relative displacement: none, or a 1-byte or 4-byte immediate.
 const IMMEDIATE_BYTES: [u64; 3] = [0, 1, 4];
 
+/// The unwind table: (sorted begins, {begin: the begin of its function}).
+pub(super) type Unwind = (Vec<u64>, HashMap<u64, u64>);
+
 /// The facts of the program the reader uses.
 pub(super) struct Program<'a> {
     image: &'a ProgramImage,
@@ -229,9 +232,9 @@ impl<'a> Program<'a> {
         self.value_at(source, size)
     }
 
-    /// (sorted begins, {begin: the begin of its function}) of the unwind table: a chained entry
-    /// is a part of the function its chain ends in.
-    pub(super) fn unwind_owners(&self) -> Result<(Vec<u64>, HashMap<u64, u64>), PlayerScriptError> {
+    /// The [`Unwind`] of the unwind table: a chained entry is a part of the function its chain
+    /// ends in.
+    pub(super) fn unwind_owners(&self) -> Result<Unwind, PlayerScriptError> {
         let missing = || PlayerScriptError::Program("bad unwind table");
         let (directory, size) = self
             .image
