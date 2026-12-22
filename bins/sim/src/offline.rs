@@ -27,7 +27,7 @@ const OFFLINE_GATEWAY: &str = "offline";
 /// The offline client's connection inside its gateway.
 const OFFLINE_CONNECTION: u64 = 1;
 /// The entity number of the offline client's player.
-const OFFLINE_ENTITY: u64 = 1;
+pub(crate) const OFFLINE_ENTITY: u64 = 1;
 /// The name of the offline client's character (made up).
 const OFFLINE_NAME: &str = "OfflineBot";
 /// [`OfflineSim::unanswered`]: attacks on a target of another sim.
@@ -59,6 +59,45 @@ pub enum OfflineError {
     },
 }
 
+/// The gateway that offline clients come through.
+pub(crate) fn offline_gateway() -> Result<BusId, RunError> {
+    BusId::try_from(OFFLINE_GATEWAY.to_owned()).map_err(RunError::WalkId)
+}
+
+/// The admit of a new game master character with entity number `entity` at `at` for the offline
+/// client of `connection`.
+pub(crate) fn offline_admit(connection: ConnectionRef, entity: u64, at: Position) -> Admit {
+    Admit {
+        connection,
+        account: Uuid::new_v4(),
+        character: Uuid::new_v4(),
+        name: OFFLINE_NAME.to_owned(),
+        entity,
+        position: Point {
+            x: at.x,
+            y: at.y,
+            z: at.z,
+        },
+        login: true,
+        handoffs: 0,
+        bundles_sent: 0,
+        look: None,
+        backstory: None,
+        // An empty saved bag: the GM lines dress the player (`None` gives no bag without a
+        // starter kit, and `!wear` needs a bag).
+        items: Some(Vec::new()),
+        inventory: PlayerInventory::default(),
+        quests: PlayerQuests::default(),
+        progression: PlayerProgression::default(),
+        game_master: true,
+        account_in_probation: false,
+        steam_id: None,
+        entitlements: Vec::new(),
+        balances: AccountBalances::default(),
+        holds: StaffHolds::default(),
+    }
+}
+
 /// One level's world for one offline client.
 pub struct OfflineSim {
     world: SimWorld,
@@ -84,11 +123,10 @@ impl OfflineSim {
     /// `world` (an offline world, [`offline_world`]) for an offline client, whose clock starts
     /// at `unix_ms`.
     fn of(world: SimWorld, unix_ms: u64) -> Result<Self, RunError> {
-        let gateway = BusId::try_from(OFFLINE_GATEWAY.to_owned()).map_err(RunError::WalkId)?;
         Ok(Self {
             world,
             connection: ConnectionRef {
-                gateway,
+                gateway: offline_gateway()?,
                 connection: OFFLINE_CONNECTION,
             },
             now_ms: START_MS,
@@ -108,35 +146,7 @@ impl OfflineSim {
         at: Position,
         level: Option<u32>,
     ) -> Result<Vec<Outgoing>, OfflineError> {
-        let admit = Admit {
-            connection: self.connection.clone(),
-            account: Uuid::new_v4(),
-            character: Uuid::new_v4(),
-            name: OFFLINE_NAME.to_owned(),
-            entity: OFFLINE_ENTITY,
-            position: Point {
-                x: at.x,
-                y: at.y,
-                z: at.z,
-            },
-            login: true,
-            handoffs: 0,
-            bundles_sent: 0,
-            look: None,
-            backstory: None,
-            // An empty saved bag: the GM lines dress the player (`None` gives no bag without a
-            // starter kit, and `!wear` needs a bag).
-            items: Some(Vec::new()),
-            inventory: PlayerInventory::default(),
-            quests: PlayerQuests::default(),
-            progression: PlayerProgression::default(),
-            game_master: true,
-            account_in_probation: false,
-            steam_id: None,
-            entitlements: Vec::new(),
-            balances: AccountBalances::default(),
-            holds: StaffHolds::default(),
-        };
+        let admit = offline_admit(self.connection.clone(), OFFLINE_ENTITY, at);
         let login = self
             .world
             .admit(&admit, self.now_ms, self.server_time())

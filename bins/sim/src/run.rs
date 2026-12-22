@@ -107,6 +107,9 @@ pub enum RunError {
     /// The quest walk's bus id is not valid.
     #[error("quest walk id: {0}")]
     WalkId(#[source] nw_bus::BusIdError),
+    /// The loop benchmark cannot run.
+    #[error("loop benchmark: {0}")]
+    Bench(String),
     /// The world ids cannot be made.
     #[error("world ids: {0}")]
     WorldIds(#[source] getrandom::Error),

@@ -15,6 +15,7 @@ pub mod invite_rules;
 #[cfg(test)]
 mod log_lines;
 pub mod login;
+pub mod loop_bench;
 pub mod loop_clock;
 pub mod maintenance;
 pub mod mob_ai;
