@@ -24,7 +24,7 @@ use super::facets::{self, FacetObjects, TRAVERSAL_KINDS, TraversalPoint};
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::mounts::{self, MountRows, RiddenMount, RiderSequences};
 use super::player::PlayerHost;
-use super::steps::StepEvent;
+use super::steps::{StepAction, StepEvent};
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 
 /// The bytes of a pointer.
@@ -81,6 +81,23 @@ const RECORD_ANGLE: i64 = 0x60;
 const RECORD_HIT_VOLUME: i64 = 0x64;
 /// The record's power level, a 32-bit number (`FUN_142c08ce0`).
 const RECORD_POWER_LEVEL: i64 = 0x68;
+/// The way of the hit, three floats and a 0: the network's `damagedDir`, a unit vector of the
+/// world. The ctx's entry `0xec0` (`FUN_1448a17d0`) pushes the player by it.
+const RECORD_WAY: i64 = 0x30;
+/// The push in metres, three floats and a 0: aside, along [`RECORD_WAY`] and up; the network's
+/// `impactDist` (the damage row's `ImpactDistanceX`, `Y` and `Z`, its block or critical ones by
+/// the hit's flags). The client facet `FUN_14683ebe0` writes it twice.
+const RECORD_IMPACT: i64 = 0x50;
+/// The same push, but 0 for a hit with [`HIT_NO_PUSH`].
+const RECORD_PUSH: i64 = 0x70;
+const FLOAT_BYTES: usize = 4;
+/// How fast the push fades, a float: the damage row's `ImpactDecayRate` (its block or critical
+/// one), 0 with [`HIT_NO_PUSH`].
+const RECORD_PUSH_DECAY: i64 = 0x80;
+/// The reaction's time in frames of 1/30 s, a float: the damage row's `HitStun` (its block or
+/// critical one), or the `AdjustedHitStun` of an adjusted power level. The step `FUN_14460f4b0`
+/// fits the speed of a reaction's sequence to it.
+const RECORD_STUN: i64 = 0x84;
 /// The record's byte that the ctx entry `FUN_1448975c0` gives when a hit window is open: the
 /// damage row's `ForceAttackToHit` (Inferred: the client facet `FUN_14683ebe0` sets this byte
 /// of its record to bit 19 of the row's flags, the bit the damage table reader
@@ -100,6 +117,9 @@ const HIT_DEPLETED_STAMINA: u8 = 0x02;
 const HIT_DEFLECTED: u8 = 0x04;
 /// The hit plays no reaction (`FailOnNoReactionDamage`; `FUN_142c08ce0` also skips it).
 const HIT_NO_REACTION: u8 = 0x08;
+/// The hit does not push: the client facet `FUN_14683ebe0` clears the push and its decay (the
+/// name is Inferred from that).
+const HIT_NO_PUSH: u8 = 0x10;
 /// The hit was critical.
 const HIT_CRITICAL: u8 = 0x20;
 /// The hit came from a ranged attack.
@@ -109,6 +129,15 @@ const HIT_RANGED: u8 = 0x40;
 /// `slayer-ctx/cache-components.tsv`; the ctx constructor `FUN_144889e30` puts it at ctx
 /// `+0xd0`).
 const CACHE_INTERACTOR: i64 = 0x68;
+/// Where to stand for the interaction the player starts (`FUN_144901500` makes it and
+/// `0x144917c40` stores it): the way to face, the place to stand and the thing's place, three
+/// floats and one more each, then a byte that says they are set and one that says the thing
+/// keeps the player off. The ctx's entry `0x1280` (`FUN_14489bc00`) copies them.
+const INTERACTION_WAY: i64 = 0xc0;
+const INTERACTION_STAND: i64 = 0xd0;
+const INTERACTION_THING: i64 = 0xe0;
+const INTERACTION_SET: i64 = 0xf0;
+const INTERACTION_KEEPS_OFF: i64 = 0xf1;
 
 /// The cache field of the `StaminaComponent` (ctor `FUN_14671b180`), and its interface at
 /// `+0x150` (table `0x1485440f8`; ctx `0x1000` `FUN_144895110`, `0x1008` `FUN_144895130`).
@@ -157,6 +186,34 @@ const GRIT_ACTIVE: i64 = 0x258;
 /// The cache field of the `ChargeComponent` (ctor `FUN_1466f2360`), and its interface at
 /// `+0x1b0` (table `0x14855d9d8`; ctx `0x10b0` `FUN_1448934d0`).
 const CACHE_CHARGE: i64 = 0x140;
+/// Slot `0x108` of the component's own table `0x14855d4c0`: (component, amount); adds to the
+/// charge (ctx `0x10b8` `FUN_144890fb0`).
+const CHARGE_ADD: (i64, u64) = (0x108, 0x1_4694_afc0);
+const CHARGE_ADDED: usize = 1;
+/// Slot `0x120` of that table: (component, unread, share of the most) (ctx `0x10c0`
+/// `FUN_144891070`).
+const CHARGE_OVER_TIME: (i64, u64) = (0x120, 0x1_467d_aa30);
+const CHARGE_SHARE: usize = 2;
+/// Slot `0x128` of that table: whether that change still runs (ctx `0x10d0` `0x14489c590`).
+const CHARGE_RUNS: (i64, u64) = (0x128, 0x1_4684_bcb0);
+
+/// The cache field of the `HomingComponent`, and slot `0x110` of its own table `0x148548860`:
+/// its byte `m_isHoming` (ctx `0x14e0` `FUN_1448987f0`).
+const CACHE_HOMING: i64 = 0x120;
+const HOMING_RUNS: (i64, u64) = (0x110, 0x1_406c_2810);
+
+/// The cache field of the `PointsAccumulatorComponent` (the ctx's `+0x178`), and its interface
+/// at `+0x98` (table `0x14828c7d8`): the combo points of the weapon in the hand.
+const CACHE_POINTS: i64 = 0x1a0;
+const POINTS_INTERFACE: i64 = 0x98;
+/// Slot `0x8` of the interface: (interface, category, amount, restarts) (ctx `0x1840`
+/// `0x14488c200`).
+const POINTS_ADD: (i64, u64) = (0x8, 0x1_43bb_9ee0);
+const POINTS_ADDED: usize = 2;
+const POINTS_RESTART: usize = 3;
+/// Slot `0x18` of the interface: the points, a whole number (ctx `0x1830` `0x144894e80`).
+const POINTS_NOW: (i64, u64) = (0x18, 0x1_43bb_dfd0);
+
 const CHARGE_INTERFACE: i64 = 0x1b0;
 /// Slot `0x18` of the interface: the heart rune charge, a float.
 const CHARGE_NOW: (i64, u64) = (0x18, 0x1_467f_5520);
@@ -299,6 +356,16 @@ pub struct PlayerHit {
     pub hit_volume: Option<String>,
     /// The side it came from: degrees clockwise of the character's facing, -180 to 180.
     pub angle_deg: f32,
+    /// It does not push the player.
+    pub no_push: bool,
+    /// The way of the hit in the world, a unit vector.
+    pub way: [f32; 3],
+    /// How far it pushes the player, in metres: aside, along `way` and up.
+    pub push_m: [f32; 3],
+    /// How fast its push fades.
+    pub push_decay: f32,
+    /// The time of its reaction, in frames of 1/30 s.
+    pub stun_frames: f32,
 }
 
 impl PlayerHit {
@@ -309,6 +376,7 @@ impl PlayerHit {
             (self.depleted_stamina, HIT_DEPLETED_STAMINA),
             (self.deflected, HIT_DEFLECTED),
             (self.no_reaction, HIT_NO_REACTION),
+            (self.no_push, HIT_NO_PUSH),
             (self.critical, HIT_CRITICAL),
             (self.ranged, HIT_RANGED),
         ]
@@ -325,6 +393,19 @@ pub struct Gauge {
     pub now: f32,
     /// The most it can be.
     pub most: f32,
+}
+
+/// Where a player stands for the interaction it starts, in the world.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InteractionPlace {
+    /// The way it faces, a unit vector.
+    pub way: [f32; 3],
+    /// Where it stands, metres.
+    pub stand: [f32; 3],
+    /// Where the thing is, metres.
+    pub thing: [f32; 3],
+    /// The thing keeps the player at a distance.
+    pub keeps_off: bool,
 }
 
 /// The windows a player's client has open.
@@ -358,6 +439,8 @@ pub struct PlayerState {
     pub grit_active: bool,
     /// The heart rune charge.
     pub charge: Gauge,
+    /// The heart rune's charge changes over time ([`StepAction::ChargeOverTime`]).
+    pub charge_over_time: bool,
     /// It rides a mount.
     pub riding: bool,
     /// The mount it rides or summons.
@@ -384,6 +467,14 @@ pub struct PlayerState {
     pub reactions_in_a_row: u8,
     /// Its item is valid for the thing it gathers.
     pub gathering_item_valid: bool,
+    /// It moves to a target ([`StepAction::Homing`]).
+    pub homing: bool,
+    /// The combo points of the weapon in its hand, whole ones.
+    pub combo_points: u32,
+    /// The tag of the open crafting station's animation (`Blacksmithing_Craft`), if one is open.
+    pub crafting_tag: Option<&'static str>,
+    /// Where it stands for the interaction it starts, if the thing has a place to stand at.
+    pub interaction: Option<InteractionPlace>,
 }
 
 impl Default for PlayerState {
@@ -397,6 +488,7 @@ impl Default for PlayerState {
             grit: Gauge::default(),
             grit_active: false,
             charge: Gauge::default(),
+            charge_over_time: false,
             riding: false,
             mount: None,
             points: [None; TRAVERSAL_KINDS],
@@ -410,6 +502,10 @@ impl Default for PlayerState {
             windows: PlayerWindows::default(),
             reactions_in_a_row: 0,
             gathering_item_valid: false,
+            homing: false,
+            combo_points: 0,
+            crafting_tag: None,
+            interaction: None,
         }
     }
 }
@@ -550,6 +646,8 @@ pub struct ComponentObjects {
     player: Address,
     /// The `GatheringComponent`.
     gathering: Address,
+    /// The `InteractorComponent`.
+    interactor: Address,
     /// The parts [`facets`] fills.
     facets: FacetObjects,
 }
@@ -578,7 +676,14 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
     (CACHE_MANA, 0, &[MANA_COST]),
     (CACHE_MANA, MANA_INTERFACE, &[MANA_NOW, MANA_MOST]),
     (CACHE_GRIT, 0, &[GRIT_NOW, GRIT_MOST]),
+    (
+        CACHE_CHARGE,
+        0,
+        &[CHARGE_ADD, CHARGE_OVER_TIME, CHARGE_RUNS],
+    ),
     (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
+    (CACHE_HOMING, 0, &[HOMING_RUNS]),
+    (CACHE_POINTS, POINTS_INTERFACE, &[POINTS_ADD, POINTS_NOW]),
     (CACHE_MAGIC, 0, super::spells::METHODS),
     (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
     (
@@ -637,12 +742,13 @@ pub(super) fn make(
         grit: component(CACHE_GRIT)?,
         player: component(CACHE_PLAYER)?,
         gathering: component(CACHE_GATHERING)?,
+        interactor: component(CACHE_INTERACTOR)?,
         facets: facets::make(host, component)?,
     };
     // The script bars the interactions and lets them go on (ctx `0xa78`; the ctx's entry `0x1248`
     // reads it back): free at the start (Inferred).
     write_flag(host, component(CACHE_INTERACTOR)?.at(INTERACTOR_FREE), true)?;
-    set_hit(host, &objects, None)?;
+    set_hit(host, &objects, Some(&PlayerHit::default()))?;
     set_gathering_type(host, &objects, "")?;
     set_state(host, &objects, PlayerState::default())?;
     Ok(objects)
@@ -752,6 +858,20 @@ pub fn set_state(
     ] {
         write_flag(host, at, flag)?;
     }
+    let place = state.interaction.unwrap_or_default();
+    for (at, vector) in [
+        (INTERACTION_WAY, place.way),
+        (INTERACTION_STAND, place.stand),
+        (INTERACTION_THING, place.thing),
+    ] {
+        fill_vector(host, objects.interactor.at(at), vector)?;
+    }
+    for (at, flag) in [
+        (INTERACTION_SET, state.interaction.is_some()),
+        (INTERACTION_KEEPS_OFF, place.keeps_off),
+    ] {
+        write_flag(host, objects.interactor.at(at), flag)?;
+    }
     mounts::set(host, state.mount.as_ref())?;
     facets::set(host, objects.facets)
 }
@@ -786,22 +906,36 @@ pub fn set_hit(
     write_hit(host, objects.reactions.at(REACTION_LIVE_RECORD), hit)
 }
 
-/// Writes `hit` to the hit record `record`: a window of the hit open, or closed with no hit.
+/// Writes `hit` to the hit record `record`, which opens its window; with no hit, closes the
+/// window and keeps the last hit's facts, as the client's end of a frame does (`0x146917860`),
+/// for a reaction reads them while it plays.
 fn write_hit(
     host: &mut PlayerHost,
     record: Address,
     hit: Option<&PlayerHit>,
 ) -> Result<(), MachineError> {
-    let none = PlayerHit::default();
-    let shown = hit.unwrap_or(&none);
-    let volume = shown.hit_volume.as_deref().map_or(0, lowercase_crc32);
     let dword = |value: u32| Value::Bits(u128::from(value));
+    let hits = hit.map_or(0, |hit| u32::from(hit.reactions));
     host.fill(record.at(RECORD_SEEN), DWORD, dword(0))?;
-    host.fill(
-        record.at(RECORD_HITS),
-        DWORD,
-        dword(u32::from(shown.reactions)),
-    )?;
+    host.fill(record.at(RECORD_HITS), DWORD, dword(hits))?;
+    let Some(shown) = hit else {
+        return Ok(());
+    };
+    let volume = shown.hit_volume.as_deref().map_or(0, lowercase_crc32);
+    let (push_m, push_decay) = if shown.no_push {
+        ([0.0; 3], 0.0)
+    } else {
+        (shown.push_m, shown.push_decay)
+    };
+    fill_vector(host, record.at(RECORD_WAY), shown.way)?;
+    fill_vector(host, record.at(RECORD_IMPACT), shown.push_m)?;
+    fill_vector(host, record.at(RECORD_PUSH), push_m)?;
+    for (at, value) in [
+        (RECORD_PUSH_DECAY, push_decay),
+        (RECORD_STUN, shown.stun_frames),
+    ] {
+        host.fill(record.at(at), DWORD, Value::of_float(value))?;
+    }
     host.fill(
         record.at(RECORD_FLAGS),
         BYTE,
@@ -819,6 +953,18 @@ fn write_hit(
         dword(shown.power_level.cast_unsigned()),
     )?;
     write_flag(host, record.at(RECORD_FORCED), shown.forced)
+}
+
+/// Writes `vector` at `at`, with a 0 after it.
+fn fill_vector(
+    host: &mut PlayerHost,
+    at: Address,
+    [x, y, z]: [f32; 3],
+) -> Result<(), MachineError> {
+    for (axis_at, axis) in (0..).step_by(FLOAT_BYTES).zip([x, y, z, 0.0]) {
+        host.fill(at.at(axis_at), DWORD, Value::of_float(axis))?;
+    }
+    Ok(())
 }
 
 /// Writes the byte `flag` at `at`.
@@ -856,6 +1002,26 @@ pub(super) fn answer(
         _ if method == GRIT_MOST.1 => float(state.grit.most),
         _ if method == CHARGE_NOW.1 => float(state.charge.now),
         _ if method == CHARGE_MOST.1 => float(state.charge.most),
+        _ if method == HOMING_RUNS.1 => flag(state.homing),
+        _ if method == CHARGE_ADD.1 => {
+            return Some(
+                arguments.floats[CHARGE_ADDED]
+                    .float()
+                    .map(|added| super::extras::tell(machine, StepAction::AddCharge(added))),
+            );
+        }
+        _ if method == CHARGE_RUNS.1 => flag(state.charge_over_time),
+        _ if method == CHARGE_OVER_TIME.1 => {
+            return Some(
+                arguments.floats[CHARGE_SHARE]
+                    .float()
+                    .map(|share| super::extras::tell(machine, StepAction::ChargeOverTime(share))),
+            );
+        }
+        _ if method == POINTS_NOW.1 => {
+            Returned::integer(Value::Bits(u128::from(state.combo_points)))
+        }
+        _ if method == POINTS_ADD.1 => return Some(add_points(machine, arguments)),
         _ if method == PLAYER_ENCUMBERED.1 => {
             return Some(
                 arguments.floats[ENCUMBERED_SHARE]
@@ -894,6 +1060,18 @@ fn own_state(
         .address()?;
     let slot = ALC_OWN_STATE_ENTRY;
     machine.call(Target::Slot { table, slot }, arguments)
+}
+
+/// Answers [`POINTS_ADD`].
+fn add_points(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let action = StepAction::AddComboPoints {
+        points: arguments.floats[POINTS_ADDED].float()?,
+        restarts: is_set(arguments.integers[POINTS_RESTART])?,
+    };
+    Ok(super::extras::tell(machine, action))
 }
 
 /// Answers [`MANA_COST`].
@@ -1017,6 +1195,7 @@ mod tests {
         assert_eq!(hit(|hit| hit.depleted_stamina = true), HIT_DEPLETED_STAMINA);
         assert_eq!(hit(|hit| hit.deflected = true), HIT_DEFLECTED);
         assert_eq!(hit(|hit| hit.no_reaction = true), HIT_NO_REACTION);
+        assert_eq!(hit(|hit| hit.no_push = true), HIT_NO_PUSH);
         assert_eq!(hit(|hit| hit.critical = true), HIT_CRITICAL);
         assert_eq!(hit(|hit| hit.ranged = true), HIT_RANGED);
         assert_eq!(
@@ -1556,6 +1735,77 @@ pub(super) mod local_data_tests {
             cools(NOT_IN_TABLE, false, false),
             "a cooldown of its key runs"
         );
+    }
+
+    /// The heart rune's charge: the script asks for its changes, and sees that one still runs.
+    #[test]
+    fn the_script_changes_the_heart_rune_s_charge() {
+        const CTX_CHARGE_ADD: i64 = 0x10b8;
+        const CTX_CHARGE_OVER_TIME: i64 = 0x10c0;
+        const CTX_CHARGE_RUNS: i64 = 0x10d0;
+        const PERCENT: Value = Value::Bits(0);
+        let (mut machine, objects) = player();
+        give(&mut machine, &objects, PlayerState::default());
+        assert!(!holds(&mut machine, &objects, CTX_CHARGE_RUNS, &[]));
+        let runs = PlayerState {
+            charge_over_time: true,
+            ..PlayerState::default()
+        };
+        give(&mut machine, &objects, runs);
+        assert!(holds(&mut machine, &objects, CTX_CHARGE_RUNS, &[]));
+        let ctx = objects.ctx;
+        call(
+            &mut machine,
+            ctx,
+            CTX_CHARGE_ADD,
+            &[(2, PERCENT)],
+            &[(1, 5.0)],
+        );
+        call(&mut machine, ctx, CTX_CHARGE_OVER_TIME, &[], &[(2, 50.0)]);
+        let told: Vec<StepAction> = super::super::steps::take_steps(&mut machine.host)
+            .into_iter()
+            .map(|step| step.action)
+            .collect();
+        assert_eq!(
+            told,
+            [StepAction::AddCharge(5.0), StepAction::ChargeOverTime(0.5)]
+        );
+    }
+
+    /// The push of a hit is in the live record, and a hit that does not push has none.
+    #[test]
+    fn the_live_record_has_the_push_of_the_hit() {
+        const ALONG: i64 = 4;
+        let (mut machine, objects) = player();
+        let hit = PlayerHit {
+            reactions: 1,
+            way: [0.0, 1.0, 0.0],
+            push_m: [0.0, 1.5, 0.0],
+            push_decay: 2.0,
+            stun_frames: 30.0,
+            ..PlayerHit::default()
+        };
+        let still = PlayerHit {
+            no_push: true,
+            ..hit.clone()
+        };
+        let mut record = |hit: &PlayerHit| {
+            set_hit(&mut machine.host, &objects.components, Some(hit)).unwrap();
+            let record = objects.components.reactions.at(REACTION_LIVE_RECORD);
+            [
+                RECORD_WAY + ALONG,
+                RECORD_IMPACT + ALONG,
+                RECORD_PUSH + ALONG,
+                RECORD_PUSH_DECAY,
+                RECORD_STUN,
+            ]
+            .map(|at| {
+                let value = machine.read(record.at(at), DWORD).unwrap();
+                value.float().unwrap()
+            })
+        };
+        assert_eq!(record(&hit), [1.0, 1.5, 1.5, 2.0, 30.0]);
+        assert_eq!(record(&still), [1.0, 1.5, 0.0, 0.0, 30.0]);
     }
 
     /// A hit opens the window the client's own hit reads need, for one update, and closes

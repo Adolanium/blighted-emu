@@ -13,7 +13,8 @@ use super::player::{
     PAPERDOLL_ACTIVE, PAPERDOLL_ATTACHED, PAPERDOLL_INTERFACE, PAPERDOLL_SHEATHED_MAP, PlayerHost,
     slot_argument,
 };
-use super::value::{Address, Code, QWORD, Value};
+use super::steps::low_dword;
+use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 use nw_content::player_script::PaperdollSlot;
 
 /// The ctx's entry `0x880` (`FUN_1448a90c0`): (ctx, slot alias, sheathed, tells the server,
@@ -31,6 +32,26 @@ pub(super) const SET_ACTIVE: u64 = 0x1_448a_4bb0;
 /// The paperdoll's entry `0x248` (`FUN_1467741e0`): (paperdoll, slot, attached); whether the slot's
 /// item hangs on the body. The ctx's entry `0xf68` (`FUN_14488c590`) asks it for an alias.
 const ATTACH: u64 = 0x1_4677_41e0;
+
+/// The paperdoll's entries `0x1e8` (`FUN_146926860`) and `0x1f8` (`FUN_1467a4ad0`): (paperdoll,
+/// slot); the slot is the one the player uses an item from, or is it no more. The ctx's entry
+/// `0x8c0` (`0x1448a6be0`) calls them. The rest of both is for the client's screen
+/// (`Hud.LocalPlayer.Equipment.SetConsumeSlot`, `CancelConsumeSlot`).
+pub(super) const CONSUME_SLOT_SET: u64 = 0x1_4692_6860;
+pub(super) const CONSUME_SLOT_CLEARED: u64 = 0x1_467a_4ad0;
+/// Where the paperdoll keeps that slot, and the number of no slot.
+pub(super) const CONSUME_SLOT: i64 = 0x2670;
+pub(super) const NO_CONSUME_SLOT: u128 = 0x33;
+
+/// Where the paperdoll keeps whether a tool is out, and the slots of the weapons it took out of
+/// the hands ([`NO_WEAPON`] for a hand whose weapon was sheathed). The client keeps the slots
+/// and a byte each for "sheathed".
+pub(super) const TOOL_IS_OUT: i64 = PAPERDOLL_INTERFACE + 0x291a;
+const WEAPONS_BEFORE_TOOL: [i64; 2] = [PAPERDOLL_INTERFACE + 0x290c, PAPERDOLL_INTERFACE + 0x2910];
+const NO_WEAPON: u32 = 0x33;
+const LAST_WEAPON_SLOT: u32 = 0x31;
+/// The slot of the tool in the hands.
+const TOOL_SLOT: u32 = 0x9;
 
 /// The ctx's `PaperdollComponent`.
 const CTX_PAPERDOLL: i64 = 0x60;
@@ -60,9 +81,34 @@ pub(super) fn answer(
         Target::Code(Code::Function(SHEATHE)) => sheathe_alias(machine, arguments),
         Target::Code(Code::Function(SET_ACTIVE)) => set_active(machine, arguments),
         Target::Code(Code::Function(ATTACH)) => attach_slot(machine, arguments),
+        Target::Code(Code::Function(CONSUME_SLOT_SET)) => {
+            consume_slot(arguments).and_then(|(at, slot)| machine.write(at, DWORD, slot))
+        }
+        Target::Code(Code::Function(CONSUME_SLOT_CLEARED)) => {
+            clear_consume_slot(machine, arguments)
+        }
         _ => return None,
     };
     Some(done.map(|()| Returned::integer(Value::Bits(0))))
+}
+
+/// Where the paperdoll of a call keeps its [`CONSUME_SLOT`], and the slot the call names.
+fn consume_slot(arguments: &Arguments) -> Result<(Address, Value), MachineError> {
+    let slot = slot_argument(arguments)?;
+    let at = arguments.integers[0].address()?.at(CONSUME_SLOT);
+    Ok((at, Value::Bits(u128::from(slot.cast_unsigned()))))
+}
+
+/// The slot the call names is the consume slot no more, if it was.
+fn clear_consume_slot(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<(), MachineError> {
+    let (at, slot) = consume_slot(arguments)?;
+    if machine.read(at, DWORD)? == slot {
+        machine.write(at, DWORD, Value::Bits(NO_CONSUME_SLOT))?;
+    }
+    Ok(())
 }
 
 /// The slot an entry of the object at `object` (the paperdoll or its interface) gives for
@@ -234,6 +280,66 @@ fn set_active(
     Ok(())
 }
 
+/// The weapons in the hands go in their sheaths, for the tool in [`TOOL_SLOT`] (the paperdoll
+/// interface's entry `0x318`, `FUN_1467e5bd0`). The tool's own move to its slot is the
+/// server's.
+pub(super) fn tool_out(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<(), MachineError> {
+    let paperdoll = paperdoll_of(machine, arguments)?;
+    if is_set(machine.read(paperdoll.at(TOOL_IS_OUT), BYTE)?)? {
+        return Ok(());
+    }
+    let interface = paperdoll.at(PAPERDOLL_INTERFACE);
+    for ((alias, _), kept) in HAND_ALIASES.into_iter().zip(WEAPONS_BEFORE_TOOL) {
+        let slot = slot_of(machine, interface, ACTIVE_SLOT_OF_ALIAS, alias)?;
+        let sheathed =
+            slot > LAST_WEAPON_SLOT || bit(machine, paperdoll.at(PAPERDOLL_SHEATHED_MAP), slot)?;
+        let kept_slot = if sheathed { NO_WEAPON } else { slot };
+        machine.write(
+            paperdoll.at(kept),
+            DWORD,
+            Value::Bits(u128::from(kept_slot)),
+        )?;
+        if !sheathed {
+            sheathe(machine, paperdoll, slot, true, false)?;
+        }
+    }
+    sheathe(machine, paperdoll, TOOL_SLOT, false, false)?;
+    machine.write(paperdoll.at(TOOL_IS_OUT), BYTE, Value::Bits(1))
+}
+
+/// The tool goes away, and the weapons that were in the hands before it come back (the
+/// paperdoll interface's entry `0x320`, `FUN_14694e0e0`). With no tool out nothing changes.
+pub(super) fn tool_away(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<(), MachineError> {
+    let paperdoll = paperdoll_of(machine, arguments)?;
+    if !is_set(machine.read(paperdoll.at(TOOL_IS_OUT), BYTE)?)? {
+        return Ok(());
+    }
+    machine.write(paperdoll.at(TOOL_IS_OUT), BYTE, Value::Bits(0))?;
+    sheathe(machine, paperdoll, TOOL_SLOT, true, false)?;
+    for kept in WEAPONS_BEFORE_TOOL {
+        let slot = low_dword(machine.read(paperdoll.at(kept), DWORD)?)?;
+        if slot != NO_WEAPON {
+            sheathe(machine, paperdoll, slot, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// The paperdoll of the ctx a call names.
+fn paperdoll_of(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Address, MachineError> {
+    let ctx = arguments.integers[0].address()?;
+    machine.read(ctx.at(CTX_PAPERDOLL), QWORD)?.address()
+}
+
 /// Sets whether `slot` is active, when it can be (`0x14692d1b0`).
 fn set_active_bit(
     machine: &mut Machine<'_, PlayerHost>,
@@ -285,6 +391,29 @@ pub(super) mod local_data_tests {
 
     pub(in crate::slayer_script) fn has(map: SlotBits, slot: u32) -> bool {
         map.0[(slot / u8::BITS) as usize] >> (slot % u8::BITS) & 1 == 1
+    }
+
+    /// An instrument sends the weapon to its sheath, and the weapon comes back after it.
+    #[test]
+    fn an_instrument_takes_the_weapon_out_of_the_hand_for_a_time() {
+        const CTX_MUSIC: i64 = 0x16d8;
+        const OUT: u128 = 2;
+        const AWAY: u128 = 4;
+        let (mut machine, objects) = player();
+        set_gear(&mut machine, &objects, &gear(MAIN_HAND_1)).unwrap();
+        change(&mut machine, &objects, CTX_SHEATHE, MAIN_HAND, false);
+        let mut sheathed_after = |step| {
+            let step = (1, Value::Bits(step));
+            call(&mut machine, objects.ctx, CTX_MUSIC, &[step], &[]);
+            has(
+                hand_maps(&mut machine, &objects).unwrap().sheathed,
+                MAIN_HAND_1,
+            )
+        };
+        assert!(!sheathed_after(AWAY));
+        assert!(sheathed_after(OUT));
+        assert!(sheathed_after(OUT));
+        assert!(!sheathed_after(AWAY));
     }
 
     /// The script sheathes the weapon in the hand and draws it again; only the drawn option of

@@ -496,6 +496,30 @@ pub enum StepAction {
         /// The seconds a cost over time is paid for; `None` for the whole cost at once.
         seconds: Option<f32>,
     },
+    /// The heart rune's charge changes by this.
+    AddCharge(f32),
+    /// The heart rune's charge changes over time by this share of its most (Inferred: the client
+    /// keeps the amount, clears a count beside it and starts a timer).
+    ChargeOverTime(f32),
+    /// The combo points of the weapon change by this, and stay between none and the most.
+    AddComboPoints {
+        /// How many.
+        points: f32,
+        /// The time they clear after starts again (Inferred).
+        restarts: bool,
+    },
+    /// The loadout window opens (true) or closes.
+    ShowLoadout(bool),
+    /// The player takes its instrument in the hands.
+    InstrumentOut,
+    /// The player puts its instrument away, and the music ends.
+    InstrumentAway,
+    /// The music's own event (`FUN_143943880`), whose use is Unknown.
+    MusicEvent,
+    /// The player takes the tool for the thing it gathers in its hands.
+    ToolOut,
+    /// The player puts the tool in its hands away.
+    ToolAway,
     /// Stamina comes back (true) or not.
     StaminaRegen(bool),
     /// Stamina comes back after the seconds.
