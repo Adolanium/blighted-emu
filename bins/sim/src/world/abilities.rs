@@ -20,6 +20,7 @@ use nw_common::logging::PLAY_TARGET;
 use nw_content::attribute_bonuses::{AbilityStats, AttributeBonuses};
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
+use nw_content::gameplay_config::CLIENT_SWITCHES_ON;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_attacks::BasicAttack;
@@ -73,17 +74,6 @@ const US_PER_MS: u64 = 1_000;
 /// The end and the start of a cooldown that does not run, in a whole cooldown map (Observed:
 /// every entry of retail's login maps is `(1, 1)`).
 const NO_COOLDOWN_US: u64 = 1;
-
-/// The client settings that `IfStackConfigVar` tests and that are on: each one's client default
-/// is on (the creation site of `NewWorld.exe` build 25810808 passes 1) and the retail remote
-/// configuration of 2026-09-18 does not set it. Weapons need no ammo
-/// (`javelin.enable-ammoless-weapons`). A setting not listed is off.
-pub(super) const CLIENT_SETTINGS_ON: [&str; 4] = [
-    "javelin.enable-ammoless-weapons",
-    "javelin.enable-inventory-while-running",
-    "javelin.enable-running-on-roads",
-    "javelin.musical-performances.enabled",
-];
 
 /// Status effects an ability or an action list puts on a player are of this potency (the
 /// data's own).
@@ -954,7 +944,7 @@ impl CageWorld for HolderWorld<'_> {
     }
 
     fn config_var(&self, variable: &str) -> bool {
-        CLIENT_SETTINGS_ON.contains(&variable)
+        CLIENT_SWITCHES_ON.contains(&variable)
     }
 
     fn required_equipment(&self, classes: &[String]) -> bool {

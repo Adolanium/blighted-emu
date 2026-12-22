@@ -163,6 +163,20 @@ pub enum GameplayConfigError {
     Datatable(#[from] DatatableOverrideError),
 }
 
+/// The switches that are on in the client when no layer sets them. `FUN_14616d7b0` registers each
+/// with its default (the table's entry `0x60`: the name, the default); it gives these 1 and every
+/// other switch the player script asks for 0 (`javelin.jumppad-auto-enabled`,
+/// `javelin.enable-mount-speed-test`).
+pub const CLIENT_SWITCHES_ON: [&str; 7] = [
+    "javelin.enable-ammoless-weapons",
+    "javelin.enable-hold-conditions-for-abilities",
+    "javelin.enable-inventory-while-running",
+    "javelin.enable-running-on-roads",
+    "javelin.enable-santorini",
+    "javelin.musical-performances.enabled",
+    "javelin.player-enable-air-control",
+];
+
 /// The layers merged into one key stack: every leaf by its dotted key.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyStack {
@@ -182,6 +196,13 @@ impl KeyStack {
     /// The value of `key`.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.values.get(key)
+    }
+
+    /// The switch `key` as the client has it: the layers' value, else the client's own default.
+    /// `None` when a layer's value is not true or false.
+    pub fn client_switch(&self, key: &str) -> Option<bool> {
+        self.get(key)
+            .map_or_else(|| Some(CLIENT_SWITCHES_ON.contains(&key)), Value::as_bool)
     }
 
     fn bool(&self, key: &'static str) -> Result<Option<bool>, GameplayConfigError> {

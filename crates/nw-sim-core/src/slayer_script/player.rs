@@ -310,10 +310,10 @@ const OPTION_FIFTH_FLAG_ARGUMENT: u8 = 5;
 ///   second argument (a C string) is set. The client gets the global
 ///   `Javelin::ActionListComponentStackConfigManager` by its type name and asks it for the
 ///   variable (`FUN_1448afe30`). The manager asks the stack config's layers for the name (the
-///   remote config layers: `StackConfig::LayerRemote`, `FUN_14085e300`); a name no layer has
-///   gives the manager's `nonexistent_stack_var`, whose flag is clear. The host answers from the
-///   server's own layers ([`PlayerHost::new`]), the ones the client gets from this server: a name
-///   no layer has is false; a value other than true or false stops the run.
+///   remote config layers: `StackConfig::LayerRemote`, `FUN_14085e300`). The host answers from
+///   the server's own layers ([`PlayerHost::new`]), the ones the client gets from this server,
+///   and gives the client's own default for a name no layer has
+///   ([`KeyStack::client_switch`]); a value other than true or false stops the run.
 const STACK_CONFIG_FLAG: u64 = 0x1_4489_9de0;
 /// The argument of [`STACK_CONFIG_FLAG`] that names the variable.
 const STACK_CONFIG_NAME: usize = 1;
@@ -902,6 +902,17 @@ impl PlayerHost {
         u32::try_from(number).ok()
     }
 
+    /// The client's switch `name` ([`STACK_CONFIG_FLAG`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::StackVariableNotFlag`] when a layer's value is not true or false.
+    pub(super) fn switch(&self, name: &str) -> Result<bool, MachineError> {
+        self.stack_config
+            .client_switch(name)
+            .ok_or_else(|| MachineError::StackVariableNotFlag(name.to_owned()))
+    }
+
     /// Takes the id CRCs of the status effects the script put on since the last take, in order,
     /// for the server's status effects to put on.
     pub fn take_status_effects(&mut self) -> Vec<u32> {
@@ -1122,12 +1133,7 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STACK_CONFIG_FLAG)) => {
                 let name = arguments.integers[STACK_CONFIG_NAME].address()?;
                 let name = String::from_utf8_lossy(&machine.c_string(name)?).into_owned();
-                let set = match machine.host.stack_config.get(&name) {
-                    None => false,
-                    Some(value) => value
-                        .as_bool()
-                        .ok_or(MachineError::StackVariableNotFlag(name))?,
-                };
+                let set = machine.host.switch(&name)?;
                 Ok(Returned::integer(Value::Bits(u128::from(set))))
             }
             Target::Code(Code::Function(WIDE_PREFIXED_READ)) => {
@@ -2963,15 +2969,16 @@ pub(super) mod local_data_tests {
     }
 
     /// The ctx's entry `0x1498` (`FUN_144899de0`) reads a stack config variable from the
-    /// server's layers: true where a layer sets it, false where no layer has it, and a value
-    /// that is not true or false stops the run.
+    /// server's layers, gives the client's default where no layer has it, and a value that is
+    /// not true or false stops the run.
     #[test]
     fn the_script_reads_the_server_s_stack_config() {
         const STACK_CONFIG_FLAG_SLOT: i64 = 0x1498;
         const ROADS: &str = "javelin.enable-running-on-roads";
+        const JUMP_PADS: &str = "javelin.jumppad-auto-enabled";
         const NOT_A_FLAG: &str = "javelin.not-a-flag";
         let layer = serde_json::json!({
-            "javelin": { "enable-running-on-roads": true, "not-a-flag": 3 }
+            "javelin": { "enable-running-on-roads": false, "not-a-flag": 3 }
         });
         let stack = KeyStack::merge([layer.as_object().unwrap()]);
         let (mut machine, objects) = player_machine_with(stack);
@@ -2983,7 +2990,7 @@ pub(super) mod local_data_tests {
                 STACK_CONFIG_FLAG_SLOT,
                 &[roads]
             )),
-            1
+            0
         );
         let not_a_flag = machine.host.text(NOT_A_FLAG).unwrap();
         let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
@@ -3006,16 +3013,12 @@ pub(super) mod local_data_tests {
         );
 
         let (mut machine, objects) = player_machine();
-        let roads = machine.host.text(ROADS).unwrap();
-        assert_eq!(
-            low_byte(ctx_slot(
-                &mut machine,
-                &objects,
-                STACK_CONFIG_FLAG_SLOT,
-                &[roads]
-            )),
-            0
-        );
+        for (name, on) in [(ROADS, 1), (JUMP_PADS, 0)] {
+            let asked = machine.host.text(name).unwrap();
+            let slot = STACK_CONFIG_FLAG_SLOT;
+            let answer = ctx_slot(&mut machine, &objects, slot, &[asked]);
+            assert_eq!(low_byte(answer), on, "{name}");
+        }
     }
 
     /// The script turns its stealth on and off (the ctx's entry `0x1810`): its own questions
