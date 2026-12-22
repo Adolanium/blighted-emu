@@ -25,7 +25,7 @@ use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
 use nw_sim_core::steering::yaw_gap;
-use nw_sim_core::traversal::{Ledge, TraversalFacts};
+use nw_sim_core::traversal::TraversalFacts;
 use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
 use super::Player;
@@ -186,34 +186,24 @@ pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> Roa
     }
 }
 
-/// The places where the body of `tracked` meets the obstacles ahead, in the script's order, each
-/// at the height of the top. A step-up's and a vault's is as far as the detection's sphere
-/// travels to the face (Inferred: the client compares it with the test's `MaxXYRange` and its
-/// heights); a mantle's is the ledge itself (Observed: `FUN_14415f540` hands on where its ledge
-/// cast touches). Each turns the body's front to its face (Observed: the end of
-/// `FUN_14415f540`, `FUN_1441601e0` and `FUN_144160ad0`).
+/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. Each
+/// is the ledge the client's last cast touches, with the turn from the body's front (Observed: the
+/// ends of `FUN_1441601e0`, `FUN_144160ad0` and `FUN_14415f540`).
 fn traversal_points(
     tracked: &TrackedBody,
     obstacles: TraversalFacts,
 ) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
-    let feet = tracked.position();
-    let [way_x, way_y] = tracked.traversal_way();
     let front = tracked.body_yaw().unwrap_or_default();
-    let point = |ledge: Ledge, reach_m: f32| TraversalPoint {
-        place: [
-            way_x.mul_add(reach_m, feet.x),
-            way_y.mul_add(reach_m, feet.y),
-            feet.z + ledge.rise_m,
-        ],
-        length_m: ledge.length_m.unwrap_or_default(),
-        turn_rad: yaw_gap(front, (-ledge.into_face[0]).atan2(ledge.into_face[1])),
-        landing_m: ledge.landing_m,
-    };
-    [
-        obstacles.step_up.map(|ledge| point(ledge, ledge.reach_m())),
-        obstacles.vault.map(|ledge| point(ledge, ledge.reach_m())),
-        obstacles.mantle.map(|ledge| point(ledge, ledge.face_m)),
-    ]
+    [obstacles.step_up, obstacles.vault, obstacles.mantle].map(|ledge| {
+        let ledge = ledge?;
+        let [into_x, into_y] = ledge.into_face;
+        Some(TraversalPoint {
+            place: [ledge.place.x, ledge.place.y, ledge.place.z],
+            length_m: ledge.length_m.unwrap_or_default(),
+            turn_rad: yaw_gap(front, (-into_x).atan2(into_y)),
+            landing_m: ledge.landing_m,
+        })
+    })
 }
 
 /// The vitals, gauges and windows of `player` at `now_ms`.
@@ -412,6 +402,7 @@ mod tests {
     use nw_content::combat::CombatSource;
     use nw_content::generated::Tables;
     use nw_content::table::Table;
+    use nw_sim_core::traversal::Ledge;
 
     use super::*;
 
@@ -512,44 +503,35 @@ mod tests {
         assert!(gathers(&gear).is_empty());
     }
 
-    /// Each obstacle ahead is a place on the body's way, short of its face by the detection's
-    /// sphere and at the height of its top.
+    /// Each obstacle ahead is the place its cast touches, with the turn to it from the body's
+    /// front.
     #[test]
-    fn an_obstacle_ahead_is_a_place_on_the_body_s_way() {
-        const RISE_M: f32 = 1.0;
+    fn an_obstacle_ahead_is_a_place_with_the_turn_to_it() {
         const LENGTH_M: f32 = 0.5;
-        const LANDING_M: f32 = 0.2;
+        const LANDING_M: f32 = 0.1;
         const TURN_RAD: f32 = 0.3;
         const TOLERANCE_RAD: f32 = 1e-5;
-        let ledge = Ledge {
-            face_m: 0.6,
-            rise_m: RISE_M,
-            length_m: Some(LENGTH_M),
-            into_face: [-TURN_RAD.sin(), TURN_RAD.cos()],
-            landing_m: LANDING_M,
+        let place = Position {
+            x: 10.1,
+            y: 20.6,
+            z: 31.0,
         };
-        let feet = Position {
-            x: 10.0,
-            y: 20.0,
-            z: 30.0,
-        };
-        let tracked = TrackedBody::new(feet);
-        let [way_x, way_y] = tracked.traversal_way();
         let obstacles = TraversalFacts {
-            vault: Some(ledge),
+            vault: Some(Ledge {
+                place,
+                length_m: Some(LENGTH_M),
+                into_face: [-TURN_RAD.sin(), TURN_RAD.cos()],
+                landing_m: LANDING_M,
+                face_m: 0.6,
+                rise_m: 1.0,
+            }),
             ..TraversalFacts::default()
         };
-        let [step_up, vault, mantle] = traversal_points(&tracked, obstacles);
+        // a body with no input yet faces north
+        let [step_up, vault, mantle] = traversal_points(&TrackedBody::new(place), obstacles);
         assert_eq!((step_up, mantle), (None, None));
         let vault = vault.expect("the vault");
-        assert_eq!(
-            vault.place,
-            [
-                way_x.mul_add(ledge.reach_m(), feet.x),
-                way_y.mul_add(ledge.reach_m(), feet.y),
-                feet.z + RISE_M
-            ]
-        );
+        assert_eq!(vault.place, [place.x, place.y, place.z]);
         assert_eq!((vault.length_m, vault.landing_m), (LENGTH_M, LANDING_M));
         assert!((vault.turn_rad - TURN_RAD).abs() < TOLERANCE_RAD);
     }

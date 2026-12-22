@@ -3,9 +3,8 @@
 //! detection (step-up, vault, mantle), which the player's script and its body read.
 //!
 //! The detection limits are the client's `slices/player.dynamicslice` `m_traversalRaycastParams`
-//! (Observed). The mantle runs the client's casts (`FUN_14415f540`). For the step-up
-//! (`FUN_1441601e0`) and the vault (`FUN_144160ad0`) the floors and walls of the [`Ground`] stand
-//! in for them (Inferred): a face is a wall at half the obstacle's rise, a top is the floor there.
+//! (Observed). Each type runs the client's casts: the step-up `FUN_1441601e0`, the vault
+//! `FUN_144160ad0`, the mantle `FUN_14415f540`.
 
 use crate::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M, WALL_HEIGHT_M};
 use crate::movement::{Ground, Position};
@@ -35,9 +34,8 @@ pub(crate) const STEP_UP_HIGH_CAST_M: f32 = WALL_HEIGHT_M + TRAVERSAL_SPHERE_BUF
 const VAULT_MIN_LENGTH_M: f32 = 0.2;
 /// See [`VAULT_MIN_LENGTH_M`].
 const VAULT_MAX_LENGTH_M: f32 = 1.75;
-/// How far the vault's landing may lie from the feet's height, m
-/// (`m_vaultMaxLandingHeightDiff` 0.2). Inferred: the landing is the floor a capsule radius past
-/// the obstacle's far side, measured against the feet before the vault.
+/// How high the vault's landing may lie over the feet, m (`m_vaultMaxLandingHeightDiff` 0.2). A
+/// landing below them never ends the vault (`FUN_144160ad0`).
 const VAULT_MAX_LANDING_DIFF_M: f32 = 0.2;
 /// How far along its way the controller looks for a mantle, m (`m_mantleDetectionRange` 1.0).
 const MANTLE_DETECTION_RANGE_M: f32 = 1.0;
@@ -50,13 +48,16 @@ const MANTLE_LEDGE_CAST_RADIUS_M: f32 = 0.5;
 const MANTLE_MIN_HEIGHT_M: f32 = 1.2;
 /// See [`MANTLE_MIN_HEIGHT_M`].
 const MANTLE_MAX_HEIGHT_M: f32 = 3.0;
-/// How high over the feet or the top the mantle's casts of a free way run, m: the buffer and the
-/// body's radius (`FUN_14415f540`, params +0x0c and +0x64; `FUN_144166fd0` sets the latter from
-/// the controller's shape).
-const MANTLE_FREE_WAY_M: f32 = TRAVERSAL_SPHERE_BUFFER_M + PLAYER_RADIUS_M;
-/// The least up part of a mantle top's normal (`m_minSlopeAngleDot`, param +0x6c, set by
+/// How high over the feet or the top the casts of a free way run, m: the buffer and the
+/// body's radius (`FUN_14415f540`, `FUN_144160ad0`, params +0x0c and +0x64; `FUN_144166fd0`
+/// sets the latter from the controller's shape).
+const FREE_WAY_M: f32 = TRAVERSAL_SPHERE_BUFFER_M + PLAYER_RADIUS_M;
+/// The most up part of the normal of a step-up's face: the sine of `m_maxStepBaseAngle` 10°
+/// (param +0x70, set by `FUN_14415c980`).
+const STEP_UP_FACE_MAX_UP: f32 = 0.173_648_1;
+/// The least up part of a top's normal (`m_minSlopeAngleDot`, param +0x6c, set by
 /// `FUN_14415c980`).
-const MANTLE_TOP_MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
+const TOP_MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// How near a cast body comes to a solid that it meets, m. Inferred: an own choice.
 const CAST_SKIN_M: f32 = 0.001;
 /// The least approach to a solid, m per m of the cast, that can meet it. Inferred: an own choice.
@@ -101,28 +102,38 @@ const PROBE_STEP_M: f32 = 0.05;
 const EDGE_HALVINGS: u8 = 4;
 
 /// An obstacle the body may climb.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ledge {
-    /// How far the obstacle's face lies from the middle of the body along its way, m.
+    /// Where the cast onto its top touches it.
+    pub place: Position,
+    /// How far that place lies from the middle of the body, m.
     pub face_m: f32,
-    /// How high its top stands over the feet, m.
+    /// How high it stands over the feet, m.
     pub rise_m: f32,
-    /// How far its top runs along the way before it drops (a vault's obstacle), m; `None` for a
+    /// How far the top runs along the way before it drops (a vault's obstacle), m; `None` for a
     /// step-up's or a mantle's.
     pub length_m: Option<f32>,
-    /// The way into the face, a unit vector in the ground plane.
+    /// The way the body faces on the obstacle, a unit vector in the ground plane: into the face,
+    /// or a vault's own way.
     pub into_face: [f32; 2],
     /// How high the landing past a vault's obstacle lies over the feet, m; 0 for one under them
-    /// and for a step-up or a mantle (Observed: `FUN_144160ad0`).
+    /// and for a step-up or a mantle.
     pub landing_m: f32,
 }
 
 impl Ledge {
-    /// How far the detection's sphere travels to the face, m.
-    /// Inferred: the sphere starts at the middle of the body and stops a radius short of the face.
-    #[must_use]
-    pub fn reach_m(self) -> f32 {
-        (self.face_m - TRAVERSAL_SPHERE_RADIUS_M).max(0.0)
+    /// The ledge a cast met at `place`, ahead of the feet at `feet` along `way`; `None` for one
+    /// behind them.
+    fn ahead(feet: Position, way: [f32; 2], place: Position, into_face: [f32; 2]) -> Option<Self> {
+        let [ahead_x, ahead_y] = [place.x - feet.x, place.y - feet.y];
+        (ahead_x * way[0] + ahead_y * way[1] >= 0.0).then(|| Self {
+            place,
+            face_m: ahead_x.hypot(ahead_y),
+            rise_m: place.z - feet.z,
+            length_m: None,
+            into_face,
+            landing_m: 0.0,
+        })
     }
 }
 
@@ -139,57 +150,16 @@ pub struct TraversalFacts {
 
 impl TraversalFacts {
     /// The obstacles of `ground` ahead of a body whose feet stand at `feet` and whose way is
-    /// `way` (a unit vector in the ground plane; a zero way finds none). The face of the first
-    /// two is the first
-    /// place along the way, within the mantle's range, where the floor stands at least the
-    /// step-up's lowest height over the feet and a wall stands at half that rise. Its rise is
-    /// then measured against each type's own limits (Observed params, Inferred tests):
-    /// - a step-up: [`STEP_UP_MIN_HEIGHT_M`] to [`STEP_UP_MAX_HEIGHT_M`] within
-    ///   [`STEP_UP_DETECTION_RANGE_M`], the high cast free, the top holds the body;
-    /// - a vault: the same heights and range, the high cast free, a top [`VAULT_MIN_LENGTH_M`] to
-    ///   [`VAULT_MAX_LENGTH_M`] long, and a landing past it within [`VAULT_MAX_LANDING_DIFF_M`]
-    ///   of the feet's height;
-    /// - a mantle: the client's casts ([`mantle_ahead`]).
+    /// `way` (a unit vector in the ground plane; a zero way finds none).
     #[must_use]
     pub fn ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Self {
-        let mantle = mantle_ahead(ground, feet, way);
-        let Some(Face {
-            edge,
-            rise_m,
-            into_face,
-        }) = face_ahead(ground, feet, way)
-        else {
-            return Self {
-                mantle,
-                ..Self::default()
-            };
-        };
-        let face_m = (edge.x - feet.x).hypot(edge.y - feet.y);
-        let ledge = Ledge {
-            face_m,
-            rise_m,
-            length_m: None,
-            into_face,
-            landing_m: 0.0,
-        };
-        let top_m = feet.z + rise_m;
-        let within = |range_m: f32| ledge.reach_m() <= range_m;
-        let low = (STEP_UP_MIN_HEIGHT_M..=STEP_UP_MAX_HEIGHT_M).contains(&rise_m)
-            && within(STEP_UP_DETECTION_RANGE_M)
-            && high_cast_free(ground, feet, way);
-        let step_up = (low && top_holds_body(ground, edge, way, top_m)).then_some(ledge);
-        let vault = low
-            .then(|| vault_top(ground, feet, edge, way, top_m))
-            .flatten()
-            .map(|top| Ledge {
-                length_m: Some(top.length_m),
-                landing_m: top.landing_m.max(0.0),
-                ..ledge
-            });
+        if way == [0.0, 0.0] {
+            return Self::default();
+        }
         Self {
-            step_up,
-            vault,
-            mantle,
+            step_up: step_up_ahead(ground, feet, way),
+            vault: vault_ahead(ground, feet, way),
+            mantle: mantle_ahead(ground, feet, way),
         }
     }
 
@@ -214,9 +184,8 @@ fn along(from: Position, way: [f32; 2], distance_m: f32) -> Position {
     }
 }
 
-/// The first place on the way from `from` to `to`
-/// where `holds` does, found by halving the way [`EDGE_HALVINGS`] times; `to` when `holds` holds
-/// at none of the halves before it.
+/// The first place on the way from `from` to `to` where `holds` does, found by halving the way
+/// [`EDGE_HALVINGS`] times; `to` when `holds` holds at none of the halves before it.
 pub(crate) fn edge_between(
     from: Position,
     to: Position,
@@ -239,76 +208,155 @@ pub(crate) fn edge_between(
     at(above)
 }
 
-/// The face of an obstacle.
-struct Face {
-    /// Its edge, at the feet's height.
-    edge: Position,
-    /// How high its top stands over the feet, m.
-    rise_m: f32,
-    /// The way into it, a unit vector in the ground plane.
-    into_face: [f32; 2],
+/// The point `height_m` over `at`.
+fn over(at: Position, height_m: f32) -> Position {
+    Position {
+        z: at.z + height_m,
+        ..at
+    }
 }
 
-/// The face of the first obstacle along `way` from `feet` within the mantle's detection range
-/// and the sphere's radius.
-fn face_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Face> {
-    if way == [0.0, 0.0] {
+/// The way into a face with the normal `normal`, a unit vector in the ground plane; `None` for a
+/// level one.
+fn into(normal: [f32; 3]) -> Option<[f32; 2]> {
+    let level = normal[0].hypot(normal[1]);
+    (level > 0.0).then(|| [-normal[0] / level, -normal[1] / level])
+}
+
+/// The first face a step-up's or a vault's sphere meets at the lowest height along `way`.
+fn low_face(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Meeting> {
+    let from = over(feet, STEP_UP_MIN_HEIGHT_M + TRAVERSAL_SPHERE_RADIUS_M);
+    let to = along(from, way, STEP_UP_DETECTION_RANGE_M);
+    Cast::sphere(from, to, TRAVERSAL_SPHERE_RADIUS_M, way).meets(ground)
+}
+
+/// The top over the place `face` that a sphere of the radius `radius_m` meets on its way down
+/// from the body's radius, the buffer and `above_m` over it; `None` for one too steep to stand on.
+fn top_over(
+    ground: &(impl Ground + ?Sized),
+    face: Position,
+    above_m: f32,
+    radius_m: f32,
+    way: [f32; 2],
+) -> Option<Position> {
+    let from = over(face, above_m + FREE_WAY_M);
+    Cast::sphere(from, face, radius_m, way)
+        .meets(ground)
+        .filter(|top| top.normal[2] >= TOP_MIN_UP)
+        .map(|top| top.point)
+}
+
+/// The step-up ahead of a body whose feet stand at `feet` and whose way is `way`. Observed
+/// (`FUN_1441601e0`), in the client's order:
+/// - a sphere along the way at [`STEP_UP_MIN_HEIGHT_M`] meets a face that is nearly upright;
+/// - a sphere at [`STEP_UP_HIGH_CAST_M`] is free;
+/// - a sphere as wide as the body, down over the face, meets the top ahead of the feet;
+/// - the top holds a body that moves along its way (`m_checkStepUpStandingSpace`).
+fn step_up_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Ledge> {
+    let face = low_face(ground, feet, way)?;
+    if face.normal[2].abs() > STEP_UP_FACE_MAX_UP {
         return None;
     }
-    let search_feet_m = feet.z + MANTLE_MAX_HEIGHT_M - FLOOR_SEARCH_ABOVE_M;
-    let rise_at = |at: &Position| {
-        ground
-            .floor_at(at.x, at.y, search_feet_m)
-            .map(|floor| floor - feet.z)
-    };
-    let rises = |at: &Position| rise_at(at).is_some_and(|rise| rise >= STEP_UP_MIN_HEIGHT_M);
-    let reach_m = MANTLE_DETECTION_RANGE_M + TRAVERSAL_SPHERE_RADIUS_M;
-    let samples = (reach_m / PROBE_STEP_M).ceil() as u16;
-    let mut before = feet;
-    for sample in 1..=samples {
-        let at = along(feet, way, (f32::from(sample) * PROBE_STEP_M).min(reach_m));
-        if let Some(rise_m) = rise_at(&at).filter(|rise| *rise >= STEP_UP_MIN_HEIGHT_M) {
-            let face = |position: Position| Position {
-                z: feet.z + rise_m / 2.0,
-                ..position
-            };
-            if let Some([normal_x, normal_y]) = ground.wall(face(feet), face(at)) {
-                return Some(Face {
-                    edge: edge_between(before, at, rises),
-                    rise_m,
-                    into_face: [-normal_x, -normal_y],
-                });
-            }
-        }
-        before = at;
+    let high = over(feet, STEP_UP_HIGH_CAST_M);
+    let high_end = along(high, way, STEP_UP_DETECTION_RANGE_M);
+    if Cast::sphere(high, high_end, TRAVERSAL_SPHERE_RADIUS_M, way)
+        .meets(ground)
+        .is_some()
+    {
+        return None;
     }
-    None
+    let top = top_over(
+        ground,
+        face.point,
+        STEP_UP_MAX_HEIGHT_M,
+        PLAYER_RADIUS_M,
+        way,
+    )?;
+    Ledge::ahead(feet, way, top, into(face.normal)?)
+        .filter(|_| top_holds_body(ground, top, way, top.z))
+}
+
+/// The vault ahead of a body whose feet stand at `feet` and whose way is `way`. Observed
+/// (`FUN_144160ad0`), in the client's order:
+/// - a sphere along the way at [`STEP_UP_MIN_HEIGHT_M`] meets the obstacle, and one at
+///   [`STEP_UP_MAX_HEIGHT_M`] is free;
+/// - a sphere down over the face meets the top ahead of the feet;
+/// - a sphere as wide as the body is free over the top to the longest vault's end;
+/// - the same sphere, back from there at the feet's height, meets the far side within
+///   [`VAULT_MAX_LENGTH_M`] of the top's place;
+/// - a sphere down past the far side meets no landing higher than [`VAULT_MAX_LANDING_DIFF_M`].
+fn vault_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Ledge> {
+    let face = low_face(ground, feet, way)?;
+    let high = over(feet, STEP_UP_MAX_HEIGHT_M + TRAVERSAL_SPHERE_RADIUS_M);
+    let high_end = along(high, way, STEP_UP_DETECTION_RANGE_M);
+    if Cast::sphere(high, high_end, TRAVERSAL_SPHERE_RADIUS_M, way)
+        .meets(ground)
+        .is_some()
+    {
+        return None;
+    }
+    let top = top_over(
+        ground,
+        face.point,
+        STEP_UP_MAX_HEIGHT_M - PLAYER_RADIUS_M + TRAVERSAL_SPHERE_RADIUS_M,
+        TRAVERSAL_SPHERE_RADIUS_M,
+        way,
+    )?;
+    let ledge = Ledge::ahead(feet, way, top, way)?;
+    let past = along(top, way, PLAYER_RADIUS_M + VAULT_MAX_LENGTH_M);
+    let across_from = Position {
+        z: top.z + FREE_WAY_M,
+        ..feet
+    };
+    if Cast::sphere(across_from, over(past, FREE_WAY_M), PLAYER_RADIUS_M, way)
+        .meets(ground)
+        .is_some()
+    {
+        return None;
+    }
+    let back_from = Position {
+        z: feet.z + FREE_WAY_M,
+        ..past
+    };
+    let back_to = along(back_from, way, -VAULT_MAX_LENGTH_M);
+    let far = Cast::sphere(back_from, back_to, PLAYER_RADIUS_M, way)
+        .meets(ground)?
+        .point;
+    let length_m = (far.x - top.x).hypot(far.y - top.y).max(VAULT_MIN_LENGTH_M);
+    if length_m > VAULT_MAX_LENGTH_M {
+        return None;
+    }
+    let landing = Position {
+        z: feet.z,
+        ..along(far, way, 2.0 * PLAYER_RADIUS_M)
+    };
+    let landing_m = Cast::sphere(
+        over(landing, STEP_UP_MAX_HEIGHT_M),
+        over(landing, -FREE_WAY_M),
+        TRAVERSAL_SPHERE_RADIUS_M,
+        way,
+    )
+    .meets(ground)
+    .map_or(0.0, |met| (met.point.z - feet.z).max(0.0));
+    (landing_m <= VAULT_MAX_LANDING_DIFF_M).then_some(Ledge {
+        length_m: Some(length_m),
+        landing_m,
+        ..ledge
+    })
 }
 
 /// The mantle ahead of a body whose feet stand at `feet` and whose way is `way`: the ledge, not
 /// the top a metre ahead. Observed (`FUN_14415f540`), in the client's order:
 /// - a sphere down at the full range, from [`MANTLE_MAX_HEIGHT_M`] and the sphere's buffer and
 ///   radius over the feet until its underside is [`MANTLE_MIN_HEIGHT_M`] over them, finds a top
-///   that is no steeper than [`MANTLE_TOP_MIN_UP`];
+///   that is no steeper than [`TOP_MIN_UP`];
 /// - a sphere up over the feet, the buffer behind them, to a body's height over the top is free;
 /// - a sphere at the top's height from there towards the top meets the ledge ahead of the body;
 /// - the ledge holds a body that moves against its normal (`m_checkMantleStandingSpace`);
 /// - the body itself is free from over the feet to past the ledge.
 fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<Ledge> {
-    if way == [0.0, 0.0] {
-        return None;
-    }
-    let over = |at: Position, height_m: f32| Position {
-        z: at.z + height_m,
-        ..at
-    };
-    let sphere = |from: Position, to: Position, radius_m: f32| Cast {
-        from,
-        to,
-        line_m: 0.0,
-        radius_m,
-        way,
-    };
+    let sphere =
+        |from: Position, to: Position, radius_m: f32| Cast::sphere(from, to, radius_m, way);
     let ahead = along(feet, way, MANTLE_DETECTION_RANGE_M);
     let cast_from_m = MANTLE_MAX_HEIGHT_M + TRAVERSAL_SPHERE_BUFFER_M + TRAVERSAL_SPHERE_RADIUS_M;
     let down = sphere(
@@ -317,7 +365,7 @@ fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) 
         TRAVERSAL_SPHERE_RADIUS_M,
     );
     let top = down.meets(ground)?;
-    if top.normal[2] < MANTLE_TOP_MIN_UP {
+    if top.normal[2] < TOP_MIN_UP {
         return None;
     }
     let behind = along(feet, way, -TRAVERSAL_SPHERE_BUFFER_M);
@@ -326,40 +374,31 @@ fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) 
         ..at
     };
     let up = sphere(
-        over(behind, MANTLE_FREE_WAY_M),
-        over(at_top(behind), MANTLE_FREE_WAY_M + PLAYER_CAPSULE_LINE_M),
+        over(behind, FREE_WAY_M),
+        over(at_top(behind), FREE_WAY_M + PLAYER_CAPSULE_LINE_M),
         MANTLE_ASCENT_CAST_RADIUS_M,
     );
     if up.meets(ground).is_some() {
         return None;
     }
     let ledge = sphere(at_top(behind), top.point, MANTLE_LEDGE_CAST_RADIUS_M).meets(ground)?;
-    let [ahead_x, ahead_y] = [ledge.point.x - feet.x, ledge.point.y - feet.y];
-    let into_face = [-ledge.normal[0], -ledge.normal[1]];
-    let level = into_face[0].hypot(into_face[1]);
-    if ahead_x * way[0] + ahead_y * way[1] < 0.0
-        || level == 0.0
-        || !top_holds_body(ground, ledge.point, into_face, ledge.point.z)
-    {
+    let met = Ledge::ahead(feet, way, ledge.point, into(ledge.normal)?)?;
+    // the client hands on the normal as it is
+    let against_ledge = [-ledge.normal[0], -ledge.normal[1]];
+    if !top_holds_body(ground, ledge.point, against_ledge, ledge.point.z) {
         return None;
     }
     let body = Cast {
-        from: over(at_top(feet), MANTLE_FREE_WAY_M + PLAYER_RADIUS_M),
+        from: over(at_top(feet), FREE_WAY_M + PLAYER_RADIUS_M),
         to: over(
             along(ledge.point, way, 2.0 * PLATFORM_RADIUS_M),
-            MANTLE_FREE_WAY_M + PLAYER_RADIUS_M,
+            FREE_WAY_M + PLAYER_RADIUS_M,
         ),
         line_m: PLAYER_CAPSULE_LINE_M,
         radius_m: PLAYER_RADIUS_M,
         way,
     };
-    body.meets(ground).is_none().then(|| Ledge {
-        face_m: ahead_x.hypot(ahead_y),
-        rise_m: ledge.point.z - feet.z,
-        length_m: None,
-        into_face: into_face.map(|axis| axis / level),
-        landing_m: 0.0,
-    })
+    body.meets(ground).is_none().then_some(met)
 }
 
 /// An upright capsule, or a sphere, that moves in a straight line: the client's shape casts.
@@ -387,6 +426,18 @@ struct Meeting {
 }
 
 impl Cast {
+    /// A sphere of the radius `radius_m` from `from` to `to`, cast by a body that moves along
+    /// `way`.
+    const fn sphere(from: Position, to: Position, radius_m: f32, way: [f32; 2]) -> Self {
+        Self {
+            from,
+            to,
+            line_m: 0.0,
+            radius_m,
+            way,
+        }
+    }
+
     /// The first thing of `ground` it meets: a solid of the level or the ground itself.
     /// Characters are none (Inferred: the mantle ends on level geometry).
     fn meets(&self, ground: &(impl Ground + ?Sized)) -> Option<Meeting> {
@@ -530,8 +581,13 @@ impl Cast {
             .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
-    /// The meeting of its lower sphere around `low` with the ground at `point`.
-    fn touching(&self, low: Position, point: Position) -> Meeting {
+    /// The meeting of its lower sphere around `low` with the ground at `top`: ground that stands
+    /// over the sphere's middle is an upright face there.
+    fn touching(&self, low: Position, top: Position) -> Meeting {
+        let point = Position {
+            z: top.z.min(low.z),
+            ..top
+        };
         Meeting {
             point,
             normal: [
@@ -580,52 +636,6 @@ pub(crate) fn top_holds_body(
             .floor_at(x, y, search_feet_m)
             .is_some_and(|floor| (floor - top_m).abs() <= PLATFORM_HEIGHT_M)
     })
-}
-
-/// The top of a vault's obstacle.
-struct VaultTop {
-    /// How far it runs along the way, m.
-    length_m: f32,
-    /// How high the landing past it lies over the feet, m.
-    landing_m: f32,
-}
-
-/// The vault's top from the edge `edge` along `way`: it ends at the first place within
-/// [`VAULT_MAX_LENGTH_M`] where the floor drops more than [`PLATFORM_HEIGHT_M`] below the top at
-/// `top_m`, when it is at least [`VAULT_MIN_LENGTH_M`] and the landing a capsule radius past it
-/// lies within [`VAULT_MAX_LANDING_DIFF_M`] of the feet at `feet`; `None` otherwise.
-fn vault_top(
-    ground: &(impl Ground + ?Sized),
-    feet: Position,
-    edge: Position,
-    way: [f32; 2],
-    top_m: f32,
-) -> Option<VaultTop> {
-    let search_feet_m = top_m + PLATFORM_HEIGHT_M - FLOOR_SEARCH_ABOVE_M;
-    let floor = |at: &Position| ground.floor_at(at.x, at.y, search_feet_m);
-    let drops = |at: &Position| floor(at).is_none_or(|floor| floor < top_m - PLATFORM_HEIGHT_M);
-    let samples = (VAULT_MAX_LENGTH_M / PROBE_STEP_M).ceil() as u16;
-    let mut before = edge;
-    for sample in 1..=samples {
-        let at = along(
-            edge,
-            way,
-            (f32::from(sample) * PROBE_STEP_M).min(VAULT_MAX_LENGTH_M),
-        );
-        if drops(&at) {
-            let far = edge_between(before, at, drops);
-            let length_m = (far.x - edge.x).hypot(far.y - edge.y);
-            let landing = along(far, way, PLAYER_RADIUS_M);
-            let landing_m = floor(&landing)? - feet.z;
-            return (length_m >= VAULT_MIN_LENGTH_M && landing_m.abs() <= VAULT_MAX_LANDING_DIFF_M)
-                .then_some(VaultTop {
-                    length_m,
-                    landing_m,
-                });
-        }
-        before = at;
-    }
-    None
 }
 
 #[cfg(test)]

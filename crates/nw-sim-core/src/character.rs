@@ -7107,7 +7107,7 @@ mod tests {
     }
 
     /// The distance from the box's face at which the tests' climbs start, m: within the
-    /// step-up's detection range (the sphere's travel, [`crate::traversal::Ledge::reach_m`]).
+    /// step-up's detection range (the sphere's travel).
     const CLIMB_FROM_M: f32 = 0.7;
 
     /// Runs `character` with `keys` up to [`CLIMB_FROM_M`] from the box's face.
