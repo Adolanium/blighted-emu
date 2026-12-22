@@ -84,6 +84,9 @@ const TESTED_TAGS: [(&str, u32); 8] = [
 ];
 /// The marker that keeps a block down.
 const BLOCK_DISABLED_BIT: u32 = 0x35;
+/// The markers that passives ask for: `BlockEarly` and `IsKnockedDown`.
+const BLOCK_EARLY_BIT: u32 = 0x36;
+const KNOCKED_DOWN_BIT: u32 = 0xb7;
 /// The body fragments that dodge: each starts the count of the reactions again.
 const DODGE_FRAGMENTS: [&str; 6] = [
     "Dodge_Roll",
@@ -280,12 +283,14 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
-    /// The hits in a row its abilities count, by the CRC-32 of the ability's id.
-    pub(super) hits_in_a_row: BTreeMap<u32, u8>,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
     immune: BTreeMap<Option<u32>, bool>,
     /// Its grit is on.
     pub(super) grit: bool,
+    /// Its block began a moment ago (the marker `BlockEarly`).
+    pub(super) blocks_early: bool,
+    /// It lies on the ground after a hit (the marker `IsKnockedDown`).
+    pub(super) knocked_down: bool,
     /// An item of its guards it: its block is up.
     pub(super) guards: bool,
     /// What it plays keeps its block down.
@@ -327,6 +332,8 @@ impl PlayerScript {
         self.runner = None;
         self.immune.clear();
         self.grit = false;
+        self.blocks_early = false;
+        self.knocked_down = false;
         self.guards = false;
         self.block_disabled = false;
         self.no_reaction = false;
@@ -365,8 +372,8 @@ impl PlayerScript {
             .fold(Shields::NONE, |sum, shown| sum.and(Shields::one(*shown)))
     }
 
-    /// Takes the immunities, the grit, the guard, the reaction switch and the forgotten hits out
-    /// of `events` and gives back the others, in order.
+    /// Takes the immunities, the grit, the guard and the reaction switch out of `events` and gives
+    /// back the others, in order.
     fn note_states(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
         let mut others = Vec::new();
         for event in events {
@@ -380,9 +387,6 @@ impl PlayerScript {
                 StepAction::Grit(on, _) => self.grit = on,
                 StepAction::NoReaction(on) => self.no_reaction = on,
                 StepAction::Guard(alias) => self.guards = alias.is_some(),
-                StepAction::HitsForgotten(ability) => {
-                    self.hits_in_a_row.remove(&ability);
-                }
                 _ => others.push(event),
             }
         }
@@ -450,7 +454,7 @@ fn hand_change(before: HandMaps, now: HandMaps) -> Option<(u32, bool)> {
 }
 
 /// The pool of the weapon tree of item `item`.
-fn tree_of(content: &PlayerContent, item: &str) -> Option<u32> {
+pub(super) fn tree_of(content: &PlayerContent, item: &str) -> Option<u32> {
     let mastery = content.kill_rewards.weapon_mastery(item)?;
     Some(content.progression.mastery(mastery)?.crc)
 }
@@ -471,8 +475,8 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina, the mount's stamina, the loaded ammo, the worn
-/// stacks, the place of a spell, the rune charge, the combo points and the stealth of `player`
+/// Applies what the script asks of the stamina, the hits counted, the mount's stamina, the loaded
+/// ammo, the worn stacks, the place of a spell, the rune charge, the combo points and the stealth of `player`
 /// at `now_ms` and server time `server_ms`, and gives back the other events, in order. A cost
 /// over time is its table cost a second (`FUN_1446146f0`).
 fn spend_costs(
@@ -496,6 +500,7 @@ fn spend_costs(
                     player.stamina.pay(cost * share);
                 }
             }
+            StepAction::HitsForgotten(ability) => player.plays.forget_hits(ability),
             StepAction::StaminaRegen(runs) => player.stamina.script_regen(runs),
             StepAction::BlockRegenRate(on) => player.stamina.script_block_rate(on),
             StepAction::StaminaDelay(delay_s) => {
@@ -678,7 +683,7 @@ pub(super) fn run_record(
             &player.masteries,
             held,
             &abilities_on,
-            player.script.hits_in_a_row.clone(),
+            player.plays.hits_in_a_row(),
             player.abilities.instances.holds(PYLON_INSTANCE_TYPE),
         ),
         auto_traverse: player.slayer.auto_traverse(),
@@ -739,6 +744,8 @@ pub(super) fn run_record(
     };
     let gather_impact = runner.marker(GATHER_IMPACT_BIT)?;
     let block_disabled = runner.marker(BLOCK_DISABLED_BIT)?;
+    let blocks_early = runner.marker(BLOCK_EARLY_BIT)?;
+    let knocked_down = runner.marker(KNOCKED_DOWN_BIT)?;
     let tags = ScriptTags::read(|bit| runner.tag(bit))?;
     let RunnerStep {
         layers,
@@ -784,6 +791,8 @@ pub(super) fn run_record(
             gear.take_hands(change, now_ms, unix_ns(server_ms))
         });
     player.script.block_disabled = block_disabled;
+    player.script.blocks_early = blocks_early;
+    player.script.knocked_down = knocked_down;
     Ok(RecordRun {
         layers,
         tags,

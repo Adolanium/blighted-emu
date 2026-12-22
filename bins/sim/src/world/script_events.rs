@@ -324,10 +324,11 @@ impl SimWorld {
                         None => tracing::warn!(player = number, "script item use without a slot"),
                     }
                 }
-                StepAction::ActionChanges(_) => {
+                StepAction::ActionChanges(fragment) => {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                         let book = &self.content.passive_abilities;
-                        player.plays.changed(book, &batch.playing, now_ms);
+                        let change = (*fragment, batch.playing.as_slice());
+                        player.plays.changed(book, change, now_ms);
                     }
                 }
                 StepAction::ActionGoesOn(_) => {

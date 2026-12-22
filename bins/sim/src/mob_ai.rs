@@ -3500,7 +3500,7 @@ impl TreeMind {
     /// stamina (`m_useStaminaAsValue`) and a running engine action's `ActivateGrit` branch
     /// holds (the stagger lists' `ActivateGrit`: while it holds `AI_Enable_Stagger`, no
     /// `DisableStagger` marker is on and `r_Stagger` does not play).
-    fn grit_on(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
+    pub fn grit_on(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
         if !ai
             .arch(self.state.archetype)
             .is_some_and(|arch| arch.grit_uses_stamina)

@@ -973,20 +973,22 @@ impl SimWorld {
         let modifier = self.equip_load_damage(entity)
             + mods.dealt_share_for(aim)
             + crit_mods.dealt_share_for(aim);
-        let mut hit = player_hit(&attack, crit, modifier, armor_share);
         let taken_triggers: Vec<Trigger> = std::iter::once(Trigger::HitTaken)
             .chain(crit.then_some(Trigger::CritTaken))
             .collect();
-        let taken = self
-            .passive_hit_mods(
-                target_entity,
-                number,
-                &taken_triggers,
-                Some(row_key),
-                now_ms,
-            )
-            .taken_scale();
-        let scale = pvp_factor * taken * self.player_hit_scale(entity, target, tag);
+        let taken = self.passive_hit_mods(
+            target_entity,
+            number,
+            &taken_triggers,
+            Some(row_key),
+            now_ms,
+        );
+        let attack = PlayerAttack {
+            crit_multiplier: taken.crit_multiplier_taken(attack.crit_multiplier),
+            ..attack
+        };
+        let mut hit = player_hit(&attack, crit, modifier, armor_share);
+        let scale = pvp_factor * taken.taken_scale() * self.player_hit_scale(entity, target, tag);
         // A hit of a few thousand points.
         #[allow(
             clippy::cast_possible_truncation,
@@ -1043,7 +1045,12 @@ impl SimWorld {
         let outcome = self
             .apply_hit_with(target, number, hit.amount, 0, now_ms, Some(&style))
             .ok_or(AttackRefusal::TargetDead)?;
-        self.player_hit_effects_taken(target_entity, number, Some(row_key), hit.amount);
+        self.player_hit_effects_taken(
+            target_entity,
+            number,
+            (Some(row_key), mods.effects.as_deref()),
+            hit.amount,
+        );
         self.shake(
             target_entity,
             number,
@@ -1157,11 +1164,8 @@ impl SimWorld {
         }
         if spawn_index(target).is_none() {
             let row = self
-                .combat
-                .data
-                .attack(damage_id)
-                .ok_or(AttackRefusal::NotWeaponAttack)?
-                .clone();
+                .hit_row(entity, target, damage_id, now_ms)
+                .ok_or(AttackRefusal::NotWeaponAttack)?;
             if paced {
                 self.check_pace(entity, &vitals, now_ms)?;
             }
@@ -1187,11 +1191,8 @@ impl SimWorld {
             return Err(AttackRefusal::Returning);
         }
         let row = self
-            .combat
-            .data
-            .attack(damage_id)
-            .ok_or(AttackRefusal::NotWeaponAttack)?
-            .clone();
+            .hit_row(entity, target, damage_id, now_ms)
+            .ok_or(AttackRefusal::NotWeaponAttack)?;
         if reach_m.is_some_and(|reach_m| view.position.horizontal_distance(position) > reach_m) {
             return Err(self.out_of_reach(entity, now_ms));
         }
@@ -1225,6 +1226,25 @@ impl SimWorld {
             },
         )?;
         Ok(outcome)
+    }
+
+    /// The row of a hit of player `entity` with damage row `damage_id` on `target` at `now_ms`,
+    /// or the row one of its abilities puts in its place (`DamageTableRowOverride`).
+    fn hit_row(
+        &self,
+        entity: Entity,
+        target: u64,
+        damage_id: &str,
+        now_ms: u64,
+    ) -> Option<AttackRow> {
+        let data = &self.combat.data;
+        let row = data.attack(damage_id)?;
+        let key = RowKey::of(&row.table, &row.damage_id);
+        let instead = self
+            .passive_hit_mods(entity, target, &[Trigger::Hit], Some(key), now_ms)
+            .row;
+        let row = instead.and_then(|id| data.attack(&id)).unwrap_or(row);
+        Some(row.clone())
     }
 
     /// The refusal of an attack of player `entity` at `now_ms` on a target out of reach, counted
@@ -1421,7 +1441,15 @@ impl SimWorld {
             (hit.amount, rated),
             now_ms,
         );
-        let threat = row.threat.saturating_add(u64::from(hit.amount));
+        // Threat of a few thousand points.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a scaled threat stays a few thousand points"
+        )]
+        let threat = (row.threat.saturating_add(u64::from(hit.amount)) as f64 * mods.threat_scale())
+            .round() as u64;
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
@@ -1465,7 +1493,12 @@ impl SimWorld {
             }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
-                self.player_hit_effects(target, number, row_key, hit.amount);
+                self.player_hit_effects(
+                    target,
+                    number,
+                    (row_key, mods.effects.as_deref()),
+                    hit.amount,
+                );
             }
             if view.owner.is_none() {
                 let pull_m = row.impact.of_hit(block.is_some(), hit.crit).pull_m();
@@ -2109,11 +2142,21 @@ impl SimWorld {
     }
 
     /// The weapon in the hand of the player `entity` with its gear score, when its row is known.
-    /// How the player `entity` blocks a projectile: with the shield worn with its weapon in the
+    /// How the player `entity` blocks a projectile: whole with an ability that says so
+    /// ([`super::standing`]), with the shield worn with its weapon in the
     /// hand when that has `CanBlockRanged`, else with that weapon (Inferred: a shield's block is
     /// the shield's); `None` when neither blocks one.
     fn ranged_block_of(&self, entity: Entity) -> Option<RangedBlock> {
-        let gear = self.world.get::<Player>(entity)?.gear.as_ref()?;
+        /// "You can now block 100% of the ranged attack damage" (`Passive_Greatsword_Def_7`).
+        const WHOLE_BLOCK: RangedBlock = RangedBlock {
+            health_scale: 0.0,
+            stamina_scale: 1.0,
+        };
+        let player = self.world.get::<Player>(entity)?;
+        if player.standing.blocks_ranged {
+            return Some(WHOLE_BLOCK);
+        }
+        let gear = player.gear.as_ref()?;
         let block = |item: &str| self.combat.data.weapon_of_item(item)?.ranged_block;
         gear.off_hand_weapon()
             .and_then(block)
@@ -2541,6 +2584,8 @@ impl SimWorld {
         // The player's status effects take their share of the hit (`Abs*`).
         let tag = style.map_or(DEFAULT_HIT_TAG, |style| style.tag);
         let amount = self.player_absorbs(entity, tag, amount);
+        let row = style.and_then(|style| style.row);
+        let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
         let goes_down = self.goes_down(entity, attacker);
         let door = &self.content.deaths_door;
@@ -2887,6 +2932,46 @@ impl SimWorld {
         Some((level, player.attribute_values(content)))
     }
 
+    /// The least health damage leaves player `entity` ([`StatusEffects::health_floor`]).
+    pub(super) fn health_floor(&self, entity: Entity) -> u32 {
+        self.world.get::<Player>(entity).map_or(0, |player| {
+            player
+                .status_effects
+                .health_floor(&self.content.status_effects)
+        })
+    }
+
+    /// What a hit of `attacker` (damage row `row`) for `amount` takes from player `entity` at
+    /// `now_ms`: nothing below its health floor. One that would kill it fires its
+    /// `OnFatalDamageTaken` passives, and one of them that names a health
+    /// (`SetHealthOnFatalDamageTaken`) leaves it that health.
+    fn survived_hit(
+        &mut self,
+        (entity, attacker): (Entity, u64),
+        (row, amount): (Option<RowKey>, u32),
+        now_ms: u64,
+    ) -> u32 {
+        let floor = self.health_floor(entity);
+        let Some(vitals) = self.world.get::<Vitals>(entity).copied() else {
+            return amount;
+        };
+        let current = vitals.health.current();
+        let amount = amount.min(current.saturating_sub(floor));
+        if amount < current || current == 0 || vitals.downed() {
+            return amount;
+        }
+        let fatal = [Trigger::FatalDamageTaken];
+        let left = self.fatal_hit_health((entity, attacker), row, now_ms);
+        self.run_passives((entity, attacker), &fatal, (row, amount), now_ms);
+        let Some(left) = left else {
+            return amount;
+        };
+        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+            vitals.health = Health::at(left, vitals.health.max());
+        }
+        0
+    }
+
     /// The share the equip load of player `entity` adds to the damage of its hits
     /// (`EquipLoadDamageMult*`: light 0.15, medium 0, heavy -0.15 in build 25810808).
     fn equip_load_damage(&self, entity: Entity) -> f64 {
@@ -2897,13 +2982,19 @@ impl SimWorld {
     }
 
     /// The multiple of player `entity`'s armor against a hit of `category` from its held effects
-    /// (`PhysicalArmor`, `ElementalArmor`).
+    /// (`PhysicalArmor`, `ElementalArmor`) and its abilities.
     fn player_armor_scale(&self, entity: Entity, category: DamageCategory) -> f64 {
         self.world.get::<Player>(entity).map_or(1.0, |player| {
-            player.status_effects.armor_scale(
-                &self.content.status_effects,
-                category != DamageCategory::Elemental,
-            )
+            let physical = category != DamageCategory::Elemental;
+            let own = if physical {
+                player.standing.physical_armor
+            } else {
+                player.standing.elemental_armor
+            };
+            let held = player
+                .status_effects
+                .armor_scale(&self.content.status_effects, physical);
+            (held + own).max(0.0)
         })
     }
 
@@ -2954,7 +3045,7 @@ impl SimWorld {
     /// 0.6091 of a hit; retail kept 0.6006 (live capture 2026-09-12, 3601 scale), 1.4 % apart.
     /// A player of another sim (a ghost) rates by the items that show on it, at their base gear
     /// score (Inferred: a ghost carries no gear score).
-    fn player_armor(&mut self, number: u64, category: DamageCategory) -> f64 {
+    pub(super) fn player_armor(&mut self, number: u64, category: DamageCategory) -> f64 {
         let entity = self.player_by_number(number);
         let worn: Vec<(&str, u32)> =
             match entity.and_then(|entity| self.world.get::<Player>(entity)?.gear.as_ref()) {
@@ -3194,8 +3285,22 @@ impl SimWorld {
                 block.health_scale,
             ),
         };
+        // The passives of a blocked hit take a share of its block stamina. The row of
+        // `Passive_Greatsword_Def_7` ("reduce the stamina damage from all attacks while blocking")
+        // names `OnBlockedHit`.
+        let block_taken = self
+            .passive_hit_mods(
+                entity,
+                attacker,
+                &[Trigger::BlockedHitTaken, Trigger::BlockedHit],
+                row,
+                now_ms,
+            )
+            .block_taken_scale();
         let mut player = self.world.get_mut::<Player>(entity)?;
         let block_up = !player.script.block_disabled;
+        // A few dozen stamina points.
+        let block_stamina = block_stamina * block_taken as f32;
         let guard = (can_block && vitals.blocking() && block_up && player.stamina.current() > 0.0)
             .then(|| player.stamina.blocked_hit(block_stamina));
         let stamina = player.stamina.current();
@@ -3556,7 +3661,7 @@ impl SimWorld {
             let outcome = self.apply_hit_with(target, mob, amount, 0, now_ms, Some(&style));
             self.shake(entity, mob, (style.blow(), guard), outcome.as_ref(), now_ms);
             if outcome.is_some() {
-                self.player_hit_effects_taken(entity, mob, style.row, amount);
+                self.player_hit_effects_taken(entity, mob, (style.row, None), amount);
                 self.run_passives(
                     (entity, mob),
                     &[Trigger::HitTaken],
@@ -7251,8 +7356,8 @@ mod tests {
                 .world
                 .get_mut::<Player>(target)
                 .expect("player")
-                .facing
-                .yaw = Some(yaw);
+                .tracked
+                .face(yaw);
             match world.hit_paced(
                 &connection(1),
                 PLAYER_2,

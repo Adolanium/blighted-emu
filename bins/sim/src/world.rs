@@ -206,6 +206,7 @@ mod soul_trials;
 mod spell_areas;
 mod staff;
 mod stamina;
+mod standing;
 mod stated_solids;
 mod statics;
 mod status_effects;
@@ -1315,6 +1316,8 @@ struct Player {
     passives: passives::PassiveReady,
     /// Since when it plays the fragments its passive abilities wait for.
     plays: passives::PlayWindows,
+    /// What its abilities that stand by themselves give it ([`standing`]).
+    standing: standing::StandingState,
     /// Its combo points.
     combo: abilities::ComboPoints,
     /// The fall its body is in ([`fall_damage`]).
@@ -1767,6 +1770,8 @@ pub struct SimWorld {
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
     spell_areas: Vec<spell_areas::SpellArea>,
+    /// When the standing abilities were last tested ([`standing`]).
+    standing_ms: u64,
     /// The players in the status effect areas of the level and of the open spell areas.
     effect_area_runs: effect_areas::EffectAreaRuns,
     /// The hits of the mobs' spell areas on players this tick.
@@ -2048,6 +2053,7 @@ impl SimWorld {
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
+            standing_ms: 0,
             effect_area_runs: effect_areas::EffectAreaRuns::default(),
             spell_area_mob_hits: Vec::new(),
             spell_entities: Vec::new(),
@@ -6722,6 +6728,7 @@ impl SimWorld {
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
                     plays: passives::PlayWindows::default(),
+                    standing: standing::StandingState::default(),
                     combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
@@ -7500,6 +7507,7 @@ impl Neighbourhood<'_> {
                 // The attribute points and the mapped abilities (progression note, section 6):
                 // whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
+                let mapped = player.masteries.take_abilities(self.progression, first);
                 let point_members = [
                     player
                         .attributes
@@ -7509,8 +7517,8 @@ impl Neighbourhood<'_> {
                             state: MemberState::Attributes(state),
                         }),
                     player
-                        .masteries
-                        .take_abilities(self.progression, first)
+                        .plays
+                        .with_hit_change(mapped, first)
                         .map(|state| BundleMember {
                             component: ABILITY_COMPONENT,
                             state: MemberState::Abilities(state),

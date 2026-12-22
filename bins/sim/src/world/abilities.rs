@@ -23,8 +23,9 @@ use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_items::ComboRule;
-use nw_content::status_effects::StatusEffectRules;
+use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, ComboPointsChange};
 use nw_messages::time_synch::NS_PER_MS;
@@ -45,7 +46,7 @@ use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
 use super::spell_areas::{AreaHolder, SpellArea};
-use super::status_effects::StatusEffects;
+use super::status_effects::{Application, StatusEffects};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -495,6 +496,9 @@ pub(super) struct AbilityRun {
     newest_record: Option<(u16, u64)>,
     /// The mana.
     pub mana: Mana,
+    /// The shares its passives add to its mana costs, each with the costs it is for (CRC-32 of
+    /// the lowercase id; none: all; [`super::standing`]).
+    mana_shares: Vec<(Vec<u32>, f64)>,
     /// The heart rune charge.
     pub charge: RuneCharge,
     /// The placed ability instances that are in the world ([`AbilityInstances`]).
@@ -513,6 +517,23 @@ impl AbilityRun {
             .iter()
             .map(|cooldown| (cooldown.ability, cooldown.end_ms))
             .collect()
+    }
+
+    /// Its mana costs change by `shares` from now on.
+    pub(super) fn set_mana_shares(&mut self, shares: Vec<(Vec<u32>, f64)>) {
+        self.mana_shares = shares;
+    }
+
+    /// The multiple of mana cost `cost` (CRC-32 of the lowercase id).
+    fn mana_scale(&self, cost: u32) -> f32 {
+        let share: f64 = self
+            .mana_shares
+            .iter()
+            .filter(|(costs, _)| costs.is_empty() || costs.contains(&cost))
+            .map(|(_, share)| share)
+            .sum();
+        // A share of a few tenths.
+        (1.0 + share).max(0.0) as f32
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -566,15 +587,18 @@ impl AbilityRun {
         for event in events {
             match event.action {
                 StepAction::PayMana { cost, .. } => {
-                    if let Some(cost) = tables.mana_costs.get(&cost) {
-                        self.mana.add(-cost);
+                    if let Some(points) = tables.mana_costs.get(&cost) {
+                        self.mana.add(-points * self.mana_scale(cost));
                     }
                 }
                 StepAction::ManaRegen(runs) => self.mana.script_regen(runs),
                 StepAction::Cooldown { ability, endless } => {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
-                StepAction::CooldownReady(ability) => self.ready(ability, record),
+                StepAction::CooldownReady(ready) => {
+                    let at = (record.now_ms, record.server_ms);
+                    self.ready_where(|ability| ability == ready, at);
+                }
                 StepAction::GainCharge(points) => self.charge.gain(points),
                 StepAction::TakeFreeUse(ability) => {
                     *self.free_uses_taken.entry(ability).or_default() += 1;
@@ -634,20 +658,24 @@ impl AbilityRun {
         self.begin_cooldown((ability, key), time_ms, (record.now_ms, record.server_ms));
     }
 
-    /// Ends the running cooldown of `ability` at the times of `record`.
-    fn ready(&mut self, ability: u32, record: &AbilityRecord) {
-        let end_us = record.server_ms.saturating_mul(US_PER_MS);
+    /// Ends the running cooldowns of the abilities `ends` names at `now_ms` and `server_ms`.
+    pub(super) fn ready_where(
+        &mut self,
+        ends: impl Fn(u32) -> bool,
+        (now_ms, server_ms): (u64, u64),
+    ) {
+        let end_us = server_ms.saturating_mul(US_PER_MS);
         let running = self
             .cooldowns
             .iter_mut()
-            .filter(|cooldown| cooldown.ability == ability && cooldown.end_ms > record.now_ms);
+            .filter(|cooldown| ends(cooldown.ability) && cooldown.end_ms > now_ms);
         for cooldown in running {
-            cooldown.end_ms = record.now_ms;
+            cooldown.end_ms = now_ms;
             cooldown.end_us = end_us;
             self.cooldown_changes.push((
                 cooldown.key,
                 AbilityCooldown {
-                    ability,
+                    ability: cooldown.ability,
                     end_us,
                     start_us: cooldown.start_us,
                 },
@@ -903,6 +931,9 @@ impl Caster {
 pub(super) struct EffectFlight {
     target: Entity,
     effects: Vec<String>,
+    /// The damage row of the spell, which the caster's passives read
+    /// ([`Trigger::ProjectilePassed`]).
+    row: Option<String>,
     /// The number of the caster.
     source: u64,
     /// The hit of their spell ([`SimWorld::spell_heal_base`]).
@@ -1166,6 +1197,7 @@ impl SimWorld {
             self.effect_flights.push(EffectFlight {
                 target: Entity::from_bits(met),
                 effects: spell.status_effects.clone(),
+                row: spell.damage_row.clone(),
                 source: caster.number,
                 hit_amount: self.spell_heal_base(caster.entity),
                 splash_m,
@@ -1402,25 +1434,45 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let scaled_amount = hit_amount * self.healer_scaling(source);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            for effect in effects {
-                if keep_held && holds_effect(&player.status_effects, rules, effect) {
-                    continue;
-                }
-                let amount = if rules
-                    .by_id(effect)
-                    .is_some_and(|rule| rule.scales_with_healer)
-                {
-                    scaled_amount
-                } else {
-                    hit_amount
-                };
+        let Some(target) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return;
+        };
+        for effect in effects {
+            let application = Application {
+                hit_amount: self.effect_heal(effect, (source, hit_amount), target),
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                && !(keep_held && holds_effect(&player.status_effects, rules, effect))
+            {
                 player
                     .status_effects
-                    .add_spell_effect(rules, effect, source, amount, server_ms);
+                    .add_named(rules, effect, application, server_ms);
             }
         }
+    }
+
+    /// The hit that `effect` of player `source`, whose spell hits for `hit_amount`, has on player
+    /// `target`: one that scales with its healer (`UseHealScalingValue`) takes it times the
+    /// healer's scaling ([`SimWorld::healer_scaling`]) and what its abilities add for that target.
+    pub(super) fn effect_heal(
+        &mut self,
+        effect: &str,
+        (source, hit_amount): (u64, f64),
+        target: u64,
+    ) -> f64 {
+        let scales = self
+            .content
+            .status_effects
+            .by_id(effect)
+            .is_some_and(|rule| rule.scales_with_healer);
+        if !scales {
+            return hit_amount;
+        }
+        let share = self
+            .player_by_number(source)
+            .map_or(0.0, |healer| self.heal_share(healer, target));
+        hit_amount * self.healer_scaling(source) * (1.0 + share)
     }
 
     /// The multiple of the heals of player `healer` whose effect scales with the healer
@@ -1470,12 +1522,16 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let held = self.mob_effects.entry(mob).or_default();
         for effect in effects {
+            let application = Application {
+                hit_amount,
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            let held = self.mob_effects.entry(mob).or_default();
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
-            held.add_spell_effect(rules, effect, source, hit_amount, server_ms);
+            held.add_named(rules, effect, application, server_ms);
         }
     }
 
@@ -1521,7 +1577,18 @@ impl SimWorld {
             if !takers.contains(&flight.target) {
                 takers.push(flight.target);
             }
+            let caster = self.player_by_number(flight.source);
+            let row = flight
+                .row
+                .as_deref()
+                .and_then(|row| self.combat.data.attack(row))
+                .map(|row| RowKey::of(&row.table, &row.damage_id));
             for taker in takers {
+                let taker_number = self.world.get::<Player>(taker).map(|player| player.number);
+                if let Some((caster, taker)) = caster.zip(taker_number) {
+                    let passed = [Trigger::ProjectilePassed];
+                    self.run_passives((caster, taker), &passed, (row, 0), now_ms);
+                }
                 self.spell_effects_on_player(
                     taker,
                     &flight.effects,
