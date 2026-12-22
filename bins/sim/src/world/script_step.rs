@@ -885,6 +885,8 @@ pub(super) fn run_body(
             let still = ScriptedStep {
                 move_m: [0.0; 2],
                 yaw: player.tracked.body_yaw().unwrap_or(input.character.yaw),
+                lift_m: 0.0,
+                gravity: 1.0,
             };
             return BodyRun {
                 tracked: player
@@ -944,7 +946,10 @@ pub(super) fn run_body(
     let BodyStep {
         step: asked,
         own_mps,
-    } = motion.body_step(run.clip_step, player.script.last.own_mps, frame_s);
+    } = {
+        let [x, y, _] = player.script.last.own_mps;
+        motion.body_step(run.clip_step, [x, y], frame_s)
+    };
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input),
@@ -989,7 +994,11 @@ pub(super) fn run_body(
             (tracked.position.y - from.y) * per_s,
             (tracked.position.z - from.z) * per_s,
         ],
-        own_mps: own_mps.map(|part| part / (1.0 + road_boost)),
+        own_mps: [
+            own_mps[0] / (1.0 + road_boost),
+            own_mps[1] / (1.0 + road_boost),
+            own_mps[2],
+        ],
     };
     let batch = (!events.is_empty()).then_some(ScriptBatch {
         entity,

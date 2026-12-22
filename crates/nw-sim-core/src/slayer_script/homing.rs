@@ -203,7 +203,11 @@ impl HomingRun {
         } else {
             [asked.move_m[0] + move_m[0], asked.move_m[1] + move_m[1]]
         };
-        ScriptedStep { move_m, yaw }
+        ScriptedStep {
+            move_m,
+            yaw,
+            ..asked
+        }
     }
 
     /// Where the body goes: `gap` metres before the target's middle line, its own place when it
@@ -286,6 +290,8 @@ mod tests {
     const REST: ScriptedStep = ScriptedStep {
         move_m: [0.0; 2],
         yaw: 0.0,
+        lift_m: 0.0,
+        gravity: 1.0,
     };
 
     fn step() -> HomingStep {

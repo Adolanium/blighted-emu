@@ -122,10 +122,10 @@ pub struct BodyStep {
     /// Its whole move and its yaw.
     pub step: ScriptedStep,
     /// The velocity in the world of its own motion, m/s: the clip's root, the keys or the brake,
-    /// with nothing that adds to it. It is the one the next record starts from: the frame's
+    /// with nothing that adds to it, gravity too. It is the one the next record starts from: the frame's
     /// start `FUN_142a2fbf0` takes the body's last velocity (`+0x500`) from the last frame's
     /// asked one ([`BODY_ASKED`]).
-    pub own_mps: [f32; 2],
+    pub own_mps: [f32; 3],
 }
 
 impl ScriptMotion {
@@ -136,8 +136,13 @@ impl ScriptMotion {
     /// brakes at [`REST_BRAKE_MPS2`]; the added velocity comes on top.
     #[must_use]
     pub fn body_step(&self, clip: ClipStep, velocity_mps: [f32; 2], frame_s: f32) -> BodyStep {
-        let [added_x, added_y, _] = self.added_mps;
-        let [pushed_x, pushed_y, _] = self.added_m;
+        let [added_x, added_y, added_z] = self.added_mps;
+        let [pushed_x, pushed_y, pushed_z] = self.added_m;
+        let own_lift_m = match (self.clip, self.asked_mps) {
+            (Some(scale), _) => clip.local_m[2] * scale.scale[2],
+            (None, Some([_, _, z])) => z * frame_s,
+            (None, None) => 0.0,
+        };
         let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
             (Some(scale), _) => {
                 let right_m = clip.local_m[0] * scale.scale[0];
@@ -166,8 +171,10 @@ impl ScriptMotion {
                     move_m[1] + added_y * frame_s + pushed_y,
                 ],
                 yaw: wrap_angle(self.yaw_rad + turn_rad),
+                lift_m: own_lift_m + added_z * frame_s + pushed_z,
+                gravity: self.gravity,
             },
-            own_mps: move_m.map(|part| part * per_s),
+            own_mps: [move_m[0], move_m[1], own_lift_m].map(|part| part * per_s),
         }
     }
 }
@@ -438,7 +445,7 @@ mod tests {
         };
         let went = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
         near(went.step, [0.5, 0.0], REST.yaw_rad);
-        assert_eq!(went.own_mps, [0.0; 2], "the next record does not keep it");
+        assert_eq!(went.own_mps, [0.0; 3], "the next record does not keep it");
     }
 
     /// A body for which nothing asks a velocity brakes at 20 m/s².

@@ -783,11 +783,6 @@ impl TrackedBody {
         self.character.is_grounded()
     }
 
-    /// Its velocity up, m/s ([`Character::rise_mps`]).
-    pub const fn rise_mps(&self) -> f32 {
-        self.character.rise_mps()
-    }
-
     /// Whether it is off its floor: lifted in a jump or falling ([`Character::is_lifted`]).
     pub const fn is_lifted(&self) -> bool {
         self.character.is_lifted()

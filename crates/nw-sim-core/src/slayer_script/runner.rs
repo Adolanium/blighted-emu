@@ -279,15 +279,12 @@ mod local_data_tests {
             [body.velocity[0], body.velocity[1]],
             FRAME_S,
         );
-        let lift_m = motion
-            .clip
-            .map_or(0.0, |clip| step.clip_step.local_m[2] * clip.scale[2]);
-        let fall_mps = if motion.gravity > 0.0 && body.place[2] > 0.0 {
-            fall_mps + motion.gravity * FALL_GRAVITY_MPS2 * FRAME_S
+        let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
+            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * FRAME_S
         } else {
             0.0
         };
-        let height = (body.place[2] + lift_m + (motion.added_mps[2] - fall_mps) * FRAME_S).max(0.0);
+        let height = (body.place[2] + along.lift_m - fall_mps * FRAME_S).max(0.0);
         let went = [
             along.move_m[0] / FRAME_S,
             along.move_m[1] / FRAME_S,
@@ -301,7 +298,7 @@ mod local_data_tests {
             ],
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
             ground_distance_m: height,
-            velocity: [own_mps[0], own_mps[1], went[2]],
+            velocity: own_mps,
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
