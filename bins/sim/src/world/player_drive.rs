@@ -902,3 +902,38 @@ fn the_light_and_the_heavy_attack_of_each_weapon_hurt_a_mob() {
         );
     }
 }
+
+/// The flail's Defensive Strike puts its `OtherApplyStatusEffect` on the friend beside the player
+/// (`Ability_Flail_DefensiveStrike_Helper`, row `1H_Flail_Ability_DefensiveStrike_Ally`), and a
+/// player far away gets nothing.
+#[test]
+fn a_friend_hit_puts_its_effect_on_the_friend() {
+    const FLAIL: &str = "Flail";
+    const STRIKE: &str = "Ability_Flail_DefensiveStrike";
+    const FORTIFY: &str = "Status_Flail_DefensiveStrike_Reinforced";
+    const FRIENDS: [(u64, f32, bool); 2] = [(2, 1.0, true), (3, 20.0, false)];
+    let (item, _) = installed()
+        .weapons
+        .iter()
+        .find(|(_, class)| class.contains(FLAIL))
+        .expect("a flail");
+    let mut drive = Drive::new(&[item], false);
+    for (friend, away_m, _) in FRIENDS {
+        join(&mut drive.world, friend, PLAYER_X + away_m);
+    }
+    let strike: Vec<&PointRule> = ability_points(item)
+        .into_iter()
+        .filter(|point| point.id.eq_ignore_ascii_case(STRIKE))
+        .collect();
+    assert_eq!(strike.len(), 1);
+    drive.learns(&strike);
+    drive.tap(ClientKey::Weapon1, REST);
+    drive.tap(ClientKey::Ability1, REST);
+    assert_no_error(&drive.errors);
+    for (friend, _, gets) in FRIENDS {
+        let entity = drive.world.player_by_number(friend).expect("friend");
+        let player = drive.world.world.get::<Player>(entity).expect("friend");
+        let held = player.status_effects.holds(lowercase_crc32(FORTIFY));
+        assert_eq!(held, gets, "friend {friend}: {:?}", drive.started);
+    }
+}

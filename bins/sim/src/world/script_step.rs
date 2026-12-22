@@ -11,7 +11,6 @@ use bevy_ecs::entity::Entity;
 use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
 use nw_sim_core::among::AmongCharacters;
@@ -19,7 +18,9 @@ use nw_sim_core::character::{ROAD_SPRINT_SPEED_MOD, ScriptedStep, yaw_axes};
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
-use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit, SpellPlace};
+use nw_sim_core::slayer_script::components::{
+    ComponentTables, GatheringWork, InteractionPlace, PlayerHit, SpellPlace,
+};
 use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
@@ -42,10 +43,11 @@ use super::crafting::crafting_tag;
 use super::gathering::script_gather;
 use super::gear::{Gear, HandMove, ItemReason};
 use super::ice_pylons::PYLON_INSTANCE_TYPE;
+use super::music::ScriptPerformance;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
-    BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
-    road_under, script_abilities, script_body, script_gear, script_state,
+    BodyClock, LastStep, Surroundings, UseFacts, control_byte, held_status_effects,
+    mapped_abilities, road_under, script_abilities, script_body, script_gear, script_state,
 };
 use super::{Player, SimWorld, duel, unix_ns};
 
@@ -82,6 +84,9 @@ const TESTED_TAGS: [(&str, u32); 8] = [
 ];
 /// The marker that keeps a block down.
 const BLOCK_DISABLED_BIT: u32 = 0x35;
+/// The markers that passives ask for: `BlockEarly` and `IsKnockedDown`.
+const BLOCK_EARLY_BIT: u32 = 0x36;
+const KNOCKED_DOWN_BIT: u32 = 0xb7;
 /// The body fragments that dodge: each starts the count of the reactions again.
 const DODGE_FRAGMENTS: [&str; 6] = [
     "Dodge_Roll",
@@ -151,16 +156,18 @@ pub(super) struct WorldFacts {
     pub(super) encumbrance: f32,
     /// It wears the tool of the object it gathers, or the object needs none.
     pub(super) gathering_item_valid: bool,
-    /// The `GatheringType` of the object it gathers; empty for none.
-    pub(super) gathering_type: String,
+    /// The work of the object it gathers.
+    pub(super) gathering: GatheringWork,
     /// The tag of the animation its gather plays.
     pub(super) gathering_tag: Option<u32>,
+    /// Where it goes for its gather.
+    pub(super) gather_place: Option<InteractionPlace>,
     /// It has a crafting station open.
     pub(super) at_station: bool,
     /// The tag of the animation of the crafting station it has open.
     pub(super) crafting_tag: Option<&'static str>,
-    /// The stage of the performance it plays in; `Unknown` (0) for none.
-    pub(super) performance: PerformanceStage,
+    /// The performance it plays in.
+    pub(super) performance: ScriptPerformance,
     /// It is in the tutorial.
     pub(super) in_tutorial: bool,
 }
@@ -276,12 +283,14 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
-    /// The hits in a row its abilities count, by the CRC-32 of the ability's id.
-    pub(super) hits_in_a_row: BTreeMap<u32, u8>,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
     immune: BTreeMap<Option<u32>, bool>,
     /// Its grit is on.
     pub(super) grit: bool,
+    /// Its block began a moment ago (the marker `BlockEarly`).
+    pub(super) blocks_early: bool,
+    /// It lies on the ground after a hit (the marker `IsKnockedDown`).
+    pub(super) knocked_down: bool,
     /// An item of its guards it: its block is up.
     pub(super) guards: bool,
     /// What it plays keeps its block down.
@@ -298,6 +307,8 @@ pub(super) struct PlayerScript {
     spell_place: Option<SpellPlace>,
     /// The name CRCs of what the things it placed told it since the last record.
     pub(super) messages: Vec<u32>,
+    /// The slot key of the slice its script spawned last ([`super::script_slices`]).
+    pub(super) slice: Option<u64>,
     /// How many hits the client was told of ([`HitReactionState::count`]).
     pub(super) hits_told: u8,
     /// The errors its code stopped with, each written to the log in full once.
@@ -321,6 +332,8 @@ impl PlayerScript {
         self.runner = None;
         self.immune.clear();
         self.grit = false;
+        self.blocks_early = false;
+        self.knocked_down = false;
         self.guards = false;
         self.block_disabled = false;
         self.no_reaction = false;
@@ -359,8 +372,8 @@ impl PlayerScript {
             .fold(Shields::NONE, |sum, shown| sum.and(Shields::one(*shown)))
     }
 
-    /// Takes the immunities, the grit, the guard, the reaction switch and the forgotten hits out
-    /// of `events` and gives back the others, in order.
+    /// Takes the immunities, the grit, the guard and the reaction switch out of `events` and gives
+    /// back the others, in order.
     fn note_states(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
         let mut others = Vec::new();
         for event in events {
@@ -374,9 +387,6 @@ impl PlayerScript {
                 StepAction::Grit(on, _) => self.grit = on,
                 StepAction::NoReaction(on) => self.no_reaction = on,
                 StepAction::Guard(alias) => self.guards = alias.is_some(),
-                StepAction::HitsForgotten(ability) => {
-                    self.hits_in_a_row.remove(&ability);
-                }
                 _ => others.push(event),
             }
         }
@@ -444,7 +454,7 @@ fn hand_change(before: HandMaps, now: HandMaps) -> Option<(u32, bool)> {
 }
 
 /// The pool of the weapon tree of item `item`.
-fn tree_of(content: &PlayerContent, item: &str) -> Option<u32> {
+pub(super) fn tree_of(content: &PlayerContent, item: &str) -> Option<u32> {
     let mastery = content.kill_rewards.weapon_mastery(item)?;
     Some(content.progression.mastery(mastery)?.crc)
 }
@@ -465,14 +475,15 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina, the loaded ammo, the worn stacks and the place of
-/// a spell of `player` at `now_ms`, and gives back the other events, in order. A cost over time is its table cost a second
-/// (`FUN_1446146f0`).
+/// Applies what the script asks of the stamina, the hits counted, the mount's stamina, the loaded
+/// ammo, the worn stacks, the place of a spell, the rune charge, the combo points and the stealth of `player`
+/// at `now_ms` and server time `server_ms`, and gives back the other events, in order. A cost
+/// over time is its table cost a second (`FUN_1446146f0`).
 fn spend_costs(
     player: &mut Player,
     events: Vec<StepEvent>,
     (data, tables): (&CombatData, &ComponentTables),
-    now_ms: u64,
+    (now_ms, server_ms): (u64, u64),
 ) -> Vec<StepEvent> {
     /// The whole cost, paid at once.
     const AT_ONCE: f32 = 1.0;
@@ -489,6 +500,7 @@ fn spend_costs(
                     player.stamina.pay(cost * share);
                 }
             }
+            StepAction::HitsForgotten(ability) => player.plays.forget_hits(ability),
             StepAction::StaminaRegen(runs) => player.stamina.script_regen(runs),
             StepAction::BlockRegenRate(on) => player.stamina.script_block_rate(on),
             StepAction::StaminaDelay(delay_s) => {
@@ -515,6 +527,9 @@ fn spend_costs(
                     }
                 }
             }
+            StepAction::MountStamina { change, delay_s } => {
+                player.mount.script_pay(change, delay_s);
+            }
             StepAction::AimEnds => player.script.spell_place = None,
             // The place is as far as the spell goes ([`super::abilities`]), so the ray of a known
             // spell always has one.
@@ -525,6 +540,18 @@ fn spend_costs(
                     SpellPlace::Failed
                 });
             }
+            StepAction::AddCharge(points) => player.abilities.charge.add(points),
+            StepAction::ChargeOverTime {
+                share_per_s,
+                regained_share,
+            } => {
+                let charge = &mut player.abilities.charge;
+                charge.start_drain(share_per_s, regained_share, now_ms);
+            }
+            StepAction::AddComboPoints { points, restarts } => {
+                player.combo.add(points, restarts, server_ms);
+            }
+            StepAction::Stealth(on) => SimWorld::set_stealth(player, on),
             _ => others.push(event),
         }
     }
@@ -594,10 +621,27 @@ pub(super) fn run_record(
         .iter()
         .map(|cooldown| (cooldown.consumable, cooldown.end_us))
         .collect();
+    let limit_reached = |limit: &str| {
+        let rules = content.loot_limits.as_ref();
+        rules.is_some_and(|rules| player.loot.limit_reached(rules, limit, unix_ns(server_ms)))
+    };
+    let uses = UseFacts {
+        rules: &content.item_rules,
+        in_combat: player.combat.in_combat(),
+        mounted: player.tracked.is_mounted(),
+        limit_reached: &limit_reached,
+    };
     let gear = player
         .gear
         .as_ref()
-        .map(|gear| script_gear(data.player_items(), gear, player.tracked.equip_load()))
+        .map(|gear| {
+            script_gear(
+                data.player_items(),
+                gear,
+                player.tracked.equip_load(),
+                &uses,
+            )
+        })
         .unwrap_or_default();
     let feet = player.tracked.position();
     let body = script_body(
@@ -616,6 +660,7 @@ pub(super) fn run_record(
             encumbrance: facts.world.encumbrance,
             gathering_item_valid: facts.world.gathering_item_valid,
             gathering_tag: facts.world.gathering_tag,
+            gather_place: facts.world.gather_place,
             at_station: facts.world.at_station,
             crafting_tag: facts.world.crafting_tag,
             obstacles: TraversalFacts::ahead(ground.ground, feet, player.tracked.traversal_way()),
@@ -626,6 +671,7 @@ pub(super) fn run_record(
                 now_ms,
             ),
             performance: facts.world.performance,
+            attributes: player.attribute_values(content),
             emote_allowed: emote_allowed(content, player, facts.record),
             in_tutorial: facts.world.in_tutorial,
             road: road_under(ground.ground, feet),
@@ -637,7 +683,7 @@ pub(super) fn run_record(
             &player.masteries,
             held,
             &abilities_on,
-            player.script.hits_in_a_row.clone(),
+            player.plays.hits_in_a_row(),
             player.abilities.instances.holds(PYLON_INSTANCE_TYPE),
         ),
         auto_traverse: player.slayer.auto_traverse(),
@@ -679,7 +725,7 @@ pub(super) fn run_record(
             gear: &gear,
             state,
             spell_place: player.script.spell_place.take(),
-            gathering_type: &facts.world.gathering_type,
+            gathering: facts.world.gathering,
             cooldowns,
             buses,
             status_effects: held_status_effects(&player.status_effects, rules),
@@ -698,6 +744,8 @@ pub(super) fn run_record(
     };
     let gather_impact = runner.marker(GATHER_IMPACT_BIT)?;
     let block_disabled = runner.marker(BLOCK_DISABLED_BIT)?;
+    let blocks_early = runner.marker(BLOCK_EARLY_BIT)?;
+    let knocked_down = runner.marker(KNOCKED_DOWN_BIT)?;
     let tags = ScriptTags::read(|bit| runner.tag(bit))?;
     let RunnerStep {
         layers,
@@ -726,7 +774,7 @@ pub(super) fn run_record(
             server_ms,
         },
     );
-    let events = spend_costs(player, events, (data, tables), now_ms);
+    let events = spend_costs(player, events, (data, tables), facts.at_ms);
     for id in status_effects {
         player
             .status_effects
@@ -743,6 +791,8 @@ pub(super) fn run_record(
             gear.take_hands(change, now_ms, unix_ns(server_ms))
         });
     player.script.block_disabled = block_disabled;
+    player.script.blocks_early = blocks_early;
+    player.script.knocked_down = knocked_down;
     Ok(RecordRun {
         layers,
         tags,
@@ -885,6 +935,8 @@ pub(super) fn run_body(
             let still = ScriptedStep {
                 move_m: [0.0; 2],
                 yaw: player.tracked.body_yaw().unwrap_or(input.character.yaw),
+                lift_m: 0.0,
+                gravity: 1.0,
             };
             return BodyRun {
                 tracked: player
@@ -944,7 +996,10 @@ pub(super) fn run_body(
     let BodyStep {
         step: asked,
         own_mps,
-    } = motion.body_step(run.clip_step, player.script.last.own_mps, frame_s);
+    } = {
+        let [x, y, _] = player.script.last.own_mps;
+        motion.body_step(run.clip_step, [x, y], frame_s)
+    };
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input),
@@ -956,6 +1011,7 @@ pub(super) fn run_body(
                 player.script.homing = Some(HomingRun::new(*step, homing_body, asked.yaw));
             }
             StepAction::HomingEnds => player.script.homing = None,
+            StepAction::HaltArc(degrees) => player.tracked.set_halt_arc(degrees),
             _ => events.push(event),
         }
     }
@@ -989,14 +1045,25 @@ pub(super) fn run_body(
             (tracked.position.y - from.y) * per_s,
             (tracked.position.z - from.z) * per_s,
         ],
-        own_mps: own_mps.map(|part| part / (1.0 + road_boost)),
+        own_mps: [
+            own_mps[0] / (1.0 + road_boost),
+            own_mps[1] / (1.0 + road_boost),
+            own_mps[2],
+        ],
     };
+    let playing = run
+        .layers
+        .iter()
+        .filter_map(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .map(lowercase_crc32)
+        .collect();
     let batch = (!events.is_empty()).then_some(ScriptBatch {
         entity,
         at: tracked.position,
         yaw: step.yaw,
         frame_s,
         layers,
+        playing,
         events,
     });
     BodyRun {
@@ -1044,17 +1111,19 @@ impl SimWorld {
             // A share of some tenths.
             #[allow(clippy::cast_possible_truncation)]
             encumbrance: self.encumbrance_share(entity) as f32,
-            gathering_item_valid: gather
-                .and_then(|gather| gather.tool_slot)
-                .is_none_or(|slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some())),
-            gathering_type: gather
-                .and_then(|gather| gather.kind)
-                .unwrap_or_default()
-                .to_owned(),
+            // off with no gather (`FUN_142c627e0`): the script opens the inventory only then
+            gathering_item_valid: gather.is_some_and(|gather| {
+                let wears = |slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some());
+                gather.tool_slot.is_none_or(wears)
+            }),
+            gathering: gather.map(|gather| gather.work).unwrap_or_default(),
             gathering_tag: gather.and_then(|gather| gather.tag),
+            gather_place: gather.and_then(|gather| gather.place),
             at_station: player.station.is_some(),
             crafting_tag: player.station.as_deref().and_then(crafting_tag),
-            performance: self.performances.stage_of(number),
+            performance: self
+                .performances
+                .script_performance(number, &self.content.music),
             in_tutorial: self.tutorials.contains_key(&number),
         })
     }
@@ -1085,12 +1154,13 @@ mod tests {
                 game_modes: PlayerGameModes::default(),
                 interaction: Interaction::None,
                 encumbrance: rest.encumbrance,
-                gathering_item_valid: true,
-                gathering_type: String::new(),
+                gathering_item_valid: false,
+                gathering: GatheringWork::default(),
                 gathering_tag: None,
+                gather_place: None,
                 at_station: false,
                 crafting_tag: None,
-                performance: PerformanceStage::Unknown,
+                performance: ScriptPerformance::default(),
                 in_tutorial: false,
             }
         );
@@ -1245,11 +1315,81 @@ mod tests {
             pay(NO_ROW, 1.0, None),
         ];
         assert_eq!(
-            spend_costs(&mut player, events, (&data, &tables), 0),
+            spend_costs(&mut player, events, (&data, &tables), (0, 0)),
             [used]
         );
         let left = full - STAMINA * (HALF + FRAME_S);
         assert!((player.stamina.current() - left).abs() < f32::EPSILON);
+    }
+
+    /// The script's stealth goes to the client once each way (retail own, `WEAPON-CODEX`: one
+    /// change on, one off), and the beast form empties the charge at its rate
+    /// (`FUN_141b26120`, `FUN_1467daa30`).
+    #[test]
+    fn the_script_changes_the_stealth_and_the_charge() {
+        const POINTS: f32 = 80.0;
+        const HALF: f32 = 0.5;
+        const SHARE_PER_S: f32 = 0.1;
+        const EMPTY_MS: u64 = 8_000;
+        let event = |action| StepEvent { step: None, action };
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let data = Arc::clone(&world.combat.data);
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        player.extra_members.clear();
+        let costs = (&*data, &ComponentTables::default());
+        let asked = vec![
+            event(StepAction::Stealth(true)),
+            event(StepAction::Stealth(true)),
+            event(StepAction::Stealth(false)),
+            event(StepAction::AddCharge(POINTS)),
+            event(StepAction::ChargeOverTime {
+                share_per_s: SHARE_PER_S,
+                regained_share: 0.0,
+            }),
+        ];
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
+        assert_eq!(
+            player.extra_members,
+            [true, false].map(nw_messages::stealth_member)
+        );
+        let mut at = |now_ms| {
+            player.abilities.charge.step(now_ms);
+            player.abilities.charge.points()
+        };
+        assert!((at(EMPTY_MS / 2) - POINTS * HALF).abs() < f32::EPSILON);
+        assert!(at(EMPTY_MS).abs() < f32::EPSILON);
+    }
+
+    /// The daggers' points stop at their most and clear a time after the last one
+    /// (`MaxNumComboPoints`, `ComboPointsClearDuration`); the most goes out as the weapon comes
+    /// out, and 0 as it goes away (retail own, `WEAPON-CODEX`).
+    #[test]
+    fn combo_points_stay_for_their_time() {
+        use nw_content::player_items::ComboRule;
+
+        const RULE: ComboRule = ComboRule {
+            most: 3,
+            clear_ms: 8_000,
+        };
+        const HITS: u64 = 5;
+        const HIT_MS: u64 = 100;
+        let mut combo = super::super::abilities::ComboPoints::default();
+        let drawn = combo.step(Some(RULE), 0).expect("the most");
+        assert_eq!((drawn.points, drawn.most), (None, Some(RULE.most)));
+        assert_eq!(combo.step(Some(RULE), 0), None);
+        for hit in 1..=HITS {
+            combo.add(1.0, true, hit * HIT_MS);
+        }
+        assert_eq!(combo.whole(), RULE.most);
+        let clears_ms = HITS * HIT_MS + RULE.clear_ms;
+        assert!(combo.step(Some(RULE), clears_ms - 1).is_some());
+        assert_eq!(combo.whole(), RULE.most);
+        let cleared = combo.step(Some(RULE), clears_ms).expect("the clear");
+        assert_eq!((cleared.points, cleared.most), (Some(0.0), None));
+        let away = combo.step(None, clears_ms).expect("the weapon goes away");
+        assert_eq!(away.most, Some(0));
     }
 
     /// The ray of a spell no table has fails, and the end of the aim takes its answer back; an
@@ -1278,11 +1418,11 @@ mod tests {
             }),
         ];
         let costs = (&*data, &ComponentTables::default());
-        assert!(spend_costs(&mut player, asked, costs, 0).is_empty());
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
         assert_eq!(player.script.spell_place, Some(SpellPlace::Failed));
         assert!(!worn(&player));
         let ended = vec![event(StepAction::AimEnds)];
-        assert!(spend_costs(&mut player, ended, costs, 0).is_empty());
+        assert!(spend_costs(&mut player, ended, costs, (0, 0)).is_empty());
         assert_eq!(player.script.spell_place, None);
     }
 
@@ -1408,8 +1548,8 @@ mod local_data_tests {
     /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
     /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the
     /// top, ours found no mantle and jumped (1207), then climbed a record late from the jump.
-    /// The top slopes up from the face: the mantle's top is the floor its cast down finds a
-    /// metre ahead (Observed: `FUN_14415f540`), 125.8 m there.
+    /// The top slopes up from the face to 125.8 m a metre ahead: the mantle ends on the ledge its
+    /// last sphere touches (Observed: `FUN_14415f540`), under that height.
     #[cfg(feature = "local-data")]
     #[test]
     fn the_town_wall_a_player_climbed_live_holds_a_mantle() {
@@ -1422,7 +1562,6 @@ mod local_data_tests {
         };
         const YAW: f32 = 3.124;
         const WALL_TOP_M: f32 = 125.8;
-        const TOP_TOLERANCE_M: f32 = 0.05;
         let (ground, _) = nw_sim_core::test_support::installed_player_ground(
             nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
         );
@@ -1431,9 +1570,58 @@ mod local_data_tests {
             .mantle
             .expect("the wall holds a mantle");
         assert!(
-            (FEET.z + mantle.rise_m - WALL_TOP_M).abs() <= TOP_TOLERANCE_M,
-            "the mantle's top is the wall's: {mantle:?}"
+            FEET.z + mantle.rise_m < WALL_TOP_M,
+            "the mantle ends on the ledge: {mantle:?}"
         );
+    }
+
+    /// The client's body faces the wall as a climb starts. The yaws are the client's own trace
+    /// after the first record of two mantles and a step-up (live 2026-12-22 18:37:11 UTC, record
+    /// 4181; 2026-12-19, record 15101 at 04:18:44 UTC and record 3323 at 04:03:08 UTC).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_climb_faces_the_wall_as_on_the_client() {
+        use nw_formats::mannequin_motion::Traversal;
+        use nw_sim_core::movement::Position;
+        use nw_sim_core::steering::yaw_gap;
+        use nw_sim_core::traversal::TraversalFacts;
+        /// The feet and the yaw before the climb, its kind and the yaw after its first record.
+        const CLIMBS: [([f32; 3], f32, Traversal, f32); 3] = [
+            (
+                [7_369.003, 3_747.562, 112.002],
+                -3.136,
+                Traversal::Mantle,
+                2.914,
+            ),
+            (
+                [9_209.538, 956.46, 65.275],
+                2.977_6,
+                Traversal::Mantle,
+                3.091_2,
+            ),
+            (
+                [7_183.023, 3_110.954, 40.132],
+                2.329_9,
+                Traversal::StepUp,
+                2.724_7,
+            ),
+        ];
+        /// The place is rounded to 1 mm and the angle travels as 16 bits.
+        const TOLERANCE_RAD: f32 = 0.01;
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
+        for ([x, y, z], yaw, kind, faces) in CLIMBS {
+            let ledge = TraversalFacts::ahead(&ground, Position { x, y, z }, yaw_axes(yaw).0)
+                .of(kind)
+                .unwrap_or_else(|| panic!("no {kind:?} at {x}, {y}"));
+            let [into_x, into_y] = ledge.into_face;
+            let wall = (-into_x).atan2(into_y);
+            assert!(
+                yaw_gap(wall, faces).abs() < TOLERANCE_RAD,
+                "{kind:?} at {x}, {y}: {wall} for {faces}"
+            );
+        }
     }
 
     /// Live 2026-12-09 (player record 5419 at 20:38:46 UTC, 7756 at 20:40:04 UTC): the server's

@@ -11,6 +11,7 @@ publish.workspace = true
 clap.workspace = true
 nw-capture.workspace = true
 nw-carrier.workspace = true
+nw-messages.workspace = true
 nw-reflect.workspace = true
 nw-rep-client.workspace = true
 nw-sim-core.workspace = true

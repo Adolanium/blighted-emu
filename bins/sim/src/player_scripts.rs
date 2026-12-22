@@ -11,6 +11,7 @@ use nw_content::player_script::{PlayerScript, PlayerScriptError};
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::slayer_script::runner::RunnerTemplate;
+use nw_sim_core::slayer_script::runner::calls::{self, CallsError};
 
 /// The script cannot be made.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +22,9 @@ pub enum PlayerScriptsError {
     /// The client's code stopped while it built the template.
     #[error("player script template: {0}")]
     Template(MachineError),
+    /// The script makes a call of the server it does not answer, so a player would stand still.
+    #[error(transparent)]
+    Calls(#[from] CallsError),
 }
 
 /// What the template is made of.
@@ -38,11 +42,14 @@ pub struct ScriptSource {
 
 impl ScriptSource {
     /// The template. The script table stays in memory for the life of the process: every
-    /// player's runner reads it.
+    /// player's runner reads it. Its maker listed the calls the script makes of the server; the
+    /// server answers all of them, or there is no template.
     fn template(self) -> Result<RunnerTemplate, PlayerScriptsError> {
         let script = Box::leak(Box::new(PlayerScript::load(&self.layout)?));
-        RunnerTemplate::new(script, self.inputs, self.stack_config, self.tables)
-            .map_err(PlayerScriptsError::Template)
+        let template = RunnerTemplate::new(script, self.inputs, self.stack_config, self.tables)
+            .map_err(PlayerScriptsError::Template)?;
+        calls::check(&template, &script.host_calls)?;
+        Ok(template)
     }
 }
 

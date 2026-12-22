@@ -222,7 +222,7 @@ pub(super) struct AimLine {
 }
 
 /// Half of a height.
-const HALF: f32 = 0.5;
+pub(super) const HALF: f32 = 0.5;
 
 impl AimLine {
     /// The line of a shot from a shooter standing at `from`: to the point under the crosshair

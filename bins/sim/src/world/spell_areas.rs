@@ -53,7 +53,7 @@ const POINT_RADIUS_M: f32 = 1.0;
 /// (Inferred: when retail takes an impact's entity away is Unknown).
 const SPELL_ENTITY_MIN_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
-const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
+pub(super) const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
 /// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
 /// `Blunderbuss_ClawShot_Tether` on the first, a spell of CRC 2430201633 on the second).
 /// Observed (1,267 retail ledgers): each of the 1,419 2909s whose spell entity's card came was
@@ -342,6 +342,11 @@ impl SpellArea {
 }
 
 impl SpellArea {
+    /// How far it goes around its centre.
+    pub(super) fn radius_m(&self) -> f32 {
+        self.spell.radius_m.unwrap_or(POINT_RADIUS_M)
+    }
+
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
     /// areas of its slice ([`super::effect_areas`]); `None` before its start and from its end.
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {

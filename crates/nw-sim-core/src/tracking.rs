@@ -674,6 +674,11 @@ impl TrackedBody {
         self.character.action_facing()
     }
 
+    /// The angle at which a scripted step stops at what it meets ([`Character::set_halt_arc`]).
+    pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
+        self.character.set_halt_arc(degrees);
+    }
+
     /// Whether it faces the camera and strafes ([`Character::set_faces_camera`]).
     pub const fn set_faces_camera(&mut self, faces_camera: bool) {
         self.character.set_faces_camera(faces_camera);
@@ -781,11 +786,6 @@ impl TrackedBody {
     /// damage).
     pub const fn is_grounded(&self) -> bool {
         self.character.is_grounded()
-    }
-
-    /// Its velocity up, m/s ([`Character::rise_mps`]).
-    pub const fn rise_mps(&self) -> f32 {
-        self.character.rise_mps()
     }
 
     /// Whether it is off its floor: lifted in a jump or falling ([`Character::is_lifted`]).

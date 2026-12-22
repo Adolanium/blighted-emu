@@ -420,6 +420,7 @@ impl World {
                 }
                 MemberState::Abilities(AbilityState {
                     persistent: Some(abilities),
+                    ..
                 }) => {
                     self.ability_tables.clone_from(&abilities.tables);
                 }

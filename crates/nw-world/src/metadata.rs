@@ -251,6 +251,7 @@ fn read_gatherable(fields: &Fields<'_>) -> Result<GatherablePoint, MetadataError
         position: fields.position()?,
         is_encounter: fields.value(FIELD_IS_ENCOUNTER, Element::as_bool)?,
         territory_ids: fields.territory_ids()?,
+        radius_m: None,
     })
 }
 

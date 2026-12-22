@@ -98,24 +98,6 @@ const SCOPE_INFO_CHILD: usize = 33;
 const FACING_GAP_CHILD: usize = 35;
 /// Axes of a position.
 const AXES: usize = 3;
-/// One quat byte: `byte × QUAT_STEP - QUAT_OFFSET` (`FUN_14087a8d0`: sqrt(2) / 255 and
-/// 1 / sqrt(2)).
-const QUAT_STEP: f32 = std::f32::consts::SQRT_2 / 255.0;
-const QUAT_OFFSET: f32 = std::f32::consts::FRAC_1_SQRT_2;
-/// Parts of a quat (x, y, z, w).
-const QUAT_PARTS: usize = 4;
-/// Quat part indexes.
-const QUAT_X: usize = 0;
-const QUAT_Y: usize = 1;
-const QUAT_Z: usize = 2;
-const QUAT_W: usize = 3;
-/// The bit of a quat tag where the index of the derived (largest) part starts, and its mask.
-const QUAT_DERIVED_SHIFT: u8 = 5;
-const QUAT_DERIVED_MASK: u8 = 0b11;
-/// Set in a quat tag when the derived part is negative.
-const QUAT_NEGATIVE: u8 = 1;
-/// The quat tag flag of part 0 being zero; part `i` is this flag shifted by `i`.
-const QUAT_ZERO_FLAG: u8 = 0b10;
 /// The scope whose entry is the mob's main animation.
 const FULL_BODY_SCOPE: &str = "FullBody";
 
@@ -566,32 +548,6 @@ fn is_boundary(payload: &[u8], at: usize) -> bool {
         && decode_type_id(reader.rest()).is_ok()
 }
 
-/// The yaw of a `rotation` quat in smallest-three form: a tag with the index of the derived part
-/// in bits 5 and 6, its sign in bit 0 and a zero flag per part in bits 1 to 4, then one byte per
-/// other part that is not zero.
-fn quat_yaw(bytes: &[u8]) -> Option<f32> {
-    let (&tag, mut rest) = bytes.split_first()?;
-    let derived = usize::from(tag >> QUAT_DERIVED_SHIFT & QUAT_DERIVED_MASK);
-    let mut parts = [0.0_f32; QUAT_PARTS];
-    for (index, part) in parts.iter_mut().enumerate() {
-        if index == derived || tag & (QUAT_ZERO_FLAG << index) != 0 {
-            continue;
-        }
-        let (&byte, more) = rest.split_first()?;
-        *part = f32::from(byte) * QUAT_STEP - QUAT_OFFSET;
-        rest = more;
-    }
-    let others: f32 = parts.iter().map(|part| part * part).sum();
-    let size = (1.0 - others).max(0.0).sqrt();
-    parts[derived] = if tag & QUAT_NEGATIVE == 0 {
-        size
-    } else {
-        -size
-    };
-    let [x, y, z, w] = [parts[QUAT_X], parts[QUAT_Y], parts[QUAT_Z], parts[QUAT_W]];
-    Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
-}
-
 /// The entries of a `scopeInfoBlob`: its byte count, then entries of a `u16` start, a prefixed
 /// fragment, a prefixed action, a `u16` speed and a `u8` tail.
 fn scope_entries(blob: &[u8]) -> Option<Vec<ScopeEntry>> {
@@ -984,7 +940,7 @@ impl AlcTrack {
                         self.rel = rel;
                     }
                 }
-                ROTATION_CHILD => sample.yaw = quat_yaw(bytes),
+                ROTATION_CHILD => sample.yaw = nw_messages::alc::rotation_yaw(bytes),
                 SCOPE_DATA_CHILD => {
                     self.scope_mask = Reader::new(bytes).prefixed().ok();
                 }
@@ -1131,7 +1087,6 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use nw_capture::test_support::{envelope, record_at, server_datagram_at};
-    use nw_messages::alc::rotation_bytes;
     use nw_messages::raw_id_of_entity;
     use nw_messages::{
         AlcStamp, AssetId, BundleGroup, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
@@ -1196,7 +1151,6 @@ pub(crate) mod tests {
     const POSITION_TOLERANCE: f32 = nw_messages::POS_REL_STEP_M;
     /// The largest yaw error of a quat byte.
     const YAW_TOLERANCE: f32 = 0.01;
-    const TEST_YAWS: [f32; 7] = [0.0, 0.3, -0.3, 1.5, -1.5, 3.0, -3.0];
 
     fn creatures() -> Vec<CreatureRow> {
         let names = |prefix: &str, count: usize| -> Vec<String> {
@@ -1550,16 +1504,6 @@ pub(crate) mod tests {
         assert_eq!(stopped.state_at(SAME_MS), Some(HEALTHY_GATHERABLE));
         assert_eq!(stopped.state_at(STOP_MS), None);
         assert_eq!((next.first_ms, next.end_ms), (AFTER_STOP_MS, None));
-    }
-
-    #[test]
-    fn quat_yaw_reads_every_rotation_the_server_writes() {
-        for yaw in TEST_YAWS {
-            let found = quat_yaw(&rotation_bytes(yaw)).expect("quat");
-            let gap = (found - yaw).sin().abs();
-            assert!(gap < YAW_TOLERANCE, "{yaw}: {found}");
-        }
-        assert_eq!(quat_yaw(&[]), None);
     }
 
     #[test]

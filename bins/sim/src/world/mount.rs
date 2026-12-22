@@ -78,9 +78,10 @@ const RENAME_TAKEN: u32 = 0;
 /// The 3743 status of an interaction the server takes.
 const INTERACTION_ACCEPTED: u8 = 1;
 /// The interaction kinds of the mount screens (the client's `InteractionUIActions`):
-/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`. Retail answered
-/// each with a 3743 accepted that names the object (3 shops in the race captures).
-const MOUNT_SCREEN_KINDS: [u8; 4] = [76, 85, 86, 87];
+/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`, and the camp's
+/// `OpenCampSkins`. Retail answered each with a 3743 accepted that names the object (3 shops in
+/// the race captures, 2 camps in the camping capture).
+const MOUNT_SCREEN_KINDS: [u8; 5] = [76, 79, 85, 86, 87];
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The share of the max health a fall takes that gets a rider off (cvar
@@ -271,6 +272,15 @@ impl MountDash {
             change.stamina = Some(self.stamina);
         }
         self.dashing != was_dashing
+    }
+
+    /// The script changes the stamina by `points`, and it comes back after `delay_s`; both go
+    /// into `change` (`FUN_1438dff40`: the jump of a fast mount pays 15 points and 1 s).
+    fn script_pay(&mut self, points: f32, delay_s: f32, change: &mut MountState) {
+        self.stamina = (self.stamina + points).clamp(0.0, self.stamina_max);
+        self.regen_delay_s = delay_s;
+        change.stamina = Some(self.stamina);
+        change.regen_delay = Some(self.regen_delay_s);
     }
 
     /// The regen delay after the stamina ran out or a hit took some: the mount's
@@ -676,6 +686,11 @@ impl PlayerMount {
         let riding = self.riding().is_some();
         self.dash
             .tick(dt_s, moving, grounded, riding, &mut self.change)
+    }
+
+    /// The script changes the mount stamina ([`MountDash::script_pay`]).
+    pub(super) fn script_pay(&mut self, points: f32, delay_s: f32) {
+        self.dash.script_pay(points, delay_s, &mut self.change);
     }
 
     /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina

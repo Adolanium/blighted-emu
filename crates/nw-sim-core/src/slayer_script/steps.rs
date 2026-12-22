@@ -498,15 +498,30 @@ pub enum StepAction {
     },
     /// The heart rune's charge changes by this.
     AddCharge(f32),
-    /// The heart rune's charge changes over time by this share of its most (Inferred: the client
-    /// keeps the amount, clears a count beside it and starts a timer).
-    ChargeOverTime(f32),
+    /// The heart rune's charge gains this, as from a hit.
+    GainCharge(f32),
+    /// The heart rune's charge drains to none over some time. The beast form asks for (10 %, 0)
+    /// or, with its upgrade, (5 %, 50 %) (`FUN_141b26120`). Inferred: the first is a share of a
+    /// second, because the client itself reads only the second (`FUN_1467daa30`).
+    ChargeOverTime {
+        /// The share of its most that goes each second.
+        share_per_s: f32,
+        /// The share of its most that may come back while it drains (`FUN_146836050`).
+        regained_share: f32,
+    },
     /// The combo points of the weapon change by this, and stay between none and the most.
     AddComboPoints {
         /// How many.
         points: f32,
         /// The time they clear after starts again (Inferred).
         restarts: bool,
+    },
+    /// The mount's stamina changes by this, and comes back after the delay.
+    MountStamina {
+        /// The change.
+        change: f32,
+        /// The seconds.
+        delay_s: f32,
     },
     /// The loadout window opens (true) or closes.
     ShowLoadout(bool),
@@ -536,16 +551,18 @@ pub enum StepAction {
     Guard(Option<u32>),
     /// The grit is full again.
     GritFull,
-    /// A flag and an angle, degrees, of the character's controller, whose use is Unknown.
-    ControllerArc(bool, f32),
-    /// The player starts or leaves the action of the name CRC: the seconds (`InActionTime`) of
-    /// each ability that names it in its `InAction` start now while a layer plays it, and stop
-    /// when none does.
+    /// From now on the body stops at what it meets at this angle or more, degrees, between its
+    /// way and the outward side; or it slides again.
+    HaltArc(Option<f32>),
+    /// The player starts or leaves the fragment of the name CRC: the seconds (`InSequenceTime`)
+    /// of each ability that names it in its `InSequence` start now while a layer plays it, and
+    /// stop when none does (`FUN_146935600`; `FUN_1467a25c0`: a character with a script has the
+    /// sequence columns, the others `InAction`).
     ActionChanges(u32),
-    /// The action of the name CRC goes on for the record: each ability that names it in its
-    /// `InAction` and whose seconds are over activates, once.
+    /// The fragment of the name CRC goes on for the record: each ability that names it in its
+    /// `InSequence` and whose seconds are over activates, once.
     ActionGoesOn(u32),
-    /// The action of the name CRC is done: each ability that names it in its `AfterAction`
+    /// The fragment of the name CRC is done: each ability that names it in its `AfterSequence`
     /// activates.
     AfterAction(u32),
     /// Grit goes on or off, with the damage row it is for (its id CRC, 0 for none).
@@ -556,8 +573,8 @@ pub enum StepAction {
     ConsumeAmmo(Option<u32>),
     /// The player is immune to hits (true) or not, and what the hit shows, if it shows one.
     Immune(bool, Option<String>),
-    /// Hits on the player are critical (true) or not. (Inferred: the client only keeps the flag
-    /// at `+0xaa8` of the component.)
+    /// A crit window opens (true) or closes. The client only keeps the flag, at `+0xaa8` of the
+    /// component; its use is Unknown.
     CritWindow(bool),
     /// The item in the active paperdoll slot is used.
     UseItem,

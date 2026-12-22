@@ -3,18 +3,22 @@
 //! character has mapped (progression note, section 6).
 //!
 //! Slot 0 holds five children (constructor `FUN_1466eba40`): `persistentAbilityData`,
-//! `hitDataNumHits`, `hitDataAbilityIds`, `actionDataCount` and `actionDataAbilityIds`. Only
-//! child 0 is read and written here; a body with another child is [`MessageError::Unsized`], so
-//! a bundle walk stops there.
+//! `hitDataNumHits`, `hitDataAbilityIds`, `actionDataCount` and `actionDataAbilityIds`.
 //!
 //! Child 0 (writer `FUN_146856460`, reader `FUN_14669f600`): a count, then for each ability
 //! table its id (`u32`, the CRC-32 of the lowercase `AbilityData` table id) and a count (at most
 //! 3, `FUN_14669fb50`) of mapped slots, each an ability id (`u32`, CRC-32 of the lowercase
 //! ability id; 0 for an empty slot) and a slot key (`u32`); then a map (`FUN_143025640`) of
 //! weapon pool id to the pool's `VersionNumber` (`ProgressionPoolData`).
+//!
+//! Children 1 and 2 are parallel lists: the hits counted for an ability (`u8`) and its id
+//! (`u32`), which `FUN_14683a660` copies into the client's own hit counts. Children 3 and 4 are
+//! such lists too, of a count (`u8`) and an ability id (`u32`). Retail sends each whole (1,223
+//! ledgers, ability-use-wire note).
 
 use crate::facet::FacetHeader;
-use crate::slots::{read_slot_0, write_known};
+use crate::list_delta::{ReplicatedList, full_child, write_child};
+use crate::slots::{SLOT_0, children_mask, read_slot_0, write_children};
 use crate::wire::{BodyCodec, MessageError, Reader, Writer};
 
 /// Type index of `MB::AbilityComponentReplicatedState`.
@@ -27,8 +31,9 @@ pub const ABILITY_COMPONENT: u64 = 46;
 /// Children of slot 0.
 const CHILDREN: u8 = 5;
 const PERSISTENT_CHILD: u8 = 0;
-/// The child bit of `persistentAbilityData`.
-const PERSISTENT_BIT: u16 = 1 << PERSISTENT_CHILD;
+const HIT_COUNTS_CHILD: u8 = 1;
+const HIT_ABILITIES_CHILD: u8 = 2;
+const ACTION_COUNTS_CHILD: u8 = 3;
 /// Most mapped slots of one table (`FUN_14669fb50` refuses 4 or more).
 pub const MAX_MAPPED_SLOTS: usize = 3;
 /// The slot key of each mapped slot, which is also the input number of its ability key 1, 2
@@ -128,48 +133,107 @@ impl PersistentAbilities {
     }
 }
 
-/// The ability state; `None` sends no slot.
+/// The ability state; a child that is `None` is not sent, and a state without children sends no
+/// slot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AbilityState {
     /// Child 0.
     pub persistent: Option<PersistentAbilities>,
+    /// Child 1: the hits counted for each ability of [`Self::hit_abilities`].
+    pub hit_counts: Option<ReplicatedList<u8>>,
+    /// Child 2: the abilities that count hits.
+    pub hit_abilities: Option<ReplicatedList<u32>>,
+    /// Child 3: the count of each ability of [`Self::action_abilities`].
+    pub action_counts: Option<ReplicatedList<u8>>,
+    /// Child 4: the abilities of the player's actions.
+    pub action_abilities: Option<ReplicatedList<u32>>,
 }
 
 impl AbilityState {
+    /// The whole hit counts `hits` (ability id, count) at `version`.
+    #[must_use]
+    pub fn with_hits(self, version: u64, hits: &[(u32, u8)]) -> Self {
+        Self {
+            hit_counts: full_child(version, hits, |(_, count)| *count),
+            hit_abilities: full_child(version, hits, |(ability, _)| *ability),
+            ..self
+        }
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::Unsized`] for a child other than 0, and another
-    /// [`MessageError`] when the body ends early or maps too many slots.
+    /// Returns [`MessageError`] when the body ends early or maps too many slots.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut state = Self::default();
         read_slot_0(reader, FIELD, CHILDREN, |reader, child| {
-            if child != PERSISTENT_CHILD {
-                return Err(MessageError::Unsized {
-                    field: FIELD,
-                    byte: child,
-                });
+            match child {
+                PERSISTENT_CHILD => state.persistent = Some(PersistentAbilities::read(reader)?),
+                HIT_COUNTS_CHILD => state.hit_counts = Some(read_counts(reader)?),
+                HIT_ABILITIES_CHILD => state.hit_abilities = Some(read_ids(reader)?),
+                ACTION_COUNTS_CHILD => state.action_counts = Some(read_counts(reader)?),
+                _ => state.action_abilities = Some(read_ids(reader)?),
             }
-            state.persistent = Some(PersistentAbilities::read(reader)?);
             Ok(())
         })?;
         Ok(state)
     }
 
     /// Writes the state for the bundle path.
-    pub fn write(&self, writer: &mut Writer) {
-        let children = if self.persistent.is_some() {
-            PERSISTENT_BIT
-        } else {
-            0
-        };
-        write_known(writer, children, CHILDREN, |writer, _| {
-            if let Some(persistent) = &self.persistent {
-                persistent.write(writer);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] from the list writer.
+    pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+        let children = children_mask(&[
+            self.persistent.is_some(),
+            self.hit_counts.is_some(),
+            self.hit_abilities.is_some(),
+            self.action_counts.is_some(),
+            self.action_abilities.is_some(),
+        ]);
+        if children == 0 {
+            writer.u8(0);
+            return Ok(());
+        }
+        writer.u8(SLOT_0);
+        write_children(writer, children, CHILDREN, |writer, child| match child {
+            PERSISTENT_CHILD => {
+                if let Some(persistent) = &self.persistent {
+                    persistent.write(writer);
+                }
+                Ok(())
             }
-        });
+            HIT_COUNTS_CHILD => write_counts(writer, self.hit_counts.as_ref()),
+            HIT_ABILITIES_CHILD => write_ids(writer, self.hit_abilities.as_ref()),
+            ACTION_COUNTS_CHILD => write_counts(writer, self.action_counts.as_ref()),
+            _ => write_ids(writer, self.action_abilities.as_ref()),
+        })
     }
+}
+
+fn read_counts(reader: &mut Reader<'_>) -> Result<ReplicatedList<u8>, MessageError> {
+    ReplicatedList::read(reader, FIELD, |reader| reader.u8())
+}
+
+fn read_ids(reader: &mut Reader<'_>) -> Result<ReplicatedList<u32>, MessageError> {
+    ReplicatedList::read(reader, FIELD, |reader| reader.u32())
+}
+
+fn write_counts(
+    writer: &mut Writer,
+    counts: Option<&ReplicatedList<u8>>,
+) -> Result<(), MessageError> {
+    write_child(writer, counts, |writer, count| {
+        writer.u8(*count);
+    })
+}
+
+fn write_ids(writer: &mut Writer, ids: Option<&ReplicatedList<u32>>) -> Result<(), MessageError> {
+    write_child(writer, ids, |writer, id| {
+        writer.u32(*id);
+    })
 }
 
 /// 2858: the answer to a weapon tree respec (186), on the call's header (Observed,
@@ -271,9 +335,10 @@ mod tests {
     fn a_mapped_table_is_the_retail_bytes() {
         let state = AbilityState {
             persistent: Some(greatsword()),
+            ..AbilityState::default()
         };
         let mut writer = Writer::new();
-        state.write(&mut writer);
+        state.write(&mut writer).expect("write");
         let bytes = writer.finish();
         let mut expected = vec![SLOT_0, 0x01, 0x01];
         expected.extend_from_slice(&RETAIL_GREATSWORD);
@@ -313,12 +378,34 @@ mod tests {
     }
 
     #[test]
-    fn other_children_stop_the_walk_and_too_many_slots_are_refused() {
-        // Child 1 (`hitDataNumHits`).
-        assert!(matches!(
-            AbilityState::read(&mut Reader::new(&[0x01, 0x02, 0x00])),
-            Err(MessageError::Unsized { .. })
-        ));
+    fn a_hit_count_is_the_retail_bytes() {
+        // An own body of the ability-use-wire ledgers: one ability with 1 hit.
+        const RETAIL: [u8; 17] = [
+            0x01, 0x06, 0x00, 0x01, 0xaf, 0x49, 0x01, 0x01, 0x00, 0x01, 0xaf, 0x49, 0x01, 0x68,
+            0x31, 0x52, 0x5e,
+        ];
+        /// The crc of `Passive_WarHammer_Juggernaut_DmgAfterTakingDmg`, a row that counts hits.
+        const ABILITY: u32 = 0x6831_525e;
+        let mut reader = Reader::new(&RETAIL);
+        let state = AbilityState::read(&mut reader).expect("read");
+        reader.finish().expect("whole");
+        let version = state
+            .hit_counts
+            .as_ref()
+            .and_then(ReplicatedList::full)
+            .and_then(|list| list.version)
+            .expect("a version");
+        assert_eq!(
+            state,
+            AbilityState::default().with_hits(version, &[(ABILITY, 1)])
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), RETAIL);
+    }
+
+    #[test]
+    fn too_many_slots_are_refused_and_an_empty_state_has_no_slot() {
         // One table with 4 slots.
         let four = [0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04];
         assert!(matches!(
@@ -326,7 +413,7 @@ mod tests {
             Err(MessageError::CountTooLarge { .. })
         ));
         let mut writer = Writer::new();
-        AbilityState::default().write(&mut writer);
+        AbilityState::default().write(&mut writer).expect("write");
         assert_eq!(writer.finish(), [0]);
     }
 }

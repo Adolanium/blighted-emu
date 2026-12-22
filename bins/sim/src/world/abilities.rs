@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
@@ -21,10 +22,13 @@ use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
-use nw_content::status_effects::StatusEffectRules;
+use nw_content::player_items::ComboRule;
+use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
+use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, ComboPointsChange};
+use nw_messages::time_synch::NS_PER_MS;
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::slayer_script::components::{
     AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
@@ -42,7 +46,7 @@ use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
 use super::spell_areas::{AreaHolder, SpellArea};
-use super::status_effects::StatusEffects;
+use super::status_effects::{Application, StatusEffects};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -142,6 +146,10 @@ pub(super) struct AbilityRecord {
 /// rune list tests `IfChargeAmount Equal 100`, a full charge).
 pub(super) const MAX_CHARGE: f32 = 100.0;
 
+/// The most charge of one gain: `javelin.heartgem-max-charge-per-gain`, the client's own value
+/// (`FUN_14616d7b0`), which no config layer of ours sets.
+const MOST_CHARGE_PER_GAIN: f32 = 6.0;
+
 /// A player's heart rune charge (`MB::ChargeComponentReplicatedState`, own component 48): the
 /// damage rows' `AttackRuneCharge` and `HitRuneCharge` points fill it (Observed: player attack
 /// rows hold 0.3 to 2 points a hit, mob rows 0.1625 for the player they hit, and retail's own
@@ -151,16 +159,65 @@ pub(super) struct RuneCharge {
     points: f32,
     /// The whole percent the client has; `None` before the first send.
     sent: Option<u8>,
+    /// The drain that runs.
+    drain: Option<ChargeDrain>,
+}
+
+/// A drain of the charge: the beast form's, which starts with the form (`FUN_141b26120`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChargeDrain {
+    /// Points it takes in a second.
+    per_s: f32,
+    /// Points that may still come back while it runs.
+    regains: f32,
+    /// When it last took some.
+    drained_ms: u64,
 }
 
 impl RuneCharge {
+    /// Starts to drain the share `share_per_s` of the most a second from `now_ms` on, and lets
+    /// the share `regained_share` come back until it ends. A drain that runs goes on
+    /// (`FUN_1467daa30`).
+    pub(super) fn start_drain(&mut self, share_per_s: f32, regained_share: f32, now_ms: u64) {
+        self.drain.get_or_insert(ChargeDrain {
+            per_s: share_per_s * MAX_CHARGE,
+            regains: regained_share * MAX_CHARGE,
+            drained_ms: now_ms,
+        });
+    }
+
+    /// Whether a drain runs.
+    pub(super) const fn drains(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    /// Drains up to `now_ms`; the drain ends with the charge (`FUN_1468970f0`).
+    pub(super) fn step(&mut self, now_ms: u64) {
+        let Some(drain) = &mut self.drain else {
+            return;
+        };
+        let gone = Duration::from_millis(now_ms.saturating_sub(drain.drained_ms));
+        drain.drained_ms = now_ms;
+        let lost = drain.per_s * gone.as_secs_f32();
+        self.add(-lost);
+        if self.points <= 0.0 {
+            self.drain = None;
+        }
+    }
+
     /// The charge now, points.
     pub(super) const fn points(&self) -> f32 {
         self.points
     }
 
-    /// Adds `points` (a hit's rune charge), up to the most.
+    /// Adds `points` (a hit's rune charge), up to the most of one gain and of the charge; while
+    /// a drain runs, no more than it lets come back (`FUN_146836050`).
     pub(super) fn gain(&mut self, points: f32) {
+        let mut points = points.min(MOST_CHARGE_PER_GAIN);
+        if let Some(drain) = &mut self.drain {
+            points = points.min(drain.regains).min(MAX_CHARGE - self.points);
+            drain.regains -= points.max(0.0);
+        }
         if points > 0.0 {
             self.add(points);
         }
@@ -195,6 +252,78 @@ pub(super) fn charge_member(percent: u8) -> BundleMember {
             class: CHARGE_TYPE_INDEX,
             body: vec![CHARGE_SLOT, CHARGE_CHILD, percent],
         },
+    }
+}
+
+/// The combo points of a player: the script gives them at the hits of the drawn weapon, and
+/// they clear a time after the last one ([`ComboRule`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ComboPoints {
+    now: ComboState,
+    /// What the client has. The card has none of each.
+    sent: ComboState,
+    /// How long the points of the drawn weapon stay, ms.
+    clear_ms: u64,
+}
+
+/// The points, the most, and the server time they clear.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ComboState {
+    points: f32,
+    most: u32,
+    clears_ms: Option<u64>,
+}
+
+impl ComboPoints {
+    /// The whole points.
+    pub(super) fn whole(&self) -> u32 {
+        // A few points, never below 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = self.now.points as u32;
+        whole
+    }
+
+    /// Adds `points` at server time `server_ms`, between none and the most; `restarts` starts
+    /// the time they stay again (`FUN_143bb9ee0`).
+    pub(super) fn add(&mut self, points: f32, restarts: bool, server_ms: u64) {
+        // A few points.
+        #[allow(clippy::cast_precision_loss)]
+        let most = self.now.most as f32;
+        self.now.points = (self.now.points + points).clamp(0.0, most);
+        if self.now.points == 0.0 {
+            self.now.clears_ms = None;
+        } else if restarts {
+            self.now.clears_ms = Some(server_ms + self.clear_ms);
+        }
+    }
+
+    /// The drawn weapon gives the points of `rule`, and those whose time is over at `server_ms`
+    /// clear. Gives what the client does not have yet. Observed (`WEAPON-CODEX` and a dagger
+    /// capture): the most goes out as the daggers come out, and 0 as they go away.
+    pub(super) fn step(
+        &mut self,
+        rule: Option<ComboRule>,
+        server_ms: u64,
+    ) -> Option<ComboPointsChange> {
+        let rule = rule.unwrap_or(ComboRule {
+            most: 0,
+            clear_ms: 0,
+        });
+        self.clear_ms = rule.clear_ms;
+        if rule.most != self.now.most || self.now.clears_ms.is_some_and(|at| at <= server_ms) {
+            self.now = ComboState {
+                most: rule.most,
+                ..ComboState::default()
+            };
+        }
+        let (now, sent) = (self.now, self.sent);
+        self.sent = now;
+        (now != sent).then(|| ComboPointsChange {
+            points: (now.points != sent.points).then_some(now.points),
+            most: (now.most != sent.most).then_some(now.most),
+            clears_ns: (now.clears_ms != sent.clears_ms)
+                .then(|| now.clears_ms.unwrap_or_default() * NS_PER_MS),
+        })
     }
 }
 
@@ -367,6 +496,9 @@ pub(super) struct AbilityRun {
     newest_record: Option<(u16, u64)>,
     /// The mana.
     pub mana: Mana,
+    /// The shares its passives add to its mana costs, each with the costs it is for (CRC-32 of
+    /// the lowercase id; none: all; [`super::standing`]).
+    mana_shares: Vec<(Vec<u32>, f64)>,
     /// The heart rune charge.
     pub charge: RuneCharge,
     /// The placed ability instances that are in the world ([`AbilityInstances`]).
@@ -385,6 +517,23 @@ impl AbilityRun {
             .iter()
             .map(|cooldown| (cooldown.ability, cooldown.end_ms))
             .collect()
+    }
+
+    /// Its mana costs change by `shares` from now on.
+    pub(super) fn set_mana_shares(&mut self, shares: Vec<(Vec<u32>, f64)>) {
+        self.mana_shares = shares;
+    }
+
+    /// The multiple of mana cost `cost` (CRC-32 of the lowercase id).
+    fn mana_scale(&self, cost: u32) -> f32 {
+        let share: f64 = self
+            .mana_shares
+            .iter()
+            .filter(|(costs, _)| costs.is_empty() || costs.contains(&cost))
+            .map(|(_, share)| share)
+            .sum();
+        // A share of a few tenths.
+        (1.0 + share).max(0.0) as f32
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -438,15 +587,19 @@ impl AbilityRun {
         for event in events {
             match event.action {
                 StepAction::PayMana { cost, .. } => {
-                    if let Some(cost) = tables.mana_costs.get(&cost) {
-                        self.mana.add(-cost);
+                    if let Some(points) = tables.mana_costs.get(&cost) {
+                        self.mana.add(-points * self.mana_scale(cost));
                     }
                 }
                 StepAction::ManaRegen(runs) => self.mana.script_regen(runs),
                 StepAction::Cooldown { ability, endless } => {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
-                StepAction::CooldownReady(ability) => self.ready(ability, record),
+                StepAction::CooldownReady(ready) => {
+                    let at = (record.now_ms, record.server_ms);
+                    self.ready_where(|ability| ability == ready, at);
+                }
+                StepAction::GainCharge(points) => self.charge.gain(points),
                 StepAction::TakeFreeUse(ability) => {
                     *self.free_uses_taken.entry(ability).or_default() += 1;
                 }
@@ -505,20 +658,24 @@ impl AbilityRun {
         self.begin_cooldown((ability, key), time_ms, (record.now_ms, record.server_ms));
     }
 
-    /// Ends the running cooldown of `ability` at the times of `record`.
-    fn ready(&mut self, ability: u32, record: &AbilityRecord) {
-        let end_us = record.server_ms.saturating_mul(US_PER_MS);
+    /// Ends the running cooldowns of the abilities `ends` names at `now_ms` and `server_ms`.
+    pub(super) fn ready_where(
+        &mut self,
+        ends: impl Fn(u32) -> bool,
+        (now_ms, server_ms): (u64, u64),
+    ) {
+        let end_us = server_ms.saturating_mul(US_PER_MS);
         let running = self
             .cooldowns
             .iter_mut()
-            .filter(|cooldown| cooldown.ability == ability && cooldown.end_ms > record.now_ms);
+            .filter(|cooldown| ends(cooldown.ability) && cooldown.end_ms > now_ms);
         for cooldown in running {
-            cooldown.end_ms = record.now_ms;
+            cooldown.end_ms = now_ms;
             cooldown.end_us = end_us;
             self.cooldown_changes.push((
                 cooldown.key,
                 AbilityCooldown {
-                    ability,
+                    ability: cooldown.ability,
                     end_us,
                     start_us: cooldown.start_us,
                 },
@@ -774,6 +931,9 @@ impl Caster {
 pub(super) struct EffectFlight {
     target: Entity,
     effects: Vec<String>,
+    /// The damage row of the spell, which the caster's passives read
+    /// ([`Trigger::ProjectilePassed`]).
+    row: Option<String>,
     /// The number of the caster.
     source: u64,
     /// The hit of their spell ([`SimWorld::spell_heal_base`]).
@@ -1037,6 +1197,7 @@ impl SimWorld {
             self.effect_flights.push(EffectFlight {
                 target: Entity::from_bits(met),
                 effects: spell.status_effects.clone(),
+                row: spell.damage_row.clone(),
                 source: caster.number,
                 hit_amount: self.spell_heal_base(caster.entity),
                 splash_m,
@@ -1074,7 +1235,7 @@ impl SimWorld {
 
     /// The living players but `caster` and its PvP foes ([`SimWorld::pvp_foes`]), with their
     /// bodies, as a shot meets them (by entity bits).
-    fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
+    pub(super) fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
         let mut query = self.world.query::<(Entity, &super::Body, &super::Vitals)>();
         let living: Vec<(Entity, Position)> = query
             .iter(&self.world)
@@ -1273,25 +1434,45 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let scaled_amount = hit_amount * self.healer_scaling(source);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            for effect in effects {
-                if keep_held && holds_effect(&player.status_effects, rules, effect) {
-                    continue;
-                }
-                let amount = if rules
-                    .by_id(effect)
-                    .is_some_and(|rule| rule.scales_with_healer)
-                {
-                    scaled_amount
-                } else {
-                    hit_amount
-                };
+        let Some(target) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return;
+        };
+        for effect in effects {
+            let application = Application {
+                hit_amount: self.effect_heal(effect, (source, hit_amount), target),
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                && !(keep_held && holds_effect(&player.status_effects, rules, effect))
+            {
                 player
                     .status_effects
-                    .add_spell_effect(rules, effect, source, amount, server_ms);
+                    .add_named(rules, effect, application, server_ms);
             }
         }
+    }
+
+    /// The hit that `effect` of player `source`, whose spell hits for `hit_amount`, has on player
+    /// `target`: one that scales with its healer (`UseHealScalingValue`) takes it times the
+    /// healer's scaling ([`SimWorld::healer_scaling`]) and what its abilities add for that target.
+    pub(super) fn effect_heal(
+        &mut self,
+        effect: &str,
+        (source, hit_amount): (u64, f64),
+        target: u64,
+    ) -> f64 {
+        let scales = self
+            .content
+            .status_effects
+            .by_id(effect)
+            .is_some_and(|rule| rule.scales_with_healer);
+        if !scales {
+            return hit_amount;
+        }
+        let share = self
+            .player_by_number(source)
+            .map_or(0.0, |healer| self.heal_share(healer, target));
+        hit_amount * self.healer_scaling(source) * (1.0 + share)
     }
 
     /// The multiple of the heals of player `healer` whose effect scales with the healer
@@ -1341,12 +1522,16 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let held = self.mob_effects.entry(mob).or_default();
         for effect in effects {
+            let application = Application {
+                hit_amount,
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            let held = self.mob_effects.entry(mob).or_default();
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
-            held.add_spell_effect(rules, effect, source, hit_amount, server_ms);
+            held.add_named(rules, effect, application, server_ms);
         }
     }
 
@@ -1392,7 +1577,18 @@ impl SimWorld {
             if !takers.contains(&flight.target) {
                 takers.push(flight.target);
             }
+            let caster = self.player_by_number(flight.source);
+            let row = flight
+                .row
+                .as_deref()
+                .and_then(|row| self.combat.data.attack(row))
+                .map(|row| RowKey::of(&row.table, &row.damage_id));
             for taker in takers {
+                let taker_number = self.world.get::<Player>(taker).map(|player| player.number);
+                if let Some((caster, taker)) = caster.zip(taker_number) {
+                    let passed = [Trigger::ProjectilePassed];
+                    self.run_passives((caster, taker), &passed, (row, 0), now_ms);
+                }
                 self.spell_effects_on_player(
                     taker,
                     &flight.effects,
@@ -1438,7 +1634,11 @@ fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) 
     let within_reach = |at: Position| {
         let distance_m = at.horizontal_distance(caster.from);
         if distance_m <= reach_m || distance_m <= f32::EPSILON {
-            return at;
+            // The aim point is the client's word: its height stays within the reach too.
+            return Position {
+                z: at.z.clamp(caster.from.z - reach_m, caster.from.z + reach_m),
+                ..at
+            };
         }
         let share = reach_m / distance_m;
         let (x, y) = (
@@ -1539,6 +1739,40 @@ mod tests {
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
+
+    /// One gain gives 6 points at most. While the charge drains, half of the most may come back,
+    /// a second drain changes nothing, and the drain ends with the charge (`FUN_146836050`,
+    /// `FUN_1467daa30`, `FUN_1468970f0`; the numbers are the upgraded beast form's of
+    /// `FUN_141b26120` and the client's own value of `FUN_14616d7b0`).
+    #[test]
+    fn the_rune_charge_drains_and_half_of_it_may_come_back() {
+        const BIG_HIT: f32 = 50.0;
+        const ONE_GAIN: f32 = 6.0;
+        const SHARE_PER_S: f32 = 0.05;
+        const HALF: f32 = 0.5;
+        const FULL_DRAIN_MS: u64 = 20_000;
+        const HITS: u8 = 20;
+        let near = |charge: &RuneCharge, points: f32| (charge.points() - points).abs() < 0.001;
+        let mut charge = RuneCharge::default();
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+        charge.add(MAX_CHARGE);
+        charge.start_drain(SHARE_PER_S, HALF, 0);
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, MAX_CHARGE), "a full charge gains nothing");
+        charge.step(FULL_DRAIN_MS * 3 / 4);
+        assert!(near(&charge, MAX_CHARGE / 4.0));
+        charge.start_drain(1.0, 1.0, FULL_DRAIN_MS * 3 / 4);
+        for _ in 0..HITS {
+            charge.gain(BIG_HIT);
+        }
+        assert!(near(&charge, MAX_CHARGE * 3.0 / 4.0));
+        assert!(charge.drains());
+        charge.step(FULL_DRAIN_MS * 3 / 2);
+        assert!(near(&charge, 0.0) && !charge.drains());
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+    }
 
     /// The script's asks change the player's own state in order, and what the world must do
     /// comes back. A free use counts until the script gives the uses back.
@@ -2616,6 +2850,18 @@ mod tests {
         };
         let clamped = aimed_point(&*world.ground, &far, REACH_M, NOW);
         assert!((clamped.horizontal_distance(from) - REACH_M).abs() < 0.01);
+        let high = Caster {
+            aim: Some((
+                Position {
+                    z: from.z + 2.0 * REACH_M,
+                    ..aim
+                },
+                NOW,
+            )),
+            ..world.caster(entity).expect("caster")
+        };
+        let lowered = aimed_point(&*world.ground, &high, REACH_M, NOW);
+        assert!((lowered.z - (from.z + REACH_M)).abs() < 0.01);
     }
 
     /// Ground that rises northward from the caster: `RISE` metres per metre.

@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 
+use nw_content::character_points::ATTRIBUTE_COUNT;
+use nw_content::item_rules::{Consumable, ItemRules};
 use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::slot;
 use nw_messages::{DATA_BITS_ACTIVE, MAX_MAPPED_SLOTS, with_floor_bit};
 use nw_sim_core::character::PLAYER_RADIUS_M;
@@ -16,7 +17,7 @@ use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::buses::PlayerAbilities;
 use nw_sim_core::slayer_script::components::{
-    Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, RoadUnder,
+    Gauge, InteractionPlace, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, RoadUnder,
 };
 use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
 use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
@@ -24,6 +25,7 @@ use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
+use nw_sim_core::steering::yaw_gap;
 use nw_sim_core::traversal::TraversalFacts;
 use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
@@ -32,6 +34,7 @@ use super::abilities::MAX_CHARGE;
 use super::attack::Vitals;
 use super::gear::Gear;
 use super::hit_reaction::GRIT_MAX;
+use super::music::ScriptPerformance;
 use super::progression::Masteries;
 use super::stamina::MAX_STAMINA;
 use super::status_effects::StatusEffects;
@@ -76,14 +79,45 @@ pub(super) const fn control_byte(control: Control) -> u8 {
     byte
 }
 
+/// What the use of an item depends on now, as [`super::SimWorld::consume`] asks it.
+pub(super) struct UseFacts<'a> {
+    /// The consumables.
+    pub(super) rules: &'a ItemRules,
+    /// The player is in combat.
+    pub(super) in_combat: bool,
+    /// The player rides.
+    pub(super) mounted: bool,
+    /// Whether the loot limit of the id is at its limit.
+    pub(super) limit_reached: &'a dyn Fn(&str) -> bool,
+}
+
+impl UseFacts<'_> {
+    /// Which use tests the item passes; an item that is no consumable has none to fail.
+    fn of(&self, consumable: Option<&Consumable>) -> ItemUse {
+        let limit = consumable.and_then(|item| item.required_inactive_limit.as_deref());
+        ItemUse {
+            now: true,
+            combat: !(self.in_combat && consumable.is_some_and(|item| item.disabled_in_combat)),
+            mount: self.mounted || !consumable.is_some_and(|item| item.mount_only),
+            loot_limit: !limit.is_some_and(self.limit_reached),
+        }
+    }
+}
+
 /// The gear of a player for its script.
-pub(super) fn script_gear(items: &PlayerItems, gear: &Gear, equip_load: EquipLoad) -> PlayerGear {
+pub(super) fn script_gear(
+    items: &PlayerItems,
+    gear: &Gear,
+    equip_load: EquipLoad,
+    uses: &UseFacts<'_>,
+) -> PlayerGear {
     let hands = gear.hands();
     let worn = gear
-        .worn_items()
+        .shown_items()
         .into_iter()
         .filter_map(|(slot_id, item_id)| {
             let item = items.get(&item_id)?;
+            let consumable = uses.rules.consumable(&item_id);
             let loaded_ammo = slot_id
                 .checked_sub(slot::MAIN_HAND_OPTION_1)
                 .and_then(|option| hands.ammo.get(option as usize).copied().flatten())
@@ -95,17 +129,13 @@ pub(super) fn script_gear(items: &PlayerItems, gear: &Gear, equip_load: EquipLoa
                     weapon: item.weapon,
                     // The server wears only what the player may wear.
                     equippable: true,
-                    usable: ItemUse {
-                        now: true,
-                        combat: true,
-                        mount: true,
-                        loot_limit: true,
-                    },
+                    usable: uses.of(consumable),
+                    consumable: consumable.map(|item| lowercase_crc32(&item.id)),
                     tags: item.tags.clone(),
                     off_hand_tags: item.off_hand_tags.clone(),
                     // The client's tool search leaves out an item whose method 0x180 holds
                     // (`FUN_146988ff0`, Observed); that it means no durability left is Inferred.
-                    gathers: if gear.worn_broken(slot_id) {
+                    gathers: if gear.shown_broken(slot_id) {
                         Vec::new()
                     } else {
                         item.gathers.clone()
@@ -157,6 +187,8 @@ pub(super) struct Surroundings {
     pub(super) gathering_item_valid: bool,
     /// The tag of the animation its gather plays.
     pub(super) gathering_tag: Option<u32>,
+    /// Where it goes for its gather.
+    pub(super) gather_place: Option<InteractionPlace>,
     /// It has a crafting station open.
     pub(super) at_station: bool,
     /// The tag of the animation of the crafting station it has open.
@@ -165,8 +197,10 @@ pub(super) struct Surroundings {
     pub(super) obstacles: TraversalFacts,
     /// The mount it rides or summons ([`super::mount::PlayerMount::script_mount`]).
     pub(super) mount: Option<RiddenMount>,
-    /// The stage of the performance it plays in.
-    pub(super) performance: PerformanceStage,
+    /// The performance it plays in.
+    pub(super) performance: ScriptPerformance,
+    /// The value of each attribute.
+    pub(super) attributes: [u32; ATTRIBUTE_COUNT],
     /// The emote its record asks for, when it may play it.
     pub(super) emote_allowed: Option<u32>,
     /// It is in the tutorial.
@@ -185,23 +219,22 @@ pub(super) fn road_under(ground: &(impl Ground + ?Sized), feet: Position) -> Roa
     }
 }
 
-/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. The
-/// place is as far as the detection's sphere travels to the face, at the height of the top
-/// (Inferred: the client compares it with the test's `MaxXYRange` and its heights).
+/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. Each
+/// is the ledge the client's last cast touches, with the turn from the body's front (Observed: the
+/// ends of `FUN_1441601e0`, `FUN_144160ad0` and `FUN_14415f540`).
 fn traversal_points(
     tracked: &TrackedBody,
     obstacles: TraversalFacts,
 ) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
-    let feet = tracked.position();
-    let [way_x, way_y] = tracked.traversal_way();
+    let front = tracked.body_yaw().unwrap_or_default();
     [obstacles.step_up, obstacles.vault, obstacles.mantle].map(|ledge| {
-        ledge.map(|ledge| TraversalPoint {
-            place: [
-                way_x.mul_add(ledge.reach_m(), feet.x),
-                way_y.mul_add(ledge.reach_m(), feet.y),
-                feet.z + ledge.rise_m,
-            ],
+        let ledge = ledge?;
+        let [into_x, into_y] = ledge.into_face;
+        Some(TraversalPoint {
+            place: [ledge.place.x, ledge.place.y, ledge.place.z],
             length_m: ledge.length_m.unwrap_or_default(),
+            turn_rad: yaw_gap(front, (-into_x).atan2(into_y)),
+            landing_m: ledge.landing_m,
         })
     })
 }
@@ -241,6 +274,10 @@ pub(super) fn script_state(
             now: player.abilities.charge.points(),
             most: MAX_CHARGE,
         },
+        attributes: around.attributes,
+        in_group: player.social.group().is_some(),
+        charge_over_time: player.abilities.charge.drains(),
+        combo_points: player.combo.whole(),
         riding: player.mount.rides(),
         mount: around.mount,
         points: traversal_points(&player.tracked, around.obstacles),
@@ -248,9 +285,11 @@ pub(super) fn script_state(
         in_combat: player.combat.in_combat(),
         // On foot it is the unstuck's kneel (`script_step::kneels_for_travel`).
         fast_travel: player.travel.fast_travel_channels() && player.mount.rides(),
-        performance_stage: around.performance as u8,
+        performance_stage: around.performance.stage as u8,
+        performance_grade: around.performance.grade,
+        performance_instrument: around.performance.instrument,
         emote_allowed: around.emote_allowed,
-        stealthed: player.stealthed_sent,
+        stealthed: player.stealthed,
         in_tutorial: around.in_tutorial,
         encumbrance: around.encumbrance,
         windows: PlayerWindows {
@@ -268,7 +307,7 @@ pub(super) fn script_state(
         crafting_tag: around.crafting_tag,
         homing: player.script.homes(),
         road: around.road,
-        ..PlayerState::default()
+        interaction: around.gather_place,
     }
 }
 
@@ -331,7 +370,7 @@ pub(super) struct LastStep {
     pub(super) went_mps: [f32; 3],
     /// The velocity of the body's own motion in it, without the road's share, m/s
     /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
-    pub(super) own_mps: [f32; 2],
+    pub(super) own_mps: [f32; 3],
 }
 
 /// The state a record's body is in: its number, and its time on the client's clock, µs.
@@ -352,7 +391,6 @@ pub(super) fn script_body(
     last: LastStep,
 ) -> PlayerBody {
     let feet = tracked.position();
-    let [speed_x, speed_y] = last.own_mps;
     let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
     let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
         (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
@@ -387,7 +425,7 @@ pub(super) fn script_body(
         },
         ground_normal: [-slope[0] / length, -slope[1] / length, 1.0 / length],
         on_character: false,
-        velocity: [speed_x, speed_y, tracked.rise_mps()],
+        velocity: last.own_mps,
         output_velocity: [last.asked_mps[0], last.asked_mps[1], 0.0],
         moved_velocity: last.went_mps,
         terrain_height_m: ground.height_at(feet.x, feet.y),
@@ -489,7 +527,13 @@ mod tests {
             ..Tables::default()
         }));
         let gathers = |gear: &Gear| {
-            script_gear(&items, gear, EquipLoad::default())
+            let uses = UseFacts {
+                rules: &ItemRules::from_tables(&Tables::default()),
+                in_combat: false,
+                mounted: false,
+                limit_reached: &|_| false,
+            };
+            script_gear(&items, gear, EquipLoad::default(), &uses)
                 .worn
                 .into_iter()
                 .find(|worn| worn.slot == weapon_slot)
@@ -502,40 +546,78 @@ mod tests {
         assert!(gathers(&gear).is_empty());
     }
 
-    /// Each obstacle ahead is a place on the body's way, short of its face by the detection's
-    /// sphere and at the height of its top.
+    /// The script starts the use of a consumable only while its row allows the use:
+    /// `DisableUseInCombat` (`FUN_145c60620`), `IsMountConsumable` (`FUN_145c60790`) and
+    /// `RequiredInactiveLootLimitID` (`FUN_145c606e0`).
     #[test]
-    fn an_obstacle_ahead_is_a_place_on_the_body_s_way() {
-        const RISE_M: f32 = 1.0;
+    fn a_consumable_is_used_only_when_its_row_allows_it() {
+        const FOOD: &str = "Food";
+        const LIMIT: &str = "Mount_FoodDailyXP_Limit";
+        let row = |fight: bool, mount: bool, limit: Option<&str>| {
+            let row = serde_json::from_value(serde_json::json!({
+                "consumable_id": FOOD, "disable_use_in_combat": fight,
+                "is_mount_consumable": mount, "required_inactive_loot_limit_id": limit,
+            }))
+            .expect("consumable row");
+            ItemRules::from_tables(&Tables {
+                consumable_item_definitions: vec![table(row)],
+                ..Tables::default()
+            })
+        };
+        let passes = |rules: &ItemRules, in_combat: bool, mounted: bool, reached: bool| {
+            let uses = UseFacts {
+                rules,
+                in_combat,
+                mounted,
+                limit_reached: &|limit| reached && limit == LIMIT,
+            };
+            let ItemUse {
+                combat,
+                mount,
+                loot_limit,
+                ..
+            } = uses.of(Some(rules.consumable(FOOD).expect("the food")));
+            [combat, mount, loot_limit]
+        };
+        let peaceful = row(true, false, None);
+        assert_eq!(passes(&peaceful, true, false, false), [false, true, true]);
+        assert_eq!(passes(&peaceful, false, false, false), [true; 3]);
+        let mount_food = row(false, true, Some(LIMIT));
+        assert_eq!(passes(&mount_food, true, false, false), [true, false, true]);
+        assert_eq!(passes(&mount_food, true, true, true), [true, true, false]);
+    }
+
+    /// Each obstacle ahead is the place its cast touches, with the turn to it from the body's
+    /// front.
+    #[test]
+    fn an_obstacle_ahead_is_a_place_with_the_turn_to_it() {
         const LENGTH_M: f32 = 0.5;
-        let ledge = Ledge {
-            face_m: 0.6,
-            rise_m: RISE_M,
-            length_m: Some(LENGTH_M),
+        const LANDING_M: f32 = 0.1;
+        const TURN_RAD: f32 = 0.3;
+        const TOLERANCE_RAD: f32 = 1e-5;
+        let place = Position {
+            x: 10.1,
+            y: 20.6,
+            z: 31.0,
         };
-        let feet = Position {
-            x: 10.0,
-            y: 20.0,
-            z: 30.0,
-        };
-        let tracked = TrackedBody::new(feet);
-        let [way_x, way_y] = tracked.traversal_way();
         let obstacles = TraversalFacts {
-            vault: Some(ledge),
+            vault: Some(Ledge {
+                place,
+                length_m: Some(LENGTH_M),
+                into_face: [-TURN_RAD.sin(), TURN_RAD.cos()],
+                landing_m: LANDING_M,
+                face_m: 0.6,
+                rise_m: 1.0,
+            }),
             ..TraversalFacts::default()
         };
-        let [step_up, vault, mantle] = traversal_points(&tracked, obstacles);
+        // a body with no input yet faces north
+        let [step_up, vault, mantle] = traversal_points(&TrackedBody::new(place), obstacles);
         assert_eq!((step_up, mantle), (None, None));
         let vault = vault.expect("the vault");
-        assert_eq!(
-            vault.place,
-            [
-                way_x.mul_add(ledge.reach_m(), feet.x),
-                way_y.mul_add(ledge.reach_m(), feet.y),
-                feet.z + RISE_M
-            ]
-        );
-        assert_eq!(vault.length_m, LENGTH_M);
+        assert_eq!(vault.place, [place.x, place.y, place.z]);
+        assert_eq!((vault.length_m, vault.landing_m), (LENGTH_M, LANDING_M));
+        assert!((vault.turn_rad - TURN_RAD).abs() < TOLERANCE_RAD);
     }
 
     /// A slope up to the north: its normal leans south and has length 1.

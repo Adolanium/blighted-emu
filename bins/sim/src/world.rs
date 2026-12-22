@@ -31,6 +31,7 @@ use nw_bus::{
 use nw_common::logging::PLAY_TARGET;
 use nw_content::equip_load::EquipLoads;
 use nw_content::mutations::MutationCatalog;
+use nw_content::player_items::PlayerItems;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::shop::ShopCatalog;
@@ -188,6 +189,7 @@ mod salvage;
 mod schedule_gate;
 mod script_events;
 mod script_facts;
+mod script_slices;
 mod script_step;
 mod scripts;
 mod seasonal_spawns;
@@ -204,6 +206,7 @@ mod soul_trials;
 mod spell_areas;
 mod staff;
 mod stamina;
+mod standing;
 mod stated_solids;
 mod statics;
 mod status_effects;
@@ -291,13 +294,6 @@ use nw_protocol::store_api::StoreTable;
 /// (Observed: 129 retail removals in 60 open-world ledgers came 59,918 to 60,070 ms after the
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
 pub(crate) const LINGER_MS: u64 = 60_000;
-
-/// The status effects of the dagger stealth (`Ability_Dagger_Stealth`): a player that holds
-/// one is stealthed (retail own, `WEAPON-CODEX` and the dagger capture).
-pub(crate) const STEALTH_EFFECTS: [&str; 2] = [
-    "Status_Dagger_Stealth_OOC",
-    "Status_Dagger_Stealth_InCombat",
-];
 
 /// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
 /// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
@@ -567,6 +563,15 @@ const PHASING_BEFORE_HANDOFF_MS: u64 = 73;
 /// later moves miss the distance check too, and area tasks never see the player (live run of
 /// 2026-09-14). The honest case — one unlucky refused move — resynchronises on the next input.
 const REFUSED_RESYNC_MS: u64 = 1_000;
+/// The farthest a client's camera may be from the server's body, m (Inferred: the longest boom, 8 m
+/// ([`nw_sim_core::camera_check::ZOOM_BOOMS_M`]), and the way a fast body makes in a few records).
+const CAMERA_FARTHEST_M: f32 = 15.0;
+/// Whether the camera of a player whose body the server has at `body` may stand at `camera`. It
+/// only turns an aim, and it is the client's word.
+fn may_hold_camera(body: Position, camera: Position) -> bool {
+    camera.distance(body) <= CAMERA_FARTHEST_M
+}
+
 /// How long the client camera still glides back after the inventory closes, while its view is
 /// not yet the player's look (retail 2026-09-18: 663 ms, 870114 to 870777).
 const LOADOUT_CAMERA_SETTLE_MS: u64 = 700;
@@ -1170,8 +1175,8 @@ struct Player {
     interact_enabled: bool,
     /// Its client and the others last got its body as prone in the align-to-terrain state.
     prone_sent: bool,
-    /// Its client and the others last got it as stealthed.
-    stealthed_sent: bool,
+    /// It is stealthed, as its client and the others have it.
+    stealthed: bool,
     /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
     /// as not connected.
     left_ms: Option<u64>,
@@ -1318,6 +1323,14 @@ struct Player {
     status_effects: status_effects::StatusEffects,
     /// When its passive abilities fire again ([`passives`]).
     passives: passives::PassiveReady,
+    /// Since when it plays the fragments its passive abilities wait for.
+    plays: passives::PlayWindows,
+    /// The spread shots its script fired and its client asked for ([`attack::SpreadShots`]).
+    spread: attack::SpreadShots,
+    /// What its abilities that stand by themselves give it ([`standing`]).
+    standing: standing::StandingState,
+    /// Its combo points.
+    combo: abilities::ComboPoints,
     /// The fall its body is in ([`fall_damage`]).
     fall: fall_damage::FallTrack,
     /// The health its client last got (a card or a vitals change).
@@ -1768,6 +1781,8 @@ pub struct SimWorld {
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
     spell_areas: Vec<spell_areas::SpellArea>,
+    /// When the standing abilities were last tested ([`standing`]).
+    standing_ms: u64,
     /// The players in the status effect areas of the level and of the open spell areas.
     effect_area_runs: effect_areas::EffectAreaRuns,
     /// The hits of the mobs' spell areas on players this tick.
@@ -2049,6 +2064,7 @@ impl SimWorld {
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
+            standing_ms: 0,
             effect_area_runs: effect_areas::EffectAreaRuns::default(),
             spell_area_mob_hits: Vec::new(),
             spell_entities: Vec::new(),
@@ -2670,23 +2686,26 @@ impl SimWorld {
             return Err(MoveError::Dead);
         }
         let limits = self.move_limits_of(entity);
-        let (result, last_good, jump) = {
-            let mut body = self
-                .world
-                .get_mut::<Body>(entity)
-                .ok_or(MoveError::NotInWorld)?;
-            let jump = body.motion.jump(next, now_ms);
-            (
-                body.motion
-                    .try_move(&limits, &*self.ground, &self.settings.bounds, next, now_ms),
-                body.motion.position(),
-                jump,
-            )
-        };
-        let grounded = self
-            .ground
-            .height_at(next.x, next.y)
-            .is_none_or(|height| next.z >= height - GROUNDED_SLACK_M);
+        let mut motion = self
+            .world
+            .get::<Body>(entity)
+            .ok_or(MoveError::NotInWorld)?
+            .motion;
+        let jump = motion.jump(next, now_ms);
+        let (result, grounded) = self
+            .over_player_ground_at(entity, next, |ground, next, _| {
+                (
+                    motion.try_move(&limits, ground, &self.settings.bounds, next, now_ms),
+                    ground
+                        .floor_at(next.x, next.y, next.z)
+                        .is_none_or(|floor| next.z >= floor - GROUNDED_SLACK_M),
+                )
+            })
+            .ok_or(MoveError::NotInWorld)?;
+        let last_good = motion.position();
+        if let Some(mut body) = self.world.get_mut::<Body>(entity) {
+            body.motion = motion;
+        }
         if let Err(refusal) = result {
             let suspect =
                 if refusal == MoveRefusal::TooFast && anti_cheat::is_teleport(&limits, jump) {
@@ -3023,7 +3042,9 @@ impl SimWorld {
                     seen.view.map(|view| view.yaw),
                     player.script.homing_yaw(),
                 );
-                player.camera = seen.camera;
+                player.camera = seen
+                    .camera
+                    .filter(|camera| may_hold_camera(player.tracked.position(), *camera));
             }
             if let Some(aim) = record.row_3_position {
                 let at = Position {
@@ -5907,20 +5928,29 @@ impl SimWorld {
         }
     }
 
-    /// The stealth state of `player` follows its dagger stealth effects: on with the first of
-    /// them, off when the last goes (retail own: each on 49 to 101 ms before its
-    /// `+Status_Dagger_Stealth_*`, each off 64 to 82 ms before its `-`).
-    fn step_stealth(player: &mut Player) {
-        let stealthed = STEALTH_EFFECTS.iter().any(|id| {
-            player
-                .status_effects
-                .holds(nw_formats::objectstream::lowercase_crc32(id))
+    /// The rune charge and the combo points of `player` come to `now_ms` and server time
+    /// `server_ms`, by the weapon of `items` it has in its hand.
+    fn step_gauges(player: &mut Player, items: &PlayerItems, (now_ms, server_ms): (u64, u64)) {
+        player.abilities.charge.step(now_ms);
+        let rule = player.gear.as_ref().and_then(|gear| {
+            let drawn = gear.worn_item(gear.drawn()?)?;
+            items.get(drawn)?.combo
         });
-        if stealthed != player.stealthed_sent {
+        if let Some(change) = player.combo.step(rule, server_ms) {
+            player
+                .extra_members
+                .push(nw_messages::player_components::combo_points_member(change));
+        }
+    }
+
+    /// The script of `player` starts or ends its stealth (retail own: each change came 49 to
+    /// 101 ms before its `Status_Dagger_Stealth_*` effect's).
+    fn set_stealth(player: &mut Player, stealthed: bool) {
+        if stealthed != player.stealthed {
+            player.stealthed = stealthed;
             player
                 .extra_members
                 .push(nw_messages::stealth_member(stealthed));
-            player.stealthed_sent = stealthed;
         }
     }
 
@@ -6115,6 +6145,8 @@ impl SimWorld {
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         let lead = self.settings.own_state_lead;
+        let data = Arc::clone(&self.combat.data);
+        let items = data.player_items();
         for (mut player, body, vitals) in self
             .world
             .query::<(&mut Player, &Body, &Vitals)>()
@@ -6128,7 +6160,7 @@ impl SimWorld {
             );
             Self::step_block(&mut player, vitals);
             Self::step_prone(&mut player);
-            Self::step_stealth(&mut player);
+            Self::step_gauges(&mut player, items, (now_ms, server_time));
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -6578,7 +6610,7 @@ impl SimWorld {
                     block: nw_messages::PlayerBlock::default(),
                     interact_enabled: true,
                     prone_sent: false,
-                    stealthed_sent: false,
+                    stealthed: false,
                     left_ms: None,
                     public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
                         tracing::warn!(%error, "first public states do not read");
@@ -6710,6 +6742,10 @@ impl SimWorld {
                     item_effects: item_calls::ItemEffects::default(),
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
+                    plays: passives::PlayWindows::default(),
+                    spread: attack::SpreadShots::default(),
+                    standing: standing::StandingState::default(),
+                    combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
                     deaths_door_sent: false,
@@ -7487,6 +7523,7 @@ impl Neighbourhood<'_> {
                 // The attribute points and the mapped abilities (progression note, section 6):
                 // whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
+                let mapped = player.masteries.take_abilities(self.progression, first);
                 let point_members = [
                     player
                         .attributes
@@ -7496,8 +7533,8 @@ impl Neighbourhood<'_> {
                             state: MemberState::Attributes(state),
                         }),
                     player
-                        .masteries
-                        .take_abilities(self.progression, first)
+                        .plays
+                        .with_hit_change(mapped, first)
                         .map(|state| BundleMember {
                             component: ABILITY_COMPONENT,
                             state: MemberState::Abilities(state),
@@ -8621,7 +8658,6 @@ mod tests {
     const SPEED_MPS: f32 = 5.0;
     const BURST_SECONDS: f32 = 1.0;
     const GROUND_TOLERANCE_M: f32 = 2.0;
-    const MAX_ABOVE_GROUND_M: f32 = 150.0;
     const LEVEL_M: f32 = 14_336.0;
     pub(super) const CELL_M: f32 = 2048.0;
     /// The first column of the second sim of two (columns 3 to 6).
@@ -8660,14 +8696,8 @@ mod tests {
             interest_radius_m: RADIUS,
             max_visible_players,
             max_players,
-            limits: MoveLimits::new(
-                SPEED_MPS,
-                0.0,
-                BURST_SECONDS,
-                GROUND_TOLERANCE_M,
-                MAX_ABOVE_GROUND_M,
-            )
-            .expect("limits"),
+            limits: MoveLimits::new(SPEED_MPS, 0.0, BURST_SECONDS, GROUND_TOLERANCE_M)
+                .expect("limits"),
             bounds: grid().bounds(),
             handoff_margin_m: MARGIN_M,
             handoff_retry_ms: RETRY_MS,
@@ -13283,8 +13313,9 @@ mod tests {
                 test_combat(),
                 Arc::default(),
             );
-            join(&mut world, 1, 0.0);
-            join(&mut world, 2, 5.0);
+            // inside the level: at x 0 a step west leaves it
+            join(&mut world, 1, CELL_M / 2.0);
+            join(&mut world, 2, CELL_M / 2.0 + 5.0);
             tick(&mut world, NOW);
             let (a, b) = (connection(1), connection(2));
             let entity = world.by_connection[&a];
@@ -13398,7 +13429,8 @@ mod tests {
                 test_combat(),
                 Arc::default(),
             );
-            join(&mut world, 1, 0.0);
+            // inside the level: at x 0 a step west leaves it
+            join(&mut world, 1, CELL_M / 2.0);
             let a = connection(1);
             let card_ms = NOW + OWN_CARD_DELAY_MS;
             tick(&mut world, card_ms);
@@ -13519,14 +13551,9 @@ mod tests {
         const CONFIG_BURST_SECONDS: f32 = 8.0;
         let peak_over_floor = |controls: &ClientControls, on_pad: bool| -> f32 {
             let mut world_settings = settings(MANY, MAX_PLAYERS);
-            world_settings.limits = MoveLimits::new(
-                SPEED_MPS,
-                0.0,
-                CONFIG_BURST_SECONDS,
-                GROUND_TOLERANCE_M,
-                MAX_ABOVE_GROUND_M,
-            )
-            .expect("limits");
+            world_settings.limits =
+                MoveLimits::new(SPEED_MPS, 0.0, CONFIG_BURST_SECONDS, GROUND_TOLERANCE_M)
+                    .expect("limits");
             let mut world = SimWorld::new(
                 world_settings,
                 WorldIds::random(0).expect("ids"),
@@ -14956,6 +14983,7 @@ mod tests {
         const NODE_TARGET: u8 = 0x5b;
         /// The records at the station before its craft starts.
         const STATION_RECORDS: u16 = 5;
+        const OPENED_WITH: u64 = 5;
         let layout = nw_content::layout::repo_layout();
         let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
         let rows = crate::config::tests::committed().combat.rows();
@@ -15011,12 +15039,11 @@ mod tests {
             &|gatherable| gatherable.by_hand() && gatherable.fragment.as_deref() == Some(PONDERING),
             &format!("by hand of gathering fragment {PONDERING}"),
         );
-        // Each case runs in a new world: the player asks for `kind`, `open` starts its use, and
-        // its records hold the inputs of the activity `activity` gives for their place from the
-        // first. A gather's records ask for it themselves (`asked`), and its input opens it.
+        // Each case runs in a new world: `open` starts the use, each record carries the request
+        // `asked` and holds the inputs of the activity `activity` gives for its place from the
+        // first. A gather's input opens it.
         // The first slot's sequences and starts it sends in `records` records.
-        let sequences = |kind: u8,
-                         asked: Option<InteractionRequest>,
+        let sequences = |asked: InteractionRequest,
                          open: &dyn Fn(&mut SimWorld, Entity),
                          activity: &dyn Fn(u16) -> ClientActivity,
                          records: u16|
@@ -15027,9 +15054,6 @@ mod tests {
                 gatherables.clone(),
                 &[&vein, &by_hand, &chest, &handpicked, &pondered],
             );
-            if asked.is_none() {
-                let _ = world.ask_interaction(&a, Some(kind));
-            }
             open(&mut world, entity);
             let at = world
                 .world
@@ -15052,31 +15076,25 @@ mod tests {
                 let controls = standing().with_activity(activity(counter - FIRST));
                 let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
                 before = controls;
-                match asked {
-                    Some(request) => {
-                        let input = ClientInputMsg {
-                            records: vec![record],
-                            ..ClientInputMsg::default()
-                        }
-                        .interacting(
-                            nw_messages::client_input::Bit8::of_interaction(request, &[])
-                                .expect("request body"),
-                        );
-                        let _ = world.client_input(&a, &input, now);
-                        assert!(
-                            gathering::script_gather(
-                                &world.open_gathers,
-                                &world.content.gatherables,
-                                1
-                            )
-                            .is_some(),
-                            "the gather runs from its first record: record {counter}"
-                        );
-                    }
-                    None => {
-                        let _ = world.move_from_input(&a, &[record], now);
-                    }
+                let input = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
                 }
+                .interacting(
+                    nw_messages::client_input::Bit8::of_interaction(asked, &[])
+                        .expect("request body"),
+                );
+                let _ = world.client_input(&a, &input, now);
+                assert!(
+                    asked.kind != GATHER_KIND
+                        || gathering::script_gather(
+                            &world.open_gathers,
+                            &world.content.gatherables,
+                            1
+                        )
+                        .is_some(),
+                    "the gather runs from its first record: record {counter}"
+                );
                 now += FRAME_MS;
                 let out = tick(&mut world, now);
                 for (child, value) in alc_children(&states_of(&world, &out.messages, &a, 1)) {
@@ -15106,13 +15124,7 @@ mod tests {
             }
         };
         let gathered = |gatherable: &str, records: u16| {
-            sequences(
-                GATHER_KIND,
-                Some(gather_request(gatherable)),
-                &|_, _| {},
-                &gathering,
-                records,
-            )
+            sequences(gather_request(gatherable), &|_, _| {}, &gathering, records)
         };
         for (gatherable, retail) in [
             (&vein, MINING_SEQUENCE),
@@ -15141,15 +15153,19 @@ mod tests {
             (&[HANDCRAFTING_SEQUENCE][..], 1),
             "{chest}: one loot, one start, as retail: {loot:?} {loot_starts:?}"
         );
+        // Retail's records carry the station's request for as long as it is open
+        // (`Playthrough_Part_17` 1970.1 s: 545 requests in 27.2 s).
         let (smelting, _) = sequences(
-            CRAFTING_STATION_KIND,
-            None,
+            InteractionRequest {
+                interaction: OPENED_WITH,
+                kind: CRAFTING_STATION_KIND,
+                gatherable: None,
+                ..gather_request(&vein)
+            },
             &|world, entity| {
-                world
-                    .world
-                    .get_mut::<Player>(entity)
-                    .expect("player")
-                    .station = Some(SMELTER.to_owned());
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.station = Some(SMELTER.to_owned());
+                player.station_interaction = Some(OPENED_WITH);
             },
             &|place| {
                 if place < STATION_RECORDS {
@@ -18313,6 +18329,88 @@ mod tests {
         );
     }
 
+    /// The floor of Myrddin's prison at the place of a retail run, m: 234 m over the terrain.
+    const PRISON_FLOOR_M: f32 = 358.917;
+
+    /// Player 1 logged in at that place.
+    fn prison_world() -> SimWorld {
+        use nw_world::collision::{Body as Solid, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        const TERRAIN_M: f32 = 124.96;
+        const HALF_THICK_M: f32 = 0.5;
+        let mut admit = admit_at(1, CELL_M / 2.0, true);
+        admit.position.z = PRISON_FLOOR_M;
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = admit.position.x;
+        place[1][3] = admit.position.y;
+        place[2][3] = PRISON_FLOOR_M - HALF_THICK_M;
+        let floor = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [CELL_M, CELL_M, HALF_THICK_M],
+            }],
+            bodies: vec![Solid { geometry: 0, place }],
+            ..LevelCollision::default()
+        });
+        let mut world = runner_world();
+        world.ground = Arc::new(LevelGround::new(FlatGround(TERRAIN_M), Arc::new(floor)));
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.by_connection[&connection(1)];
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        world
+    }
+
+    /// The old move check put the player on the terrain far below; retail's stood at this height
+    /// (`99e_msq_06_myrddinsprison`, 1790443616937 ms).
+    #[test]
+    fn a_login_far_over_the_terrain_stays_on_its_floor() {
+        let at = prison_world().positions()[0].position;
+        assert!((at.z - PRISON_FLOOR_M).abs() < 0.01, "{at:?}");
+    }
+
+    /// The old move check refused each step there; retail's player ran (the same capture). The
+    /// steps are the client's own start ([`CLIENT_START_M`]).
+    #[test]
+    fn a_player_runs_on_a_floor_far_over_the_terrain() {
+        const RECORDS: u16 = 10;
+        const NORTH: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.2,
+        };
+        let mut world = prison_world();
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        face(&mut world, entity, NORTH.yaw);
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
+        let start = world.positions()[0].position;
+        let mut before = standing();
+        for counter in 1..=RECORDS {
+            let record = InputRecord {
+                bit_5: Some(CLIENT_FRAME_S),
+                ..camera_record(counter, start, NORTH, [0.0; 2], &running(), &before)
+            };
+            before = running();
+            let arrived =
+                NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, _) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert_eq!(result, Ok(GroundCheck::Checked), "record {counter}");
+            let body = world.positions()[0].position;
+            let client = Position {
+                y: start.y + client_start_m(counter),
+                ..start
+            };
+            assert!(
+                body.horizontal_distance(client) <= limit_m && (body.z - client.z).abs() <= limit_m,
+                "record {counter}: {body:?} vs {client:?}"
+            );
+        }
+    }
+
     /// client trace on our server, not retail: `ownaction-body-20261216b`, 18:26:25.592 UTC.
     /// Forward goes up in record 2507 and down again in record 2520, while the stop still plays:
     /// the client stands in the press record and starts in the next one.
@@ -18381,6 +18479,33 @@ mod tests {
                 .all(|(ours, client)| (ours - client).abs() <= limit_m),
             "ours {ours:.3?}, the client {CLIENT_M:.3?}"
         );
+    }
+
+    /// A camera on its longest boom counts; one that a client puts far off or high up does not.
+    #[test]
+    fn a_camera_far_from_the_body_turns_no_aim() {
+        use nw_sim_core::camera_check::{CAMERA_RISE_M, ZOOM_BOOMS_M};
+        let body = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let longest_m = ZOOM_BOOMS_M.iter().copied().fold(0.0, f32::max);
+        let behind = Position {
+            y: body.y - longest_m,
+            z: body.z + CAMERA_RISE_M,
+            ..body
+        };
+        assert!(may_hold_camera(body, behind));
+        let far = Position {
+            y: body.y + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        let high = Position {
+            z: body.z + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        assert!(!may_hold_camera(body, far) && !may_hold_camera(body, high));
     }
 
     /// The camera is the client's data: a client that moves its camera to the side does not
@@ -19632,6 +19757,7 @@ mod tests {
     #[test]
     fn a_login_saved_in_the_air_arrives_on_the_ground() {
         const GROUND_M: f32 = 20.0;
+        const IN_THE_AIR_M: f32 = 200.0;
         let mut world = SimWorld::new(
             settings(MANY, MAX_PLAYERS),
             WorldIds::random(0).expect("ids"),
@@ -19641,7 +19767,7 @@ mod tests {
             Arc::default(),
         );
         let mut in_the_air = admit_at(1, 0.0, true);
-        in_the_air.position.z = GROUND_M + MAX_ABOVE_GROUND_M + 1.0;
+        in_the_air.position.z = GROUND_M + IN_THE_AIR_M;
         world.admit(&in_the_air, NOW, SERVER_TIME).expect("admit");
         let departure = world.leave(&connection(1)).expect("left");
         assert_eq!(departure.position.z, GROUND_M);

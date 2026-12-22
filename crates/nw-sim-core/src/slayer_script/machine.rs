@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The machine: runs a function of the table with its arguments, as the client's code runs it.
 
+mod cover;
+
 use std::sync::Arc;
 
 use nw_content::player_script::{Node, NodeId, Operation, Piece, PlayerScript};
@@ -8,7 +10,9 @@ use nw_content::player_script::{Node, NodeId, Operation, Piece, PlayerScript};
 use super::MachineError;
 use super::library::{Environment, Library};
 use super::memory::{Heap, Pieces, ProgramPages, Spans};
-use super::plan::{Exit, Inputs, Place, Plan, Plans, REGISTER_ARGUMENTS, Step};
+use super::plan::{Exit, Inputs, Place, Plan, PlannedBlock, Plans, REGISTER_ARGUMENTS, Step};
+pub use cover::Cover;
+
 use super::value::{
     Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of, mask,
 };
@@ -18,6 +22,9 @@ use super::value::{
 const MAX_DEPTH: usize = 256;
 /// The first argument on the stack.
 const FIRST_STACK_ARGUMENT: u8 = 5;
+/// The most bytes one copy or fill of the client's code writes: far past its largest object, the
+/// script template.
+const MOST_BYTES: u32 = 1 << 24;
 /// The thread id the machine gives the code.
 const THREAD_ID: u128 = 1;
 
@@ -83,7 +90,7 @@ pub enum Target {
 }
 
 /// The server side of the script: the host objects and the code the table does not hold.
-pub trait Host: Sized {
+pub trait Host: Clone {
     /// Reads `size` bytes at `offset` of host object `object`.
     ///
     /// # Errors
@@ -119,6 +126,11 @@ pub trait Host: Sized {
         target: Target,
         arguments: &Arguments,
     ) -> Result<Returned, MachineError>;
+
+    /// Whether the host answers `function` the same every time and does nothing else.
+    fn is_constant(_function: u64) -> bool {
+        false
+    }
 }
 
 /// The machine: the table, the host, and the memory it keeps. A clone is a new machine with
@@ -147,6 +159,12 @@ pub struct Machine<'s, H> {
     pub exit_functions: Vec<Value>,
     /// The engine's environment of named variables.
     pub environment: Environment,
+    /// Runs each function the machine comes to through every block, when set.
+    pub cover: Option<Arc<Cover>>,
+    /// It runs a path that [`Cover`] forced.
+    forced: bool,
+    /// The blocks it may still run.
+    blocks_left: u64,
 }
 
 /// What a running function holds.
@@ -159,6 +177,25 @@ struct Run<'f, 's> {
     block: u64,
     frame: u32,
     arguments: &'f Arguments,
+}
+
+/// How a block ended.
+enum Left {
+    /// The run goes on there.
+    To(Place),
+    /// The function gave this back.
+    Returned(Returned),
+}
+
+/// The block of `plan` at `place`.
+fn block_at<'p, 's>(
+    plan: &'p Plan<'s>,
+    place: Place,
+) -> Result<&'p PlannedBlock<'s>, MachineError> {
+    match place {
+        Ok(number) => Ok(&plan.blocks[number]),
+        Err(start) => Err(MachineError::NoBlock(start)),
+    }
 }
 
 impl<'s, H: Host> Machine<'s, H> {
@@ -192,6 +229,9 @@ impl<'s, H: Host> Machine<'s, H> {
             next_frame: 0,
             exit_functions: Vec::new(),
             environment: Environment::default(),
+            cover: None,
+            forced: false,
+            blocks_left: u64::MAX,
         };
         let mut held = Spans::default();
         for data in &script.data {
@@ -246,7 +286,8 @@ impl<'s, H: Host> Machine<'s, H> {
         let Region::Heap(number) = address.region else {
             return Err(MachineError::Gone(address.region));
         };
-        if address.offset == 0 && self.heap.free(number) {
+        // on a forced path another path may still use it
+        if address.offset == 0 && (self.forced || self.heap.free(number)) {
             Ok(())
         } else {
             Err(MachineError::Gone(address.region))
@@ -281,6 +322,9 @@ impl<'s, H: Host> Machine<'s, H> {
         byte: u8,
         count: u32,
     ) -> Result<(), MachineError> {
+        if count > MOST_BYTES {
+            return Err(MachineError::Size(count));
+        }
         let pattern = u128::from_le_bytes([byte; VECTOR as usize]);
         let mut at = 0;
         while at < count {
@@ -481,11 +525,21 @@ impl<'s, H: Host> Machine<'s, H> {
                 library.run(self, arguments)
             }
             Target::Slot { table, slot } if !matches!(table.region, Region::Object(_)) => {
-                let code = code_of(self.read(table.at(slot), QWORD)?)?;
+                let code = self.code_at(table.at(slot))?;
                 self.call(Target::Code(code), arguments)
             }
-            target => H::call(self, target, arguments),
+            target => {
+                if let (Some(cover), Target::Code(code)) = (self.cover.clone(), target) {
+                    cover.asked(self, code);
+                }
+                H::call(self, target, arguments)
+            }
         }
+    }
+
+    /// The code the entry of a function table at `entry` names.
+    pub(super) fn code_at(&mut self, entry: Address) -> Result<Code, MachineError> {
+        code_of(self.read(entry, QWORD)?)
     }
 
     /// Runs the function at `address` of the table.
@@ -509,108 +563,154 @@ impl<'s, H: Host> Machine<'s, H> {
         if self.frames.len() >= MAX_DEPTH {
             return Err(MachineError::TooDeep(address));
         }
+        if let Some(cover) = self.cover.clone() {
+            cover.run(self, plans, plan, arguments);
+        }
+        let mut run = self.enter(plans, plan, arguments);
+        let returned = self.blocks(&mut run);
+        self.exit(&run);
+        returned.map_err(|error| error.within(address, run.block))
+    }
+
+    /// Starts a run of `plan`: its stack and its cells.
+    fn enter<'f>(
+        &mut self,
+        plans: &'f Plans<'s>,
+        plan: &'f Plan<'s>,
+        arguments: &'f Arguments,
+    ) -> Run<'f, 's> {
         let frame = self.next_frame;
         self.next_frame = self.next_frame.wrapping_add(1);
         self.frames.push((frame, Pieces::default()));
         let cells = self.cells.len();
         self.cells.resize(cells + plan.cells, None);
-        let mut run = Run {
+        Run {
             plans,
             plan,
             cells,
-            block: address,
+            block: plan.function.address,
             frame,
             arguments,
-        };
-        let returned = self.blocks(&mut run);
-        self.cells.truncate(cells);
+        }
+    }
+
+    /// Ends `run`: its stack and its cells are gone.
+    fn exit(&mut self, run: &Run<'_, 's>) {
+        self.cells.truncate(run.cells);
         self.frames.pop();
-        returned.map_err(|error| error.within(address, run.block))
     }
 
     fn blocks(&mut self, run: &mut Run<'_, 's>) -> Result<Returned, MachineError> {
         let plan = run.plan;
-        let place = |place: Place| match place {
-            Ok(number) => Ok(&plan.blocks[number]),
-            Err(start) => Err(MachineError::NoBlock(start)),
-        };
-        let mut block = place(plan.first)?;
+        let mut block = block_at(plan, plan.first)?;
         let mut moved = Vec::new();
         loop {
             run.block = block.start;
+            self.blocks_left = self
+                .blocks_left
+                .checked_sub(1)
+                .ok_or(MachineError::Endless(block.start))?;
             for step in &block.steps {
-                match step {
-                    Step::Let { cell, value } => {
-                        let value = self.value(run, *value)?;
-                        if let Some(cell) = cell {
-                            self.cells[run.cells + *cell as usize] = Some(value);
-                        }
-                    }
-                    Step::Call {
-                        integer,
-                        float,
-                        inputs,
-                    } => {
-                        let returned = self.call_with(run, inputs, None)?;
-                        for (cell, value) in [(integer, returned.integer), (float, returned.float)]
-                        {
-                            if let Some(cell) = cell {
-                                self.cells[run.cells + *cell as usize] = Some(value);
-                            }
-                        }
-                    }
-                    Step::Memory(operation) => self.memory_operation(run, operation)?,
-                }
+                self.step(run, step)?;
             }
-            let next = match &block.exit {
-                Exit::Return { rax, xmm0 } => {
-                    return Ok(Returned {
-                        integer: self.passed(run, *rax)?,
-                        float: self.passed(run, *xmm0)?,
-                    });
-                }
-                Exit::Branch {
-                    condition,
-                    flags,
-                    taken,
-                    next,
-                } => {
-                    if self.flags(run, *flags)?.holds(*condition)? {
-                        *taken
-                    } else {
-                        *next
-                    }
-                }
-                Exit::Goto(Some(next)) => *next,
-                Exit::Goto(None) => return Err(MachineError::PastEnd(block.start)),
-                Exit::Tail { inputs, own_stack } => {
-                    let own = own_stack.then_some(&run.arguments.stack);
-                    return self.call_with(run, inputs, own);
-                }
+            let next = match self.leave(run, block)? {
+                Left::To(next) => next,
+                Left::Returned(returned) => return Ok(returned),
             };
-            // A path variable that no path into this block set leaves the variable it would set
-            // as it is: the code reads a variable only on the paths that set it. A value the
-            // reader cannot give is passed on as such (see `passed`), and so is the rest of an
-            // address (see `unless_address_rest`): any use of it fails.
-            moved.clear();
-            for (cell, value) in &block.moves {
-                let value = if matches!(plan.function.nodes[*value as usize], Node::Var { .. }) {
-                    self.cell(run, *value)
-                } else {
-                    Some(
-                        self.unless_address_rest(run, *value, Self::passed)?
-                            .unwrap_or(Value::Unset),
-                    )
-                };
-                if let Some(value) = value {
-                    moved.push((run.cells + *cell as usize, value));
+            self.set_variables(run, block, &mut moved)?;
+            block = block_at(plan, next)?;
+        }
+    }
+
+    /// Runs one operation of a block.
+    #[inline]
+    fn step(&mut self, run: &mut Run<'_, 's>, step: &Step<'s>) -> Result<(), MachineError> {
+        match step {
+            Step::Let { cell, value } => {
+                let value = self.value(run, *value)?;
+                if let Some(cell) = cell {
+                    self.cells[run.cells + *cell as usize] = Some(value);
                 }
             }
-            for (cell, value) in moved.drain(..) {
-                self.cells[cell] = Some(value);
+            Step::Call {
+                integer,
+                float,
+                inputs,
+            } => {
+                let returned = self.call_with(run, inputs, None)?;
+                for (cell, value) in [(integer, returned.integer), (float, returned.float)] {
+                    if let Some(cell) = cell {
+                        self.cells[run.cells + *cell as usize] = Some(value);
+                    }
+                }
             }
-            block = place(next)?;
+            Step::Memory(operation) => self.memory_operation(run, operation)?,
         }
+        Ok(())
+    }
+
+    /// Where the run goes from the end of `block`.
+    #[inline]
+    fn leave(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        block: &PlannedBlock<'s>,
+    ) -> Result<Left, MachineError> {
+        Ok(match &block.exit {
+            Exit::Return { rax, xmm0 } => Left::Returned(Returned {
+                integer: self.passed(run, *rax)?,
+                float: self.passed(run, *xmm0)?,
+            }),
+            Exit::Branch {
+                condition,
+                flags,
+                taken,
+                next,
+            } => Left::To(if self.flags(run, *flags)?.holds(*condition)? {
+                *taken
+            } else {
+                *next
+            }),
+            Exit::Goto(Some(next)) => Left::To(*next),
+            Exit::Goto(None) => return Err(MachineError::PastEnd(block.start)),
+            Exit::Tail { inputs, own_stack } => {
+                let own = own_stack.then_some(&run.arguments.stack);
+                Left::Returned(self.call_with(run, inputs, own)?)
+            }
+        })
+    }
+
+    /// Sets the path variables on the way out of `block`; `moved` is room for their values.
+    ///
+    /// A path variable that no path into this block set leaves the variable it would set as it
+    /// is: the code reads a variable only on the paths that set it. A value the reader cannot
+    /// give is passed on as such (see `passed`), and so is the rest of an address (see
+    /// `unless_address_rest`): any use of it fails.
+    #[inline]
+    fn set_variables(
+        &mut self,
+        run: &mut Run<'_, 's>,
+        block: &PlannedBlock<'s>,
+        moved: &mut Vec<(usize, Value)>,
+    ) -> Result<(), MachineError> {
+        moved.clear();
+        for (cell, value) in &block.moves {
+            let value = if matches!(run.plan.function.nodes[*value as usize], Node::Var { .. }) {
+                self.cell(run, *value)
+            } else {
+                Some(
+                    self.unless_address_rest(run, *value, Self::passed)?
+                        .unwrap_or(Value::Unset),
+                )
+            };
+            if let Some(value) = value {
+                moved.push((run.cells + *cell as usize, value));
+            }
+        }
+        for (cell, value) in moved.drain(..) {
+            self.cells[cell] = Some(value);
+        }
+        Ok(())
     }
 
     /// The value in the cell of `node`; `None` where nothing set it yet, or for a node with no
@@ -702,6 +802,9 @@ impl<'s, H: Host> Machine<'s, H> {
                     .ok_or(MachineError::Size(*size))?;
                 // `rep movs` copies element by element from the start: a target that starts
                 // inside the source reads elements it wrote (the repeated-element fill).
+                if total > MOST_BYTES {
+                    return Err(MachineError::Size(total));
+                }
                 let overlaps_forward = target.region == source.region
                     && source.offset < target.offset
                     && target.offset < source.offset + i64::from(total);
@@ -722,9 +825,11 @@ impl<'s, H: Host> Machine<'s, H> {
             } => {
                 let target = self.value(run, *target)?.address()?;
                 let value = self.value(run, *value)?.part(0, *size)?;
-                let count = i64::try_from(self.value(run, *count)?.bits()?)
-                    .map_err(|_| MachineError::Size(*size))?;
-                for element in 0..count {
+                let count = u32::try_from(self.value(run, *count)?.bits()?)
+                    .ok()
+                    .filter(|count| *count <= MOST_BYTES)
+                    .ok_or(MachineError::Size(*size))?;
+                for element in 0..i64::from(count) {
                     self.write(target.at(element * i64::from(*size)), *size, value)?;
                 }
             }

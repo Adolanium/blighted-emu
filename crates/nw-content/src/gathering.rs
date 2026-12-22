@@ -98,9 +98,70 @@ pub struct Gatherables {
     /// The CRC-32 of the lowercase `IdleFragment` of each gatherable that has one, by the CRC-32
     /// of its lowercase id ([`Gatherables::gathering_tag`]).
     idle_fragments: HashMap<u32, u32>,
+    /// The client's number of the `Restriction` of each gatherable that has one, by the CRC-32 of
+    /// its lowercase id ([`Gatherables::restriction`]).
+    restrictions: HashMap<u32, u8>,
+    /// The CRC-32 of the lowercase id of each gatherable whose gatherer goes to a place beside it
+    /// ([`Gatherables::aligns`]).
+    aligned: HashSet<u32>,
 }
 
+/// The animation tag of each `GatheringAction`
+/// (`sharedassets/genericassets/gathering/gatheringdatabase.gdb`, `Mannequin Tag`), by its name.
+/// Observed: the client loads it with `FUN_144412660` and looks the row's action up in
+/// `FUN_14336eda0`.
+const ACTION_TAGS: [(&str, &str); 20] = [
+    ("None", "Handpicking"),
+    ("Chopping", "Chopping"),
+    ("Mining", "Mining"),
+    ("Dressing", "Dressing"),
+    ("Filling", "Handpicking"),
+    ("Crafting", "Hammer_Craft"),
+    ("Fishing", "Handpicking"),
+    ("ChoppingVertical", "Chopping_Vertical"),
+    ("Cutting", "Cutting"),
+    ("Handcrafting", "Handcrafting"),
+    ("Key", "Handcrafting"),
+    ("AzothStaffHigh", "AzothStaff_High"),
+    ("AzothStaffLow", "AzothStaff_Low"),
+    ("LootContainer", "Handcrafting"),
+    ("Welling", "Welling"),
+    ("Etching", "Etching"),
+    ("AzothStaffCreate", "AzothStaffCreate"),
+    ("MSQTheRitual", "MSQTheRitual"),
+    ("MiningGleamite", "Mining_Gleamite"),
+    ("Kicking", "Kicking"),
+];
+/// The client's number of each `Restriction` (the enum `GatheringRestriction`, which
+/// `FUN_14337b050` registers), by its name.
+const RESTRICTIONS: [(&str, u8); 7] = [
+    ("NoToolNecessary", 1),
+    (TOOL_REQUIRED, 2),
+    ("ToolOptional", 3),
+    ("ItemRequired", 4),
+    ("MusicRequired", 5),
+    ("EmoteRequired", 6),
+    ("WhisperRequired", 7),
+];
+/// The client's number of no `Restriction` (`Invalid`).
+const NO_RESTRICTION: u8 = 0;
+
+/// The tag of an action with no row: the client gives the text at `+0x2b0` of the gatherable,
+/// which its constructor `FUN_143361f40` leaves empty (Inferred: no writer of it was found).
+const NO_ACTION_TAG: &str = "";
+
 impl Gatherable {
+    /// The animation tag of its `GatheringAction`, which the player's script picks the gather's
+    /// animation by.
+    #[must_use]
+    pub fn action_tag(&self) -> &'static str {
+        let action = self.action.as_deref().unwrap_or_default();
+        ACTION_TAGS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(action))
+            .map_or(NO_ACTION_TAG, |(_, tag)| tag)
+    }
+
     /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action. Retail put
     /// the drawn weapon away for 1,351 of 1,449 gathers by hand and for none of 827 with a tool
     /// (721 ledgers).
@@ -200,6 +261,15 @@ impl Gatherables {
             let idle = row.idle_fragment.as_deref()?;
             (!idle.is_empty()).then_some((row.gatherable_id.as_str(), idle))
         }))
+        .with_restrictions(rows().filter_map(|row| {
+            let restriction = row.restriction.as_deref()?;
+            Some((row.gatherable_id.as_str(), restriction))
+        }))
+        .with_aligned(
+            rows()
+                .filter(|row| row.align_gatherer == Some(true))
+                .map(|row| row.gatherable_id.as_str()),
+        )
     }
 
     /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, none ends
@@ -214,7 +284,51 @@ impl Gatherables {
             impact_ends: HashSet::new(),
             gatherers_needed: HashMap::new(),
             idle_fragments: HashMap::new(),
+            restrictions: HashMap::new(),
+            aligned: HashSet::new(),
         }
+    }
+
+    /// The same gatherables, with the `Restriction` of each of `restrictions` (id and name, in
+    /// any case).
+    fn with_restrictions<'a>(
+        mut self,
+        restrictions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        self.restrictions = restrictions
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let mut numbers = RESTRICTIONS.iter();
+                let (_, number) = numbers.find(|(known, _)| known.eq_ignore_ascii_case(name))?;
+                Some((lowercase_crc32(id), *number))
+            })
+            .collect();
+        self
+    }
+
+    /// The same gatherables, with the gatherer of each of `aligned` (ids, in any case) at a place
+    /// beside it.
+    #[must_use]
+    pub fn with_aligned<'a>(mut self, aligned: impl IntoIterator<Item = &'a str>) -> Self {
+        self.aligned
+            .extend(aligned.into_iter().map(lowercase_crc32));
+        self
+    }
+
+    /// `AlignGatherer` of `gatherable`: its gatherer turns to it and goes to its gather radius
+    /// (`FUN_144901500` asks the row's byte `+0xb5` by `FUN_14337d620`).
+    #[must_use]
+    pub fn aligns(&self, gatherable: &Gatherable) -> bool {
+        self.aligned.contains(&lowercase_crc32(&gatherable.id))
+    }
+
+    /// The client's number of the `Restriction` of `gatherable` (`GatheringRestriction`).
+    #[must_use]
+    pub fn restriction(&self, gatherable: &Gatherable) -> u8 {
+        self.restrictions
+            .get(&lowercase_crc32(&gatherable.id))
+            .copied()
+            .unwrap_or(NO_RESTRICTION)
     }
 
     /// The same gatherables, with each gatherable of `idle` (id and `IdleFragment`, in any case)
@@ -465,6 +579,64 @@ impl DetectionSpheres {
     /// The sphere radius of the gatherable whose lowercase id has the CRC-32 `crc`, in metres.
     pub fn radius_of(&self, crc: u32) -> Option<f32> {
         self.by_crc.get(&crc).copied()
+    }
+}
+
+/// The gather radii of the object variants (`javelindata_variations` `GatheringRadius`, m): the
+/// client's `m_gatherableRadius`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherRadii {
+    /// By the lowercase `VariantID`.
+    by_variant: HashMap<String, f32>,
+    /// By the CRC-32 of the lowercase gatherable id, where all its variants have the same one.
+    by_kind: HashMap<u32, Option<f32>>,
+}
+
+impl GatherRadii {
+    /// The radii of the variants of `tables`.
+    pub fn from_tables(tables: &Tables) -> Self {
+        Self::build(
+            tables
+                .variation_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let gatherable = row
+                        .gatherable_entry_id
+                        .as_deref()
+                        .or(row.gatherable_entry_id_2.as_deref())
+                        .filter(|id| !id.is_empty())?;
+                    let radius_m = row.gathering_radius? as f32;
+                    Some((row.variant_id.as_deref()?, gatherable, radius_m))
+                }),
+        )
+    }
+
+    /// The radii of `rows` (variant id, gatherable id, radius in metres).
+    pub fn build<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, f32)>) -> Self {
+        let mut radii = Self::default();
+        for (variant, gatherable, radius_m) in rows {
+            radii.by_variant.insert(variant.to_lowercase(), radius_m);
+            radii
+                .by_kind
+                .entry(lowercase_crc32(gatherable))
+                .and_modify(|known| *known = known.filter(|known| *known == radius_m))
+                .or_insert(Some(radius_m));
+        }
+        radii
+    }
+
+    /// The radius of variant `variant` (in any case), m.
+    #[must_use]
+    pub fn of_variant(&self, variant: &str) -> Option<f32> {
+        self.by_variant.get(&variant.to_lowercase()).copied()
+    }
+
+    /// The radius that all the variants of the gatherable whose lowercase id has the CRC-32 `crc`
+    /// have, m; `None` when they differ.
+    #[must_use]
+    pub fn of_kind(&self, crc: u32) -> Option<f32> {
+        self.by_kind.get(&crc).copied().flatten()
     }
 }
 
@@ -973,6 +1145,23 @@ mod tests {
             action: None,
             fragment: None,
         }
+    }
+
+    /// Rows of `javelindata_variations_gatherables_trees` and `_minerals`.
+    #[test]
+    fn a_radius_is_the_variant_s_and_the_kind_s_only_when_its_variants_agree() {
+        let radii = GatherRadii::build([
+            ("BeechTree_a", "TreeHardwoodLarge", 0.85),
+            ("OakTree_a", "TreeHardwoodLarge", 1.4),
+            ("Vein_Platinum_a_dungeon", "PlatinumLarge_dungeon", 1.1),
+        ]);
+        assert_eq!(radii.of_variant("beechtree_A"), Some(0.85));
+        assert_eq!(radii.of_variant("no_such"), None);
+        assert_eq!(radii.of_kind(lowercase_crc32("TreeHardwoodLarge")), None);
+        assert_eq!(
+            radii.of_kind(lowercase_crc32("platinumlarge_dungeon")),
+            Some(1.1)
+        );
     }
 
     #[test]

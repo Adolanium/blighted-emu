@@ -326,6 +326,7 @@ mod tests {
                 tables,
                 pool_versions: Vec::new(),
             }),
+            ..AbilityState::default()
         });
         tree
     }

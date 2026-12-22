@@ -4874,6 +4874,7 @@ dependencies = [
  "clap",
  "nw-capture",
  "nw-carrier",
+ "nw-messages",
  "nw-reflect",
  "nw-rep-client",
  "nw-sim-core",

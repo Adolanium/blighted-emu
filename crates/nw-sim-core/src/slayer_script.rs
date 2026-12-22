@@ -26,6 +26,7 @@ pub mod mounts;
 mod plan;
 mod player;
 pub mod runner;
+mod settings;
 pub mod spells;
 mod step_classes;
 pub mod steps;
@@ -33,7 +34,7 @@ mod template;
 mod value;
 
 pub use library::{Environment, Library};
-pub use machine::{Arguments, Host, Machine, Returned, Target};
+pub use machine::{Arguments, Cover, Host, Machine, Returned, Target};
 pub use memory::Pieces;
 pub use player::{
     CONTROL_FREE, CollisionIgnores, HOST_FUNCTIONS, HOST_RUNS, HandMaps, HeldStatusEffect,
@@ -98,6 +99,9 @@ pub enum MachineError {
     /// A block runs past its function's end.
     #[error("block {0:#x} runs past the function's end")]
     PastEnd(u64),
+    /// A run that did not end within the blocks it may run.
+    #[error("block {0:#x} is past the last block the run may take")]
+    Endless(u64),
     /// Calls deeper than the machine runs.
     #[error("calls too deep at {0:#x}")]
     TooDeep(u64),
@@ -171,6 +175,13 @@ pub enum MachineError {
     /// true or false.
     #[error("the stack config variable {0} is not true or false")]
     StackVariableNotFlag(String),
+    /// A stack config variable the script asks for, whose value in the server's layers is not
+    /// a number.
+    #[error("the stack config variable {0} is not a number")]
+    StackVariableNotNumber(String),
+    /// A setting of the client the host does not name.
+    #[error("the client's setting at {0:#x} has no name")]
+    NoSetting(i64),
     /// A paperdoll slot map the script left names a slot past the paperdoll's slot ids.
     #[error("the paperdoll slot map {0:#x} names a slot past the last")]
     SlotPastLast(u64),
@@ -229,7 +240,7 @@ mod tests {
 
     /// A host with one object: field reads give the field's offset, a table call gives its
     /// second argument's bits plus the slot plus `bias`.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct TestHost {
         written: BTreeMap<i64, Value>,
         calls: Vec<i64>,
@@ -523,6 +534,7 @@ mod tests {
             paperdoll_slots: Vec::new(),
             animations: Vec::new(),
             step_classes: Vec::new(),
+            host_calls: Vec::new(),
             functions: vec![entry, helper],
         }
     }

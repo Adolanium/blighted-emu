@@ -31,8 +31,8 @@ use nw_sim_core::{MobAttack, Position};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
 use crate::objectives::Event;
-use crate::world::attack::{Pace, amount_of};
-use crate::world::{Body, SimWorld};
+use crate::world::SimWorld;
+use crate::world::attack::{Pace, SpreadReach, amount_of};
 
 /// The body a hit meets on a start object that takes the players' hits (Own rule: a barrel is
 /// about 1 m wide and 1.2 m high; its slice's collision shape is not read).
@@ -143,21 +143,13 @@ impl SimWorld {
         &mut self,
         shooter: &ConnectionRef,
         request: &SpreadshotRequestMsg,
-        (damage_id, range_m): (&str, f32),
+        (damage_id, reach): (&str, &SpreadReach),
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let Some(from) = self
-            .by_connection
-            .get(shooter)
-            .and_then(|entity| self.world.get::<Body>(*entity))
-            .map(|body| body.motion.position())
-        else {
-            return Vec::new();
-        };
         let mut objects: Vec<u64> = request
             .pellet_hits()
             .filter_map(|hit| self.encounter_objects.player_target_of(hit.facet_entity))
-            .filter(|(_, at)| at.horizontal_distance(from) <= range_m)
+            .filter(|(_, at)| reach.meets(&*self.ground, *at, OBJECT_BODY))
             .map(|(number, _)| number)
             .collect();
         objects.sort_unstable();
