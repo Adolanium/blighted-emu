@@ -61,7 +61,7 @@ This is the full order to start one world that players can enter. Each step name
 
 1. Start the databases and the message bus: `just infra-up` (see "Quick start").
 2. Make the environment file. Copy `config/servers.env.example` to `local-data/m3-test.env` and set the secrets: `NW_SECRET_SIGNING_KEY` (`openssl rand -hex 32`), and the two database passwords (the `POSTGRES_PASSWORD` of `deploy/.env`). Set `NW_GAME_DIR` to your New World install.
-3. Build the content files: `just content`, then `just realm-data <pack.zip>` (see "Content data"). Some tables, and the tutorial's entities, come only from the realm data pack. `just content-status` shows each file and what is missing.
+3. Build the content files from your own New World install: `just content` (see "Content data"). `just content-status` shows each file and what is missing.
 4. Set your domain in `config/edge.toml` and put the certificate of `login.<domain>` and `game.<domain>` where `[tls]` points (see "Login server and launcher"). Run `cargo run -p edge-http -- aws-mirror-certificate` once.
 5. Make the gateway's certificate: `cargo run -p rep-gateway -- generate-certificate` (see "World gateway and test client").
 6. Check that `world_id` is the same in `config/world-director.toml`, `config/sim.toml`, `config/rep-gateway.toml` and `config/social.toml`, and that it is the `[[world]] id` of `config/edge.toml`. The example files match.
@@ -118,7 +118,7 @@ target/release/rep-gateway serve
 
 Start the gateway last, after the sims have their cells. Let players log in only after `social` serves: a login before that gets no chat and no friends.
 
-The tutorial sim is a part of a normal server. While one runs, the director puts each new character there, and the character goes to the open world when the tutorial ends. Without one, a new character starts in the open world at the next of the director's `start_positions`. The tutorial sim needs the level files of `ftue_v2` in the content folder: `collision.bin` and `water.bin`, and `entities.json` from the realm data pack.
+The tutorial sim is a part of a normal server. While one runs, the director puts each new character there, and the character goes to the open world when the tutorial ends. Without one, a new character starts in the open world at the next of the director's `start_positions`. The tutorial sim needs the level files of `ftue_v2` in the content folder: `collision.bin`, `water.bin` and `entities.json`.
 
 Each more open-world sim needs its own `NW_SIM_SIM_ID` and `NW_SIM_METRICS_LISTEN` (see "World simulation"). Expeditions, raids and trials need instance sims: remove the `#` marks of `[instances.launch]` in `config/world-director.toml`, and the director starts and stops them itself. Voice chat needs `voice-server` and the `[voice]` section of `config/social.toml`; without them the game keeps its voice chat off.
 
@@ -150,7 +150,6 @@ Players use the launcher, which they build from this source code: [docs/launcher
 | `just design` | Merges the design files of `content/` over the retail files into `local-data/content/<build>/` (run `just bundle` and `just world` first) |
 | `just check-design` | Checks the design files against the retail files; writes nothing |
 | `just collision` | Builds the collision files of the tutorial, the open world, the 12 expeditions and the 13 trial and raid levels into `local-data/content/<build>/levels/` |
-| `just realm-data <pack.zip>` | Installs the realm data pack and builds the tables made from it (see "Realm data pack") |
 | `just cert [config]` | Makes the TLS certificate of the config's domain: a self-signed one for `localhost`, or a Let's Encrypt one through certbot (see "TLS certificate") |
 | `just live <sims>` | Starts a local test world and the live panel (see "Live panel") |
 | `just capture-check` | Decodes every capture ledger under `local-data/captures/` and prints counts |
@@ -167,7 +166,7 @@ just content
 just content-status
 ```
 
-`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. The capture-made files are never built: when one is missing, the build names it and skips the steps that read it (install the realm data pack, below). `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time. A pack file that a capture tool writes again (for example `slayer-states/` of the private tools repository) is `old` until `content-tool content record <name>` records it as it is now.
+`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. The capture-made files are never built: when one is missing, the build names it and skips the steps that read it. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time. A capture-made file that a capture tool writes again (for example `slayer-states/` of the private tools repository) is `old` until `content-tool content record <name>` records it as it is now.
 
 The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the capture-made files. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
 
@@ -179,7 +178,7 @@ The content folder holds one folder per client build: `local-data/content/<build
 
 `just collision` writes the level collision files `levels/<level>/collision.bin` of the tutorial, the open world, the 12 expedition levels (`nw_dungeon_*`) and the 13 trial and raid levels (`nw_ori_*`, `nw_trial_*`, `nw_raid_*`; about 180 MB in all). A collision file holds the solid shapes of the placed slices of a level, read from the game's physics assets (`.rnr`). It includes the variant capitals as their variation data shows them, and the slices that encounters spawn later. The sims stand the players and mobs on these shapes. A sim does not start without the collision file of its level. See `docs/re/2026-09-20-level-collision.md`.
 
-A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `pack` from the realm data pack (capture-made), `derived` from other content files.
+A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `capture` from recorded retail play (no install holds this data), `derived` from other content files.
 
 | File | Source | Made by | Without it |
 |---|---|---|---|
@@ -194,32 +193,32 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
 | `levels/<level>/quest-volumes.json` | install | `content-tool quest-volumes [levels]` (default: every level with a collision file) | Each quest trigger area step of the level waits 18 m around its map place, not in its volume |
 | `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
-| `levels/ftue_v2/entities.json` | pack | The realm data pack (`just realm-data`), or: `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
+| `levels/ftue_v2/entities.json` | capture | `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
 | `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: the player script runner reads its input names |
 | `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
-| `combat/player-sequences.json` | pack | The realm data pack (`just realm-data`), or: No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
+| `combat/player-sequences.json` | capture | No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
-| `combat/spell-slices.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
+| `combat/spell-slices.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
 | `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
 | `combat/player-slayer.json` | install | `content-tool player-slayer` | The server takes the player's animation numbers from the capture-made table only |
-| `combat/fragment-states.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim does not start: the player script runner needs it |
+| `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim does not start: the player script runner needs it |
 | `combat/player-cage.json` | install | `content-tool player-cage` | The sim does not start: the player script runner needs it |
-| `combat/shot-entities.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
+| `combat/shot-entities.json` | capture | No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
-| `mobs/mob-prefabs.json` | pack | The realm data pack (`just realm-data`), or: `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
+| `mobs/mob-prefabs.json` | capture | `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
 | `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
-| `instances/dungeon-gate-rules.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
-| `instances/dungeon-entrances.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
-| `instances/breach-tiers.json` | pack | The realm data pack (`just realm-data`), or: `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
+| `instances/dungeon-gate-rules.json` | capture | No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
+| `instances/dungeon-entrances.json` | capture | No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
+| `instances/breach-tiers.json` | capture | `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
-| `open-world/town-props.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`cardsurvey` and `townprops.py` of the capture tools) | Station buildings, lights and house plots do not show |
-| `open-world/town-stations.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`townstations`, `stationslices`, `claimtiers` and `townstations.py` of the capture tools) | The settlements have no crafting or refining station |
-| `open-world/encounter-roots.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | The world events show no encounter states |
-| `open-world/encounter-objects.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | World events that wait for a start object do not go on |
+| `open-world/town-props.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `townprops.py` of the capture tools) | Station buildings, lights and house plots do not show |
+| `open-world/town-stations.json` | capture | No tool here. It is mined from the retail captures (`townstations`, `stationslices`, `claimtiers` and `townstations.py` of the capture tools) | The settlements have no crafting or refining station |
+| `open-world/encounter-roots.json` | capture | No tool here. It is mined with `town-props` | The world events show no encounter states |
+| `open-world/encounter-objects.json` | capture | No tool here. It is mined with `town-props` | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
 | `open-world/station-buildings.json` | install | `content-tool station-buildings` | Each station building stands at the tier its town props capture had |
@@ -229,9 +228,9 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
 | `open-world/quest-guide.json` | derived | `content-tool quest-guide` (reads the merged bundle and the open world's world and quest volume files; needs no install). Read by the light client bot, not by the sim | The bots have no quest guide |
-| `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
-| `wars/invasion-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
-| `wars/outpost-structures.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
+| `wars/war-forts.json` | capture | No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
+| `wars/invasion-forts.json` | capture | No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
+| `wars/outpost-structures.json` | capture | No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
 | `activities/music-charts.json` | install | `content-tool music-charts` | Each played note counts as missed |
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
@@ -244,21 +243,7 @@ An older checkout wrote one flat folder (`local-data/content/<table>-<build>.jso
 
 ### Where the content folder lives
 
-One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, blighted-admin, old-client-bot), `content-tool` (its `--content-dir` option reads the variable), every `just` recipe and `scripts/realm-data.sh` read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
-
-### Realm data pack
-
-A few tables come only from retail captures, so no game install can make them: the rows above that start with "The realm data pack". The realm data pack holds those tables, and `breach-tiers`, for the pinned build. It has no captures and no player data. Before the tool writes a pack, it sets every owner state to that of a structure no one owns (no company name, company ID, crest, owner or raid), clears the player at every turret, zeroes the capturing player's IDs in the tutorial table, and drops capture file names, tool notes and capture times.
-
-```bash
-just realm-data realm-data-25810808.zip
-```
-
-Build the install tables first (`just content`). The recipe checks the pack (client build, pack format, checksums, and that every table loads), writes its tables into the build folder of the content folder (`NW_CONTENT_DIR`, default `local-data/content/`) and records them in its manifest. Then it builds the derived tables (`content-tool content build --derived`, the `derived` rows of the table; they read the game install, so set `NW_GAME_DIR` as for `just content`), `ai-data` only if `Server.pak` is there (`NW_SERVER_PAK`, default `local-data/server-pak/Server.pak`; get it with a depot download of the pinned build). A relative zip path starts at the folder you run the command in. The recipe keeps the tables you already have: `--rebuild` builds the derived tables again, and `--replace` replaces pack tables that differ from yours. The zip names its tables `<table>-<build>.json`.
-
-You get the pack from the project's community; it is not on GitHub. The tables come from New World game data and belong to its owners (see "What our licence does not cover").
-
-To make a pack (maintainers): `cargo run --release -p content-tool -- realm-pack make --pack-version <n> --source-commit "$(git rev-parse HEAD)"` writes `realm-data-<build>.zip`, `SHA256SUMS` and `scan-report.txt` into `local-data/realm-pack/` (`--out-dir local-data/realm-pack/v<n>` keeps each version in its own folder; the zip name is the same for every version). The make stops when its privacy scan finds an owner state that still names someone, a war roster with players, the capturing player's IDs anywhere, a Steam ID, an email, an ID written as text or a name-shaped run of words in the binary fields, a field named for a player or an account, or a capture name. A one-word name in binary data looks the same as random bytes, so the scan lists such words in `scan-report.txt`. Read it before you share the pack.
+One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, blighted-admin, old-client-bot), `content-tool` (its `--content-dir` option reads the variable), and every `just` recipe read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
 
 ### Recovery
 
