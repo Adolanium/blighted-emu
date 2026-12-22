@@ -33,8 +33,7 @@ use nw_content::combat::{
     RangedBlock, WeaponRow,
 };
 use nw_content::passive_abilities::Trigger;
-use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Homing, Stance};
-use nw_content::player_sequences::{PlayerSequences, StanceSequences};
+use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::respawn_points::respawn_point;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
@@ -47,8 +46,8 @@ use nw_messages::{
 };
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
-    CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, TrackedBody, armor_rating,
-    armor_share, mob_hit, player_hit, weapon_damage_scale,
+    CharacterBody, Damage, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
+    mob_hit, player_hit, weapon_damage_scale,
 };
 
 use super::anti_cheat::Suspect;
@@ -57,8 +56,8 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, homing_score,
-    nearest_volume, placed_volumes, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, nearest_volume,
+    placed_volumes, turn,
 };
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods};
@@ -230,189 +229,6 @@ impl Vitals {
         self.deaths_door_ms = Some(door_ms);
         self.dead_since_ms = Some(now_ms);
     }
-}
-
-/// One attack the attack key starts: its combo step and kind, its start, and the press it came
-/// from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyAttack {
-    /// The combo step: 0 for the stance's own.
-    pub step: usize,
-    /// Light, heavy or charged.
-    pub kind: AttackKind,
-    /// When it starts.
-    pub started_ms: u64,
-    /// When its attack key was pressed.
-    pub pressed_ms: u64,
-}
-
-/// Whether the charge of a combo step plays after a record ([`AttackKeys::charge_play`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChargePlay {
-    /// None plays.
-    None,
-    /// A melee stance's charge of combo step `step` (0 for the stance's own) has played
-    /// `played_ms`: the key is down and its attack has not started.
-    Plays {
-        /// How long it has played, ms.
-        played_ms: u64,
-        /// Its combo step.
-        step: usize,
-    },
-    /// The key was let go and its buffered attack waits for its start: what played goes on.
-    Waits,
-}
-
-/// How the attack key of a player starts its attacks, by the weapon in its hand
-/// ([`SimWorld::attack_input`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyFire {
-    /// The basic attacks of a melee stance start where the player's action lists start them
-    /// ([`RunnerAttack`]); the keys read along ([`AttackKeys::record`]), and start a shooting
-    /// stance's attacks and a stance's aimed shot ([`AttackKeys::aimed_record`]).
-    Attacks,
-    /// A spread-shot weapon fires through its own request ([`SimWorld::spreadshot`]): the key
-    /// starts no attack and the hand keeps the weapon. Only the client's own weapon keys change
-    /// the hand (live 2026-12-12: a swing guessed from a late shot request took the back-bar
-    /// sword in hand while the client held the blunderbuss).
-    SpreadShot,
-    /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
-    /// fires the shots its script fires ([`super::script_events`]): the key starts no attack of
-    /// its own. A staff's cast is its spell's, which the runner casts.
-    /// A magic weapon also lands the melee swings its script plays: the void blade's light and heavy attacks.
-    SeenShots,
-}
-
-impl KeyFire {
-    /// How the key fires with `held` in the hand (`None`: no weapon), by `data`.
-    pub fn of(data: &CombatData, held: Option<&WeaponRow>) -> Self {
-        match held {
-            Some(weapon) if weapon.spread_shot => Self::SpreadShot,
-            Some(weapon)
-                if data
-                    .player_sequences()
-                    .stance(weapon.stance)
-                    .is_some_and(StanceSequences::shoots)
-                    || data.stance(weapon.stance).is_some_and(Self::casts_only) =>
-            {
-                Self::SeenShots
-            }
-            _ => Self::Attacks,
-        }
-    }
-
-    /// Whether `stance` is a magic weapon's: it has a basic attack, none of them is a melee hit
-    /// ([`SimWorld::swings`]), and it has no aimed shot (a bow or a gun aims: [`Stance::aimed`]).
-    /// The fire staff, the life staff, the ice gauntlet and the void gauntlet. Their keys took their own light or heavy from the press and release times while
-    /// the runner and the client played another (Observed, VM 2026-12-10, ice gauntlet: the
-    /// keys made a light at the release of record 8238 and the server cast `IceMagic_Primary` at
-    /// 12:48:50.298, while the runner and the client played `Ability_IceMagic_Heavy` from record
-    /// 8226).
-    fn casts_only(stance: &Stance) -> bool {
-        stance.aimed.is_none()
-            && [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
-                .into_iter()
-                .any(|kind| stance.attack(kind).is_some())
-            && !SimWorld::swings(stance)
-    }
-}
-
-/// The root motion of the basic attack `attack` (its action's `AnimationDrivenMotion`,
-/// [`BasicAttack::motion`]) moves `body` from `since_ms` after its start on (below 0: it starts
-/// that much later): the records the body took since the start are taken again with it, over
-/// `ground` with the sea at `sea_level_m`, and a movement key ends it from its next attack's
-/// start on ([`BasicAttack::next_attack_from_ms`], [`TrackedBody::start_attack`]); with
-/// `target`, the body its `Homing` clip takes it to ([`homing_body`]), the clip moves it there
-/// instead. Gives where the attack started; `None` for an attack that leaves the motion to the
-/// keys. The sim calls it for every basic attack the attack key starts
-/// ([`SimWorld::attack_input`]); the replays of retail captures call it so too (`content-tool`
-/// `own_replay`).
-pub fn start_attack_motion(
-    body: &mut TrackedBody,
-    attack: &BasicAttack,
-    target: Option<CharacterBody>,
-    since_ms: f32,
-    ground: &(impl Ground + ?Sized),
-    sea_level_m: f32,
-) -> Option<Position> {
-    let motion = Arc::new(attack.motion.clone()?);
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let keys_from_ms = attack.next_attack_from_ms() as f32;
-    // The body rolls in the attack's cancel windows, as the sim's dodge
-    // ([`PlayingAttack::dodge_free`]).
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let dodge_windows_ms = attack.dodge_cancel_ms.as_ref().map(|windows| {
-        windows
-            .iter()
-            .map(|[from, until]| [*from as f32, *until as f32])
-            .collect()
-    });
-    Some(body.start_attack(
-        motion,
-        (keys_from_ms, dodge_windows_ms),
-        target,
-        since_ms,
-        ground,
-        sea_level_m,
-    ))
-}
-
-/// The body that the `Homing` clip of the melee attack `attack` takes a player at `from` to,
-/// with the aim `aim`, among `places` ([`SimWorld::melee_facing`]: the target the attack's swing
-/// turns to); `None` for an attack without the clip or with no target in its reach.
-pub(super) fn homing_body(
-    attack: &BasicAttack,
-    from: Position,
-    aim: Aim,
-    places: &[(u64, Position, Capsule)],
-) -> Option<CharacterBody> {
-    let AttackHit::Melee { homing, .. } = &attack.hit else {
-        return None;
-    };
-    let (at, body) = SimWorld::melee_facing(homing.as_ref(), from, aim, places)?.1?;
-    Some(body.body_at(at))
-}
-
-/// [`homing_body`] among the bodies `characters`, for a player that looks along the yaw
-/// `facing`: the replays of retail captures, which know a mob's place and its capsule
-/// (`content-tool` `own_replay`).
-pub fn homing_body_among(
-    attack: &BasicAttack,
-    from: Position,
-    facing: Option<f32>,
-    characters: &[CharacterBody],
-) -> Option<CharacterBody> {
-    let places: Vec<(u64, Position, Capsule)> = (0..)
-        .zip(characters)
-        .map(|(index, body)| {
-            let at = Position {
-                x: body.x,
-                y: body.y,
-                z: body.feet_m,
-            };
-            let capsule = Capsule {
-                radius_m: body.radius_m,
-                height_m: body.height_m,
-                half_line_m: body.half_line_m,
-            };
-            (index, at, capsule)
-        })
-        .collect();
-    let aim = Aim {
-        facing,
-        ..Aim::default()
-    };
-    homing_body(attack, from, aim, &places)
-}
-
-/// Whether `record` names, in its input row 1, a sequence whose retail follow-up the server
-/// starts at once, not at the release ([`PlayerSequences::follow_up`]): a chained charge whose
-/// charged attack starts in the next record ([`AttackKeys::name_charge`]).
-pub fn names_answered_charge(sequences: &PlayerSequences, record: &InputRecord) -> bool {
-    record
-        .slayer_input()
-        .and_then(|input| sequences.follow_up(input.sequence))
-        .is_some_and(|follow_up| !follow_up.at_release)
 }
 
 /// A health amount as the `f32` of the wire (hit messages, the vitals block).
@@ -759,38 +575,6 @@ enum RemoteBlow {
 
 /// Milliseconds per client input record (retail: 34 ms apart, median; input note).
 pub const INPUT_RECORD_MS: u16 = 33;
-
-/// The client's input records per second while its input is not throttled (frame time 0.0333 s).
-const RECORDS_PER_SECOND: u16 = 30;
-/// [`RECORDS_PER_SECOND`] as a rate.
-const RECORDS_PER_S: f32 = RECORDS_PER_SECOND as f32;
-/// A 30 Hz input record in [`record_share`] units.
-pub const ONE_RECORD_SHARE: u32 = 1_000;
-/// The longest frame time a record counts, in [`record_share`] units: a record of the client's
-/// throttled 20 Hz input (0.05 s). No retail record has a longer one, and a longer one would let
-/// a client make its holds shorter than they are.
-const THROTTLED_RECORD_SHARE: u32 = 1_500;
-
-/// The frame time `frame_s` of one input record in 30 Hz records, in thousandths: 1,000 for a
-/// 30 Hz record, 1,500 for a record of the throttled 20 Hz input; at most 1,500.
-///
-/// Observed (heavy hold study 2026-11-29, 1,220 retail ledgers): the frame time of every retail
-/// record was 0.0333 s or 0.05 s (15 % of the records of a sixth of the ledgers), and retail
-/// started the hold of an attack by the time held, not by the records: the hold `39` after the
-/// press start `9840` came 19 records after the press in 1,848 holds of 30 Hz records (633 ms)
-/// and 13 records after it in all 38 holds of 20 Hz records (650 ms), for example
-/// `02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_22_destroyshrine-The-Plot-against-Prydwen`
-/// 424,984 ms into the ledger (press record 10847, hold start 10860). Counted by records, a 20 Hz
-/// client's hold took 950 ms, and its heavy attacks stopped.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to 0..=1,500 first"
-)]
-pub fn record_share(frame_s: f32) -> u32 {
-    let share = (frame_s * RECORDS_PER_S * ONE_RECORD_SHARE as f32).round();
-    share.clamp(0.0, THROTTLED_RECORD_SHARE as f32) as u32
-}
 
 /// How far behind the last record a record may come and still be an older copy; a record
 /// further behind is the client's new count. The client starts its record counter again at 1
@@ -2245,14 +2029,6 @@ impl SimWorld {
         }
     }
 
-    /// Whether `stance` has a melee basic attack.
-    fn swings(stance: &Stance) -> bool {
-        [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
-            .into_iter()
-            .filter_map(|kind| stance.attack(kind))
-            .any(|attack| matches!(attack.hit, AttackHit::Melee { .. }))
-    }
-
     /// Lands the player attacks due at `now_ms` ([`SimWorld::land`]), then the projectiles that
     /// got to their mob ([`SimWorld::projectile_flights_due`]). A melee attack waits through its
     /// damage window for a target.
@@ -2444,30 +2220,6 @@ impl SimWorld {
             .collect()
     }
 
-    /// The target of the homing `homing` of a player at `from` with the aim `aim` among `places`:
-    /// the locked target when it is in reach, else the best one in reach at the aim's yaw
-    /// ([`homing_score`]); `None` when none is.
-    fn homing_target(
-        homing: &Homing,
-        from: Position,
-        aim: Aim,
-        places: &[(u64, Position, Capsule)],
-    ) -> Option<u64> {
-        let best = |facing: Option<f32>, wanted: Option<u64>| {
-            places
-                .iter()
-                .filter(|(mob, _, _)| wanted.is_none_or(|wanted| wanted == *mob))
-                .filter_map(|(mob, at, body)| {
-                    Some((homing_score(homing, from, facing, *at, *body)?, *mob))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, mob)| mob)
-        };
-        aim.lock_target
-            .and_then(|lock| best(None, Some(lock)))
-            .or_else(|| best(Some(aim.facing?), None))
-    }
-
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
     /// ([`SimWorld::cast`]).
     pub(super) fn land(
@@ -2513,26 +2265,6 @@ impl SimWorld {
                 self.fire(swing, Shot::hit_scan(range_m), position, &places, now_ms)
             }
         }
-    }
-
-    /// The yaw a player at `from` faces in a melee attack with `aim`: toward the target of the
-    /// attack's homing when one is in its reach (the clip turns the attacker,
-    /// `ApplyRotationDuringCameraLock` toward a locked one), else the aim's; with the homing
-    /// target's place and body.
-    fn melee_facing(
-        homing: Option<&Homing>,
-        from: Position,
-        aim: Aim,
-        places: &[(u64, Position, Capsule)],
-    ) -> Option<(f32, Option<(Position, Capsule)>)> {
-        let target = homing
-            .and_then(|homing| Self::homing_target(homing, from, aim, places))
-            .and_then(|target| places.iter().find(|(mob, _, _)| *mob == target))
-            .map(|(_, at, body)| (*at, *body));
-        target
-            .map(|(at, _)| yaw_toward(from, at))
-            .or(aim.facing)
-            .map(|facing| (facing, target))
     }
 
     /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
@@ -4060,27 +3792,6 @@ mod tests {
         let mut world = fight_at(x);
         tick(&mut world, NOW);
         world
-    }
-
-    /// Heavy hold study 2026-11-29: every retail record's frame time is 0.0333 or 0.05 s, and a
-    /// longer one counts as 0.05 s.
-    #[test]
-    fn a_record_counts_its_frame_time_in_30_hz_records() {
-        const THIRTY_HZ_S: f32 = 1.0 / 30.0;
-        const TWENTY_HZ_S: f32 = 0.05;
-        const ONE_SECOND_S: f32 = 1.0;
-        assert_eq!(record_share(THIRTY_HZ_S), ONE_RECORD_SHARE);
-        assert_eq!(record_share(TWENTY_HZ_S), THROTTLED_RECORD_SHARE);
-        assert_eq!(
-            record_share(ONE_SECOND_S),
-            THROTTLED_RECORD_SHARE,
-            "no longer hold"
-        );
-        assert_eq!(
-            record_share(crate::camera::RecordView::default().frame_s()),
-            ONE_RECORD_SHARE,
-            "a record without a frame time"
-        );
     }
 
     fn amount(hit: u32) -> f32 {
