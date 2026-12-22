@@ -11,7 +11,6 @@ use bevy_ecs::entity::Entity;
 use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
 use nw_sim_core::among::AmongCharacters;
@@ -19,7 +18,9 @@ use nw_sim_core::character::{ROAD_SPRINT_SPEED_MOD, ScriptedStep, yaw_axes};
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
-use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit, SpellPlace};
+use nw_sim_core::slayer_script::components::{
+    ComponentTables, GatheringWork, InteractionPlace, PlayerHit, SpellPlace,
+};
 use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
@@ -42,10 +43,11 @@ use super::crafting::crafting_tag;
 use super::gathering::script_gather;
 use super::gear::{Gear, HandMove, ItemReason};
 use super::ice_pylons::PYLON_INSTANCE_TYPE;
+use super::music::ScriptPerformance;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
-    BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
-    road_under, script_abilities, script_body, script_gear, script_state,
+    BodyClock, LastStep, Surroundings, UseFacts, control_byte, held_status_effects,
+    mapped_abilities, road_under, script_abilities, script_body, script_gear, script_state,
 };
 use super::{Player, SimWorld, duel, unix_ns};
 
@@ -151,16 +153,18 @@ pub(super) struct WorldFacts {
     pub(super) encumbrance: f32,
     /// It wears the tool of the object it gathers, or the object needs none.
     pub(super) gathering_item_valid: bool,
-    /// The `GatheringType` of the object it gathers; empty for none.
-    pub(super) gathering_type: String,
+    /// The work of the object it gathers.
+    pub(super) gathering: GatheringWork,
     /// The tag of the animation its gather plays.
     pub(super) gathering_tag: Option<u32>,
+    /// Where it goes for its gather.
+    pub(super) gather_place: Option<InteractionPlace>,
     /// It has a crafting station open.
     pub(super) at_station: bool,
     /// The tag of the animation of the crafting station it has open.
     pub(super) crafting_tag: Option<&'static str>,
-    /// The stage of the performance it plays in; `Unknown` (0) for none.
-    pub(super) performance: PerformanceStage,
+    /// The performance it plays in.
+    pub(super) performance: ScriptPerformance,
     /// It is in the tutorial.
     pub(super) in_tutorial: bool,
 }
@@ -465,9 +469,9 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina, the loaded ammo, the worn stacks and the place of
-/// a spell of `player` at `now_ms`, and gives back the other events, in order. A cost over time is its table cost a second
-/// (`FUN_1446146f0`).
+/// Applies what the script asks of the stamina, the mount's stamina, the loaded ammo, the worn
+/// stacks and the place of a spell of `player` at `now_ms`, and gives back the other events, in
+/// order. A cost over time is its table cost a second (`FUN_1446146f0`).
 fn spend_costs(
     player: &mut Player,
     events: Vec<StepEvent>,
@@ -514,6 +518,9 @@ fn spend_costs(
                         }
                     }
                 }
+            }
+            StepAction::MountStamina { change, delay_s } => {
+                player.mount.script_pay(change, delay_s);
             }
             StepAction::AimEnds => player.script.spell_place = None,
             // The place is as far as the spell goes ([`super::abilities`]), so the ray of a known
@@ -594,10 +601,27 @@ pub(super) fn run_record(
         .iter()
         .map(|cooldown| (cooldown.consumable, cooldown.end_us))
         .collect();
+    let limit_reached = |limit: &str| {
+        let rules = content.loot_limits.as_ref();
+        rules.is_some_and(|rules| player.loot.limit_reached(rules, limit, unix_ns(server_ms)))
+    };
+    let uses = UseFacts {
+        rules: &content.item_rules,
+        in_combat: player.combat.in_combat(),
+        mounted: player.tracked.is_mounted(),
+        limit_reached: &limit_reached,
+    };
     let gear = player
         .gear
         .as_ref()
-        .map(|gear| script_gear(data.player_items(), gear, player.tracked.equip_load()))
+        .map(|gear| {
+            script_gear(
+                data.player_items(),
+                gear,
+                player.tracked.equip_load(),
+                &uses,
+            )
+        })
         .unwrap_or_default();
     let feet = player.tracked.position();
     let body = script_body(
@@ -616,6 +640,7 @@ pub(super) fn run_record(
             encumbrance: facts.world.encumbrance,
             gathering_item_valid: facts.world.gathering_item_valid,
             gathering_tag: facts.world.gathering_tag,
+            gather_place: facts.world.gather_place,
             at_station: facts.world.at_station,
             crafting_tag: facts.world.crafting_tag,
             obstacles: TraversalFacts::ahead(ground.ground, feet, player.tracked.traversal_way()),
@@ -626,6 +651,7 @@ pub(super) fn run_record(
                 now_ms,
             ),
             performance: facts.world.performance,
+            attributes: player.attribute_values(content),
             emote_allowed: emote_allowed(content, player, facts.record),
             in_tutorial: facts.world.in_tutorial,
             road: road_under(ground.ground, feet),
@@ -654,7 +680,6 @@ pub(super) fn run_record(
             .any(|mode| tables.modes_without_mounts.contains(&mode.to_lowercase())),
         in_housing_plot: player.travel.inside().is_some(),
         ownership_messages: std::mem::take(&mut player.script.messages),
-        ..PlayerBuses::default()
     };
     let hit = player.script.hit.take();
     if let Some(key) = facts.record.quick_slot_key() {
@@ -680,7 +705,7 @@ pub(super) fn run_record(
             gear: &gear,
             state,
             spell_place: player.script.spell_place.take(),
-            gathering_type: &facts.world.gathering_type,
+            gathering: facts.world.gathering,
             cooldowns,
             buses,
             status_effects: held_status_effects(&player.status_effects, rules),
@@ -1045,17 +1070,19 @@ impl SimWorld {
             // A share of some tenths.
             #[allow(clippy::cast_possible_truncation)]
             encumbrance: self.encumbrance_share(entity) as f32,
-            gathering_item_valid: gather
-                .and_then(|gather| gather.tool_slot)
-                .is_none_or(|slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some())),
-            gathering_type: gather
-                .and_then(|gather| gather.kind)
-                .unwrap_or_default()
-                .to_owned(),
+            // off with no gather (`FUN_142c627e0`): the script opens the inventory only then
+            gathering_item_valid: gather.is_some_and(|gather| {
+                let wears = |slot| gear.is_some_and(|gear| gear.worn_item(slot).is_some());
+                gather.tool_slot.is_none_or(wears)
+            }),
+            gathering: gather.map(|gather| gather.work).unwrap_or_default(),
             gathering_tag: gather.and_then(|gather| gather.tag),
+            gather_place: gather.and_then(|gather| gather.place),
             at_station: player.station.is_some(),
             crafting_tag: player.station.as_deref().and_then(crafting_tag),
-            performance: self.performances.stage_of(number),
+            performance: self
+                .performances
+                .script_performance(number, &self.content.music),
             in_tutorial: self.tutorials.contains_key(&number),
         })
     }
@@ -1086,12 +1113,13 @@ mod tests {
                 game_modes: PlayerGameModes::default(),
                 interaction: Interaction::None,
                 encumbrance: rest.encumbrance,
-                gathering_item_valid: true,
-                gathering_type: String::new(),
+                gathering_item_valid: false,
+                gathering: GatheringWork::default(),
                 gathering_tag: None,
+                gather_place: None,
                 at_station: false,
                 crafting_tag: None,
-                performance: PerformanceStage::Unknown,
+                performance: ScriptPerformance::default(),
                 in_tutorial: false,
             }
         );

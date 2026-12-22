@@ -14941,6 +14941,7 @@ mod tests {
         const NODE_TARGET: u8 = 0x5b;
         /// The records at the station before its craft starts.
         const STATION_RECORDS: u16 = 5;
+        const OPENED_WITH: u64 = 5;
         let layout = nw_content::layout::repo_layout();
         let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
         let rows = crate::config::tests::committed().combat.rows();
@@ -14996,12 +14997,11 @@ mod tests {
             &|gatherable| gatherable.by_hand() && gatherable.fragment.as_deref() == Some(PONDERING),
             &format!("by hand of gathering fragment {PONDERING}"),
         );
-        // Each case runs in a new world: the player asks for `kind`, `open` starts its use, and
-        // its records hold the inputs of the activity `activity` gives for their place from the
-        // first. A gather's records ask for it themselves (`asked`), and its input opens it.
+        // Each case runs in a new world: `open` starts the use, each record carries the request
+        // `asked` and holds the inputs of the activity `activity` gives for its place from the
+        // first. A gather's input opens it.
         // The first slot's sequences and starts it sends in `records` records.
-        let sequences = |kind: u8,
-                         asked: Option<InteractionRequest>,
+        let sequences = |asked: InteractionRequest,
                          open: &dyn Fn(&mut SimWorld, Entity),
                          activity: &dyn Fn(u16) -> ClientActivity,
                          records: u16|
@@ -15012,9 +15012,6 @@ mod tests {
                 gatherables.clone(),
                 &[&vein, &by_hand, &chest, &handpicked, &pondered],
             );
-            if asked.is_none() {
-                let _ = world.ask_interaction(&a, Some(kind));
-            }
             open(&mut world, entity);
             let at = world
                 .world
@@ -15037,31 +15034,25 @@ mod tests {
                 let controls = standing().with_activity(activity(counter - FIRST));
                 let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
                 before = controls;
-                match asked {
-                    Some(request) => {
-                        let input = ClientInputMsg {
-                            records: vec![record],
-                            ..ClientInputMsg::default()
-                        }
-                        .interacting(
-                            nw_messages::client_input::Bit8::of_interaction(request, &[])
-                                .expect("request body"),
-                        );
-                        let _ = world.client_input(&a, &input, now);
-                        assert!(
-                            gathering::script_gather(
-                                &world.open_gathers,
-                                &world.content.gatherables,
-                                1
-                            )
-                            .is_some(),
-                            "the gather runs from its first record: record {counter}"
-                        );
-                    }
-                    None => {
-                        let _ = world.move_from_input(&a, &[record], now);
-                    }
+                let input = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
                 }
+                .interacting(
+                    nw_messages::client_input::Bit8::of_interaction(asked, &[])
+                        .expect("request body"),
+                );
+                let _ = world.client_input(&a, &input, now);
+                assert!(
+                    asked.kind != GATHER_KIND
+                        || gathering::script_gather(
+                            &world.open_gathers,
+                            &world.content.gatherables,
+                            1
+                        )
+                        .is_some(),
+                    "the gather runs from its first record: record {counter}"
+                );
                 now += FRAME_MS;
                 let out = tick(&mut world, now);
                 for (child, value) in alc_children(&states_of(&world, &out.messages, &a, 1)) {
@@ -15091,13 +15082,7 @@ mod tests {
             }
         };
         let gathered = |gatherable: &str, records: u16| {
-            sequences(
-                GATHER_KIND,
-                Some(gather_request(gatherable)),
-                &|_, _| {},
-                &gathering,
-                records,
-            )
+            sequences(gather_request(gatherable), &|_, _| {}, &gathering, records)
         };
         for (gatherable, retail) in [
             (&vein, MINING_SEQUENCE),
@@ -15126,15 +15111,19 @@ mod tests {
             (&[HANDCRAFTING_SEQUENCE][..], 1),
             "{chest}: one loot, one start, as retail: {loot:?} {loot_starts:?}"
         );
+        // Retail's records carry the station's request for as long as it is open
+        // (`Playthrough_Part_17` 1970.1 s: 545 requests in 27.2 s).
         let (smelting, _) = sequences(
-            CRAFTING_STATION_KIND,
-            None,
+            InteractionRequest {
+                interaction: OPENED_WITH,
+                kind: CRAFTING_STATION_KIND,
+                gatherable: None,
+                ..gather_request(&vein)
+            },
             &|world, entity| {
-                world
-                    .world
-                    .get_mut::<Player>(entity)
-                    .expect("player")
-                    .station = Some(SMELTER.to_owned());
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.station = Some(SMELTER.to_owned());
+                player.station_interaction = Some(OPENED_WITH);
             },
             &|place| {
                 if place < STATION_RECORDS {
