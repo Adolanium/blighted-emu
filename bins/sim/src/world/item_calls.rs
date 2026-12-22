@@ -22,6 +22,7 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::starter::{KitItem, StarterKits};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::gear::record;
+use nw_messages::item_calls::loadout_status;
 use nw_messages::items::SYNC_OWNED;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -46,6 +47,8 @@ use nw_world::settlements::{settlement_storage, settlement_wire_id};
 
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
+/// The interaction kind of a gear set choice on the player itself (`EquipGearSet`).
+pub(super) const EQUIP_GEAR_SET_KIND: u8 = 84;
 /// The name the accept of an opened bag of dropped items carries (retail 3743 at the open).
 const DROPPED_ITEMS_NAME: &[u8] = b"@inv_DroppedItems";
 /// The name of a refusal (retail sends a name only with an accept).
@@ -333,13 +336,7 @@ impl SimWorld {
                 }
             }
             ItemCallMsg::SwitchToLoadout { loadout, .. } => {
-                let content = Arc::clone(&self.content);
-                let status = self.with_gear(entity, |gear, _| {
-                    gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id))
-                });
-                if let Some(status) = status {
-                    self.loadout_status(entity, number, status, loadout);
-                }
+                self.switch_to_loadout(entity, number, loadout);
             }
             ItemCallMsg::SavePaperdollToLoadout { loadout, .. } => {
                 let content = Arc::clone(&self.content);
@@ -486,6 +483,56 @@ impl SimWorld {
         if let Some(Err(refusal)) = self.with_gear(entity, |gear, _| act(gear)) {
             tracing::debug!(?refusal, what, "item move refused");
         }
+    }
+
+    /// Player `number` (`entity`) puts on loadout `loadout` and gets the status of it (5497),
+    /// which this returns; `None` without gear.
+    fn switch_to_loadout(&mut self, entity: Entity, number: u64, loadout: u8) -> Option<u32> {
+        let content = Arc::clone(&self.content);
+        let status = self.with_gear(entity, |gear, _| {
+            gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id))
+        })?;
+        self.loadout_status(entity, number, status, loadout);
+        Some(status)
+    }
+
+    /// The gear set `gear_set` that the interaction request of `connection`'s client names.
+    pub(super) fn note_gear_set(&mut self, connection: &ConnectionRef, gear_set: Option<u8>) {
+        if let Some(&entity) = self.by_connection.get(connection)
+            && let Some(mut player) = self.world.get_mut::<Player>(entity)
+        {
+            player.asked_gear_set = gear_set;
+        }
+    }
+
+    /// Player `number` (`entity`) picks a gear set with interaction `request` on itself (Observed:
+    /// the target is the player's own entity): the loadout its request names goes on, its status
+    /// (5497) goes out, then the answer (3743). Observed:
+    /// status 0 then accepted (`CTF04` 61.022 s loadout 9, `CTF03` 34.350 s and
+    /// `FFA_LightningStrikeDeath` 17.663 s loadout 7, `FFA_BallLightningDeath` 63.135 s loadout
+    /// 4), a failed status then refused (`CTF04`, the repeat of the same press). It gives nothing
+    /// that the 5442 does not.
+    pub(super) fn equip_gear_set(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let connection = player.connection.clone();
+        let switched = player
+            .asked_gear_set
+            .and_then(|gear_set| self.switch_to_loadout(entity, number, gear_set));
+        let answer = if switched == Some(loadout_status::CHANGE_SUCCESS) {
+            GATHER_ACCEPTED
+        } else {
+            GATHER_BUSY
+        };
+        let answer = gather_answer(number, request, answer, name);
+        send_now(&mut self.combat_messages, &connection, &[answer]);
     }
 
     /// Sends loadout status `status` of loadout `loadout` to player `number` (`entity`).
@@ -1319,16 +1366,17 @@ mod tests {
         use crate::player_content::PlayerContent;
         use crate::world::OWN_CARD_DELAY_MS;
         use crate::world::attack::Vitals;
+        use crate::world::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, POTION, kits};
         use crate::world::gear::{Gear, ItemReason};
-        use crate::world::item_calls::UsedFrom;
+        use crate::world::item_calls::{EQUIP_GEAR_SET_KIND, NO_NAME, OPEN_STORAGE_KIND, UsedFrom};
         use crate::world::tests::{
             NOW, SERVER_TIME, connection, join, messages_to, own_member_states, tick,
             world_with_spawns,
         };
-        use crate::world::{Player, SimWorld, item_calls::OPEN_STORAGE_KIND};
+        use crate::world::{Player, SimWorld, gather_answer};
         use nw_content::equip_load::EquipLoads;
-        use nw_messages::item_calls::LOCATION_BAG;
+        use nw_messages::item_calls::{LOCATION_BAG, LoadoutStatusMsg, loadout_status};
         use nw_messages::keyed_list::{KeyedList, MapChange};
         use nw_messages::{GlobalStorageState, MemberState, StorageCounts};
 
@@ -2142,6 +2190,69 @@ mod tests {
                 0,
                 "stored at the settlement"
             );
+        }
+
+        /// Retail `CTF04` 61.022 s: the interaction with itself that names loadout 9 got 5497
+        /// status 0 of loadout 9, then 3743 status 1 with no name; its repeat got a failed 5497
+        /// and 3743 status 2. Loadout 10 is one the player does not have.
+        #[test]
+        fn a_gear_set_interaction_puts_on_the_loadout_its_request_names() {
+            const OWN_BODY: [u8; RAW_ID_LEN] = [
+                0x32, 0xf1, 0xc7, 0xbf, 0x51, 0xd6, 0x31, 0xe1, 0x61, 0x79, 0x53, 0x62, 0xa2, 0x88,
+                0x27, 0xbf,
+            ];
+            const OWN_INTERACTION: u64 = 8_577_472_126_237_473_235;
+            const SAVED: u8 = 9;
+            let mut world = world();
+            let entity = world.by_connection[&connection(1)];
+            world.with_gear(entity, |gear, _| gear.save_to_loadout(SAVED, Vec::new()));
+            tick(&mut world, NOW);
+            for (gear_set, interaction, loadout_answer, answer) in [
+                (
+                    SAVED,
+                    OWN_INTERACTION,
+                    loadout_status::CHANGE_SUCCESS,
+                    GATHER_ACCEPTED,
+                ),
+                (
+                    SAVED + 1,
+                    OWN_INTERACTION + 1,
+                    loadout_status::CHANGE_FAILURE_INDEX,
+                    GATHER_BUSY,
+                ),
+            ] {
+                let request = InteractionRequest {
+                    target: OWN_BODY,
+                    target_entity: nw_messages::facet_of_raw_id(&OWN_BODY),
+                    interaction,
+                    kind: EQUIP_GEAR_SET_KIND,
+                    gatherable: None,
+                };
+                world.note_gear_set(&connection(1), Some(gear_set));
+                world.interact(&connection(1), request, NO_NAME, NOW);
+                let sent: Vec<ServerMessage> = messages_to(&tick(&mut world, NOW).messages, 1)
+                    .into_iter()
+                    .filter(|message| {
+                        matches!(
+                            message,
+                            ServerMessage::LoadoutStatus(_)
+                                | ServerMessage::InteractionValidated(_)
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    sent,
+                    [
+                        ServerMessage::LoadoutStatus(LoadoutStatusMsg::to(
+                            1,
+                            loadout_answer,
+                            gear_set
+                        )),
+                        gather_answer(1, request, answer, NO_NAME),
+                    ]
+                );
+            }
+            assert_eq!(gear_of(&world).loadout_swaps(), 1, "one switch");
         }
 
         #[test]

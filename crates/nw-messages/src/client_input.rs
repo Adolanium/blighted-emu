@@ -626,19 +626,35 @@ impl Bit8 {
         let Self::Body(body) = self else {
             return None;
         };
-        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
-        for _ in 0..LONG_STRINGS_11_TO_14 {
-            let length = usize::try_from(reader.wide_prefixed().ok()?).ok()?;
-            reader.bytes(length).ok()?;
-        }
-        reader.f32().ok()?;
-        reader.u8().ok()?;
-        reader.u8().ok()?;
+        let mut reader = Self::at_counters(body)?;
         Some(InteractionAction {
             item: reader.u32().ok()?,
             count: reader.u8().ok()?,
             action: reader.u32().ok()?,
         })
+    }
+
+    /// The gear set a body names (step 31, its `u8`); `None` for an empty body or one too short.
+    ///
+    /// Observed (interaction kind 84 `EquipGearSet`): 9 in `CTF04` 61.022 s, 7 in `CTF03`
+    /// 34.350 s, 4 in `FFA_BallLightningDeath` 63.135 s, each the loadout of the 5497 that
+    /// answers it.
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        let Self::Body(body) = self else {
+            return None;
+        };
+        let mut reader = Self::at_counters(body)?;
+        reader.bytes(LONG_COUNTERS_LEN).ok()?;
+        skip_long_strings_26_to_29(&mut reader).ok()?;
+        reader.u32().ok()?;
+        reader.u8().ok()
+    }
+
+    /// The long body `body` from its step 19 on.
+    fn at_counters(body: &[u8]) -> Option<Reader<'_>> {
+        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
+        skip_long_name_to_flags(&mut reader).ok()?;
+        Some(reader)
     }
 }
 
@@ -1594,6 +1610,16 @@ impl ClientInputMsg {
             bit_8.interaction_action()
         })
     }
+
+    /// The gear set of the interaction of [`ClientInputMsg::interaction`]
+    /// ([`Bit8::interaction_gear_set`]).
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        self.records.iter().find_map(|record| {
+            let bit_8 = record.bit_8.as_ref()?;
+            bit_8.interaction()?;
+            bit_8.interaction_gear_set()
+        })
+    }
 }
 
 impl BodyCodec for ClientInputMsg {
@@ -2061,19 +2087,9 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     skip_string(reader)?;
     reader.bytes(LONG_AFTER_NAME_LEN)?;
     reader.boolean()?;
-    for _ in 0..LONG_STRINGS_11_TO_14 {
-        skip_string(reader)?;
-    }
-    reader.f32()?;
-    if reader.boolean()? {
-        reader.bytes(LONG_VECTORS_LEN)?;
-    }
-    reader.boolean()?;
+    skip_long_name_to_flags(reader)?;
     reader.bytes(LONG_COUNTERS_LEN)?;
-    reader.prefixed()?;
-    reader.u32()?;
-    reader.prefixed()?;
-    skip_string(reader)?;
+    skip_long_strings_26_to_29(reader)?;
     reader.bytes(LONG_STEPS_30_31_LEN)?;
     reader.boolean()?;
     reader.u32()?;
@@ -2082,6 +2098,27 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     reader.boolean()?;
     let used = before - reader.remaining();
     Ok(&start[..used])
+}
+
+/// Steps 11 to 18 of a long body: four strings, an `f32`, the flagged vectors and a flag.
+fn skip_long_name_to_flags(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    for _ in 0..LONG_STRINGS_11_TO_14 {
+        skip_string(reader)?;
+    }
+    reader.f32()?;
+    if reader.boolean()? {
+        reader.bytes(LONG_VECTORS_LEN)?;
+    }
+    reader.boolean()?;
+    Ok(())
+}
+
+/// Steps 26 to 29 of a long body: an integer, a `u32`, an integer and a string.
+fn skip_long_strings_26_to_29(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    reader.prefixed()?;
+    reader.u32()?;
+    reader.prefixed()?;
+    skip_string(reader)
 }
 
 /// A retail input of three records, for tests: one input of a shared retail capture of an
@@ -3068,6 +3105,35 @@ mod tests {
         };
         let cut = Bit8::Body(body[..NAME_LENGTH_AT].to_vec());
         assert_eq!(cut.interaction_action(), None, "too short for the action");
+        assert_eq!(
+            cut.interaction_gear_set(),
+            None,
+            "too short for the gear set"
+        );
+    }
+
+    #[test]
+    fn a_gear_set_interaction_names_its_loadout() {
+        // Retail kind 84: `CTF04` 61.022 s (answered with 5497 loadout 9) and
+        // `FFA_BallLightningDeath` 63.135 s (loadout 4), all 130 bytes of each.
+        const HEAD: &str = concat!(
+            "32f1c7bf51d631e161795362a28827bfe131d651bfc7f13277094d741332f9d35400d2a12281bce481bf",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000",
+        );
+        const TAIL: &str = "0000000000000000000000000000000000000000000000";
+        const EQUIP_GEAR_SET: u8 = 84;
+        for (steps_30_31, gear_set) in [("0000000009", 9), ("790f02d504", 4)] {
+            let bytes = hex::decode(format!("{HEAD}{steps_30_31}{TAIL}")).expect("hex");
+            let bit_8 = Bit8::Body(bytes.clone());
+            assert_eq!(
+                bit_8.interaction().map(|request| request.kind),
+                Some(EQUIP_GEAR_SET)
+            );
+            assert_eq!(bit_8.interaction_gear_set(), Some(gear_set));
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(read_long_body(&mut reader).expect("a body"), bytes);
+        }
     }
 
     #[test]

@@ -1283,6 +1283,8 @@ struct Player {
     course: quick_course::PlayerCourse,
     /// The last open-world interaction its client asked for ([`LastInteraction`]).
     last_interaction: Option<LastInteraction>,
+    /// The gear set its last interaction request names ([`item_calls::EQUIP_GEAR_SET_KIND`]).
+    asked_gear_set: Option<u8>,
     /// The open-world interaction it runs and the interact tags of its object, from its start
     /// to the client's end of it (`TaskInteract`).
     open_interaction: Option<(u64, Vec<String>)>,
@@ -2782,8 +2784,7 @@ impl SimWorld {
             other => (None, other),
         };
         if let Some(gather) = gather {
-            self.note_summoning_choice(connection, input.interaction_action());
-            self.interact(connection, gather, &input.interaction_name(), now_ms);
+            self.interact_from_input(connection, gather, input, now_ms);
         }
         parts.input(InputPart::Interaction);
         self.travel_input(connection, records);
@@ -2794,8 +2795,7 @@ impl SimWorld {
         parts.input(InputPart::Move);
         match request {
             Some(request) => {
-                self.note_summoning_choice(connection, input.interaction_action());
-                self.interact(connection, request, &input.interaction_name(), now_ms);
+                self.interact_from_input(connection, request, input, now_ms);
             }
             None if ended => self.interaction_over(connection, now_ms),
             None => {}
@@ -5163,6 +5163,20 @@ impl SimWorld {
         self.settings.level == TUTORIAL_LEVEL
     }
 
+    /// [`Self::interact`] for interaction `request` of `input`, with the choices the input holds
+    /// beside it: the summoning stone and the gear set.
+    fn interact_from_input(
+        &mut self,
+        connection: &ConnectionRef,
+        request: InteractionRequest,
+        input: &ClientInputMsg,
+        now_ms: u64,
+    ) {
+        self.note_summoning_choice(connection, input.interaction_action());
+        self.note_gear_set(connection, input.interaction_gear_set());
+        self.interact(connection, request, &input.interaction_name(), now_ms);
+    }
+
     /// The client of `connection` starts interaction `request` with the object it names `name`
     /// at `now_ms` (the use of a static entity, from its input): its tutorial answers a use of
     /// the chest; in the open world it is a talk to an NPC, the use of a crafting station, the
@@ -5254,6 +5268,12 @@ impl SimWorld {
             economy::TRADING_POST_KIND => {
                 self.open_trading_post(entity, number, request, name);
             }
+            item_calls::EQUIP_GEAR_SET_KIND => {
+                self.equip_gear_set(entity, number, request, name);
+            }
+            // The 3730 beside it opens the chest ([`Self::use_housing_item`]); retail sends this
+            // request no 3743 (`3v3_arena_group` 25.071 s, `Hive_Container` 198.659 s).
+            housing_states::HOUSING_ITEM_KIND => {}
             // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
             // once (3743 status 1); its interact tags count at the client's end after the
             // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
@@ -6702,6 +6722,7 @@ impl SimWorld {
                             }),
                     ),
                     last_interaction: None,
+                    asked_gear_set: None,
                     open_interaction: None,
                     open_board: None,
                     board_version: arrival.list_versions.board,
