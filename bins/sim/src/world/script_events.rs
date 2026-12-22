@@ -346,11 +346,49 @@ impl SimWorld {
                 // The gather moves the tool ([`super::gathering`]), and the client tells of its
                 // loadout window itself.
                 StepAction::ToolOut | StepAction::ToolAway | StepAction::ShowLoadout(_) => {}
+                // The client's own hands, music and emotes: its messages tell the server of a
+                // performance ([`super::music`]) and of an emote (`FUN_144895450`,
+                // `FUN_143947c90`, `FUN_14395b5d0`, `FUN_143943880`, `FUN_14304e590`).
+                StepAction::InstrumentOut
+                | StepAction::InstrumentAway
+                | StepAction::MusicEvent
+                | StepAction::Emote(_) => {}
+                // Observed: none of the 11 hits that 60 retail captures have on a player in an
+                // open window was critical, and the client only keeps the flag.
+                StepAction::CritWindow(_) => {}
                 StepAction::Spawn(slice) => self.spawn_script_slice(batch, slice, now_ms),
                 StepAction::Despawn => self.despawn_script_slice(entity, now_ms),
-                other => {
-                    tracing::warn!(player = number, step = ?event.step, action = ?other, "script event with no effect on the world");
-                }
+                // The player's own state, taken with the record ([`super::script_step`]).
+                StepAction::AimSpell(_)
+                | StepAction::AimEnds
+                | StepAction::PlaceSpell(_)
+                | StepAction::ManaRegen(_)
+                | StepAction::HitsForgotten(_)
+                | StepAction::TakeItem { .. }
+                | StepAction::LoadAmmo(_)
+                | StepAction::PayMana { .. }
+                | StepAction::PayStamina { .. }
+                | StepAction::AddCharge(_)
+                | StepAction::ChargeOverTime { .. }
+                | StepAction::AddComboPoints { .. }
+                | StepAction::StaminaRegen(_)
+                | StepAction::BlockRegenRate(_)
+                | StepAction::StaminaDelay(_)
+                | StepAction::Guard(_)
+                | StepAction::Grit(..)
+                | StepAction::NoReaction(_)
+                | StepAction::ConsumeAmmo(_)
+                | StepAction::Immune(..)
+                | StepAction::Homing(_)
+                | StepAction::HomingEnds
+                | StepAction::HaltArc(_)
+                | StepAction::AbilityStarts(_)
+                | StepAction::AbilityEnds(_)
+                | StepAction::Cooldown { .. }
+                | StepAction::CooldownReady(_)
+                | StepAction::Stealth(_)
+                | StepAction::TakeFreeUse(_)
+                | StepAction::FreeUsesBack(_) => {}
             }
         }
         results
