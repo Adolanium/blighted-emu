@@ -111,7 +111,7 @@ use crate::world::economy::{EconomyResult, run_job};
 use crate::world::send_now;
 use crate::world::{
     Departure, DepletedNode, Elsewhere, GmChat, HandoffEnd, HandoffStart, MoveError, Outgoing,
-    SimWorld, WorldSettings, answer_lines,
+    SimWorld, WorldError, WorldSettings, answer_lines,
 };
 use crate::world_scope;
 use nw_world::script::LevelDesign;
@@ -949,8 +949,11 @@ impl Loop {
             Err(error) => {
                 metrics::counter!(METRIC_ADMITS, RESULT_LABEL => REFUSED).increment(1);
                 tracing::warn!(character = %message.character, %error, "admit refused");
-                AdmitReply::Refused {
-                    reason: error.to_string(),
+                match error {
+                    WorldError::Full => AdmitReply::Full,
+                    error => AdmitReply::Refused {
+                        reason: error.to_string(),
+                    },
                 }
             }
         };
@@ -2236,11 +2239,13 @@ impl Loop {
 
     fn heartbeat(&mut self) {
         let now_ms = self.now_ms();
+        let players = u32::try_from(self.world.players()).unwrap_or(u32::MAX);
+        let max_players = self.settings.world.max_players;
         let beat = SimHeartbeat {
             id: self.settings.sim_id.clone(),
             started_at_ms: self.started_at_ms,
-            players: u32::try_from(self.world.players()).unwrap_or(u32::MAX),
-            max_players: self.settings.world.max_players,
+            players,
+            max_players,
             level: self.settings.level.clone(),
             instance: self.world.instance_beat(now_ms),
             mob_id_block: self.settings.combat.mob_id_block,
@@ -2249,7 +2254,7 @@ impl Loop {
             }),
             layer: self.settings.world.layer,
             blocks: self.world.block_loads(),
-            takes_players: self.gate.is_open(),
+            takes_players: self.gate.is_open() && players < max_players,
             late_permille: self.gate.late_permille(),
         };
         world_scope::counts(|counts| counts.wire.publish(self.started_at_ms));

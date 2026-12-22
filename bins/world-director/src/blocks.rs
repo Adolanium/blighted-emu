@@ -348,6 +348,25 @@ impl Assignment {
             .map(|layer| layer.layer)
     }
 
+    /// Takes `sim` out of the table, for a player it had no place for. Whether it ran a block.
+    pub fn leave_out(&mut self, sim: &BusId) -> bool {
+        let Some(index) = self.table.sims.iter().position(|slot| slot.id == *sim) else {
+            return false;
+        };
+        let mut ran = false;
+        for owner in self
+            .table
+            .layers
+            .iter_mut()
+            .flat_map(|layer| &mut layer.owners)
+            .filter(|owner| owner.is_some_and(|owner| usize::from(owner) == index))
+        {
+            *owner = None;
+            ran = true;
+        }
+        ran
+    }
+
     /// The layers that are full.
     #[must_use]
     pub fn full_layers(&self) -> Vec<LayerId> {

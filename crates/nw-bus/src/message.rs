@@ -326,6 +326,8 @@ pub enum AdmitReply {
         /// Why, for the log.
         reason: String,
     },
+    /// The sim has its `max_players`: a sim of another layer may take the player.
+    Full,
 }
 
 /// A live sim in the cell table. `generation` is its `started_at_ms`; a restart is a new one.
@@ -2837,6 +2839,7 @@ mod tests {
             layer: PlayerLayer::default(),
         });
         round_trip(AdmitReply::Admitted);
+        round_trip(AdmitReply::Full);
         round_trip(AdmitReply::Refused {
             reason: "full".to_owned(),
         });

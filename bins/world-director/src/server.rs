@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nw_bus::{
-    AdminAction, AdminCommand, AdminReply, Bus, BusError, BusId, CellTable, ConnectionRef,
-    Incoming, InstanceRequest, Join, JoinCancel, JoinReply, LayerAsk, LayerId, Publisher,
-    QueueCall, SimHeartbeat, SimSlot, heartbeat_silence, subject,
+    AdminAction, AdminCommand, AdminReply, Bus, BusError, BusId, CellTable, Companions,
+    ConnectionRef, Incoming, InstanceRequest, Join, JoinCancel, JoinReply, LayerAsk, LayerId,
+    Publisher, QueueCall, SimHeartbeat, SimSlot, heartbeat_silence, subject,
 };
 use nw_db::PgPool;
 use nw_login::queue::QueueStore;
@@ -39,7 +39,7 @@ use crate::hot_blocks::{BlockMoveSettings, next_move};
 use crate::instance_loop::{INSTANCE_QUEUE, InstanceLoop};
 use crate::instances::{InstanceSettings, InstanceTable};
 use crate::join::{
-    JoinContext, JoinRefusal, Placed, Released, admit_join, answer_layer, companions_of,
+    Body, JoinContext, JoinRefusal, Placed, Released, admit_join, answer_layer, companions_of,
     place_join, release_old_session,
 };
 use crate::sims::SimRegistry;
@@ -304,12 +304,33 @@ struct JoinTask {
 }
 
 impl JoinTask {
+    /// [`place_join`] on the sims of `assignment`.
+    async fn place(
+        &self,
+        assignment: &Assignment,
+        join: &Join,
+        body: Option<&Body>,
+        companions: &Companions,
+    ) -> Result<Placed, JoinRefusal> {
+        place_join(
+            &self.context,
+            assignment,
+            &self.instances,
+            self.tutorial.as_ref(),
+            join,
+            body,
+            companions,
+        )
+        .await
+    }
+
     /// The answer to `join`: a login first has every live sim end and save the character's old
     /// session ([`release_old_session`]); `cancelled` (the gateway's cancel) ends that wait and
-    /// the reads, before any sim took the player.
+    /// the reads, before any sim took the player. When the sim filled up since its last
+    /// heartbeat, the player goes to the next closest layer.
     async fn answer(&self, join: &Join, mut cancelled: oneshot::Receiver<()>) -> JoinReply {
         let character = join.character;
-        let Some(assignment) = &self.assignment else {
+        let Some(mut assignment) = self.assignment.clone() else {
             return JoinReply::Refused {
                 reason: STARTING.to_owned(),
             };
@@ -319,7 +340,7 @@ impl JoinTask {
             let (released, companions) = if join.resume.is_none() {
                 tokio::join!(
                     release_old_session(&self.context, &self.sims, join),
-                    companions_of(&self.context, assignment, character),
+                    companions_of(&self.context, &assignment, character),
                 )
             } else {
                 Default::default()
@@ -330,25 +351,36 @@ impl JoinTask {
             if !saved.is_empty() {
                 tracing::info!(%character, sims = ?saved, "the old session was saved before the login");
             }
-            place_join(
-                &self.context,
-                assignment,
-                &self.instances,
-                self.tutorial.as_ref(),
-                join,
-                lingering.as_ref(),
-                &companions,
-            )
-            .await
+            let placed = self
+                .place(&assignment, join, lingering.as_ref(), &companions)
+                .await;
+            (placed, lingering, companions)
         };
-        let placed = tokio::select! {
+        let (mut placed, lingering, companions) = tokio::select! {
             biased;
-            Ok(()) = &mut cancelled => Err(JoinRefusal::Cancelled),
+            Ok(()) = &mut cancelled => (Err(JoinRefusal::Cancelled), None, Companions::default()),
             placed = placed => placed,
         };
-        let routed = match placed {
-            Ok(placed) => admit_join(&self.context, &placed).await.map(|()| placed),
-            Err(refusal) => Err(refusal),
+        let routed = loop {
+            let found = match placed {
+                Ok(found) => found,
+                Err(refusal) => break Err(refusal),
+            };
+            match admit_join(&self.context, &found).await {
+                Err(JoinRefusal::Full)
+                    if Arc::make_mut(&mut assignment).leave_out(&found.sim.id) =>
+                {
+                    tracing::info!(%character, sim = %found.sim.id, "the sim filled up; the next closest layer");
+                    placed = self
+                        .place(&assignment, join, lingering.as_ref(), &companions)
+                        .await
+                        .map_err(|refusal| match refusal {
+                            JoinRefusal::NoOwner => JoinRefusal::Full,
+                            other => other,
+                        });
+                }
+                admitted => break admitted.map(|()| found),
+            }
         };
         match routed {
             Ok(Placed { sim, admit, .. }) => {
@@ -849,7 +881,13 @@ mod tests {
 
         /// A sim of layer `number` that takes players when `open`.
         async fn on_layer(bus: &Bus, world_id: Uuid, name: &str, number: u16, open: bool) -> Self {
-            let place = (layer(number), open);
+            let place = (layer(number), open, AdmitReply::Admitted);
+            Self::with(bus, world_id, name, 1, Releasing::NotHere, place).await
+        }
+
+        /// A sim of layer `number` that filled up since its last heartbeat.
+        async fn just_full(bus: &Bus, world_id: Uuid, name: &str, number: u16) -> Self {
+            let place = (layer(number), true, AdmitReply::Full);
             Self::with(bus, world_id, name, 1, Releasing::NotHere, place).await
         }
 
@@ -860,7 +898,7 @@ mod tests {
             started_at_ms: u64,
             releasing: Releasing,
         ) -> Self {
-            let place = (LayerId::FIRST, true);
+            let place = (LayerId::FIRST, true, AdmitReply::Admitted);
             Self::with(bus, world_id, name, started_at_ms, releasing, place).await
         }
 
@@ -870,7 +908,7 @@ mod tests {
             name: &str,
             started_at_ms: u64,
             releasing: Releasing,
-            (layer, takes_players): (LayerId, bool),
+            (layer, takes_players, admit_reply): (LayerId, bool, AdmitReply),
         ) -> Self {
             let id = id(name);
             let admits = Arc::new(Mutex::new(Vec::new()));
@@ -911,10 +949,7 @@ mod tests {
             tokio::spawn(async move {
                 while let Some(Ok(admit)) = requests.next().await {
                     seen.lock().expect("lock").push(admit.message.clone());
-                    answerer
-                        .reply(&admit, &AdmitReply::Admitted)
-                        .await
-                        .expect("reply");
+                    answerer.reply(&admit, &admit_reply).await.expect("reply");
                 }
             });
             let beater = bus.clone();
@@ -1551,6 +1586,36 @@ mod tests {
             assert_eq!(joined(&login(asks(Some(1)))).await, 1, "it may stay");
             assert_eq!(joined(&login(asks(Some(3)))).await, 2, "full, so the next");
             assert!(full.admits().is_empty());
+            director.stop().await;
+        })
+        .await;
+    }
+
+    /// The closest layer filled up after its last heartbeat: the login goes to the next closest
+    /// one, and is refused when that was the only one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_that_just_filled_up_sends_the_login_to_the_next_closest() {
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (bus, world_id) = (director.bus.clone(), director.world_id);
+            let full = FakeSim::just_full(&bus, world_id, "sim-a", 1).await;
+            director.table_with(&[&full.id]).await;
+            let (account, character) = character(db, "Filla").await;
+            let login = join(account, character, None);
+            assert_eq!(
+                director.join(&login).await,
+                JoinReply::Refused {
+                    reason: JoinRefusal::Full.to_string()
+                }
+            );
+            let next = FakeSim::on_layer(&bus, world_id, "sim-b", 2, true).await;
+            director.table_with(&[&full.id, &next.id]).await;
+            let JoinReply::Joined { layer: got, .. } = director.join(&login).await else {
+                panic!("expected joined");
+            };
+            assert_eq!(got, layer(2));
+            assert_eq!(full.admits().len(), 2, "each login asked it first");
             director.stop().await;
         })
         .await;

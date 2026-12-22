@@ -599,7 +599,7 @@ pub async fn place_join(
 ///
 /// # Errors
 ///
-/// Returns [`JoinRefusal::SimSilent`] or [`JoinRefusal::SimRefused`].
+/// Returns [`JoinRefusal::SimSilent`], [`JoinRefusal::Full`] or [`JoinRefusal::SimRefused`].
 pub async fn admit_join(context: &JoinContext, placed: &Placed) -> Result<(), JoinRefusal> {
     let Placed {
         sim,
@@ -615,8 +615,10 @@ pub async fn admit_join(context: &JoinContext, placed: &Placed) -> Result<(), Jo
         )
         .await
         .map_err(|error| JoinRefusal::SimSilent(error.to_string()))?;
-    if let AdmitReply::Refused { reason } = reply {
-        return Err(JoinRefusal::SimRefused(reason));
+    match reply {
+        AdmitReply::Admitted => {}
+        AdmitReply::Full => return Err(JoinRefusal::Full),
+        AdmitReply::Refused { reason } => return Err(JoinRefusal::SimRefused(reason)),
     }
     let layer = SavedLayer {
         layer: admit.layer.home.number(),
