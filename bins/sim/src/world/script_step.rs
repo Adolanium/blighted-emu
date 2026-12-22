@@ -961,6 +961,7 @@ pub(super) fn run_body(
                 player.script.homing = Some(HomingRun::new(*step, homing_body, asked.yaw));
             }
             StepAction::HomingEnds => player.script.homing = None,
+            StepAction::HaltArc(degrees) => player.tracked.set_halt_arc(degrees),
             _ => events.push(event),
         }
     }

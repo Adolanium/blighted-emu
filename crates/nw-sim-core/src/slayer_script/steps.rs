@@ -536,8 +536,9 @@ pub enum StepAction {
     Guard(Option<u32>),
     /// The grit is full again.
     GritFull,
-    /// A flag and an angle, degrees, of the character's controller, whose use is Unknown.
-    ControllerArc(bool, f32),
+    /// From now on the body stops at what it meets at this angle or more, degrees, between its
+    /// way and the outward side; or it slides again.
+    HaltArc(Option<f32>),
     /// The player starts or leaves the action of the name CRC: the seconds (`InActionTime`) of
     /// each ability that names it in its `InAction` start now while a layer plays it, and stop
     /// when none does.

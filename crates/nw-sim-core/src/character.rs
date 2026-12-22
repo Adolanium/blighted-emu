@@ -1499,6 +1499,8 @@ pub struct Character {
     combat_s: f32,
     /// Its weapon is drawn: it faces the camera and strafes ([`Character::set_faces_camera`]).
     faces_camera: bool,
+    /// Where its scripted step stops ([`Character::set_halt_arc`]).
+    halt_arc: Option<HaltArc>,
     /// Right-click is a shield/weapon block rather than a ranged/throw aim
     /// ([`Character::set_blocks_not_aims`]).
     blocks_not_aims: bool,
@@ -2333,6 +2335,14 @@ fn clip_to_planes(want: [f32; 2], planes: &[SidePlane]) -> [f32; 2] {
         .unwrap_or([0.0, 0.0])
 }
 
+/// The arc of [`Character::set_halt_arc`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct HaltArc {
+    cosine: f32,
+    /// It stopped the body, which stays until the script sets the arc again.
+    halted: bool,
+}
+
 /// A step of [`slide_along_solids`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slide {
@@ -2342,6 +2352,8 @@ pub struct Slide {
     pub stepped: bool,
     /// Whether a character's body took part of the step.
     pub met_character: bool,
+    /// The lowest cosine between the step's way and the outward side of what took part of it.
+    pub against: Option<f32>,
 }
 
 /// Where the capsule of `shape` at `from` goes on its step to `to` on the ground plane, sliding
@@ -2393,6 +2405,7 @@ pub fn slide_along_solids(
         end: to,
         stepped: false,
         met_character: false,
+        against: None,
     };
     if step_m <= f32::EPSILON {
         return slide;
@@ -2440,6 +2453,12 @@ pub fn slide_along_solids(
         let clipped = moved != part;
         slid |= clipped;
         slide.met_character |= clipped && planes.iter().any(|(.., of_character)| *of_character);
+        if clipped {
+            let cosines = planes
+                .iter()
+                .map(|(push, ..)| (push[0] * step[0] + push[1] * step[1]) / step_m);
+            slide.against = cosines.chain(slide.against).reduce(f32::min);
+        }
         at.x += moved[0];
         at.y += moved[1];
         if moved == [0.0, 0.0] {
@@ -2648,6 +2667,7 @@ impl Character {
             road_boost_on: false,
             combat_s: 0.0,
             faces_camera: false,
+            halt_arc: None,
             blocks_not_aims: false,
             base_idle: false,
             was_blocking: false,
@@ -2913,6 +2933,25 @@ impl Character {
         self.action_motion
             .and_then(|motion| motion.facing)
             .is_some_and(|facing| matches!(facing.aim, FacingAim::Input { .. }))
+    }
+
+    /// A scripted step stops at what it meets at `degrees` or more between its way and the
+    /// outward side, and stays there while it touches anything, the floor too; `None`: it slides
+    /// (Observed: `FUN_141741b30`).
+    pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
+        self.halt_arc = degrees.map(|degrees| HaltArc {
+            cosine: degrees.to_radians().cos(),
+            halted: false,
+        });
+    }
+
+    /// Whether its arc stops the scripted step that `slide` took.
+    fn halts(&mut self, slide: &Slide) -> bool {
+        let grounded = self.is_grounded();
+        self.halt_arc.as_mut().is_some_and(|arc| {
+            arc.halted |= slide.against.is_some_and(|cosine| cosine <= arc.cosine);
+            arc.halted && (grounded || slide.against.is_some())
+        })
     }
 
     /// Whether it faces the camera and strafes, as a body with its weapon drawn does; a body
@@ -3315,7 +3354,8 @@ impl Character {
         let mut next = slide.end;
         let climbs = (climbs, slide.stepped);
         self.wall_slid = false;
-        if driven.is_some() && next != free {
+        let halts = scripted.is_some() && self.halts(&slide);
+        if halts || (driven.is_some() && next != free) {
             // An attack's motion halts on what it meets (`SetHaltMotionOnCollision`, the attack
             // actions of `playeractions_attack.actionlist`: `MaxAngleToHaltMotion` 170).
             next = Position { z: free.z, ..start };
@@ -4926,6 +4966,50 @@ mod tests {
         );
         assert_eq!(character.body_yaw(), Some(STEP.yaw));
         assert!((character.velocity()[0] - 0.1 / DT).abs() < 1e-3);
+    }
+
+    /// An attack's arc stops the body at a wall it meets square and holds it there; at a slant,
+    /// or with no arc, the body slides (`FUN_141741b30`, with the attacks' own 170 degrees).
+    #[test]
+    fn a_halt_arc_stops_a_lunge_at_a_wall() {
+        const HALT_DEG: f32 = 170.0;
+        const RECORDS: usize = 20;
+        const STEP_M: f32 = 0.1;
+        let wall = blocks(&[Block {
+            face: [1.0, 0.0],
+            turn: -std::f32::consts::FRAC_PI_2,
+            half_width_m: 20.0,
+            half_depth_m: 1.0,
+            bottom_m: 0.0,
+            top_m: 5.0,
+        }]);
+        let lunge = |arc: Option<f32>, slant_deg: f32| {
+            let mut character = Character::new(origin());
+            character.set_halt_arc(arc);
+            let (sin, cos) = slant_deg.to_radians().sin_cos();
+            let step = ScriptedStep {
+                move_m: [STEP_M * cos, STEP_M * sin],
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            for _ in 0..RECORDS {
+                character.step_scripted(input(0, 0), step, &wall, SEA);
+            }
+            let away = ScriptedStep {
+                move_m: [-STEP_M, 0.0],
+                ..step
+            };
+            let at = character.position();
+            character.step_scripted(input(0, 0), away, &wall, SEA);
+            (at.y - origin().y, character.position() == at)
+        };
+        let (along, held) = lunge(Some(HALT_DEG), 5.0);
+        assert!(along < 0.1 && held, "{along}");
+        let (along, held) = lunge(None, 5.0);
+        assert!(along > 0.1 && !held, "{along}");
+        let (along, held) = lunge(Some(HALT_DEG), 30.0);
+        assert!(along > 0.5 && !held, "{along}");
     }
 
     /// A scripted jump keeps its height over an edge while its clip gives no lift and gravity is

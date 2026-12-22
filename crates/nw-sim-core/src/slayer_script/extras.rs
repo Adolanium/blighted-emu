@@ -223,8 +223,8 @@ pub(super) const GUARD: u64 = 0x1_4488_ba20;
 /// takes `+0xdc`, and `+0xe0` 0).
 pub(super) const GRIT_FULL: u64 = 0x1_448a_2c10;
 /// The ctx's entry `0xae8` (`FUN_1448a68b0`): (ctx, on, degrees by xmm2); a flag and the cosine of
-/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`. What reads
-/// them is Unknown.
+/// an angle of the `CharacterControllerComponent`'s part at its handler's `+0xb0`
+/// (`0x141784ef0`), whose contact step `FUN_141741b30` stops the body by them.
 pub(super) const CONTROLLER_ARC: u64 = 0x1_448a_68b0;
 const ARC_DEGREES: usize = 2;
 const GUARD_ALIAS: usize = 2;
@@ -532,9 +532,9 @@ fn controller_arc(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<Returned, MachineError> {
-    let on = asked_on(arguments)?;
     let degrees = arguments.floats[ARC_DEGREES].float()?;
-    Ok(tell(machine, StepAction::ControllerArc(on, degrees)))
+    let arc = asked_on(arguments)?.then_some(degrees);
+    Ok(tell(machine, StepAction::HaltArc(arc)))
 }
 
 /// Runs [`STATUS_EFFECT_STACKS`].
