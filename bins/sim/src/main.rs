@@ -54,6 +54,9 @@ enum Command {
         /// Players at mob camps all over the map, one at each.
         #[arg(long, default_value_t = 200)]
         camp_players: u32,
+        /// The camp of the first of them, in the order of the level.
+        #[arg(long, default_value_t = 0)]
+        first_camp: u32,
         /// Layers in the process: the players are on the first, the others show the memory that
         /// one more layer takes.
         #[arg(long, default_value_t = 1)]
@@ -75,6 +78,7 @@ fn main() -> ExitCode {
             town_players,
             town,
             camp_players,
+            first_camp,
             layers,
             ticks,
         } => sim::loop_bench::run(
@@ -84,6 +88,7 @@ fn main() -> ExitCode {
                 // The option takes exactly two values.
                 town: [town[0], town[1]],
                 camp_players,
+                first_camp,
                 layers,
                 ticks,
             },

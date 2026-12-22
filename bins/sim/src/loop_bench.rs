@@ -58,6 +58,9 @@ pub struct BenchLoad {
     pub town: [f32; 2],
     /// Players at mob camps, one at each.
     pub camp_players: u32,
+    /// The camp of the first of them, in the order of the level: a few players at a time can
+    /// visit every camp.
+    pub first_camp: u32,
     /// Layers in the process. The crowd is on the first; the others stand with the mobs of the
     /// whole map and show what one more layer takes.
     pub layers: u32,
@@ -233,7 +236,9 @@ fn admit_players(
             load.town[1] + (index / CROWD_ROW) as f32 * CROWD_SPACING_M,
         ]
     });
-    let places = crowd.chain(camps(level, load.camp_players as usize));
+    let first_camp = load.first_camp as usize;
+    let camps = camps(level, first_camp + load.camp_players as usize);
+    let places = crowd.chain(camps.into_iter().skip(first_camp));
     let gateway = offline_gateway()?;
     let mut clients = Vec::new();
     for ([x, y], entity) in places.zip(OFFLINE_ENTITY..) {
