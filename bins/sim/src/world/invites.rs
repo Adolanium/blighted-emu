@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generic invites between two players of this sim (economy note
-//! `local-data/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade` activity, which
-//! starts a player trade when the invited player accepts, and the `Duel` activity, which starts
-//! a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`, the
-//! CRC-32 of `duel`, then 3406).
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade`
+//! activity, which starts a player trade when the invited player accepts, and the `Duel` activity,
+//! which starts a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`,
+//! the CRC-32 of `duel`, then 3406).
 //!
 //! The invite (3404) names the invited character. When both players play here, have no other
 //! invite or trade, and stand within the activity's `MaxDistance`, the invite goes into the

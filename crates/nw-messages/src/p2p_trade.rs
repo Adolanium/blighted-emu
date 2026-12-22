@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Player-to-player trade: the client's calls of the `P2PTradeComponent`, the server's answers
 //! and the trade state (retail `trading_between_players` 1 to 8: 16 trades of 3 characters;
-//! economy note `local-data/scratch-work/run15/economy/REPORT.md`, section 4).
+//! economy note `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 4).
 //!
 //! | Call | Answer |
 //! |---|---|

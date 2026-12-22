@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Mounts (mounts study, run 15: `local-data/scratch-work/run15/mounts/REPORT.md`; 20 retail
-//! ledgers with mounts): the summon, the ride and the dismount, the mount stamina, the chosen
-//! mount and its dye and name, and what other players see of a rider.
+//! Mounts (mounts study, run 15:
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with
+//! mounts): the summon, the ride and the dismount, the mount stamina, the chosen mount and its dye
+//! and name, and what other players see of a rider.
 //!
 //! The retail flow (Mount-quest capture, 13 summons and 13 dismounts):
 //! - The summon key (input 26) starts a summon: the server sends 5747 with the type's

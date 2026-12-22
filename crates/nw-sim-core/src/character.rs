@@ -18,7 +18,8 @@
 //! 4 m block under the tutorial beach's stair landing, where its client was pushed into the
 //! solid and stuck.
 //!
-//! The movement modes (movement modes study 2026-09-20, `local-data/scratch-work/movemodes`):
+//! The movement modes (movement modes study 2026-09-20,
+//! `blighted-emu-tools/scratch-work/movemodes`):
 //! - The posture: the crouch and prone toggles (`playeractions_postureinput.actionlist`
 //!   `ToggleCrouch`, `ToggleProne`) switch between standing, crouching and lying prone, and the
 //!   posture picks the action lists' speed rows (`Crouch`, `Prone`, `Crouch_Walk`, `Prone_Walk`).

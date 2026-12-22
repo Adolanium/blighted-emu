@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The shops' offers (economy note `local-data/scratch-work/run15/economy/REPORT.md`, section
-//! 7): every row of `ItemCurrencyConversionData` (`javelindata_itemcurrencyconversion`) that can
-//! be bought, by the CRC-32 of its lowercase `ConversionID`, the id the client's purchase (3741)
-//! names.
+//! The shops' offers (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 7): every row of
+//! `ItemCurrencyConversionData` (`javelindata_itemcurrencyconversion`) that can be bought, by the
+//! CRC-32 of its lowercase `ConversionID`, the id the client's purchase (3741) names.
 //!
 //! A row costs coins (`BuyCurrencyCost`, hundredths, as the wallet keeps them), items of the bag
 //! (`BuyCurrencyItemName` times `BuyCurrencyItemCost`), and points of categorical progressions

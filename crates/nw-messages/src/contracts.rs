@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The trading post: the client's calls of the `ContractsComponent` and the server's answers
-//! (economy note `local-data/scratch-work/run15/economy/REPORT.md`; 6,224 contracts of 13 retail
-//! captures parse with these layouts and write back byte for byte).
+//! (economy note `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`; 6,224
+//! contracts of 13 retail captures parse with these layouts and write back byte for byte).
 //!
 //! | Call | Answer |
 //! |---|---|

@@ -11,7 +11,7 @@
 //! and the bag fades 1.25 s later and goes. A bag nobody may loot (an empty roll; 5,171 of the
 //! 7,827 bags lived 6.0 to 6.5 s) starts its fade 4,967 ms after it spawned and goes 1.25 s
 //! later. Only the killer rolls: how retail shares a group's loot is Unknown. The 7,827 bags are
-//! the scans of 695 ledgers (`local-data/scratch-work/loot/bagtime`).
+//! the scans of 695 ledgers (`blighted-emu-tools/scratch-work/loot/bagtime`).
 //!
 //! **A free-for-all drop** ([`BagForm::Cursed`]): a player that dies with the free-for-all flag
 //! on drops a share of its cursed items at its body ([`super::faction`]). Observed (retail

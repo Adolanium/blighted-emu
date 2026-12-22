@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The replicated social states of the player (run 15 social2 study,
-//! `local-data/scratch-work/run15/social2/REPORT.md`): `Javelin::GroupsComponentReplicatedState`
-//! (type 1994, component 51), `MB::SocialReplicatedState` (type 4176, component 55),
-//! `Javelin::GuildsComponentReplicatedState` (type 3147, component 56) and
-//! `MB::ChatReplicatedState` (type 1566, component 57).
+//! `blighted-emu-research/notes/scratch-work/run15/social2/REPORT.md`):
+//! `Javelin::GroupsComponentReplicatedState` (type 1994, component 51), `MB::SocialReplicatedState`
+//! (type 4176, component 55), `Javelin::GuildsComponentReplicatedState` (type 3147, component 56)
+//! and `MB::ChatReplicatedState` (type 1566, component 57).
 //!
 //! The child order is the constructor's registration order (`FUN_143430280`, `FUN_143ed8270`,
 //! `FUN_1434e0d70`, `FUN_143e72190`); the child types are the read functions at `+0x30` of each

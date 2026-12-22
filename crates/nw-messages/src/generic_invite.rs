@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generic invites: one player asks another to an activity of `GenericInvites`
 //! (`javelindata_genericinvites`: duel, trade, musical performance, shard), the other accepts or
-//! declines (economy note `local-data/scratch-work/run15/economy/REPORT.md`, section 4).
+//! declines (economy note `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`,
+//! section 4).
 //!
 //! | Call | Answer |
 //! |---|---|

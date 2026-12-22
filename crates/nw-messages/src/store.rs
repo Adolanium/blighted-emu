@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The store and account rewards: the store flag of the player, the entitlement calls and the
-//! PvP reward track (economy note `local-data/scratch-work/run15/economy/REPORT.md`, section 6).
+//! PvP reward track (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 6).
 //!
 //! - 4908 `PlayerComponentServerFacet_RequestSetIsInStore` (a flag): retail answers with the
 //!   `isInStore` child of the player's 3935 state (`crate::player_components::put_is_in_store`),

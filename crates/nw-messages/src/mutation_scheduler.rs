@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The weekly expedition mutations: `Javelin::GameModeMutationSchedulerReplicatedState` (type
-//! 2201), the state of the `GameModeMutationSchedulerComponent` (run 15 dungeon study,
-//! `local-data/scratch-work/run15/dungeon2/REPORT-mutations.md`).
+//! 2201), the state of the `GameModeMutationSchedulerComponent` (run 15 dungeon study).
 //!
 //! Observed (549 retail ledgers, 19 weeks): the server sends the state as component
 //! [`MUTATION_SCHEDULER_COMPONENT`] of entity slot [`MUTATION_SCHEDULER_INTEREST`], a slot the

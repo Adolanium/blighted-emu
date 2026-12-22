@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The trading post's rules and its wire form (economy note
-//! `local-data/scratch-work/run15/economy/REPORT.md`): the `[trading_post]` section of
-//! `config/sim.toml`, the trading post fields of every item (`MasterItemDefinitions`
-//! `TradingCategory`, `TradingFamily`, `TradingGroup`, `Tier`, `RequiredLevel`), the posting
-//! fee and tax of an order, and an order of the world database as the client's contract.
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`): the `[trading_post]`
+//! section of `config/sim.toml`, the trading post fields of every item (`MasterItemDefinitions`
+//! `TradingCategory`, `TradingFamily`, `TradingGroup`, `Tier`, `RequiredLevel`), the posting fee
+//! and tax of an order, and an order of the world database as the client's contract.
 //!
 //! Retail values (Observed): posting durations of 1, 3, 7 and 14 days (every captured order);
 //! a trading tax of 5 % at the settlements of three captured characters without a territory

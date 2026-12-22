@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Travel (run 15 travel study, scripts in `local-data/scratch-work/run15/travel`): fast travel to
-//! a landmark or a home, unstuck, the map marker, the respawn points a player binds (an inn, a
-//! respawn camp), territory discovery, door passes, and the house plot and furniture calls.
+//! Travel (run 15 travel study,
+//! `blighted-emu-research/notes/scratch-work/run15/travel/REPORT.md`): fast travel to a landmark
+//! or a home, unstuck, the map marker, the respawn points a player binds (an inn, a respawn camp),
+//! territory discovery, door passes, and the house plot and furniture calls.
 //!
 //! Retail order and timing, from the captures:
 //! - A fast travel (3713 to a landmark, 3712 to a home) channels [`TravelRules::channel_ms`]; the
@@ -32,7 +33,8 @@
 //!   ([`nw_world::door_frames`]); a war gate's door the same way in the gate's frame, only for the
 //!   gate's own side while it stands ([`super::siege_structures`]).
 //!
-//! The run 15 travel2 study (`local-data/scratch-work/run15/travel2`) adds:
+//! The run 15 travel2 study (`blighted-emu-research/notes/scratch-work/run15/travel2/REPORT.md`)
+//! adds:
 //! - The player's travel states after its card, and again after each change: the player time
 //!   (3290), the housing state (2768) with its owned houses, the home points (3652) its respawn
 //!   screen lists (the bound inn, the houses, the placed camp) and the camping state (1292).

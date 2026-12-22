@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The travel places of a level that slices hold (run 15 travel2 study,
-//! `local-data/scratch-work/run15/travel2/housing` and `teleport`):
+//! `blighted-emu-research/notes/scratch-work/run15/travel2/REPORT.md`):
 //!
 //! - A house plot is a spawned slice (`slices/housing/plots/<town>/city?_house_address_NNN`)
 //!   whose `HousingPlotComponent` names its house type (`m_houseTypeString`, a `HouseTypeData`

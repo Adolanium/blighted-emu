@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A player revives a dead player (interaction kind 30, `RevivePlayer`; run-15 revive study,
-//! `local-data/scratch-work/run15/revive/`).
+//! `blighted-emu-tools/scratch-work/run15/revive/`).
 //!
 //! Retail (the 2026-10-02 expedition run, 43 revives; two gorgon raid runs): the reviver's client
 //! holds the revive itself for about 3 s and only then asks for the interaction; the server

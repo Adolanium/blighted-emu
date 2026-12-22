@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The shops of the world (economy note `local-data/scratch-work/run15/economy/REPORT.md`,
-//! section 7): faction shops, war and outpost rush camp shops, the stables and the event shops.
+//! The shops of the world (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 7): faction
+//! shops, war and outpost rush camp shops, the stables and the event shops.
 //!
 //! 3741 `ObjectiveInteractorComponentServerFacet_OnPurchaseItemRequest`: the client buys `count`
 //! times one row of `ItemCurrencyConversionData`, named by the CRC-32 of its lowercase

@@ -7,9 +7,8 @@
 //! script values of each expedition are [`super::expedition_scripts`]; the meter runs on the
 //! shared affliction runtime ([`super::afflictions::AfflictionMeters`]).
 //!
-//! **Observed** (44 retail expedition ledgers of 12 expeditions, scratch
-//! `local-data/scratch-work/c14-expedition/runs/` and `c15-expedition/runs/`; seconds from each
-//! ledger's first record):
+//! **Observed** (44 retail expedition ledgers of 12 expeditions; seconds from each ledger's first
+//! record):
 //!
 //! - The instance has one game mode entity: a card with a `GdeRef` and no asset, the game mode
 //!   state (2343) on component 2 and the objectives (3857) on component 3 (Starstone 7.282 s).
@@ -28,15 +27,14 @@
 //!   times, or 7, 61 times), and with the bit 16 while in combat in a Fiendish run only (757
 //!   changes in `20261002-184508-050`, none in the 43 other ledgers; the curse script's rise
 //!   tests it). Inferred: bit 1 is the client in the game ([`Vitals::spawned`]).
-//! - The bit 2 is the player online (Observed, scratch `local-data/scratch-work/c16-expedition/`
-//!   `activetie.py`: 173 of 183 changes of it in 11 ledgers come within 0.21 s before to 0.26 s
-//!   after the social service's `OnPlayerOnlineStateChange` (4128) about that participant's
-//!   character, state 0 with the bit off and 1 with it on; the other 10 are dead or death's door
-//!   changes of an offline player, 1 to 5 or 9). A player whose connection ends stays in the
-//!   lists without it and gets it back when its character comes again
-//!   ([`SimWorld::expedition_went_offline`]); the 20 to 36 s drops every 2 to 3 minutes of two players are
-//!   their clients' own social connection drops. Inferred: an offline participant is never down
-//!   for a team wipe, and stays until the instance closes.
+//! - The bit 2 is the player online (Observed: 173 of 183 changes of it in 11 ledgers come within
+//!   0.21 s before to 0.26 s after the social service's `OnPlayerOnlineStateChange` (4128) about
+//!   that participant's character, state 0 with the bit off and 1 with it on; the other 10 are dead
+//!   or death's door changes of an offline player, 1 to 5 or 9). A player whose connection ends
+//!   stays in the lists without it and gets it back when its character comes again
+//!   ([`SimWorld::expedition_went_offline`]); the 20 to 36 s drops every 2 to 3 minutes of two
+//!   players are their clients' own social connection drops. Inferred: an offline participant is
+//!   never down for a team wipe, and stays until the instance closes.
 //! - Its participant state names the entity with the flags `11 00 07` and the mutation context:
 //!   empty in a normal run, the run's mutation in a mutated one.
 //! - The script state is the count of the objective's done tasks, which end in the script's

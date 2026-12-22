@@ -3,9 +3,8 @@
 //! cooldown, refresh and lock of the world reads ([`ResetClock`]).
 //!
 //! **Observed** (`lastDailyResetTime` of the own social state (4176) in 948 retail ledgers, 802
-//! values, `local-data/scratch-work/d9-gather/scan_social_reset.py` and `region_resets.py`; the
-//! region from the ledger's voice host): the daily reset is 05:00 local time of the region's
-//! time zone, with that zone's daylight saving time:
+//! values; the region from the ledger's voice host): the daily reset is 05:00 local time of the
+//! region's time zone, with that zone's daylight saving time:
 //! - EU Central (voice host `nwxp0euc1`, and the ledgers without a voice host): 03:00 UTC in
 //!   713 states up to 2026-10-24, 04:00 UTC in 40 states from 2026-10-25, the day European summer
 //!   time ended;

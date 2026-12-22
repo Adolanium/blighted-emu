@@ -682,15 +682,14 @@ impl SimWorld {
     /// how long the lock lasts, ms; `None` for a shared object, an object whose capital is not
     /// known, or a world without a reset clock.
     ///
-    /// Observed (finding D11, the retail states of children 4, 7 and 8 of
-    /// `local-data/scratch-work/d10-tracker/states-478.tsv`): 265 whole gathers of
-    /// `Master_Quest_Proximity_Instanced` (`m_instancedLootType` 4, `m_aoiRadius` 100) and 179
-    /// of `Master_Quest_Damageable_Instanced` and the Monarch's Bluffs crates sent the tracker
-    /// entry in the same record as the state (235 of 236 proximity ones), type 4; the entry's
-    /// position is where the player stood (the 99C coffins 9.8 to 10.2 m from their capitals of
-    /// a 10 m sphere, damageable breaks up to 48 m away by ranged hits); 402 of shared objects
-    /// (`IO_World_Damageable_CollisionVines`, `Master_Quest_Proximity`, the fire droppers) sent
-    /// no entry.
+    /// Observed (finding D11, the retail states of children 4, 7 and 8): 265 whole gathers of
+    /// `Master_Quest_Proximity_Instanced` (`m_instancedLootType` 4, `m_aoiRadius` 100) and 179 of
+    /// `Master_Quest_Damageable_Instanced` and the Monarch's Bluffs crates sent the tracker entry
+    /// in the same record as the state (235 of 236 proximity ones), type 4; the entry's position is
+    /// where the player stood (the 99C coffins 9.8 to 10.2 m from their capitals of a 10 m sphere,
+    /// damageable breaks up to 48 m away by ranged hits); 402 of shared objects
+    /// (`IO_World_Damageable_CollisionVines`, `Master_Quest_Proximity`, the fire droppers) sent no
+    /// entry.
     fn quest_object_gathered(&mut self, entity: Entity, index: usize, at: Position) -> Option<u64> {
         let object = self.content.quest_objects.get(index)?;
         let id = object.id?;
@@ -720,18 +719,17 @@ impl SimWorld {
     /// of the object ([`Self::quest_object_gathered`]), and an instanced object whose lock is in
     /// the player's loot tracker sets off nothing until its reset.
     ///
-    /// Observed (finding D11, `local-data/scratch-work/d11-quest-objects/prox-states.tsv`): the
-    /// tracker entries of 184 of 232 retail proximity gathers lie within 0.5 m of their
-    /// variant's `DetectionVolumeSphereRadius` around the capital (3D; the 99C coffins of 10 m at
-    /// 9.8 to 10.2 m, the `99a_MSQ_05_PopClot` clots of 0.75 m at 0.4 to 1.2 m); no instanced
-    /// proximity object of the base slice (257 states in 49 ledgers) gathered twice in a ledger,
-    /// while shared ones did on each way in (`99f_msq_er_fightliang`: the same objects about
-    /// 20 s apart). The sphere takes its capital's scale ([`crate::player_content::QuestObject::
-    /// detection_m`]): the 23 entries of the `17_MSQ_GothicTorch` torches (radius 7, capitals of
-    /// scale 1.5 in `17dw_lore.capitals.json`) lie at 9.1 to 11.4 m, about the 10.5 m of the
-    /// scaled sphere, and the 6 of `1432_0103_DogPrintTrail` (radius 3, scale 2) at 5.1 to
-    /// 6.3 m; the 18 other entries beyond their sphere (scale 1) lie 0.5 to 1.4 m out, where a
-    /// running player gets in one server tick.
+    /// Observed (finding D11): the tracker entries of 184 of 232 retail proximity gathers lie
+    /// within 0.5 m of their variant's `DetectionVolumeSphereRadius` around the capital (3D; the
+    /// 99C coffins of 10 m at 9.8 to 10.2 m, the `99a_MSQ_05_PopClot` clots of 0.75 m at 0.4 to 1.2
+    /// m); no instanced proximity object of the base slice (257 states in 49 ledgers) gathered
+    /// twice in a ledger, while shared ones did on each way in (`99f_msq_er_fightliang`: the same
+    /// objects about 20 s apart). The sphere takes its capital's scale
+    /// ([`crate::player_content::QuestObject::detection_m`]): the 23 entries of the
+    /// `17_MSQ_GothicTorch` torches (radius 7, capitals of scale 1.5 in `17dw_lore.capitals.json`)
+    /// lie at 9.1 to 11.4 m, about the 10.5 m of the scaled sphere, and the 6 of
+    /// `1432_0103_DogPrintTrail` (radius 3, scale 2) at 5.1 to 6.3 m; the 18 other entries beyond
+    /// their sphere (scale 1) lie 0.5 to 1.4 m out, where a running player gets in one server tick.
     pub(super) fn detect_quest_objects(&mut self, now_ms: u64) {
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
         for number in numbers {

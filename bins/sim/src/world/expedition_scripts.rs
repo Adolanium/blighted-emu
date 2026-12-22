@@ -13,48 +13,44 @@
 //! the entity sent in the retail expedition ledgers is one of these keys' CRC (811 ids counted
 //! once per ledger).
 //!
-//! **Observed** (ledgers, scratch `local-data/scratch-work/c15-expedition/runs/`): the run's
-//! end (the end time and the final score) leaves the script state at [`ExpeditionScript::end_done`] (24 runs), and one
-//! more state follows after [`ExpeditionScript::victory_delay_ms`] (the shortest of each
-//! expedition's runs); a mutated run's normal kill points and kills for bonus are the score's
-//! rise at each `f963dc0c` step and the count that set `6974d92c` (Empyrean run 16, Tempest
-//! runs 20 and 34). The client's script data holds other values (`pointsPerEnemy` 50, Starstone
-//! 20; `enemyMultBonus` 60, Starstone 100; the time to beat 2400 for all but four): the server's
-//! own data differs, so the ledgers rule. **Inferred**: the ten expeditions with no mutated
-//! capture score a normal kill as Tempest does ([`TEMPEST_KILL_POINTS`],
-//! [`TEMPEST_KILLS_FOR_BONUS`]), the values the client's Starstone data holds too.
+//! **Observed** (retail expedition ledgers): the run's end (the end time and the final score)
+//! leaves the script state at [`ExpeditionScript::end_done`] (24 runs), and one more state follows
+//! after [`ExpeditionScript::victory_delay_ms`] (the shortest of each expedition's runs); a mutated
+//! run's normal kill points and kills for bonus are the score's rise at each `f963dc0c` step and
+//! the count that set `6974d92c` (Empyrean run 16, Tempest runs 20 and 34). The client's script
+//! data holds other values (`pointsPerEnemy` 50, Starstone 20; `enemyMultBonus` 60, Starstone 100;
+//! the time to beat 2400 for all but four): the server's own data differs, so the ledgers rule.
+//! **Inferred**: the ten expeditions with no mutated capture score a normal kill as Tempest does
+//! ([`TEMPEST_KILL_POINTS`], [`TEMPEST_KILLS_FOR_BONUS`]), the values the client's Starstone data
+//! holds too.
 //!
-//! **Observed** (scratch `local-data/scratch-work/c16-expedition/taskties.py`, the script state
-//! steps of 29 ledgers beside the times a player's place entered each trigger area of the
-//! level script): 34 steps of 7 expeditions meet a player's entry into one trigger area within
-//! 0.6 s in every run that shows the step (2 to 5 runs each; Starstone 82.914 s state 1,
-//! 83.030 s `AreaSealedChamber`): [`ExpeditionScript::area_tasks`]. Two of them meet two
+//! **Observed** (the script state steps of 29 ledgers beside the times a player's place entered
+//! each trigger area of the level script): 34 steps of 7 expeditions meet a player's entry into one
+//! trigger area within 0.6 s in every run that shows the step (2 to 5 runs each; Starstone 82.914 s
+//! state 1, 83.030 s `AreaSealedChamber`): [`ExpeditionScript::area_tasks`]. Two of them meet two
 //! overlapping areas at once (the Depths' `AreaR3TP2Exit` with `AreaGlyphEventFail`, and
 //! `AreaThorpeFight` with `AreaThorpeFail`): the one that is no fail area is kept (Inferred).
 //!
-//! **Observed** (batch E2, scratch `local-data/scratch-work/batch-e/E2/`: `gwfull.sh` writes
-//! the level entity traffic of 38 expedition ledgers, `taskevents.py` and `tieclass.py` set each
-//! script state step beside the encounter manager changes, the gathered objects and the turned
-//! off interacts of the 1.5 s before it; `tieclass.txt`): 113 more steps meet an event in every
-//! run that shows them, 0.00 to 0.08 s before or after it ([`ExpeditionScript::event_tasks`],
-//! 115 ties: the Dynasty's two keg steps also meet their dock encounter's start):
-//! an encounter's success (its manager's status 3; the Amrine vestibule 3 of 3 runs), an
-//! encounter's start (status 2; the Ebonscale courtyard), or a player's use of an object (its
-//! gatherable at 8 and its interact off; the Dynasty powder kegs). An encounter or an object is
-//! named by its slice's file name. The other steps meet no such event in every run (the
-//! `NONE` rows of `tieclass.txt`: talks, cutscenes, areas of one run): they end with the next
-//! task that ends (Inferred, as the area tasks).
+//! **Observed** (the level entity traffic of 38 expedition ledgers, each script state step set
+//! beside the encounter manager changes, the gathered objects and the turned off interacts of the
+//! 1.5 s before it): 113 more steps meet an event in every run that shows them, 0.00 to 0.08 s
+//! before or after it ([`ExpeditionScript::event_tasks`], 115 ties: the Dynasty's two keg steps
+//! also meet their dock encounter's start): an encounter's success (its manager's status 3; the
+//! Amrine vestibule 3 of 3 runs), an encounter's start (status 2; the Ebonscale courtyard), or a
+//! player's use of an object (its gatherable at 8 and its interact off; the Dynasty powder kegs).
+//! An encounter or an object is named by its slice's file name. The other steps meet no such event
+//! in every run (talks, cutscenes, areas of one run): they end with the next task that ends
+//! (Inferred, as the area tasks).
 //!
-//! **Observed** (batch F2, scratch `local-data/scratch-work/batch-f/F2/stagetie2.py` over the
-//! same 38 ledgers: those `NONE` steps beside the encounter stage status changes, 2133, of the
-//! 1.5 s before them): three more steps meet one stage's success in every run that shows them,
-//! 0.00 to 0.02 s before the step, each with the next stage's start: Amrine's boss `Phase 0
-//! Wait` (stage 3 of `dg_enc_windsward_00_boss`, replica component 9; runs 2, 29 and 38, 11 to
-//! 12), the Lazarus naga's `Intro 0 - Wait` (stage 5 of `dg_enc_reekwater_00_naga`, component 9;
-//! runs 8, 33 and 42, 9 to 10) and Tempest's Heart's gate monolith `Wave_00 - Wait` (stage 5 of
+//! **Observed** (the same 38 ledgers: those steps beside the encounter stage status changes, 2133,
+//! of the 1.5 s before them): three more steps meet one stage's success in every run that shows
+//! them, 0.00 to 0.02 s before the step, each with the next stage's start: Amrine's boss `Phase 0
+//! Wait` (stage 3 of `dg_enc_windsward_00_boss`, replica component 9; runs 2, 29 and 38, 11 to 12),
+//! the Lazarus naga's `Intro 0 - Wait` (stage 5 of `dg_enc_reekwater_00_naga`, component 9; runs 8,
+//! 33 and 42, 9 to 10) and Tempest's Heart's gate monolith `Wave_00 - Wait` (stage 5 of
 //! `dg_enc_shattermtn_00_gatemadnessmonolith`, component 10; runs 12 and 37, 0 to 1). A stage's
-//! index is the rank of its component among the root row's stage components (the encounter
-//! roots file, [`super::encounter_roots`]).
+//! index is the rank of its component among the root row's stage components (the encounter roots
+//! file, [`super::encounter_roots`]).
 //!
 //! The objective's id and instance come from the game mode entity's own id
 //! ([`super::expedition_mode::slayer_objective`]), not from this table.

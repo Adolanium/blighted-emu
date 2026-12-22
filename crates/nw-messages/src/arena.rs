@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Expeditions, soul trials and raids (instances): the player's `PlayerArenaComponent`.
 //!
-//! Run 15 instances study (`local-data/scratch-work/run15/instances/REPORT.md`, 29 retail
-//! ledgers of expeditions, raids, soul trials and catacombs):
+//! Run 15 instances study (`blighted-emu-research/notes/scratch-work/run15/instances/REPORT.md`,
+//! 29 retail ledgers of expeditions, raids, soul trials and catacombs):
 //!
 //! - Every call is a facet call of the player's `PlayerArenaComponent`: the target is the entity
 //!   plus [`PLAYER_ARENA_FACET`] (Observed, the same constant on 3 characters).

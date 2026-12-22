@@ -24,10 +24,9 @@
 //! Observed (finding D9 "tracker entries out of range"): the entry leaves the looter's list beyond
 //! the slice's `m_aoiRadius` (`Javelin::AoiComponent`, reflection `FUN_14175f1a0`): 80 m in
 //! `master_lootcontainer`, 100 m in `master_quest_instanced`. Each of the 126 gathered slices
-//! dumped (`local-data/scratch-work/d7-gather/trees/gathered`) holds one `m_aoiRadius`; in these
-//! two slices `m_sliceSpawnRadius` is the same, and no retail removal of a slice where the two
-//! differ (the vistas: 200 m and 1,100 m) was captured, so which of the two the server measures
-//! is Inferred from the field name.
+//! dumped holds one `m_aoiRadius`; in these two slices `m_sliceSpawnRadius` is the same, and no
+//! retail removal of a slice where the two differ (the vistas: 200 m and 1,100 m) was captured, so
+//! which of the two the server measures is Inferred from the field name.
 
 use nw_content::gathering::InstancedObject;
 use nw_formats::objectstream::{Element, lowercase_crc32};

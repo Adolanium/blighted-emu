@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The season activities and rewards: the client's calls of the `SeasonsRewardsComponent` and
 //! the server's answers (retail `Hive_Seasons_Rewards` and `reroll_activities`: 14 calls; economy
-//! note `local-data/scratch-work/run15/economy/REPORT.md`, section 5).
+//! note `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 5).
 //!
 //! | Call | Answer |
 //! |---|---|

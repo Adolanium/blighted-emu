@@ -2,7 +2,7 @@
 //! The catacombs: a level made per run (`GameModeData` `LevelGeneratorType` `Cyclic`,
 //! `LevelGeneratorFeatureId` `Catacombs`) from the procedural generation tables
 //! (`javelindata_dungeonclusters`, `_dungeongrammars`, `_dungeonrooms`, `_dungeontiles`; run 15
-//! dungeon study, `local-data/scratch-work/run15/dungeon2/REPORT-catacombs.md`).
+//! dungeon study).
 //!
 //! What the client shows (Observed, 10 retail catacomb ledgers): every tile of the run is an
 //! ordinary replicated slice entity, a spawn card naming the tile's variation slice with a

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The travel calls: fast travel to a landmark or home (the player housing component), unstuck,
 //! the map marker (waypoints component), the camp skin, and the house plot and furniture calls,
-//! with the server's answers (run 15 travel study, `local-data/scratch-work/run15/travel`).
+//! with the server's answers (run 15 travel study,
+//! `blighted-emu-research/notes/scratch-work/run15/travel/REPORT.md`).
 //!
 //! Every body is the facet header and the arguments; the layouts are those of the retail
 //! captures (packet catalog shapes, checked on every retail body of the types: 3713 x 322,

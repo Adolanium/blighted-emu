@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The economy of this sim's players (economy note `local-data/scratch-work/run15/economy`):
-//! the trading post, player trades, the store flag and the season and reward calls.
+//! The economy of this sim's players (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`): the trading post, player
+//! trades, the store flag and the season and reward calls.
 //!
 //! The trading post's orders are the world's (world database, [`nw_db::post_order`] and the
 //! other order calls): a call becomes an [`EconomyJob`] that the loop runs in its own task, and

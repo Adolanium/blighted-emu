@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Mutated expeditions in the sim (run 15 dungeon study, `local-data/scratch-work/run15/
-//! dungeon2/REPORT-mutations.md`; rules in [`nw_content::mutations`]):
+//! Mutated expeditions in the sim (run 15 dungeon study, rules in [`nw_content::mutations`]):
 //!
 //! - Every player's client gets the week's mutations once it spawned, and again when the week
 //!   turns: `GameModeMutationSchedulerReplicatedState` (2201) as component 6 of entity slot 2

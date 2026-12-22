@@ -4,15 +4,14 @@
 //! limit resets.
 //!
 //! **Observed** (retail captures, the loot tracker's `m_lootLimitDataMap`, scanned over 707
-//! ledgers, 1,406 entries, `local-data/scratch-work/cfgvalues/lim-all.txt`): an entry is the
-//! CRC-32 of the lowercase `LootLimitID`, two u64 times (unix ns), a u16 count and a u8. At the
-//! kill of the newchar ledger (`newchar-retail-2026-09-18`, 2026-10-22 19:22 UTC) the drop of
-//! `2hWarhammer_FTUE_CorruptedSailer_V2` made the entry of the limit with that id with count 1:
-//! a limit counts the drops of the item whose id it has. Its end time was the next Tuesday
-//! 09:00 UTC. Every entry of a limit with `LimitExpireSeconds` 604800 ends on a Tuesday (853
-//! entries), every one with 64800 or 86400 at the next day's reset (553 entries), always at the
-//! server's reset: 09:00 UTC on 31 ledgers (US East, the newchar ledger among them) and 03:00 UTC
-//! on 417 (EU Central), both 05:00 local time ([`crate::resets`]).
+//! ledgers, 1,406 entries): an entry is the CRC-32 of the lowercase `LootLimitID`, two u64 times
+//! (unix ns), a u16 count and a u8. At the kill of the newchar ledger (`newchar-retail-2026-09-18`,
+//! 2026-10-22 19:22 UTC) the drop of `2hWarhammer_FTUE_CorruptedSailer_V2` made the entry of the
+//! limit with that id with count 1: a limit counts the drops of the item whose id it has. Its end
+//! time was the next Tuesday 09:00 UTC. Every entry of a limit with `LimitExpireSeconds` 604800
+//! ends on a Tuesday (853 entries), every one with 64800 or 86400 at the next day's reset (553
+//! entries), always at the server's reset: 09:00 UTC on 31 ledgers (US East, the newchar ledger
+//! among them) and 03:00 UTC on 417 (EU Central), both 05:00 local time ([`crate::resets`]).
 //!
 //! **Observed, the two times.** The second time is the end of the count, with a sub-second
 //! part: the newchar entry ends at 1793091600.894621 s, its kill bundle came at

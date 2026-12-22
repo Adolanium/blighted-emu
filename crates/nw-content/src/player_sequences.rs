@@ -6,8 +6,7 @@
 //!
 //! - which stances shoot ([`StanceSequences::shoots`]): the bow, the musket and the blunderbuss
 //!   send no input row 1 for their shots, and retail's server sent an aimed shot or a hip shot
-//!   for them (ranged shot study 2026-11-18,
-//!   `local-data/scratch-work/ranged-shots-2026-11-18/findings.md`);
+//!   for them (ranged shot study 2026-11-18);
 //! - which client sequences retail's server followed at once, not at the release ([`FollowUp`]);
 //! - the client's own sequence rule it carries ([`PlayerSequences::with_slayer`]).
 //!
@@ -98,7 +97,7 @@ impl StanceSequences {
     /// shot (the row's `alt_fire`) or a hip shot (its `hip`), with no melee/staff press chain
     /// (its `press`). A melee weapon that also has an aimed
     /// throw (hatchet with `Passive_Hatchet_ThrowingAxe_AimedThrow`) keeps `press` for its melee
-    /// combo and is not a `SeenShots` firearm.
+    /// combo and is not a firearm.
     pub fn shoots(&self) -> bool {
         self.press.is_none() && (self.alt_fire.is_some() || self.hip.is_some())
     }

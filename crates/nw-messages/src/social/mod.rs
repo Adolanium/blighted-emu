@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The social facet calls of the player: chat, players (names, presence, phases, blocks,
 //! friends, reports), groups, companies and voice-chat setup (run 15 social study,
-//! `local-data/scratch-work/run15/social/REPORT.md`).
+//! `blighted-emu-research/notes/scratch-work/run15/social/REPORT.md`).
 //!
 //! Every body starts with the facet header (target, entity). The five components sit on one
 //! child entity of the player prefab ([`SOCIAL_CHILD`]) or, for voice chat, on another

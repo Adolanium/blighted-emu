@@ -310,9 +310,8 @@ const ATTACK_COOLDOWN: &str = "AttackCooldown";
 const PLAYER_TAG: &str = "Player";
 
 /// `[mob_ai]`: how often a mob's tree runs, by what it does and how near the nearest player is
-/// (trace finding c, `local-data/scratch-work/btree/trace/findings.txt`: the retail ALC state
-/// rate, Inferred equal to the AI tick rate; the cvars `javelin-server.ai-update-rate-*` hold the
-/// retail values, which are Unknown).
+/// (trace finding c: the retail ALC state rate, Inferred equal to the AI tick rate; the cvars
+/// `javelin-server.ai-update-rate-*` hold the retail values, which are Unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiRates {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Mounts: the player's mount state (`MB::MountComponentReplicatedState`, type 5620, player
 //! component 39) and the facet calls of the mount component (mounts study, run 15:
-//! `local-data/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with mounts, 1,071,158
-//! captured 5620 bodies, all of which this reader takes).
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with
+//! mounts, 1,071,158 captured 5620 bodies, all of which this reader takes).
 //!
 //! The state has three slots (client constructor `FUN_1438d8100`, children in registration
 //! order):

@@ -818,8 +818,7 @@ const OWN_SPAWN_DATA_BITS: u8 = DATA_BITS_THROTTLED;
 /// a change or first value went on in 1 to 3 more states in 658,929 runs and alone in 52,382);
 /// ours sent it in the first state only,
 /// so the viewer's client kept every jump, fall and swim of another player on the floor. The
-/// other bits keep the first state's values: their rules are Unknown (findings
-/// `local-data/scratch-work/remote-flags-2026-11-19/findings.md`).
+/// other bits keep the first state's values: their rules are Unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteMoveFlags {
     /// The body stands on a floor: not in a jump or a fall, and not swimming.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The mount rules of the game data (mounts study, run 15:
-//! `local-data/scratch-work/run15/mounts/REPORT.md`).
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`).
 //!
 //! - `MountData` (`javelindata_mounts`): each mount (a skin of a mount type), its unlock
 //!   achievement or its entitlement and the dye channels it turns off. On the wire a mount is the

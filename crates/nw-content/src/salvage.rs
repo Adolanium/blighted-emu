@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the salvage of an item gives (salvage note in
-//! `local-data/scratch-work/run15/craft/REPORT.md`): the client's `InitiateSalvage` (1733) and
-//! `SalvageItemsInInventory` (6188) name bag items, and the server takes each and grants:
+//! `blighted-emu-research/notes/scratch-work/run15/craft/REPORT.md`): the client's
+//! `InitiateSalvage` (1733) and `SalvageItemsInInventory` (6188) name bag items, and the server
+//! takes each and grants:
 //!
 //! - its `SalvageGameEventID`'s reward (`SalvageCoinGrantT2`: 25 coins);
 //! - its `SalvageAchievement`: a schematic (`Schematic_ShatterslashT4`) sets the achievement

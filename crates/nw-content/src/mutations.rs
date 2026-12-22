@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Mutated expeditions (run 15 dungeon study, `local-data/scratch-work/run15/dungeon2/
-//! REPORT-mutations.md`): the weekly mutation of the mutable expeditions, the three mutation
-//! difficulties, what a difficulty does to each mob and player of the instance, and what it adds
-//! to the loot and the rewards.
+//! Mutated expeditions (run 15 dungeon study): the weekly mutation of the mutable expeditions, the
+//! three mutation difficulties, what a difficulty does to each mob and player of the instance, and
+//! what it adds to the loot and the rewards.
 //!
 //! Data (content bundle 25810808): `MutationDifficultyStaticData` (tiers 1 to 3),
 //! `ElementalMutationStaticData` (4 categories, a row per tier), `PromotionMutationStaticData`,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The replicated travel and housing states of the player prefab (run 15 travel2 study,
-//! `local-data/scratch-work/run15/travel2`): the player time (type 3290, component 5), the
-//! housing state (type 2768, component 6), the home points (type 3652, component 20) and the
-//! camping state (type 1292, component 25).
+//! `blighted-emu-research/notes/scratch-work/run15/travel2/REPORT.md`): the player time (type
+//! 3290, component 5), the housing state (type 2768, component 6), the home points (type 3652,
+//! component 20) and the camping state (type 1292, component 25).
 //!
 //! The children and their readers are the client's state constructors and child readers (build
 //! 25810808): `FUN_14407ef70` (3290), `FUN_14356ac50` and the owned-house reader
