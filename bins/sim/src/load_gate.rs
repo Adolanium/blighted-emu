@@ -13,6 +13,7 @@
 
 use std::collections::VecDeque;
 
+use nw_sim_core::tick::TICKS_PER_SECOND;
 use serde::Deserialize;
 
 /// The length by default of the time the gate looks back: a short hitch closes nothing.
@@ -123,11 +124,13 @@ impl LoadGate {
         !self.closed
     }
 
-    /// The late ticks of each thousand in the window.
+    /// The late ticks of each thousand in the window. A sim that just started counts as on time
+    /// before its start: one late tick among its first ones is no load.
     #[must_use]
     pub fn late_permille(&self) -> u32 {
+        let whole_window = self.config.window_s.saturating_mul(TICKS_PER_SECOND);
         let permille = (self.late * u64::from(PERMILLE))
-            .checked_div(self.due)
+            .checked_div(self.due.max(whole_window))
             .unwrap_or(0);
         u32::try_from(permille).unwrap_or(PERMILLE)
     }
@@ -163,6 +166,13 @@ mod tests {
         let now = window(&mut gate, now, 30, ONE_PLAYER);
         assert!(!gate.is_open(), "the margin");
         window(&mut gate, now, 0, ONE_PLAYER);
+        assert!(gate.is_open());
+    }
+
+    #[test]
+    fn a_hitch_at_the_start_closes_nothing() {
+        let mut gate = LoadGate::new(LoadGateConfig::default());
+        assert!(!gate.note(TICK_MS, (3, 2), 1));
         assert!(gate.is_open());
     }
 
