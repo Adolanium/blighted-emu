@@ -10985,14 +10985,14 @@ pub(crate) mod tests {
     const MYSTIC_FEET: &str = "MysticArchetypeFeet_Upgrade";
     const RATION_RECIPE: &str = "Procedural_HealthRecoveryT1";
     /// The objectives (retail rows of build 25810808, with their quest-chain cells).
-    const SKINNING_KNIFE: &str = "12_skinningknife";
+    pub(super) const SKINNING_KNIFE: &str = "12_skinningknife";
     const BOAR_FEAST: &str = "12_boarfeast";
     const BOAR_FEAST_MYSTIC: &str = "12_boarfeast_mystic";
 
     /// A world with the beach quests, their content, one boar (the test mob) at `CELL_M / 2`
     /// and player 1 (a mystic, so it has `Archetype_Theurgist`) next to it, spawned, who turned
     /// in `12_getoffbeach`.
-    fn beach_world() -> SimWorld {
+    pub(super) fn beach_world() -> SimWorld {
         use crate::objectives::{KillTypes, TaskBook};
         use crate::player_content::{ObjectiveRow, QuestBook};
         use nw_content::achievements::AchievementIndexes;

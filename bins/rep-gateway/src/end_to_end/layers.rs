@@ -53,16 +53,6 @@ fn by_hand(layer: u16) -> LayerWish {
     }
 }
 
-/// The other players that `body` sees now.
-fn players_in_view(body: &Body) -> usize {
-    let own = body.world().own_entity();
-    body.world()
-        .entities()
-        .iter()
-        .filter(|(number, seen)| Some(**number) != own && !seen.mob)
-        .count()
-}
-
 /// The last sim that sends to `connection` in the time `wait`; panics when the gateway is told
 /// to close it.
 async fn last_sender_to(servers: &mut Servers, connection: u64, wait: Duration) -> Option<BusId> {
@@ -146,9 +136,9 @@ async fn two_layers_of_one_program_never_meet_and_a_switch_keeps_the_character()
                 PAIR_HOLD,
                 |body, since| {
                     if since < SWITCH_AFTER {
-                        *first_together = players_in_view(body).max(*first_together);
+                        *first_together = players_near(body).count().max(*first_together);
                     } else if since > SWITCHED_AFTER {
-                        *first_apart = players_in_view(body).max(*first_apart);
+                        *first_apart = players_near(body).count().max(*first_apart);
                     }
                 }
             ),
@@ -158,12 +148,12 @@ async fn two_layers_of_one_program_never_meet_and_a_switch_keeps_the_character()
                 PAIR_HOLD,
                 |body, client, since| {
                     if since < SWITCH_AFTER {
-                        *second_together = players_in_view(body).max(*second_together);
+                        *second_together = players_near(body).count().max(*second_together);
                     } else if !asked {
                         left = body.world().own_place();
                         asked = body.say(client, "!layer 2").expect("the line goes out");
                     } else if since > SWITCHED_AFTER {
-                        *second_apart = players_in_view(body).max(*second_apart);
+                        *second_apart = players_near(body).count().max(*second_apart);
                     }
                 }
             ),
@@ -182,9 +172,14 @@ async fn two_layers_of_one_program_never_meet_and_a_switch_keeps_the_character()
         );
         let senders = stack.senders().await;
         assert!(
+            senders[0].as_str().ends_with("-l1"),
+            "both start on layer 1: {senders:?}"
+        );
+        assert!(
             senders.iter().any(|sim| sim.as_str().ends_with("-l2")),
             "the world of layer 2 has the mover: {senders:?}"
         );
+        assert_eq!(mover.world().entries(), 2, "one level change");
     })
     .await;
 }

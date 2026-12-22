@@ -120,6 +120,8 @@ const PAIR_HOLD: Duration = Duration::from_secs(15);
 const SHORT_HOLD: Duration = Duration::from_secs(2);
 /// The walk: 14 m east, past the border and the margin, and back.
 const ROUTE_M: [[f32; 2]; 2] = [[14.0, 0.0], [0.0, 0.0]];
+/// A player this near is in view.
+const NEAR_M: f32 = 50.0;
 /// How near a walk target counts as reached: a little more than one frame of a run.
 const ARRIVE_M: f32 = 0.5;
 /// One handoff east, one back.
@@ -346,6 +348,10 @@ impl Servers {
                 .collect(),
             Setup::OneProgram(layers) => vec![(SIM_NAMES[0], layers)],
         };
+        // A sim makes the players' script at its start, before its worlds run.
+        sim::combat::test_support::test_scripts()
+            .template()
+            .expect("the players' script");
         let mut sims = Vec::new();
         for ((name, layers), mob_id_block) in programs.into_iter().zip(FIRST_MOB_ID_BLOCK..) {
             let config = SimConfig {
@@ -618,6 +624,20 @@ fn walk_targets(body: &mut Body, targets: &mut VecDeque<[f32; 2]>) {
     });
 }
 
+/// The places of the other players that `body` sees near it now. The world entity, which every
+/// client has, stands in the middle of the map.
+fn players_near(body: &Body) -> impl Iterator<Item = WorldPosition> {
+    let world = body.world();
+    world.own_place().into_iter().flat_map(move |own| {
+        world
+            .entities()
+            .values()
+            .filter(|seen| !seen.mob)
+            .filter_map(|seen| seen.place)
+            .filter(move |place| (place.x - own.x).hypot(place.y - own.y) <= NEAR_M)
+    })
+}
+
 /// The login token of a new session of `account`.
 async fn token_of(http: &reqwest::Client, account: &WalkSettings) -> LoginToken {
     let admission = walk(http, account, |_| {}).await.expect("walk");
@@ -642,13 +662,7 @@ async fn two_light_bots_see_each_other_across_the_border_and_a_saved_position_re
                 walk_targets(body, &mut route);
             }),
             light_session(stack.gateway, client(second_token), PAIR_HOLD, |body, _| {
-                seen.extend(
-                    body.world()
-                        .entities()
-                        .values()
-                        .filter(|other| !other.mob)
-                        .filter_map(|other| other.place),
-                );
+                seen.extend(players_near(body));
             }),
         );
         for outcome in [&walker, &watcher] {
@@ -663,11 +677,10 @@ async fn two_light_bots_see_each_other_across_the_border_and_a_saved_position_re
             seen.iter().any(|place| place.x > BORDER_X),
             "the watcher saw the walker east of the border"
         );
-        assert!(
-            seen.iter()
-                .all(|place| (place.y - START.y).abs() <= PATH_TOLERANCE_M),
-            "the watcher saw the walker on its line"
-        );
+        let off_the_line = seen
+            .iter()
+            .find(|place| (place.y - START.y).abs() > PATH_TOLERANCE_M);
+        assert_eq!(off_the_line, None, "the watcher saw the walker on its line");
         assert!(stack.handoffs().await >= HANDOFFS, "east and back");
 
         // The second bot left before the first one's second session, so its last save is done.

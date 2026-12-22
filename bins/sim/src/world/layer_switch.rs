@@ -274,11 +274,14 @@ pub struct NotTakenBack {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::world::PHASING_BEFORE_HANDOFF_MS;
     use crate::world::tests::{
-        NOW, connection, join, settings, slot, table, tick, world_with_spawns_in,
+        NOW, SKINNING_KNIFE, beach_world, connection, join, settings, slot, table, tick,
+        world_with_spawns_in,
     };
+    use crate::world::{PHASING_BEFORE_HANDOFF_MS, WorldSettings};
     use nw_bus::EntersFrom;
 
     const X: f32 = 500.0;
@@ -345,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn a_player_goes_to_its_place_on_the_other_layer_with_all_it_has() {
+    fn a_player_that_the_other_layer_does_not_take_comes_back() {
         let (mut world, entity) = world();
         let move_to = LayerCommand::MoveTo(layer(2));
         assert_eq!(
@@ -373,6 +376,42 @@ mod tests {
         let start = handoffs.pop().expect("back home");
         assert_eq!(start.target, slot("sim-a"));
         assert_eq!(start.offer.layer.moved_at_ms, 0);
+    }
+
+    /// The layer the player goes to has its place, its items and its quest, and saves them.
+    #[test]
+    fn a_player_on_another_layer_has_its_place_its_items_and_its_quests() {
+        const ASKED: u64 = NOW + 5_000;
+        let mut from = beach_world();
+        from.set_table(&two_layers()).expect("table");
+        from.start_quest(PLAYER, SKINNING_KNIFE, ASKED)
+            .expect("the quest starts");
+        let had = from.positions().remove(0);
+        let entity = from.player_by_number(PLAYER).expect("player");
+        let player = from.world.get::<Player>(entity).expect("player");
+        let carried = player.gear.as_ref().expect("gear").carried();
+        assert!(!carried.is_empty());
+        let move_to = LayerCommand::MoveTo(layer(2));
+        assert_eq!(from.layer_command(entity, move_to), Vec::<String>::new());
+        assert!(tick(&mut from, ASKED + 1).handoffs.is_empty());
+        let mut handoffs = tick(&mut from, ASKED + 1 + PHASING_BEFORE_HANDOFF_MS).handoffs;
+        let offer = handoffs.pop().expect("the handoff").offer;
+
+        let on_layer_2 = WorldSettings {
+            layer: Some(layer(2)),
+            ..settings(10, 10)
+        };
+        let mut to = world_with_spawns_in(on_layer_2, Vec::new());
+        to.me = slot("sim-b");
+        to.content = Arc::clone(&from.content);
+        to.set_table(&two_layers()).expect("table");
+        assert!(tick(&mut to, ASKED).handoffs.is_empty());
+        to.take(&offer, ASKED, ASKED).expect("taken");
+        let has = to.positions().remove(0);
+        assert_eq!(has.position, had.position);
+        assert_eq!(has.items, Some(carried));
+        assert_eq!(offer.quests.active[0].0, SKINNING_KNIFE);
+        assert_eq!(has.quests.expect("quests").active, offer.quests.active);
     }
 
     #[test]
