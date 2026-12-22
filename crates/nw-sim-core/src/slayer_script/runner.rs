@@ -22,6 +22,7 @@ use super::components::{
     ComponentTables, GatheringWork, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace,
     set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
+use super::facets;
 use super::layers::{Layer, layers, update};
 use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
@@ -183,6 +184,7 @@ impl PlayerRunner {
         machine.host.set_status_effects(facts.status_effects);
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
+        facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
         let motion = take_motion(machine, objects, frame_s)?;
         let clip_step = match motion.clip {
