@@ -506,6 +506,52 @@
           ]
         },
         {
+          "name": "Layers and the map cut",
+          "proof": "none",
+          "checks": [
+            {
+              "check": "The code of this part is written and not built or tested yet (2026-12-22).",
+              "proof": "none"
+            },
+            {
+              "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border.",
+              "proof": "none"
+            },
+            {
+              "check": "A world can have several layers: whole copies of the open world with their own players and mobs. One sim process can run one or all of them (`layers` in `config/sim.toml`), and a layer can also have its own sims or its own machine.",
+              "proof": "none"
+            },
+            {
+              "check": "The director picks the layer at login: the one the player asked for, then the group's, then the friends', then the best ping. A full layer gives the next closest one.",
+              "proof": "none"
+            },
+            {
+              "check": "A sim whose ticks run late takes no new players until it is on time again (`[load_gate]`).",
+              "proof": "none"
+            },
+            {
+              "check": "Players change the layer with `!layer <number>` or in the launcher, with a wait between two moves and not in a fight, dead or in an instance.",
+              "proof": "none"
+            },
+            {
+              "check": "When all sims of a layer stop, its players go on in the next closest layer. The director moves a block from a slow sim to a free one while its players stay online.",
+              "proof": "none"
+            },
+            {
+              "check": "Instances and wars are shared by all layers; forts, influence and territories have one owner on every layer.",
+              "proof": "none"
+            },
+            {
+              "check": "The cards of mobs and players are made on the helper threads.",
+              "proof": "none"
+            },
+            {
+              "check": "The game client shows no layer yet: it gets one phase id for the open world. What it already has for this is known (join a player's shard, shard invites, group members on another shard).",
+              "proof": "none"
+            }
+          ]
+        },
+        {
           "name": "Database saves",
           "proof": "tests",
           "checks": [

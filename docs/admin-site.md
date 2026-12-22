@@ -40,6 +40,7 @@ The tab bar at the top opens each page. The button at its right end switches nig
 The world map with every sim, player, bot and mob, live.
 
 - Server standings (top right): each sim with its state and player count, then the main figures.
+  In a world with more than one layer, each open-map sim also shows its layer.
   An instance sim shows the game mode of the instance it runs (for example `inst-3 ·
   QuestGawain`) and the names of its players. A sim marked "no snapshots" has players but sends
   no snapshot (its `admin.snapshot_interval_ms` is 0): its players are in no list, and GM commands
@@ -64,7 +65,14 @@ The world map with every sim, player, bot and mob, live.
 - Layers (top right): the ground (map, relief, or relief over the map) and the spawn points to
   show: Mob spawns, Gatherables and Landmarks. Zoomed out, each 256 m square is coloured by how
   many it holds; zoomed in, each point shows. Click a point to see what it is and where.
-- Right-click the map to put that point in the GM mob spawn fields.
+- World (top right, only when the world has more than one layer): the layer the map shows. A layer
+  is a whole copy of the open world with its own players and mobs. The list says how many players
+  each layer has and whether it is full. The map then shows the sims, players and mobs of that
+  layer, and a GM mob spawn or event starts there. Players lists the players of all layers.
+- Right-click the map to put that point in the GM mob spawn fields and to pick its map block.
+- Map blocks (in GM tools): pick a block of the map and the sim that takes it, then press Move the
+  block. The players in it stay in the game. The world director refuses it while players fight in
+  an event or take a fort in the block.
 - Bots (bottom): start test bots in batches of 1, 10, 100 or 1000, or stop them all.
 
 ### GM
@@ -86,6 +94,8 @@ The world map with every sim, player, bot and mob, live.
     to find one. Click a place and the player goes there at once. A fort is named after its
     region. An entrance whose dungeon the game server cannot name is not in the list (the same
     entrances cannot open their dungeon in the game either).
+  - Layer (only when the world has more than one): Move to this layer puts the player at the same
+    place on another layer, with no wait time and also when that layer is full.
   - Only players who are online can be moved.
 - Ban an account: by login name, Discord user id or Discord username. A banned account cannot log
   in.
