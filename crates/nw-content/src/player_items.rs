@@ -27,6 +27,8 @@ pub struct PlayerItem {
     pub off_hand_tags: Vec<String>,
     /// The CRC-32 of the lowercase name of each of the weapon row's `GatheringTypes`.
     pub gathers: Vec<u32>,
+    /// The weapon row's `AmmoType`; `None` for a weapon that shoots nothing.
+    pub ammo_type: Option<String>,
 }
 
 /// The items by lowercase id.
@@ -76,6 +78,7 @@ impl PlayerItems {
                     gathers: names(weapon.and_then(|weapon| weapon.gathering_types.as_deref()))
                         .map(lowercase_crc32)
                         .collect(),
+                    ammo_type: weapon.and_then(|weapon| weapon.ammo_type.clone()),
                 };
                 (row.item_id.to_lowercase(), item)
             })
@@ -121,7 +124,7 @@ mod tests {
             .expect("item row")
         };
         let weapon = serde_json::from_value(serde_json::json!({
-            "weapon_id": "picks", "mannequin_tag": "2H_Melee, Pick",
+            "weapon_id": "picks", "mannequin_tag": "2H_Melee, Pick", "ammo_type": "Thrown",
             "gathering_types": "Mining+Cutting",
         }))
         .expect("weapon row");
@@ -142,6 +145,7 @@ mod tests {
                 tags: own(&["2H_Melee", "Pick"]),
                 off_hand_tags: Vec::new(),
                 gathers: vec![lowercase_crc32("mining"), lowercase_crc32("cutting")],
+                ammo_type: Some("Thrown".to_owned()),
             })
         );
         let potion = items.get(POTION).expect("the potion");

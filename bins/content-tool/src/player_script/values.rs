@@ -2,7 +2,7 @@
 //! The values of a function being read: each value is stored once ([`Values::add`] gives the
 //! same node for an equal value), so two values are equal when their nodes are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nw_content::player_script::{Block, End, Node, NodeId, Operation, Piece, TextId};
 
@@ -117,6 +117,49 @@ impl Values {
                 size,
             }),
         }
+    }
+
+    /// Takes out of `blocks` each set of a path variable that nothing reads: no operation, no
+    /// end and no variable that is read itself.
+    pub(super) fn without_unread_sets(&self, mut blocks: Vec<Block>) -> Vec<Block> {
+        let mut set_to: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut todo = Vec::new();
+        let mut uses = |id: NodeId| {
+            todo.push(id);
+            id
+        };
+        for block in &blocks {
+            for operation in &block.operations {
+                if let Operation::Assign(pairs) = operation {
+                    for (variable, value) in pairs {
+                        set_to.entry(*variable).or_default().push(*value);
+                    }
+                } else {
+                    map_operation(operation, &mut uses);
+                }
+            }
+            map_end(&block.end, &mut uses);
+        }
+        let mut read = HashSet::new();
+        while let Some(id) = todo.pop() {
+            if read.insert(id) {
+                map_inputs(self.node(id), &mut |input| {
+                    todo.push(input);
+                    input
+                });
+                todo.extend(set_to.get(&id).into_iter().flatten());
+            }
+        }
+        for block in &mut blocks {
+            block.operations.retain_mut(|operation| {
+                let Operation::Assign(pairs) = operation else {
+                    return true;
+                };
+                pairs.retain(|(variable, _)| read.contains(variable));
+                !pairs.is_empty()
+            });
+        }
+        blocks
     }
 
     /// The nodes the blocks use, renumbered from 0 in the order first met, and the blocks with
@@ -385,6 +428,8 @@ pub(super) fn map_end(end: &End, map: &mut impl FnMut(NodeId) -> NodeId) -> End 
 
 #[cfg(test)]
 mod tests {
+    use nw_content::player_script::VarKey;
+
     use super::*;
 
     #[test]
@@ -446,6 +491,44 @@ mod tests {
                 offset: 0,
                 size: 2
             }
+        );
+    }
+
+    /// A variable read through another one stays; one that only feeds itself goes.
+    #[test]
+    fn a_set_nothing_reads_is_taken_out() {
+        let mut values = Values::default();
+        let mut variable = |slot| {
+            values.add(Node::Var {
+                block: 0x20,
+                key: VarKey::Stack(slot),
+            })
+        };
+        let (read, through, unread) = (variable(0), variable(8), variable(16));
+        let argument = values.add(Node::Arg(1));
+        let block = |operations, end| Block {
+            start: 0x10,
+            operations,
+            end,
+        };
+        let end = End::Return {
+            rax: read,
+            xmm0: argument,
+        };
+        let sets = vec![(read, through), (through, argument), (unread, unread)];
+        let kept = vec![(read, through), (through, argument)];
+        assert_eq!(
+            values.without_unread_sets(vec![
+                block(vec![Operation::Assign(sets)], end.clone()),
+                block(
+                    vec![Operation::Assign(vec![(unread, argument)])],
+                    end.clone()
+                ),
+            ]),
+            vec![
+                block(vec![Operation::Assign(kept)], end.clone()),
+                block(Vec::new(), end),
+            ]
         );
     }
 

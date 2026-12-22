@@ -27,7 +27,7 @@ use crate::player_attacks::sampled_at;
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 8,
+    schema_hash: 9,
 };
 
 /// A node of a function's node list.
@@ -364,6 +364,138 @@ pub enum Node {
     },
 }
 
+impl Node {
+    /// Gives each value this one is made of to `take`.
+    pub fn each_input(&self, mut take: impl FnMut(NodeId)) {
+        match self {
+            Self::Pointer { base, index, .. } | Self::Load { base, index, .. } => {
+                take(*base);
+                index.iter().copied().for_each(take);
+            }
+            Self::Part { value, .. } => take(*value),
+            Self::Join(pieces) => pieces.iter().for_each(|piece| take(piece.value)),
+            Self::Merge { old, new, .. } => {
+                take(*old);
+                take(*new);
+            }
+            Self::Flags { first, second, .. } => {
+                take(*first);
+                take(*second);
+            }
+            Self::SignFlags { result, .. } => take(*result),
+            Self::Slot { table, .. } => take(*table),
+            Self::Op { inputs, .. } => inputs.iter().flatten().copied().for_each(take),
+            Self::Predicate { flags, .. } => take(*flags),
+            Self::Select {
+                flags,
+                chosen,
+                kept,
+                ..
+            } => {
+                take(*flags);
+                take(*chosen);
+                take(*kept);
+            }
+            Self::Arg(_)
+            | Self::FloatArg(_)
+            | Self::StackArg(_)
+            | Self::Saved(_)
+            | Self::SavedSpill(_)
+            | Self::Const(_)
+            | Self::Text(_)
+            | Self::Import(_)
+            | Self::Address(_)
+            | Self::Temp(_)
+            | Self::Result(_)
+            | Self::FloatResult(_)
+            | Self::StackPointer(_)
+            | Self::Unset
+            | Self::Var { .. }
+            | Self::ThreadArray
+            | Self::ThreadId
+            | Self::Unread(_)
+            | Self::Direct(_) => {}
+        }
+    }
+}
+
+impl Operation {
+    /// Gives each value the operation reads to `take` (not the path variables it sets).
+    pub fn each_input(&self, mut take: impl FnMut(NodeId)) {
+        match self {
+            Self::Let { value, .. } => take(*value),
+            Self::Call {
+                callee,
+                arguments,
+                floats,
+                stack,
+                ..
+            } => {
+                take(*callee);
+                arguments
+                    .iter()
+                    .chain(floats)
+                    .chain(stack)
+                    .copied()
+                    .for_each(take);
+            }
+            Self::Store {
+                base, index, value, ..
+            } => {
+                take(*base);
+                index.iter().copied().for_each(&mut take);
+                take(*value);
+            }
+            Self::Copy {
+                target,
+                source: value,
+                count,
+                ..
+            }
+            | Self::Fill {
+                target,
+                value,
+                count,
+                ..
+            } => {
+                take(*target);
+                take(*value);
+                take(*count);
+            }
+            Self::Assign(pairs) => pairs.iter().for_each(|(_, value)| take(*value)),
+        }
+    }
+}
+
+impl End {
+    /// Gives each value the end reads to `take`.
+    pub fn each_input(&self, mut take: impl FnMut(NodeId)) {
+        match self {
+            Self::Return { rax, xmm0 } => {
+                take(*rax);
+                take(*xmm0);
+            }
+            Self::Branch { flags, .. } => take(*flags),
+            Self::Goto(_) => {}
+            Self::Tail {
+                callee,
+                arguments,
+                floats,
+                stack,
+                ..
+            } => {
+                take(*callee);
+                arguments
+                    .iter()
+                    .chain(floats)
+                    .chain(stack)
+                    .copied()
+                    .for_each(take);
+            }
+        }
+    }
+}
+
 /// One operation of a block, in program order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
@@ -516,8 +648,8 @@ pub struct PlayerScript {
     /// The program's thread-local data as each thread starts with it: the template of its TLS
     /// directory (its raw data, then its zero fill).
     pub thread_template: Vec<u8>,
-    /// The program's item classes (`eItemClass_`), by number: the numbers of the bits of an item
-    /// definition's class set.
+    /// The item classes the program knows in the item rows, by number: the numbers of the bits of
+    /// an item definition's class set. A class with two names is there two times.
     pub item_classes: Vec<ItemClass>,
     /// The slot data of the player's paperdoll (the slot database the player slice's paperdoll
     /// component names), in file order.
@@ -627,7 +759,7 @@ pub enum AnimationKind {
 pub struct ItemClass {
     /// Its number.
     pub number: u32,
-    /// Its name with no `eItemClass_`: the name the item tables' `ItemClass` cells use.
+    /// Its name in the `ItemClass` cells, in small letters.
     pub name: String,
 }
 
