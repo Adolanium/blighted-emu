@@ -3088,13 +3088,15 @@ pub(super) mod local_data_tests {
 
     /// The ctx's entries that call its bus handlers give the server's values of the player: its
     /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
-    /// (`0x1100`), the game modes (`0x15b0`), a touched character (`0x13c0`), the auto traverse
+    /// (`0x1100`), the game modes (`0x15b0`, `0x15b8`), the war (`0x1538`), a touched character (`0x13c0`), the auto traverse
     /// option (`0x1400`), a housing placement (`0x1410`) and an unstuck (`0x1428`).
     #[test]
     fn the_script_reads_the_bus_handlers() {
         const HAS_ABILITY: i64 = 0x10f0;
         const ABILITY_INPUT: i64 = 0x1100;
         const IN_GAME_MODE: i64 = 0x15b0;
+        const IN_OUTPOST_RUSH: i64 = 0x15b8;
+        const IN_WAR: i64 = 0x1538;
         const GAME_MODE_FLAG: i64 = 0x15c8;
         const IN_FLAG: u32 = 10;
         const OUT_FLAG: u32 = 3;
@@ -3119,6 +3121,8 @@ pub(super) mod local_data_tests {
         };
         assert_eq!(ask(&mut machine, HAS_ABILITY, HELD, &[OFF, OFF]), OFF);
         assert_eq!(ask(&mut machine, IN_GAME_MODE, "Any", &[]), OFF);
+        assert_eq!(plain(&mut machine, IN_OUTPOST_RUSH, &[]), OFF);
+        assert_eq!(plain(&mut machine, IN_WAR, &[ON, ON]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), OFF);
         machine
@@ -3175,6 +3179,11 @@ pub(super) mod local_data_tests {
             ("War", OFF),
         ] {
             assert_eq!(ask(&mut machine, IN_GAME_MODE, mode, &[]), inside, "{mode}");
+        }
+        assert_eq!(plain(&mut machine, IN_OUTPOST_RUSH, &[]), ON);
+        for (pvp_war, invasion, inside) in [(ON, ON, ON), (OFF, ON, ON), (ON, OFF, OFF)] {
+            let answer = plain(&mut machine, IN_WAR, &[pvp_war, invasion]);
+            assert_eq!(answer, inside, "war {pvp_war}, invasion {invasion}");
         }
         for (flag, on) in [(IN_FLAG, ON), (OUT_FLAG, OFF)] {
             let number = machine.allocate();

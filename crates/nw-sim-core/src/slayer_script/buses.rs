@@ -106,6 +106,19 @@ const GAME_MODE_FLAG: (i64, u64) = (0x8, 0x1_432b_a310);
 /// Whether the component's list of modes has one, or (the second argument set) the player is in
 /// warfare. The ctx's entry `0x15b0` asks it for `Any`, with no warfare.
 const GAME_MODE_ANY: (i64, u64) = (0x80, 0x1_432b_a6d0);
+/// Whether the player is in an [`OUTPOST_RUSH`] mode. The ctx's entry `0x15b8` asks it.
+const GAME_MODE_OUTPOST_RUSH: (i64, u64) = (0x20, 0x1_432b_b620);
+/// The two names whose CRCs `FUN_1432bb620` looks for.
+const OUTPOST_RUSH: [&str; 2] = ["OutpostRush", "OutpostRush_NoPerks"];
+/// Whether the player's company fights the war (the second argument set) or the invasion (the
+/// third) of the place it is in: the ctx's entry `0x1538` (`0x1448989a0`) finds the company and
+/// the place's war by the client's own component buses, which the server does not run.
+/// [`super::template`] puts the function of the action lists' same test there, `IfInWar`
+/// (`FUN_142c299b0`, its `CheckPvpWar` and `CheckInvasion`), which the script's table does not
+/// hold, and the host answers for it.
+pub(super) const IN_WAR: u64 = 0x1_42c2_99b0;
+const CHECK_PVP_WAR: usize = 1;
+const CHECK_INVASION: usize = 2;
 
 /// The ctx's `CharacterControllerComponent` handler (bus `FUN_141028850`; the constructor
 /// `FUN_141611740` stores the table `0x1480374e0` at `+0x118`).
@@ -293,7 +306,12 @@ pub(super) fn make(
         (CTX_UNSTUCK, &[UNSTUCK_WAITS]),
         (
             CTX_GAME_MODES,
-            &[GAME_MODE_FLAG, GAME_MODE_IN, GAME_MODE_ANY],
+            &[
+                GAME_MODE_FLAG,
+                GAME_MODE_IN,
+                GAME_MODE_OUTPOST_RUSH,
+                GAME_MODE_ANY,
+            ],
         ),
         (CTX_CONTROLLER, &[CONTROLLER_TOUCHES_CHARACTER]),
         (CTX_INTERACTOR, &[INTERACTOR_STATE]),
@@ -413,6 +431,11 @@ pub(super) fn answer(
         _ if method == GAME_MODE_IN.1 => {
             asked().and_then(|mode| flag(in_game_mode(&buses.game_modes, mode)))
         }
+        _ if method == GAME_MODE_OUTPOST_RUSH.1 => {
+            let named = |name: &str| in_game_mode(&buses.game_modes, name_crc(name.as_bytes()));
+            flag(OUTPOST_RUSH.into_iter().any(named))
+        }
+        IN_WAR => in_war(buses.game_modes.warfare, arguments).and_then(flag),
         _ if method == GAME_MODE_ANY.1 => asked().and_then(|warfare| {
             let modes = &buses.game_modes;
             let counts_warfare = warfare & u32::from(u8::MAX) != 0;
@@ -433,6 +456,16 @@ fn storage_is_open(
     let answer = arguments.integers[0].memory()?;
     machine.write(answer, BYTE, Value::Bits(u128::from(open)))?;
     Ok(Returned::integer(Value::Bits(1)))
+}
+
+/// Answers [`IN_WAR`] for a player that takes part in `warfare`.
+fn in_war(warfare: Option<Warfare>, arguments: &Arguments) -> Result<bool, MachineError> {
+    let asked = match warfare {
+        None => return Ok(false),
+        Some(Warfare::War) => CHECK_PVP_WAR,
+        Some(Warfare::Invasion) => CHECK_INVASION,
+    };
+    Ok(arguments.integers[asked].bits()? & u128::from(u8::MAX) != 0)
 }
 
 /// Whether a player in `modes` is in the game mode whose name CRC is `asked`.

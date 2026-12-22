@@ -239,7 +239,9 @@ pub(super) fn script_state(
         mount: around.mount,
         points: traversal_points(&player.tracked, around.obstacles),
         settings: player.slayer.settings(),
-        fast_travel: player.travel.fast_travel_channels(),
+        in_combat: player.combat.in_combat(),
+        // On foot it is the unstuck's kneel (`script_step::kneels_for_travel`).
+        fast_travel: player.travel.fast_travel_channels() && player.mount.rides(),
         performance_stage: around.performance as u8,
         emote_allowed: around.emote_allowed,
         stealthed: player.stealthed_sent,

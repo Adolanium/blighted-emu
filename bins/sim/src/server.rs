@@ -280,8 +280,6 @@ const REFUSED: &str = "refused";
 const HANDOFF_GONE: &str = "gone";
 /// The type index of a player data request, for the logs of its look-up.
 const PLAYER_DATA_CALL: u64 = nw_messages::player_data::REQUEST_GET_PLAYERS_TYPE_INDEX;
-/// Yaw of a saved position; the sim has no facing yet.
-const NO_YAW: f32 = 0.0;
 
 /// What the loop needs from the configuration.
 #[derive(Debug, Clone)]
@@ -2310,7 +2308,7 @@ impl Loop {
             x: f64::from(departure.position.x),
             y: f64::from(departure.position.y),
             z: f64::from(departure.position.z),
-            yaw: NO_YAW,
+            yaw: departure.facing,
             // The Unix time of the last good move, so a stale copy loses (M5 spec section 7.5).
             saved_at_ms: self.started_at_ms.saturating_add(departure.moved_at_ms),
         };
@@ -4166,6 +4164,7 @@ mod tests {
             name: CHARACTER_NAME.to_owned(),
             entity: CONNECTION,
             position: at(x),
+            facing: None,
             login: true,
             handoffs: 0,
             bundles_sent: 0,

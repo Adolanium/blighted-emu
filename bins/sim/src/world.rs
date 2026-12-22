@@ -47,7 +47,7 @@ use nw_messages::public_states::PublicStates;
 use nw_messages::{
     ABILITY_COMPONENT, ATTRIBUTE_COMPONENT, Adopted, BundleGroup, BundleMember, ClientFacetMsg,
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
-    DisableCollisionMsg, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
+    DisableCollisionMsg, FirstTurn, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
     LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError,
     OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OwnMigration, OwnTurn, PlayerExtras, PlayerIdentity,
@@ -732,6 +732,8 @@ pub struct Departure {
     pub account: Uuid,
     /// The last good position.
     pub position: Position,
+    /// Where its body faced there (yaw, radians).
+    pub facing: f32,
     /// Server time of the last good move: a save of an older move never overwrites a newer one.
     pub moved_at_ms: u64,
     /// The quests to save; `None` when there is nothing to save (no change since the last save,
@@ -922,6 +924,11 @@ impl Player {
     /// which holds it while the inventory camera is held ([`Player::turn_change`]).
     fn body_facing(&self) -> Option<f32> {
         self.tracked.body_yaw().or(self.facing.yaw)
+    }
+
+    /// Where its body faces, and its camera looks, in its first own state.
+    fn first_turn(&self) -> FirstTurn {
+        FirstTurn::facing(self.body_facing())
     }
 
     /// Whether its client camera is the inventory's at `now_ms` ([`Player::camera_held_until_ms`]).
@@ -1860,6 +1867,8 @@ struct Arrival {
     backstory: Option<String>,
     number: u64,
     position: Position,
+    /// Where its body faces; `None` where nothing says it.
+    facing: Option<f32>,
     health: Health,
     /// Whether the player is already in the world (spawn protection off). A fresh login is
     /// `false`; a handed-off player is `true`. See [`attack::Vitals`].
@@ -2181,6 +2190,7 @@ impl SimWorld {
                 Position::from(admit.position),
                 self.settings.ocean_level_m,
             ),
+            facing: admit.facing.filter(|yaw| yaw.is_finite()),
             // A saved player comes back with the health it had, dead too (retail: a run that
             // ended at health 0 started its next part at 0 and respawned); a new one is full.
             health: {
@@ -2357,6 +2367,7 @@ impl SimWorld {
             } else {
                 position
             },
+            facing: None,
             health: Health::at(
                 offer.health,
                 self.player_max_health(offer.progression.experience, &offer.progression.attributes),
@@ -6453,7 +6464,11 @@ impl SimWorld {
                     moved: false,
                     move_facing: None,
                     push: None,
-                    tracked: TrackedBody::new(motion.position()),
+                    tracked: {
+                        let mut tracked = TrackedBody::new(motion.position());
+                        tracked.face(FirstTurn::facing(arrival.facing).facing);
+                        tracked
+                    },
                     input_counter: None,
                     input_time: InputTime::default(),
                     stop_sync: StopSync::default(),
@@ -6914,6 +6929,7 @@ fn departure_of(
         character: player.character,
         account: player.account,
         position: body.motion.position(),
+        facing: player.first_turn().facing,
         moved_at_ms: body.motion.moved_ms(),
         quests,
         items,
@@ -7223,7 +7239,7 @@ impl Neighbourhood<'_> {
             // is in the world already and gets the state of a sim change ([`OwnCard::Migrated`]).
             let own_card = match (first_card, player.own_spawned_ms) {
                 (false, _) => OwnCard::Without,
-                (true, None) => OwnCard::Spawn,
+                (true, None) => OwnCard::Spawn(player.first_turn()),
                 (true, Some(_)) => OwnCard::Migrated(OwnMigration {
                     teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
                     turn: OwnTurn {
@@ -7240,6 +7256,9 @@ impl Neighbourhood<'_> {
                 player.life_ms = self.server_time;
                 // A first state carries no count: the counts go as their own change.
                 player.own_shields = replica::ShieldsEcho::after_card(Shields::NONE);
+                if let OwnCard::Spawn(turn) = own_card {
+                    player.facing_sent = Some(turn.facing);
+                }
                 if let OwnCard::Migrated(migration) = own_card {
                     player.turn_sent(migration.turn);
                     player.footing_sent = player.footing;
@@ -8712,6 +8731,7 @@ mod tests {
                 y: 10.0,
                 z: 50.0,
             },
+            facing: None,
             login,
             handoffs: 0,
             bundles_sent: 0,
@@ -12666,6 +12686,35 @@ mod tests {
         assert_eq!(held(&mut world, card_at + 99), None, "sent once");
     }
 
+    /// Retail first own states carry the character's own rotation, a different one at each login
+    /// (227 degrees in ledger 37): the body starts there, and leaves with the facing to save.
+    #[test]
+    fn a_login_faces_where_the_character_left() {
+        const SAVED: f32 = -2.321;
+        for (facing, turn) in [
+            (Some(SAVED), FirstTurn::facing(Some(SAVED))),
+            (Some(f32::NAN), FirstTurn::SPAWN),
+            (None, FirstTurn::SPAWN),
+        ] {
+            let mut world = world();
+            let admit = Admit {
+                facing,
+                ..admit_at(1, 0.0, true)
+            };
+            world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            let card = tick(&mut world, NOW + OWN_CARD_DELAY_MS);
+            let children = alc_children(&states_of(&world, &card.messages, &connection(1), 1));
+            let rotation = children.iter().find(|(child, _)| *child == ROTATION_CHILD);
+            assert_eq!(
+                rotation.map(|(_, bytes)| bytes.clone()),
+                Some(nw_messages::alc::rotation_bytes(turn.facing)),
+                "{facing:?}"
+            );
+            let left = world.leave(&connection(1)).expect("it is saved");
+            assert!((left.facing - turn.facing).abs() < f32::EPSILON, "{left:?}");
+        }
+    }
+
     #[test]
     fn the_own_card_carries_the_saved_look_and_the_health() {
         let mut world = world_with_spawns(Vec::new());
@@ -12748,6 +12797,14 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    /// Turns the body of `entity` to `yaw`, as a player stands that is about to run that way: a
+    /// body that faces another way turns there step by step (retail logins 16 and 37 of the
+    /// ledgers, [`FirstTurn`]).
+    fn face(world: &mut SimWorld, entity: Entity, yaw: f32) {
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.tracked.face(yaw);
     }
 
     /// Two players 5 m apart, both past their cards.
@@ -12903,11 +12960,48 @@ mod tests {
         );
     }
 
+    /// Runs `records` of player 1's pad with its left stick at `stick` and its camera at `view`,
+    /// from record `from` on; gives the ALC children player 2 gets of it in each.
+    fn seen_pad_records(
+        world: &mut SimWorld,
+        view: LookDir,
+        stick: [f32; 2],
+        records: std::ops::RangeInclusive<u16>,
+        before: &mut ClientControls,
+    ) -> Vec<Vec<(usize, Vec<u8>)>> {
+        let (a, b) = (connection(1), connection(2));
+        let entity = world.by_connection[&a];
+        records
+            .map(|counter| {
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                let body = world.world.get::<Body>(entity).expect("body");
+                let at = body.motion.position();
+                let controls = ClientControls::new(InputDevice::Pad).with_stick(stick);
+                let record = camera_record(counter, at, view, [0.0; 2], &controls, before);
+                *before = controls;
+                let _ = world.move_from_input(&a, &[record], input_at);
+                let outgoing = tick(world, input_at);
+                alc_children(&states_of(world, &outgoing.messages, &b, 1))
+            })
+            .collect()
+    }
+
+    /// The bytes of the last `child` in `states`.
+    fn last_child(states: &[Vec<(usize, Vec<u8>)>], child: usize) -> Option<Vec<u8>> {
+        let mut found = states.iter().flatten().filter(|(own, _)| *own == child);
+        found.next_back().map(|(_, bytes)| bytes.clone())
+    }
+
+    /// The ALC child of the body's rotation.
+    const ROTATION_CHILD: usize = 11;
+    /// The records a pad run gets to turn its body round: retail bodies turn step by step
+    /// (login of ledger 16: 89 degrees, then 84 one state later).
+    const TURN_RECORDS: u16 = 40;
+
     /// Live 2026-11-17: a controller player turned round on its own screen and ran; the others
-    /// saw it walk backwards, facing the camera.
+    /// saw it walk backwards, facing the camera. The body turns to the stick step by step.
     #[test]
     fn another_player_sees_a_pad_run_face_the_stick_and_start_forward() {
-        const FACING: usize = 11;
         const SLAYER_STATE: usize = 13;
         /// The slayer state of a forward start from standing still (a back start is `1b`).
         const START_STATE: u8 = 0x1a;
@@ -12918,33 +13012,16 @@ mod tests {
             pitch: 0.3,
         };
         let mut world = two_players();
-        let (a, b) = (connection(1), connection(2));
-        let input_at = NOW + 33;
-        let entity = world.by_connection[&a];
-        let at = world
-            .world
-            .get::<Body>(entity)
-            .expect("body")
-            .motion
-            .position();
-        let pad = ClientControls::new(InputDevice::Pad);
-        let pulled = pad.clone().with_stick(STICK_BACK);
-        let record = camera_record(1, at, VIEW, [0.0; 2], &pulled, &pad);
-        let _ = world.move_from_input(&a, &[record], input_at);
-        let outgoing = tick(&mut world, input_at);
-        let alc = alc_children(&states_of(&world, &outgoing.messages, &b, 1));
-        let child = |index| {
-            alc.iter()
-                .find(|(c, _)| *c == index)
-                .map(|(_, b)| b.clone())
-        };
+        let mut before = ClientControls::new(InputDevice::Pad);
+        let records = 1..=TURN_RECORDS;
+        let states = seen_pad_records(&mut world, VIEW, STICK_BACK, records, &mut before);
         assert_eq!(
-            child(SLAYER_STATE),
+            last_child(&states[..1], SLAYER_STATE),
             Some(vec![START_STATE]),
             "a forward start"
         );
         assert_eq!(
-            child(FACING),
+            last_child(&states, ROTATION_CHILD),
             Some(nw_messages::alc::rotation_bytes(
                 VIEW.yaw - std::f32::consts::PI
             )),
@@ -12957,7 +13034,6 @@ mod tests {
     /// round; the client's body turns only from a tilt of 0.10 (`AnyNavInput`).
     #[test]
     fn another_player_sees_no_turn_from_a_pad_stick_barely_off_its_rest() {
-        const FACING: usize = 11;
         /// The left stick pushed all the way right (right, forward).
         const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
         /// The stick of record 4797: right at rest, forward -0.008 (the scaled byte 127).
@@ -12967,34 +13043,24 @@ mod tests {
             pitch: 0.3,
         };
         let mut world = two_players();
-        let (a, b) = (connection(1), connection(2));
-        let entity = world.by_connection[&a];
-        let mut facings = Vec::new();
         let mut before = ClientControls::new(InputDevice::Pad);
-        for (counter, stick) in [(1, STICK_RIGHT), (2, STICK_NOISE)] {
-            let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
-            let at = world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position();
-            let controls = ClientControls::new(InputDevice::Pad).with_stick(stick);
-            let record = camera_record(counter, at, VIEW, [0.0; 2], &controls, &before);
-            before = controls;
-            let _ = world.move_from_input(&a, &[record], input_at);
-            let outgoing = tick(&mut world, input_at);
-            let alc = alc_children(&states_of(&world, &outgoing.messages, &b, 1));
-            facings.push(
-                alc.iter()
-                    .find(|(child, _)| *child == FACING)
-                    .map(|(_, bytes)| bytes.clone()),
-            );
-        }
+        let records = 1..=TURN_RECORDS;
+        let run = seen_pad_records(&mut world, VIEW, STICK_RIGHT, records, &mut before);
         let right = Some(nw_messages::alc::rotation_bytes(
             VIEW.yaw - std::f32::consts::FRAC_PI_2,
         ));
-        assert_eq!(facings, [right.clone(), right], "it keeps the run's facing");
+        assert_eq!(last_child(&run, ROTATION_CHILD), right, "it runs right");
+        let records = TURN_RECORDS + 1..=2 * TURN_RECORDS;
+        for (record, state) in seen_pad_records(&mut world, VIEW, STICK_NOISE, records, &mut before)
+            .into_iter()
+            .enumerate()
+        {
+            let rotation = last_child(&[state], ROTATION_CHILD);
+            assert!(
+                rotation.is_none() || rotation == right,
+                "it keeps the run's facing, record {record}: {rotation:?}"
+            );
+        }
     }
 
     /// Live 2026-11-18: a keyboard player crouched and the other player saw it about a second
@@ -13941,6 +14007,7 @@ mod tests {
                 anchor_us: 0,
                 offset_ms: 0,
             },
+            FirstTurn::SPAWN,
         )
         .expect("spawn");
         let mut writer = nw_messages::Writer::new();
@@ -18055,6 +18122,7 @@ mod tests {
             .expect("body")
             .motion
             .position();
+        face(&mut world, entity, EAST.yaw);
         let mut client = nw_sim_core::Character::new(start);
         let mut sent = Vec::new();
         let mut last = start;
@@ -18130,6 +18198,7 @@ mod tests {
             .expect("body")
             .motion
             .position();
+        face(&mut world, entity, EAST.yaw);
         let mut client = nw_sim_core::Character::new(start);
         let mut camera_north_m = 0.0;
         let mut last = start;
@@ -19019,6 +19088,7 @@ mod tests {
                     .facet_message(&a, loadout(looking), at_ms)
                     .expect("loadout");
             }
+            face(&mut world, entity, EAST.yaw);
             let mut client = nw_sim_core::Character::new(start);
             for counter in 1..=RECORDS {
                 client.step(

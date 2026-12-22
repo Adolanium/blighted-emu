@@ -2297,13 +2297,13 @@ impl AlcState {
     /// # Errors
     ///
     /// Returns [`MessageError`] when a prefix value cannot be encoded.
-    pub fn spawn(place: CardPlace, stamp: AlcStamp) -> Result<Self, MessageError> {
+    pub fn spawn(place: CardPlace, stamp: AlcStamp, turn: FirstTurn) -> Result<Self, MessageError> {
         Self::first_state(
             place,
             stamp,
             FirstStateSlots::OwnerAndPublic,
-            SPAWN_MOVEMENT,
-            AlcPosture::Stand,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            turn,
             OWN_SPAWN_DATA_BITS,
         )
     }
@@ -2368,16 +2368,16 @@ impl AlcState {
     pub fn remote_spawn(
         place: CardPlace,
         stamp: AlcStamp,
-        movement: (u64, u64),
-        posture: AlcPosture,
+        (movement, posture): ((u64, u64), AlcPosture),
+        turn: FirstTurn,
         flags: RemoteMoveFlags,
     ) -> Result<Self, MessageError> {
         Self::first_state(
             place,
             stamp,
             FirstStateSlots::Public,
-            movement,
-            posture,
+            (movement, posture),
+            turn,
             flags.data_bits(),
         )
     }
@@ -2386,8 +2386,8 @@ impl AlcState {
         place: CardPlace,
         stamp: AlcStamp,
         slots: FirstStateSlots,
-        (slayer_state, slayer_sequence): (u64, u64),
-        posture: AlcPosture,
+        ((slayer_state, slayer_sequence), posture): ((u64, u64), AlcPosture),
+        turn: FirstTurn,
         data_bits: u8,
     ) -> Result<Self, MessageError> {
         let (pos10, offset) = place.resolved();
@@ -2405,6 +2405,7 @@ impl AlcState {
                     slayer_state,
                     slayer_sequence,
                     posture,
+                    turn,
                 };
                 write_children(&mut writer, &SPAWN_SLOT0, at, stamp, values)?;
                 write_children(&mut writer, &SPAWN_SLOT1, at, stamp, values)?;
@@ -2417,6 +2418,7 @@ impl AlcState {
                     slayer_state,
                     slayer_sequence,
                     posture,
+                    turn,
                 };
                 write_children(&mut writer, &SPAWN_SLOT0, at, stamp, values)?;
             }
@@ -2528,6 +2530,9 @@ enum SpawnValue {
     FirstSlayerSequence,
     /// The posture byte of the entity ([`FirstValues`]).
     FirstPosture,
+    /// Where the body faces and the camera looks ([`FirstValues`]).
+    FirstFacing,
+    FirstLook,
 }
 
 /// The values of a first state that differ by the entity it is for.
@@ -2538,6 +2543,43 @@ struct FirstValues {
     slayer_state: u64,
     slayer_sequence: u64,
     posture: AlcPosture,
+    turn: FirstTurn,
+}
+
+/// Where the body faces and the camera looks in a first state. Observed (60 retail logins,
+/// 2026-12-22): each carried the player's own `rotation` (0, 54, 89, 123, 180, 227 degrees, ...)
+/// and in most of them the `lookDir` along it, and the body turned from there: a login at 89
+/// degrees with the camera at 74 went to 84 in the first state after the forward key, one at
+/// 227 with the camera at 10 to 291.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FirstTurn {
+    /// The yaw the body faces ([`rotation_bytes`]).
+    pub facing: f32,
+    /// Where the camera looks.
+    pub look: LookDir,
+}
+
+impl FirstTurn {
+    /// The turn of a spawn with no known facing: the most common retail first own state
+    /// (`11=66fe 12=197f`).
+    pub const SPAWN: Self = Self {
+        facing: 1.555_1,
+        look: LookDir {
+            yaw: 1.573_6,
+            pitch: 0.0,
+        },
+    };
+
+    /// The turn of a player that faces `facing`: its camera looks the same way.
+    pub fn facing(facing: Option<f32>) -> Self {
+        facing.map_or(Self::SPAWN, |facing| Self {
+            facing,
+            look: LookDir {
+                yaw: facing,
+                pitch: 0.0,
+            },
+        })
+    }
 }
 
 /// The slayer state and sequence of a spawn: standing still, the weapon away (`13=1f 15=b910`,
@@ -2545,9 +2587,9 @@ struct FirstValues {
 pub const SPAWN_MOVEMENT: (u64, u64) = (31, 1081);
 
 use SpawnValue::{
-    Anchor, Byte, DataBits, DataBitsHigh, FirstPosture, FirstSlayerSequence, FirstSlayerState,
-    Float, IdHigh, IdLow, Position as SpawnPosition, PositionOffset, Prefixed, Raw, StartedBefore,
-    TimeHigh, TimeLow, Word,
+    Anchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
+    FirstSlayerSequence, FirstSlayerState, Float, IdHigh, IdLow, Position as SpawnPosition,
+    PositionOffset, Prefixed, Raw, StartedBefore, TimeHigh, TimeLow, Word,
 };
 
 /// The slots of a first state: both for the client's own player, slot 0 alone for an entity it
@@ -2699,8 +2741,8 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (8, Byte(127)),
     (9, Word(SPAWN_UPPER_SEQUENCE_ABS)),
     (POS_REL_CHILD, PositionOffset),
-    (11, Raw(&[0x66, 0xfe])),
-    (12, Raw(&[0x19, 0x7f])),
+    (ROTATION_CHILD, FirstFacing),
+    (LOOK_DIR_CHILD, FirstLook),
     (SLAYER_STATE_CHILD, FirstSlayerState),
     (14, StartedBefore),
     (SLAYER_SEQUENCE_CHILD, FirstSlayerSequence),
@@ -2794,6 +2836,12 @@ fn write_children(
             }
             TimeHigh => {
                 writer.u8(AlcStamp::high(stamp.offset_ms));
+            }
+            FirstFacing => {
+                writer.bytes(&rotation_bytes(values.turn.facing));
+            }
+            FirstLook => {
+                writer.bytes(&values.turn.look.bytes());
             }
             StartedBefore => {
                 writer.u16(stamp.id.wrapping_sub(SPAWN_STARTED_BEFORE));
@@ -3613,6 +3661,7 @@ mod tests {
                 anchor_us: RETAIL_ANCHOR_US,
                 offset_ms: SPAWN_STATE_MS,
             },
+            FirstTurn::SPAWN,
         )
         .expect("spawn");
         // The retail first own state's number, time, slayer starts and sequence time.
@@ -3713,8 +3762,8 @@ mod tests {
         let card = AlcState::remote_spawn(
             place,
             stamp,
-            SPAWN_MOVEMENT,
-            AlcPosture::Stand,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            FirstTurn::SPAWN,
             RemoteMoveFlags::default(),
         )
         .expect("card")
@@ -3733,7 +3782,7 @@ mod tests {
             quantization: child(state, QUANTIZATION_CHILD)
                 .map(|bytes| f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         };
-        let spawn = AlcState::spawn(place, stamp).expect("spawn");
+        let spawn = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         assert_eq!(extras_of(&spawn), OWN_SPAWN_EXTRAS);
         let migration = AlcState::migration(
             stamp,
@@ -3764,12 +3813,12 @@ mod tests {
             anchor_us: 0x0003_01af_d01e_e5a5,
             offset_ms: SPAWN_STATE_MS,
         };
-        let own = AlcState::spawn(place, stamp).expect("spawn");
+        let own = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         let seen = AlcState::remote_spawn(
             place,
             stamp,
-            SPAWN_MOVEMENT,
-            AlcPosture::Stand,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            FirstTurn::SPAWN,
             RemoteMoveFlags::default(),
         )
         .expect("remote spawn");
@@ -3920,10 +3969,16 @@ mod tests {
             offset_ms: SPAWN_STATE_MS,
         };
         let card = |flags| {
-            AlcState::remote_spawn(place, stamp, SPAWN_MOVEMENT, AlcPosture::Stand, flags)
-                .expect("remote spawn")
+            AlcState::remote_spawn(
+                place,
+                stamp,
+                (SPAWN_MOVEMENT, AlcPosture::Stand),
+                FirstTurn::SPAWN,
+                flags,
+            )
+            .expect("remote spawn")
         };
-        let own = AlcState::spawn(place, stamp).expect("spawn");
+        let own = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         assert_eq!(
             child(&card(RemoteMoveFlags::default()), DATA_BITS_CHILD),
             child(&own, DATA_BITS_CHILD),
@@ -3962,8 +4017,8 @@ mod tests {
         let seen = AlcState::remote_spawn(
             place,
             stamp,
-            MOVING,
-            AlcPosture::Crouch,
+            (MOVING, AlcPosture::Crouch),
+            FirstTurn::SPAWN,
             RemoteMoveFlags::default(),
         )
         .expect("remote spawn");
@@ -4682,7 +4737,7 @@ mod tests {
             anchor_us: 0,
             offset_ms: SPAWN_STATE_MS,
         };
-        let recorded = AlcState::spawn(place, stamp).expect("spawn");
+        let recorded = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         assert_eq!(
             child(&recorded, STAMINA_SEGMENTS_CHILD),
             Some(vec![PLAYER_STAMINA_SEGMENTS])
@@ -5370,7 +5425,8 @@ mod tests {
             offset_ms: 9,
         };
         let started = stamp.id - SPAWN_STARTED_BEFORE;
-        let spawn = AlcState::spawn(CardPlace { anchor: None, at }, stamp).expect("spawn");
+        let spawn = AlcState::spawn(CardPlace { anchor: None, at }, stamp, FirstTurn::SPAWN)
+            .expect("spawn");
         let fields = spawn.slot0_fields().expect("walks");
         assert_eq!(fields.slot_select, SLOT_BITS[0] | SLOT_BITS[1]);
         assert_eq!(

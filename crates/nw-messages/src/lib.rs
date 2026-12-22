@@ -119,8 +119,8 @@ pub use afflictions::{
 };
 pub use alc::{
     ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, CARRIED_SLAYER_LAYERS, CardPlace,
-    DATA_BITS_ACTIVE, DATA_BITS_THROTTLED, ENCUMBERED_QUANTIZATION, FRAG_TAGS_LEN, KnownStamp,
-    LayerChange, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation, MobStep,
+    DATA_BITS_ACTIVE, DATA_BITS_THROTTLED, ENCUMBERED_QUANTIZATION, FRAG_TAGS_LEN, FirstTurn,
+    KnownStamp, LayerChange, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation, MobStep,
     NORMAL_QUANTIZATION, OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OWN_SPEED, OwnMigration, OwnTurn,
     POS_REL_CHILD, POS_REL_STEP_M, POS3_LEN, POS10_CHILD, PlayerExtras, RemoteMoveFlags,
     RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks, SEQUENCE_TIME_REL_ZERO,

@@ -37,14 +37,15 @@ use nw_messages::public_states::PublicStates;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CARRIED_SLAYER_LAYERS, CardPlace,
-    DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, Hands, HealthChange, InputPosition,
-    ItemLook, KnownStamp, LookDir, MemberState, MessageError, NORMAL_QUANTIZATION, PaperdollPublic,
-    PaperdollState, PlayerBlock, PlayerExtras, PlayerGear, PlayerIdentity, PlayerLook,
-    PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock, RemoteStep,
-    RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY,
-    SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, Shields, ShownItem, ShownSocial,
-    SlayerState, SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData,
-    VitalsState, put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
+    DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, FirstTurn, Hands, HealthChange,
+    InputPosition, ItemLook, KnownStamp, LookDir, MemberState, MessageError, NORMAL_QUANTIZATION,
+    PaperdollPublic, PaperdollState, PlayerBlock, PlayerExtras, PlayerGear, PlayerIdentity,
+    PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock,
+    RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT,
+    SPAWN_STANCE_ACCURACY, SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, Shields,
+    ShownItem, ShownSocial, SlayerState, SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS,
+    UpperSlots, VitalsData, VitalsState, put_is_in_store, put_looking_through_loadout, put_member,
+    put_player_connected,
 };
 use nw_sim_core::Position;
 
@@ -1101,14 +1102,18 @@ impl Replica {
                     anchor: self.anchor,
                     at: pos,
                 };
+                let turn = FirstTurn::facing(source.facing);
                 // The card carries its stamina (retail: 61 of the other players' first full
                 // states in `retail-2026-11-19-towns-duels` carried child 44).
                 alc.state = MemberState::Alc(
                     AlcState::remote_spawn(
                         place,
                         self.stamp,
-                        source.movement,
-                        source.posture,
+                        (source.movement, source.posture),
+                        FirstTurn {
+                            look: source.view.unwrap_or(turn.look),
+                            ..turn
+                        },
                         source.flags,
                     )?
                     .with_stamina_segments(source.stamina_segments)

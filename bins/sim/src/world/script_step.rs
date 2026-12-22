@@ -627,7 +627,7 @@ pub(super) fn run_record(
             player.script.hits_in_a_row.clone(),
         ),
         auto_traverse: player.slayer.auto_traverse(),
-        unstuck: player.travel.unstuck_due(),
+        unstuck: player.travel.unstuck_due() || kneels_for_travel(player),
         game_modes: facts.world.game_modes.clone(),
         interaction: facts.world.interaction,
         touches_character: ground.touches(feet),
@@ -786,6 +786,14 @@ fn note_fault(player: &mut Player, record: &InputRecord, counter: u16, error: &s
         layers = ?player.slayer.layers(),
         "player script stopped"
     );
+}
+
+/// A fast travel on foot plays the unstuck's kneel. The game's own action for it (`FastTravel`,
+/// wire `05`) did not show on the client in five live tries (2026-11-07 to 2026-12-08), the
+/// unstuck's kneel did: the owner chose it on 2026-11-08. A rider gets the game's own fact,
+/// which takes it off its mount first.
+fn kneels_for_travel(player: &Player) -> bool {
+    player.travel.fast_travel_channels() && !player.mount.rides()
 }
 
 /// Picks the weapon accuracy of `player` by the layers its script played in the record of

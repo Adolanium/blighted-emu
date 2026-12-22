@@ -23,15 +23,16 @@ use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup, BundleMember,
     BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
-    DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
-    GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
-    LOCAL_PLAYER_INTEREST, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState, MessageError,
-    MobStep, OwnMigration, OwnTurn, PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates,
-    PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
-    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage,
-    StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0, VitalsState,
-    WorldPosition, boss_phase_change, change_members, offset_from, player_members,
-    raw_id_of_entity, remote_player_members, teleport_and_migration_id,
+    DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, FirstTurn,
+    GATHERABLE_CONTROLLER_TYPE_INDEX, GDE_METADATA_COMPONENT, GatherableControllerState,
+    GdeMetadataReplicatedState, InputPosition, LOCAL_PLAYER_INTEREST, LookTargetingState,
+    MAX_BUNDLE_INDEXES, MemberState, MessageError, MobStep, OwnMigration, OwnTurn,
+    PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates, PositionInTheWorldReplicatedState,
+    RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle, SPAWN_MOVEMENT, SPAWN_STATE_ID,
+    SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage, StatusEffectsState, StepPlace,
+    TeleportStep, VitalsData, VitalsSlot0, VitalsState, WorldPosition, boss_phase_change,
+    change_members, offset_from, player_members, raw_id_of_entity, remote_player_members,
+    teleport_and_migration_id,
 };
 use nw_sim_core::Position;
 
@@ -368,8 +369,8 @@ pub(super) fn remote_group(
             AlcState::remote_spawn(
                 place,
                 stamp,
-                SPAWN_MOVEMENT,
-                AlcPosture::Stand,
+                (SPAWN_MOVEMENT, AlcPosture::Stand),
+                FirstTurn::SPAWN,
                 RemoteMoveFlags::default(),
             )
         })?;
@@ -1027,7 +1028,7 @@ pub(super) enum OwnCard {
     Without,
     /// The first card, with the full first state that sets the client's start position
     /// ([`AlcState::spawn`]).
-    Spawn,
+    Spawn(FirstTurn),
     /// The first card of this sim for a player its client has in the world already (a take at
     /// a border): the state of a sim change, on the own clock of the sim before
     /// ([`AlcState::migration`]).
@@ -1070,8 +1071,10 @@ pub(super) fn own_group(
     ) else {
         return Ok(None);
     };
-    if card == OwnCard::Spawn {
-        full_first_position(&mut group, position, tick.clock.stamp(), AlcState::spawn)?;
+    if let OwnCard::Spawn(turn) = card {
+        full_first_position(&mut group, position, tick.clock.stamp(), |place, stamp| {
+            AlcState::spawn(place, stamp, turn)
+        })?;
     } else if let (OwnCard::Migrated(migration), Some(pos), Some(alc)) = (
         card,
         InputPosition::from_metres(position.x, position.y, position.z),
@@ -1290,7 +1293,7 @@ mod tests {
             OWN,
             own_states(),
             at(),
-            OwnCard::Spawn,
+            OwnCard::Spawn(FirstTurn::SPAWN),
             None,
             STILL,
             &mut places,
@@ -1546,7 +1549,7 @@ mod tests {
             )
             .expect("step")
         );
-        let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn, REFUSED) else {
+        let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn(FirstTurn::SPAWN), REFUSED) else {
             panic!("an ALC");
         };
         assert!(
@@ -1593,7 +1596,7 @@ mod tests {
             group.members.last().expect("alc").state.clone()
         };
         assert_eq!(
-            alc_of(OwnCard::Spawn),
+            alc_of(OwnCard::Spawn(FirstTurn::SPAWN)),
             MemberState::Alc(
                 AlcState::spawn(
                     CardPlace {
@@ -1601,6 +1604,7 @@ mod tests {
                         at: pos,
                     },
                     SPAWN_CLOCK.stamp(),
+                    FirstTurn::SPAWN,
                 )
                 .expect("spawn"),
             ),
@@ -2489,6 +2493,7 @@ mod tests {
                 at: at_pos,
             },
             stamp,
+            FirstTurn::SPAWN,
         )
         .expect("spawn");
         let look = MobLook {

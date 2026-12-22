@@ -119,6 +119,7 @@ impl OfflineSim {
                 y: at.y,
                 z: at.z,
             },
+            facing: None,
             login: true,
             handoffs: 0,
             bundles_sent: 0,
