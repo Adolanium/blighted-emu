@@ -41,6 +41,7 @@ use nw_messages::client_input::{
     TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
+use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::paperdoll::slot::QUICK_SLOT_1;
 use nw_messages::public_states::PublicStates;
@@ -1381,6 +1382,8 @@ struct Player {
     /// Own-group members to append to the next bundle (the interactor target of a take, the
     /// gather states of the chest).
     extra_members: Vec<BundleMember>,
+    /// The game mode participant flags its client holds.
+    participant_flags: [u8; PARTICIPANT_FLAGS_LEN],
     /// Its last game events on this sim and what its client has not had of them
     /// ([`game_event_log`]).
     game_events: game_event_log::GameEventLog,
@@ -6915,6 +6918,7 @@ impl SimWorld {
                     combat: CombatTimer::default(),
                     list_version: arrival.list_versions.lists.max(FIRST_VERSION),
                     extra_members: Vec::new(),
+                    participant_flags: [0; PARTICIPANT_FLAGS_LEN],
                     game_events: game_event_log::GameEventLog::default(),
                     social: social_states::PlayerSocial::default(),
                     gathers: GatherCounters::default(),

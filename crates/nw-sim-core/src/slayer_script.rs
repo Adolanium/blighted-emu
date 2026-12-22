@@ -9,10 +9,12 @@
 //! its context and data). The table's one reader is `content-tool player-script`.
 
 mod abilities;
+mod animations;
 pub mod buses;
 pub mod components;
 mod extras;
 pub mod facets;
+mod hands;
 pub mod homing;
 pub mod items;
 pub mod layers;
@@ -23,6 +25,7 @@ pub mod motion;
 pub mod mounts;
 mod player;
 pub mod runner;
+mod step_classes;
 pub mod steps;
 mod template;
 mod value;
@@ -128,6 +131,9 @@ pub enum MachineError {
     /// A character shape the client's code asks for that the server's character has not.
     #[error("the client asks for character shape {0}, which the server's character has not")]
     NoShape(u128),
+    /// The script asks for an animation past the last.
+    #[error("the script asks for animation {0}, which the player has not")]
+    NoAnimation(u32),
     /// An item class of the server's item that the client's program has not.
     #[error("the server's item class {0} is none of the client's")]
     NoItemClass(String),
@@ -516,6 +522,8 @@ mod tests {
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),
+            animations: Vec::new(),
+            step_classes: Vec::new(),
             functions: vec![entry, helper],
         }
     }

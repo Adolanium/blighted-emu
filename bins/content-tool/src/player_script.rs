@@ -36,6 +36,7 @@
 //! ([`needs`]). A function only the build reaches that does so is left out of the table
 //! ([`PlayerScriptReport::left_out`]): the machine refuses a call to it.
 
+mod animations;
 mod data;
 mod enums;
 mod function;
@@ -51,7 +52,9 @@ use std::path::{Path, PathBuf};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{Function, ItemClass, Node, NodeId, Operation, PlayerScript};
+use nw_content::player_script::{
+    Function, ItemClass, Node, NodeId, Operation, PlayerScript, StepClass,
+};
 use nw_sim_core::slayer_script::steps::is_host_step;
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
 
@@ -60,7 +63,7 @@ use crate::slayer_recipes::{
     script_constructor,
 };
 use crate::source::GameSource;
-use program::Program;
+use program::{Program, Unwind};
 use values::Texts;
 
 /// The compiled script code: the state bodies, the step conditions and their helpers.
@@ -108,29 +111,31 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// (0x670, `FUN_144836fa0`), the stop (0x348, `FUN_144836ff0`: the clear, then the body's
 /// moves, `FUN_142a24260`), whether a server state with a new reset count came (0x798,
 /// `FUN_14483fd30`), the client facet's flag `+0x1d75` (0xd0, `0x1448348e0`), the collision
-/// ignore counts (0x320, `FUN_14484a120`, and the count of one kind it calls, 0x310,
-/// `FUN_144849dd0`), and 0x1d8, 0x210, 0x3f8 and 0x400. The entries of the body motion: the asked velocity (0x330 to 0x340), the
+/// ignore counts (0x320, `FUN_14484a120`; the server answers the count of one kind it calls,
+/// 0x310), whether the transition steps are barred and its setter (0x538, 0x540), and 0x1d8,
+/// 0x210, 0x3f8 and 0x400. The entries of the body motion: the asked velocity (0x330 to 0x340), the
 /// turn (0x350), the record's view rotation, move speed and flag (0x370, 0x3c8, 0x3d0), the
 /// body's place (0x450), the gravity (0x5a0 to 0x5b0, 0x5d0), the clip root's scale, share and
 /// layer (0x5f8 to 0x638) and the kept velocity and its brake (0x650 to 0x668). They are build
 /// roots, so that the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 45] = [
-    0x50, 0x70, 0x90, 0xD0, 0x190, 0x1D8, 0x210, 0x310, 0x320, 0x330, 0x338, 0x340, 0x348, 0x350,
-    0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0, 0x5D0, 0x5F8,
-    0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658, 0x660, 0x668,
-    0x670, 0x6F0, 0x798, 0x828, 0x8F0,
+const ALC_INTERFACE_ENTRIES: [u64; 46] = [
+    0x538, 0x540, 0x50, 0x70, 0x90, 0xD0, 0x190, 0x1D8, 0x210, 0x320, 0x330, 0x338, 0x340, 0x348,
+    0x350, 0x370, 0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0, 0x5D0,
+    0x5F8, 0x600, 0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658, 0x660,
+    0x668, 0x670, 0x6F0, 0x798, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
 /// call: the number of an input's name CRC (0x20, through the ALC's entry 0x828), whether an
 /// input was pressed in the last records (0x30), the records an input has been held for (0x60),
-/// the records since an input was pressed (0x70), the setter that holds an input back until it is
+/// the records since an input was pressed (0x70), the clear of an input's rings (0x98,
+/// `FUN_1464f2020`), the setter that holds an input back until it is
 /// let go (0xa8), and the record index those take (0x108). They
 /// are build roots, so that the machine runs them as client code on the history the server
 /// keeps.
 const INPUT_HISTORY_TABLE: u64 = 0x1_4850_D240;
-const INPUT_HISTORY_ENTRIES: [u64; 6] = [0x20, 0x30, 0x60, 0x70, 0xA8, 0x108];
+const INPUT_HISTORY_ENTRIES: [u64; 7] = [0x20, 0x30, 0x60, 0x70, 0x98, 0xA8, 0x108];
 /// The tables of the parts of the script's data (`PlayerState`, which the template's entry
 /// [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7) that the script's functions call:
 /// the bit sets of the tags at its `+0xa8` and of the sequence markers at its `+0xc8`, the list
@@ -194,11 +199,29 @@ const OBJECT_ENTRIES: [(u64, &[u64]); 7] = [
     (BUILDER_STRUCTURE_TABLE, &BUILDER_STRUCTURE_ENTRIES),
 ];
 /// The client's container code that the runtime's functions call, outside the [`READ_AREAS`]:
-/// the clear of a hash table (`FUN_140d7e310`: it frees the nodes of its list and empties its
-/// buckets), the swap of two ordered trees (`FUN_1417fb2a0`) and the clear of an ordered tree
-/// (`FUN_1431b65e0`: it frees its nodes). They are build roots, so that the machine runs them
+/// the insert into a hash set (`FUN_140ad45f0`), the clear of a hash table (`FUN_140d7e310`: it frees the nodes of its list and empties its
+/// buckets), the swap of two ordered trees (`FUN_1417fb2a0`), the clear of an ordered tree
+/// (`FUN_1431b65e0`: it frees its nodes), the end of a list of vectors (`FUN_144885870`), the
+/// room of a vector (`FUN_145a747c0`) and the insert into the ordered tree that keeps the timed
+/// steps of a sequence (`FUN_14087da20`), the fill of a vector (`FUN_140f21a30`), the insert
+/// into a list (`FUN_1412d07f0`) and the ALC's interface of a ctx (`0x144892d80`). They are build roots, so that the machine runs them
 /// as client code.
-const RUNTIME_CONTAINER_CODE: [u64; 3] = [0x1_40D7_E310, 0x1_417F_B2A0, 0x1_431B_65E0];
+const RUNTIME_CONTAINER_CODE: [u64; 10] = [
+    0x1_40AD_45F0,
+    0x1_40D7_E310,
+    0x1_417F_B2A0,
+    0x1_431B_65E0,
+    0x1_4488_5870,
+    0x1_45A7_47C0,
+    0x1_4087_DA20,
+    0x1_40F2_1A30,
+    0x1_412D_07F0,
+    0x1_4489_2D80,
+];
+/// Three readers of the script's records that only the records' own tables name: the address of
+/// a field at `+0x15c` (`0x14214f870`), whether the float at `+0x158` is set (`0x1421742b0`),
+/// and the address of a field at `+0x14c` (`0x142150f30`). They are build roots.
+const RECORD_READERS: [u64; 3] = [0x1_4214_F870, 0x1_4217_42B0, 0x1_4215_0F30];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -206,6 +229,13 @@ const READ_AREAS: [Range<u64>; 3] = [SCRIPT_AREA, RUNTIME_AREA, STEP_AREA];
 /// A sequence body makes each timed step with it: (the template, the type id of the step's
 /// class, from the class's type id getter).
 const STEP_MAKER: u64 = 0x1_4608_5050;
+/// A factory's entry that destroys a step: (factory, step); it runs the step's own deleting
+/// destructor.
+const STEP_DESTROYER: u64 = 0x1_4029_4810;
+/// Keeps a step class in the template's map of them, by its type id (`FUN_1460919a0`): the
+/// template gives it to the class system, which calls it for each class (the host does), and
+/// the manager of that callback. With the destroyer they are build roots.
+const STEP_CLASS_CODE: [u64; 3] = [0x1_4609_19A0, 0x1_4609_1C10, STEP_DESTROYER];
 /// The entry of a class table that asks whether the object is of a type: a step class's asks
 /// its own type id first (its first direct call, before its first return or jump and starting in
 /// its first [`TYPE_CHECK_BYTES`] bytes, calls its type id getter).
@@ -282,6 +312,9 @@ pub enum PlayerScriptError {
     /// The player's paperdoll slot data is missing or bad.
     #[error("paperdoll slot data: {0}")]
     PaperdollSlots(&'static str),
+    /// A file of the player's animations is missing or bad.
+    #[error("animation {0}: no good file")]
+    Animation(String),
 }
 
 /// What [`build_player_script`] read.
@@ -299,6 +332,8 @@ pub struct PlayerScriptReport {
     pub built_ins: usize,
     /// The bytes of the program's data the table holds.
     pub data_bytes: usize,
+    /// The player's animations the functions name.
+    pub animations: usize,
 }
 
 /// Reads the table out of the game program and the paks of the install at `game_dir`.
@@ -331,7 +366,7 @@ pub fn build_player_script(
         &mut done,
         in_read_area,
     )?;
-    let mut runtime = runtime_roots(&image, &unwind, &done)?;
+    let (mut runtime, step_classes) = runtime_roots(&image, &unwind, &done)?;
     runtime.retain(|root| !host_answers(*root));
     translate_all(
         &mut program,
@@ -344,6 +379,7 @@ pub fn build_player_script(
     roots.extend(runtime);
     let mut build = build_roots(&image, &unwind)?;
     build.extend(set_ups);
+    build.extend(step_classes.iter().map(|class| class.maker));
     loop {
         let mut unread = unread_callees(&image, &done, &build, outside_library);
         unread.extend(unread_callees(&image, &done, &roots, in_read_area));
@@ -417,7 +453,10 @@ pub fn build_player_script(
             name: name[ITEM_CLASS_PREFIX.len()..].to_owned(),
         })
         .collect();
+    let source = GameSource::open(game_dir)?;
+    let animations = animations::script_animations(&source, &functions)?;
     let report = PlayerScriptReport {
+        animations: animations.len(),
         left_out: left_out.into_iter().collect(),
         data_bytes: data.iter().map(|run| run.bytes.len()).sum(),
         roots: roots.len(),
@@ -437,7 +476,9 @@ pub fn build_player_script(
             data,
             thread_template,
             item_classes,
-            paperdoll_slots: paperdoll_slots::paperdoll_slots(&GameSource::open(game_dir)?)?,
+            paperdoll_slots: paperdoll_slots::paperdoll_slots(&source)?,
+            animations,
+            step_classes,
             functions,
         },
         report,
@@ -602,16 +643,7 @@ fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerS
                 at: constructor,
                 what: "an object constructor sets no table".to_owned(),
             })?;
-        let wrapper = entry(table, OBJECT_CALL_ENTRY)?;
-        let jump = until_return(image, wrapper)
-            .iter()
-            .filter(|instruction| {
-                instruction.mnemonic() == Mnemonic::Jmp
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
-            .map(Instruction::near_branch_target)
-            .next_back();
-        functions.insert(jump.unwrap_or(wrapper));
+        functions.insert(entry(table, OBJECT_CALL_ENTRY)?);
     }
     Ok((functions, set_ups))
 }
@@ -621,7 +653,7 @@ fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerS
 fn function_ends(
     functions: &BTreeSet<u64>,
     known: &BTreeSet<u64>,
-    (begins, owners): &(Vec<u64>, HashMap<u64, u64>),
+    (begins, owners): &Unwind,
 ) -> Result<BTreeMap<u64, u64>, PlayerScriptError> {
     functions
         .iter()
@@ -709,12 +741,10 @@ fn host_answers(function: u64) -> bool {
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
 /// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
 /// the entries of the script data's parts ([`DATA_PART_TABLES`]); and the runtime's container
-/// code ([`RUNTIME_CONTAINER_CODE`]); and the client functions the host runs
+/// code ([`RUNTIME_CONTAINER_CODE`]); the readers of the script's records ([`RECORD_READERS`]);
+/// and the client functions the host runs
 /// ([`HOST_RUNS`]). What the server's host answers ([`host_answers`]) is none of them.
-fn build_roots(
-    image: &ProgramImage,
-    unwind: &(Vec<u64>, HashMap<u64, u64>),
-) -> Result<BTreeSet<u64>, PlayerScriptError> {
+fn build_roots(image: &ProgramImage, unwind: &Unwind) -> Result<BTreeSet<u64>, PlayerScriptError> {
     let (code_start, code_bytes) = image
         .section(program::CODE_SECTION)
         .ok_or(PlayerScriptError::Program("no code section"))?;
@@ -750,6 +780,8 @@ fn build_roots(
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     roots.extend(RUNTIME_CONTAINER_CODE);
+    roots.extend(STEP_CLASS_CODE);
+    roots.extend(RECORD_READERS);
     roots.extend(HOST_RUNS);
     roots.retain(|root| !host_answers(*root));
     Ok(roots)
@@ -848,7 +880,7 @@ fn translate_all(
     program: &mut Program<'_>,
     texts: &mut Texts,
     functions: &BTreeSet<u64>,
-    unwind: &(Vec<u64>, HashMap<u64, u64>),
+    unwind: &Unwind,
     done: &mut BTreeMap<u64, function::Translated>,
     follow: fn(u64) -> bool,
 ) -> Result<(), PlayerScriptError> {
@@ -932,7 +964,7 @@ fn table_entries(
 /// The functions that load the address of `table`: its constructors and destructors.
 fn loaders(
     loads: &HashMap<u64, Vec<u64>>,
-    (begins, owners): &(Vec<u64>, HashMap<u64, u64>),
+    (begins, owners): &Unwind,
     table: u64,
 ) -> Result<BTreeSet<u64>, PlayerScriptError> {
     loads
@@ -1034,15 +1066,92 @@ fn step_tables(
         .collect()
 }
 
+/// The step classes `tables` ({type id getter: class table}) with the function that makes a step
+/// of each: the client registers a factory of each class, whose table holds the maker. The maker
+/// allocates the step and runs its constructor, which the compiler put into it or not. So it is
+/// the one function of the [`READ_AREAS`] that a table other than the class's own holds and that
+/// loads the class table itself or calls (or ends in a jump to) a function that does.
+fn step_classes(
+    image: &ProgramImage,
+    code: &Range<u64>,
+    (loads, unwind): (&HashMap<u64, Vec<u64>>, &Unwind),
+    tables: &BTreeMap<u64, u64>,
+) -> Result<Vec<StepClass>, PlayerScriptError> {
+    let (_, data) = image
+        .section(program::READ_ONLY_SECTION)
+        .ok_or(PlayerScriptError::Program("no read-only data section"))?;
+    let held: BTreeSet<u64> = data
+        .chunks_exact(program::ENTRY_BYTES as usize)
+        .map(|entry| u64::from_le_bytes(entry.try_into().expect("eight bytes")))
+        .filter(|entry| READ_AREAS.iter().any(|area| area.contains(entry)))
+        .collect();
+    let mut users_of: HashMap<u64, Vec<u64>> = HashMap::new();
+    let ends = function_ends(&held, &held, unwind)?;
+    for (function, instructions) in decode_ranges(image, &ends) {
+        let called = instructions
+            .iter()
+            .filter(|instruction| {
+                matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+                    && instruction.op0_kind() == OpKind::NearBranch64
+            })
+            .map(|instruction| instruction.near_branch_target());
+        for used in std::iter::once(function).chain(called) {
+            users_of.entry(used).or_default().push(function);
+        }
+    }
+    // A constructor with no stack frame has no unwind entry, so [`loaders`] gives the function
+    // before it: the functions that load a table before their first return or jump come first.
+    let mut straight: HashMap<u64, Vec<u64>> = HashMap::new();
+    for used in users_of.keys() {
+        for instruction in until_return(image, *used) {
+            if instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand() {
+                let loaded = instruction.ip_rel_memory_address();
+                straight.entry(loaded).or_default().push(*used);
+            }
+        }
+    }
+    let mut classes = Vec::new();
+    let mut unclear = Vec::new();
+    for (type_id, table) in tables {
+        let own = table_entries(image, code, loads, *table);
+        let makers_with = |functions: &mut dyn Iterator<Item = &u64>| -> BTreeSet<u64> {
+            functions
+                .filter_map(|function| users_of.get(function))
+                .flatten()
+                .filter(|maker| !own.contains(maker))
+                .copied()
+                .collect()
+        };
+        let mut makers = makers_with(&mut straight.get(table).into_iter().flatten());
+        if makers.is_empty() {
+            makers = makers_with(&mut loaders(loads, unwind, *table)?.iter());
+        }
+        match Vec::from_iter(makers)[..] {
+            [maker] => classes.push(StepClass {
+                type_id: *type_id,
+                maker,
+            }),
+            ref makers => unclear.push(format!("{type_id:#x} (table {table:#x}): {makers:x?}")),
+        }
+    }
+    if let Some(first) = tables.keys().next().filter(|_| !unclear.is_empty()) {
+        return Err(PlayerScriptError::Code {
+            at: *first,
+            what: format!("step classes with no one maker: {}", unclear.join(", ")),
+        });
+    }
+    Ok(classes)
+}
+
 /// The functions of the template's classes ([`TEMPLATE_CLASS_TABLES`]) and of the Slayer
 /// runtime: of each class, its table's entries and its constructors; the classes are the
 /// template's, the script instance's and each step class the read functions make
-/// ([`step_types`]).
+/// ([`step_types`]). Also the step classes with their makers.
 fn runtime_roots(
     image: &ProgramImage,
-    unwind: &(Vec<u64>, HashMap<u64, u64>),
+    unwind: &Unwind,
     done: &BTreeMap<u64, function::Translated>,
-) -> Result<BTreeSet<u64>, PlayerScriptError> {
+) -> Result<(BTreeSet<u64>, Vec<StepClass>), PlayerScriptError> {
     let (code_start, code_bytes) = image
         .section(program::CODE_SECTION)
         .ok_or(PlayerScriptError::Program("no code section"))?;
@@ -1050,13 +1159,15 @@ fn runtime_roots(
     let loads = table_loads(image)?;
     let mut tables = TEMPLATE_CLASS_TABLES.to_vec();
     tables.push(RUNTIME_TABLE);
-    tables.extend(step_tables(image, &code, &loads, &step_types(done)?)?.into_values());
+    let step_tables = step_tables(image, &code, &loads, &step_types(done)?)?;
+    let step_classes = step_classes(image, &code, (&loads, unwind), &step_tables)?;
+    tables.extend(step_tables.into_values());
     let mut roots = BTreeSet::new();
     for table in tables {
         roots.extend(table_entries(image, &code, &loads, table));
         roots.extend(loaders(&loads, unwind, table)?);
     }
-    Ok(roots)
+    Ok((roots, step_classes))
 }
 
 #[cfg(all(test, feature = "local-data"))]
@@ -1380,7 +1491,11 @@ mod tests {
         for function in HOST_FUNCTIONS {
             assert!(table.function(function).is_none(), "{function:#x}");
         }
-        for function in RUNTIME_CONTAINER_CODE.into_iter().chain(HOST_RUNS) {
+        for function in RUNTIME_CONTAINER_CODE
+            .into_iter()
+            .chain(RECORD_READERS)
+            .chain(HOST_RUNS)
+        {
             assert!(table.function(function).is_some(), "{function:#x}");
         }
         for entry in ctx_entries {

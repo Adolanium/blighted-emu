@@ -29,6 +29,7 @@ use crate::rigid::{Quat, Vec3, lerp, slerp};
 /// The motion parameters chunk.
 const MOTION_PARAMS: u16 = 0x3002;
 const MOTION_PARAMS_VERSION: u16 = 0x925;
+const ASSET_FLAGS_AT: usize = 0;
 const TICKS_PER_FRAME_AT: usize = 8;
 const SECONDS_PER_TICK_AT: usize = 12;
 const START_AT: usize = 16;
@@ -128,9 +129,16 @@ impl Track {
     }
 }
 
+/// A bit of [`Caf::asset_flags`]: the clip adds to the pose.
+pub const ASSET_ADDITIVE: u32 = 0x1;
+/// A bit of [`Caf::asset_flags`]: the clip plays in a loop.
+pub const ASSET_CYCLE: u32 = 0x2;
+
 /// An animation clip.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Caf {
+    /// The asset flags of the animation ([`ASSET_ADDITIVE`], [`ASSET_CYCLE`]).
+    pub asset_flags: u32,
     /// Ticks per frame.
     pub ticks_per_frame: i32,
     /// Seconds per tick.
@@ -331,6 +339,7 @@ impl Caf {
                     let int =
                         |at| u32_at(data, at).map(|value| i32::from_le_bytes(value.to_le_bytes()));
                     clip = Some(Self {
+                        asset_flags: u32_at(data, ASSET_FLAGS_AT)?,
                         ticks_per_frame: int(TICKS_PER_FRAME_AT)?,
                         seconds_per_tick: f32_at(data, SECONDS_PER_TICK_AT)?,
                         start_frame: int(START_AT)?,

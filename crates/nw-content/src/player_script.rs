@@ -21,12 +21,13 @@ use crate::container::{
     ContainerError, ContainerSpec, decode_value, encode_value, read_file, write_file,
 };
 use crate::layout::{ContentLayout, PLAYER_SCRIPT};
+use crate::player_attacks::sampled_at;
 
 /// The container of the file.
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 7,
+    schema_hash: 8,
 };
 
 /// A node of a function's node list.
@@ -504,7 +505,7 @@ pub struct DataBytes {
 }
 
 /// The table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerScript {
     /// The texts that nodes name: C strings, imports, instruction names and unread reasons.
     pub texts: Vec<String>,
@@ -521,6 +522,104 @@ pub struct PlayerScript {
     /// The slot data of the player's paperdoll (the slot database the player slice's paperdoll
     /// component names), in file order.
     pub paperdoll_slots: Vec<PaperdollSlot>,
+    /// The player's animations that the functions name, by the CRC of their names.
+    pub animations: Vec<ScriptAnimation>,
+    /// The classes of the timed steps, by the address of their type id's function.
+    pub step_classes: Vec<StepClass>,
+}
+
+/// A class of the timed steps of the sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepClass {
+    /// The function that gives the address of the class's type id.
+    pub type_id: u64,
+    /// The function that makes a step of the class.
+    pub maker: u64,
+}
+
+/// An animation of the player's character.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptAnimation {
+    /// The CRC-32 of its lower-case name.
+    pub name: u32,
+    /// Its length, s; a blend space's is the average of its examples.
+    pub length_s: f32,
+    /// What it is.
+    pub kind: AnimationKind,
+    /// It adds to the pose.
+    pub additive: bool,
+    /// It plays in a loop.
+    pub cycle: bool,
+    /// How its root moves the body; `None` for a root that stays.
+    pub root: Option<ClipRoot>,
+}
+
+/// The root of a clip over one play of it, from where it stands at the clip's start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipRoot {
+    /// The time between two places, s: one frame of the clip.
+    pub step_s: f32,
+    /// Its place, right, forward and up in its frame at the start, m, and the yaw it turned, rad,
+    /// counter-clockwise seen from above: one per step from the start to the clip's end.
+    pub places: Vec<([f32; 3], f32)>,
+}
+
+impl ClipRoot {
+    /// The place and the yaw `time_s` after the clip's start: between the two steps around it.
+    fn at(&self, time_s: f32) -> ([f32; 3], f32) {
+        const MS_PER_SECOND: f32 = 1000.0;
+        sampled_at(
+            &self.places,
+            self.step_s * MS_PER_SECOND,
+            time_s * MS_PER_SECOND,
+            |(from, from_yaw), (to, to_yaw), share| {
+                (
+                    std::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * share),
+                    from_yaw + (to_yaw - from_yaw) * share,
+                )
+            },
+        )
+        .unwrap_or_default()
+    }
+
+    /// The move, right, forward and up in the root's frame at `from_s`, m, and the turn, rad,
+    /// from `from_s` to `to_s`. A loop whose time went back ended a play and began the next.
+    #[must_use]
+    pub fn step(&self, from_s: f32, to_s: f32) -> ([f32; 3], f32) {
+        let (from, from_yaw) = self.at(from_s);
+        let (to, to_yaw) = self.at(to_s);
+        let (moved, turned) = if to_s < from_s {
+            let (end, end_yaw) = self.places.last().copied().unwrap_or_default();
+            let next = turned_by(to, end_yaw);
+            (
+                std::array::from_fn(|axis| end[axis] - from[axis] + next[axis]),
+                end_yaw - from_yaw + to_yaw,
+            )
+        } else {
+            (
+                std::array::from_fn(|axis| to[axis] - from[axis]),
+                to_yaw - from_yaw,
+            )
+        };
+        (turned_by(moved, -from_yaw), turned)
+    }
+}
+
+/// `[right, forward, up]` turned by `yaw` rad, counter-clockwise seen from above.
+fn turned_by([right, forward, up]: [f32; 3], yaw: f32) -> [f32; 3] {
+    let (sin, cos) = yaw.sin_cos();
+    [right * cos - forward * sin, right * sin + forward * cos, up]
+}
+
+/// What an animation is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimationKind {
+    /// A clip.
+    Clip,
+    /// A blend space.
+    BlendSpace,
+    /// An aim or look pose.
+    DirectionalPose,
 }
 
 /// An item class of the program.
@@ -642,7 +741,66 @@ mod tests {
                 counts_toward_equip_load: false,
                 counts_toward_equip_load_when_unsheathed: false,
             }],
+            step_classes: vec![StepClass {
+                type_id: 0x1_4239_51b0,
+                maker: 0x1_445e_ac40,
+            }],
+            animations: vec![ScriptAnimation {
+                name: 0x7e6e_1d18,
+                length_s: 1.5,
+                kind: AnimationKind::Clip,
+                additive: false,
+                cycle: true,
+                root: None,
+            }],
         }
+    }
+
+    const CLIP_STEP_S: f32 = 0.5;
+
+    fn assert_step((moved, turned): ([f32; 3], f32), want: [f32; 3], want_yaw: f32) {
+        const CLOSE: f32 = 1e-5;
+        for (axis, want) in moved.into_iter().zip(want) {
+            assert!((axis - want).abs() < CLOSE, "{moved:?}, not {want:?}");
+        }
+        assert!(
+            (turned - want_yaw).abs() < CLOSE,
+            "{turned}, not {want_yaw}"
+        );
+    }
+
+    #[test]
+    fn a_clip_step_moves_between_two_places_and_lifts() {
+        let root = ClipRoot {
+            step_s: CLIP_STEP_S,
+            places: vec![([0.0; 3], 0.0), ([0.0, 1.0, 2.0], 0.0)],
+        };
+        assert_step(root.step(0.0, 0.25), [0.0, 0.5, 1.0], 0.0);
+        assert_step(root.step(0.25, 0.5), [0.0, 0.5, 1.0], 0.0);
+    }
+
+    #[test]
+    fn a_clip_step_is_in_the_frame_the_root_turned_to() {
+        let left = std::f32::consts::FRAC_PI_2;
+        let root = ClipRoot {
+            step_s: CLIP_STEP_S,
+            places: vec![([0.0; 3], 0.0), ([0.0; 3], left), ([-1.0, 0.0, 0.0], left)],
+        };
+        assert_step(root.step(0.0, 0.5), [0.0; 3], left);
+        assert_step(root.step(0.5, 1.0), [0.0, 1.0, 0.0], 0.0);
+    }
+
+    #[test]
+    fn a_clip_step_over_a_loop_s_end_joins_both_plays() {
+        let root = ClipRoot {
+            step_s: CLIP_STEP_S,
+            places: vec![
+                ([0.0; 3], 0.0),
+                ([0.0, 1.0, 0.0], 0.0),
+                ([0.0, 2.0, 0.0], 0.0),
+            ],
+        };
+        assert_step(root.step(0.75, 0.25), [0.0, 1.0, 0.0], 0.0);
     }
 
     #[test]

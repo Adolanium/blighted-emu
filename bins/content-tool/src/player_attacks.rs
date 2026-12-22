@@ -62,7 +62,7 @@ use crate::melee_shapes::{
     equip_attachments, melee_shape, ms, normalized, root_path,
 };
 use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
-use crate::source::GameSource;
+use crate::source::{GameSource, SourceError};
 
 /// The root motion multiplier where no row of an attack's motion sets one.
 const DEFAULT_MOTION_MULTIPLIER: f32 = 1.0;
@@ -151,7 +151,7 @@ pub(crate) const PLAYER_REACTION_TABLE: &str =
 const ANIMATION_SEPARATOR: &str = "+";
 /// A root path that moves less than this, m, is no motion ([`ReactionEntry::motion`],
 /// [`root_motion`]).
-const STILL_ROOT_M: f32 = 0.001;
+pub(crate) const STILL_ROOT_M: f32 = 0.001;
 /// The clip that holds its player invulnerable while it plays.
 pub(crate) const INVULNERABILITY_CLIP: &str = "Invulnerability";
 const USE_CLIP: &str = "UsePaperdollItem";
@@ -2028,6 +2028,64 @@ fn keep_clip(bodies: &mut Bodies, name: &str, bytes: &[u8]) {
         .or_insert_with(|| Caf::parse(bytes).ok());
 }
 
+/// Reads into `bodies` the clips and blend spaces under the clip folders `folders`
+/// ([`clip_folders`]) whose lower-case animation name `wanted` takes, and the clips of the
+/// blend spaces' examples.
+///
+/// # Errors
+///
+/// Returns [`SourceError`] when the paks cannot be read.
+pub(crate) fn read_clips(
+    source: &GameSource,
+    bodies: &mut Bodies,
+    folders: &[String],
+    wanted: impl Fn(&str) -> bool,
+) -> Result<(), SourceError> {
+    source.for_each_entry(
+        |path| {
+            [CLIP_SUFFIX, BLEND_SPACE_SUFFIX]
+                .into_iter()
+                .any(|suffix| animation_name(path, folders, suffix).is_some_and(&wanted))
+        },
+        |path, bytes| {
+            if let Some(name) = animation_name(path, folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
+            } else if let Some(name) = animation_name(path, folders, BLEND_SPACE_SUFFIX) {
+                // Two files of one name: the name is not known for sure.
+                let space = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| BlendSpace::parse(text).ok());
+                bodies
+                    .blend_spaces
+                    .entry(name.to_owned())
+                    .and_modify(|known| *known = None)
+                    .or_insert(space);
+            }
+            Ok::<(), SourceError>(())
+        },
+    )?;
+    let examples: BTreeSet<String> = bodies
+        .blend_spaces
+        .values()
+        .flatten()
+        .flat_map(|space| &space.examples)
+        .map(|name| name.to_lowercase())
+        .filter(|name| !bodies.clips.contains_key(name))
+        .collect();
+    source.for_each_entry(
+        |path| {
+            animation_name(path, folders, CLIP_SUFFIX).is_some_and(|name| examples.contains(name))
+        },
+        |path, bytes| {
+            if let Some(name) = animation_name(path, folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
+            }
+            Ok::<(), SourceError>(())
+        },
+    )?;
+    Ok(())
+}
+
 /// Reads the slices that `spawns` name from `source`, then the slices those spawn, until none is
 /// new: each slice's pak path to its own damage volumes and spawns ([`slice_blasts`],
 /// [`slice_spawns`]).
@@ -2069,9 +2127,8 @@ fn read_spawned_slices<'a>(
 /// lists, ranged attacks, projectile slices, character definitions, equip types and the
 /// player's animation lists, walks for the slices the spell slices spawn
 /// ([`read_spawned_slices`]: their damage volumes join the spawning slice's,
-/// [`with_spawned_blasts`]), one for the skeletons and the clips and blend spaces the
-/// databases name, in the folders of the player's animation list ([`clip_folders`]), and one for
-/// the clips of the blend spaces' examples; then the databases' chained clips are timed with the
+/// [`with_spawned_blasts`]), one for the skeletons, and those for the clips and blend spaces the
+/// databases name ([`read_clips`]); then the databases' chained clips are timed with the
 /// animation lengths ([`AnimDatabase::time_chained_clips`], [`Bodies::animation_length_s`]).
 ///
 /// # Errors
@@ -2240,55 +2297,18 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         .collect();
     let bodies = &mut sources.bodies;
     source.for_each_entry(
-        |path| {
-            skeletons.contains(path)
-                || [CLIP_SUFFIX, BLEND_SPACE_SUFFIX].into_iter().any(|suffix| {
-                    animation_name(path, &folders, suffix).is_some_and(|name| names.contains(name))
-                })
-        },
+        |path| skeletons.contains(path),
         |path, bytes| {
-            if skeletons.contains(path) {
-                if let Ok(skeleton) = Skeleton::parse(&bytes) {
-                    if path == PLAYER_SKELETON {
-                        bodies.player = skeleton.clone();
-                    }
-                    bodies.skeletons.insert(path.to_owned(), skeleton);
+            if let Ok(skeleton) = Skeleton::parse(&bytes) {
+                if path == PLAYER_SKELETON {
+                    bodies.player = skeleton.clone();
                 }
-            } else if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
-                keep_clip(bodies, name, &bytes);
-            } else if let Some(name) = animation_name(path, &folders, BLEND_SPACE_SUFFIX) {
-                // Two files of one name: the name is not known for sure.
-                let space = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| BlendSpace::parse(text).ok());
-                bodies
-                    .blend_spaces
-                    .entry(name.to_owned())
-                    .and_modify(|known| *known = None)
-                    .or_insert(space);
+                bodies.skeletons.insert(path.to_owned(), skeleton);
             }
             Ok::<(), ToolError>(())
         },
     )?;
-    let examples: BTreeSet<String> = bodies
-        .blend_spaces
-        .values()
-        .flatten()
-        .flat_map(|space| &space.examples)
-        .map(|name| name.to_lowercase())
-        .filter(|name| !bodies.clips.contains_key(name))
-        .collect();
-    source.for_each_entry(
-        |path| {
-            animation_name(path, &folders, CLIP_SUFFIX).is_some_and(|name| examples.contains(name))
-        },
-        |path, bytes| {
-            if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
-                keep_clip(bodies, name, &bytes);
-            }
-            Ok::<(), ToolError>(())
-        },
-    )?;
+    read_clips(source, bodies, &folders, |name| names.contains(name))?;
     let AnimationSources {
         player,
         attach,

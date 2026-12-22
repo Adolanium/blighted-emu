@@ -18,7 +18,7 @@ use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
 use nw_sim_core::slayer_script::layers::Layer;
-use nw_sim_core::slayer_script::motion::ScriptMotion;
+use nw_sim_core::slayer_script::motion::{ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
 use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps};
@@ -239,6 +239,8 @@ pub(super) struct RecordRun {
     pub(super) tags: ScriptTags,
     /// How the script moves and turns the body.
     pub(super) motion: ScriptMotion,
+    /// What the clip it plays does with the body.
+    pub(super) clip_step: ClipStep,
     /// What it asks of the world: its hits, shots, casts and uses, in order.
     pub(super) events: Vec<StepEvent>,
     /// What the record did to the hands.
@@ -488,6 +490,7 @@ pub(super) fn run_record(
         status_effect_ends,
         hands,
         ignores,
+        clip_step,
         shape: _,
     } = step;
     player.gather_impacts.note(gather_impact, now_ms);
@@ -527,6 +530,7 @@ pub(super) fn run_record(
         layers,
         tags,
         motion,
+        clip_step,
         events,
         hand_move,
         ignores,
@@ -561,6 +565,7 @@ impl SimWorld {
                         Warfare::War
                     }
                 }),
+                flags: player.participant_flags,
             },
             interaction,
             // A share of some tenths.

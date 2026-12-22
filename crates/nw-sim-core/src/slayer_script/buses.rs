@@ -16,11 +16,14 @@
 use std::collections::BTreeMap;
 
 use super::MachineError;
+use super::extras::tell;
 use super::library::name_crc;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::PlayerHost;
+use super::steps::StepAction;
 use super::value::{Address, BYTE, Code, QWORD, Value};
 use nw_messages::abilities::{ABILITY_HOLD_KEYS, ABILITY_KEYS, MAX_MAPPED_SLOTS};
+use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 
 /// The ctx's `AbilityComponent` handler (bus `FUN_142150380`; the component's constructor
 /// `FUN_1466e9540` stores the table `0x14853df18` at its `+0x178`).
@@ -44,6 +47,20 @@ const ABILITY_ON: (i64, u64) = (0x260, 0x1_467e_ad10);
 /// the script reloads a musket faster for more than 1 of
 /// `Passive_Musket_Sharpshooter_3HeadshotReload`, whose text says 2 headshots (Inferred).
 const ABILITY_HITS_IN_A_ROW: (i64, u64) = (0x1b0, 0x1_4682_5da0);
+/// The player starts or leaves the action of a name CRC (the ctx's entry `0xfa0`,
+/// `FUN_1448ab7c0`): for each ability that names it in its list at the row's `+0x3e8`, the
+/// handler keeps the time the seconds at `+0x408` are over while a layer plays the action, and
+/// drops it when none does. The action goes on (`0xfa8`, `FUN_1448909f0`, each record): each such
+/// ability whose time came activates, once. The columns are `InAction` and `InActionTime`
+/// (Inferred from the seconds and the columns' order).
+const ABILITY_ACTION_CHANGES: (i64, u64) = (0x110, 0x1_4693_5600);
+const ABILITY_ACTION_GOES_ON: (i64, u64) = (0x138, 0x1_4688_0e60);
+/// The action of a name CRC is done (the ctx's entry `0xfb0`, `FUN_14488bb10`): `FUN_1467664f0`
+/// activates each ability that names it in its list at the row's `+0x410`, which is the column
+/// `AfterAction` (it comes right after `InActionTime`, `+0x408`; Inferred). No action (-1)
+/// activates none.
+const ABILITY_AFTER_ACTION: (i64, u64) = (0x148, 0x1_4676_64f0);
+const NO_ACTION: u32 = u32::MAX;
 /// The name of the heart rune's ability, which has no mapped slot, and the input action of its
 /// hold (the client's input action list).
 const RUNE_ABILITY: &str = "rune_ability";
@@ -83,6 +100,9 @@ const CTX_GAME_MODES: i64 = 0x128;
 /// [`Warfare`] the state of its warfare, for any other the component's list of modes (the same
 /// read as `ActionConditionIfInGameMode`, `FUN_142c29900`).
 const GAME_MODE_IN: (i64, u64) = (0x18, 0x1_432b_b3f0);
+/// Whether the participant flag at the second argument (its number) is on: the client asks the
+/// 42 bits at the component's `+0x3b0` (`FUN_145d37830`). The ctx's entry `0x15c8` asks it.
+const GAME_MODE_FLAG: (i64, u64) = (0x8, 0x1_432b_a310);
 /// Whether the component's list of modes has one, or (the second argument set) the player is in
 /// warfare. The ctx's entry `0x15b0` asks it for `Any`, with no warfare.
 const GAME_MODE_ANY: (i64, u64) = (0x80, 0x1_432b_a6d0);
@@ -209,6 +229,8 @@ pub struct PlayerGameModes {
     pub modes: Vec<String>,
     /// Its warfare.
     pub warfare: Option<Warfare>,
+    /// Its participant flags, as the component sends them.
+    pub flags: [u8; PARTICIPANT_FLAGS_LEN],
 }
 
 /// The server's values of a player that the ctx's bus handlers answer.
@@ -257,12 +279,18 @@ pub(super) fn make(
                 ABILITY_RANK,
                 ABILITY_ON,
                 ABILITY_HITS_IN_A_ROW,
+                ABILITY_ACTION_CHANGES,
+                ABILITY_ACTION_GOES_ON,
+                ABILITY_AFTER_ACTION,
             ],
         ),
         (CTX_HOUSING, &[HOUSING_PLACING]),
         (CTX_TRAVERSAL, &[TRAVERSAL_AUTO]),
         (CTX_UNSTUCK, &[UNSTUCK_WAITS]),
-        (CTX_GAME_MODES, &[GAME_MODE_IN, GAME_MODE_ANY]),
+        (
+            CTX_GAME_MODES,
+            &[GAME_MODE_FLAG, GAME_MODE_IN, GAME_MODE_ANY],
+        ),
         (CTX_CONTROLLER, &[CONTROLLER_TOUCHES_CHARACTER]),
         (CTX_INTERACTOR, &[INTERACTOR_STATE]),
     ];
@@ -313,6 +341,26 @@ pub(super) fn answer(
             return Some(Ok(Returned::integer(Value::Bits(0))));
         }
         STORAGE_IS_OPEN => return Some(storage_is_open(machine, arguments)),
+        _ if method == ABILITY_ACTION_CHANGES.1 || method == ABILITY_ACTION_GOES_ON.1 => {
+            let action = if method == ABILITY_ACTION_CHANGES.1 {
+                StepAction::ActionChanges
+            } else {
+                StepAction::ActionGoesOn
+            };
+            let name = arguments.integers[ASKED].bits();
+            return Some(name.map(|name| {
+                let name = (name & u128::from(u32::MAX)) as u32;
+                tell(machine, action(name))
+            }));
+        }
+        _ if method == ABILITY_AFTER_ACTION.1 => {
+            return Some(arguments.integers[ASKED].bits().map(|name| {
+                match (name & u128::from(u32::MAX)) as u32 {
+                    NO_ACTION => Returned::integer(Value::Bits(0)),
+                    name => tell(machine, StepAction::AfterAction(name)),
+                }
+            }));
+        }
         _ if method == INTERACTOR_STATE.1 => {
             let handler = arguments.integers[0].memory();
             let state = handler.map(|handler| Value::Address(handler.at(INTERACTOR_STATE_AT)));
@@ -354,6 +402,10 @@ pub(super) fn answer(
         _ if method == HOUSING_PLACING.1 => flag(buses.placing_housing),
         _ if method == TRAVERSAL_AUTO.1 => flag(buses.auto_traverse),
         _ if method == UNSTUCK_WAITS.1 => flag(buses.unstuck),
+        _ if method == GAME_MODE_FLAG.1 => asked().and_then(|number| {
+            let byte = buses.game_modes.flags.get((number / u8::BITS) as usize);
+            flag(byte.is_some_and(|byte| byte >> (number % u8::BITS) & 1 == 1))
+        }),
         _ if method == GAME_MODE_IN.1 => {
             asked().and_then(|mode| flag(in_game_mode(&buses.game_modes, mode)))
         }

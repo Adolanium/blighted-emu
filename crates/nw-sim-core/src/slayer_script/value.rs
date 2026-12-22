@@ -181,6 +181,27 @@ pub enum Value {
     /// The first address less the second, of two regions (`lea rdx, [rsp + 0x20]; sub rdx,
     /// rax`): an address of the second's region plus it is an address of the first's.
     Difference(Address, Address),
+    /// The exclusive or of two heap addresses: an ordered tree gives a node the parent of
+    /// another one with it and keeps the node's mark (`a ^ ((a ^ b) & !1)`).
+    Mixed(Address, Address),
+    /// The same with only the low bytes of the first, stretched to eight by their sign (the
+    /// tree's `FUN_1407a9f90`, which keeps nothing of them but the mark).
+    LowMixed(Address, Address),
+    /// The low bytes of a heap address, fewer than eight: only its marks ([`POINTER_MARKS`])
+    /// are known.
+    LowAddress(Address),
+}
+
+/// The bits of a heap address that are 0 before code marks it: every allocation is aligned to
+/// eight bytes at least. An ordered tree keeps the colour of a node in the lowest one of its
+/// parent pointer.
+const POINTER_MARKS: i64 = 7;
+
+/// The number a mark mask of `bits` is, when it touches the marks of a pointer only.
+fn marks_of(bits: u128) -> Option<i64> {
+    i64::try_from(bits)
+        .ok()
+        .filter(|bits| *bits <= POINTER_MARKS)
 }
 
 /// The lanes of a [`Value::Lanes`]: each is bits or a half of one of at most two qword values
@@ -339,6 +360,14 @@ impl Value {
                 if offset == 0 && (size == QWORD || size == VECTOR) =>
             {
                 Ok(whole)
+            }
+            Self::Address(address) | Self::LowAddress(address)
+                if offset == 0
+                    && size < QWORD
+                    && size > 0
+                    && matches!(address.region, Region::Heap(_)) =>
+            {
+                Ok(Self::LowAddress(address))
             }
             Self::Lanes(_) if offset >= 0 && end <= i64::from(VECTOR) && size > 0 => {
                 let lanes = self.vector_lanes()?;
@@ -613,6 +642,13 @@ pub fn flags_of(
         FlagKind::Cmp => compare(first, second, size),
         FlagKind::Test => match (first, second) {
             (Value::Bits(first), Value::Bits(second)) => Ok(Flags::of_result(first & second, size)),
+            (Value::Address(address) | Value::LowAddress(address), Value::Bits(bits))
+            | (Value::Bits(bits), Value::Address(address) | Value::LowAddress(address))
+                if matches!(address.region, Region::Heap(_))
+                    && let Some(marks) = marks_of(bits) =>
+            {
+                Ok(Flags::of_result((address.offset & marks) as u128, size))
+            }
             // An address is never 0 and lies in the low half.
             (Value::Address(_) | Value::Code(_), same) if same == first => Ok(Flags::default()),
             _ => Err(MachineError::Compare(Box::new((first, second)))),
@@ -1030,6 +1066,98 @@ impl Instruction {
         .map(Some)
     }
 
+    /// The result of a bit instruction on the marks of a heap address ([`POINTER_MARKS`]);
+    /// `None` when it is none of those.
+    fn marked(self, size: u32, first: Value, second: Option<Value>) -> Option<Value> {
+        let on_heap = |address: Address| matches!(address.region, Region::Heap(_));
+        let with = |address: Address, offset: i64| {
+            Value::Address(Address {
+                region: address.region,
+                offset,
+            })
+        };
+        let cleared = |address: Address, by: u128| {
+            alignment_of(by)
+                .filter(|alignment| *alignment <= POINTER_MARKS + 1)
+                .map(|alignment| Address {
+                    region: address.region,
+                    offset: address.offset & -alignment,
+                })
+        };
+        let unmixed = |address: Address, same: Address, other: Address| {
+            let marks = address.offset ^ same.offset;
+            (address.region == same.region && (0..=POINTER_MARKS).contains(&marks))
+                .then(|| with(other, other.offset ^ marks))
+        };
+        match (self, first, second?) {
+            (Self::And, Value::Address(address) | Value::LowAddress(address), Value::Bits(by))
+            | (Self::And, Value::Bits(by), Value::Address(address) | Value::LowAddress(address))
+                if on_heap(address) =>
+            {
+                match marks_of(by) {
+                    Some(marks) => Some(Value::Bits((address.offset & marks) as u128)),
+                    None if size == QWORD => cleared(address, by).map(Value::Address),
+                    None => None,
+                }
+            }
+            (Self::Or, Value::Address(address), Value::Bits(by))
+            | (Self::Or, Value::Bits(by), Value::Address(address))
+                if size == QWORD && on_heap(address) =>
+            {
+                marks_of(by).map(|marks| with(address, address.offset | marks))
+            }
+            (Self::Xor, Value::Address(address), Value::Bits(by))
+            | (Self::Xor, Value::Bits(by), Value::Address(address))
+                if size == QWORD && on_heap(address) =>
+            {
+                marks_of(by).map(|marks| with(address, address.offset ^ marks))
+            }
+            (Self::Xor, Value::Address(first), Value::Address(second))
+                if size == QWORD && on_heap(first) && on_heap(second) =>
+            {
+                let marks = first.offset ^ second.offset;
+                Some(
+                    if first.region == second.region && (0..=POINTER_MARKS).contains(&marks) {
+                        Value::Bits(marks as u128)
+                    } else {
+                        Value::Mixed(first, second)
+                    },
+                )
+            }
+            // The low bytes stay what they are: only their marks are known.
+            (Self::SignExtend, Value::LowAddress(address), Value::Bits(_)) => {
+                Some(Value::LowAddress(address))
+            }
+            (Self::Xor, Value::LowAddress(first), Value::Address(second))
+            | (Self::Xor, Value::Address(second), Value::LowAddress(first))
+                if size == QWORD && on_heap(second) =>
+            {
+                Some(Value::LowMixed(first, second))
+            }
+            (Self::And, Value::LowMixed(first, second), Value::Bits(by)) if size == QWORD => {
+                Some(Value::LowMixed(cleared(first, by)?, cleared(second, by)?))
+            }
+            (Self::Xor, Value::LowAddress(address), Value::LowMixed(same, other))
+            | (Self::Xor, Value::LowMixed(same, other), Value::LowAddress(address))
+                if size == QWORD =>
+            {
+                unmixed(address, same, other)
+            }
+            (Self::And, Value::Mixed(first, second), Value::Bits(by)) if size == QWORD => {
+                Some(Value::Mixed(cleared(first, by)?, cleared(second, by)?))
+            }
+            (Self::Xor, Value::Address(address), Value::Mixed(first, second))
+            | (Self::Xor, Value::Mixed(first, second), Value::Address(address))
+                if size == QWORD =>
+            {
+                [(first, second), (second, first)]
+                    .into_iter()
+                    .find_map(|(same, other)| unmixed(address, same, other))
+            }
+            _ => None,
+        }
+    }
+
     /// The result of `size` bytes from `inputs`.
     ///
     /// # Errors
@@ -1063,6 +1191,9 @@ impl Instruction {
                 region: address.region,
                 offset: (entry_based & !(alignment - 1)).wrapping_sub(ENTRY_STACK_MISALIGNMENT),
             }));
+        }
+        if let Some(value) = self.marked(size, input(0)?, inputs[1]) {
+            return Ok(value);
         }
         // Address arithmetic: an address plus or minus a number stays an address; the
         // difference of two addresses of one region is a number; a number less an address is
@@ -1628,6 +1759,56 @@ mod tests {
                 .unwrap(),
             Value::Bits(2)
         );
+    }
+
+    /// An ordered tree keeps a node's colour in the lowest bit of its parent pointer.
+    #[test]
+    fn a_heap_pointer_keeps_a_mark() {
+        const MARK: u128 = 1;
+        const UNMARK: u128 = !1 & u64::MAX as u128;
+        let node = |number, offset| {
+            Value::Address(Address {
+                region: Region::Heap(number),
+                offset,
+            })
+        };
+        let apply = |instruction: Instruction, first, second| {
+            instruction.apply(QWORD, [Some(first), Some(second), None])
+        };
+        let (parent, marked) = (node(1, 0x20), node(1, 0x21));
+        assert_eq!(
+            apply(Instruction::Or, parent, Value::Bits(MARK)),
+            Ok(marked)
+        );
+        assert_eq!(apply(Instruction::Or, Value::Bits(0), parent), Ok(parent));
+        assert_eq!(
+            apply(Instruction::And, marked, Value::Bits(UNMARK)),
+            Ok(parent)
+        );
+        for (pointer, mark) in [(parent, 0), (marked, MARK)] {
+            assert_eq!(
+                apply(Instruction::And, pointer, Value::Bits(MARK)),
+                Ok(Value::Bits(mark))
+            );
+            let low = pointer.part(0, BYTE).unwrap();
+            let flags = flags_of(FlagKind::Test, low, Value::Bits(MARK), BYTE).unwrap();
+            assert_eq!(flags.zero, mark == 0);
+            assert!(low.bits().is_err());
+        }
+        let other = node(2, 0x41);
+        let mixed = apply(Instruction::Xor, marked, other).unwrap();
+        let unmarked = apply(Instruction::And, mixed, Value::Bits(UNMARK)).unwrap();
+        assert_eq!(apply(Instruction::Xor, unmarked, marked), Ok(other));
+        assert_eq!(apply(Instruction::Xor, parent, unmarked), Ok(node(2, 0x40)));
+        assert_eq!(
+            apply(Instruction::Xor, marked, parent),
+            Ok(Value::Bits(MARK))
+        );
+        let low = marked.part(0, DWORD).unwrap();
+        let stretched = apply(Instruction::SignExtend, low, Value::Bits(4)).unwrap();
+        let mixed = apply(Instruction::Xor, stretched, node(2, 0x40)).unwrap();
+        let unmarked = apply(Instruction::And, mixed, Value::Bits(UNMARK)).unwrap();
+        assert_eq!(apply(Instruction::Xor, unmarked, stretched), Ok(other));
     }
 
     #[test]

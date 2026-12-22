@@ -466,6 +466,9 @@ impl SimWorld {
         state: GameModeParticipantState,
     ) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            if let Some(flags) = state.flags {
+                player.participant_flags = flags;
+            }
             player.extra_members.push(BundleMember {
                 component: GAME_MODE_PARTICIPANT_COMPONENT,
                 state: MemberState::GameModeParticipant(state),

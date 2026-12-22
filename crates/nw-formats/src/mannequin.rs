@@ -604,6 +604,10 @@ const ENTRY_NAME: &str = "name";
 const ENTRY_PATH: &str = "path";
 /// The entry name that makes the folder of the wildcard entries after it.
 const FOLDER_ENTRY: &str = "#filepath";
+/// The element of a `.chrparams` file with the character's directional poses, and the word of a
+/// pose's name in one of its entries.
+const DIRECTIONAL_BLENDS: &str = "DirectionalBlends";
+const POSE_TOKEN: &str = "AnimToken";
 /// The entry name that takes in another animation list.
 const INCLUDE_ENTRY: &str = "$Include";
 
@@ -626,6 +630,9 @@ pub struct AnimationList {
     /// Its `$Include` and `#filepath` entries, in file order; the other entries (wildcards,
     /// event databases) are left out.
     pub sources: Vec<AnimationSource>,
+    /// The words that make a clip of the character an aim or look pose when its name has one
+    /// (`<DirectionalBlends>`: `aim_poses` and `Look_Poses` for the player), in file order.
+    pub pose_tokens: Vec<String>,
 }
 
 impl AnimationList {
@@ -654,7 +661,23 @@ impl AnimationList {
                 }
             })
             .collect();
-        Ok(Self { sources })
+        let mut pose_tokens = Vec::new();
+        let mut nodes: Vec<&Node> = root.children.iter().rev().collect();
+        while let Some(node) = nodes.pop() {
+            if node.name == DIRECTIONAL_BLENDS {
+                pose_tokens.extend(
+                    node.children
+                        .iter()
+                        .filter_map(|entry| entry.attribute(POSE_TOKEN))
+                        .map(str::to_owned),
+                );
+            }
+            nodes.extend(node.children.iter().rev());
+        }
+        Ok(Self {
+            sources,
+            pose_tokens,
+        })
     }
 }
 
@@ -7728,9 +7751,13 @@ mod tests {
   <Animation name="*" path="*/*.bspace"/>
  </AnimationList>
  <BBoxIncludeList/>
+ <IK_Definition><AimIK_Definition><DirectionalBlends>
+  <Joint AnimToken="aim_poses" ParameterJoint="aim_direction"/>
+ </DirectionalBlends></AimIK_Definition></IK_Definition>
 </Params>"##
         );
         let list = AnimationList::parse(&text).expect("list");
+        assert_eq!(list.pose_tokens, ["aim_poses"]);
         assert_eq!(
             list.sources,
             [
