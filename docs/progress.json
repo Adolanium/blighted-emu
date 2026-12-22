@@ -503,42 +503,50 @@
         },
         {
           "name": "Layers and the map cut",
-          "proof": "none",
+          "proof": "tests",
           "checks": [
             {
-              "check": "The code of this part is written and not built or tested yet (2026-12-22).",
-              "proof": "none"
+              "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border. On the real map (2026-12-22): 16 blocks, and no border nearer than 300 m to a settlement.",
+              "proof": "tests"
             },
             {
-              "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border.",
-              "proof": "none"
+              "check": "A world can have several layers: whole copies of the open world with their own players and mobs. One sim process can run one or all of them (`layers` in `config/sim.toml`), and a layer can also have its own sims or its own machine. Four setups ran with bots from login to play (2026-12-22): one sim for the whole map, two sims for one layer, two layers in one sim, and two layers with two sims each. Two players at the same place see each other on one layer and not on two.",
+              "proof": "tests"
             },
             {
-              "check": "A world can have several layers: whole copies of the open world with their own players and mobs. One sim process can run one or all of them (`layers` in `config/sim.toml`), and a layer can also have its own sims or its own machine.",
-              "proof": "none"
-            },
-            {
-              "check": "The director picks the layer at login: the one the player asked for, then the group's, then the friends', then the best ping. A full layer gives the next closest one.",
-              "proof": "none"
+              "check": "The director picks the layer at login: the one the player asked for, then the group's, then the friends', then the best ping. A full layer gives the next closest one, also when it filled up since its last heartbeat.",
+              "proof": "tests"
             },
             {
               "check": "A sim whose ticks run late takes no new players until it is on time again (`[load_gate]`).",
-              "proof": "none"
+              "proof": "tests"
             },
             {
-              "check": "Players change the layer with `!layer <number>` or in the launcher, with a wait between two moves and not in a fight, dead or in an instance.",
-              "proof": "none"
+              "check": "Players change the layer with `!layer <number>`, with a wait between two moves and not in a fight, dead or in an instance. The player keeps its place, items and quests.",
+              "proof": "tests"
             },
             {
               "check": "When all sims of a layer stop, its players go on in the next closest layer. The director moves a block from a slow sim to a free one while its players stay online.",
+              "proof": "tests"
+            },
+            {
+              "check": "Instances and wars are shared by all layers, and a fort has one owner on every layer.",
+              "proof": "tests"
+            },
+            {
+              "check": "Influence and territories have one record for all layers. No test shows it with two layers.",
               "proof": "none"
             },
             {
-              "check": "Instances and wars are shared by all layers; forts, influence and territories have one owner on every layer.",
+              "check": "The cards of mobs and players are made on the helper threads. A test proves that the mob cards are the same on one thread and on many.",
+              "proof": "tests"
+            },
+            {
+              "check": "The launcher shows the layers with their ping and lets the player choose one. Not tried yet.",
               "proof": "none"
             },
             {
-              "check": "The cards of mobs and players are made on the helper threads.",
+              "check": "A running sim cannot get one more layer: it reads `layers` at its start. A second layer can start in a sim of its own while the first one runs.",
               "proof": "none"
             },
             {
