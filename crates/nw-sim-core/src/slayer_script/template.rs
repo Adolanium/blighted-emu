@@ -68,7 +68,9 @@ pub(super) const INSTANCE_OWNER: i64 = 0x10;
 /// (Inferred). `0xa58` asks for the road under the player, which the server's own map answers
 /// ([`super::components::ON_ROAD`]), and `0x858` for its combat status, which the sim keeps
 /// ([`super::components::COMBAT_STATUS`]), and `0x1538` for its war ([`super::buses::IN_WAR`]).
-const SERVER_ANSWERS: [(i64, u64); 7] = [
+/// `0xb40` sends a named message to the spells the player placed; the client's own
+/// (`0x140294a00`) is empty, as the server sends it.
+const SERVER_ANSWERS: [(i64, u64); 8] = [
     (0x318, YES),
     (0x320, NO),
     (0x820, YES),
@@ -76,6 +78,7 @@ const SERVER_ANSWERS: [(i64, u64); 7] = [
     (0xa58, super::components::ON_ROAD),
     (0x858, super::components::COMBAT_STATUS),
     (0x1538, super::buses::IN_WAR),
+    (0xb40, super::extras::TELL_SPELLS),
 ];
 /// The client's functions that only answer yes and no.
 const YES: u64 = 0x1_4029_fa20;

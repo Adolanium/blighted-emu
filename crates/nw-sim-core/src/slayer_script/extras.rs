@@ -37,6 +37,13 @@ const STATUS_EFFECTS_INTERFACE: i64 = 0x98;
 /// Slot `0x120` of the interface: (interface, id CRC by address): the stacks of the status
 /// effect (ctx `0x1358`; `FUN_14401d530` keeps the count under the row's `StackMax`).
 const STATUS_EFFECT_STACKS: (i64, u64) = (0x120, 0x1_4402_8af0);
+/// Where the template's ctx entry `0xb40` goes ([`super::template`]): (ctx, name, flag), a message
+/// to the spells the player placed. The address is an unused one of ours. Observed: the names the
+/// script gives it (`Enable_PylonBurst` in `FUN_141a7d010`, `Pylon_Dodge` in `FUN_1423ed7d0`,
+/// `IcePylon_Manual_Destroy` in `FUN_142154530`) are those the pylon's slice listens to; the flag
+/// is 0 in each call.
+pub(super) const TELL_SPELLS: u64 = 0x1_42c4_1008;
+
 /// How many predicted effects wait for the server's word (`FUN_144036cd0`, ctx `0xb90`, drops
 /// those it has). The server predicts none.
 const PREDICTED_EFFECTS: i64 = 0x158;
@@ -332,6 +339,8 @@ pub(super) fn answer(
         }
         TOOL_AWAY => super::hands::tool_away(machine, arguments)
             .map(|()| tell(machine, StepAction::ToolAway)),
+        TELL_SPELLS => named(machine, arguments.integers[1])
+            .map(|message| tell(machine, StepAction::TellSpells(message))),
         LEAVE_INTERACTION => {
             if machine.host.buses.interaction != Interaction::None {
                 tell(machine, StepAction::LeaveInteraction);
@@ -357,7 +366,7 @@ pub(super) fn answer(
             give_name(machine, arguments, tag)
         }
         LEAVE_CRAFTING => {
-            if machine.host.components.state.crafting_tag.is_some() {
+            if machine.host.components.state.at_station {
                 tell(machine, StepAction::LeaveCrafting);
             }
             Ok(Returned::integer(Value::Bits(0)))
@@ -639,10 +648,13 @@ pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) ->
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
     use super::super::buses::PlayerBuses;
-    use super::super::components::local_data_tests::{call, holds};
+    use super::super::components::local_data_tests::{call, holds, name_of};
+    use super::super::components::set_gathering_type;
+    use super::super::items::ItemFacts;
     use super::super::layers::local_data_tests::player;
     use super::super::player::{ALC_INTERFACE, HeldStatusEffect, collision_ignores};
     use super::super::steps::take_steps;
+    use super::super::{PlayerGear, WornItem, set_gear};
     use super::*;
 
     /// A ctx entry with the integer and float arguments it gets.
@@ -685,6 +697,36 @@ mod local_data_tests {
         );
     }
 
+    /// The start of a gathering asks the tags of the tool that gathers the thing: the client copies
+    /// the tool's tag list, short and long tags, and none of these is the tag it looks for.
+    #[test]
+    fn a_gathering_reads_the_tags_of_its_tool() {
+        const CTX_TOOL_HAS_TAG: i64 = 0xe50;
+        const BY_TYPE: Value = Value::Bits(0);
+        const TYPE: &str = "Mining";
+        const PICK_SLOT: u32 = 9;
+        let (mut machine, objects) = player();
+        for tags in [vec![], vec!["Pick", "A_Tag_Longer_Than_15"]] {
+            let gear = PlayerGear {
+                worn: vec![WornItem {
+                    slot: PICK_SLOT,
+                    facts: ItemFacts {
+                        weapon: true,
+                        equippable: true,
+                        tags: tags.into_iter().map(str::to_owned).collect(),
+                        gathers: vec![lowercase_crc32(TYPE)],
+                        ..ItemFacts::default()
+                    },
+                    ..WornItem::default()
+                }],
+                ..PlayerGear::default()
+            };
+            set_gear(&mut machine, &objects, &gear).unwrap();
+            set_gathering_type(&mut machine.host, &objects.components, TYPE).unwrap();
+            assert!(!holds(&mut machine, &objects, CTX_TOOL_HAS_TAG, &[BY_TYPE]));
+        }
+    }
+
     /// The end of an interaction goes to the server, but not with none.
     #[test]
     fn the_script_ends_the_interaction() {
@@ -703,6 +745,21 @@ mod local_data_tests {
             let events = take_steps(&mut machine.host).into_iter();
             assert_eq!(events.map(|event| event.action).collect::<Vec<_>>(), asked);
         }
+    }
+
+    /// The message of the script to the spells the player placed goes to the server.
+    #[test]
+    fn the_script_tells_the_spells_it_placed() {
+        const CTX_TELL_SPELLS: i64 = 0xb40;
+        const MESSAGE: &str = "Enable_PylonBurst";
+        const FLAG: (usize, Value) = (2, Value::Bits(0));
+        let (mut machine, objects) = player();
+        let name = name_of(&mut machine, lowercase_crc32(MESSAGE));
+        let named = [(ASKED, name), FLAG];
+        call(&mut machine, objects.ctx, CTX_TELL_SPELLS, &named, &[]);
+        let events = take_steps(&mut machine.host);
+        let message = lowercase_crc32(MESSAGE);
+        assert_eq!(events[0].action, StepAction::TellSpells(message));
     }
 
     /// The mana of a cost row goes at once to the server, by the row's id.
@@ -753,6 +810,7 @@ mod local_data_tests {
         for (crafting_tag, gathering_tag, tags, asked) in states {
             let state = &mut machine.host.components.state;
             (state.crafting_tag, state.gathering_tag) = (crafting_tag, gathering_tag);
+            state.at_station = crafting_tag.is_some();
             for (slot, crc) in [CTX_CRAFTING_TAG, CTX_GATHERING_TAG].into_iter().zip(tags) {
                 let name = Value::Address(machine.host.object());
                 let given = call(&mut machine, ctx, slot, &[(1, name)], &[]);

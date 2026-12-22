@@ -277,6 +277,9 @@ impl SimWorld {
                         vitals.grit.fill();
                     }
                 }
+                StepAction::LeaveCrafting => self.close_station(entity),
+                StepAction::LeaveInteraction => self.leave_interaction(entity, now_ms),
+                StepAction::TellSpells(message) => self.tell_pylons(entity, *message, now_ms),
                 StepAction::SummonMount => self.summon(entity, now_ms),
                 StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
                 StepAction::UseItem => {
@@ -553,5 +556,62 @@ mod tests {
         };
         assert_eq!(event_layers(&[old], &[new], FRAME_S), [new, moved]);
         assert_eq!(event_layers(&[old], &[moved], FRAME_S), [moved]);
+    }
+
+    /// The end of the crafting state closes the station; the script's end of the interaction
+    /// ends it as the client's own message does.
+    #[test]
+    fn the_script_closes_the_station_and_the_interaction() {
+        use nw_sim_core::slayer_script::buses::Interaction;
+
+        use super::super::LastInteraction;
+        use super::super::tests::{NOW, connection, join, world_with_spawns};
+
+        const NUMBER: u64 = 1;
+        const OPENED_WITH: u64 = 5;
+        const KIND: u8 = 3;
+        const ORIGIN: Position = Position {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        const STATION: &str = "Blacksmith3";
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, NUMBER, 0.0);
+        let entity = world.by_connection[&connection(NUMBER)];
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.station = Some(STATION.to_owned());
+        player.station_interaction = Some(OPENED_WITH);
+        player.open_interaction = Some((OPENED_WITH, Vec::new()));
+        player.last_interaction = Some(LastInteraction {
+            asked: (KIND, OPENED_WITH),
+            at_ms: NOW,
+            cancelled: false,
+        });
+        let facts = world.script_world(entity).expect("facts");
+        assert_eq!(facts.crafting_tag, Some("Blacksmithing_Craft"));
+        assert_eq!(facts.interaction, Interaction::Entity);
+        let mut land = |action| {
+            let batch = ScriptBatch {
+                entity,
+                at: ORIGIN,
+                yaw: 0.0,
+                frame_s: 0.0,
+                layers: Vec::new(),
+                events: vec![StepEvent { step: None, action }],
+            };
+            world.land_script_batch(&batch, NOW);
+            let player = world.world.get::<Player>(entity).expect("player");
+            (
+                player.station.is_some(),
+                player.open_interaction.is_some(),
+                player
+                    .last_interaction
+                    .as_ref()
+                    .is_some_and(|last| last.cancelled),
+            )
+        };
+        assert_eq!(land(StepAction::LeaveCrafting), (false, true, false));
+        assert_eq!(land(StepAction::LeaveInteraction), (false, false, true));
     }
 }

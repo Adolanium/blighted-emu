@@ -746,6 +746,23 @@ impl Caster {
         }
     }
 
+    /// The caster with its shot leaving `from` toward `target`: a thing it placed shoots.
+    pub(super) fn shooting_at(&self, from: Position, target: Position, now_ms: u64) -> Self {
+        Self {
+            from,
+            view: None,
+            camera: None,
+            aim: Some((target, now_ms)),
+            lock_target: None,
+            ..self.clone()
+        }
+    }
+
+    /// Where it casts from.
+    pub(super) const fn from(&self) -> Position {
+        self.from
+    }
+
     /// The yaw of its look; north without one.
     pub(super) fn yaw(&self) -> f32 {
         self.view.map_or(0.0, |view| view.yaw)
@@ -861,6 +878,7 @@ impl SimWorld {
         );
         match spell.projectile {
             Some(projectile) => self.fire_ability_spell(&caster, spell, projectile, now_ms),
+            None if self.place_pylon(&caster, spell, now_ms) => Vec::new(),
             None => {
                 self.ability_spell_area(&caster, action, spell, now_ms);
                 Vec::new()
@@ -895,7 +913,7 @@ impl SimWorld {
     /// the spell's radius (Inferred: a flying spell's `Radius` is its impact's). Its secondary
     /// spell opens where it ends: on what it met first, else at its range or the end of its
     /// flight (Inferred: no ground under the line is known).
-    fn fire_ability_spell(
+    pub(super) fn fire_ability_spell(
         &mut self,
         caster: &Caster,
         spell: &SpellRow,
@@ -1485,7 +1503,7 @@ fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) 
 }
 
 /// The point `distance_m` ahead of `from` along `yaw`, at its height.
-fn ahead_of(from: Position, yaw: f32, distance_m: f32) -> Position {
+pub(super) fn ahead_of(from: Position, yaw: f32, distance_m: f32) -> Position {
     Position {
         x: from.x - yaw.sin() * distance_m,
         y: from.y + yaw.cos() * distance_m,

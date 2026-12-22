@@ -26,6 +26,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::combat::MobSpell;
 use nw_content::player_abilities::{SpellBlast, SpellRow};
+use nw_content::spell_slices::SpellSlice;
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
@@ -75,7 +76,7 @@ const RADIUS_SCALE: f32 = 1.0;
 pub(super) const PERMISSION_RULE: u8 = 1;
 /// The heal base of a mob's spell is its plain hit, before any armor (Inferred: a player's is
 /// its weapon's damage, [`SimWorld::spell_heal_base`]).
-const NO_ARMOR_SHARE: f64 = 0.0;
+pub(super) const NO_ARMOR_SHARE: f64 = 0.0;
 /// Milliseconds per second of a flight.
 const MS_PER_S: f32 = 1_000.0;
 /// `slices/items/weapons/trap_bear_dmg.dynamicslice` asset id (retail `tempest_cardsurvey.txt`
@@ -143,11 +144,13 @@ pub(super) struct PlacedTrap {
 }
 
 /// A spawned spell entity.
-struct SpawnedEntity {
+pub(super) struct SpawnedEntity {
     /// Its slot key.
-    number: u64,
+    pub(super) number: u64,
+    /// Its raw id.
+    pub(super) raw_id: [u8; RAW_ID_LEN],
     /// The spell entity of the ability instance that its own instance put out of its slot.
-    evicted: Option<u64>,
+    pub(super) evicted: Option<u64>,
 }
 
 /// Who cast a spell area.
@@ -547,6 +550,7 @@ impl SimWorld {
         }
         self.spell_areas = open;
         results.extend(self.tick_placed_traps(now_ms));
+        results.extend(self.tick_pylons(now_ms));
         self.end_evicted_instances(&evicted, now_ms);
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_entities)
             .into_iter()
@@ -565,7 +569,7 @@ impl SimWorld {
     /// Ends now the areas and the spell entities of the ability instances in `evicted`: the
     /// oldest instances of full rows
     /// ([`super::ability_instances::AbilityInstances`]).
-    fn end_evicted_instances(&mut self, evicted: &[u64], now_ms: u64) {
+    pub(super) fn end_evicted_instances(&mut self, evicted: &[u64], now_ms: u64) {
         for area in &mut self.spell_areas {
             if area.entity.is_some_and(|entity| evicted.contains(&entity)) {
                 area.ends_ms = area.ends_ms.min(now_ms);
@@ -774,6 +778,48 @@ impl SimWorld {
             );
             return None;
         }
+        let states = slice
+            .members
+            .iter()
+            .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let until_ms = area
+            .ends_ms
+            .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
+        let spawned = self.place_spell_entity(area, &slice, states, until_ms)?;
+        if SIPHON_SLICES.contains(&slice.asset) {
+            self.spawn_siphon(area, facet_of_raw_id(&spawned.raw_id));
+        }
+        Some(spawned)
+    }
+
+    /// Whether the spell entity of slot key `number` is in the world.
+    pub(super) fn has_spell_entity(&self, number: u64) -> bool {
+        self.spell_entities
+            .iter()
+            .any(|(entity, _)| *entity == number)
+    }
+
+    /// The spell entity of slot key `number` goes at `until_ms`.
+    pub(super) fn keep_spell_entity(&mut self, number: u64, until_ms: u64) {
+        for (entity, ends_ms) in &mut self.spell_entities {
+            if *entity == number {
+                *ends_ms = until_ms;
+            }
+        }
+    }
+
+    /// Places the entity of `area` with the components of `slice` and its other `states`, until
+    /// `until_ms`; `None` when its caster is not here.
+    pub(super) fn place_spell_entity(
+        &mut self,
+        area: &SpellArea,
+        slice: &SpellSlice,
+        states: Vec<BundleMember>,
+        until_ms: u64,
+    ) -> Option<SpawnedEntity> {
+        let spell = lowercase_crc32(&area.spell.id);
         let start = WorldPosition::from_metres(area.centre.x, area.centre.y, area.centre.z)?;
         // A mob's spell has no owner (Inferred: the ownership names a player's character).
         let owner = match &area.caster {
@@ -789,14 +835,6 @@ impl SimWorld {
                 Some(owner)
             }
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
-        };
-        let Ok(states) = slice
-            .members
-            .iter()
-            .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return None;
         };
         let rotation = yaw_rotation(area.yaw);
         let spell_state = SpellState {
@@ -855,15 +893,13 @@ impl SimWorld {
                 members,
             }
         });
-        let until_ms = area
-            .ends_ms
-            .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
         self.spell_entities.push((number, until_ms));
-        if SIPHON_SLICES.contains(&slice.asset) {
-            self.spawn_siphon(area, facet_of_raw_id(&raw_id));
-        }
         let evicted = self.track_ability_instance(&area.caster, &slice.asset, (number, raw_id));
-        Some(SpawnedEntity { number, evicted })
+        Some(SpawnedEntity {
+            number,
+            raw_id,
+            evicted,
+        })
     }
 
     /// Tells each player near the siphon entity (facet entity `facet`) of `area` that it ties

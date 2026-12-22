@@ -481,17 +481,30 @@ pub(super) struct ScriptGather<'a> {
     pub(super) tool_slot: Option<u32>,
     /// The gatherable's gathering type ([`Gatherable::gathering_type`]).
     pub(super) kind: Option<&'a str>,
+    /// The tag of the animation the gather plays ([`Gatherables::gathering_tag`]).
+    pub(super) tag: Option<u32>,
 }
 
 /// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player's
-/// script reads it; `None` when the player gathers nothing.
-pub(super) fn script_gather(open: &[OpenGather], number: u64) -> Option<ScriptGather<'_>> {
-    open.iter()
-        .find(|gather| gather.number == number)
-        .map(|gather| ScriptGather {
-            tool_slot: tool_slot(&gather.gatherable),
-            kind: gather.gatherable.gathering_type.as_deref(),
-        })
+/// script reads it, with the rows of `gatherables`; `None` when the player gathers nothing.
+pub(super) fn script_gather<'a>(
+    open: &'a [OpenGather],
+    gatherables: &nw_content::gathering::Gatherables,
+    number: u64,
+) -> Option<ScriptGather<'a>> {
+    let gather = open.iter().find(|gather| gather.number == number)?;
+    let together = open
+        .iter()
+        .filter(|other| other.group && other.request.target == gather.request.target)
+        .count();
+    Some(ScriptGather {
+        tool_slot: tool_slot(&gather.gatherable),
+        kind: gather.gatherable.gathering_type.as_deref(),
+        tag: gatherables.gathering_tag(
+            lowercase_crc32(&gather.gatherable.id),
+            u32::try_from(together).unwrap_or(u32::MAX),
+        ),
+    })
 }
 
 /// The lock an instanced object's gather leaves for its gatherer ([`SimWorld::lock_of`],
@@ -3721,23 +3734,31 @@ pub(crate) mod tests {
     #[test]
     fn the_script_reads_the_gathering_type_and_tool_slot_of_the_own_open_gather() {
         let (mut world, entity) = admitted();
-        assert_eq!(script_gather(&world.open_gathers, NUMBER), None);
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None
+        );
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
         assert_eq!(
-            script_gather(&world.open_gathers, NUMBER),
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
             Some(ScriptGather {
                 tool_slot: Some(MINING_SLOT),
                 kind: Some(MINING_ACTION),
+                tag: None,
             })
         );
         assert_eq!(
-            script_gather(&world.open_gathers, NUMBER + 1),
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER + 1),
             None,
             "another player's"
         );
         let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
         world.gathers_due(end_ms);
-        assert_eq!(script_gather(&world.open_gathers, NUMBER), None, "ended");
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None,
+            "ended"
+        );
     }
 
     /// A gather with the Strength 300 threshold's single swing chance at certainty ends at the
@@ -5232,14 +5253,22 @@ pub(crate) mod tests {
         const THIRD_STOP_AT_MS: u64 = 4_710;
         const THIRD_BACK_AT_MS: u64 = 5_270;
         const LEFT_MS: u64 = MONOLITH_MS - 300;
+        const WORK_TAG: &str = "Gather";
+        const WAIT_TAG: &str = "Gather_Idle";
+        let tag = |world: &SimWorld| {
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER)
+                .and_then(|gather| gather.tag)
+        };
         let (mut world, first) = admitted();
         world.content = Arc::new(PlayerContent {
             gatherables: Gatherables::build([Gatherable {
                 gather_ms: MONOLITH_MS,
+                fragment: Some(WORK_TAG.to_owned()),
                 ..gatherable(MONOLITH, true)
             }])
             .with_kept_progress([MONOLITH])
-            .with_gatherers_needed([(MONOLITH, NEEDED)]),
+            .with_gatherers_needed([(MONOLITH, NEEDED)])
+            .with_idle_fragments([(MONOLITH, WAIT_TAG)]),
             ..(*world.content).clone()
         });
         place_nodes(&mut world, NUMBER, &[MONOLITH]);
@@ -5264,7 +5293,9 @@ pub(crate) mod tests {
                 .all(|gather| gather.end_ms == u64::MAX),
             "no work with 2 gatherers"
         );
+        assert_eq!(tag(&world), Some(lowercase_crc32(WAIT_TAG)));
         gather(&mut world, 2, 3, THIRD_AT_MS);
+        assert_eq!(tag(&world), Some(lowercase_crc32(WORK_TAG)));
         assert!(
             world
                 .open_gathers

@@ -126,6 +126,7 @@ mod health_floors;
 mod hit_reaction;
 mod hit_shape;
 mod housing_states;
+mod ice_pylons;
 mod influence;
 mod input_throttle;
 pub(crate) mod instances;
@@ -1778,6 +1779,8 @@ pub struct SimWorld {
     spell_entities: Vec<(u64, u64)>,
     /// Landed Musket bear traps (`trap_bear_dmg.dynamicslice`) armed on the ground.
     placed_traps: Vec<spell_areas::PlacedTrap>,
+    /// The Ice Pylons of the players.
+    ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
     /// The duels of this sim's players ([`duel`]).
@@ -2053,6 +2056,7 @@ impl SimWorld {
             spell_area_mob_hits: Vec::new(),
             spell_entities: Vec::new(),
             placed_traps: Vec::new(),
+            ice_pylons: Vec::new(),
             live_shots: Vec::new(),
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
@@ -5082,6 +5086,33 @@ impl SimWorld {
         }
     }
 
+    /// Interaction `interaction` of player `entity` ends at `now_ms`, with everything it opened:
+    /// its client said so (2473), or its script left it ([`SimWorld::leave_interaction`]).
+    fn end_interaction(&mut self, entity: Entity, interaction: u64, now_ms: u64) {
+        self.interaction_ended(entity, interaction, now_ms);
+        self.cancel_gather(entity, interaction, now_ms);
+        self.cancel_camp_build(entity, interaction);
+        self.turret_interaction_ended(entity, interaction);
+        self.outpost_rush_shed_closed(entity, Some(interaction));
+        self.leave_station(entity, interaction);
+        self.close_container(entity);
+    }
+
+    /// The script of player `entity` leaves the interaction it runs at `now_ms`
+    /// (`FUN_144890d10`, then `FUN_14490ff60`: the client's own script empties its interactor and
+    /// sends the 2473 too, which then finds nothing left to end but answers it).
+    pub(super) fn leave_interaction(&mut self, entity: Entity, now_ms: u64) {
+        let running = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.last_interaction.as_ref())
+            .filter(|last| !last.cancelled)
+            .map(|last| last.asked.1);
+        if let Some(interaction) = running {
+            self.end_interaction(entity, interaction, now_ms);
+        }
+    }
+
     /// The client of player `entity` ended interaction `interaction` at `now_ms`: each interact
     /// tag of its object counts for the player's `TaskInteract` tasks (retail: the vault step
     /// was done 49 ms after the storage interaction ended).
@@ -5283,13 +5314,7 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::CancelInteraction { interaction, .. } => {
-                self.interaction_ended(entity, *interaction, now_ms);
-                self.cancel_gather(entity, *interaction, now_ms);
-                self.cancel_camp_build(entity, *interaction);
-                self.turret_interaction_ended(entity, *interaction);
-                self.outpost_rush_shed_closed(entity, Some(*interaction));
-                self.leave_station(entity, *interaction);
-                self.close_container(entity);
+                self.end_interaction(entity, *interaction, now_ms);
                 return Ok(());
             }
             ClientFacetMsg::SetReplicateStorage { storage, .. } => {
@@ -15024,7 +15049,12 @@ mod tests {
                         );
                         let _ = world.client_input(&a, &input, now);
                         assert!(
-                            gathering::script_gather(&world.open_gathers, 1).is_some(),
+                            gathering::script_gather(
+                                &world.open_gathers,
+                                &world.content.gatherables,
+                                1
+                            )
+                            .is_some(),
                             "the gather runs from its first record: record {counter}"
                         );
                     }

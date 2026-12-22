@@ -204,7 +204,7 @@ impl CampHealth {
 }
 
 /// A delayed event member of component `component` with delay `delay_s` (and `completed`).
-fn delayed_event(component: u8, delay_s: f32, completed: Option<bool>) -> BundleMember {
+pub(super) fn delayed_event(component: u8, delay_s: f32, completed: Option<bool>) -> BundleMember {
     BundleMember {
         component: u64::from(component),
         state: MemberState::DelayedEvent(DelayedEventState {

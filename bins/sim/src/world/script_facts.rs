@@ -155,6 +155,12 @@ pub(super) struct Surroundings {
     pub(super) encumbrance: f32,
     /// It wears the tool of the object it gathers, or the object needs none.
     pub(super) gathering_item_valid: bool,
+    /// The tag of the animation its gather plays.
+    pub(super) gathering_tag: Option<u32>,
+    /// It has a crafting station open.
+    pub(super) at_station: bool,
+    /// The tag of the animation of the crafting station it has open.
+    pub(super) crafting_tag: Option<&'static str>,
     /// The obstacles ahead of its body.
     pub(super) obstacles: TraversalFacts,
     /// The mount it rides or summons ([`super::mount::PlayerMount::script_mount`]).
@@ -257,6 +263,9 @@ pub(super) fn script_state(
         },
         reactions_in_a_row: vitals.reaction_count.count(),
         gathering_item_valid: around.gathering_item_valid,
+        gathering_tag: around.gathering_tag,
+        at_station: around.at_station,
+        crafting_tag: around.crafting_tag,
         homing: player.script.homes(),
         road: around.road,
         ..PlayerState::default()
@@ -264,12 +273,14 @@ pub(super) fn script_state(
 }
 
 /// The abilities of a player whose weapon in the hand is of the tree of pool `held`, with those
-/// that are `on` (ids), and the hits in a row of each that counts them.
+/// that are `on` (ids), and the hits in a row of each that counts them; `tracked_spell_lives`: a thing
+/// it placed is in the world.
 pub(super) fn script_abilities(
     masteries: &Masteries,
     held: Option<u32>,
     on: &[&str],
     hits_in_a_row: BTreeMap<u32, u8>,
+    tracked_spell_lives: bool,
 ) -> PlayerAbilities {
     PlayerAbilities {
         held: held
@@ -282,8 +293,7 @@ pub(super) fn script_abilities(
             .mapped()
             .find(|(pool, _)| Some(*pool) == held)
             .map_or([None; MAX_MAPPED_SLOTS], |(_, slots)| slots),
-        // no spell of ours is a thing that lives on its own yet
-        tracked_spell_lives: false,
+        tracked_spell_lives,
     }
 }
 

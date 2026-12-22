@@ -38,8 +38,10 @@ use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, abilities
 use super::accuracy::{AccuracyFacts, accuracy_after};
 use super::attack::Vitals;
 use super::camps::CampBuild;
+use super::crafting::crafting_tag;
 use super::gathering::script_gather;
 use super::gear::{Gear, HandMove, ItemReason};
+use super::ice_pylons::PYLON_INSTANCE_TYPE;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
@@ -151,6 +153,12 @@ pub(super) struct WorldFacts {
     pub(super) gathering_item_valid: bool,
     /// The `GatheringType` of the object it gathers; empty for none.
     pub(super) gathering_type: String,
+    /// The tag of the animation its gather plays.
+    pub(super) gathering_tag: Option<u32>,
+    /// It has a crafting station open.
+    pub(super) at_station: bool,
+    /// The tag of the animation of the crafting station it has open.
+    pub(super) crafting_tag: Option<&'static str>,
     /// The stage of the performance it plays in; `Unknown` (0) for none.
     pub(super) performance: PerformanceStage,
     /// It is in the tutorial.
@@ -288,6 +296,8 @@ pub(super) struct PlayerScript {
     homing: Option<HomingRun>,
     /// The answer to the ray the script asked for in its last record.
     spell_place: Option<SpellPlace>,
+    /// The name CRCs of what the things it placed told it since the last record.
+    pub(super) messages: Vec<u32>,
     /// How many hits the client was told of ([`HitReactionState::count`]).
     pub(super) hits_told: u8,
     /// The errors its code stopped with, each written to the log in full once.
@@ -605,6 +615,9 @@ pub(super) fn run_record(
         Surroundings {
             encumbrance: facts.world.encumbrance,
             gathering_item_valid: facts.world.gathering_item_valid,
+            gathering_tag: facts.world.gathering_tag,
+            at_station: facts.world.at_station,
+            crafting_tag: facts.world.crafting_tag,
             obstacles: TraversalFacts::ahead(ground.ground, feet, player.tracked.traversal_way()),
             mount: player.mount.script_mount(
                 &content.mounts,
@@ -625,6 +638,7 @@ pub(super) fn run_record(
             held,
             &abilities_on,
             player.script.hits_in_a_row.clone(),
+            player.abilities.instances.holds(PYLON_INSTANCE_TYPE),
         ),
         auto_traverse: player.slayer.auto_traverse(),
         unstuck: player.travel.unstuck_due() || kneels_for_travel(player),
@@ -639,6 +653,7 @@ pub(super) fn run_record(
             .iter()
             .any(|mode| tables.modes_without_mounts.contains(&mode.to_lowercase())),
         in_housing_plot: player.travel.inside().is_some(),
+        ownership_messages: std::mem::take(&mut player.script.messages),
         ..PlayerBuses::default()
     };
     let hit = player.script.hit.take();
@@ -1002,11 +1017,14 @@ impl SimWorld {
             .arena_matches
             .game_mode_of(number)
             .or_else(|| self.duels.dueling(number).then_some(duel::DUEL_GAME_MODE));
-        let gather = script_gather(&self.open_gathers, number);
+        let gather = script_gather(&self.open_gathers, &self.content.gatherables, number);
         let gear = player.gear.as_ref();
         let interaction = if gear.and_then(super::gear::Gear::open_storage_id).is_some() {
             Interaction::Storage
-        } else if gather.is_some() || player.open_interaction.is_some() {
+        } else if gather.is_some()
+            || player.open_interaction.is_some()
+            || player.station_interaction.is_some()
+        {
             Interaction::Entity
         } else {
             Interaction::None
@@ -1034,6 +1052,9 @@ impl SimWorld {
                 .and_then(|gather| gather.kind)
                 .unwrap_or_default()
                 .to_owned(),
+            gathering_tag: gather.and_then(|gather| gather.tag),
+            at_station: player.station.is_some(),
+            crafting_tag: player.station.as_deref().and_then(crafting_tag),
             performance: self.performances.stage_of(number),
             in_tutorial: self.tutorials.contains_key(&number),
         })
@@ -1067,6 +1088,9 @@ mod tests {
                 encumbrance: rest.encumbrance,
                 gathering_item_valid: true,
                 gathering_type: String::new(),
+                gathering_tag: None,
+                at_station: false,
+                crafting_tag: None,
                 performance: PerformanceStage::Unknown,
                 in_tutorial: false,
             }

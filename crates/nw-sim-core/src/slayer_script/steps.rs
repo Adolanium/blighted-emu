@@ -520,6 +520,8 @@ pub enum StepAction {
     LeaveCrafting,
     /// The player ends the interaction it has.
     LeaveInteraction,
+    /// The things its spells placed get the message of this name CRC (`Enable_PylonBurst`).
+    TellSpells(u32),
     /// The player takes the tool for the thing it gathers in its hands.
     ToolOut,
     /// The player puts the tool in its hands away.
