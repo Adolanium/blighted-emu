@@ -75,12 +75,10 @@ pub struct Gatherable {
     /// `GameEventID`: the game event of a gather of it (`MSQ_CorruptedNodule_1_interact` for a
     /// quest nodule, which a quest's `TaskGameEvent` counts).
     pub game_event: Option<String>,
-    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state
-    /// ([`crate::player_cage::PlayerCage::gather_tag`]).
+    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state.
     pub action: Option<String>,
     /// `GatheringFragment`: the fragment the gatherer plays in place of the gather's own
-    /// (`FUN_14440e3e0` reads the column; the runner's `start_fragment` holds the retail
-    /// starts that show it).
+    /// (`FUN_14440e3e0` reads the column).
     pub fragment: Option<String>,
 }
 

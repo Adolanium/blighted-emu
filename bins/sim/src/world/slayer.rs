@@ -3,72 +3,38 @@
 //! and the other players see in the ALC children 13 to 24, and the time into the first slot's
 //! sequence (children 2 and 3) and into each upper slot's.
 //!
-//! The player script runner ([`nw_sim_core::cage_runner`], glue [`super::cage`]) is its only
-//! source (design note `2026-12-01-server-led-movement-rules.md`, sections 19, 35 and 37; build
-//! plan `2026-12-06-slayer-engine-build-plan.md`, items 11, 12, 17 and 18; both in the research
-//! repository). Each input record goes through the game's own action lists
-//! ([`SlayerTrack::cage_step`]); the runner's layer 0 becomes the own state's first slot and its
-//! layers 1 to 3 the upper slots ([`SlayerTrack::advance`]), and the other players get the same
-//! layers. A server event sets the fact that the lists test, and the lists start their own action
-//! (the server's runner starts the actions marked `ServerStarted` from their activation): a hit
-//! sets the damage that `Reaction` and `UpperBodyReaction` test ([`SlayerTrack::cage_hit`]); a
-//! death, a ride, a swim, a fast travel and an unstuck are facts of the body
-//! ([`nw_sim_core::cage_body::BodyFacts`]); the inventory is an input of the record
-//! (`Player_LoadoutOpen`).
-//!
-//! An interaction is a fact of the record and of the server: the request kind the input names
-//! (`IsRequestingInteraction`) and whether the player may interact (`CanInteract`); the lists'
-//! `Gather`, `CommittedInteraction` and `CraftingStationInteraction` play it.
+//! The player's script ([`nw_sim_core::slayer_script`], run by [`super::script_step`]) is its only
+//! source. Each input record runs the client's own compiled script ([`SlayerTrack::took`]); its
+//! layer 0 becomes the own state's first slot and its layers 1 to 3 the upper slots
+//! ([`SlayerTrack::advance`]), and the other players get the same layers. A server event (a hit,
+//! a death, a ride, a gather) sets a fact that the script reads, and the script plays it.
 //!
 //! The sequence time of a layer is the sum of the input records' frame times since the record
 //! that started its fragment, that record's own included ([`SequenceClock`] has the wire form).
 
 use nw_bus::RunnerMotion;
 use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
+use nw_formats::mannequin::AccuracyBonus;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
     SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
 };
-use nw_sim_core::cage_body::Damage;
-use nw_sim_core::cage_runner::{RunnerState, UNCHANGED_CLIENT_SETTINGS};
 use nw_sim_core::slayer_script::layers::Layer;
 
+use super::accuracy::AccuracyAfter;
 use super::script_step::ScriptTags;
 
 const CLEARED_SLOT: u64 = 0;
-/// The musket's weapon tag: the load flags below hold only with it.
-const MUSKET_TAG: &str = "Rifle";
-/// The slayer script flags (`slayerScriptFlags`, [`UpperSlots::marker`]) of a loaded musket shot:
-/// the tag its load sets (`Musket_PowerShot_Upperbody`, `Musket_PowderBurn_Upperbody`) and the
-/// bit that holds while the tag does.
-///
-/// Observed (all 1,252 retail ledgers, 2026-12-18 scan, 449 loads that got their endless
-/// cooldown): one record after the press the server set bit `0x400` for Power Shot (250 of
-/// 267 loads) and `0x1000` for Powder Burn (171 of 182); the rest first echoed an older value.
-/// The bit held until after the shot, and no state carried both bits: a load over the other
-/// one swapped the bits in one record (16 of 16), as its tag puts the other out of their tag
-/// group (`GenericTags`). Observed (client C text): `FUN_142a2bc70` copies the field into the
-/// state's `+0x430`, and a take-over copies `+0x430` into the client's own state
-/// (`FUN_142a25ba0`). Our server sent no flags: every take-over of a loaded hip shot (live
-/// 2026-12-18, 17:55:15.977, 17:56:23.306, 17:56:43.306) played the shot's `GenericTagA` variant
-/// (3697) and then at once the plain one (73). The other bits (aim, shot) are not named here.
-const MUSKET_LOAD_FLAGS: [(&str, u64); 2] = [("GenericTagA", 0x400), ("GenericTagC", 0x1000)];
-
-/// The slayer script flags of the tags `tags` ([`MUSKET_LOAD_FLAGS`]).
-fn musket_load_flags(tags: &[String]) -> u64 {
-    let held = |name: &str| tags.iter().any(|tag| tag.eq_ignore_ascii_case(name));
-    if !held(MUSKET_TAG) {
-        return 0;
-    }
-    MUSKET_LOAD_FLAGS
-        .iter()
-        .filter(|(tag, _)| held(tag))
-        .fold(0, |flags, (_, bit)| flags | bit)
-}
+/// The settings mask of a client whose player changed no option (Observed: the most common mask of
+/// message 2515 in 440 retail captures, 35 of 55 players; findings `2026-12-03-player-settings.md`
+/// of the research repository).
+const UNCHANGED_CLIENT_SETTINGS: u32 = 0x97c9;
 /// The upper slot change `slots` of one own state with the slayer script flags `marker`, when
 /// it carries them: a flags change alone keeps the slots unchanged. The flags go to the own
-/// client only: the scan behind [`MUSKET_LOAD_FLAGS`] read the own states, not what the
-/// players who see the loader got.
+/// client only: the retail scan of the flags read the own states, not what the players who see
+/// the loader got. Observed (all 1,252 retail ledgers, 2026-12-18 scan, 449 musket loads): the
+/// bit came one record after the press and held until after the shot, and a load over the other
+/// one swapped the bits in one record (16 of 16).
 fn with_flags(slots: Option<UpperSlots>, marker: Option<u64>) -> Option<UpperSlots> {
     match marker {
         None => slots,
@@ -85,7 +51,7 @@ const ECHO_STATES: u8 = 2;
 /// table counts states as the client does, `nw_content::fragment_states`).
 const CLIENT_STATE_OFFSET: u64 = 1;
 /// The Slayer layers the script runner plays: the first slot's (0) and the upper slots' (1 to 3).
-const CAGE_LAYERS: usize = 4;
+const SCRIPT_LAYERS: usize = 4;
 /// The runner's layer of the first slot (children 13 to 15).
 const BODY_LAYER: usize = 0;
 
@@ -144,58 +110,32 @@ const DODGE_FLAG_S: f32 = 0.4;
 /// Observed by the movement state retail played): the move start and run, a back move, the other
 /// moves (stops, block and aim walks), standing still or in a jump. Another state keeps the last
 /// value (Unknown: the dodge's, the fall's and the attacks' own; retail mostly kept it).
+/// A movement bonus of the fragments goes before it ([`super::accuracy`]).
 /// Inferred: the runner's first-slot state names the same moves ([`accuracy_of`]).
 const RUN_ACCURACY: f32 = -5.0;
 const BACK_ACCURACY: f32 = -7.0;
 const WALK_ACCURACY: f32 = -2.0;
 const STILL_ACCURACY: f32 = 0.0;
-/// The tags of the `NavDirection` group that name a move back: the `Nav` actions set the one of
-/// the move keys (`playeractions_nav.actionlist`; the group in the player's tag definition).
-const BACK_NAV_TAGS: [&str; 3] = ["BackNav", "BackLeftNav", "BackRightNav"];
-
-/// The tag the mount actions set from the mount-up on and unset at the dismount's end
-/// (`playeractions_mount.actionlist`: `MountMountUp` and the riding actions set `Mount`,
-/// `MountDisMount` unsets it as it exits).
-const MOUNT_TAG: &str = "Mount";
-/// The tags of the `Posture` group (the player's tag definition) that the posture actions set.
-const PRONE_TAG: &str = "Prone";
-const CROUCH_TAG: &str = "Crouch";
-/// The tags of the `DesiredPosture` group that `ToggleCrouch` and `ToggleProne` set
-/// (`playeractions_postureinput.actionlist`); `Stand_Desired` is the rest of the group.
-const CROUCH_DESIRED_TAG: &str = "Crouch_Desired";
-const PRONE_DESIRED_TAG: &str = "Prone_Desired";
-
-/// The power level of the hit that a mob's pull is to the player's lists. Inferred from the list
-/// data and a retail capture: retail started the grab pull (newchar 2026-09-12, the tutorial
-/// mob's first grab at 456719 ms) as `13=04 14=3163 15=8a37 16=00 17=3163`, sequence 3530 on
-/// the wire, `r_R3_F`; the player's reaction table (`playerreactiontableharness.actionlist`) plays
-/// `r_R3_F` for a hit of power level 3 from the front, and the server-started `Reaction` takes a
-/// hit of power level 1 to 3 that no block met (`playeractions_reaction.actionlist`).
-pub(super) const PULL_POWER_LEVEL: u32 = 3;
-/// The side of the pull's hit, degrees clockwise of the facing: straight ahead (the reaction
-/// table's `damaged_front`, the `F` of `r_R3_F`).
-pub(super) const PULL_ANGLE_DEG: f32 = 0.0;
-
-/// The player's script runner ([`super::cage`]): its state, what it played after the newest
-/// record, and what the own states sent of it.
+/// The player's script as its own states send it: what it played after the newest record, and
+/// what the own states sent of it.
 #[derive(Debug, Clone, PartialEq)]
-struct CageDrive {
-    /// The runner's own state.
-    state: RunnerState,
+struct ScriptDrive {
+    /// The weapon accuracy bonus its fragments left ([`super::accuracy`]).
+    accuracy: AccuracyBonus,
     /// The layers it played after the newest record; empty before it read one.
     plays: Vec<Layer>,
     /// Its tags after the newest record.
     tags: ScriptTags,
     /// The record counter in which each layer's fragment started.
-    started: [u16; CAGE_LAYERS],
+    started: [u16; SCRIPT_LAYERS],
     /// What the own states sent of each layer; `None` for nothing sent.
-    sent: [Option<Layer>; CAGE_LAYERS],
+    sent: [Option<Layer>; SCRIPT_LAYERS],
     /// Whether the own states cleared each layer's slot last: the client shows no upper action
     /// there, not the rest the spawn state gave it, so the rest starts again when it comes back.
-    cleared: [bool; CAGE_LAYERS],
+    cleared: [bool; SCRIPT_LAYERS],
     /// Whether each layer's rest started again with the body since the last own state
     /// ([`UPPER_REST_RESTART_BODY_STATES`]).
-    rest_restarted: [bool; CAGE_LAYERS],
+    rest_restarted: [bool; SCRIPT_LAYERS],
     /// Seconds into the first slot's sequence, the start record's frame included; `None` before
     /// the runner played one.
     body_s: Option<f32>,
@@ -205,21 +145,21 @@ struct CageDrive {
     settings: u32,
     /// The client climbs and vaults on its own (message 4272).
     auto_traverse: bool,
-    /// The slayer script flags the own states sent last ([`musket_load_flags`]); 0 after a
+    /// The slayer script flags the own states sent last ([`ScriptTags::wire`]); 0 after a
     /// spawn, as the client's new state starts.
     flags_sent: u64,
 }
 
-impl Default for CageDrive {
+impl Default for ScriptDrive {
     fn default() -> Self {
         Self {
-            state: RunnerState::standing(),
+            accuracy: AccuracyBonus::default(),
             plays: Vec::new(),
             tags: ScriptTags::default(),
-            started: [0; CAGE_LAYERS],
+            started: [0; SCRIPT_LAYERS],
             sent: Default::default(),
-            cleared: [false; CAGE_LAYERS],
-            rest_restarted: [false; CAGE_LAYERS],
+            cleared: [false; SCRIPT_LAYERS],
+            rest_restarted: [false; SCRIPT_LAYERS],
             body_s: None,
             body_start_s: 0.0,
             settings: UNCHANGED_CLIENT_SETTINGS,
@@ -263,27 +203,6 @@ fn wire_sequence(sequence: Option<u32>) -> u64 {
     sequence.map_or(CLEARED_SLOT, |sequence| {
         u64::from(sequence) + CLIENT_SEQUENCE_OFFSET
     })
-}
-
-/// Whether `tags` hold `tag` (any case).
-fn holds_tag(tags: &[String], tag: &str) -> bool {
-    tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
-}
-
-/// The tag bits of the named tags `tags`.
-fn named_tags(tags: &[String]) -> ScriptTags {
-    let held = |tag: &str| holds_tag(tags, tag);
-    ScriptTags {
-        wire: musket_load_flags(tags),
-        back: BACK_NAV_TAGS.iter().any(|tag| held(tag)),
-        crouch: held(CROUCH_TAG),
-        crouch_desired: held(CROUCH_DESIRED_TAG),
-        prone: held(PRONE_TAG),
-        prone_desired: held(PRONE_DESIRED_TAG),
-        mount: held(MOUNT_TAG),
-        blocking: held("Blocking"),
-        reacting: held("Reaction"),
-    }
 }
 
 /// The weapon accuracy of the first-slot wire state `state` with the script's tags `tags`
@@ -365,8 +284,8 @@ pub(super) struct SlayerDue {
 /// One player's slayer state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct SlayerTrack {
-    /// The player's script runner.
-    cage: CageDrive,
+    /// What the player's script plays.
+    script: ScriptDrive,
     /// The counter of the newest record.
     newest_counter: u16,
     /// The frame time of the newest record, s.
@@ -399,6 +318,11 @@ pub(super) struct SlayerTrack {
     played_state: Option<u64>,
     /// The weapon accuracy of the movement the newest start plays ([`RUN_ACCURACY`]).
     accuracy: f32,
+    /// The weapon accuracy bonus of a start that only the next own state gives
+    /// ([`AccuracyAfter::at_start`]).
+    accuracy_at_start: Option<AccuracyBonus>,
+    /// The weapon accuracy bonus of the newest tick's own state.
+    accuracy_sent: AccuracyBonus,
     /// What this tick's own state carries, until that state takes it.
     due: SlayerDue,
 }
@@ -411,28 +335,28 @@ impl SlayerTrack {
     /// the spawn's sequence time; another goes out in the next own state. Retail: the own state
     /// after the spawn state carried no new start, and its sequence time ran on from the spawn's.
     pub(super) fn spawned(&mut self) {
-        let cage = std::mem::take(&mut self.cage);
+        let script = std::mem::take(&mut self.script);
         *self = Self {
             clock: Some(SequenceClock::after_spawn()),
             played_state: Some(SPAWN_MOVEMENT.0),
             own_upper: RemoteUpperClocks::after_spawn(),
             ..Self::default()
         };
-        let sent: [Option<Layer>; CAGE_LAYERS] = std::array::from_fn(|layer| {
-            layer_play(&cage.plays, layer)
+        let sent: [Option<Layer>; SCRIPT_LAYERS] = std::array::from_fn(|layer| {
+            layer_play(&script.plays, layer)
                 .filter(|play| spawn_plays(play, layer))
                 .copied()
         });
-        let body_s = match (layer_play(&cage.plays, BODY_LAYER), &sent[BODY_LAYER]) {
-            (Some(_), None) => cage.body_s,
+        let body_s = match (layer_play(&script.plays, BODY_LAYER), &sent[BODY_LAYER]) {
+            (Some(_), None) => script.body_s,
             _ => Some(SequenceClock::spawn_seconds()),
         };
-        self.cage = CageDrive {
+        self.script = ScriptDrive {
             sent,
-            cleared: [false; CAGE_LAYERS],
+            cleared: [false; SCRIPT_LAYERS],
             body_s,
             flags_sent: 0,
-            ..cage
+            ..script
         };
     }
 
@@ -443,54 +367,54 @@ impl SlayerTrack {
     /// (`Playthrough_Part_21`, 695,461 ms, the state after the sim change): every slot child
     /// again, the first slot's start `14=42ab` the record of the sim before, and `3=4491`.
     pub(super) fn migrated(&mut self) {
-        let cage = std::mem::take(&mut self.cage);
+        let script = std::mem::take(&mut self.script);
         *self = Self {
             clock: Some(SequenceClock::default()),
             accuracy: self.accuracy,
+            accuracy_sent: self.accuracy_sent,
             remote_action: self.remote_action,
             newest_counter: self.newest_counter,
             newest_frame_s: self.newest_frame_s,
             ..Self::default()
         };
-        self.cage = CageDrive {
+        self.script = ScriptDrive {
             sent: Default::default(),
-            cleared: [false; CAGE_LAYERS],
-            ..cage
+            cleared: [false; SCRIPT_LAYERS],
+            ..script
         };
     }
 
-    /// The player's script runner as a handoff carries it to the next sim
+    /// What the player's script plays as a handoff carries it to the next sim
     /// ([`Self::go_on_from`]).
     pub(super) fn carried(&self) -> RunnerMotion {
         RunnerMotion {
-            state: self.cage.state.clone(),
-            plays: self.cage.plays.clone(),
-            started: self.cage.started.to_vec(),
-            body_s: self.cage.body_s,
-            body_start_s: self.cage.body_start_s,
+            plays: self.script.plays.clone(),
+            started: self.script.started.to_vec(),
+            body_s: self.script.body_s,
+            body_start_s: self.script.body_start_s,
             newest_frame_s: self.newest_frame_s,
-            settings: self.cage.settings,
-            auto_traverse: self.cage.auto_traverse,
+            accuracy: self.script.accuracy,
+            settings: self.script.settings,
+            auto_traverse: self.script.auto_traverse,
         }
     }
 
-    /// The player's script runner goes on from `motion`, which a handoff carried from the sim
-    /// before, after that sim's newest record `counter`: with the actions it runs and the layers
-    /// it plays, not from a stand. The own spawn state of this sim then sends the layers it
+    /// The own states go on from `motion`, which a handoff carried from the sim before, after
+    /// that sim's newest record `counter`: with the layers it played, not from a stand. The own spawn state of this sim then sends the layers it
     /// plays ([`Self::spawned`]), each with the record it started in.
     pub(super) fn go_on_from(&mut self, motion: RunnerMotion, counter: Option<u16>) {
-        let mut started = [0; CAGE_LAYERS];
+        let mut started = [0; SCRIPT_LAYERS];
         for (layer, start) in started.iter_mut().zip(motion.started) {
             *layer = start;
         }
-        self.cage = CageDrive {
-            tags: named_tags(motion.state.tags()),
-            state: motion.state,
+        self.script = ScriptDrive {
+            tags: ScriptTags::default(),
+            accuracy: motion.accuracy,
             plays: motion.plays,
             started,
             sent: Default::default(),
-            cleared: [false; CAGE_LAYERS],
-            rest_restarted: [false; CAGE_LAYERS],
+            cleared: [false; SCRIPT_LAYERS],
+            rest_restarted: [false; SCRIPT_LAYERS],
             body_s: motion.body_s,
             body_start_s: motion.body_start_s,
             settings: motion.settings,
@@ -505,22 +429,22 @@ impl SlayerTrack {
 
     /// The player's settings mask (message 2515; [`UNCHANGED_CLIENT_SETTINGS`] before one came).
     pub(super) const fn settings(&self) -> u32 {
-        self.cage.settings
+        self.script.settings
     }
 
     /// The client sent the player's settings mask `settings` (message 2515).
     pub(super) fn set_settings(&mut self, settings: u32) {
-        self.cage.settings = settings;
+        self.script.settings = settings;
     }
 
     /// Whether the client climbs and vaults on its own (message 4272; off before one came).
     pub(super) const fn auto_traverse(&self) -> bool {
-        self.cage.auto_traverse
+        self.script.auto_traverse
     }
 
     /// The client sent its auto traversal option `enabled` (message 4272).
     pub(super) const fn set_auto_traverse(&mut self, enabled: bool) {
-        self.cage.auto_traverse = enabled;
+        self.script.auto_traverse = enabled;
     }
 
     /// The runner played `plays` with its tags `tags` after record `counter` of `frame_s`
@@ -532,18 +456,18 @@ impl SlayerTrack {
         tags: ScriptTags,
         (counter, frame_s): (u16, f32),
     ) -> bool {
-        self.cage.tags = tags;
+        self.script.tags = tags;
         let mut body_started = false;
         self.newest_counter = counter;
         self.newest_frame_s = frame_s;
         let mut body_restarts_rest = false;
-        for layer in 0..CAGE_LAYERS {
+        for layer in 0..SCRIPT_LAYERS {
             let now = layer_play(plays, layer);
             let fresh = now.is_some_and(|now| {
-                layer_play(&self.cage.plays, layer).is_none_or(|before| now.starts_after(before))
+                layer_play(&self.script.plays, layer).is_none_or(|before| now.starts_after(before))
             });
             if fresh {
-                self.cage.started[layer] = counter;
+                self.script.started[layer] = counter;
             }
             if layer == BODY_LAYER {
                 body_restarts_rest = fresh
@@ -555,14 +479,14 @@ impl SlayerTrack {
                 && !fresh
                 && now.is_some_and(upper_at_rest)
             {
-                self.cage.started[layer] = counter;
-                self.cage.rest_restarted[layer] = true;
+                self.script.started[layer] = counter;
+                self.script.rest_restarted[layer] = true;
             }
             if layer == BODY_LAYER {
-                self.cage.body_s = match (now, self.cage.body_s) {
+                self.script.body_s = match (now, self.script.body_s) {
                     (Some(_), Some(seconds)) if !fresh => Some(seconds + frame_s),
                     (Some(_), _) => {
-                        self.cage.body_start_s = frame_s;
+                        self.script.body_start_s = frame_s;
                         Some(frame_s)
                     }
                     (None, seconds) => seconds,
@@ -571,30 +495,13 @@ impl SlayerTrack {
             }
         }
         self.upper_seconds.advance(frame_s);
-        self.cage.plays = plays.to_vec();
+        self.script.plays = plays.to_vec();
         body_started
-    }
-
-    /// The player took the hit `damage`: the script runner's damage tests read it in the next
-    /// record only ([`RunnerState::hit`]): the server-started `Reaction`, `UpperBodyReaction`,
-    /// `Deflection` and the other actions that test it start from their activation.
-    pub(super) fn cage_hit(&mut self, damage: Damage) {
-        self.cage.state.hit(damage);
-    }
-
-    /// A mob pulls the player: to its lists, a hit of power level [`PULL_POWER_LEVEL`] from the
-    /// front, which starts `Reaction` and its `r_R3_F`.
-    pub(super) fn pulled(&mut self) {
-        self.cage_hit(Damage {
-            power_level: PULL_POWER_LEVEL,
-            angle_deg: PULL_ANGLE_DEG,
-            ..Damage::default()
-        });
     }
 
     /// The tags of the player's script after its newest record.
     pub(super) const fn script_tags(&self) -> ScriptTags {
-        self.cage.tags
+        self.script.tags
     }
 
     /// The frame time of the newest record the script runner read, s: the client's, cut to the
@@ -603,9 +510,42 @@ impl SlayerTrack {
         self.newest_frame_s
     }
 
+    /// The weapon accuracy bonus its fragments left.
+    pub(super) const fn weapon_accuracy(&self) -> AccuracyBonus {
+        self.script.accuracy
+    }
+
+    /// Its fragments leave the weapon accuracy bonus `after`; what a start gives goes out in the
+    /// next own state.
+    pub(super) fn set_weapon_accuracy(&mut self, after: AccuracyAfter) {
+        self.script.accuracy = after.held;
+        self.accuracy_at_start = after.at_start.or(self.accuracy_at_start);
+    }
+
+    /// The layers that play after the newest record, the newest start first, of two that started
+    /// in one record the upper one; each with whether it started in that record.
+    pub(super) fn newest_first(&self) -> Vec<(Layer, bool)> {
+        let mut layers = self.script.plays.clone();
+        layers.sort_by_key(|play| {
+            let started = self.script.started.get(usize::from(play.layer));
+            (
+                started.map(|&started| self.newest_counter.wrapping_sub(started)),
+                std::cmp::Reverse(play.layer),
+            )
+        });
+        layers
+            .into_iter()
+            .map(|play| {
+                let started = self.script.started.get(usize::from(play.layer));
+                let fresh = play.sequence.is_some() && started == Some(&self.newest_counter);
+                (play, fresh)
+            })
+            .collect()
+    }
+
     /// The layers the player's script played after the newest record.
     pub(super) fn layers(&self) -> &[Layer] {
-        &self.cage.plays
+        &self.script.plays
     }
 
     /// The own state's first slot and upper slots from the script runner's layers: a layer whose
@@ -613,19 +553,19 @@ impl SlayerTrack {
     /// record it started in; a layer whose sequence alone changed sends the sequence; an upper
     /// layer that stopped clears its slot. Gives the first slot's change with the start record's
     /// frame time when it starts, and the upper slot change.
-    fn cage_due(&mut self) -> (Option<(SlayerState, Option<f32>)>, Option<UpperSlots>) {
-        let plays = &self.cage.plays;
+    fn script_due(&mut self) -> (Option<(SlayerState, Option<f32>)>, Option<UpperSlots>) {
+        let plays = &self.script.plays;
         let body = layer_play(plays, BODY_LAYER).and_then(|now| {
-            let sent = self.cage.sent[BODY_LAYER].as_ref();
+            let sent = self.script.sent[BODY_LAYER].as_ref();
             if sent.is_none_or(|sent| now.starts_after(sent)) {
                 Some((
                     SlayerState {
                         state: Some(wire_state(now.state)),
-                        started: Some(self.cage.started[BODY_LAYER]),
+                        started: Some(self.script.started[BODY_LAYER]),
                         sequence: wire_sequence(now.sequence),
                         second: None,
                     },
-                    Some(self.cage.body_start_s),
+                    Some(self.script.body_start_s),
                 ))
             } else if sent.is_some_and(|sent| sent.sequence != now.sequence) {
                 Some((
@@ -643,10 +583,10 @@ impl SlayerTrack {
         });
         let mut slots = [SlotChange::default(); UPPER_SLOTS];
         let mut changed = false;
-        for (slot, layer) in slots.iter_mut().zip(BODY_LAYER + 1..CAGE_LAYERS) {
-            let sent = self.cage.sent[layer].as_ref();
-            let cleared = self.cage.cleared[layer];
-            let restarted = std::mem::take(&mut self.cage.rest_restarted[layer]);
+        for (slot, layer) in slots.iter_mut().zip(BODY_LAYER + 1..SCRIPT_LAYERS) {
+            let sent = self.script.sent[layer].as_ref();
+            let cleared = self.script.cleared[layer];
+            let restarted = std::mem::take(&mut self.script.rest_restarted[layer]);
             let now = layer_play(plays, layer);
             // Nothing sent yet: the first own state shows each upper slot at rest
             // ([`upper_at_rest`]), so the rest is no change. After a cleared slot the rest starts
@@ -659,7 +599,7 @@ impl SlayerTrack {
                 {
                     Some(SlotChange {
                         state: Some(wire_state(now.state)),
-                        started: Some(self.cage.started[layer]),
+                        started: Some(self.script.started[layer]),
                         sequence: Some(wire_sequence(now.sequence)),
                     })
                 }
@@ -676,13 +616,13 @@ impl SlayerTrack {
                 }),
                 _ => None,
             };
-            self.cage.cleared[layer] = now.is_none() && (cleared || sent.is_some());
+            self.script.cleared[layer] = now.is_none() && (cleared || sent.is_some());
             if let Some(change) = change {
                 *slot = change;
                 changed = true;
             }
         }
-        self.cage.sent = std::array::from_fn(|layer| layer_play(plays, layer).copied());
+        self.script.sent = std::array::from_fn(|layer| layer_play(plays, layer).copied());
         let [second, third, fourth] = slots;
         let upper = changed.then_some(UpperSlots {
             second,
@@ -694,11 +634,11 @@ impl SlayerTrack {
     }
 
     /// The slayer script flags of the next own state, of the runner's flags `flags`
-    /// ([`musket_load_flags`]): `flags` when they changed since the last own state that sent
+    /// ([`ScriptTags::wire`]): `flags` when they changed since the last own state that sent
     /// them, else the last change once more ([`ECHO_STATES`]).
     fn next_flags(&mut self, flags: u64) -> Option<u64> {
-        if flags != self.cage.flags_sent {
-            self.cage.flags_sent = flags;
+        if flags != self.script.flags_sent {
+            self.script.flags_sent = flags;
             self.flags_repeats = ECHO_STATES - 1;
             return Some(flags);
         }
@@ -711,7 +651,7 @@ impl SlayerTrack {
 
     /// Seconds into the first slot's sequence: the runner's layer 0's.
     fn body_seconds(&self) -> f32 {
-        self.cage.body_s.unwrap_or_default()
+        self.script.body_s.unwrap_or_default()
     }
 
     /// Moves on to the tick whose own state is numbered `number` at state time `state_ms`: its
@@ -719,7 +659,11 @@ impl SlayerTrack {
     /// upper slots so too; its sequence times go with every own state. The players who see this
     /// one get the newest start at once ([`SlayerTrack::remote_action`]).
     pub(super) fn advance(&mut self, number: u16, state_ms: u64) {
-        let (body, upper) = self.cage_due();
+        self.accuracy_sent = self
+            .accuracy_at_start
+            .take()
+            .unwrap_or(self.script.accuracy);
+        let (body, upper) = self.script_due();
         let (state, started) = match body {
             Some((state, started)) => (self.start(state), started),
             None if self.repeats > 0 => {
@@ -748,7 +692,7 @@ impl SlayerTrack {
             after_state: self.upper_after_state,
         });
         let upper_times = self.own_upper.times(self.own_upper_seconds());
-        let flags = self.next_flags(self.cage.tags.wire);
+        let flags = self.next_flags(self.script.tags.wire);
         self.due = SlayerDue {
             state,
             time,
@@ -771,7 +715,7 @@ impl SlayerTrack {
             self.upper_seconds.seconds[slot].map(|_| {
                 let records = self
                     .newest_counter
-                    .wrapping_sub(self.cage.started[slot + 1])
+                    .wrapping_sub(self.script.started[slot + 1])
                     .saturating_add(1);
                 f32::from(records) * self.newest_frame_s
             })
@@ -818,14 +762,7 @@ impl SlayerTrack {
     /// the same one again.
     fn start(&mut self, state: SlayerState) -> Option<SlayerState> {
         let played = state.state.or(self.played_state);
-        // A state that names no movement accuracy of its own takes the movement bonus of the
-        // runner's newest `SetWeaponAccuracyBonus` (Observed, 1,267 retail ledgers: child 37 at
-        // 25.0 or 75.0 in the blunderbuss abilities, `13=08`, whose actions set
-        // `MovementBonus` 25 and 75; ledger `Amrine_Excavation` remote 55 at 230,463 ms).
-        if let Some(accuracy) = played
-            .and_then(|played| accuracy_of(played, self.cage.tags))
-            .or(self.cage.state.weapon_accuracy().movement)
-        {
+        if let Some(accuracy) = played.and_then(|played| accuracy_of(played, self.script.tags)) {
             self.accuracy = accuracy;
         }
         let state = SlayerState {
@@ -856,7 +793,7 @@ impl SlayerTrack {
     /// The state and sequence of its first slot now, for the first card of a player who comes
     /// into view of it: the runner's layer 0, else the spawn's stand ([`SPAWN_MOVEMENT`]).
     pub(super) fn card_movement(&self) -> (u64, u64) {
-        layer_play(&self.cage.plays, BODY_LAYER).map_or(SPAWN_MOVEMENT, |body| {
+        layer_play(&self.script.plays, BODY_LAYER).map_or(SPAWN_MOVEMENT, |body| {
             (wire_state(body.state), wire_sequence(body.sequence))
         })
     }
@@ -864,7 +801,7 @@ impl SlayerTrack {
     /// Seconds from the newest first-slot start's record (the sequence time counts the start
     /// record's frame too).
     fn since_start_s(&self) -> f32 {
-        self.body_seconds() - self.cage.body_start_s
+        self.body_seconds() - self.script.body_start_s
     }
 
     /// Whether the players who see this one still get its floor bit set for its jump: the
@@ -894,7 +831,7 @@ impl SlayerTrack {
     /// set 32 ms after the start of 2,664 of the 3,095 gathers by hand `13=09 15=3832`, 872 of
     /// 967 `3812` and 516 of 573 `3811`, none of the others).
     pub(super) const fn remote_posture(&self) -> AlcPosture {
-        self.cage.tags.posture()
+        self.script.tags.posture()
     }
 
     /// The upper slots of this tick's own state, for the players who see this one: retail's
@@ -910,19 +847,17 @@ impl SlayerTrack {
         self.upper_seconds.seconds
     }
 
-    /// The weapon accuracy of its movement, for the players who see this one ([`RUN_ACCURACY`]).
-    pub(super) const fn remote_movement_accuracy(&self) -> f32 {
-        self.accuracy
+    /// The weapon accuracy of its movement, for the players who see this one: the movement bonus
+    /// of its fragments ([`super::accuracy`]), else its move's ([`RUN_ACCURACY`]).
+    pub(super) fn remote_movement_accuracy(&self) -> f32 {
+        self.accuracy_sent.movement.unwrap_or(self.accuracy)
     }
 
     /// The weapon accuracy of its stance, for its own client and the players who see this one:
-    /// the stance bonus of its runner's `SetWeaponAccuracyBonus` activities
-    /// ([`nw_sim_core::cage_runner::RunnerState::weapon_accuracy`]), the first states' value
-    /// before one ran.
+    /// the stance bonus its fragments left ([`super::accuracy`]), the first states' value
+    /// before one came.
     pub(super) fn stance_accuracy(&self) -> f32 {
-        self.cage
-            .state
-            .weapon_accuracy()
+        self.accuracy_sent
             .stance
             .unwrap_or(nw_messages::SPAWN_STANCE_ACCURACY)
     }
@@ -1282,28 +1217,6 @@ mod tests {
     /// The retail slayer script flags of a Power Shot load and a Powder Burn load.
     const POWER_SHOT_FLAGS: u64 = 0x400;
     const POWDER_BURN_FLAGS: u64 = 0x1000;
-
-    fn tag_names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|tag| (*tag).to_owned()).collect()
-    }
-
-    #[test]
-    fn a_musket_load_tag_gives_its_retail_flag_and_only_with_the_musket() {
-        assert_eq!(
-            musket_load_flags(&tag_names(&["2H_Ranged", "Rifle", "GenericTagA"])),
-            POWER_SHOT_FLAGS
-        );
-        assert_eq!(
-            musket_load_flags(&tag_names(&["rifle", "generictagc"])),
-            POWDER_BURN_FLAGS
-        );
-        assert_eq!(musket_load_flags(&tag_names(&["Rifle"])), 0);
-        assert_eq!(
-            musket_load_flags(&tag_names(&["Bow", "GenericTagA"])),
-            0,
-            "another weapon's tag A is no musket load"
-        );
-    }
 
     #[test]
     fn a_flags_change_goes_in_two_own_states_and_a_swap_in_one_change() {

@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use nw_formats::mannequin::AccuracyBonus;
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
-use nw_sim_core::cage_runner::RunnerState;
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
@@ -567,7 +567,7 @@ pub struct HandoffOffer {
     pub holds: StaffHolds,
     /// How the player moves at the handoff: the taker goes on from it. `None` for a player that
     /// enters a new level. Live 2026-12-11 (sim log and client trace, mounted
-    /// crossings): a taker that started the body standing and its script runner fresh played
+    /// crossings): a taker that started the body standing and its layers fresh played
     /// `MountMountUp` (wire 2374) again from the giver's records and held the mount still.
     #[serde(default)]
     pub motion: Option<HandoffMotion>,
@@ -581,7 +581,7 @@ pub struct HandoffMotion {
     pub counter: Option<u16>,
     /// The body: its speed, facing, jump, dodge, climb and mount pace.
     pub body: Character,
-    /// The player's script runner.
+    /// What the player's script plays.
     pub runner: RunnerMotion,
     /// The mount's stamina and dash.
     pub mount: MountMotion,
@@ -610,12 +610,9 @@ pub struct OwnStream {
     pub view: Option<[f32; 2]>,
 }
 
-/// The player's script runner at a handoff: the taker's runner goes on from it, with the
-/// actions it runs and the layers it plays.
+/// What the player's script played at a handoff: the taker's own states go on from it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerMotion {
-    /// The runner's own state.
-    pub state: RunnerState,
     /// The layers it played after the newest record.
     pub plays: Vec<Layer>,
     /// The record counter in which each layer's fragment started, first layer first.
@@ -626,6 +623,8 @@ pub struct RunnerMotion {
     pub body_start_s: f32,
     /// The frame time of the newest record, s.
     pub newest_frame_s: f32,
+    /// The weapon accuracy bonus the fragments left.
+    pub accuracy: AccuracyBonus,
     /// The player's settings mask (message 2515).
     pub settings: u32,
     /// The client climbs and vaults on its own (message 4272, sent once per spawn).
@@ -2714,12 +2713,15 @@ mod tests {
                 counter: Some(25_951),
                 body: Character::new(Position::from(POINT)),
                 runner: RunnerMotion {
-                    state: RunnerState::standing(),
                     plays: Vec::new(),
                     started: vec![25_950, 25_940],
                     body_s: Some(0.4),
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
+                    accuracy: AccuracyBonus {
+                        stance: Some(12.25),
+                        movement: None,
+                    },
                     settings: 2,
                     auto_traverse: true,
                 },

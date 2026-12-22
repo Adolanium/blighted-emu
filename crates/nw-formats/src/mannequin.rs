@@ -47,29 +47,9 @@ const ACTION_ELEMENT: &str = "Action";
 const ACTION_NAME_ATTRIBUTE: &str = "ActionName";
 const ALIAS_ATTRIBUTE: &str = "Alias";
 const ACTION_LISTS_ELEMENT: &str = "ActionLists";
-const VIRTUAL_INPUT_LISTS_ELEMENT: &str = "VirtualInputLists";
 const IGNORED_BY_GRID_ATTRIBUTE: &str = "IsIgnoredByGrid";
 const INPUT_REQUIREMENTS_ATTRIBUTE: &str = "InputRequirements";
 const INPUT_BACK_TICKS_ATTRIBUTE: &str = "InputRequirementsBackTicks";
-const ALIASES_ELEMENT: &str = "Aliases";
-const ALIAS_ELEMENT: &str = "Alias";
-const ALIAS_NAME_ATTRIBUTE: &str = "Name";
-const TRANSITION_RULES_ELEMENT: &str = "TransitionRules";
-const RULE_ELEMENT: &str = "Rule";
-const RULE_FROM_ATTRIBUTE: &str = "From";
-const RULE_TO_ATTRIBUTE: &str = "To";
-const RULE_TRANSITION_ATTRIBUTE: &str = "Transition";
-const RULE_SCOPE_ATTRIBUTE: &str = "ScopeBehavior";
-const RULE_CONDITION_ELEMENT: &str = "Condition";
-const RULE_BUFFER_ELEMENT: &str = "BufferCondition";
-const RULE_NEVER: &str = "Never";
-const RULE_SOMETIMES: &str = "Sometimes";
-const SCOPE_PASSIVE: &str = "Passive";
-const SCOPE_AGGRESSIVE: &str = "Aggressive";
-/// The separator of the aliases of a rule's `From` and `To` (`Idle,SprintPoseTrans`).
-const RULE_ALIAS_SEPARATOR: char = ',';
-/// The `From` or `To` of a rule that names every alias.
-pub const ANY_ALIAS: &str = "*";
 const ACTION_LIST_ELEMENT: &str = "ActionList";
 const PATH_ATTRIBUTE: &str = "Path";
 const FRAGMENT_LIST: &str = "FragmentList";
@@ -1018,53 +998,6 @@ pub struct GridAction {
     pub input_back_ticks: Option<u32>,
 }
 
-/// Whether a grid rule lets its transition happen (the grid cell value,
-/// `CharacterActionGridCellValue`). Observed (rule loader `FUN_142a4a030`, build 25810808): the
-/// value is `Always` when the rule names no `Transition`, and a rule of value `Always` with a
-/// `<Condition>` or a `<BufferCondition>` takes the value `Sometimes`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RuleTransition {
-    /// `Transition="Never"`.
-    Never,
-    /// `Transition="Always"`, or no `Transition`, with no condition: the transition happens.
-    Always,
-    /// `Transition="Sometimes"`, or `Always` (said or not) with a `<Condition>` or a
-    /// `<BufferCondition>`: while the rule's `<Condition>` holds.
-    #[default]
-    OnCondition,
-}
-
-/// `ScopeBehavior` of a grid rule: how the new action takes the scopes of the running one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ScopeBehavior {
-    /// `Passive`.
-    Passive,
-    /// `Moderate`, and a rule that names none.
-    #[default]
-    Moderate,
-    /// `Aggressive`.
-    Aggressive,
-}
-
-/// One `<Rule>` of a grid's `<TransitionRules>`: whether an action of an alias in `to` may start
-/// while one of an alias in `from` runs. Later rules of the file overrule earlier ones for the
-/// alias pairs they name (the file starts with `From="*" To="*" Transition="Never"`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GridRule {
-    /// `From`, split at `,` ([`ANY_ALIAS`]: every alias).
-    pub from: Vec<String>,
-    /// `To`, split at `,`.
-    pub to: Vec<String>,
-    /// `Transition`.
-    pub transition: RuleTransition,
-    /// `ScopeBehavior`.
-    pub scope: ScopeBehavior,
-    /// `<Condition>`: all its parts.
-    pub condition: Option<Condition>,
-    /// `<BufferCondition>`: while it holds, the wish to start is kept until the condition holds.
-    pub buffer: Option<Condition>,
-}
-
 /// One `<ActionList>` of a grid's `<ActionLists>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GridList {
@@ -1159,86 +1092,6 @@ impl CageGrid {
                         })
                         .collect(),
                 })
-            })
-            .collect())
-    }
-
-    /// The alias names of `*.grid`, in file order (`<Aliases>`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn aliases(text: &str) -> Result<Vec<String>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == ALIASES_ELEMENT)
-            .flat_map(|aliases| &aliases.children)
-            .filter(|alias| alias.name == ALIAS_ELEMENT)
-            .filter_map(|alias| alias.attribute(ALIAS_NAME_ATTRIBUTE).map(str::to_owned))
-            .collect())
-    }
-
-    /// The pak paths ([`pak_path`]) of the virtual input lists of `*.grid`, in file order
-    /// (`<VirtualInputLists>`): each named condition of these lists is the virtual input of its
-    /// name, which `<IfInput>` tests read (`playerinput_combat.actionlist` names
-    /// `attack_primary_virtual`, `ForwardNav`, `attack_success`, ...).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn virtual_input_lists(text: &str) -> Result<Vec<String>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == VIRTUAL_INPUT_LISTS_ELEMENT)
-            .flat_map(|lists| &lists.children)
-            .filter(|list| list.name == ACTION_LIST_ELEMENT)
-            .filter_map(|list| list.attribute(PATH_ATTRIBUTE).map(pak_path))
-            .collect())
-    }
-
-    /// The transition rules of `*.grid`, in file order (`<TransitionRules>`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MannequinError`] when the XML is not well formed.
-    pub fn rules(text: &str) -> Result<Vec<GridRule>, MannequinError> {
-        let root = parse_tree(text)?;
-        Ok(root
-            .children
-            .iter()
-            .filter(|child| child.name == TRANSITION_RULES_ELEMENT)
-            .flat_map(|rules| &rules.children)
-            .filter(|rule| rule.name == RULE_ELEMENT)
-            .map(|rule| {
-                let condition = condition_of(rule, RULE_CONDITION_ELEMENT);
-                let buffer = condition_of(rule, RULE_BUFFER_ELEMENT);
-                GridRule {
-                    from: rule
-                        .attribute(RULE_FROM_ATTRIBUTE)
-                        .map(|names| split_names(names, RULE_ALIAS_SEPARATOR))
-                        .unwrap_or_default(),
-                    to: rule
-                        .attribute(RULE_TO_ATTRIBUTE)
-                        .map(|names| split_names(names, RULE_ALIAS_SEPARATOR))
-                        .unwrap_or_default(),
-                    transition: match rule.attribute(RULE_TRANSITION_ATTRIBUTE) {
-                        Some(RULE_NEVER) => RuleTransition::Never,
-                        Some(RULE_SOMETIMES) => RuleTransition::OnCondition,
-                        _ if condition.is_some() || buffer.is_some() => RuleTransition::OnCondition,
-                        _ => RuleTransition::Always,
-                    },
-                    scope: match rule.attribute(RULE_SCOPE_ATTRIBUTE) {
-                        Some(SCOPE_PASSIVE) => ScopeBehavior::Passive,
-                        Some(SCOPE_AGGRESSIVE) => ScopeBehavior::Aggressive,
-                        _ => ScopeBehavior::Moderate,
-                    },
-                    condition,
-                    buffer,
-                }
             })
             .collect())
     }
@@ -5071,28 +4924,6 @@ mod tests {
         );
     }
 
-    /// The grid's virtual input lists come in file order as pak paths; its reaction tables are
-    /// no virtual input lists.
-    #[test]
-    fn a_player_grid_gives_its_virtual_input_lists_as_pak_paths() {
-        let grid = r#"<Grid>
-<VirtualInputLists>
-  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerInput_Combat.actionlist"/>
-  <ActionList Path="SharedAssets\SpringboardEntitites\PlayerData\CAGE\PlayerInput_Mount.actionlist"/>
-</VirtualInputLists>
-<ReactionTables>
-  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerReactionTableHarness.actionlist"/>
-</ReactionTables>
-</Grid>"#;
-        assert_eq!(
-            CageGrid::virtual_input_lists(grid).expect("grid"),
-            [
-                "sharedassets/springboardentitites/playerdata/cage/playerinput_combat.actionlist",
-                "sharedassets/springboardentitites/playerdata/cage/playerinput_mount.actionlist",
-            ]
-        );
-    }
-
     /// A condition may hold unless its parts that read no input rule it out: the attack key's
     /// virtual input with `Aim` on cannot hold for any key; an `Or` with an input part can; an
     /// input the world rules out counts as off.
@@ -5159,58 +4990,14 @@ mod tests {
     }
 
     #[test]
-    fn a_player_grid_gives_its_aliases_rules_and_alias_map_flags() {
-        // `player.grid`: the first rules, the dodge rule of an attack, the aim's rule to an
-        // attack (no `Transition`, no condition: `Always`, the rule loader's default), and three
-        // alias map rows.
+    fn a_player_grid_gives_its_alias_map_flags() {
+        // `player.grid`: three alias map rows.
         let grid = r#"<Grid>
-<Aliases><Alias Name="Idle"/><Alias Name="Attack"/><Alias Name="Dodge"/><Alias Name="Aim"/></Aliases>
-<TransitionRules>
-  <Rule From="*" To="*" Transition="Never"/>
-  <Rule From="Idle" To="*" Transition="Always" ScopeBehavior="Moderate"/>
-  <Rule From="Attack" To="Dodge, Idle" ScopeBehavior="Aggressive">
-    <Condition><Or><IfMannequinMarker MarkerName="CanDodgeCancel"/></Or></Condition>
-    <BufferCondition><Or><IfMannequinMarker MarkerName="CanDodgeBuffer"/></Or></BufferCondition>
-  </Rule>
-  <Rule From="Aim" To="Attack,Shoot" ScopeBehavior="Aggressive"/>
-</TransitionRules>
 <ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
   <Action ActionName="Use_1" InputRequirements="Use_Quickslot_1" InputRequirementsBackTicks="15" Alias="Use" IsIgnoredByGrid="false"/>
   <Action ActionName="Build_Up" InputRequirements="Placing_Building+shift_mod" IsIgnoredByGrid="true"/>
   <Action ActionName="Plain" Alias="Idle" IsIgnoredByGrid="false"/>
 </AliasMap></ActionList></ActionLists></Grid>"#;
-        assert_eq!(
-            CageGrid::aliases(grid).expect("aliases"),
-            ["Idle", "Attack", "Dodge", "Aim"]
-        );
-        let rules = CageGrid::rules(grid).expect("rules");
-        assert_eq!(
-            rules
-                .iter()
-                .map(|rule| (rule.transition, rule.scope))
-                .collect::<Vec<_>>(),
-            [
-                (RuleTransition::Never, ScopeBehavior::Moderate),
-                (RuleTransition::Always, ScopeBehavior::Moderate),
-                (RuleTransition::OnCondition, ScopeBehavior::Aggressive),
-                (RuleTransition::Always, ScopeBehavior::Aggressive),
-            ]
-        );
-        assert_eq!(
-            (&rules[0].from, &rules[0].to),
-            (&vec![ANY_ALIAS.to_owned()], &vec![ANY_ALIAS.to_owned()])
-        );
-        let dodge = &rules[2];
-        assert_eq!(dodge.to, ["Dodge", "Idle"]);
-        let state = |markers: &'static [&'static str]| CageState {
-            markers,
-            ..CageState::default()
-        };
-        let condition = dodge.condition.as_ref().expect("the condition");
-        assert!(condition.holds_in(&state(&["CanDodgeCancel"])));
-        assert!(!condition.holds_in(&state(&["CanDodgeBuffer"])));
-        let buffer = dodge.buffer.as_ref().expect("the buffer condition");
-        assert!(buffer.holds_in(&state(&["CanDodgeBuffer"])));
         let actions = &CageGrid::lists(grid).expect("lists")[0].aliased;
         assert_eq!(
             (

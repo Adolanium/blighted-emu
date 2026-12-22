@@ -1,53 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The obstacles a player's body may climb ahead of it: the character controller's traversal
-//! detection (step-up, vault, mantle) and the `IfTraversal` test of the player action lists
-//! that reads it. One home for the sim's runner, its body and the replay tool.
+//! detection (step-up, vault, mantle), which the player's script and its body read.
 //!
 //! The detection limits are the client's `slices/player.dynamicslice` `m_traversalRaycastParams`
 //! (Observed). The client casts spheres from the body; the server stands in for the casts with
 //! the floors and walls of its [`Ground`] (Inferred): a face is a wall at half the obstacle's
 //! rise, a top is the floor there. Client: `FUN_1441601e0` detects the step-up, `FUN_144160ad0`
-//! the vault; `FUN_142c55630` reads the test's attributes and `FUN_142c53d10` gives their
-//! defaults; the test's own evaluation function is Unknown.
+//! the vault.
 
 use crate::character::{PLAYER_RADIUS_M, WALL_HEIGHT_M};
 use crate::movement::{Ground, Position};
-use nw_formats::mannequin::EngineTest;
 use nw_formats::mannequin_motion::Traversal;
 use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
-
-/// The test name.
-pub(crate) const TRAVERSAL_TEST: &str = "IfTraversal";
-const TRAVERSAL_TYPE_ATTRIBUTE: &str = "TraversalType";
-const CHECK_RANGE_ATTRIBUTE: &str = "CheckRange";
-const MAX_XY_RANGE_ATTRIBUTE: &str = "MaxXYRange";
-const CHECK_HEIGHT_ATTRIBUTE: &str = "CheckHeight";
-const MIN_HEIGHT_ATTRIBUTE: &str = "MinHeight";
-const MAX_HEIGHT_ATTRIBUTE: &str = "MaxHeight";
-const CHECK_LENGTH_ATTRIBUTE: &str = "CheckLength";
-const MIN_LENGTH_ATTRIBUTE: &str = "MinLength";
-const MAX_LENGTH_ATTRIBUTE: &str = "MaxLength";
-const TRUE_TEXT: &str = "true";
-const FALSE_TEXT: &str = "false";
-
-/// The test's defaults (Observed: `FUN_142c53d10` builds the condition from the .rdata block at
-/// `0x14812d940`, 0.75, 0.25, 1.5, 0.75, then 1.5 and the flag bytes `00 01 01 03`: no length
-/// check, a height check, a range check, the type `invalid`).
-const DEFAULT_MAX_XY_RANGE_M: f32 = 0.75;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_MIN_HEIGHT_M: f32 = 0.25;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_MAX_HEIGHT_M: f32 = 1.5;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_MIN_LENGTH_M: f32 = 0.75;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_MAX_LENGTH_M: f32 = 1.5;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_CHECK_RANGE: bool = true;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_CHECK_HEIGHT: bool = true;
-/// See [`DEFAULT_MAX_XY_RANGE_M`].
-const DEFAULT_CHECK_LENGTH: bool = false;
 
 /// The radius of the spheres the detection casts, m (`m_sphereRadius` 0.14).
 pub(crate) const TRAVERSAL_SPHERE_RADIUS_M: f32 = 0.14;
@@ -135,7 +99,7 @@ pub struct Ledge {
 }
 
 impl Ledge {
-    /// How far the detection's sphere travels to the face, m: the test's `MaxXYRange` reads it.
+    /// How far the detection's sphere travels to the face, m.
     /// Inferred: the sphere starts at the middle of the body and stops a radius short of the face.
     #[must_use]
     pub fn reach_m(self) -> f32 {
@@ -218,43 +182,6 @@ impl TraversalFacts {
             Traversal::Mantle => self.mantle,
             Traversal::Invalid => None,
         }
-    }
-
-    /// Its answer to `IfTraversal` `test`: an obstacle of the test's `TraversalType` within its
-    /// `MaxXYRange` (with `CheckRange`), its rise within `MinHeight` to `MaxHeight` (with
-    /// `CheckHeight`) and its length within `MinLength` to `MaxLength` (with `CheckLength`; an
-    /// obstacle with no length fails it). A missing attribute takes the client's default.
-    pub(crate) fn holds(self, test: &EngineTest) -> bool {
-        let traversal = test
-            .attribute(TRAVERSAL_TYPE_ATTRIBUTE)
-            .and_then(Traversal::of)
-            .unwrap_or_default();
-        let Some(ledge) = self.of(traversal) else {
-            return false;
-        };
-        let flag = |name: &str, default: bool| match test.attribute(name) {
-            Some(value) if value.eq_ignore_ascii_case(TRUE_TEXT) => true,
-            Some(value) if value.eq_ignore_ascii_case(FALSE_TEXT) => false,
-            _ => default,
-        };
-        let number = |name: &str, default: f32| {
-            test.attribute(name)
-                .and_then(|value| value.trim().parse::<f32>().ok())
-                .unwrap_or(default)
-        };
-        let in_range = !flag(CHECK_RANGE_ATTRIBUTE, DEFAULT_CHECK_RANGE)
-            || ledge.reach_m() <= number(MAX_XY_RANGE_ATTRIBUTE, DEFAULT_MAX_XY_RANGE_M);
-        let in_height = !flag(CHECK_HEIGHT_ATTRIBUTE, DEFAULT_CHECK_HEIGHT)
-            || (number(MIN_HEIGHT_ATTRIBUTE, DEFAULT_MIN_HEIGHT_M)
-                ..=number(MAX_HEIGHT_ATTRIBUTE, DEFAULT_MAX_HEIGHT_M))
-                .contains(&ledge.rise_m);
-        let in_length = !flag(CHECK_LENGTH_ATTRIBUTE, DEFAULT_CHECK_LENGTH)
-            || ledge.length_m.is_some_and(|length_m| {
-                (number(MIN_LENGTH_ATTRIBUTE, DEFAULT_MIN_LENGTH_M)
-                    ..=number(MAX_LENGTH_ATTRIBUTE, DEFAULT_MAX_LENGTH_M))
-                    .contains(&length_m)
-            });
-        in_range && in_height && in_length
     }
 }
 
@@ -477,16 +404,6 @@ mod tests {
         Position { x, y: 0.0, z: 0.0 }
     }
 
-    fn test(attributes: &[(&str, &str)]) -> EngineTest {
-        EngineTest {
-            name: TRAVERSAL_TEST.to_owned(),
-            attributes: attributes
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                .collect(),
-        }
-    }
-
     const CLOSE: f32 = 0.05;
 
     #[test]
@@ -610,42 +527,6 @@ mod tests {
             TraversalFacts::default(),
             "over the mantle's highest top"
         );
-    }
-
-    #[test]
-    fn the_test_reads_type_range_height_and_length_with_the_client_s_defaults() {
-        let fence = BlockAhead {
-            height: 0.9,
-            length: Some(0.3),
-        };
-        let facts = TraversalFacts::ahead(&fence, feet_at(0.5), EAST);
-        // Defaults: range 0.75, height 0.25 to 1.5, no length check.
-        assert!(facts.holds(&test(&[("TraversalType", "vault")])));
-        assert!(!facts.holds(&test(&[("TraversalType", "stepup")])));
-        assert!(!facts.holds(&test(&[("TraversalType", "mantle")])));
-        assert!(
-            !facts.holds(&test(&[])),
-            "the type `invalid` holds for nothing"
-        );
-        assert!(!facts.holds(&test(&[("TraversalType", "vault"), ("MinHeight", "1.05")])));
-        assert!(facts.holds(&test(&[
-            ("TraversalType", "vault"),
-            ("CheckHeight", "false"),
-            ("MinHeight", "1.05"),
-        ])));
-        assert!(facts.holds(&test(&[
-            ("TraversalType", "vault"),
-            ("CheckLength", "true"),
-            ("MinLength", "0.1"),
-            ("MaxLength", "0.50"),
-        ])));
-        assert!(!facts.holds(&test(&[
-            ("TraversalType", "vault"),
-            ("CheckLength", "true"),
-            ("MinLength", "0.50"),
-            ("MaxLength", "3.00"),
-        ])));
-        assert!(!facts.holds(&test(&[("TraversalType", "vault"), ("MaxXYRange", "0.1")])));
     }
 
     #[test]

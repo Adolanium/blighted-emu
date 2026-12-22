@@ -45,7 +45,7 @@ use nw_messages::{
     HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
     SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
-use nw_sim_core::cage_runner::{clock_ms, frame_us, record_target_lock};
+use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, TrackedBody, armor_rating,
     armor_share, mob_hit, player_hit, weapon_damage_scale,
@@ -276,10 +276,9 @@ pub enum KeyFire {
     /// sword in hand while the client held the blunderbuss).
     SpreadShot,
     /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
-    /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
-    /// the key starts no attack of its own. A staff's cast is its spell's, which the runner casts.
-    /// A magic weapon also lands the melee swings its runner plays
-    /// ([`super::abilities::AbilityRun::take_swings`]): the void blade's light and heavy attacks.
+    /// fires the shots its script fires ([`super::script_events`]): the key starts no attack of
+    /// its own. A staff's cast is its spell's, which the runner casts.
+    /// A magic weapon also lands the melee swings its script plays: the void blade's light and heavy attacks.
     SeenShots,
 }
 
@@ -427,6 +426,20 @@ pub(super) const fn amount_of(amount: u32) -> f32 {
 /// 1.5 m, inside every creature's reach).
 const LUNGE_GAP_M: f32 = 0.4;
 
+/// The record flags of the compiled target lock (Observed: the character method `FUN_1448969f0`
+/// tests `(flags & 0x800000100) == 0x800000100`): the camera lock (bit 8, `IfCameraLockActive`,
+/// `FUN_142bf58d0`) and the lock target flag (bit 35).
+const TARGET_LOCK_FLAGS: u64 = 0x8_0000_0100;
+/// The record flag the target lock needs off (Observed: `FUN_1448969f0` gives false while
+/// `flags & 0x400000000` is set).
+const LOCK_COMPONENT_FLAG: u64 = 0x4_0000_0000;
+
+/// Whether the input record flags `record_flags` hold the compiled target lock
+/// ([`TARGET_LOCK_FLAGS`], [`LOCK_COMPONENT_FLAG`]).
+const fn record_target_lock(record_flags: u64) -> bool {
+    record_flags & TARGET_LOCK_FLAGS == TARGET_LOCK_FLAGS && record_flags & LOCK_COMPONENT_FLAG == 0
+}
+
 /// The fewest input records between two spread shots of the shot attack `attack` for a client
 /// whose frames are `frame_s` long: its next attack's start
 /// ([`BasicAttack::next_attack_from_ms`]: the blunderbuss hip fire's `CanTransition` marker at
@@ -445,7 +458,7 @@ const LUNGE_GAP_M: f32 = 0.4;
 /// takes it; a client whose frames run ahead of the server's clock counts for the anti-cheat
 /// score ([`super::InputTime`], [`super::anti_cheat::Suspect::ClockAhead`]).
 fn shot_records(attack: &BasicAttack, frame_s: f32) -> u64 {
-    attack.next_attack_from_ms() / clock_ms(frame_us(frame_s)).max(u64::from(INPUT_RECORD_MS))
+    attack.next_attack_from_ms() / nearest_ms(f64::from(frame_s)).max(u64::from(INPUT_RECORD_MS))
 }
 
 /// The pellets of a shot with the Nine effect (`Blunderbuss_Nine`): its radb shots have 2
@@ -3828,8 +3841,8 @@ mod tests {
     use crate::world::gear::{self, Gear, HandMove};
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, camera_record, connection,
-        hold_block, join, messages_to, replace_combat, replace_combat_data, settings, slot,
-        standing, states_of, table, test_spawn, tick, world_with_spawns, world_with_spawns_in,
+        hold_block, join, messages_to, settings, slot, standing, states_of, table, test_spawn,
+        tick, world_with_spawns, world_with_spawns_in,
     };
     use crate::world::{MAX_INPUT_FRAME_S, MoveError, TickOutput, WorldSettings};
     use nw_bus::{Ghost, MobGhost, Point};
@@ -4067,7 +4080,7 @@ mod tests {
             let mut source = crate::combat::test_support::test_source();
             source.base_types[0].1.taken_by_type = vec![(HIT_TAG, added)];
             let mut world = fight();
-            replace_combat_data(&mut world, Arc::new(test_data_of(source)));
+            world.combat.data = Arc::new(test_data_of(source));
             tick(&mut world, NOW);
             world.take_messages();
             world
@@ -4274,14 +4287,11 @@ mod tests {
             }
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world.mobs.set_guard(mob(), knight);
         tick(&mut world, NOW);
@@ -4431,14 +4441,11 @@ mod tests {
             }
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world.mobs.set_guard(mob(), PISTOLEER_GUARD);
         tick(&mut world, NOW);
@@ -4657,14 +4664,11 @@ mod tests {
         source.attacks.push(blast_row);
         let data = test_data_of(source);
         let mut world = fight_at(x);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(data),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
@@ -4697,14 +4701,11 @@ mod tests {
             .push((gear::tests::STAFF.to_owned(), blade));
         let data = test_data_of(source);
         let mut world = fight_at(x);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(data),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(data),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         let mut gear = gear::tests::starter_gear().expect("gear");
@@ -4964,22 +4965,23 @@ mod tests {
     /// the last of which missed ([`shot`]).
     const ONE_HIT_PELLETS: usize = 2;
 
-    /// The hits of the fragment rows of action `action` in the installed player script tables
-    /// of `world`, in table order.
+    /// The hits of the fragments of action `action` in the installed ability table of `world`,
+    /// in table order.
     fn fragment_hits<'a>(
         world: &'a SimWorld,
         action: &'a str,
     ) -> impl Iterator<Item = &'a BasicAttack> {
         world
-            .cage_runner
-            .cage()
-            .lists
+            .combat
+            .data
+            .player_abilities()
+            .hits
             .iter()
-            .flat_map(|list| &list.list.fragments)
-            .filter_map(move |row| row.hit.as_ref().filter(|hit| hit.action == action))
+            .map(|hit| &hit.attack)
+            .filter(move |attack| attack.action == action)
     }
 
-    /// The hit of the first fragment row of action `action` ([`fragment_hits`]).
+    /// The hit of the first fragment of action `action` ([`fragment_hits`]).
     fn fragment_hit(world: &SimWorld, action: &str) -> BasicAttack {
         fragment_hits(world, action)
             .next()
@@ -5017,6 +5019,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_target_lock_needs_both_its_flags_and_no_lock_component() {
+        const CAMERA_LOCK: u64 = 1 << 8;
+        assert!(record_target_lock(TARGET_LOCK_FLAGS));
+        assert!(!record_target_lock(CAMERA_LOCK));
+        assert!(!record_target_lock(TARGET_LOCK_FLAGS & !CAMERA_LOCK));
+        assert!(!record_target_lock(TARGET_LOCK_FLAGS | LOCK_COMPONENT_FLAG));
+    }
+
     /// [`shooter_at`] `x` whose blunderbuss stance's hip fire `edit` changed.
     fn shooter_with_hip_fire(x: f32, edit: impl FnOnce(&mut BasicAttack)) -> SimWorld {
         let mut world = shooter_at(x);
@@ -5031,7 +5042,7 @@ mod tests {
         let data = (*world.combat.data).clone().with_player_attacks(
             nw_content::player_attacks::PlayerAttacks::of_stances(stances),
         );
-        replace_combat_data(&mut world, Arc::new(data));
+        world.combat.data = Arc::new(data);
         world
     }
 
@@ -6036,14 +6047,11 @@ mod tests {
             }),
             ..sword
         };
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         assert_eq!(
             blocked(&mut world, true),
@@ -6125,12 +6133,9 @@ mod tests {
     /// [`reacting_fight`] with player 1 at `x`.
     fn reacting_fight_at(x: f32) -> SimWorld {
         let mut world = awake_fight_at(x);
-        replace_combat_data(
-            &mut world,
-            Arc::new(crate::world::hit_reaction::test_support::with_reactions(
-                test_data_of(crate::combat::test_support::test_source()),
-            )),
-        );
+        world.combat.data = Arc::new(crate::world::hit_reaction::test_support::with_reactions(
+            test_data_of(crate::combat::test_support::test_source()),
+        ));
         world
     }
 
@@ -6278,14 +6283,11 @@ mod tests {
         };
         source.armors.push((CHEST_STATS.to_owned(), chest));
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let entity = world.by_connection[&connection(1)];
         world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
@@ -6335,14 +6337,11 @@ mod tests {
             },
         ));
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
         let mut gear = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
@@ -6596,12 +6595,9 @@ mod tests {
         let mut source = crate::combat::test_support::test_source();
         let level = source.levels[0].1;
         source.levels.push((SUPPLY_LEVEL, level));
-        replace_combat_data(
-            &mut world,
-            Arc::new(crate::combat::test_support::with_runner_tables(
-                CombatData::build(source, &CombatRows::default()).expect("rows"),
-            )),
-        );
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
         world.encounter_objects = EncounterObjects::build(&supply_table());
         let at = [MOB_X + 1.0, 10.0, 50.0];
         let supply = world
@@ -6881,14 +6877,11 @@ mod tests {
             });
         }
         let mut world = fight();
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world
     }
@@ -6910,14 +6903,11 @@ mod tests {
             row.impact = crate::combat::test_support::pulling(metres);
             source.attacks.push(row);
             let mut world = fight_at(MOB_X + PLAYER_GAP_M);
-            replace_combat(
-                &mut world,
-                committed().combat_settings(
-                    Arc::new(test_data_of(source)),
-                    Arc::from([]),
-                    crate::combat::tests::test_mob_ai(),
-                    crate::combat::test_support::test_scripts(),
-                ),
+            world.combat = committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             );
             world
         };
@@ -7515,14 +7505,11 @@ mod tests {
             row.backstab = true;
             source.attacks.push(row);
             let mut world = fight();
-            replace_combat(
-                &mut world,
-                committed().combat_settings(
-                    Arc::new(test_data_of(source)),
-                    Arc::from([]),
-                    crate::combat::tests::test_mob_ai(),
-                    crate::combat::test_support::test_scripts(),
-                ),
+            world.combat = committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             );
             join(&mut world, PLAYER_2, MOB_X + 5.0);
             flag(&mut world, 1);
@@ -8247,7 +8234,7 @@ mod tests {
                 row.coefficient = ROW_FACTOR;
             }
         }
-        replace_combat_data(&mut world, Arc::new(test_data_of(source)));
+        world.combat.data = Arc::new(test_data_of(source));
         let player = Ghost {
             entity: 9,
             position: Point {
@@ -8541,14 +8528,11 @@ mod tests {
         });
         source.heals.push((HEAL_EFFECT.to_owned(), 1.0, 0.0));
         let mut world = fight_at(MOB_X);
-        replace_combat(
-            &mut world,
-            committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         if disabled {
             Arc::make_mut(&mut world.content)

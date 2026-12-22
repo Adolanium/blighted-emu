@@ -41,7 +41,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::rigid::{Quat, Rigid, quat_from_euler_deg, rotate};
 use nw_formats::skeleton::Skeleton;
 /// Seconds as whole milliseconds: the runner's one rule for the times of the lists.
-pub use nw_sim_core::cage_runner::list_ms as ms;
+pub use nw_sim_core::tick::nearest_ms as ms;
 
 /// The player's skeleton.
 pub const PLAYER_SKELETON: &str = "objects/characters/player/male/player_male.chr";
@@ -1183,5 +1183,34 @@ mod tests {
             [PROP_CLIP_FOLDER],
             "a list the paks do not hold names no folder"
         );
+    }
+
+    /// The axe's walk stop, cut (`player_axe.adb`, build 25810808): its body clip plays once on
+    /// the first layer and its pose loops on the second, and retail ends it as a stop with no
+    /// loop ([`ends_in_loop`]); a loop on the first layer still loops whatever the later
+    /// layers play.
+    #[test]
+    fn only_a_loop_on_the_first_animation_layer_makes_a_fragment_loop() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Nav_Stop><Fragment BlendOutDuration="0.2" Tags="1H_Melee+Axe+Stand+Run">
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="cmbt_walk_stop_1h_f"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="raxe_pose_add" flags="Loop"/></AnimLayer>
+ </Fragment></Nav_Stop>
+ <Speed_Loop><Fragment Tags="MagicStaff+Fire">
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_loop" flags="Loop"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_end"/></AnimLayer>
+ </Fragment></Speed_Loop>
+</FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let stop = adb
+            .best("Nav_Stop", &["1H_Melee", "Axe", "Stand", "Run"])
+            .expect("stop");
+        assert!(!ends_in_loop(stop), "a looping pose on a later layer");
+        let looped = adb
+            .best("Speed_Loop", &["MagicStaff", "Fire"])
+            .expect("loop");
+        assert!(ends_in_loop(looped), "a loop on the first layer");
     }
 }

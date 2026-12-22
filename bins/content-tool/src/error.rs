@@ -194,9 +194,6 @@ pub enum ToolError {
     /// The player script table file cannot be read.
     #[error(transparent)]
     PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),
-    /// The player grid table cannot be written.
-    #[error(transparent)]
-    PlayerCage(#[from] nw_content::player_cage::PlayerCageError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
     FtueEntities(#[from] FtueEntitiesError),

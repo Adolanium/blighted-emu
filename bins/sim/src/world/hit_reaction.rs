@@ -35,12 +35,12 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_content::player_attacks::{hit_stun_ms, stance_key};
+use nw_content::player_attacks::stance_key;
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::{CageWorld, EngineTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::player_components::{HitReactionState, hit_reaction_member};
-use nw_sim_core::cage_body::{BodyFacts, Damage, GritLevel};
+use nw_sim_core::hit_tests::{Damage, GritLevel, STUNNED_TEST};
 use nw_sim_core::slayer_script::components::PlayerHit;
 use nw_sim_core::{EquipLoad, yaw_gap, yaw_toward};
 
@@ -211,13 +211,14 @@ struct HitFacts {
 /// RequireDamageWasBlocked`; `damaged_front`: `IfDamagedByAngle`; `GRIT_Broken`: `IfGritValue`;
 /// `Stagger_Resisted`: grit, `IsStunned` and the `Uninterruptible` and `Frozen` categories;
 /// `allow_additive`: no `AttackAction`, `AimDownSights`, `HipAim` or `Reaction` tag), and each
-/// test has the answer the player's script runner gives it: the same rules over the same facts.
+/// test has the answer the client's own test gives over the same facts.
 struct HitAnswers<'a> {
-    /// The hit, as the runner took it ([`super::slayer::SlayerTrack::cage_hit`]).
+    /// The hit.
     damage: &'a Damage,
-    /// The body facts the rows test: the status effects' control (`IsStunned`) and the grit
-    /// after the hit (`IfGritValue`); the rest at rest.
-    body: BodyFacts,
+    /// A status effect stuns the player (`IsStunned`).
+    stunned: bool,
+    /// The grit after the hit (`IfGritValue`).
+    grit: GritLevel,
     /// The tags of the player's script.
     tags: ScriptTags,
     /// The player's status effects, their rules and the player's number (`IfHasStatusEffect`).
@@ -249,8 +250,8 @@ impl CageWorld for HitAnswers<'_> {
     fn other(&self, test: &EngineTest) -> bool {
         self.damage
             .answer(test)
-            .or_else(|| self.body.answer(test))
-            .unwrap_or(false)
+            .or_else(|| self.grit.answer(test))
+            .unwrap_or(self.stunned && test.name == STUNNED_TEST)
     }
 }
 
@@ -306,9 +307,8 @@ fn way_of_hit(from: Position, to: Position) -> [f32; 3] {
 impl SimWorld {
     /// Plays the hit reaction of the hit `blow` of `attacker` (a mob, or a player's PvP hit)
     /// that landed on player `entity` at `now_ms`, which `guard` met
-    /// ([`super::attack::SimWorld::defend`]). The player's script runner takes the hit
-    /// ([`super::slayer::SlayerTrack::cage_hit`]): its `Reaction` and `UpperBodyReaction` actions
-    /// play it on the wire. A full-body reaction here: the held keys and the motion, the dropped
+    /// ([`super::attack::SimWorld::defend`]). The player's script takes the hit
+    /// ([`super::script_step::PlayerScript`]) and plays its reaction on the wire. A full-body reaction here: the held keys and the motion, the dropped
     /// combo step and the cancelled quick slot use, the sprint delay, the reaction count
     /// ([`ReactionCount`]) and, for a player who blocked, no stamina regen until its end. An
     /// upper-body reaction: the sprint delay; it holds nothing. A hit with no reaction entry in
@@ -374,7 +374,6 @@ impl SimWorld {
             no_reaction: grit_left.is_some_and(|left| left > 0.0),
             hit_volume: None,
             angle_deg,
-            stun_ms: hit_stun_ms(blow.hit_stun),
         };
         let hit = HitFacts {
             blocked: guard.is_some(),
@@ -455,14 +454,11 @@ impl SimWorld {
             };
             let answers = HitAnswers {
                 damage: &damage,
-                body: BodyFacts {
-                    control: player.status_effects.control(rules),
-                    grit: GritLevel {
-                        active: grit_on,
-                        value: f64::from(grit_value),
-                        max: f64::from(GRIT_MAX),
-                    },
-                    ..BodyFacts::default()
+                stunned: player.status_effects.control(rules).stunned,
+                grit: GritLevel {
+                    active: grit_on,
+                    value: f64::from(grit_value),
+                    max: f64::from(GRIT_MAX),
                 },
                 tags,
                 effects: (&player.status_effects, rules, number),

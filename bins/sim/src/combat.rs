@@ -201,11 +201,9 @@ pub mod test_support {
         AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, Impact, ImpactRow,
         LevelRow, MobType, WeaponRow,
     };
-    use nw_content::fragment_states::FragmentStates;
     use nw_content::gameplay_config::KeyStack;
-    use nw_content::player_abilities::{FragmentShield, PlayerAbilities};
+    use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
-    use nw_content::player_cage::PlayerCage;
     use nw_content::player_slayer::PlayerSlayer;
 
     use crate::player_content::TUTORIAL_SWORD;
@@ -248,10 +246,8 @@ pub mod test_support {
             .expect("player sequence table")
     }
 
-    /// The installed tables of the player script runner, read once for all tests.
+    /// The installed tables of the player's script, read once for all tests.
     struct RunnerTables {
-        cage: Arc<PlayerCage>,
-        states: Arc<FragmentStates>,
         abilities: PlayerAbilities,
         slayer: Arc<PlayerSlayer>,
     }
@@ -265,15 +261,13 @@ pub mod test_support {
             .to_owned()
     }
 
-    /// The runner tables of the repo layout (`player-cage`, `fragment-states`,
-    /// `player-abilities`, `player-slayer`), as the sim reads them at its start.
+    /// The runner tables of the repo layout (`player-abilities`, `player-slayer`), as the sim
+    /// reads them at its start.
     fn runner_tables() -> &'static RunnerTables {
         static TABLES: OnceLock<RunnerTables> = OnceLock::new();
         TABLES.get_or_init(|| {
             let layout = nw_content::layout::repo_layout();
             RunnerTables {
-                cage: Arc::new(PlayerCage::load(&layout).expect("player grid")),
-                states: Arc::new(FragmentStates::load(&layout).expect("fragment states")),
                 abilities: PlayerAbilities::load(&layout).expect("player abilities"),
                 slayer: Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
             }
@@ -295,7 +289,7 @@ pub mod test_support {
     }
 
     /// `data` with the installed runner tables ([`runner_tables`]): its players play the game's
-    /// action lists, as in the sim. Its sequence table keeps its rows.
+    /// script, as in the sim. Its sequence table keeps its rows.
     pub fn with_runner_tables(data: CombatData) -> CombatData {
         let tables = runner_tables();
         let sequences = data
@@ -303,35 +297,7 @@ pub mod test_support {
             .clone()
             .with_slayer(Arc::clone(&tables.slayer));
         data.with_player_abilities(tables.abilities.clone())
-            .with_player_cage(Arc::clone(&tables.cage), Arc::clone(&tables.states))
             .with_player_sequences(sequences)
-    }
-
-    /// The fragments of the dodge rolls.
-    const ROLL_FRAGMENT_PREFIX: &str = "Dodge_Roll";
-    /// The end of a roll's `Invulnerability` clip, ms after the roll starts.
-    pub const ROLL_SHIELD_END_MS: u64 = 500;
-
-    /// `data` whose roll rows (`Dodge_Roll`, `_Fast` and `_Slow`) carry the roll's
-    /// `Invulnerability` clip of the client data, 0 to 0.5 s with the immune text (`player.adb`,
-    /// build 25810808; [`FragmentShield`]): an installed table built by a content tool that kept
-    /// no such clip has none.
-    pub fn with_roll_shields(data: CombatData) -> CombatData {
-        let mut cage = PlayerCage::clone(data.player_cage());
-        for row in cage
-            .lists
-            .iter_mut()
-            .flat_map(|list| list.list.fragments.iter_mut())
-            .filter(|row| row.name.starts_with(ROLL_FRAGMENT_PREFIX))
-        {
-            row.shields = vec![FragmentShield {
-                start_ms: 0,
-                end_ms: Some(ROLL_SHIELD_END_MS),
-                shows_immune: true,
-            }];
-        }
-        let states = Arc::clone(data.fragment_states());
-        data.with_player_cage(Arc::new(cage), states)
     }
 
     /// Rows with the default config ids: one plain mob type, one level, the sword, the player,

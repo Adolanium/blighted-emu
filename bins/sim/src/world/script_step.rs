@@ -34,17 +34,17 @@ use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
 use nw_content::combat::CombatData;
 
-use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, held_abilities};
+use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, abilities_on};
+use super::accuracy::{AccuracyFacts, accuracy_after};
 use super::attack::Vitals;
 use super::camps::CampBuild;
-use super::gathering::cage_gather;
+use super::gathering::script_gather;
 use super::gear::{Gear, HandMove, ItemReason};
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
     road_under, script_abilities, script_body, script_gear, script_state,
 };
-use super::slayer::{PULL_ANGLE_DEG, PULL_POWER_LEVEL};
 use super::{Player, SimWorld, duel, unix_ns};
 
 /// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
@@ -56,6 +56,7 @@ const WALKS_BIT: u32 = 0xa1;
 const GATHER_IMPACT_BIT: u32 = 0xa3;
 /// The script's tag bits the server reads (the names are the CRC-32 of the bits' hashes,
 /// Observed): the posture the body has and the one it is asked for, the moves back, the mount.
+const STAND_BIT: u32 = 0xe;
 const CROUCH_BIT: u32 = 0x10;
 const CROUCH_DESIRED_BIT: u32 = 0x11;
 const PRONE_BIT: u32 = 0x12;
@@ -64,9 +65,19 @@ const BACK_NAV_BITS: [u32; 3] = [0x17, 0x1c, 0x1d];
 const MOUNT_BIT: u32 = 0x57;
 const BLOCKING_BIT: u32 = 0x4c;
 const REACTION_BIT: u32 = 0x21;
-const REACTION_TAG: &str = "Reaction";
-/// The tags that the tests of a hit's reaction and of a spread shot name, with their bits.
-const TESTED_TAGS: [(&str, u32); 3] = [("AttackAction", 0), ("AimDownSights", 3), ("HipAim", 6)];
+const RELOAD_BIT: u32 = 0x70;
+/// The tags among the first [`WIRE_TAGS`] that the tests of a hit's reaction, of a spread shot
+/// and of the weapon accuracy name, with their bits.
+const TESTED_TAGS: [(&str, u32); 8] = [
+    ("AttackAction", 0),
+    ("AimDownSights", 3),
+    ("ChargedAim", 4),
+    ("Aim", 5),
+    ("HipAim", 6),
+    ("HeavyAim", 7),
+    ("SmokeAim", 8),
+    ("PenetratingAim", 9),
+];
 /// The marker that keeps a block down.
 const BLOCK_DISABLED_BIT: u32 = 0x35;
 /// The body fragments that dodge: each starts the count of the reactions again.
@@ -84,6 +95,16 @@ const DODGE_FRAGMENTS: [&str; 6] = [
 /// musket shot (449 loads) are two of them: `0x400` is `GenericTagA` (Power Shot), `0x1000` is
 /// `GenericTagC` (Powder Burn).
 const WIRE_TAGS: u32 = 13;
+/// The power level of the hit that a mob's pull is to the player's script. Inferred from the list
+/// data and a retail capture: retail started the grab pull (newchar 2026-09-12, the tutorial
+/// mob's first grab at 456719 ms) as `13=04 14=3163 15=8a37 16=00 17=3163`, sequence 3530 on
+/// the wire, `r_R3_F`; the player's reaction table (`playerreactiontableharness.actionlist`) plays
+/// `r_R3_F` for a hit of power level 3 from the front, and the server-started `Reaction` takes a
+/// hit of power level 1 to 3 that no block met (`playeractions_reaction.actionlist`).
+const PULL_POWER_LEVEL: i32 = 3;
+/// The side of the pull's hit, degrees clockwise of the facing: straight ahead (the reaction
+/// table's `damaged_front`, the `F` of `r_R3_F`).
+const PULL_ANGLE_DEG: f32 = 0.0;
 /// The status effect of a sprint on a road, which the script puts on (`FUN_14248b3d0`), and what
 /// the fragments of a sprint start with: it makes the sprint [`ROAD_SPRINT_SPEED_MOD`] faster.
 const ROAD_HASTE: &str = "Traversal_RoadSprintBoost_Haste";
@@ -143,6 +164,8 @@ pub(super) struct ScriptTags {
     pub(super) wire: u64,
     /// It moves back.
     pub(super) back: bool,
+    /// Its body stands.
+    pub(super) stand: bool,
     /// Its body crouches.
     pub(super) crouch: bool,
     /// Its body is asked to crouch.
@@ -157,6 +180,8 @@ pub(super) struct ScriptTags {
     pub(super) blocking: bool,
     /// It plays a full-body reaction to a hit.
     pub(super) reacting: bool,
+    /// It reloads.
+    pub(super) reloading: bool,
 }
 
 impl ScriptTags {
@@ -173,6 +198,7 @@ impl ScriptTags {
         Ok(Self {
             wire,
             back,
+            stand: tag(STAND_BIT)?,
             crouch: tag(CROUCH_BIT)?,
             crouch_desired: tag(CROUCH_DESIRED_BIT)?,
             prone: tag(PRONE_BIT)?,
@@ -180,18 +206,26 @@ impl ScriptTags {
             mount: tag(MOUNT_BIT)?,
             blocking: tag(BLOCKING_BIT)?,
             reacting: tag(REACTION_BIT)?,
+            reloading: tag(RELOAD_BIT)?,
         })
     }
 
-    /// Whether the tag `name` (any case) of the tests of a hit's reaction and of a spread shot is
-    /// set.
+    /// Whether the tag `name` (any case) of the tests of a hit's reaction, of a spread shot and
+    /// of the weapon accuracy is set.
     pub(super) fn holds(self, name: &str) -> bool {
-        if name.eq_ignore_ascii_case(REACTION_TAG) {
-            return self.reacting;
-        }
-        TESTED_TAGS
-            .iter()
-            .any(|(tag, bit)| tag.eq_ignore_ascii_case(name) && self.wire >> bit & 1 != 0)
+        let named = |tag: &str| tag.eq_ignore_ascii_case(name);
+        [
+            ("Stand", self.stand),
+            ("Crouch", self.crouch),
+            ("Prone", self.prone),
+            ("Reaction", self.reacting),
+            ("Reload", self.reloading),
+        ]
+        .into_iter()
+        .any(|(tag, set)| set && named(tag))
+            || TESTED_TAGS
+                .iter()
+                .any(|(tag, bit)| named(tag) && self.wire >> bit & 1 != 0)
     }
 
     /// How the body holds itself, for the players who see it.
@@ -265,7 +299,7 @@ impl PlayerScript {
     pub(super) fn pulled(&mut self) {
         self.hit = Some(PlayerHit {
             reactions: 1,
-            power_level: PULL_POWER_LEVEL as i32,
+            power_level: PULL_POWER_LEVEL,
             angle_deg: PULL_ANGLE_DEG,
             ..PlayerHit::default()
         });
@@ -504,14 +538,14 @@ pub(super) fn run_record(
 ) -> Result<RecordRun, MachineError> {
     let (now_ms, server_ms) = facts.at_ms;
     let rules = &content.status_effects;
-    let abilities_on = held_abilities(
+    let abilities_on = abilities_on(
+        (data, content),
         (
             &player.masteries,
             player.gear.as_ref(),
             &player.attributes,
             &player.status_effects,
         ),
-        content,
     );
     let stats = content
         .attribute_bonuses
@@ -673,7 +707,6 @@ pub(super) fn run_record(
         &AbilityRecord {
             player: number,
             stats,
-            key: 0,
             counter: facts.counter,
             now_ms,
             server_ms,
@@ -755,6 +788,42 @@ fn note_fault(player: &mut Player, record: &InputRecord, counter: u16, error: &s
     );
 }
 
+/// Picks the weapon accuracy of `player` by the layers its script played in the record of
+/// `now_ms`, with the cooldowns `cooldowns` that ran as the record started.
+fn note_accuracy(data: &CombatData, player: &mut Player, cooldowns: &[(u32, u64)], now_ms: u64) {
+    let Some(names) = data.player_sequences().slayer_shared() else {
+        return;
+    };
+    let name = |layer: &Layer| names.fragment_name(layer.sequence?);
+    let layers = player.slayer.newest_first();
+    let body = layers.iter().find(|(layer, _)| layer.layer == 0);
+    let uppers: Vec<(&str, bool)> = layers
+        .iter()
+        .filter(|(layer, _)| layer.layer != 0)
+        .filter_map(|(layer, started)| Some((name(layer)?, *started)))
+        .collect();
+    let weapon_tags = player
+        .gear
+        .as_ref()
+        .and_then(|gear| gear.worn_item(gear.drawn()?))
+        .and_then(|item| data.weapon_tags_of_item(item))
+        .unwrap_or_default();
+    let facts = AccuracyFacts {
+        tags: player.slayer.script_tags(),
+        weapon_tags: &weapon_tags,
+        body: body.and_then(|(layer, _)| name(layer)),
+        uppers: &uppers,
+        cooldowns,
+        now_ms,
+    };
+    let after = accuracy_after(
+        player.slayer.weapon_accuracy().stance,
+        data.player_abilities(),
+        &facts,
+    );
+    player.slayer.set_weapon_accuracy(after);
+}
+
 /// Runs one input record of `player` on its script and moves its body by it, among the homing
 /// targets `targets`. A script that stops leaves the body and its layers as they are for the
 /// record; a new runner takes its place at the next one ([`RUNNER_GAP_MS`]).
@@ -765,6 +834,7 @@ pub(super) fn run_body(
     facts: RecordFacts<'_>,
     (mut input, targets): (TrackInput, &[Target]),
 ) -> BodyRun {
+    let cooldowns = player.abilities.running_cooldowns();
     let ran = if player.script.may_run(facts.at_ms.0) {
         scripts
             .template()
@@ -813,6 +883,7 @@ pub(super) fn run_body(
     player
         .slayer
         .took(&run.layers, run.tags, (facts.counter, frame_s));
+    note_accuracy(data, player, &cooldowns, facts.at_ms.0);
     let slayer = data.player_sequences().slayer_shared();
     let fragment = body
         .and_then(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
@@ -923,7 +994,7 @@ impl SimWorld {
             .arena_matches
             .game_mode_of(number)
             .or_else(|| self.duels.dueling(number).then_some(duel::DUEL_GAME_MODE));
-        let gather = cage_gather(&self.open_gathers, number);
+        let gather = script_gather(&self.open_gathers, number);
         let gear = player.gear.as_ref();
         let interaction = if gear.and_then(super::gear::Gear::open_storage_id).is_some() {
             Interaction::Storage

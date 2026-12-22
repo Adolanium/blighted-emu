@@ -125,8 +125,7 @@ const DATA_BITS_CHILD: usize = 41;
 const DATA_BITS_HIGH_CHILD: usize = 42;
 /// Slot 0 child of the weapon accuracy of the stance (`wpnaccrystance`, a big-endian `half`): the
 /// `StanceBonus` of the character's running `SetWeaponAccuracyBonus` activity (Observed: the
-/// field table of the ALC constructor `FUN_142a36d50`; the values of the player action lists,
-/// `nw_sim_core::cage_runner::CageRunner::note_weapon_accuracy`).
+/// field table of the ALC constructor `FUN_142a36d50`; the values of the player action lists).
 const STANCE_ACCURACY_CHILD: usize = 36;
 /// The stance accuracy of the first own and remote states: `4a20`, 12.25, the `<Default>` of
 /// the idle, nav and sprint actions (Observed, 1,267 retail ledgers: 9,542 own and 41,642 remote

@@ -667,11 +667,7 @@ impl SimWorld {
         {
             self.end_evicted_instances(&[evicted], now_ms);
         }
-        let rends = self
-            .with_holder_world(entity, |world| {
-                world.holder().ability_active(TRAP_REND_UPGRADE)
-            })
-            .unwrap_or_default();
+        let rends = self.ability_on(entity, TRAP_REND_UPGRADE);
         let damage_row = if rends { TRAP_REND_ROW } else { TRAP_ROW };
         self.placed_traps.push(PlacedTrap {
             number,
@@ -1488,7 +1484,7 @@ mod tests {
 
         use crate::combat::test_support::{test_data_of, test_source};
         use crate::mobs::mob_entity;
-        use crate::world::tests::{join, replace_combat, table, test_spawn, world_with_spawns};
+        use crate::world::tests::{join, table, test_spawn, world_with_spawns};
         const PLAYER: u64 = 1;
         const PULL_ROW: &str = "Test_Vortex";
         const BURST_ROW: &str = "Test_Burst";
@@ -1513,14 +1509,11 @@ mod tests {
             ..plain
         });
         let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
-        replace_combat(
-            &mut world,
-            crate::config::tests::committed().combat_settings(
-                Arc::new(test_data_of(source)),
-                Arc::from([]),
-                crate::combat::tests::test_mob_ai(),
-                crate::combat::test_support::test_scripts(),
-            ),
+        world.combat = crate::config::tests::committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, PLAYER, MOB_AT.x + PLAYER_GAP_M);

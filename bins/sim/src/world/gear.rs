@@ -780,8 +780,7 @@ impl Gear {
     }
 
     /// The gear takes the main hand that the player's actions left at `now_ms` (server time
-    /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not
-    /// (`nw_sim_core::cage_runner::RunnerState::take_hand_change`). A draw is as by its weapon
+    /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not. A draw is as by its weapon
     /// key ([`Gear::draw`]), a sheathe puts the drawn weapon away until the player draws again
     /// ([`Gear::put_away`]). An empty option draws nothing (Inferred: the weapon keys drew
     /// nothing from one before the actions led the hand).

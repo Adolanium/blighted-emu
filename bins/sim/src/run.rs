@@ -16,7 +16,6 @@ use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
-use nw_content::fragment_states::FragmentStates;
 use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
@@ -24,7 +23,6 @@ use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_cage::PlayerCage;
 use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
@@ -304,12 +302,11 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     let runner_table = |error: &dyn std::error::Error| RunError::RunnerTable(error.to_string());
     let player_abilities = PlayerAbilities::load(&layout).map_err(|error| runner_table(&error))?;
-    tracing::info!(inputs = player_abilities.inputs.len(), "player input names");
-    let player_cage = PlayerCage::load(&layout).map_err(|error| runner_table(&error))?;
-    let fragment_states = FragmentStates::load(&layout).map_err(|error| runner_table(&error))?;
     tracing::info!(
-        lists = player_cage.lists.len(),
-        "player script runner: the action lists give the players' slayer layers"
+        inputs = player_abilities.inputs.len(),
+        hits = player_abilities.hits.len(),
+        spells = player_abilities.spells.len(),
+        "player ability table"
     );
     let player_sequences = match PlayerSequences::load(&layout) {
         Ok(table) => {
@@ -342,7 +339,6 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         CombatData::from_tables(&bundle.tables, &config.combat.rows())?
             .with_player_attacks(player_attacks)
             .with_player_abilities(player_abilities)
-            .with_player_cage(Arc::new(player_cage), Arc::new(fragment_states))
             .with_player_sequences(player_sequences),
     );
     let creature_animations = match CreatureAnimations::load(&layout) {

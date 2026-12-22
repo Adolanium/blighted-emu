@@ -22,9 +22,9 @@ use nw_content::player_slayer::PlayerSlayer;
 use nw_content::script_hits::PlayedSequence;
 use nw_formats::mannequin::CastKind;
 use nw_formats::rigid::{Rigid, quat_from_euler_deg};
-use nw_sim_core::cage_runner::{clock_ms, frame_us};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAction, StepEvent};
+use nw_sim_core::tick::nearest_ms;
 
 use crate::combat::{AttackOutcome, AttackRefusal};
 
@@ -173,7 +173,7 @@ fn played<'a>(slayer: &'a PlayerSlayer, layer: &Layer) -> Option<PlayedSequence<
 
 /// The time of `layer` in its sequence, ms.
 fn layer_ms(layer: &Layer) -> u64 {
-    clock_ms(frame_us(layer.time_s.max(0.0)))
+    nearest_ms(f64::from(layer.time_s))
 }
 
 impl SimWorld {
@@ -329,7 +329,7 @@ impl SimWorld {
             tracing::warn!(attacker = ?connection, row, "script hit on allies has no effect");
             return Vec::new();
         }
-        let frame_ms = clock_ms(frame_us(batch.frame_s));
+        let frame_ms = nearest_ms(f64::from(batch.frame_s));
         let id = (damage.row, damage.key);
         // The run of the event's own mark first, then any layer whose sequence has the hit.
         let mut layers: Vec<&Layer> = batch.layers.iter().collect();

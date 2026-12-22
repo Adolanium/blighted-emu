@@ -6,9 +6,6 @@
 
 pub mod among;
 pub mod brain;
-pub mod cage_body;
-pub mod cage_runner;
-pub mod cage_sources;
 pub mod camera_check;
 pub mod cells;
 pub mod character;
@@ -16,6 +13,7 @@ pub mod combat;
 pub mod equip_load;
 pub mod footing;
 pub mod grid;
+pub mod hit_tests;
 pub mod interest;
 pub mod level_ground;
 pub mod movement;

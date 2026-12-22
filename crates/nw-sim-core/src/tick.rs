@@ -7,6 +7,19 @@
 /// Ticks per second.
 pub const TICKS_PER_SECOND: u64 = 30;
 const MICROS_PER_SECOND: u64 = 1_000_000;
+/// Milliseconds per second.
+const MS_PER_S: f64 = 1_000.0;
+
+/// `seconds` (a clip time or a frame time) in whole milliseconds: the nearest.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a time of a few seconds"
+)]
+#[must_use]
+pub fn nearest_ms(seconds: f64) -> u64 {
+    (seconds * MS_PER_S).round().max(0.0) as u64
+}
 
 /// Ticks to run now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

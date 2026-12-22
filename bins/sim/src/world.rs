@@ -57,7 +57,6 @@ use nw_messages::{
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
-use nw_sim_core::cage_runner::CageRunner;
 use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::slayer_script::facets::stick_strafes;
 use nw_sim_core::slayer_script::homing::Target;
@@ -72,6 +71,7 @@ use uuid::Uuid;
 
 mod abilities;
 mod ability_instances;
+mod accuracy;
 mod admin;
 mod afflictions;
 mod afk;
@@ -917,7 +917,7 @@ impl Player {
     /// another player's `rotation` lay within 30 degrees of its move in 172,820 moving states
     /// whose `lookDir` was 120 to 180 degrees off it (freeform runners running toward their
     /// camera), and it kept that facing at the stop; with the inventory open it turned round
-    /// with the inventory's clip ([`nw_sim_core::cage_runner::CageRunner::body_motion`]).
+    /// with the inventory's clip.
     /// Retail sends the same `rotation` to the player's own client ([`nw_messages::OwnTurn`]),
     /// which holds it while the inventory camera is held ([`Player::turn_change`]).
     fn body_facing(&self) -> Option<f32> {
@@ -1185,7 +1185,7 @@ struct Player {
     /// ([`replica::ExtrasEcho`]).
     own_extras: replica::ExtrasEcho,
     /// The `Invulnerability` clips on in its running actions' fragments after its last input
-    /// record ([`CageRunner::shields`]): hits miss it while one runs.
+    /// record ([`script_step`]): hits miss it while one runs.
     action_shields: Shields,
     /// Its cutscene shields it ([`cutscene_shield`]).
     cutscene_shielded: bool,
@@ -1280,8 +1280,7 @@ struct Player {
     /// The missions its faction's board offers it ([`faction_board`]).
     faction_offers: Option<faction_board::BoardOffers>,
     /// The kind of the interaction its newest input asks for (`InteractionRequest.kind`, the
-    /// client's `InteractionUIActions`; `None`: none): its lists read it
-    /// (`IsRequestingInteraction`, [`cage`]). The interaction ends at the first input without
+    /// client's `InteractionUIActions`; `None`: none). The interaction ends at the first input without
     /// one ([`SimWorld::interaction_over`]).
     interaction: Option<u8>,
     /// The zones, areas and points of interest its body is in, the newest entry last
@@ -1649,10 +1648,6 @@ pub struct SimWorld {
     mobs: Mobs,
     mob_changes: MobChanges,
     combat: CombatSettings,
-    /// The player script runner over the tables of `combat`
-    /// ([`nw_content::combat::CombatData::player_cage`]): each input record of each player runs
-    /// through it, and it gives the players' slayer layers.
-    cage_runner: Arc<CageRunner>,
     /// The starter kits and achievement bits.
     content: Arc<PlayerContent>,
     /// The achievement bits players start with and the tutorial flow sets.
@@ -1810,16 +1805,6 @@ struct ActiveQuest {
     run: ObjectiveRun,
     /// A mission's take.
     take: Option<MissionTake>,
-}
-
-/// The player script runner of the server over the tables of `data`
-/// ([`nw_content::combat::CombatData::player_cage`]).
-fn player_runner(data: &nw_content::combat::CombatData) -> CageRunner {
-    CageRunner::new(
-        Arc::clone(data.player_cage()),
-        data.player_sequences().slayer_shared().unwrap_or_default(),
-        Arc::clone(data.fragment_states()),
-    )
 }
 
 /// The journal record of quest `def`, taken as `take` when it is a mission.
@@ -2083,7 +2068,6 @@ impl SimWorld {
             instance_requests: Vec::new(),
             instance_levels,
             war_levels,
-            cage_runner: Arc::new(player_runner(&combat.data)),
             combat,
             world: World::new(),
             by_connection: HashMap::new(),
@@ -4728,7 +4712,6 @@ impl SimWorld {
                     && let Some(mut player) = self.world.get_mut::<Player>(entity)
                 {
                     if matches!(shove, Shove::To(_)) {
-                        player.slayer.pulled();
                         player.script.pulled();
                     }
                     player.push = Some(Push {
@@ -5418,8 +5401,8 @@ impl SimWorld {
                     // The server answers the open and the close with the new
                     // `lookingThroughLoadout`; a repeated close changes nothing (retail newchar
                     // 2026-09-18: one 3935 per change, none for the closes that follow). The
-                    // inventory's slayer slot comes from the lists, which read the records'
-                    // `Player_LoadoutOpen` input and `IfIsLoadoutOpen` ([`cage`]).
+                    // inventory's slayer slot comes from the script, which reads the records'
+                    // `Player_LoadoutOpen` input ([`script_step`]).
                     let changed = std::mem::replace(&mut player.looking_through_loadout, *looking)
                         != *looking;
                     if changed {
@@ -6855,7 +6838,7 @@ fn facet_number(target: &[u8; nw_messages::wire::RAW_ID_LEN]) -> u64 {
 /// Whether an interaction request of kind `kind` (a gather or a water gather) opens before the
 /// records of its input run the player's lists ([`SimWorld::client_input`]): the client's
 /// `Gather` action picks its fragment entry in the record that asks, with the tag the
-/// gatherable gives (`InteractingGatherable`, [`gathering::cage_gather`]) and the tool in the
+/// gatherable gives (`InteractingGatherable`, [`gathering::script_gather`]) and the tool in the
 /// gather hand already on. Ours opened the gather after the record ran: that record found no
 /// gatherable tag and played the default `Gather` entry, whose `SetCrouch` marker crouches
 /// (sequence 3832; Observed: live 2026-12-19 04:02:37.770 UTC, the `LootLargeT1` gather of
@@ -14332,29 +14315,10 @@ mod tests {
         );
     }
 
-    /// A world whose players go through the player script runner of the installed tables
-    /// (`player-cage`, `player-slayer`, `fragment-states`), with the retail ability table that
-    /// names the input bits of the records.
+    /// A world whose players run the script of the installed tables, with the retail ability
+    /// table that names the input bits of the records.
     pub(super) fn runner_world() -> SimWorld {
         runner_world_over(crate::combat::test_support::test_data())
-    }
-
-    /// `world` with the combat settings `combat`, and its player script runner over their
-    /// tables, as [`SimWorld::new`] builds it.
-    pub(super) fn replace_combat(world: &mut SimWorld, combat: CombatSettings) {
-        let data = Arc::clone(&combat.data);
-        world.combat = combat;
-        replace_combat_data(world, data);
-    }
-
-    /// `world` with the combat data `data`, and its player script runner over its tables (the
-    /// world builds its runner once, from the data it starts with: [`SimWorld::new`]).
-    pub(super) fn replace_combat_data(
-        world: &mut SimWorld,
-        data: Arc<nw_content::combat::CombatData>,
-    ) {
-        world.cage_runner = Arc::new(super::player_runner(&data));
-        world.combat.data = data;
     }
 
     /// A world of the player script runner over `data`, with the gatherables `gatherables` and
@@ -14788,7 +14752,7 @@ mod tests {
     /// ([`opens_before_its_records`]; live 2026-12-19, a large chest's loot played `3832`
     /// first). The chest's loot keeps its one start for as long as retail held it (5.1 s,
     /// `newchar-retail-2026-09-18` record 9471), past the end of its 1.9 s `Handcrafting` row
-    /// (`CageRunner::request_holds`; live 2026-12-19, ours started it again every 1.9 s).
+    /// (live 2026-12-19, ours started it again every 1.9 s).
     /// Discord bug: crouching and standing to loot a large chest.
     #[cfg(feature = "local-data")]
     #[test]
@@ -14929,7 +14893,7 @@ mod tests {
                         );
                         let _ = world.client_input(&a, &input, now);
                         assert!(
-                            gathering::cage_gather(&world.open_gathers, 1).is_some(),
+                            gathering::script_gather(&world.open_gathers, 1).is_some(),
                             "the gather runs from its first record: record {counter}"
                         );
                     }
@@ -20103,8 +20067,8 @@ mod tests {
     /// the dodge with no forward or back input (a back roll, `BackNav`) and the roll's last
     /// stamina, then 5 records later the right input alone. Keys: the left key, then the left and
     /// the right key, then the right key. Pad: the stick to the left, then at rest, then to the
-    /// body's right: the stick's run turned the pad's body to the camera's left, and the runner
-    /// reads the stick against the body ([`cage::runner_facing_yaw`]), so the body's right is the
+    /// body's right: the stick's run turned the pad's body to the camera's left, and the script
+    /// reads the stick against the body, so the body's right is the
     /// camera's forward.
     #[cfg(feature = "local-data")]
     fn back_roll_turns_by_a_side_input(device: nw_messages::client_keys::InputDevice) -> Vec<f32> {

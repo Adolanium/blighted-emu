@@ -1718,8 +1718,7 @@ const CAMERA_DIR_ON_ENTER_MIN_STEP_RAD: f32 = 0.01;
 const FULL_TURN_SHARE: f32 = 1.0;
 
 /// How the body turns while a running action's facing activity holds
-/// (`InputRelativeFacing`, `CameraRelativeFacing`): its entry as the player's script runner
-/// picks it (`nw_sim_core::cage_runner::CageRunner::body_motion`).
+/// (`InputRelativeFacing`, `CameraRelativeFacing`): its entry that holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyFacing {
     /// `TurnRate`: with [`Self::exponential`] the share of the angle left that 1/30 s turns,
@@ -1797,7 +1796,7 @@ pub struct DrivenStep {
     pub back: bool,
     /// The clip's root alone moves the body: the entry keeps no velocity (`InheritVelocity` and
     /// `InheritXyVelocityOnly` off: its enter clears the kept velocity, `FUN_144843d30`) and no
-    /// key motion activity of the action holds ([`crate::cage_runner::CageRunner::body_motion`]).
+    /// key motion activity of the action holds.
     pub root_only: bool,
     /// When the fragment whose root this is started, runner clock µs: which fragment it is.
     pub fragment_start_us: u64,
@@ -1805,14 +1804,13 @@ pub struct DrivenStep {
     /// (`InheritVelocity` or `InheritXyVelocityOnly` on): the body moves by the root plus it.
     pub kept: Option<KeptVelocity>,
     /// How the clip turns the body in this record; `None` where the server does not turn the
-    /// body by the clip (every action but the runner's turning clips,
-    /// [`crate::cage_runner::TURNING_CLIP_FRAGMENTS`]).
+    /// body by the clip (every action but the turning clips).
     pub turn: Option<ClipTurn>,
 }
 
 /// How a clip turns the body in one record ([`DrivenStep::turn`]), rad, counter-clockwise seen
 /// from above: its root's yaw from the fragment's start at the record's start, and the yaw it
-/// turns in the record (the content table's root yaws, [`nw_content::player_cage::FragmentRoot`]).
+/// turns in the record.
 /// Inferred: the client turns the body by the root's yaw times the entry's `RotationMultiplier`
 /// (1 in `Sprint_180_Turn`), as it moves it by the root's place times its `MotionMultiplier`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1869,7 +1867,7 @@ pub struct ActionMotion {
     /// that speed, rising and falling at its brake (the row's `Accel` and `Decel` are equal).
     pub hip_fire_keys: Option<AbilityKeys>,
     /// How the clip of another layer than the full body's turns the body in the record, with no
-    /// step ([`crate::cage_runner::CageRunner::body_motion`]): the inventory's
+    /// step: the inventory's
     /// `Inventory_UpperBody_Turn` turns it round to face the inventory camera and its
     /// `Inventory_UpperBody_Exit` turns it back.
     pub layer_turn: Option<ClipTurn>,
@@ -5833,7 +5831,7 @@ mod tests {
         const TURN_CLIP_YAW_DEG: [f32; 12] = [
             0.0, 0.0, 0.0, 0.0, 0.0, -45.0, -90.0, -135.0, -180.0, -180.0, -180.0, -180.0,
         ];
-        /// `Sprint_180_Turn`'s kept velocity (`player-cage.json`, default case): up to 6 m/s,
+        /// `Sprint_180_Turn`'s kept velocity (the action list's default case): up to 6 m/s,
         /// braked at 10 m/s² right and forward; on foot it adds nothing.
         const KEPT: KeptVelocity = KeptVelocity {
             max_mps: 6.0,

@@ -8,19 +8,16 @@
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use thiserror::Error;
 
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
-use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{DamageData, SpellData, VitalsBaseData};
-use crate::player_abilities::{AbilityList, PlayerAbilities, SpellRow};
+use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
-use crate::player_cage::PlayerCage;
 use crate::player_items::PlayerItems;
 use crate::player_sequences::PlayerSequences;
 use crate::script_hits::ScriptHits;
@@ -66,11 +63,6 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
             channel_s: row.channel_time.map(|seconds| seconds as f32),
         })
         .collect()
-}
-
-/// The ability lists of `cage`, in its order.
-fn script_lists(cage: &PlayerCage) -> impl Iterator<Item = &AbilityList> {
-    cage.lists.iter().map(|grid| &grid.list)
 }
 
 /// The player row of `VitalsBaseData` (M6-A spec section 9).
@@ -1384,8 +1376,6 @@ pub struct CombatData {
     item_armors: HashMap<String, ArmorRow>,
     /// The ranged attack profile of each weapon item that has one, by lower-case item id.
     item_ranged_profiles: HashMap<String, String>,
-    /// The `OffHandMannequinTag` tags of each weapon item that has them, by lower-case item id.
-    item_off_hand_tags: HashMap<String, Vec<String>>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1415,12 +1405,8 @@ pub struct CombatData {
     script_hits: ScriptHits,
     /// The basic attacks of each weapon stance.
     player_attacks: PlayerAttacks,
-    /// The client's input action names ([`PlayerAbilities::inputs`]).
+    /// The player's ability table.
     player_abilities: PlayerAbilities,
-    /// The player grid: the action lists the player script runner runs.
-    player_cage: Arc<PlayerCage>,
-    /// The client state of each fragment, for the player script runner.
-    fragment_states: Arc<FragmentStates>,
     /// The item classes of each weapon item (`ItemClass`, split), by lower-case item id.
     item_weapon_classes: HashMap<String, Vec<String>>,
     /// What the players' script asks of each item.
@@ -1579,21 +1565,6 @@ impl CombatData {
                 ))
             })
             .collect();
-        let off_hand_cells: HashMap<String, &String> = source
-            .off_hand_tags
-            .iter()
-            .map(|(id, cell)| (id.to_lowercase(), cell))
-            .collect();
-        let item_off_hand_tags = source
-            .item_stats
-            .iter()
-            .filter_map(|(item, stats)| {
-                Some((
-                    item.to_lowercase(),
-                    stance_tags(off_hand_cells.get(&stats.to_lowercase())?),
-                ))
-            })
-            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1676,7 +1647,6 @@ impl CombatData {
             item_weapons,
             item_armors,
             item_ranged_profiles,
-            item_off_hand_tags,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -1699,8 +1669,6 @@ impl CombatData {
             player_table,
             player_attacks: PlayerAttacks::default(),
             player_abilities: PlayerAbilities::default(),
-            player_cage: Arc::default(),
-            fragment_states: Arc::default(),
             item_weapon_classes,
             player_items,
             player_sequences: PlayerSequences::default(),
@@ -1759,14 +1727,6 @@ impl CombatData {
         self.item_ranged_profiles
             .get(&item_id.to_lowercase())
             .map(String::as_str)
-    }
-
-    /// The `OffHandMannequinTag` tags of weapon item `item_id`: the Mannequin tags the item gives
-    /// in the off hand (none for an item without them). Case does not matter.
-    pub fn off_hand_tags_of_item(&self, item_id: &str) -> &[String] {
-        self.item_off_hand_tags
-            .get(&item_id.to_lowercase())
-            .map_or(&[], Vec::as_slice)
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -1896,7 +1856,7 @@ impl CombatData {
     /// This data with the basic attacks of the weapon stances, `attacks`.
     #[must_use]
     pub fn with_player_attacks(self, attacks: PlayerAttacks) -> Self {
-        let script_hits = ScriptHits::of(&attacks, script_lists(&self.player_cage));
+        let script_hits = ScriptHits::of(&attacks, &self.player_abilities);
         Self {
             player_attacks: attacks,
             script_hits,
@@ -1904,41 +1864,29 @@ impl CombatData {
         }
     }
 
-    /// This data with the client's input action names of `abilities`.
+    /// This data with the player's ability table `abilities`.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
+        let script_hits = ScriptHits::of(&self.player_attacks, &abilities);
         Self {
             player_abilities: abilities,
-            ..self
-        }
-    }
-
-    /// The CAGE input names of the input numbers `on` holds ([`PlayerAbilities::inputs_on`]).
-    pub fn ability_inputs_on(&self, on: impl Fn(u32) -> bool) -> Vec<String> {
-        self.player_abilities.inputs_on(on)
-    }
-
-    /// This data with the player grid `cage` and the fragment state table `states`: the tables
-    /// of the player script runner, shared with every holder of them.
-    #[must_use]
-    pub fn with_player_cage(self, cage: Arc<PlayerCage>, states: Arc<FragmentStates>) -> Self {
-        let script_hits = ScriptHits::of(&self.player_attacks, script_lists(&cage));
-        Self {
-            player_cage: cage,
-            fragment_states: states,
             script_hits,
             ..self
         }
     }
 
-    /// The player grid ([`Self::with_player_cage`]; empty without one).
-    pub fn player_cage(&self) -> &Arc<PlayerCage> {
-        &self.player_cage
+    /// The player's ability table.
+    #[must_use]
+    pub const fn player_abilities(&self) -> &PlayerAbilities {
+        &self.player_abilities
     }
 
-    /// The fragment state table ([`Self::with_player_cage`]; empty without one).
-    pub fn fragment_states(&self) -> &Arc<FragmentStates> {
-        &self.fragment_states
+    /// The stance tags of weapon item `item_id` (`1H_Melee`, `Sword`; any case); `None` for an
+    /// item of no stance.
+    pub fn weapon_tags_of_item(&self, item_id: &str) -> Option<Vec<String>> {
+        self.weapon_of_item(item_id)
+            .and_then(|weapon| self.stance(weapon.stance))
+            .map(|stance| stance_tags(&stance.tags))
     }
 
     /// The item classes (`ItemClass`, split) of weapon item `item_id` (any case): a shield's
@@ -2633,21 +2581,6 @@ mod tests {
         assert!(data.spell_by_id("Dryad_Unknown").is_none());
     }
 
-    /// A tower shield's weapon row (made-up ids) and its `OffHandMannequinTag` cell.
-    const TOWER_SHIELD_STATS: &str = "1hTowerShieldT1";
-    const TOWER_SHIELD_ITEM: &str = "1hTowerShieldT1Item";
-    const TOWER_SHIELD_OFF_HAND: &str = "TowerShield";
-
-    #[test]
-    fn an_off_hand_item_gives_its_off_hand_mannequin_tags() {
-        let data = CombatData::build(source(), &rows()).expect("data");
-        assert_eq!(
-            data.off_hand_tags_of_item(&TOWER_SHIELD_ITEM.to_uppercase()),
-            [TOWER_SHIELD_OFF_HAND]
-        );
-        assert!(data.off_hand_tags_of_item(SWORD_ITEM).is_empty());
-    }
-
     #[test]
     fn a_worn_heart_rune_grants_its_stats_row_ability() {
         let data = CombatData::build(source(), &rows()).expect("data");
@@ -2684,10 +2617,7 @@ mod tests {
                 ),
             ],
             ranged_profiles: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_PROFILE.to_owned())],
-            off_hand_tags: vec![(
-                TOWER_SHIELD_STATS.to_owned(),
-                TOWER_SHIELD_OFF_HAND.to_owned(),
-            )],
+            off_hand_tags: Vec::new(),
             weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
@@ -2720,7 +2650,6 @@ mod tests {
                 (SWORD_ITEM.to_owned(), "SwordT1".to_owned()),
                 ("Shield".to_owned(), "NoWeaponRow".to_owned()),
                 (ICE_GAUNTLET_ITEM.to_owned(), ICE_GAUNTLET_STATS.to_owned()),
-                (TOWER_SHIELD_ITEM.to_owned(), TOWER_SHIELD_STATS.to_owned()),
                 (CHEST_ITEM.to_owned(), CHEST_STATS.to_owned()),
                 (RUNE_ITEM.to_owned(), RUNE_STATS.to_owned()),
             ],
@@ -3141,7 +3070,7 @@ mod tests {
     }
 
     #[test]
-    fn a_weapon_item_has_the_item_classes_of_its_row_and_no_cage_without_one() {
+    fn a_weapon_item_has_the_item_classes_of_its_row() {
         let data = CombatData::build(source(), &rows()).expect("data");
         assert!(
             data.weapon_item_classes("1hswordt1")
@@ -3149,13 +3078,6 @@ mod tests {
                 .any(|class| class == "Sword")
         );
         assert!(data.weapon_item_classes("NoSuchItem").is_empty());
-        assert!(data.player_cage().lists.is_empty());
-        let cage = PlayerCage {
-            aliases: vec!["Attack".to_owned()],
-            ..PlayerCage::default()
-        };
-        let data = data.with_player_cage(Arc::new(cage), Arc::default());
-        assert_eq!(data.player_cage().aliases, ["Attack"]);
     }
 
     #[test]

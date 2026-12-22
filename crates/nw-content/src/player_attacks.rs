@@ -1446,7 +1446,7 @@ mod tests {
     }
 
     /// A fired shot plays the stance's shot of its fragment, whatever its list action: the
-    /// blunderbuss's hip and aimed shots share `Blunderbuss_Primary_Attack`, and the cage row of
+    /// blunderbuss's hip and aimed shots share `Blunderbuss_Primary_Attack`, and the row of
     /// its aimed fragment names the aim's ready action. It keeps its own damage row (the musket's
     /// hip shot armed by Powder Burn).
     #[test]

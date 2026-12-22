@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Weapon abilities: the ability state of a player (abilities design note, ability-use-wire
-//! note). The player script runner ([`nw_sim_core::cage_runner`], [`super::cage`]) runs the
-//! game's own action lists on each input record, the ability keys' included. What its actions
-//! ask of the ability state ([`AbilityEffect`]: cooldowns, mana, heart rune charge, spells and
-//! hits) goes through [`AbilityRun::apply`], and the world carries out the events that gives
+//! note). The player's script ([`super::script_step`]) runs on each input record, the ability
+//! keys' included. What it asks of the ability state (cooldowns, mana, the abilities that start
+//! and end) goes through [`AbilityRun::apply_script`], and the world carries out the events left
 //! once a tick ([`SimWorld::tick_abilities`]).
 //!
 //! Observed (general-other-01): the cooldown change (2932 `cdmapN`, N the pressed key) and the
@@ -11,26 +10,22 @@
 //! with no pause after a spend. Inferred: the cooldown starts when its action starts (retail
 //! sends it at the cast, 160 to 935 ms after the press).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
 use nw_common::logging::PLAY_TARGET;
-use nw_content::attribute_bonuses::{AbilityStats, AttributeBonuses};
+use nw_content::attribute_bonuses::AbilityStats;
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
-use nw_content::gameplay_config::CLIENT_SWITCHES_ON;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
-use nw_content::player_attacks::BasicAttack;
 use nw_content::status_effects::StatusEffectRules;
-use nw_formats::mannequin::{CageWorld, CastKind, SlotTest, StatusTest};
+use nw_formats::mannequin::CastKind;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
-use nw_sim_core::cage_runner::ActionRef;
-use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
 use nw_sim_core::slayer_script::components::{
     AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
 };
@@ -108,8 +103,8 @@ struct Cooldown {
     end_us: u64,
 }
 
-/// What the world must do for a player's abilities ([`AbilityRun::apply`]), in the order the
-/// runner's actions asked for it.
+/// What the world must do for a player's abilities ([`AbilityRun::apply_script`]), in the order
+/// the script asked for it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum AbilityEvent {
     /// An action that started performs the ability whose lowercase id has CRC-32 `ability`
@@ -128,35 +123,13 @@ pub(super) enum AbilityEvent {
     },
 }
 
-/// A basic shot that the player's actions fired (a bow's or a gun's shot fragment started:
-/// [`AbilityEffect::Shot`]), or a basic swing that they played ([`AbilityEffect::Swing`]): the
-/// server fires the same shot, so its projectile and its damage come with the shot the client
-/// and the others play. Live 2026-11-20: the server read a bow's
-/// and a gun's attack key as a melee weapon's; it fired a gun's aimed shot every 530 ms while the
-/// client and the others played one shot and its 1.7 s reload, and it fired no arrow for a bow's
-/// hip shots.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct FiredShot {
-    /// The own state number of the input record it started in
-    /// ([`super::members::own_state_counter`]).
-    pub(super) record: u16,
-    /// The hit of its fragment.
-    pub(super) attack: Box<BasicAttack>,
-    /// The fragment's own time in that record, ms: the shot's fire time counts from the
-    /// fragment's start ([`nw_sim_core::cage_runner::hit_start_ms`]).
-    pub(super) fragment_elapsed_ms: u64,
-}
-
-/// One input record of a player as its ability state reads it ([`AbilityRun::apply`]).
+/// One input record of a player as its ability state reads it ([`AbilityRun::apply_script`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AbilityRecord {
     /// The player's number.
     pub(super) player: u64,
     /// What the player's abilities that are on add to its mana and cooldowns.
     pub(super) stats: AbilityStats,
-    /// The key (0, 1 or 2) of the newest ability press (`RunnerState::ability_key`; 0 before
-    /// the first).
-    pub(super) key: usize,
     /// Its own state number ([`super::members::own_state_counter`]).
     pub(super) counter: u16,
     /// The sim time, ms.
@@ -363,18 +336,16 @@ pub(super) fn held_abilities<'a>(
 }
 
 /// The markers of a player's running fragments that hold its body's moves, after one record
-/// ([`CageRunner::marker`]).
+/// ([`super::script_step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct MoveMarkers {
-    /// A fragment shows the ability's aim view ([`ABILITY_AIM_MARKER`]).
+    /// A fragment shows the ability's aim view (`AimDownSightsAbility`).
     pub(super) aiming: bool,
-    /// A fragment holds the body's moves in the strafe ([`FORCE_STRAFE_MARKER`]).
+    /// A fragment holds the body's moves in the strafe (`ForceStrafeNav`).
     pub(super) strafing: bool,
-    /// A fragment holds the walk ([`FORCE_WALK_MARKER`]).
+    /// A fragment holds the walk (`ForceWalk`).
     pub(super) force_walking: bool,
 }
-
-impl MoveMarkers {}
 
 /// The ability state of one player.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -383,19 +354,9 @@ pub(super) struct AbilityRun {
     cooldowns: Vec<Cooldown>,
     /// The cooldowns started since the last send, with the key of their press.
     cooldown_changes: Vec<(usize, AbilityCooldown)>,
-    /// The running actions that perform abilities (`PerformActiveAbility`), with those
-    /// abilities (CRC-32 of their lowercase ids).
-    performing: HashMap<ActionRef, Vec<u32>>,
     /// The free uses taken of each ability's cooldown since it last counted from 0
     /// (`NumFreeCooldownsPerUse`), by the CRC-32 of its lowercase id.
     free_uses_taken: BTreeMap<u32, u32>,
-    /// The strikes started so far: the next strike's number.
-    strikes_started: u64,
-    /// The strike each running action's fragment started ([`AbilityEvent::Strike`]).
-    strikes: HashMap<ActionRef, u64>,
-    /// The running actions whose fragment's cast clips paid their spell's mana: the other cast
-    /// clips of that fragment pay none.
-    clips_paid: HashSet<ActionRef>,
     /// The move markers of the running fragments after the newest record.
     markers: MoveMarkers,
     /// What the world must do, until the next tick takes it ([`AbilityRun::take_events`]).
@@ -404,11 +365,6 @@ pub(super) struct AbilityRun {
     /// at ([`AbilityRecord`]). The time of an older record of that message counts back from it
     /// ([`AbilityRun::record_ms`]).
     newest_record: Option<(u16, u64)>,
-    /// The basic shots fired, until the attack input takes them ([`AbilityRun::take_shots`]).
-    shots: Vec<FiredShot>,
-    /// The basic swings played, until the attack input takes them
-    /// ([`AbilityRun::take_swings`]).
-    swings: Vec<FiredShot>,
     /// The mana.
     pub mana: Mana,
     /// The heart rune charge.
@@ -421,6 +377,14 @@ impl AbilityRun {
     /// What the world must do since the last call, in order.
     pub(super) fn take_events(&mut self) -> Vec<AbilityEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// The cooldowns it holds: the CRC-32 of each lowercase ability id and the end, ms.
+    pub(super) fn running_cooldowns(&self) -> Vec<(u32, u64)> {
+        self.cooldowns
+            .iter()
+            .map(|cooldown| (cooldown.ability, cooldown.end_ms))
+            .collect()
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -740,226 +704,25 @@ impl AbilityRun {
     }
 }
 
-/// A player as its action lists read it: the tags of the weapon stance in its hand, its status
-/// effects, the abilities that are on (the progression points it spent, the `EquipAbility` of
-/// the perks it wears, the threshold abilities of its attribute values) and their stats.
-pub(super) struct PlayerHolder<'a> {
-    /// The stance tags of the weapon in its hand and in each main-hand option slot.
-    slots: SlotTags,
-    effects: &'a StatusEffects,
-    rules: &'a StatusEffectRules,
-    /// The player's number: the source of the effects it applied.
-    owner: u64,
-    /// The slot aliases that hold an item ([`filled_slots`]).
-    filled_slots: Vec<&'static str>,
-    /// The alias of the main-hand option slot in the hand ([`Gear::held_option`]).
-    active_option: Option<&'static str>,
-    abilities_on: Vec<&'a str>,
-    /// The item classes of the weapon in the hand and of the off-hand item.
-    hand_classes: Vec<&'a str>,
-    stats: AbilityStats,
-    /// The ability rows' bonuses, for the free cooldowns of its abilities.
-    bonuses: &'a AttributeBonuses,
+/// The abilities that are on for a player: those it holds ([`held_abilities`]) and the one its
+/// worn heart rune grants (`Ability_Rune_Detonate`).
+pub(super) fn abilities_on<'a>(
+    (data, content): (&'a CombatData, &'a PlayerContent),
+    (masteries, gear, attributes, effects): (
+        &'a Masteries,
+        Option<&'a Gear>,
+        &Attributes,
+        &StatusEffects,
+    ),
+) -> Vec<&'a str> {
+    let mut abilities = held_abilities((masteries, gear, attributes, effects), content);
+    abilities.extend(
+        gear.and_then(|gear| gear.worn_item(slot::HEART_GEM))
+            .and_then(|rune| data.equip_ability_of_item(rune)),
+    );
+    abilities
 }
 
-impl<'a> PlayerHolder<'a> {
-    /// The player number `owner` with `masteries`, `gear`, `attributes` and `effects` whose hand
-    /// holds weapon item `item` (empty: none), as its action lists and its clips read it.
-    pub(super) fn of(
-        (data, content): (&'a CombatData, &'a PlayerContent),
-        (masteries, gear, attributes, effects, owner): (
-            &'a Masteries,
-            Option<&'a Gear>,
-            &Attributes,
-            &'a StatusEffects,
-            u64,
-        ),
-        item: &str,
-    ) -> Self {
-        let slots = SlotTags::of(
-            data,
-            (Some(item), gear.and_then(Gear::off_hand_weapon)),
-            |slot_id| gear.and_then(|gear| gear.worn_item(slot_id)),
-        );
-        let mut abilities_on = held_abilities((masteries, gear, attributes, effects), content);
-        // A worn heart rune grants its ability (`Ability_Rune_Detonate`): the rune list's
-        // actions test it.
-        abilities_on.extend(
-            gear.and_then(|gear| gear.worn_item(slot::HEART_GEM))
-                .and_then(|rune| data.equip_ability_of_item(rune)),
-        );
-        let hand_classes = std::iter::once(item)
-            .chain(gear.and_then(Gear::off_hand_weapon))
-            .flat_map(|item| data.weapon_item_classes(item))
-            .map(String::as_str)
-            .collect();
-        let stats = content
-            .attribute_bonuses
-            .stats_of(abilities_on.iter().copied());
-        Self {
-            slots,
-            effects,
-            rules: &content.status_effects,
-            owner,
-            filled_slots: gear.map_or_else(Vec::new, filled_slots),
-            active_option: gear.and_then(Gear::held_option).and_then(|held| {
-                MAIN_HAND_OPTIONS
-                    .iter()
-                    .find(|(_, slot_id)| *slot_id == held)
-                    .map(|(alias, _)| *alias)
-            }),
-            abilities_on,
-            hand_classes,
-            stats,
-            bonuses: &content.attribute_bonuses,
-        }
-    }
-
-    /// The Mannequin tags of the weapon stance in its hand.
-    pub(super) fn tags(&self) -> Vec<&str> {
-        self.slots.active().iter().map(String::as_str).collect()
-    }
-
-    /// It passes the status effect test `test` (`IfHasStatusEffect`,
-    /// [`StatusEffects::holds_test`]).
-    pub(super) fn status_holds(&self, test: &StatusTest) -> bool {
-        self.effects.holds_test(self.rules, test, self.owner)
-    }
-
-    /// An item is in the slot of alias `slot` (`ACTIVE_MAIN_HAND_WEAPON`, `MAIN_HAND_OPTION_2`,
-    /// `ACTIVE_OFF_HAND_WEAPON`, ...; [`cage_sources::slot_key`]).
-    pub(super) fn item_in_slot(&self, slot: &str) -> bool {
-        cage_sources::holds_item(&self.filled_slots, slot)
-    }
-
-    /// The Mannequin tags of the item in slot `slot`: those of its weapon stance.
-    pub(super) fn tags_in_slot(&self, slot: &str) -> Vec<&str> {
-        self.slots.in_slot(slot)
-    }
-
-    /// The free cooldowns its abilities give each use of the cooldown of `ability`
-    /// ([`AttributeBonuses::free_cooldowns`]).
-    pub(super) fn free_cooldowns(&self, ability: &str) -> u32 {
-        self.bonuses
-            .free_cooldowns(self.abilities_on.iter().copied(), ability)
-    }
-
-    /// Its passive ability or upgrade `ability` is on.
-    pub(super) fn ability_active(&self, ability: &str) -> bool {
-        self.abilities_on
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(ability))
-    }
-
-    /// An item it holds in a hand (the weapon in the hand or its off-hand shield) has one of the
-    /// item classes `classes` (`ActionConditionHasRequiredEquipment`).
-    pub(super) fn required_equipment(&self, classes: &[String]) -> bool {
-        classes.iter().any(|class| {
-            self.hand_classes
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(class))
-        })
-    }
-
-    /// What its abilities that are on add to its mana and cooldowns.
-    pub(super) const fn stats(&self) -> AbilityStats {
-        self.stats
-    }
-
-    /// It passes the slot test `test` ([`SlotTest::holds`]): a main-hand option is active while
-    /// it is the option in the hand.
-    fn slot_holds(&self, test: &SlotTest) -> bool {
-        test.holds(
-            || self.item_in_slot(&test.slot),
-            || {
-                self.active_option
-                    .is_some_and(|option| option.eq_ignore_ascii_case(&test.slot))
-            },
-        )
-    }
-}
-
-/// The tests that a player's own facts answer ([`PlayerHolder`]: tags, status effects, slots,
-/// abilities on, equipment, client settings); no running action, marker or input. The clips of
-/// a basic attack read them ([`SimWorld::keep_held_shapes`]), and the player script runner's
-/// engine answers them so ([`super::cage::CageEngine`]).
-pub(super) struct HolderWorld<'a> {
-    holder: &'a PlayerHolder<'a>,
-    tags: Vec<&'a str>,
-}
-
-impl<'a> HolderWorld<'a> {
-    /// The tests of `holder`, with the tags of the weapon stance in its hand.
-    pub(super) fn of(holder: &'a PlayerHolder<'a>) -> Self {
-        Self {
-            tags: holder.tags(),
-            holder,
-        }
-    }
-
-    /// The player's own facts.
-    pub(super) const fn holder(&self) -> &PlayerHolder<'a> {
-        self.holder
-    }
-}
-
-impl CageWorld for HolderWorld<'_> {
-    fn tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn marker(&self, _marker: &str) -> bool {
-        false
-    }
-
-    fn input(&self, _input: &str) -> bool {
-        false
-    }
-
-    fn status_effect(&self, test: &StatusTest) -> bool {
-        self.holder.status_holds(test)
-    }
-
-    fn ability_active(&self, ability: &str) -> bool {
-        self.holder.ability_active(ability)
-    }
-
-    fn free_cooldowns(&self, ability: &str) -> u32 {
-        self.holder.free_cooldowns(ability)
-    }
-
-    fn item_in_slot(&self, test: &SlotTest) -> bool {
-        self.holder.slot_holds(test)
-    }
-
-    fn slot_holds_item(&self, slot: &str) -> bool {
-        self.holder.item_in_slot(slot)
-    }
-
-    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
-        self.holder
-            .tags_in_slot(slot)
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn config_var(&self, variable: &str) -> bool {
-        CLIENT_SWITCHES_ON.contains(&variable)
-    }
-
-    fn required_equipment(&self, classes: &[String]) -> bool {
-        self.holder.required_equipment(classes)
-    }
-}
-
-/// The slot keys of `gear` that hold an item ([`cage_sources::filled_slots`]).
-fn filled_slots(gear: &Gear) -> Vec<&'static str> {
-    cage_sources::filled_slots(
-        gear.main_weapon().is_some(),
-        gear.off_hand_weapon().is_some(),
-        |slot_id| gear.worn_item(slot_id).is_some(),
-    )
-}
 /// A player that casts a spell.
 #[derive(Clone)]
 pub(super) struct Caster {
@@ -1005,27 +768,21 @@ pub(super) struct EffectFlight {
 }
 
 impl SimWorld {
-    /// What `read` gives over the tests that the own facts of player `entity` answer, with the
-    /// weapon item in its main hand ([`HolderWorld`]); `None` for a player with no weapon item.
-    pub(super) fn with_holder_world<T>(
-        &self,
-        entity: Entity,
-        read: impl FnOnce(&HolderWorld<'_>) -> T,
-    ) -> Option<T> {
-        let player = self.world.get::<Player>(entity)?;
-        let (item, _) = player.gear.as_ref().and_then(Gear::main_weapon)?;
-        let holder = PlayerHolder::of(
-            (&self.combat.data, &self.content),
-            (
-                &player.masteries,
-                player.gear.as_ref(),
-                &player.attributes,
-                &player.status_effects,
-                player.number,
-            ),
-            item,
-        );
-        Some(read(&HolderWorld::of(&holder)))
+    /// Whether ability `ability` is on for player `entity` ([`abilities_on`]).
+    pub(super) fn ability_on(&self, entity: Entity, ability: &str) -> bool {
+        self.world.get::<Player>(entity).is_some_and(|player| {
+            abilities_on(
+                (&self.combat.data, &self.content),
+                (
+                    &player.masteries,
+                    player.gear.as_ref(),
+                    &player.attributes,
+                    &player.status_effects,
+                ),
+            )
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(ability))
+        })
     }
 
     /// Gives each player's mana back at `now_ms` (its max and regen by the stats of the
@@ -1047,23 +804,15 @@ impl SimWorld {
         let mut query = self.world.query::<(Entity, &mut Player)>();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            let item = player
-                .gear
-                .as_ref()
-                .and_then(Gear::main_weapon)
-                .map_or("", |(item, _)| item);
-            let stats = PlayerHolder::of(
+            let stats = content.attribute_bonuses.stats_of(abilities_on(
                 (&data, &content),
                 (
                     &player.masteries,
                     player.gear.as_ref(),
                     &player.attributes,
                     &player.status_effects,
-                    player.number,
                 ),
-                item,
-            )
-            .stats();
+            ));
             player.abilities.mana.set_stats(stats);
             player.abilities.mana.regen(now_ms);
             for event in player.abilities.take_events() {
@@ -1770,7 +1519,6 @@ mod tests {
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
-    #[cfg(feature = "local-data")]
     use crate::mobs::mob_entity;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
 
@@ -1804,7 +1552,6 @@ mod tests {
                 cooldown: SHARE,
                 ..AbilityStats::default()
             },
-            key: 0,
             counter: 5,
             now_ms: NOW,
             server_ms: SERVER_MS,
@@ -2051,21 +1798,6 @@ mod tests {
         assert_eq!(world.spell_areas.len(), 3, "open through its life");
         world.tick_spell_areas(NOW + LASTING_MS);
         assert!(world.spell_areas.is_empty(), "closed at its end");
-    }
-
-    /// `IfItemInSlot` holds for the slots of the gear that hold an item: the weapon in the hand
-    /// and the main-hand options with a weapon, not an empty option.
-    #[test]
-    fn the_filled_slots_are_those_of_the_worn_weapons() {
-        let gear = super::super::gear::tests::gear_with_staff();
-        let filled = filled_slots(&gear);
-        assert!(filled.contains(&cage_sources::ACTIVE_MAIN_HAND));
-        assert!(filled.contains(&"MAIN_HAND_OPTION_1") && filled.contains(&"MAIN_HAND_OPTION_2"));
-        assert!(!filled.contains(&"MAIN_HAND_OPTION_3"), "an empty option");
-        assert_eq!(
-            filled.contains(&cage_sources::OFF_HAND),
-            gear.off_hand_weapon().is_some()
-        );
     }
 
     /// No mana comes back while one stop of the script runs, nor for that time after it.

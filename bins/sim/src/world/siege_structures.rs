@@ -1544,17 +1544,14 @@ pub(crate) mod tests {
         let mut source = crate::combat::test_support::test_source();
         let (_, level_row) = source.levels[0];
         source.levels.push((FIRST_LEVEL, level_row));
-        crate::world::tests::replace_combat_data(
-            &mut world,
-            std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
-                nw_content::combat::CombatData::build(
-                    source,
-                    &nw_content::combat::CombatRows::default(),
-                )
-                .expect("data")
-                .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-            )),
-        );
+        world.combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
+            nw_content::combat::CombatData::build(
+                source,
+                &nw_content::combat::CombatRows::default(),
+            )
+            .expect("data")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+        ));
         let number = repeater_body(&world).number;
         assert!(
             world.structure_places(attacker).is_empty(),

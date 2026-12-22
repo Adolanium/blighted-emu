@@ -47,8 +47,7 @@ use crate::objectives::Event;
 
 /// The sprint delay that a reload, a shot, an attack or a landing puts on (`NoSprint`, 0.85 s).
 /// The sprint lists test it by name (`Sprint_Start`, `Sprint`: `Not StatusEffect`), so it keeps
-/// a new sprint from starting; the engine test `IfCanSprint` does not read it (its rule:
-/// `nw_sim_core::cage_runner`). Observed (retail client traces 2026-12-16 a, b and d and
+/// a new sprint from starting; the engine test `IfCanSprint` does not read it. Observed (retail client traces 2026-12-16 a, b and d and
 /// 2026-12-17 a): after a dodge the musket reload started again and `Sprint_Start` waited the
 /// delay's 0.85 s (2 of 2), yet 2 of 2 `Nav_Stop` starts at 4.5 m/s or more with the delay on
 /// picked the `Sprint` row (2026-12-16 d record 6784, `Nav_Stop_2H_Ranged_Stand_Sprint`); ours

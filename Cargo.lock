@@ -3443,6 +3443,7 @@ dependencies = [
  "async-nats",
  "bytes",
  "futures-util",
+ "nw-formats",
  "nw-messages",
  "nw-sim-core",
  "postcard",

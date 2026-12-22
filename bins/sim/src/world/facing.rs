@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The facing the player script runner reads for a keyboard record with the strafe camera on
-//! ([`super::cage::runner_facing_yaw`]), and the body's facing before its first record
+//! The facing of a keyboard record with the strafe camera on, and the body's facing before its first record
 //! (`Player::body_facing`): the camera's yaw, or the way an attack lunges while it moves the
 //! body.
 //!

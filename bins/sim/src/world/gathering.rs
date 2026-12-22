@@ -446,7 +446,7 @@ impl OpenGather {
 }
 
 /// The impacts of a player's gather swings: when the latest one started. A swing's impact is
-/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::cage::step`]).
+/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::script_step::run_record`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct GatherImpacts {
     /// The marker holds after the latest record.
@@ -471,16 +471,9 @@ impl GatherImpacts {
     }
 }
 
-/// What the player script runner reads of a player's open gather ([`super::cage::step`]).
+/// What the player's script reads of its open gather ([`super::script_step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct CageGather<'a> {
-    /// The gatherable's gathering action ([`Gatherable::action`]): its Mannequin tag is the one
-    /// the source `InteractingGatherable` gives the tag state
-    /// ([`nw_content::player_cage::PlayerCage::gather_tag`]).
-    pub(super) action: Option<&'a str>,
-    /// The gatherable's fragment ([`Gatherable::fragment`]): the gather plays it in place of its
-    /// own.
-    pub(super) fragment: Option<&'a str>,
+pub(super) struct ScriptGather<'a> {
     /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
     /// ([`super::gear::Gear::hold_tool`]).
     pub(super) tool_slot: Option<u32>,
@@ -488,14 +481,12 @@ pub(super) struct CageGather<'a> {
     pub(super) kind: Option<&'a str>,
 }
 
-/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player
-/// script runner reads it; `None` when the player gathers nothing.
-pub(super) fn cage_gather(open: &[OpenGather], number: u64) -> Option<CageGather<'_>> {
+/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player's
+/// script reads it; `None` when the player gathers nothing.
+pub(super) fn script_gather(open: &[OpenGather], number: u64) -> Option<ScriptGather<'_>> {
     open.iter()
         .find(|gather| gather.number == number)
-        .map(|gather| CageGather {
-            action: gather.gatherable.action.as_deref(),
-            fragment: gather.gatherable.fragment.as_deref(),
+        .map(|gather| ScriptGather {
             tool_slot: tool_slot(&gather.gatherable),
             kind: gather.gatherable.gathering_type.as_deref(),
         })
@@ -3703,30 +3694,28 @@ pub(crate) mod tests {
         );
     }
 
-    /// The runner reads the open gather of its own player only: the vein's gathering action, no
-    /// fragment of its own, and the Mining tool slot; none once the gather ends.
+    /// The script reads the open gather of its own player only: the vein's gathering type and
+    /// the Mining tool slot; none once the gather ends.
     #[test]
-    fn the_runner_reads_the_gathering_action_and_tool_slot_of_the_own_open_gather() {
+    fn the_script_reads_the_gathering_type_and_tool_slot_of_the_own_open_gather() {
         let (mut world, entity) = admitted();
-        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None);
+        assert_eq!(script_gather(&world.open_gathers, NUMBER), None);
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
         assert_eq!(
-            cage_gather(&world.open_gathers, NUMBER),
-            Some(CageGather {
-                action: Some(MINING_ACTION),
-                fragment: None,
+            script_gather(&world.open_gathers, NUMBER),
+            Some(ScriptGather {
                 tool_slot: Some(MINING_SLOT),
                 kind: Some(MINING_ACTION),
             })
         );
         assert_eq!(
-            cage_gather(&world.open_gathers, NUMBER + 1),
+            script_gather(&world.open_gathers, NUMBER + 1),
             None,
             "another player's"
         );
         let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
         world.gathers_due(end_ms);
-        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None, "ended");
+        assert_eq!(script_gather(&world.open_gathers, NUMBER), None, "ended");
     }
 
     /// A gather with the Strength 300 threshold's single swing chance at certainty ends at the

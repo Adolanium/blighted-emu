@@ -458,26 +458,30 @@ fn each_weapon(play: impl Fn(&str, &str) -> Vec<String> + Sync) -> Vec<String> {
     })
 }
 
+/// The active points of the weapon tree of `item`.
+fn ability_points(item: &str) -> Vec<&'static PointRule> {
+    let content = &installed().content;
+    let tree = content
+        .kill_rewards
+        .weapon_mastery(item)
+        .and_then(|mastery| content.progression.mastery(mastery))
+        .unwrap_or_else(|| panic!("{item} has no weapon tree"));
+    content
+        .progression
+        .points
+        .points()
+        .filter(|point| point.active && point.pool == tree.crc)
+        .collect()
+}
+
 /// Each active ability of each weapon tree plays, and an attack after it.
 #[test]
 fn every_ability_plays_with_no_script_error() {
     use ClientKey as Key;
     const KEYS: [Key; 3] = [Key::Ability1, Key::Ability2, Key::Ability3];
-    let content = &installed().content;
-    let errors = each_weapon(|item, class| {
+    let errors = each_weapon(|item, _| {
         let mut errors = Vec::new();
-        let tree = content
-            .kill_rewards
-            .weapon_mastery(item)
-            .and_then(|mastery| content.progression.mastery(mastery))
-            .unwrap_or_else(|| panic!("{class} has no weapon tree"));
-        let points: Vec<&PointRule> = content
-            .progression
-            .points
-            .points()
-            .filter(|point| point.active && point.pool == tree.crc)
-            .collect();
-        for keys in points.chunks(KEYS.len()) {
+        for keys in ability_points(item).chunks(KEYS.len()) {
             let mut drive = Drive::new(&[item], true);
             drive.learns(keys);
             drive.tap(Key::Weapon1, REST);
@@ -534,10 +538,12 @@ fn a_hit_player_plays_its_reaction_with_no_script_error() {
     assert_no_error(&errors);
 }
 
+/// The records of a run from rest to the full sprint.
+const TO_FULL_SPEED: usize = 200;
+
 /// A long sprint goes faster on a road, by the share of the road's effect.
 #[test]
 fn a_sprint_on_a_road_is_faster() {
-    const TO_FULL_SPEED: usize = 200;
     const SHARE_NEAR: f32 = 0.01;
     let sprint_m = |road_share: f32| {
         let mut drive = Drive::new(&[], false);
@@ -558,6 +564,88 @@ fn a_sprint_on_a_road_is_faster() {
         (faster - ROAD_SPRINT_SPEED_MOD).abs() < SHARE_NEAR,
         "{on} m on a road, {off} m off it"
     );
+}
+
+/// The stance and the movement accuracy of the guns and the bow follow what the script plays: the
+/// retail values at rest, with an aim, crouched and in an ability.
+#[test]
+fn the_accuracy_of_a_gun_and_a_bow_follows_the_script() {
+    use ClientKey as Key;
+    const AT_REST: f32 = 12.25;
+    const CROUCHED: f32 = 12.5;
+    let item = |class: &str| {
+        let mut weapons = installed().weapons.iter();
+        let (item, _) = weapons.find(|(_, own)| own.contains(class)).expect(class);
+        item.as_str()
+    };
+    let weapons = [
+        ("Musket", AT_REST, 13.0, -5.0),
+        ("Blunderbuss", 12.0, 25.0, 0.0),
+        ("Bow", AT_REST, 25.0, -5.0),
+    ];
+    for (class, drawn, aimed, run) in weapons {
+        let mut drive = Drive::new(&[item(class)], false);
+        let stance = |drive: &mut Drive, phase: &str| {
+            let played = drive.ends(phase);
+            assert_no_error(&drive.errors);
+            (drive.player().slayer.stance_accuracy(), played)
+        };
+        drive.hold(&[], REST);
+        assert_eq!(stance(&mut drive, "log in").0, AT_REST, "{class} away");
+        drive.tap(Key::Weapon1, REST);
+        assert_eq!(stance(&mut drive, "draw").0, drawn, "{class} drawn");
+        drive.hold(&[Key::Block], HOLD);
+        let (value, played) = stance(&mut drive, "aim");
+        assert_eq!(value, aimed, "{class} aimed: {played:?}");
+        drive.hold(&[], REST);
+        assert_eq!(stance(&mut drive, "aim ends").0, drawn, "{class} lowered");
+        drive.hold(&[Key::Forward], REST);
+        let movement = drive.player().slayer.remote_movement_accuracy();
+        assert_eq!(movement, run, "{class} runs");
+        drive.hold(&[Key::Forward], TO_FULL_SPEED);
+        assert_eq!(stance(&mut drive, "sprint").0, drawn, "{class} sprints");
+        drive.hold(&[], REST);
+        drive.tap(Key::Sheathe, REST);
+        drive.tap(Key::Crouch, REST);
+        assert_eq!(stance(&mut drive, "crouch").0, CROUCHED, "{class} away");
+    }
+    // the stance and the movement of each ability, and whether it gives them for one tick only
+    let abilities = [
+        ("Bow", "Ability_Bow_RapidShot", (AT_REST, 10.0), false),
+        (
+            "Blunderbuss",
+            "Ability_Blunderbuss_ClawShot",
+            (0.0, 75.0),
+            true,
+        ),
+    ];
+    for (class, ability, own, one_tick) in abilities {
+        let weapon = item(class);
+        let mut drive = Drive::new(&[weapon], true);
+        let points = ability_points(weapon);
+        let point = points
+            .iter()
+            .find(|point| point.id.eq_ignore_ascii_case(ability))
+            .expect("the point of the ability");
+        drive.learns(&[point]);
+        drive.tap(Key::Weapon1, REST);
+        drive.ends("draw");
+        let accuracy = |drive: &Drive| {
+            let slayer = &drive.player().slayer;
+            (slayer.stance_accuracy(), slayer.remote_movement_accuracy())
+        };
+        let before = accuracy(&drive);
+        let mut ticks = 0;
+        for keys in std::iter::repeat_n(&[Key::Ability1][..], TAP).chain([&[][..]; 2 * REST]) {
+            drive.hold(keys, 1);
+            ticks += usize::from(accuracy(&drive) == own);
+        }
+        let played = drive.ends(ability);
+        assert_no_error(&drive.errors);
+        assert!(ticks > 0, "{ability} gave none: {played:?}");
+        assert_eq!(ticks == 1, one_tick, "{ability} gave it {ticks} ticks");
+        assert_eq!(accuracy(&drive), before, "{ability} ends: {played:?}");
+    }
 }
 
 /// The push of a hit moves the player its way by most of its metres, once, and a hit with no

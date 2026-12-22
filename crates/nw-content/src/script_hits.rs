@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use nw_formats::objectstream::lowercase_crc32;
 
-use crate::player_abilities::{AbilityList, SpellRow};
+use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{AttackHit, BasicAttack, MeleeShape, PlayerAttacks, Stance};
 
 /// The separators of the tags in a stance's `MannequinTag` cell.
@@ -52,30 +52,20 @@ pub struct ScriptHits {
 }
 
 impl ScriptHits {
-    /// The hits of the basic attacks `attacks` and of the ability lists `lists`.
+    /// The hits of the basic attacks `attacks` and of the abilities `abilities`.
     #[must_use]
-    pub fn of<'a>(
-        attacks: &PlayerAttacks,
-        lists: impl IntoIterator<Item = &'a AbilityList>,
-    ) -> Self {
+    pub fn of(attacks: &PlayerAttacks, abilities: &PlayerAbilities) -> Self {
         let mut hits = Self::default();
         let mut stances: Vec<(u32, &Stance)> = attacks.stances().collect();
         stances.sort_unstable_by_key(|(key, _)| *key);
         for (_, stance) in stances {
             hits.add_stance(stance, &[]);
         }
-        for list in lists {
-            for fragment in &list.fragments {
-                if let Some(attack) = &fragment.hit {
-                    hits.add_attack(attack, lower(&fragment.tags));
-                }
-                for cast in &fragment.casts {
-                    hits.add_spell(&cast.spell);
-                }
-            }
-            for cast in list.actions.iter().flat_map(|action| &action.casts) {
-                hits.add_spell(&cast.spell);
-            }
+        for hit in &abilities.hits {
+            hits.add_attack(&hit.attack, lower(&hit.tags));
+        }
+        for spell in &abilities.spells {
+            hits.add_spell(spell);
         }
         hits
     }
