@@ -573,8 +573,8 @@ pub enum StepAction {
     ConsumeAmmo(Option<u32>),
     /// The player is immune to hits (true) or not, and what the hit shows, if it shows one.
     Immune(bool, Option<String>),
-    /// Hits on the player are critical (true) or not. (Inferred: the client only keeps the flag
-    /// at `+0xaa8` of the component.)
+    /// A crit window opens (true) or closes. The client only keeps the flag, at `+0xaa8` of the
+    /// component; its use is Unknown.
     CritWindow(bool),
     /// The item in the active paperdoll slot is used.
     UseItem,
