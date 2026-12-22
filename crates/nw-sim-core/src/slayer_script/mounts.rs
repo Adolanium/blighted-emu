@@ -131,13 +131,17 @@ const MOVEMENT_REST: i64 = 0x1ac;
 const SURFACE_BYTES: u32 = QWORD;
 const LEFT_SHIFT: u32 = u8::BITS;
 
-/// The mount of a player.
+/// The mount a player rides or summons, or the one it chose, on foot: the client's component keeps
+/// its id and type after a dismount (`FUN_1438e7920` clears neither), and the dismount
+/// (`FUN_1423f9720`) takes its sequence from the type's row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RiddenMount {
     /// Its id: the lowercase CRC-32 of its `MountId`.
     pub id: u32,
     /// The lowercase CRC-32 of its type (`MountType`).
     pub kind: u32,
+    /// The player summons it.
+    pub summoning: bool,
     /// How it moves; `None` before the rider sits on it.
     pub now: Option<MountNow>,
     /// The rider's walk key is on.
@@ -392,7 +396,7 @@ pub(super) fn answer(
         _ if function == MOVEMENT_ROW.1 => {
             pointer(now.and(machine.host.components.mount_rows.movement))
         }
-        _ if function == SUMMONING.1 => flag(mount.is_some() && !riding),
+        _ if function == SUMMONING.1 => flag(mount.is_some_and(|mount| mount.summoning)),
         _ if function == SUMMON_OVER.1 => flag(mount.is_some_and(|mount| mount.summon_over)),
         _ if function == AUTO_DASH.1 => flag(mount.is_some_and(|mount| mount.auto_dash)),
         _ if function == SLOW_WALK.1 => flag(now.is_some_and(|now| now.slow_walk)),
@@ -500,6 +504,7 @@ mod local_data_tests {
     fn ridden() -> RiddenMount {
         let paces = paces();
         RiddenMount {
+            summoning: false,
             now: Some(MountNow {
                 paces,
                 pace: paces.on_road,
@@ -614,6 +619,14 @@ mod local_data_tests {
         let (mut machine, objects) = player();
         for (riding, ridden, asked) in [
             (false, None, StepAction::SummonMount),
+            (
+                false,
+                Some(RiddenMount {
+                    summoning: false,
+                    ..mount()
+                }),
+                StepAction::SummonMount,
+            ),
             (false, Some(mount()), StepAction::LeaveMount(INTERACT)),
             (true, Some(ridden()), StepAction::LeaveMount(INTERACT)),
         ] {
