@@ -89,6 +89,12 @@ const SCRIPT_HOLD_M: f32 = 0.4;
 /// how far over its rest a body that starts to fall off a rim still stands, m. Inferred: the
 /// client's own trace stands at gaps up to 0.167 and not at 0.350, its tolerance is Unknown
 const RIM_STAND_M: f32 = 0.2;
+/// how far over its rest a scripted body still rests on it, m. Inferred: our choice, a crack
+const REST_GAP_M: f32 = 0.01;
+/// how many records a scripted body that ran off its floor keeps its height before it falls.
+/// Observed (client trace 2026-12-23, ramp tops at records 1256, 1574, 1738, 2150 and 3166): one
+/// more along the slope, one level, then down. Inferred: a count and not a distance
+const HOVER_RECORDS: u8 = 2;
 /// The radius of the player's capsule, m (`slices/player.dynamicslice`: the character's capsule
 /// shape, radius 0.41).
 pub const PLAYER_RADIUS_M: f32 = 0.41;
@@ -986,6 +992,9 @@ pub struct Character {
     jump_held: bool,
     /// How fast gravity pulls it down in the air while its script moves it, m/s.
     script_fall_mps: f32,
+    /// how many records in a row it started off its floor while its script moves it on it
+    /// ([`HOVER_RECORDS`])
+    script_hovered: u8,
     /// The jump under way started on the move (not a standing jump).
     moving_jump: bool,
     /// The speed a moving jump holds on the ground plane ([`Character::holds_jump_speed`]).
@@ -2228,6 +2237,7 @@ impl Character {
             vertical: Vertical::Grounded,
             jump_held: false,
             script_fall_mps: 0.0,
+            script_hovered: 0,
             moving_jump: false,
             jump_speed_mps: 0.0,
             jump_liftoff_vel: [0.0, 0.0],
@@ -2593,6 +2603,7 @@ impl Character {
         self.position = at;
         self.vertical = Vertical::Grounded;
         self.script_fall_mps = 0.0;
+        self.script_hovered = 0;
     }
 
     /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
@@ -2607,6 +2618,7 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
         self.script_fall_mps = 0.0;
+        self.script_hovered = 0;
         self.dodge = None;
     }
 
@@ -4135,7 +4147,8 @@ impl Character {
     /// gravity is on, and is 0 else. So a jump holds its height over a drop until its clip lifts
     /// it. A body on a rim falls as soon as no floor holds its middle
     /// ([`Self::script_floor_holds`]), and still stands while its round bottom is at the rim
-    /// ([`RIM_STAND_M`]).
+    /// ([`RIM_STAND_M`]). A body that runs off its floor onto a lower one keeps its height for
+    /// [`HOVER_RECORDS`] and then falls: no client code puts it down on the lower floor.
     fn script_height(
         &mut self,
         next: &mut Position,
@@ -4159,14 +4172,35 @@ impl Character {
             && ground
                 .floor_at(next.x, next.y, next.z)
                 .is_some_and(|floor| floor < next.z);
-        self.script_fall_mps = if (on_floor && !leaves_rim) || step.gravity <= 0.0 {
+        self.script_hovered = if !on_floor || self.rests_on_floor(ground) {
+            0
+        } else {
+            self.script_hovered.saturating_add(1)
+        };
+        let supported = on_floor && !leaves_rim && (lifts || self.script_hovered <= HOVER_RECORDS);
+        self.script_fall_mps = if supported || step.gravity <= 0.0 {
             0.0
         } else {
             self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
-            self.follow_floor(next, ground);
-            self.walk(next, NO_MORE_SLOPE_M, ground, swim_climbs);
+            let rise_m = self.follow_floor(next, ground);
+            let (swim, _) = swim_climbs;
+            let height_m = start.z + rise_m - self.script_fall_mps * dt_s;
+            let over_m = ground
+                .floor_at(next.x, next.y, start.z)
+                .map(|floor| height_m - floor.max(swim))
+                .filter(|over_m| *over_m > 0.0 && step.gravity > 0.0 && !self.swimming);
+            let Some(over_m) = over_m else {
+                self.script_fall_mps = 0.0;
+                self.walk(next, NO_MORE_SLOPE_M, ground, swim_climbs);
+                return;
+            };
+            next.z = height_m;
+            *next = keep_head_room(ground, start, *next, self.capsule_shape());
+            if over_m > RIM_STAND_M && self.script_fall_mps > 0.0 {
+                self.vertical = Vertical::Falling(-self.script_fall_mps);
+            }
             return;
         }
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
@@ -4194,17 +4228,29 @@ impl Character {
     }
 
     /// turns a scripted step to `next` along the slope under the middle, as long as before
-    /// ([`floor_steepness`]). a swimmer has no floor under it
-    fn follow_floor(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) {
+    /// ([`floor_steepness`]), and gives how far it goes up. a swimmer has no floor under it
+    fn follow_floor(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) -> f32 {
         let start = self.position;
         let distance = start.horizontal_distance(*next);
         if self.swimming || distance <= f32::EPSILON {
-            return;
+            return 0.0;
         }
         let way = [(next.x - start.x) / distance, (next.y - start.y) / distance];
-        let along = floor_steepness(ground, start, way).hypot(1.0).recip();
+        let steepness = floor_steepness(ground, start, way);
+        let along = steepness.hypot(1.0).recip();
         next.x = start.x + (next.x - start.x) * along;
         next.y = start.y + (next.y - start.y) * along;
+        steepness * distance * along
+    }
+
+    /// whether a scripted body's round bottom is on a floor ([`REST_GAP_M`]): the support bit of
+    /// the client's controller (`FUN_142a256a0`). Water holds a swimmer
+    fn rests_on_floor(&self, ground: &(impl Ground + ?Sized)) -> bool {
+        let Position { x, y, z } = self.position;
+        self.swimming
+            || ground
+                .floor_at(x, y, z)
+                .is_none_or(|floor| z - floor <= REST_GAP_M)
     }
 
     /// whether a scripted body that falls to `next` comes down on a rim its round bottom does not
@@ -4571,6 +4617,45 @@ mod tests {
             assert!(
                 (went_m - client_m).abs() < CLOSE_M,
                 "went {went_m}, the client {client_m}"
+            );
+        }
+    }
+
+    /// the client's own trace of 2026-12-23, records 1257 to 1260, the pull of the old corrections
+    /// taken out: a sprint over the top of a ramp goes on up, then level, then falls. ours went
+    /// down onto the lower floor at once, 0.073 m in the first record
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_run_over_a_ramp_top_falls_free() {
+        const START: Position = Position {
+            x: 7399.782,
+            y: 3729.912,
+            z: 111.277,
+        };
+        /// the way asked, and how far the client went up
+        const RECORDS: [([f32; 2], f32); 4] = [
+            ([-0.1115, 0.1456], 0.117),
+            ([-0.115, 0.142], 0.0),
+            ([-0.116, 0.142], -0.011),
+            ([-0.117, 0.141], -0.022),
+        ];
+        /// the trace's places are rounded to 1 mm
+        const TRACE_CLOSE_M: f32 = 0.004;
+        let (ground, sea) = open_world();
+        let mut character = Character::new(START);
+        for (move_m, client_up_m) in RECORDS {
+            let before = character.position();
+            let step = ScriptedStep {
+                move_m,
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            character.step_scripted(input(1, 0), step, &ground, sea);
+            let up_m = character.position().z - before.z;
+            assert!(
+                (up_m - client_up_m).abs() < TRACE_CLOSE_M,
+                "went up {up_m}, the client {client_up_m}"
             );
         }
     }
