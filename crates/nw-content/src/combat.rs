@@ -1819,15 +1819,11 @@ impl CombatData {
         self.player_rows.get(&row).map(String::as_str)
     }
 
-    /// The spell a player's script casts, by the CRC-32 of its lower-case id: the one of the
-    /// player's own tables, else its `SpellData` row. `None` for an unknown id, and for a spell
-    /// that flies and whose flight no table has.
+    /// The spell a player's script casts, by the CRC-32 of its lower-case id. `None` for an
+    /// unknown id, and for a spell that flies and has no flight in the data.
     #[must_use]
     pub fn script_spell(&self, id: u32) -> Option<&SpellRow> {
-        self.script_hits.spell(id).or_else(|| {
-            let spell = self.mob_spells.get(self.spell_names.get(&id)?)?;
-            (!spell.flies).then_some(&spell.row)
-        })
+        self.script_hits.spell(id)
     }
 
     /// The time, seconds, over which the spell `id` of a player's script (CRC-32 of its

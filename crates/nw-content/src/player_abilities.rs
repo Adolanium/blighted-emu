@@ -293,7 +293,7 @@ pub struct PlayerAbilities {
     pub inputs: Vec<String>,
     /// The hits and shots of the ability fragments.
     pub hits: Vec<FragmentHit>,
-    /// The spells the abilities cast, each once.
+    /// The spells of the game data, each once; a flying one only with its flight.
     pub spells: Vec<SpellRow>,
     /// The cooldowns of the weapons.
     pub cooldowns: Vec<WeaponCooldowns>,
