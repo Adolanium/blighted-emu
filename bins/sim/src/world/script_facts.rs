@@ -18,6 +18,7 @@ use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::buses::PlayerAbilities;
 use nw_sim_core::slayer_script::components::{
     Gauge, InteractionPlace, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, RoadUnder,
+    StatMultipliers,
 };
 use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
 use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
@@ -48,12 +49,6 @@ const MAY_DODGE: u8 = 1 << 3;
 const SILENCED: u8 = 1 << 4;
 const STUNNED: u8 = 1 << 5;
 const _: () = assert!(CONTROL_FREE == MAY_SPRINT | MAY_RUN | MAY_NAVIGATE | MAY_DODGE);
-
-/// What a player's stat multipliers make of a mana cost. The client takes it from its
-/// `StatMultiplierTable` (message 1525), which retail sent empty in every capture (1,032,
-/// research repository `notes/findings/2026-11-05-open-world-capture-coverage.md`), as this
-/// server does.
-const MANA_COST_SCALE: f32 = 1.0;
 
 /// The control byte of a player whose status effects hold it so.
 pub(super) const fn control_byte(control: Control) -> u8 {
@@ -265,7 +260,7 @@ pub(super) fn script_state(
             now: player.abilities.mana.current,
             most: player.abilities.mana.max,
         },
-        mana_cost_scale: MANA_COST_SCALE,
+        multipliers: StatMultipliers::default(),
         grit: Gauge {
             now: vitals.grit.value_at(now_ms),
             most: GRIT_MAX,

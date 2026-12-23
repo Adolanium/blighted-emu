@@ -17,15 +17,17 @@ use std::sync::Arc;
 
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::generated::Tables;
+use nw_content::mounts::MountSurface;
 use nw_content::status_effects::{JumpModifier, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
+use super::abilities::stacked;
 use super::extras::INTERACTOR_FREE;
 use super::facets::{self, FacetObjects, TRAVERSAL_KINDS, TraversalPoint};
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::mounts::{self, MountRows, RiddenMount, RiderSequences};
-use super::player::PlayerHost;
+use super::player::{PlayerHost, input_record};
 use super::steps::{StepAction, StepEvent};
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value, WORD};
 
@@ -169,6 +171,29 @@ const MANA_COST_OUT: usize = 3;
 /// entity. Its one use in the ctx is the mana cost (`FUN_144894680`, ctx `0xff0`), with the
 /// entity id of the `VitalsComponent` (`+0x58`) and the stat [`STAT_MANA_COST`].
 pub(super) const STAT_MULTIPLIER: u64 = 0x1_4257_4620;
+/// `FUN_14488c440`, the ctx's entry `0xb48`: (ctx, stat, flag, least, most, mounted). Asks the
+/// `StatMultiplierTableComponent` (interface entry `0x10`, `FUN_143feb9e0`) for the stat, holds it
+/// between least (1 at most) and most (1 at least) and puts it in the input record, where the
+/// ctx's entries that move the body by the keys (`0xa00` `FUN_14488dc00`, `0xa08`
+/// `FUN_14488f510`) take it. The sprint (`FUN_142402bb0`), the roll (`FUN_1423ed7d0`), the walk
+/// (`FUN_1423fd8e0`), the emotes (`FUN_1423ef1f0`) and the mount (`FUN_1423fb3a0`) ask it.
+pub(super) const SPEED_MULTIPLIER: u64 = 0x1_4488_c440;
+const SPEED_STAT_ARGUMENT: usize = 1;
+const SPEED_FLAG_ARGUMENT: usize = 2;
+const SPEED_LEAST_ARGUMENT: usize = 3;
+/// Its arguments on the stack.
+const SPEED_MOST_ON_STACK: usize = 0;
+const SPEED_MOUNTED_ON_STACK: usize = 1;
+/// The stat numbers of the speeds, as the client's `STAT_MULTIPLIER` enum has them
+/// (`FUN_143ff1970`): `MoveSpeedMod`, `SprintSpeedMod` and the end of the enum, a stat no table
+/// has, so its multiple is 1.
+const STAT_MOVE_SPEED: u128 = 0x34;
+const STAT_SPRINT_SPEED: u128 = 0x35;
+const STAT_END: u128 = 0x55;
+/// The input record's speed multiple (1 in a new record, `FUN_142a1e3a0`), and the flag after it
+/// (its meaning is Unknown).
+const RECORD_SPEED_SCALE: i64 = 0x18;
+const RECORD_SPEED_FLAG: i64 = 0x1c;
 /// Whether the road under the player (`FUN_145c52f40`: the terrain's `roads` layer, 0 when the
 /// player is farther from the terrain than the asked height) compares with a value: the ctx's
 /// entry `0xa58` (`FUN_144899640`: test, value, height). The server has no client terrain, so
@@ -494,6 +519,36 @@ pub struct RoadUnder {
     pub off_terrain_m: f32,
 }
 
+/// What a player's `StatMultiplierTableComponent` multiplies by, for the stats the script asks
+/// for: 1 changes nothing. The client reads its own from message 1525
+/// ([`nw_messages::stat_multipliers`]), so both must hold the same values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatMultipliers {
+    /// A mana cost (`ManaCost`, stat `0x33`).
+    pub mana_cost: f32,
+    /// The speed of a walk (`MoveSpeedMod`, stat `0x34`).
+    pub move_speed: f32,
+    /// The speed of a sprint and a roll (`SprintSpeedMod`, stat `0x35`).
+    pub sprint_speed: f32,
+    /// The speed of a mount's dash on a road (`MountOnRoadDashSpeedMod`, stat `0x48`).
+    pub on_road_dash: f32,
+    /// The speed of a mount's dash off the roads (`MountOffRoadDashSpeedMod`, stat `0x49`).
+    pub off_road_dash: f32,
+}
+
+impl Default for StatMultipliers {
+    /// Each 1, as a player with no effects has them.
+    fn default() -> Self {
+        Self {
+            mana_cost: 1.0,
+            move_speed: 1.0,
+            sprint_speed: 1.0,
+            on_road_dash: 1.0,
+            off_road_dash: 1.0,
+        }
+    }
+}
+
 /// The server's state of a player that the script reads from the player's components, but for
 /// its hits ([`set_hit`]) and cooldowns ([`set_cooldowns`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -504,8 +559,8 @@ pub struct PlayerState {
     pub stamina: Gauge,
     /// The mana.
     pub mana: Gauge,
-    /// What its effects multiply a mana cost by.
-    pub mana_cost_scale: f32,
+    /// What its stats multiply by.
+    pub multipliers: StatMultipliers,
     /// The grit.
     pub grit: Gauge,
     /// The grit is on.
@@ -574,7 +629,7 @@ impl Default for PlayerState {
             vitals: PlayerVitals::default(),
             stamina: Gauge::default(),
             mana: Gauge::default(),
-            mana_cost_scale: 1.0,
+            multipliers: StatMultipliers::default(),
             grit: Gauge::default(),
             grit_active: false,
             charge: Gauge::default(),
@@ -1245,6 +1300,7 @@ pub(super) fn answer(
         _ if method == MANA_MOST.1 => float(state.mana.most),
         _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
         STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
+        SPEED_MULTIPLIER => return Some(speed_multiplier(machine, arguments)),
         ON_ROAD => return Some(on_road(state.road, arguments)),
         COMBAT_STATUS => return Some(combat_status(state.in_combat, arguments)),
         _ if method == HIT_WINDOW_CLOSES.1 => return Some(close_hit_window(machine, arguments)),
@@ -1373,9 +1429,55 @@ fn stat_multiplier(
             STAT_MULTIPLIER,
         ))));
     }
-    let scale = Value::of_float(machine.host.components.state.mana_cost_scale);
+    let scale = Value::of_float(machine.host.components.state.multipliers.mana_cost);
     machine.write(arguments.integers[0].memory()?, DWORD, scale)?;
     Ok(flag(true))
+}
+
+/// Answers [`SPEED_MULTIPLIER`]. A mount that dashes asks for the stat of its surface; on a
+/// surface with none the record keeps its multiple.
+fn speed_multiplier(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let stat = machine.read(arguments.integers[SPEED_STAT_ARGUMENT].memory()?, BYTE)?;
+    let PlayerState {
+        multipliers, mount, ..
+    } = machine.host.components.state;
+    let mounted = is_set(stacked(arguments, SPEED_MOUNTED_ON_STACK)?.part(0, BYTE)?)?;
+    let dash = mount
+        .and_then(|mount| mount.now)
+        .filter(|now| mounted && now.dashing);
+    let scale = match (dash, stat.bits()?) {
+        (Some(now), _) => match now.surface {
+            MountSurface::OnRoad => Some(multipliers.on_road_dash),
+            MountSurface::OffRoad => Some(multipliers.off_road_dash),
+            MountSurface::InVeryShallowWater
+            | MountSurface::InShallowWater
+            | MountSurface::InDeepWater => None,
+        },
+        (None, STAT_MOVE_SPEED) => Some(multipliers.move_speed),
+        (None, STAT_SPRINT_SPEED) => Some(multipliers.sprint_speed),
+        (None, STAT_END) => Some(1.0),
+        (None, _) => {
+            return Err(MachineError::NoCall(Target::Code(Code::Function(
+                SPEED_MULTIPLIER,
+            ))));
+        }
+    };
+    let record = input_record(machine, arguments)?;
+    if let Some(scale) = scale {
+        let least = arguments.floats[SPEED_LEAST_ARGUMENT].float()?.min(1.0);
+        let most = stacked(arguments, SPEED_MOST_ON_STACK)?
+            .part(0, DWORD)?
+            .float()?
+            .max(1.0);
+        let scale = Value::of_float(scale.clamp(least, most));
+        machine.write(record.at(RECORD_SPEED_SCALE), DWORD, scale)?;
+    }
+    let on = is_set(arguments.integers[SPEED_FLAG_ARGUMENT])?;
+    write_flag(&mut machine.host, record.at(RECORD_SPEED_FLAG), on)?;
+    Ok(Returned::integer(Value::Bits(0)))
 }
 
 /// Answers [`COMBAT_STATUS`] for a player that is `in_combat`. The sim keeps no combat with
@@ -1972,13 +2074,16 @@ pub(super) mod local_data_tests {
                 ..ComponentTables::default()
             }),
         );
-        let mut pays = |cost, mana_cost_scale| {
+        let mut pays = |cost, mana_cost| {
             let state = PlayerState {
                 mana: Gauge {
                     now: 40.0,
                     most: FULL,
                 },
-                mana_cost_scale,
+                multipliers: StatMultipliers {
+                    mana_cost,
+                    ..StatMultipliers::default()
+                },
                 ..PlayerState::default()
             };
             give(&mut machine, &objects, state);
