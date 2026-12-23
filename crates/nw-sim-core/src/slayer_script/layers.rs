@@ -14,7 +14,7 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
-use super::value::{Address, DWORD, QWORD, Value, WORD, signed};
+use super::value::{Address, BYTE, DWORD, QWORD, Value, WORD, signed};
 
 /// The instance's layer vector: its first and its end pointer.
 const LAYERS_START: i64 = 0x190;
@@ -44,14 +44,25 @@ const LAYER_RUN: i64 = 0x2a0;
 /// (`FUN_14608c230`), of the same state too. A sequence that starts inside a state leaves it, and
 /// the client takes a layer of the server as started again by this number (`FUN_1460841f0`).
 const LAYER_STARTED: i64 = 0x220;
-/// The animations a layer plays: the first and the end pointer of a vector of its own, whose
-/// parts hold the animation's item (its first field gives the record with the animation's index),
-/// and the animation's time before the last update and after it, seconds (`FUN_14608d970`).
-const PLAYED_START: i64 = 0x78;
-const PLAYED_END: i64 = 0x80;
-const PLAYED_BYTES: i64 = 0x60;
-const PLAYED_BEFORE: i64 = 0x1c;
-const PLAYED_NOW: i64 = 0x20;
+/// The sequences a layer plays, the newest last: the first and the end pointer of a vector of its
+/// own. A sequence that fades out stays in it next to the one that took its place.
+const PLAYS_START: i64 = 0xb8;
+const PLAYS_END: i64 = 0xc0;
+const PLAY_BYTES: i64 = 0x150;
+/// Whether a play has faded out, and its weight (`FUN_14608f7a0`).
+const PLAY_FADED_OUT: i64 = 0x34;
+const PLAY_WEIGHT: i64 = 0x44;
+/// The animations of a play: the first and the end pointer of its vector. A part holds the
+/// animation's item (its first field gives the record with the animation's index), whether it
+/// plays, its time before the last update and after it, seconds, and its weight
+/// (`FUN_14608f070`, which starts the clock of a new part one update before its time).
+const PARTS_START: i64 = 0x48;
+const PARTS_END: i64 = 0x50;
+const PART_BYTES: i64 = 0x60;
+const PART_ACTIVE: i64 = 0x10;
+const PART_BEFORE: i64 = 0x1c;
+const PART_NOW: i64 = 0x20;
+const PART_WEIGHT: i64 = 0x24;
 /// The state number of a layer with no state.
 const NO_STATE: i128 = -1;
 
@@ -197,7 +208,7 @@ pub fn layers<H: Host>(
         .collect()
 }
 
-/// An animation that a layer plays.
+/// An animation of a layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Played {
     /// Its index in the script's animations.
@@ -207,37 +218,66 @@ pub(super) struct Played {
     pub(super) now_s: f32,
 }
 
-/// The animations that layer `layer` of the script instance `instance` plays, in the order of
-/// its sequence.
+/// The animation of layer `layer` of the script instance `instance` that moves the root; `None`
+/// when the layer plays none. The client gives each play with a weight and a part that plays a
+/// group of its own (`FUN_146087bc0`), and takes the first animation of the newest group alone
+/// (`FUN_146086520`, `FUN_14612c210`).
 ///
 /// # Errors
 ///
 /// Returns [`MachineError`] when a field cannot be read.
-pub(super) fn played<H: Host>(
+pub(super) fn root_animation<H: Host>(
     machine: &mut Machine<'_, H>,
     instance: Address,
     layer: u32,
-) -> Result<Vec<Played>, MachineError> {
+) -> Result<Option<Played>, MachineError> {
     let layer = machine
         .read(instance.at(LAYERS_START), QWORD)?
         .address()?
         .at(i64::from(layer) * LAYER_BYTES);
-    let Value::Address(start) = machine.read(layer.at(PLAYED_START), QWORD)? else {
+    let plays = elements(machine, layer, [PLAYS_START, PLAYS_END], PLAY_BYTES)?;
+    for play in plays.into_iter().rev() {
+        let faded_out = machine.read(play.at(PLAY_FADED_OUT), BYTE)?.bits()? != 0;
+        if faded_out || float_at(machine, play.at(PLAY_WEIGHT))? <= 0.0 {
+            continue;
+        }
+        for part in elements(machine, play, [PARTS_START, PARTS_END], PART_BYTES)? {
+            let active = machine.read(part.at(PART_ACTIVE), BYTE)?.bits()? != 0;
+            if !active || float_at(machine, part.at(PART_WEIGHT))? <= 0.0 {
+                continue;
+            }
+            let item = machine.read(part, QWORD)?.memory()?;
+            let record = machine.read(item, QWORD)?.memory()?;
+            return Ok(Some(Played {
+                animation: number_at(machine, record)?,
+                before_s: float_at(machine, part.at(PART_BEFORE))?,
+                now_s: float_at(machine, part.at(PART_NOW))?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The places of the elements, `bytes` each, of the vector whose first and end pointer are at
+/// `start` and `end` of `owner`.
+fn elements<H: Host>(
+    machine: &mut Machine<'_, H>,
+    owner: Address,
+    [start, end]: [i64; 2],
+    bytes: i64,
+) -> Result<Vec<Address>, MachineError> {
+    let Value::Address(start) = machine.read(owner.at(start), QWORD)? else {
         return Ok(Vec::new());
     };
-    let end = machine.read(layer.at(PLAYED_END), QWORD)?.address()?;
-    (0..(end.offset - start.offset) / PLAYED_BYTES)
-        .map(|number| {
-            let part = start.at(number * PLAYED_BYTES);
-            let item = machine.read(part, QWORD)?.address()?;
-            let record = machine.read(item, QWORD)?.address()?;
-            Ok(Played {
-                animation: number_at(machine, record)?,
-                before_s: machine.read(part.at(PLAYED_BEFORE), DWORD)?.float()?,
-                now_s: machine.read(part.at(PLAYED_NOW), DWORD)?.float()?,
-            })
-        })
-        .collect()
+    let end = machine.read(owner.at(end), QWORD)?.address()?;
+    Ok((0..(end.offset - start.offset) / bytes)
+        .map(|number| start.at(number * bytes))
+        .collect())
+}
+
+/// The float at `at`.
+fn float_at<H: Host>(machine: &mut Machine<'_, H>, at: Address) -> Result<f32, MachineError> {
+    machine.read(at, DWORD)?.float()
 }
 
 /// The number at `at`.

@@ -279,7 +279,7 @@ mod local_data_tests {
         JUMP_PADS_CATEGORY, JumpKind, JumpModifier, StatusEffectRules,
     };
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_formats::player_builds::PlayerBuilds;
+    use nw_formats::player_builds::{PlayerBuilds, WeaponMastery};
     use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
@@ -1426,6 +1426,157 @@ mod local_data_tests {
             })
     }
 
+    /// The weapons of the mastery trees with what the server knows of them, read once for every
+    /// test.
+    struct Arsenal {
+        items: PlayerItems,
+        builds: PlayerBuilds,
+        effects: StatusEffectRules,
+        template: RunnerTemplate,
+    }
+
+    fn arsenal() -> &'static Arsenal {
+        static ARSENAL: OnceLock<Arsenal> = OnceLock::new();
+        ARSENAL.get_or_init(|| {
+            let bundle = ContentBundle::load(&repo_layout()).unwrap();
+            let builds = std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap();
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
+            Arsenal {
+                items: PlayerItems::of(&CombatSource::from_tables(&bundle.tables)),
+                builds: serde_json::from_slice(&builds).unwrap(),
+                effects: StatusEffectRules::from_tables(&bundle.tables),
+                template: RunnerTemplate::new(script(), inputs, KeyStack::default(), tables)
+                    .unwrap(),
+            }
+        })
+    }
+
+    impl Arsenal {
+        /// The gear of a player with `weapon` in its hand, and a shield when it takes one.
+        fn gear(&self, weapon: &WeaponMastery) -> PlayerGear {
+            let mut held = gear(MAIN_HAND_1);
+            let sword = held.worn[0].facts.clone();
+            let worn = |slot, id: &str| {
+                let item = self.items.get(id).unwrap();
+                let ammo = item.ammo_type.as_deref();
+                WornItem {
+                    slot,
+                    classes: item.classes.clone(),
+                    facts: ItemFacts {
+                        tags: item.tags.clone(),
+                        off_hand_tags: item.off_hand_tags.clone(),
+                        ammo: ammo.map_or(AmmoType::None, |name| {
+                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
+                        }),
+                        usable: ItemUse {
+                            now: true,
+                            ..sword.usable
+                        },
+                        ..sword.clone()
+                    },
+                    loaded_ammo: 1,
+                }
+            };
+            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
+            if weapon.takes_shield {
+                held.worn.push(worn(OFF_HAND_1, &self.builds.shields[0]));
+                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+            }
+            held
+        }
+
+        /// How far the body goes in each of `records` records from the first of `sequence`, m,
+        /// when a player who learned the whole tree holds the key of `ability` for `held` records.
+        fn cast_moves(
+            &'static self,
+            (ability, held): (&str, u16),
+            sequence: u32,
+            records: usize,
+        ) -> Vec<f32> {
+            const CAST: u16 = 60;
+            let holds =
+                |weapon: &&WeaponMastery| weapon.nodes.iter().any(|node| node.id == ability);
+            let weapon = self.builds.weapons.iter().find(holds).unwrap();
+            let nodes = weapon.nodes.iter();
+            let learned = nodes.map(|node| lowercase_crc32(&node.id)).collect();
+            let scene = Scene {
+                gear: self.gear(weapon),
+                effects: Some(&self.effects),
+                abilities: on_the_first_key(lowercase_crc32(ability), learned),
+                ..Scene::default()
+            };
+            let keys: [(u16, &[ClientKey]); 3] =
+                [REST, (held, &[ClientKey::Ability1]), (CAST, &[])];
+            let played = play_scene(&self.template, &scene, &keys).unwrap();
+            let first = played
+                .iter()
+                .position(|record| record.step.layers[0].sequence == Some(sequence))
+                .unwrap();
+            played[first - 1..]
+                .windows(2)
+                .take(records)
+                .map(|pair| {
+                    let ([from_x, from_y, _], [to_x, to_y, _]) =
+                        (pair[0].body.place, pair[1].body.place);
+                    (to_x - from_x).hypot(to_y - from_y)
+                })
+                .collect()
+        }
+    }
+
+    /// The abilities of a player who `learned` these and has `ability` on its first ability key.
+    fn on_the_first_key(ability: u32, learned: Vec<u32>) -> AbilitiesOfPlayer {
+        let mut mapped = [None; MAX_MAPPED_SLOTS];
+        mapped[0] = Some(ability);
+        AbilitiesOfPlayer {
+            held: learned.clone(),
+            learned,
+            mapped,
+            ..AbilitiesOfPlayer::default()
+        }
+    }
+
+    /// The room for the two decimals of the corrections taken out of a client's step, m.
+    const TRACE_CLOSE_M: f32 = 0.006;
+
+    /// Asserts that a body `went` as the client's did, m a record.
+    fn assert_went_as_the_client(went: &[f32], client_m: &[f32]) {
+        let close = |(went, client): (&f32, &f32)| (went - client).abs() < TRACE_CLOSE_M;
+        assert_eq!(went.len(), client_m.len());
+        assert!(
+            went.iter().zip(client_m).all(close),
+            "{went:?} against the client's {client_m:?}"
+        );
+    }
+
+    /// The rapier's lunge goes as the client's own body did in the owner's client trace of
+    /// 2026-12-23, records 5403 and 5412 to 5414: a clip faster than 1 begins with one record of
+    /// clip time, also in the loop and in the stop after it.
+    #[test]
+    fn a_lunge_s_clips_start_as_the_client_s() {
+        const LUNGE: (&str, u16) = ("Ability_Rapier_Aerial_Lunge_Intro", 10);
+        const LOOP: u32 = 25;
+        const STOP: u32 = 946;
+        let arsenal = arsenal();
+        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, LOOP, 1), &[0.299]);
+        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, STOP, 3), &[0.309, 0.250, 0.197]);
+    }
+
+    /// The blunderbuss's net shot jumps back as the client's own body did in the owner's client
+    /// trace of 2026-12-23, records 7416 to 7422: the second clip of the sequence starts at its
+    /// own beginning, and the time of the first clip does not move it.
+    #[test]
+    fn a_net_shot_s_second_clip_starts_as_the_client_s() {
+        const NET_SHOT: (&str, u16) = ("Ability_Blunderbuss_NetShot", 6);
+        const SHOT: u32 = 4465;
+        assert_went_as_the_client(
+            &arsenal().cast_moves(NET_SHOT, SHOT, 7),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.077, 0.012],
+        );
+    }
+
     /// A name, and the keys held one after another with their count of records.
     type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
 
@@ -1440,18 +1591,7 @@ mod local_data_tests {
         // the pylon tells its owner that it stands, and the ability starts then
         const PYLON: &str = "IceMagic_IcePylon";
         const PYLON_STANDS: &str = "Pylon_Spawn";
-        let bundle = ContentBundle::load(&repo_layout()).unwrap();
-        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
-        let builds: PlayerBuilds =
-            serde_json::from_slice(&std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap())
-                .unwrap();
-        let effects: &'static StatusEffectRules =
-            Box::leak(Box::new(StatusEffectRules::from_tables(&bundle.tables)));
-        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-        let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
-        let template: &'static RunnerTemplate = Box::leak(Box::new(
-            RunnerTemplate::new(script(), inputs, KeyStack::default(), tables).unwrap(),
-        ));
+        let arsenal = arsenal();
         let moves: [NamedKeys; 14] = [
             ("light chain", &[REST, (100, &[Attack]), (LONG, &[])]),
             (
@@ -1600,45 +1740,15 @@ mod local_data_tests {
                 ],
             ),
         ];
-        let shield = &builds.shields[0];
-        let wrong = errors_of(&builds.weapons, |weapon| {
-            let mut held = gear(MAIN_HAND_1);
-            let sword = held.worn[0].facts.clone();
-            let worn = |slot, id: &str| {
-                let item = items.get(id).unwrap();
-                let ammo = item.ammo_type.as_deref();
-                WornItem {
-                    slot,
-                    classes: item.classes.clone(),
-                    facts: ItemFacts {
-                        tags: item.tags.clone(),
-                        off_hand_tags: item.off_hand_tags.clone(),
-                        ammo: ammo.map_or(AmmoType::None, |name| {
-                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
-                        }),
-                        usable: ItemUse {
-                            now: true,
-                            ..sword.usable
-                        },
-                        ..sword.clone()
-                    },
-                    loaded_ammo: 1,
-                }
-            };
-            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
-            if weapon.takes_shield {
-                held.worn.push(worn(OFF_HAND_1, shield));
-                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
-                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
-            }
+        let wrong = errors_of(&arsenal.builds.weapons, |weapon| {
             let mut wrong = Vec::new();
             let scene = Scene {
-                gear: held,
-                effects: Some(effects),
+                gear: arsenal.gear(weapon),
+                effects: Some(&arsenal.effects),
                 ..Scene::default()
             };
             for (name, keys) in &moves {
-                if let Err(error) = play_scene(template, &scene, keys) {
+                if let Err(error) = play_scene(&arsenal.template, &scene, keys) {
                     wrong.push(format!("{} {name}: {error}", weapon.pool));
                 }
             }
@@ -1656,22 +1766,15 @@ mod local_data_tests {
                 ]
             });
             for (node, upgrades, learned) in with_upgrades {
-                let mut mapped = [None; MAX_MAPPED_SLOTS];
-                mapped[0] = Some(lowercase_crc32(&node.id));
                 let scene = Scene {
-                    abilities: AbilitiesOfPlayer {
-                        held: learned.clone(),
-                        learned: learned.clone(),
-                        mapped,
-                        ..AbilitiesOfPlayer::default()
-                    },
+                    abilities: on_the_first_key(lowercase_crc32(&node.id), learned),
                     spell_says: (node.id == PYLON).then(|| lowercase_crc32(PYLON_STANDS)),
                     ..scene.clone()
                 };
                 let (mut starts, mut reaches) = (false, false);
                 let mut played = Vec::new();
                 for (name, keys) in &casts {
-                    match play_scene(template, &scene, keys) {
+                    match play_scene(&arsenal.template, &scene, keys) {
                         Err(error) => {
                             wrong.push(format!("{} {upgrades} {name}: {error}", node.id));
                         }

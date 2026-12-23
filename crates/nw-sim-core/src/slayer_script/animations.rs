@@ -12,7 +12,7 @@ use nw_content::player_script::{AnimationKind, ScriptAnimation};
 
 use super::MachineError;
 use super::components::{flag, float, make_table};
-use super::layers::played;
+use super::layers::root_animation;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::motion::ClipStep;
 use super::player::PlayerHost;
@@ -130,8 +130,7 @@ pub(super) fn answer(
 }
 
 /// What the clip that layer `layer` of the script instance `instance` plays did with the body in
-/// the last update: the root of the first animation of the layer that has one (Inferred: the
-/// client takes the root of the pose, which an additive clip does not move).
+/// the last update: the root of [`root_animation`], over its own time.
 ///
 /// # Errors
 ///
@@ -141,19 +140,17 @@ pub(super) fn clip_step(
     instance: Address,
     layer: u32,
 ) -> Result<ClipStep, MachineError> {
-    let played = played(machine, instance, layer)?;
+    let Some(played) = root_animation(machine, instance, layer)? else {
+        return Ok(ClipStep::default());
+    };
     let animations = &machine.script().animations;
-    let step = played.into_iter().find_map(|played| {
-        let index = usize::try_from(played.animation).ok()?;
-        let root = animations.get(index)?.root.as_ref()?;
-        Some(root.step(played.before_s, played.now_s))
-    });
-    Ok(
-        step.map_or_else(ClipStep::default, |(local_m, turn_rad)| ClipStep {
-            local_m,
-            turn_rad,
-        }),
-    )
+    let root = usize::try_from(played.animation)
+        .ok()
+        .and_then(|index| animations.get(index)?.root.as_ref());
+    Ok(root.map_or_else(ClipStep::default, |root| {
+        let (local_m, turn_rad) = root.step(played.before_s, played.now_s);
+        ClipStep { local_m, turn_rad }
+    }))
 }
 
 /// The low 32 bits of the argument after the object.
