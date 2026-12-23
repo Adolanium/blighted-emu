@@ -1135,7 +1135,8 @@ fn rule(
             .base_duration_s
             .is_none_or(|seconds| seconds.abs() < f64::EPSILON),
         duration_max_ms: positive_ms(row.duration_max_s),
-        tick_ms: positive_ms(row.tick_s),
+        // a rate that rounds to 0 ms would tick forever
+        tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
         first_tick_ms: positive_ms(row.delay_s).unwrap_or(0),
         stack_max: row
             .stack_max
@@ -1527,6 +1528,24 @@ mod tests {
             Some(DEFAULT_STACK_MAX),
             "the first row of a repeated id"
         );
+    }
+
+    #[test]
+    fn a_tick_of_no_time_is_no_tick() {
+        let tick_ms = |seconds: f64| {
+            let row = EffectSourceRow {
+                tick_s: Some(seconds),
+                ..row("AI_Bleed_9")
+            };
+            rule(&row, 0, 0, &HashMap::new()).tick_ms
+        };
+        // `Blunderbuss_ClawShot_In_Air_Timer`, the smallest rate of the retail tables
+        assert_eq!(tick_ms(0.011), Some(11));
+        // `Blunderbuss_ChargeCooldown`
+        assert_eq!(tick_ms(-1.0), None);
+        assert_eq!(tick_ms(0.0), None);
+        // no retail row is this small, but it would stop the sim
+        assert_eq!(tick_ms(0.000_4), None);
     }
 
     #[test]
