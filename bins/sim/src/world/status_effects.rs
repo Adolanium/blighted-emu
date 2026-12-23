@@ -44,7 +44,7 @@ use super::governance::claim_of;
 use super::passives::EventCause;
 use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
-use super::{EQUIP_LOAD_SLOTS, Player, SimWorld, send_now};
+use super::{EQUIP_LOAD_SLOTS, MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::HeldEffects;
 use crate::objectives::Event;
@@ -158,6 +158,8 @@ pub(super) struct Application {
     pub(super) time_share: f64,
     /// The cast that applied it.
     pub(super) cast: Option<CastOf>,
+    /// The holder's script put it on, so its time runs on the clock of its input records.
+    pub(super) by_record: bool,
 }
 
 impl Application {
@@ -171,6 +173,7 @@ impl Application {
             hit_amount: 0.0,
             time_share: 0.0,
             cast: None,
+            by_record: false,
         }
     }
 }
@@ -195,6 +198,8 @@ struct Held {
     hit_amount: f64,
     /// The cast that applied it last.
     cast: Option<CastOf>,
+    /// [`Application::by_record`] of its last application.
+    by_record: bool,
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
@@ -214,6 +219,9 @@ struct Kept {
     /// `DisablePauseOnPersist`.
     runs_offline: bool,
 }
+
+/// An effect that another adds, by CRC-32, with what applied that one: its source and its cast.
+type FollowUp = (u32, u64, Option<CastOf>);
 
 /// One vitals change of a holder's effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -534,6 +542,7 @@ impl StatusEffects {
                 held.potency = application.potency;
                 held.hit_amount = application.hit_amount;
                 held.cast = application.cast;
+                held.by_record = application.by_record;
             }
             None => self.held.push(Held {
                 crc,
@@ -550,6 +559,7 @@ impl StatusEffects {
                     .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
                 hit_amount: application.hit_amount,
                 cast: application.cast,
+                by_record: application.by_record,
                 hits_taken: 0,
                 kept: None,
             }),
@@ -682,6 +692,7 @@ impl StatusEffects {
                 .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
             hit_amount: 0.0,
             cast: None,
+            by_record: false,
             hits_taken: 0,
             kept: Some(Kept {
                 consumable_id: kept.consumable_id.clone(),
@@ -782,8 +793,9 @@ impl StatusEffects {
         }
     }
 
-    /// Adds effect `crc` of a potency that the holder (its number) applies to itself, at server
-    /// time `now_ms` ([`Self::add`]); `false` for an id the data does not have.
+    /// Adds effect `crc` of a potency that the holder's script (its number) puts on, at the
+    /// server time `now_ms` of its input record ([`Self::add`]); `false` for an id the data does
+    /// not have.
     pub(super) fn add_own(
         &mut self,
         rules: &StatusEffectRules,
@@ -793,6 +805,7 @@ impl StatusEffects {
     ) -> bool {
         let application = Application {
             potency,
+            by_record: true,
             ..Application::plain(holder)
         };
         rules.get(crc).is_some() && self.add(rules, crc, application, now_ms)
@@ -1098,7 +1111,7 @@ impl StatusEffects {
         max_health: f64,
     ) -> Vec<VitalsTick> {
         let mut changes = Vec::new();
-        let mut follow_ups: Vec<(u32, u64, Option<CastOf>)> = Vec::new();
+        let mut follow_ups: Vec<FollowUp> = Vec::new();
         // A heal is scaled by the held `HealMod`s, the out-of-combat regen also by the
         // `HealthRate`s (and stops under `NoHealthRegen`).
         let heal_scale = self.heal_scale(rules, false);
@@ -1139,22 +1152,59 @@ impl StatusEffects {
             }
             self.held[index].next_tick_ms = Some(next_ms);
         }
-        let mut ended = Vec::new();
+        // The records end what the script put on; without records it ends at the most their
+        // clock may lag.
+        follow_ups.extend(self.take_ended(rules, |held| {
+            let late_ms = if held.by_record {
+                MAX_INPUT_CLOCK_LAG_MS
+            } else {
+                0
+            };
+            held.ends_ms
+                .is_some_and(|ends| ends.saturating_add(late_ms) <= now_ms)
+        }));
+        self.add_follow_ups(rules, follow_ups, now_ms);
+        changes
+    }
+
+    /// Ends the effects the holder's script put on that are over at an input record of server
+    /// time `record_ms`: the client is free at the first record at or past the end (live client
+    /// trace 2026-12-23: a `Sprint_Delay_Timer` of record 1178 held through record 1203).
+    pub(super) fn end_by_record(&mut self, rules: &StatusEffectRules, record_ms: u64) {
+        let follow_ups = self.take_ended(rules, |held| {
+            held.by_record && held.ends_ms.is_some_and(|ends| ends <= record_ms)
+        });
+        self.add_follow_ups(rules, follow_ups, record_ms);
+    }
+
+    /// Takes off the effects that are `over`; what their ends add (`OnEndStatusEffect`) comes
+    /// back.
+    fn take_ended(
+        &mut self,
+        rules: &StatusEffectRules,
+        over: impl Fn(&Held) -> bool,
+    ) -> Vec<FollowUp> {
+        let mut follow_ups = Vec::new();
+        let count = self.held.len();
         self.held.retain(|held| {
-            let over = held.ends_ms.is_some_and(|ends| ends <= now_ms);
-            if over {
-                ended.push((held.crc, held.source, held.cast));
+            let over = over(held);
+            if let Some(rule) = rules.get(held.crc).filter(|_| over) {
+                let (source, cast) = (held.source, held.cast);
+                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, source, cast)));
             }
             !over
         });
-        if !ended.is_empty() {
-            self.changed = true;
-        }
-        for (crc, source, cast) in ended {
-            if let Some(rule) = rules.get(crc) {
-                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, source, cast)));
-            }
-        }
+        self.changed |= self.held.len() != count;
+        follow_ups
+    }
+
+    /// Adds the effects that the changes and the ends of others add, at server time `now_ms`.
+    fn add_follow_ups(
+        &mut self,
+        rules: &StatusEffectRules,
+        follow_ups: Vec<FollowUp>,
+        now_ms: u64,
+    ) {
         for (crc, source, cast) in follow_ups {
             let application = Application {
                 cast,
@@ -1162,7 +1212,6 @@ impl StatusEffects {
             };
             self.add(rules, crc, application, now_ms);
         }
-        changes
     }
 
     /// The share of a hit of damage type `tag` the held effects let through: one less their
@@ -2834,6 +2883,34 @@ mod tests {
         assert!(held.holds(sprint));
         held.tick(&rules, START_MS + DELAY_MS, MAX_HEALTH);
         assert!(!held.holds(sprint), "gone at its end");
+    }
+
+    /// The live client trace 2026-12-23: the script put `Sprint_Delay_Timer` on in record 1178 and
+    /// 7384, the client walked slowly through 1203 and 7409, and was free in the 26th record. The
+    /// world's clock runs ahead of the records.
+    #[test]
+    fn the_script_s_sprint_delay_ends_by_its_records() {
+        const RECORDS_PER_S: u64 = 30;
+        const DELAY_MS: u64 = 850;
+        const LAST_HELD: u64 = 25;
+        const RECORD_LAG_MS: u64 = 60;
+        let rules = rules();
+        let sprint = crc(&rules, SPRINT);
+        let record_ms = |records: u64| START_MS + records * MS_PER_SECOND / RECORDS_PER_S;
+        let mut held = StatusEffects::default();
+        assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), START_MS));
+        for records in 1..=LAST_HELD {
+            held.end_by_record(&rules, record_ms(records));
+            held.tick(&rules, record_ms(records) + RECORD_LAG_MS, MAX_HEALTH);
+            assert!(held.holds(sprint), "record {records}");
+        }
+        held.end_by_record(&rules, record_ms(LAST_HELD + 1));
+        assert!(!held.holds(sprint), "free in the 26th");
+
+        assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), START_MS));
+        let latest_ms = START_MS + DELAY_MS + MAX_INPUT_CLOCK_LAG_MS;
+        held.tick(&rules, latest_ms, MAX_HEALTH);
+        assert!(!held.holds(sprint), "a client without records keeps none");
     }
 
     /// `Status_Ability_Lifestaff_LightsEmbrace` (build 25810808): `BaseDuration` 1,

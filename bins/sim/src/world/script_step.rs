@@ -669,6 +669,7 @@ pub(super) fn run_record(
     let (now_ms, server_ms) = facts.at_ms;
     let (_, record_server_ms) = facts.clock_ms;
     let rules = &content.status_effects;
+    player.status_effects.end_by_record(rules, record_server_ms);
     let abilities_on = abilities_on(
         (data, content),
         (
@@ -883,7 +884,7 @@ pub(super) fn run_record(
     for id in status_effects {
         player
             .status_effects
-            .add_own(rules, id, (OWN_EFFECT_POTENCY, number), server_ms);
+            .add_own(rules, id, (OWN_EFFECT_POTENCY, number), record_server_ms);
     }
     for end in status_effect_ends {
         player
