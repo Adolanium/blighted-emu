@@ -33,6 +33,7 @@ use nw_content::combat::{
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::respawn_points::respawn_point;
+use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
@@ -2537,9 +2538,18 @@ impl SimWorld {
             .as_ref()
             .filter(|(spell, _)| !spell.status_effects.is_empty())
             .map(|(spell, caster)| (spell.status_effects.as_slice(), caster.number));
+        let damage_row = swing.attack.damage_row.as_str();
+        let source = match swing.attack.spell.as_deref() {
+            Some(spell) => Some(ShotSource::Spell(&spell.id)),
+            None => swing
+                .attack
+                .ranged_attack
+                .map(|attack| ShotSource::Clip(damage_row, attack)),
+        };
         let hit = ShotHit {
+            source,
             effects,
-            ..ShotHit::plain(swing.attack.damage_row.as_str())
+            ..ShotHit::plain(damage_row)
         };
         let (outcomes, end) = self.cast(
             &swing.attacker,

@@ -106,6 +106,9 @@ pub enum ToolError {
     /// The realm data pack cannot be made or installed.
     #[error(transparent)]
     RealmPack(#[from] crate::realm_pack::PackError),
+    /// A component state cannot be written.
+    #[error(transparent)]
+    State(#[from] nw_messages::MessageError),
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),

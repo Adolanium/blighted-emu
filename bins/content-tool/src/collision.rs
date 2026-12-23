@@ -458,6 +458,16 @@ impl PakIndex {
         .collect()
     }
 
+    /// The asset ids of the dynamic slices in folder `folder` and below, by path
+    /// ([`slice_assets_in`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the asset catalog cannot be read.
+    pub fn slice_assets(&self, folder: &str) -> Result<HashMap<String, AssetKey>, CollisionError> {
+        Ok(slice_assets_in(&self.read(ASSET_CATALOG_ENTRY)?, folder)?)
+    }
+
     /// Reads one entry.
     fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
         let (pak, entry) = self

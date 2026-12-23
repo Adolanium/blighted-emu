@@ -22,7 +22,7 @@
 //! effect of a weapon with a gem (the default effect is sent).
 
 use bevy_ecs::entity::Entity;
-use nw_content::shot_entities::ShotEntity;
+use nw_content::shot_entities::{ShotEntity, ShotSource};
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::{
@@ -145,17 +145,17 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
 }
 
 impl SimWorld {
-    /// Spawns the entity of a shot of the damage row `damage_id` that player `shooter` fires
-    /// from `from` along `aim` at `now_ms`; gives its slot key. `None` for a row without an
-    /// entity in the table (a hit scan, a row no retail capture shows).
+    /// Spawns the entity of the shot that `source` of player `shooter` fires from `from` along
+    /// `aim` at `now_ms`; gives its slot key. `None` for a shot without an entity in the table
+    /// (a hit scan).
     pub(super) fn spawn_shot_entity(
         &mut self,
         shooter: Entity,
-        damage_id: &str,
+        source: ShotSource<'_>,
         (from, aim): (Position, AimLine),
         now_ms: u64,
     ) -> Option<u64> {
-        let shot: ShotEntity = *self.content.shot_entities.of(damage_id)?;
+        let shot: ShotEntity = *self.content.shot_entities.of(source)?;
         let owner = facet_entity(self.world.get::<Player>(shooter)?.number);
         // The shot leaves the middle of the shooter's body ([`AimLine::of`]).
         let muzzle = muzzle_of(from);

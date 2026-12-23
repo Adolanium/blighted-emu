@@ -275,6 +275,8 @@ pub(super) struct SpellArea {
     /// The caster's number, the source of the effects.
     source: u64,
     spell: SpellRow,
+    /// The spell data id of the spell that casts its spell, for an inner one.
+    parent: Option<u32>,
     centre: Position,
     /// When it opens: at the cast, or when the projectile that casts it gets there.
     starts_ms: u64,
@@ -380,6 +382,7 @@ impl SpellArea {
             holder: AreaHolder::Caster,
             source,
             spell: spell.clone(),
+            parent: None,
             centre,
             starts_ms,
             ends_ms: starts_ms.saturating_add(spell.lasting_ms().unwrap_or_default()),
@@ -399,6 +402,14 @@ impl SpellArea {
     /// The area opened by a shot that stuck to `holder`.
     pub(super) fn held_by(self, holder: AreaHolder) -> Self {
         Self { holder, ..self }
+    }
+
+    /// The area of an inner spell that the spell `parent` casts.
+    pub(super) fn cast_by(self, parent: &SpellRow) -> Self {
+        Self {
+            parent: Some(lowercase_crc32(&parent.id)),
+            ..self
+        }
     }
 
     /// When damage volume `blast` of its spell stops: its own end, else the area's.
@@ -861,8 +872,7 @@ impl SimWorld {
             .evicted
     }
 
-    /// the states retail sent with `slice` that its table row has no bytes for; `None` when one
-    /// of them is not known
+    /// the live states of `slice` (its `unfilled`); `None` when one of them is not known
     fn unfilled_states(&self, area: &SpellArea, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
         if slice.unfilled.is_empty() {
             return Some(Vec::new());
@@ -905,7 +915,7 @@ impl SimWorld {
     /// instance ([`SimWorld::track_ability_instance`]).
     fn spawn_spell_entity(&mut self, area: &SpellArea) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
-        let slice = self.content.spell_slices.of(spell).cloned()?;
+        let slice = self.content.spell_slices.of(area.parent, spell).cloned()?;
         let Some(mut states) = self.unfilled_states(area, &slice) else {
             tracing::debug!(
                 spell = %area.spell.id,

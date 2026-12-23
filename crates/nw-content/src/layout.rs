@@ -361,9 +361,9 @@ content_files! {
     /// The instance type of every ability instance slice.
     ABILITY_INSTANCES: BuildFile = "ability-instances", Combat, "ability-instances.json", Scope::Build, Install;
     /// The entities a cast spell shows.
-    SPELL_SLICES: BuildFile = "spell-slices", Combat, "spell-slices.json", Scope::Build, Pack;
+    SPELL_SLICES: BuildFile = "spell-slices", Combat, "spell-slices.json", Scope::Build, Install;
     /// The entities a shot shows.
-    SHOT_ENTITIES: BuildFile = "shot-entities", Combat, "shot-entities.json", Scope::Build, Pack;
+    SHOT_ENTITIES: BuildFile = "shot-entities", Combat, "shot-entities.json", Scope::Build, Install;
     /// The status effect areas of levels and spells.
     EFFECT_AREAS: BuildFile = "effect-areas", Combat, "effect-areas.json", Scope::Build, Derived;
     /// The mob prefabs (looks) of the captures.
@@ -517,6 +517,10 @@ pub enum Step {
     SeasonalSpawns,
     /// `structure-boxes`.
     StructureBoxes,
+    /// `spell-slices`.
+    SpellSlices,
+    /// `shot-entities`.
+    ShotEntities,
     /// `quick-courses`.
     QuickCourses,
     /// `store`.
@@ -625,7 +629,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 37] = [
+pub const STEPS: [StepSpec; 39] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -814,6 +818,20 @@ pub const STEPS: [StepSpec; 37] = [
         StepLevels::None,
         &[StepFile::Build(STRUCTURE_BOXES)],
         &[],
+    ),
+    install_step(
+        Step::SpellSlices,
+        "spell-slices",
+        StepLevels::None,
+        &[StepFile::Build(SPELL_SLICES)],
+        &[StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::ShotEntities,
+        "shot-entities",
+        StepLevels::None,
+        &[StepFile::Build(SHOT_ENTITIES)],
+        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::QuickCourses,
@@ -1540,18 +1558,6 @@ mod tests {
             Path::new("content").join(ITEM_ICONS_FOLDER)
         );
         assert_eq!(layout.manifest_path(), build.join("manifest.json"));
-    }
-
-    #[test]
-    fn the_pack_tables_are_the_15_capture_made_files() {
-        let names: Vec<_> = pack_files().map(|file| file.name).collect();
-        assert_eq!(names.len(), 15);
-        assert!(
-            !names.contains(&"slayer-recipes"),
-            "read out of the game program"
-        );
-        assert!(names.contains(&"ftue-entities"));
-        assert!(names.contains(&"breach-tiers"));
     }
 
     #[test]

@@ -45,6 +45,7 @@ use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
+use content_tool::judge::judge;
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
@@ -72,8 +73,10 @@ use content_tool::realm_pack::install::{TableOutcome, install_pack};
 use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::seasonal_spawns::build_seasonal_spawns;
+use content_tool::shot_entities::build_shot_entities;
 use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_text};
 use content_tool::source::GameSource;
+use content_tool::spell_slices::build_spell_slices;
 use content_tool::station_buildings::build_station_buildings;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
@@ -97,9 +100,9 @@ use nw_content::layout::{
     LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
     PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
     QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
-    ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER,
-    WATER_LEVELS, write_atomic,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS,
+    STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES,
+    WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -400,6 +403,12 @@ enum Command {
     /// a spawn group of the open world spawns (the Demon Storm veil), placed in the world, with
     /// its vitals row and its spawner's respawn time, from the game paks.
     StructureBoxes,
+    /// Writes the spell slice file: the slice each spell shows, with the component numbers and the
+    /// first states of its entity, from the game paks and the merged content bundle.
+    SpellSlices,
+    /// Writes the shot entity file: the projectile slice, attack and speed of each damage row that
+    /// a player's shot hits with, from the game paks and the merged content bundle.
+    ShotEntities,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -460,6 +469,17 @@ enum Command {
         /// What to do.
         #[command(subcommand)]
         action: RealmPackAction,
+    },
+    /// Compares the tables of the content folder with those of another one, field by field, and
+    /// writes nothing (for a study of the game's own data).
+    #[command(hide = true)]
+    Judge {
+        /// The other content folder.
+        #[arg(long)]
+        recorded: PathBuf,
+        /// The registry name of the only table to compare.
+        #[arg(long)]
+        table: Option<String>,
     },
     /// Worker of `mob-prefabs`: reads one ledger and prints its tally as JSON.
     #[command(name = "mob-prefabs-ledger", hide = true)]
@@ -971,6 +991,31 @@ fn run_step(
             );
             vec![FileRef::build(STRUCTURE_BOXES)]
         }
+        Step::SpellSlices => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_spell_slices(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} rows of {} slices ({} without a spell component, missing {:?})",
+                report.path.display(),
+                report.rows,
+                report.slices,
+                report.without_spell,
+                report.missing
+            );
+            vec![FileRef::build(SPELL_SLICES)]
+        }
+        Step::ShotEntities => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_shot_entities(&source()?, &paks()?, &tables, layout)?;
+            println!(
+                "{}: {} shots, shared damage rows {:?}, skipped slices {:?}",
+                report.path.display(),
+                report.shots,
+                report.shared,
+                report.skipped
+            );
+            vec![FileRef::build(SHOT_ENTITIES)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -1200,6 +1245,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
+        Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
+        Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,
@@ -1306,6 +1353,12 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             let path = tiers.write(&layout)?;
             record(&layout, &[FileRef::build(BREACH_TIERS)], MADE_BY)?;
             println!("{}: {} breach places", path.display(), tiers.tiers.len());
+        }
+        Command::Judge { recorded, table } => {
+            let recorded = ContentLayout::new(&recorded, &client_build);
+            for report in judge(&layout, &recorded, table.as_deref())? {
+                println!("{report}");
+            }
         }
         Command::RealmPack { action } => run_realm_pack(action, &layout)?,
         Command::CheckTables { pack } => {
