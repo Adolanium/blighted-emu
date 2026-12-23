@@ -1717,9 +1717,6 @@ const SLIDE_PART_M: f32 = PLAYER_RADIUS_M / 4.0;
 /// step's face has its top at the contact or over it, a steep slope or a wall none within the
 /// step. Inferred: our choice, a crack.
 const FACE_SIDE_M: f32 = 0.01;
-/// the plain step of a scripted body in the air: none. No client function steps a body up in the
-/// air (`FUN_142a29f70`, `FUN_142a256a0`), so a side with its top over the feet stops it
-const AIR_STEP_UP_M: f32 = 0.0;
 /// how far to a side of the middle [`floor_steepness`] reads the floor, m
 const POINT_SIDE_M: f32 = 0.05;
 /// the distance [`Character::walk`] shortens by the slope of a step that follows it already: none
@@ -1800,13 +1797,16 @@ type SidePlane = ([f32; 2], f32, bool);
 /// 379.7 (top 0.35 m over the deck): its round side's faces below the top face down, the floor
 /// under them lies 2 to 7 mm under the contact, and the body slid along it at 0.8 m/s where the
 /// client walked on. A face too steep to stand on with no such top (a steep slope, a plank) is
-/// a side down to the feet. `contacts` is the list the contacts are read into.
+/// a side down to the feet. A body in the air has no plain step (`None`): no client function steps
+/// it up (`FUN_142a29f70`, `FUN_142a256a0`), so what pushes its round bottom steeper than the
+/// steepest walkable slope is a side, also the edge of a flat top. `contacts` is the list the
+/// contacts are read into.
 fn side_planes(
     ground: &(impl Ground + ?Sized),
     feet: Position,
     shape: CapsuleShape,
     reach_m: f32,
-    plain_step_m: f32,
+    plain_step_m: Option<f32>,
     mut steps_up: impl FnMut(&CapsuleContact, f32) -> bool,
     contacts: &mut Vec<CapsuleContact>,
 ) -> Vec<SidePlane> {
@@ -1839,16 +1839,24 @@ fn side_planes(
     };
     contacts
         .iter()
-        .filter(|contact| contact.face[2] < min_up)
+        .filter(|contact| {
+            let side = match plain_step_m {
+                Some(_) => contact.face,
+                None => contact.normal,
+            };
+            side[2] < min_up
+        })
         .filter_map(|contact| {
             let across = contact.normal[0].hypot(contact.normal[1]);
             if across <= f32::EPSILON {
                 return None;
             }
             let push = [contact.normal[0] / across, contact.normal[1] / across];
-            let step = contact.point[2] < feet.z + AUTO_STEP_UP_M
-                && step_top(contact, push)
-                    .is_some_and(|top| top <= feet.z + plain_step_m || steps_up(contact, top));
+            let step = plain_step_m.is_some_and(|plain_step_m| {
+                contact.point[2] < feet.z + AUTO_STEP_UP_M
+                    && step_top(contact, push)
+                        .is_some_and(|top| top <= feet.z + plain_step_m || steps_up(contact, top))
+            });
             (!step).then_some((push, contact.gap_m / across, contact.of_character))
         })
         .collect()
@@ -1921,7 +1929,8 @@ pub struct Slide {
 /// the side's room ([`clip_to_planes`]), as the client's character controller moves its capsule
 /// against the planes of its contacts. A part that a side stops whole ends the slide. The height
 /// stays `to`'s; `to` itself where no side takes a part. A step's face with its top at most
-/// `plain_step_m` over the feet is no side. With `step_up` (the way of a body that
+/// `plain_step_m` over the feet is no side; a scripted body in the air has no such step
+/// (`None`). With `step_up` (the way of a body that
 /// the automatic step-up may take: a move toward where it faces), a step's face up to the
 /// automatic step-up's height is no side where the step-up takes the body
 /// ([`auto_step_up_holds`], from the face's contact); the answer then also says whether it
@@ -1957,7 +1966,7 @@ pub fn slide_along_solids(
     from: Position,
     to: Position,
     shape: CapsuleShape,
-    plain_step_m: f32,
+    plain_step_m: Option<f32>,
     step_up: Option<[f32; 2]>,
 ) -> Slide {
     let step = [to.x - from.x, to.y - from.y];
@@ -2057,7 +2066,7 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
         feet,
         shape,
         0.0,
-        STEP_UP_M,
+        Some(STEP_UP_M),
         |_, _| false,
         &mut contacts,
     );
@@ -2855,11 +2864,8 @@ impl Character {
                 }
         );
         let step_up = (walks && climbs).then_some(self.heading);
-        let plain_step_m = if height_step.is_some() && self.is_lifted() {
-            AIR_STEP_UP_M
-        } else {
-            STEP_UP_M
-        };
+        let flies = height_step.is_some() && self.is_lifted();
+        let plain_step_m = (!flies).then_some(STEP_UP_M);
         let shape = self.capsule_shape();
         let slide = slide_along_solids(ground, start, free, shape, plain_step_m, step_up);
         let mut next = slide.end;
@@ -7513,7 +7519,15 @@ mod tests {
             y: 0.7,
             z: 0.0,
         };
-        let at = slide_along_solids(&ground, from, to, CapsuleShape::Default, STEP_UP_M, None).end;
+        let at = slide_along_solids(
+            &ground,
+            from,
+            to,
+            CapsuleShape::Default,
+            Some(STEP_UP_M),
+            None,
+        )
+        .end;
         let corner = FACE_M - PLAYER_RADIUS_M;
         assert!(
             (at.x - corner).abs() < CLOSE && (at.y - corner).abs() < CLOSE,
