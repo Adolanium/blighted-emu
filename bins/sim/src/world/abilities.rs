@@ -3257,6 +3257,51 @@ mod tests {
         assert_eq!(position.1.rotation, spell_state.start_rotation);
     }
 
+    /// the sticky bomb's blast shows with the health state of a retail one (Outpost Rush
+    /// capture `OPR---Tower-2-6273ac4012ef348f`), born now
+    #[test]
+    fn the_sticky_bomb_s_blast_spawns_with_its_retail_health() {
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 2055668591,
+            "asset": "e9c6f4bf430f560685da813db306cfdb",
+            "spell_component": 2,
+            "ownership_component": 3,
+            "position_component": null,
+            "members": ["058331010341cd00"],
+            "unfilled": ["1:15"],
+            "cards": 90
+        }]}"#;
+        /// the retail state before and after the time of its birth
+        const RETAIL: [&str; 2] = [
+            "010f01ff418000000000000000",
+            "0000000000000000ff004180000000003f8000004b0000be8f7f33000000010010",
+        ];
+        const SERVER_MS: u64 = 843_000_000_000;
+        const VITALS_COMPONENT: u64 = 1;
+        let (mut world, caster) = spell_fight(&[]);
+        world.server_ms = SERVER_MS;
+        let blast = SpellRow {
+            cast_distance_m: Some(0.0),
+            ..spell()
+        };
+        Arc::make_mut(&mut world.content).spell_slices =
+            nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+        world.cast_ability_spell(caster, "Test", &blast, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        let (number, _) = *world.spell_entities.first().expect("the blast");
+        let vitals = world
+            .stations
+            .members(number)
+            .expect("its states")
+            .iter()
+            .find(|member| member.component == VITALS_COMPONENT)
+            .expect("its health")
+            .encode()
+            .expect("bytes");
+        let born = hex::encode((SERVER_MS * NS_PER_MS).to_be_bytes());
+        assert_eq!(hex::encode(vitals), RETAIL.join(born.as_str()));
+    }
+
     /// A slice with a state the captures give no bytes for (a vitals state) spawns no entity.
     #[test]
     fn a_slice_with_an_unfilled_state_spawns_no_entity() {

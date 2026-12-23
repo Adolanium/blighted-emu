@@ -35,7 +35,8 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AssetId, BundleMember, CombatEffectMsg, DYNAMIC_SLICE_SUB_ID, FacetHeader,
     GdeMetadataReplicatedState, MemberState, PositionInTheWorldReplicatedState, Rotation,
-    ServerMessage, WorldPosition, facet_entity, facet_of_raw_id, raw_id_of_entity,
+    ServerMessage, VitalsData, VitalsState, WorldPosition, facet_entity, facet_of_raw_id,
+    raw_id_of_entity,
 };
 use nw_sim_core::{Position, mob_hit};
 
@@ -105,6 +106,20 @@ const TRAP_STATIC_MEMBERS: &[&[u8]] = &[
         0x0d, 0xaf, 0x19, 0x01, 0x03, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00,
         0x00, 0x00, 0x00,
     ],
+];
+/// the slice of `Musket_StickyBomb_Explosion`
+const STICKY_BLAST_ASSET: [u8; ASSET_ID_LEN] = [
+    0xe9, 0xc6, 0xf4, 0xbf, 0x43, 0x0f, 0x56, 0x06, 0x85, 0xda, 0x81, 0x3d, 0xb3, 0x06, 0xcf, 0xdb,
+];
+/// the health state it leaves out of its table row (`1:15`)
+const STICKY_BLAST_UNFILLED: &str = "1:15";
+/// that state on all 90 retail cards of the slice (8 captures), but for the time of its birth:
+/// 16 health, level 1, vitals row `Trap`
+const STICKY_BLAST_VITALS: &[u8] = &[
+    0x01, 0x0f, 0x01, 0xff, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xb3, 0xc5,
+    0x89, 0x7b, 0xe9, 0x53, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x41,
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xbe, 0x8f, 0x7f, 0x33,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
 ];
 /// How long a landed Musket bear trap stays armed on the ground (retail `inv_cards.txt`: 30.5 s).
 const TRAP_LIFETIME_MS: u64 = 30_000;
@@ -770,26 +785,47 @@ impl SimWorld {
             .evicted
     }
 
+    /// the states retail sent with `slice` that its table row has no bytes for; `None` when one
+    /// of them is not known
+    fn unfilled_states(&self, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
+        if slice.unfilled.is_empty() {
+            return Some(Vec::new());
+        }
+        if slice.asset != STICKY_BLAST_ASSET || slice.unfilled != [STICKY_BLAST_UNFILLED] {
+            return None;
+        }
+        let (mut vitals, _) = BundleMember::read_from(STICKY_BLAST_VITALS).ok()?;
+        let MemberState::Vitals(VitalsState {
+            slot_0: Some(slot), ..
+        }) = &mut vitals.state
+        else {
+            return None;
+        };
+        slot.vitals_data = Some(VitalsData::alive_since(self.server_ms));
+        Some(vec![vitals])
+    }
+
     /// Spawns the spell entity of `area`, when its spell has a slice that the server can fill
     /// and its caster is here; a player's entity of a typed slice is tracked as an ability
     /// instance ([`SimWorld::track_ability_instance`]).
     fn spawn_spell_entity(&mut self, area: &SpellArea) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
         let slice = self.content.spell_slices.of(spell).cloned()?;
-        if !slice.unfilled.is_empty() {
+        let Some(mut states) = self.unfilled_states(&slice) else {
             tracing::debug!(
                 spell = %area.spell.id,
                 unfilled = ?slice.unfilled,
                 "spell entity not spawned: states without bytes"
             );
             return None;
-        }
-        let states = slice
+        };
+        let recorded = slice
             .members
             .iter()
             .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
+        states.extend(recorded);
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
