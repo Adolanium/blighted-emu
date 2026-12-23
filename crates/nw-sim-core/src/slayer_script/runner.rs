@@ -9,6 +9,7 @@ pub mod calls;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PlayerScript;
@@ -130,6 +131,8 @@ pub struct RunnerFacts<'a> {
     pub hit: Option<&'a PlayerHit>,
     /// Its camp builder state (`playerBuilderState`).
     pub builder: u8,
+    /// The round trip of its network ([`nw_messages::InputHead::round_trip`]).
+    pub round_trip: Duration,
 }
 
 /// What one input record left.
@@ -193,6 +196,7 @@ impl PlayerRunner {
         set_cooldowns(&mut machine.host, facts.cooldowns);
         machine.host.set_buses(facts.buses)?;
         machine.host.set_status_effects(facts.status_effects);
+        machine.host.round_trip = facts.round_trip;
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
         facets::place_climb(machine, objects)?;
@@ -385,6 +389,8 @@ mod local_data_tests {
         presses: Option<(u16, u32)>,
         /// The place its camera is locked on.
         locked_on: Option<InputPosition>,
+        /// The round trip of its network.
+        round_trip: Duration,
     }
 
     /// The effects a player of a scene holds, with the record each ends before.
@@ -464,6 +470,7 @@ mod local_data_tests {
                 locked_on: None,
                 effects: None,
                 spell_says: None,
+                round_trip: Duration::ZERO,
             }
         }
     }
@@ -561,6 +568,7 @@ mod local_data_tests {
                         .filter(|(from, _)| counter >= *from)
                         .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
+                    round_trip: scene.round_trip,
                 };
                 if let Some((from, start)) = scene.start
                     && counter == from
@@ -1001,6 +1009,51 @@ mod local_data_tests {
         assert_eq!(hit_rows(&records), [LIGHT_ROW, HEAVY_ROW]);
     }
 
+    /// The second swing of the sword and shield, until the third, as long as the retail server's
+    /// own (ledger of `Playthrough_Part_02`: records 11582 to 11595 at a round trip of 39 ms, and
+    /// 10162 to 10176 at 53 ms).
+    #[test]
+    fn a_swing_lasts_as_long_as_retail_at_its_round_trip() {
+        const SECOND_SWING: u32 = 3225;
+        const CLICKS: usize = 10;
+        let mut held = gear(MAIN_HAND_1);
+        let sword = &held.worn[0];
+        let names = |names: [&str; 2]| names.map(str::to_owned).to_vec();
+        held.worn.push(WornItem {
+            slot: OFF_HAND_1,
+            classes: names(["EquippableOffHand", "Shield"]),
+            facts: ItemFacts {
+                tags: names(["Offhand", "Shield_OH"]),
+                ..sword.facts.clone()
+            },
+            loaded_ammo: 0,
+        });
+        held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+        held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+        let click: [(u16, &[ClientKey]); 2] = [(3, &[ClientKey::Attack]), (4, &[])];
+        let keys: Vec<_> = [REST].into_iter().chain([click; CLICKS].concat()).collect();
+        for (round_trip_ms, records) in [(39, 13), (53, 14)] {
+            let scene = Scene {
+                gear: held.clone(),
+                round_trip: Duration::from_millis(round_trip_ms),
+                ..Scene::default()
+            };
+            let played: Vec<_> = play_scene(template(), &scene, &keys)
+                .unwrap()
+                .iter()
+                .filter_map(|record| record.step.layers[0].sequence)
+                .collect();
+            let swing = played
+                .chunk_by(|a, b| a == b)
+                .find(|run| run[0] == SECOND_SWING);
+            assert_eq!(
+                swing.map(<[u32]>::len),
+                Some(records),
+                "{round_trip_ms} ms: {played:?}"
+            );
+        }
+    }
+
     /// A held block raises the guard, holds it and lowers it with the key.
     #[test]
     fn a_held_block_guards_until_the_key_goes_up() {
@@ -1129,6 +1182,7 @@ mod local_data_tests {
                 status_effects: Vec::new(),
                 hit: None,
                 builder: nw_messages::BUILDER_IDLE,
+                round_trip: Duration::ZERO,
             };
             runner.step(&record, LIVE_FRAME_S, facts).unwrap();
             let barred = runner.objects.paperdoll.at(PAPERDOLL_SWAPS_BARRED);

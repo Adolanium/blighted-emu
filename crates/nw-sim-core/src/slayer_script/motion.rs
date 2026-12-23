@@ -39,6 +39,20 @@ const CLIP_ON: i64 = 0xdd8;
 const CLIP_SCALE: i64 = 0xdb0;
 const CLIP_TURN_SHARE: i64 = 0xdc0;
 const CLIP_LAYER: i64 = 0xdd4;
+/// The fit of a climb's clip to its ledge (`TraversalFixUp`, ctx `0xa38` `FUN_1448ac9b0`):
+/// - the interface's entry `0x608` (`0x14484b180`): whether the height fits, and the ledge's
+///   height over the clip's own;
+/// - `0x610` (`0x14484b150`): whether the length fits, one over the clip's own length and the
+///   ledge's;
+/// - `0x630` (`FUN_14484b3e0`): whether a move fits, the frames left and the move of each.
+const FIT_HEIGHT_ON: i64 = 0xdd9;
+const FIT_HEIGHT: i64 = 0xda0;
+const FIT_LENGTH_ON: i64 = 0xdda;
+const FIT_LENGTH_PER_M: i64 = 0xdc4;
+const FIT_LENGTH: i64 = 0xdc8;
+const FIT_MOVE_ON: i64 = 0xddc;
+const FIT_MOVE_FRAMES: i64 = 0xdd0;
+const FIT_MOVE: i64 = 0xe10;
 /// Whether gravity is off (the entry `0x5b0`, `0x14484a1c0`) and the share of gravity that
 /// moves the body (the entry `0x5a0`, `0x14484a640`), which `FUN_142a29f70` reads.
 const GRAVITY_OFF: i64 = 0xb24;
@@ -84,6 +98,45 @@ pub struct ClipScale {
     pub turn_share: f32,
     /// The layer that plays the clip.
     pub layer: u32,
+    /// Its fit to a ledge.
+    pub fit: ClipFit,
+}
+
+/// How a climb's clip fits its ledge (`FUN_14483af10`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipFit {
+    /// The ledge's length over the clip's own.
+    pub length: f32,
+    /// The ledge's height over the clip's own.
+    pub height: f32,
+    /// The move of this record in the body's frame, right, forward and up, m.
+    pub move_m: [f32; 3],
+}
+
+impl ClipFit {
+    /// The clip as it is.
+    pub const NONE: Self = Self {
+        length: 1.0,
+        height: 1.0,
+        move_m: [0.0; 3],
+    };
+
+    /// What the fit adds to a clip whose root moves by `root_m`. A move that goes up or down
+    /// takes the root's way along the ground out.
+    fn added_m(&self, [right, forward, up]: [f32; 3]) -> [f32; 3] {
+        let [step_right, step_forward, step_up] = self.move_m;
+        let taken = if step_up.abs() > f32::EPSILON {
+            1.0
+        } else {
+            0.0
+        };
+        let along = self.length - 1.0 - taken;
+        [
+            along * right + step_right,
+            along * forward + step_forward,
+            (self.height - 1.0) * up + step_up,
+        ]
+    }
 }
 
 /// What the script asked of the body in one record.
@@ -140,19 +193,29 @@ impl ScriptMotion {
             (None, Some([_, _, z])) => z * frame_s,
             (None, None) => 0.0,
         };
+        let (forward, right) = yaw_axes(self.yaw_rad);
+        let turned = |[right_m, forward_m]: [f32; 2]| {
+            [
+                right[0] * right_m + forward[0] * forward_m,
+                right[1] * right_m + forward[1] * forward_m,
+            ]
+        };
+        // the client adds the fit like the added velocity, the next record does not start from it
+        let (fit_m, fit_lift_m) = self.clip.map_or(([0.0; 2], 0.0), |scale| {
+            let [x, y, z] = scale.fit.added_m(clip.local_m);
+            (
+                turned([x * scale.scale[0], y * scale.scale[1]]),
+                z * scale.scale[2],
+            )
+        });
         let (move_m, turn_rad) = match (self.clip, self.asked_mps) {
-            (Some(scale), _) => {
-                let right_m = clip.local_m[0] * scale.scale[0];
-                let forward_m = clip.local_m[1] * scale.scale[1];
-                let (forward, right) = yaw_axes(self.yaw_rad);
-                (
-                    [
-                        right[0] * right_m + forward[0] * forward_m,
-                        right[1] * right_m + forward[1] * forward_m,
-                    ],
-                    clip.turn_rad * scale.turn_share,
-                )
-            }
+            (Some(scale), _) => (
+                turned([
+                    clip.local_m[0] * scale.scale[0],
+                    clip.local_m[1] * scale.scale[1],
+                ]),
+                clip.turn_rad * scale.turn_share,
+            ),
             (None, Some([x, y, _])) => ([x * frame_s, y * frame_s], 0.0),
             (None, None) => {
                 let [x, y] = velocity_mps;
@@ -164,11 +227,11 @@ impl ScriptMotion {
         BodyStep {
             step: ScriptedStep {
                 move_m: [
-                    move_m[0] + added_x * frame_s + pushed_x,
-                    move_m[1] + added_y * frame_s + pushed_y,
+                    move_m[0] + fit_m[0] + added_x * frame_s + pushed_x,
+                    move_m[1] + fit_m[1] + added_y * frame_s + pushed_y,
                 ],
                 yaw: wrap_angle(self.yaw_rad + turn_rad),
-                lift_m: own_lift_m + added_z * frame_s + pushed_z,
+                lift_m: own_lift_m + fit_lift_m + added_z * frame_s + pushed_z,
                 gravity: self.gravity,
             },
             own_mps: [move_m[0], move_m[1], own_lift_m].map(|part| part * per_s),
@@ -185,6 +248,9 @@ pub(super) fn make(host: &mut PlayerHost, objects: &PlayerObjects) -> Result<(),
     let alc = objects.alc;
     fill_floats(host, alc.at(KEPT), [0.0; 4])?;
     fill_floats(host, alc.at(KEPT_BRAKE), KEPT_BRAKE_AT_FIRST)?;
+    for on in [FIT_HEIGHT_ON, FIT_LENGTH_ON, FIT_MOVE_ON] {
+        host.fill(alc.at(on), BYTE, Value::Bits(0))?;
+    }
     host.fill(alc.at(GRAVITY_OFF), BYTE, Value::Bits(0))?;
     host.fill(alc.at(GRAVITY_SHARE), DWORD, Value::of_float(ALL_GRAVITY))
 }
@@ -243,6 +309,7 @@ pub(super) fn take_motion(
             scale: [right, forward, up],
             turn_share: machine.read(alc.at(CLIP_TURN_SHARE), DWORD)?.float()?,
             layer: low_dword(machine.read(alc.at(CLIP_LAYER), DWORD)?)?,
+            fit: take_fit(machine, alc)?,
         })
     } else {
         None
@@ -260,6 +327,29 @@ pub(super) fn take_motion(
         clip,
         gravity,
     })
+}
+
+/// The fit of the clip that moves the body in this record; it counts down the frames of its move,
+/// as `FUN_14483af10` does.
+fn take_fit(machine: &mut Machine<'_, PlayerHost>, alc: Address) -> Result<ClipFit, MachineError> {
+    let mut fit = ClipFit::NONE;
+    if is_on(machine, alc.at(FIT_HEIGHT_ON))? {
+        fit.height = machine.read(alc.at(FIT_HEIGHT), DWORD)?.float()?;
+    }
+    if is_on(machine, alc.at(FIT_LENGTH_ON))? {
+        fit.length = machine.read(alc.at(FIT_LENGTH), DWORD)?.float()?
+            * machine.read(alc.at(FIT_LENGTH_PER_M), DWORD)?.float()?;
+    }
+    if is_on(machine, alc.at(FIT_MOVE_ON))? {
+        let frames = low_dword(machine.read(alc.at(FIT_MOVE_FRAMES), DWORD)?)?;
+        if let Some(left) = frames.checked_sub(1) {
+            let left = Value::Bits(u128::from(left));
+            machine.write(alc.at(FIT_MOVE_FRAMES), DWORD, left)?;
+            let [right, forward, up, _] = read_floats(machine, alc.at(FIT_MOVE))?;
+            fit.move_m = [right, forward, up];
+        }
+    }
+    Ok(fit)
 }
 
 /// The answer to a function the table leaves out: nothing for [`TURN_TIME`] and [`PUSH_LIST`],
@@ -387,6 +477,7 @@ mod tests {
                 scale: [1.0, 2.0, 1.0],
                 turn_share: 0.5,
                 layer: 0,
+                fit: ClipFit::NONE,
             }),
             ..REST
         };
@@ -396,6 +487,94 @@ mod tests {
             [-1.0, 0.0],
             REST.yaw_rad + 0.1,
         );
+    }
+
+    /// The first record of a climb, live 2026-12-22 18:37:10.704 UTC, record 4147: `Mantle_Low`
+    /// put the client's body from 7368.783, 3747.620, 111.734 to 7368.812, 3747.724, 112.106.
+    /// The clip's root alone rises 0.068 m there.
+    #[test]
+    fn a_climb_s_first_record_goes_as_the_client_s() {
+        const CLIENT_M: [f32; 3] = [0.029, 0.104, 0.372];
+        const CLOSE_M: f32 = 0.006;
+        let clip = ClipStep {
+            local_m: [0.0, 0.001_58, 0.068_43],
+            turn_rad: 0.0,
+        };
+        let motion = ScriptMotion {
+            yaw_rad: 2.914,
+            clip: Some(ClipScale {
+                scale: [1.0; 3],
+                turn_share: 1.0,
+                layer: 0,
+                fit: ClipFit {
+                    move_m: [-0.005_08, -0.109_38, 0.301_59],
+                    ..ClipFit::NONE
+                },
+            }),
+            ..REST
+        };
+        let step = motion.body_step(clip, [0.0; 2], 1.0 / 30.0).step;
+        let [x, y] = step.move_m;
+        for (ours, client) in [x, y, step.lift_m].into_iter().zip(CLIENT_M) {
+            assert!((ours - client).abs() < CLOSE_M, "{step:?}");
+        }
+    }
+
+    /// The fit scales the root's length and height, adds its own move and stays out of the
+    /// velocity the next record starts from (`FUN_14483af10`, `FUN_142a29f70`). A move that goes
+    /// up takes the root's way along the ground out.
+    #[test]
+    fn a_climb_fits_its_clip_to_the_ledge() {
+        let clip = ClipStep {
+            local_m: [0.0, 0.5, 0.4],
+            turn_rad: 0.0,
+        };
+        let step = |fit| {
+            let motion = ScriptMotion {
+                clip: Some(ClipScale {
+                    scale: [1.0; 3],
+                    turn_share: 1.0,
+                    layer: 0,
+                    fit,
+                }),
+                ..REST
+            };
+            motion.body_step(clip, [0.0; 2], FRAME_S)
+        };
+        let plain = step(ClipFit::NONE);
+        for (fit, forward_m, lift_m) in [
+            (ClipFit::NONE, 0.5, 0.4),
+            (
+                ClipFit {
+                    length: 2.0,
+                    height: 0.5,
+                    ..ClipFit::NONE
+                },
+                1.0,
+                0.2,
+            ),
+            (
+                ClipFit {
+                    move_m: [0.0, 0.1, 0.0],
+                    ..ClipFit::NONE
+                },
+                0.6,
+                0.4,
+            ),
+            (
+                ClipFit {
+                    move_m: [0.0, 0.1, 0.3],
+                    ..ClipFit::NONE
+                },
+                0.1,
+                0.7,
+            ),
+        ] {
+            let fitted = step(fit);
+            near(fitted.step, [-forward_m, 0.0], REST.yaw_rad);
+            assert!((fitted.step.lift_m - lift_m).abs() < 1e-5, "{fitted:?}");
+            assert_eq!(fitted.own_mps, plain.own_mps);
+        }
     }
 
     /// The keys' velocity and the added velocity move the body together.

@@ -1622,6 +1622,7 @@ pub(super) mod local_data_tests {
         RiddenMount {
             id: 0x11,
             kind: 0x22,
+            summoning: true,
             now: None,
             walking: false,
             summon_over: false,

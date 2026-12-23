@@ -22,6 +22,7 @@
 //!   paperdoll component ([`set_gear`]), filled with the server's slot maps and worn items.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::{ItemClass, PaperdollSlot};
@@ -538,10 +539,13 @@ const ENCUMBERED_MOST_ARGUMENT: u8 = 4;
 const CTX_PLAYER_COMPONENT: i64 = 0x68;
 const PLAYER_COMPONENT_INTERFACE: i64 = 0x98;
 const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
-/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the terrain height at the
-/// body, at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the
-/// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
-const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
+/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the water's surface at the body,
+/// at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the least
+/// positive float, and nothing else writes it. The surface is the first of the three fields of a
+/// `region.waterqt` cell (`FUN_146a0f1d0`; the floor is `FUN_146a0f1b0`, the flags
+/// `FUN_146a0f180`). The ctx's entry `0x1020` asks it: the swim test `FUN_1421ad840` wants the
+/// feet 1.4 m under it.
+const WATER_HEIGHT: u64 = 0x1_4483_fc30;
 
 /// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
 /// interface `+0xe68`) gives it. The ALC's activate (`FUN_144843310`, through `FUN_145bde1d0`)
@@ -894,8 +898,11 @@ pub struct PlayerHost {
     stack_config: KeyStack,
     /// The component interfaces the server answers ([`super::components`]).
     pub(super) components: super::components::Components,
-    /// The terrain's height at the body, none where the server has no terrain.
-    terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    water_height_m: Option<f32>,
+    /// The round trip of the player's network, as its last input says it
+    /// ([`nw_messages::InputHead::round_trip`]).
+    pub(super) round_trip: Duration,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
     /// The ctx's interactor handler, once the ctx is made.
@@ -959,7 +966,8 @@ impl PlayerHost {
             components: super::components::Components::default(),
             item_facts: BTreeMap::new(),
             tag_lists: BTreeMap::new(),
-            terrain_height_m: None,
+            water_height_m: None,
+            round_trip: Duration::ZERO,
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }
@@ -1386,11 +1394,11 @@ impl Host for PlayerHost {
                     &asked,
                 )
             }
-            Target::Code(Code::Function(GROUND_HEIGHT)) => {
-                let terrain = machine.host.terrain_height_m.unwrap_or(f32::MIN_POSITIVE);
+            Target::Code(Code::Function(WATER_HEIGHT)) => {
+                let water = machine.host.water_height_m.unwrap_or(f32::MIN_POSITIVE);
                 Ok(Returned {
                     integer: Value::Bits(0),
-                    float: float(terrain.max(f32::MIN_POSITIVE)),
+                    float: float(water.max(f32::MIN_POSITIVE)),
                 })
             }
             Target::Code(Code::Function(FACET_RESIZE)) => {
@@ -1482,8 +1490,8 @@ pub struct PlayerBody {
     pub output_velocity: [f32; 3],
     /// How far the body went in the last step, over its time, m/s.
     pub moved_velocity: [f32; 3],
-    /// The terrain's height at the body, none where there is no terrain.
-    pub terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    pub water_height_m: Option<f32>,
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
@@ -1948,7 +1956,7 @@ pub fn set_body(
     ] {
         host.fill(at.at(field), VECTOR, floats([x, y, z, 0.0]))?;
     }
-    host.terrain_height_m = body.terrain_height_m;
+    host.water_height_m = body.water_height_m;
     let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
     let rows = [
         [right_x, forward_x, 0.0, x],
@@ -2553,17 +2561,18 @@ fn copy_record(
     Ok(())
 }
 
-/// The input words of the input record at `record` ([`RECORD_WORDS_START`]).
+/// The input words of the input record at `record` ([`RECORD_WORDS_START`]). A client that loads
+/// sends a record with none: every input is off then (`FUN_142a23f30`).
 fn record_words(
     machine: &mut Machine<'_, PlayerHost>,
     record: Address,
 ) -> Result<Vec<u32>, MachineError> {
-    let start = machine
-        .read(record.at(RECORD_WORDS_START), QWORD)?
-        .address()?;
-    let end = machine
-        .read(record.at(RECORD_WORDS_END), QWORD)?
-        .address()?;
+    let start = machine.read(record.at(RECORD_WORDS_START), QWORD)?;
+    let end = machine.read(record.at(RECORD_WORDS_END), QWORD)?;
+    if start == end {
+        return Ok(Vec::new());
+    }
+    let (start, end) = (start.address()?, end.address()?);
     (0..(end.offset - start.offset) / WORD_BYTES)
         .map(|number| Ok(machine.read(start.at(number * WORD_BYTES), DWORD)?.bits()? as u32))
         .collect()
@@ -2701,7 +2710,7 @@ pub(super) mod local_data_tests {
         velocity: [1.5, -2.0, 0.0],
         output_velocity: [1.25, -1.75, 0.5],
         moved_velocity: [1.0, -1.5, 0.25],
-        terrain_height_m: Some(83.5),
+        water_height_m: Some(83.5),
         yaw: 0.5,
     };
 
@@ -3486,11 +3495,11 @@ pub(super) mod local_data_tests {
             let answer = machine.call(target, &Arguments::integers(&[table]));
             answer.unwrap().float.float().unwrap()
         };
-        let terrain = BODY.terrain_height_m.unwrap();
-        assert_eq!(number(&mut machine, GROUND), terrain);
+        let water = BODY.water_height_m.unwrap();
+        assert_eq!(number(&mut machine, GROUND), water);
         assert_eq!(
             number(&mut machine, GROUND_BELOW),
-            terrain - (BODY.place[2] - BODY.ground_distance_m)
+            water - (BODY.place[2] - BODY.ground_distance_m)
         );
         for (degrees, steeper) in [
             (GROUND_ANGLE_DEGREES - 1.0, ON),
@@ -3671,6 +3680,22 @@ pub(super) mod local_data_tests {
         {
             assert!((got - want).abs() < 1e-6, "{got} against {want}");
         }
+    }
+
+    /// A record with no input words, as a client sends while it loads, turns every input off
+    /// (`FUN_142a23f30`), and the next key counts again.
+    #[test]
+    fn a_record_without_input_words_turns_every_input_off() {
+        const KEY: u32 = 26;
+        let (mut machine, objects) = player_machine();
+        let mut on = |record| {
+            give_record(&mut machine, &objects, record, CONTROL_FREE).unwrap();
+            machine.host.states[KEY as usize].on
+        };
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
     }
 
     /// The server's record is the record the client's reader makes of the one asked for: the

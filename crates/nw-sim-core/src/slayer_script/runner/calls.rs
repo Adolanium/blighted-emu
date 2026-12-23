@@ -161,7 +161,7 @@ pub(in crate::slayer_script) const STANDING: PlayerBody = PlayerBody {
     velocity: [0.0, 0.0, 0.0],
     output_velocity: [0.0, 0.0, 0.0],
     moved_velocity: [0.0, 0.0, 0.0],
-    terrain_height_m: Some(0.0),
+    water_height_m: None,
     yaw: 0.0,
 };
 
@@ -708,5 +708,6 @@ pub(super) fn facts(gear: &PlayerGear, busy: bool) -> RunnerFacts<'_> {
         status_effects: Vec::new(),
         hit: busy.then_some(&HIT),
         builder: BUILDER_IDLE,
+        round_trip: Duration::ZERO,
     }
 }

@@ -2796,6 +2796,11 @@ impl SimWorld {
         parts.input(InputPart::Travel);
         self.mount_input(connection, records);
         parts.input(InputPart::Mount);
+        if let Some(entity) = self.by_connection.get(connection)
+            && let Some(mut player) = self.world.get_mut::<Player>(*entity)
+        {
+            player.script.round_trip = input.head.round_trip();
+        }
         let moved = self.move_from_input(connection, records, now_ms);
         parts.input(InputPart::Move);
         match request {

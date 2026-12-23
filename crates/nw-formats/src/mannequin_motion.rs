@@ -722,6 +722,18 @@ impl Traversal {
             _ => None,
         }
     }
+
+    /// The type of the number `kind` (`FUN_14416fc40`); a number that names no climb is
+    /// `invalid`.
+    #[must_use]
+    pub const fn from_kind(kind: u8) -> Self {
+        match kind {
+            0 => Self::StepUp,
+            1 => Self::Vault,
+            2 => Self::Mantle,
+            _ => Self::Invalid,
+        }
+    }
 }
 
 /// One `TraversalFixUp` entry (reader `FUN_142bc8cf0`, constructor in `FUN_142bc2b50`).

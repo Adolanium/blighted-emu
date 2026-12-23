@@ -356,7 +356,7 @@ impl PlayerMount {
         matches!(self.phase, Phase::Mounted { .. })
     }
 
-    /// The mount the player rides or summons, for its script: the ridden one moves as `now`
+    /// The mount the player rides or summons, or the one it chose, for its script: the ridden one moves as `now`
     /// says at `now_ms`, and `walking` when its rider holds the walk key.
     pub(super) fn script_mount(
         &self,
@@ -366,12 +366,13 @@ impl PlayerMount {
         now_ms: u64,
     ) -> Option<RiddenMount> {
         let id = match self.phase {
-            Phase::Idle => return None,
+            Phase::Idle => self.selected?,
             Phase::Summoning { mount_id, .. } | Phase::Mounted { mount_id } => mount_id,
         };
         Some(RiddenMount {
             id,
             kind: lowercase_crc32(&rules.mount(id)?.mount_type),
+            summoning: matches!(self.phase, Phase::Summoning { .. }),
             now,
             walking,
             summon_over: matches!(
@@ -1584,9 +1585,11 @@ mod tests {
         mount
     }
 
-    /// The script reads the mount under the player, and none on foot.
+    /// The script reads the mount under the player, and still after the player gets off it. Live
+    /// 2026-12-13 05:30:28.571 UTC, record 62818: the client got off its horse and played the
+    /// horse's dismount (2887) until record 62839.
     #[test]
-    fn the_script_reads_the_ridden_mount_and_none_on_foot() {
+    fn the_script_reads_the_ridden_mount_and_the_chosen_one_on_foot() {
         const MOUNT: &str = "TestLion";
         const TYPE: &str = "Lion";
         let rules = MountRules::build(
@@ -1617,6 +1620,14 @@ mod tests {
         assert_eq!(ridden.kind, lowercase_crc32(TYPE));
         assert!(ridden.walking && ridden.auto_dash);
         assert_eq!(ridden.stamina, mount.dash.stamina);
+        mount.select(LION_BASIC);
+        mount.get_off(0, 0);
+        assert!(!mount.rides());
+        let left = mount
+            .script_mount(&rules, None, true, 0)
+            .expect("the mount it left");
+        assert_eq!((left.id, left.kind), (ridden.id, ridden.kind));
+        assert!(!left.summoning);
     }
 
     fn state_of(member: &BundleMember) -> MountState {

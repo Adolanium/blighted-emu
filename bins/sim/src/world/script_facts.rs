@@ -367,8 +367,8 @@ pub(super) fn mapped_abilities(
 /// The body's last two steps, for the velocities the script reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct LastStep {
-    /// The velocity the last step asked for, m/s.
-    pub(super) asked_mps: [f32; 2],
+    /// The velocity the last step moved the body by, m/s ([`along_ground`] on a floor).
+    pub(super) output_mps: [f32; 3],
     /// How far the body went in it, over its time, m/s.
     pub(super) went_mps: [f32; 3],
     /// The velocity of the body's own motion in it, without the road's share, m/s
@@ -385,15 +385,8 @@ pub(super) struct BodyClock {
     pub(super) time_us: u64,
 }
 
-/// The body of a player for its script, before a record at `clock`: `tracked` over `ground` with
-/// the sea at `sea_level_m`, after the step `last`.
-pub(super) fn script_body(
-    tracked: &TrackedBody,
-    (ground, sea_level_m): (&dyn Ground, f32),
-    clock: BodyClock,
-    last: LastStep,
-) -> PlayerBody {
-    let feet = tracked.position();
+/// The unit normal of the floor under `feet`, from its rise across the body's capsule.
+pub(super) fn ground_normal(ground: &dyn Ground, feet: Position) -> [f32; 3] {
     let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
     let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
         (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
@@ -410,6 +403,31 @@ pub(super) fn script_body(
         ),
     ];
     let length = (slope[0] * slope[0] + slope[1] * slope[1] + 1.0).sqrt();
+    [-slope[0] / length, -slope[1] / length, 1.0 / length]
+}
+
+/// The velocity (`x`, `y`) turned along a floor of the unit normal `normal`: as fast, the same way
+/// (`FUN_142a2ac20`).
+pub(super) fn along_ground([x, y]: [f32; 2], normal: [f32; 3]) -> [f32; 3] {
+    let rise_mps = -(normal[0] * x + normal[1] * y) / normal[2];
+    let speed = x.hypot(y);
+    let along = speed.hypot(rise_mps);
+    if along > 0.0 {
+        [x, y, rise_mps].map(|part| part * speed / along)
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// The body of a player for its script, before a record at `clock`: `tracked` over `ground` with
+/// the sea at `sea_level_m`, after the step `last`.
+pub(super) fn script_body(
+    tracked: &TrackedBody,
+    (ground, sea_level_m): (&dyn Ground, f32),
+    clock: BodyClock,
+    last: LastStep,
+) -> PlayerBody {
+    let feet = tracked.position();
     PlayerBody {
         state_number: clock.number,
         time_anchor_us: clock.time_us,
@@ -422,16 +440,18 @@ pub(super) fn script_body(
         ground_distance_m: if tracked.is_grounded() {
             0.0
         } else {
-            floor(feet.x, feet.y).map_or(GROUND_DISTANCE_MAX_M, |floor| {
-                (feet.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M)
-            })
+            ground
+                .floor_at(feet.x, feet.y, feet.z)
+                .map_or(GROUND_DISTANCE_MAX_M, |floor| {
+                    (feet.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M)
+                })
         },
-        ground_normal: [-slope[0] / length, -slope[1] / length, 1.0 / length],
+        ground_normal: ground_normal(ground, feet),
         on_character: false,
         velocity: last.own_mps,
-        output_velocity: [last.asked_mps[0], last.asked_mps[1], 0.0],
+        output_velocity: last.output_mps,
         moved_velocity: last.went_mps,
-        terrain_height_m: ground.height_at(feet.x, feet.y),
+        water_height_m: ground.water_surface(feet.x, feet.y, sea_level_m),
         // Before its first input it faces yaw 0.
         yaw: tracked.body_yaw().unwrap_or_default(),
     }
@@ -623,6 +643,31 @@ mod tests {
         assert!((vault.turn_rad - TURN_RAD).abs() < TOLERANCE_RAD);
     }
 
+    /// Live 2026-12-13 05:32:06.076 UTC, record 207: the client sprinted down a slope, from
+    /// 6472.329, 7945.479, 118.091 to 6472.433, 7945.376, 117.974, and stopped in the next record
+    /// with the stop of a run (`Nav_Stop` 1369), as its speed over the ground was under a sprint's.
+    #[test]
+    fn a_sprint_down_a_slope_is_slower_over_the_ground() {
+        const SPRINT_MPS: f32 = 5.5;
+        const RECORD_S: f32 = 1.0 / 30.0;
+        const CLIENT_M: [f32; 3] = [0.104, -0.103, -0.117];
+        const CLOSE_MPS: f32 = 0.1;
+        let [x, y, z] = CLIENT_M;
+        let flat = x.hypot(y);
+        let steep = z / flat;
+        let up = 1.0 / steep.hypot(1.0);
+        let normal = [-steep * x / flat * up, -steep * y / flat * up, up];
+        let went = along_ground([x, y].map(|part| part / flat * SPRINT_MPS), normal);
+        for (ours, client) in went.into_iter().zip(CLIENT_M) {
+            assert!((ours - client / RECORD_S).abs() < CLOSE_MPS, "{went:?}");
+        }
+        assert!(
+            along_ground([0.0; 2], normal)
+                .iter()
+                .all(|part| part.abs() < CLOSE_MPS)
+        );
+    }
+
     /// A slope up to the north: its normal leans south and has length 1.
     #[test]
     fn the_ground_normal_leans_away_from_the_rise() {
@@ -655,7 +700,7 @@ mod tests {
         assert!(x.abs() < TOLERANCE, "{x}");
         assert!((y / z + RISE).abs() < TOLERANCE, "{y} {z}");
         assert!((x * x + y * y + z * z - 1.0).abs() < TOLERANCE);
-        assert_eq!(body.terrain_height_m, Some(feet.z));
+        assert_eq!(body.water_height_m, Some(SEA_M));
         assert_eq!((body.state_number, body.time_anchor_us), (7, 9));
         assert_eq!(body.data_bits, DATA_BITS_ACTIVE, "it stands on its floor");
     }

@@ -31,6 +31,8 @@
 //! in every record whose prefix holds them. The slots and the tag after the position are
 //! written in every record.
 
+use std::time::Duration;
+
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::{ClientControls, ClientKey};
 use crate::position::{height_from_raw, height_to_raw};
@@ -168,7 +170,7 @@ pub struct HeadStep9 {
 pub struct InputHead {
     /// Steps 1 to 4.
     pub bytes_1_to_4: [u8; 4],
-    /// Step 5, a wide prefix-coded integer.
+    /// Step 5, a wide prefix-coded integer: the round trip ([`InputHead::round_trip`]).
     pub step_5: u64,
     /// Steps 6 and 7.
     pub steps_6_7: [u64; 2],
@@ -188,6 +190,16 @@ pub struct InputHead {
     pub step_15_tail: [u64; 2],
     /// Steps 16 and 17.
     pub steps_16_17: [u64; 2],
+}
+
+impl InputHead {
+    /// The round trip of the player's network, as the client measures it (step 5, ms; its own
+    /// debug line is "RTT: %.3f ms", `FUN_14487c430`). Observed (45 retail ledgers): 35 to 87 ms
+    /// at the median, and the retail server's own swings last one record more for each 33 of it.
+    #[must_use]
+    pub const fn round_trip(&self) -> Duration {
+        Duration::from_millis(self.step_5)
+    }
 }
 
 /// The slots after mask bit 4 (`FUN_142a2ea20`): a count, the packed values, four scaled bytes.

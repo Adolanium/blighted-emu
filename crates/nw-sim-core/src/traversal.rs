@@ -163,6 +163,26 @@ impl TraversalFacts {
         }
     }
 
+    /// [`Self::ahead`] with only the obstacle of the type `traversal`.
+    #[must_use]
+    pub fn only(
+        traversal: Traversal,
+        ground: &(impl Ground + ?Sized),
+        feet: Position,
+        way: [f32; 2],
+    ) -> Self {
+        let mut found = Self::default();
+        if way != [0.0, 0.0] {
+            match traversal {
+                Traversal::StepUp => found.step_up = step_up_ahead(ground, feet, way),
+                Traversal::Vault => found.vault = vault_ahead(ground, feet, way),
+                Traversal::Mantle => found.mantle = mantle_ahead(ground, feet, way),
+                Traversal::Invalid => {}
+            }
+        }
+        found
+    }
+
     /// The obstacle of the type `traversal`.
     #[must_use]
     pub const fn of(self, traversal: Traversal) -> Option<Ledge> {
