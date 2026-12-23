@@ -8,7 +8,6 @@ pub mod afk_modes;
 pub mod artifacts;
 pub mod attribute_bonuses;
 pub mod attribute_damage;
-pub mod breach_tiers;
 pub mod bundle;
 pub mod camps;
 pub mod carry_bonus;

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use nw_content::layout::{
-    BREACH_TIERS, BuildFile, ContentLayout, DUNGEON_ENTRANCES, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS,
+    BuildFile, ContentLayout, DUNGEON_ENTRANCES, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS,
     INVASION_FORTS, MOB_PREFABS, OUTPOST_STRUCTURES, SHOT_ENTITIES, SPELL_SLICES, TOWN_PROPS,
     TOWN_STATIONS, WAR_FORTS,
 };
@@ -98,14 +98,6 @@ pub const TABLE_RULES: &[TableRule] = &[
         file: TOWN_PROPS,
         rows: &[rows("props", &["asset", "members"])],
         faults: &[],
-    },
-    TableRule {
-        file: BREACH_TIERS,
-        rows: &[rows("", &["x", "y"])],
-        faults: &[KnownFault {
-            field: "difficulty",
-            why: "the number is live: it follows the territory's level",
-        }],
     },
     TableRule {
         file: DUNGEON_ENTRANCES,

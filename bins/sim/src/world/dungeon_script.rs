@@ -51,8 +51,8 @@
 //!   difficulty that is a mob or a start object ([`completable`]). The carapaces, membranes and
 //!   difficulty 5 and 6 cores have no retail entity table yet, so the breaches that need them
 //!   never start (an encounter that cannot end would hold its place's mobs for nothing);
-//! - a breach runs at its place's difficulty ([`Encounter::difficulty`], Observed per place from
-//!   the retail world map): its spawns of a target with one slice per difficulty spawn that
+//! - a breach runs at the difficulty of its territory's level when it comes
+//!   ([`DungeonRun::set_breach_levels`]): its spawns of a target with one slice per difficulty spawn that
 //!   difficulty's slice and mob ([`TargetSlice::difficulty`], [`TargetSlice::difficulty_mobs`]);
 //! - its success fires its difficulty's reward event ([`Encounter::rewards`]) for each player
 //!   within the rewards' radius (Observed: each won retail breach gave the own player
@@ -769,23 +769,42 @@ fn wave_order(script: &mut LevelScript) -> Vec<Option<usize>> {
 }
 
 /// The encounters of one alias spawner: one of them is its choice at a time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SpawnGroup {
     /// Its encounters, by index.
+    encounters: Vec<usize>,
+    /// Its encounters whose objectives can be met.
     members: Vec<usize>,
     /// The member that is its choice (an index into `members`).
     chosen: usize,
+    /// What its next choice is picked by.
+    seed: u64,
+    /// Its encounters take their difficulty from their territory's level
+    /// ([`Encounter::level_difficulty`]).
+    by_level: bool,
+    /// It has no choice until [`DungeonRun::set_breach_levels`] gives its next breach the
+    /// difficulty of its territory's level.
+    awaits_level: bool,
 }
 
 impl SpawnGroup {
-    /// The member picked by `seed` (a share of the members by [`mixed`]).
-    fn pick(&mut self, seed: u64) {
+    /// Picks a member by [`Self::seed`] (a share of the members by [`mixed`]).
+    fn pick(&mut self) {
         let count = u64::try_from(self.members.len()).unwrap_or(u64::MAX).max(1);
-        self.chosen = usize::try_from(mixed(seed) % count).unwrap_or_default();
+        self.chosen = usize::try_from(mixed(self.seed) % count).unwrap_or_default();
+    }
+
+    /// Its last choice ended and its respawn time is over: the next one is picked by `seed`.
+    fn come_again(&mut self, seed: u64) {
+        self.seed = seed;
+        self.awaits_level = self.by_level;
+        self.pick();
     }
 
     fn choice(&self) -> Option<usize> {
-        self.members.get(self.chosen).copied()
+        (!self.awaits_level)
+            .then(|| self.members.get(self.chosen).copied())
+            .flatten()
     }
 }
 
@@ -874,20 +893,20 @@ fn spawn_groups(script: &LevelScript, can_end: &[bool]) -> (Vec<SpawnGroup>, Vec
         .map(|(index, encounter)| {
             let name = encounter.spawn_group.as_deref()?;
             let group = *by_name.entry(name).or_insert_with(|| {
-                groups.push(SpawnGroup {
-                    members: Vec::new(),
-                    chosen: 0,
-                });
+                groups.push(SpawnGroup::default());
                 groups.len() - 1
             });
+            let of = &mut groups[group];
+            of.encounters.push(index);
+            of.by_level |= encounter.level_difficulty.is_some();
             if can_end.get(index).copied().unwrap_or(true) {
-                groups[group].members.push(index);
+                of.members.push(index);
             }
             Some(group)
         })
         .collect();
     for (index, group) in (0_u64..).zip(groups.iter_mut()) {
-        group.pick(index);
+        group.come_again(index);
     }
     (groups, group_of)
 }
@@ -1038,6 +1057,42 @@ impl DungeonRun {
             group_of,
             dormant,
             ..Self::new(Uuid::nil(), script)
+        }
+    }
+
+    /// Gives each group that waits for its territory's level the difficulty at `level_of` that
+    /// territory (`None`: not known yet) and picks its breach among those that can end at it
+    /// ([`completable`]). A breach keeps the difficulty of the time it came (Inferred: the number
+    /// of a retail map point did not change in place, findings 2026-11-11 player states).
+    pub(super) fn set_breach_levels(
+        &mut self,
+        level_of: &impl Fn(u16) -> Option<u32>,
+        is_object: &impl Fn(&str) -> bool,
+    ) {
+        for group in self.groups.iter_mut().filter(|group| group.awaits_level) {
+            let encounters = &mut self.script.encounters;
+            let difficulties: Option<Vec<Option<u32>>> = group
+                .encounters
+                .iter()
+                .map(|index| match &encounters[*index].level_difficulty {
+                    Some(by_level) => Some(by_level.at(level_of(by_level.territory)?)),
+                    None => Some(encounters[*index].difficulty),
+                })
+                .collect();
+            let Some(difficulties) = difficulties else {
+                continue;
+            };
+            for (index, difficulty) in group.encounters.iter().zip(difficulties) {
+                encounters[*index].difficulty = difficulty;
+            }
+            group.members = group
+                .encounters
+                .iter()
+                .copied()
+                .filter(|index| completable(&encounters[*index], is_object))
+                .collect();
+            group.awaits_level = false;
+            group.pick();
         }
     }
 
@@ -1488,7 +1543,7 @@ impl DungeonRun {
                         && let Some(group) = group.and_then(|group| self.groups.get_mut(group))
                     {
                         // It came back after its respawn time: the group picks its next choice.
-                        group.pick(now_ms);
+                        group.come_again(now_ms);
                     }
                     if !runs {
                         break 'tick;
@@ -4089,6 +4144,9 @@ impl SimWorld {
         let Some(mut run) = self.world_events.take() else {
             return;
         };
+        run.set_breach_levels(&|territory| self.territories.level(territory), &|slice| {
+            self.encounter_objects.is_kind(slice)
+        });
         let mut view = ScriptView {
             events,
             ..ScriptView::default()
@@ -4296,7 +4354,7 @@ impl SimWorld {
 mod tests {
     use std::collections::HashMap;
 
-    use nw_world::dungeon_scripts::{SpawnerMember, Target, TargetSlice};
+    use nw_world::dungeon_scripts::{LevelDifficulty, SpawnerMember, Target, TargetSlice};
 
     use super::*;
 
@@ -7111,6 +7169,42 @@ mod tests {
         host.kill(SWARMER_DT2);
         run.tick(&mut host, &view(&[at]), &[], T0 + 2);
         assert_eq!(run.map_point(picked), None, "ended");
+    }
+
+    #[test]
+    fn a_breach_takes_the_difficulty_of_its_territory_s_level_when_it_comes() {
+        const TERRITORY: u16 = 4;
+        let by_level = Encounter {
+            difficulty: None,
+            level_difficulty: Some(LevelDifficulty {
+                territory: TERRITORY,
+                steps: vec![1, 2],
+            }),
+            ..breach(PLACE, 1)
+        };
+        let mut run = DungeonRun::of_open_world(script(vec![by_level]), open_rules(), &|_| false);
+        run.set_breach_levels(&|_| None, &|_| false);
+        assert!(!run.chosen(0), "no breach before the level is known");
+        let level = |level: u32| move |territory| (territory == TERRITORY).then_some(level);
+        run.set_breach_levels(&level(1), &|_| false);
+        assert!(run.chosen(0));
+        assert_eq!(run.script().encounters[0].difficulty, Some(2));
+        run.set_breach_levels(&level(0), &|_| false);
+        assert_eq!(
+            run.script().encounters[0].difficulty,
+            Some(2),
+            "it keeps the difficulty of the time it came"
+        );
+        run.groups[0].come_again(T0);
+        run.set_breach_levels(&level(0), &|_| false);
+        assert_eq!(run.script().encounters[0].difficulty, Some(1));
+        run.groups[0].come_again(T0);
+        run.set_breach_levels(&level(30), &|_| false);
+        assert_eq!(
+            run.script().encounters[0].difficulty,
+            Some(2),
+            "a level past the last step has the last one's"
+        );
     }
 
     #[test]

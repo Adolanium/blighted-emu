@@ -204,7 +204,7 @@ impl Topic {
             }
             Self::Combat => "player attacks, abilities, sequences, spells, shots and effect areas",
             Self::Mobs => "mob looks, creature animations and the AI data",
-            Self::Instances => "dungeon scripts, gates, entrances, breach tiers and catacomb tiles",
+            Self::Instances => "dungeon scripts, gates, entrances and catacomb tiles",
             Self::OpenWorld => {
                 "town props and stations, encounters, claim plots, camps, seasonal spawns and \
                  structure hit boxes"
@@ -380,8 +380,6 @@ content_files! {
     DUNGEON_GATE_RULES: BuildFile = "dungeon-gate-rules", Instances, "dungeon-gate-rules.json", Scope::Build, Pack;
     /// The runs each dungeon entrance shows.
     DUNGEON_ENTRANCES: BuildFile = "dungeon-entrances", Instances, "dungeon-entrances.json", Scope::Build, Pack;
-    /// The difficulty of each corrupted breach place.
-    BREACH_TIERS: BuildFile = "breach-tiers", Instances, "breach-tiers.json", Scope::Build, Pack;
     /// The catacombs tile variations.
     CATACOMB_TILES: BuildFile = "catacomb-tiles", Instances, "catacomb-tiles.json", Scope::Build, Derived;
     /// The station buildings, lights and house plots of the towns.
@@ -932,7 +930,7 @@ pub const STEPS: [StepSpec; 40] = [
         StepLevels::None,
         &[StepFile::Build(DUNGEON_SCRIPTS)],
         &[
-            StepFile::Build(BREACH_TIERS),
+            StepFile::Level(TERRITORY_AREAS),
             StepFile::Build(MOB_PREFABS),
             StepFile::Build(BUNDLE),
         ],

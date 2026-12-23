@@ -208,11 +208,10 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `mobs/mob-prefabs.json` | capture | `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
-| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
+| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
 | `instances/dungeon-gate-rules.json` | capture | No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
 | `instances/dungeon-entrances.json` | capture | No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
-| `instances/breach-tiers.json` | capture | `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
 | `open-world/town-props.json` | install | `content-tool town-stations` | Lights, armories and house plots do not show |
 | `open-world/town-stations.json` | install | `content-tool town-stations` | The settlements have no crafting station, refining station or trading post |

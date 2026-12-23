@@ -171,6 +171,9 @@ pub fn build_town_stations(
     maker.write(layout)
 }
 
+/// The level, asset, station and members of a prop.
+type PropKey = (String, String, Option<(u16, u8, u8)>, Vec<String>);
+
 /// The tables under construction.
 struct Maker<'a> {
     index: &'a PakIndex,
@@ -179,8 +182,8 @@ struct Maker<'a> {
     spawns: &'a SliceSpawns,
     areas: &'a LevelTerritoryAreas,
     stations: TownStationsFile,
-    /// By level, asset, station and place, so that a prop two capitals name stands once.
-    props: BTreeMap<(String, String, Option<(u16, u8, u8)>, Vec<String>), TownPropRow>,
+    /// By key, so that a prop two capitals name stands once.
+    props: BTreeMap<PropKey, TownPropRow>,
 }
 
 impl Maker<'_> {
@@ -495,7 +498,7 @@ fn station_upgrade(category: &str) -> Option<u8> {
 }
 
 /// The settlement territory of `areas` at the ground point (`x`, `y`) (module doc).
-fn settlement_territory(areas: &[TerritoryArea], x: f32, y: f32) -> Option<u16> {
+pub(crate) fn settlement_territory(areas: &[TerritoryArea], x: f32, y: f32) -> Option<u16> {
     areas
         .iter()
         .filter(|area| area.territory < FIRST_AREA_ID && area.holds(x, y))

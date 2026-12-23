@@ -551,6 +551,26 @@ impl Arena {
     }
 }
 
+/// The difficulty of a corrupted breach by the level of its territory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelDifficulty {
+    /// The territory.
+    pub territory: u16,
+    /// The difficulty at each territory level, from level 0.
+    pub steps: Vec<u32>,
+}
+
+impl LevelDifficulty {
+    /// The difficulty at territory level `level`; a level past the last step has the last one's.
+    pub fn at(&self, level: u32) -> Option<u32> {
+        usize::try_from(level)
+            .ok()
+            .and_then(|level| self.steps.get(level))
+            .or(self.steps.last())
+            .copied()
+    }
+}
+
 /// One encounter of a level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Encounter {
@@ -597,6 +617,10 @@ pub struct Encounter {
     /// difficulty.
     #[serde(default)]
     pub difficulty: Option<u32>,
+    /// Its difficulty at each level of its territory, for a corrupted breach: the sim sets
+    /// [`Self::difficulty`] from it when the breach comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_difficulty: Option<LevelDifficulty>,
     /// Its rewards by difficulty (a corrupted breach's root).
     #[serde(default)]
     pub rewards: Option<DifficultyRewards>,

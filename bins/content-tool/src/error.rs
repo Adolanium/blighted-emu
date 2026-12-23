@@ -3,7 +3,6 @@
 
 use nw_common::config::ConfigError;
 use nw_content::ContainerError;
-use nw_content::breach_tiers::BreachTiersError;
 use nw_content::combat::CombatDataError;
 use nw_content::fill::FillError;
 use nw_design::DesignRunError;
@@ -100,9 +99,6 @@ pub enum ToolError {
     /// The territory area file cannot be built.
     #[error(transparent)]
     TerritoryAreas(#[from] TerritoryAreasBuildError),
-    /// The breach tiers file cannot be made.
-    #[error(transparent)]
-    BreachTiers(#[from] BreachTiersError),
     /// A pak entry cannot be read.
     #[error(transparent)]
     Pak(#[from] nw_formats::pak::PakError),

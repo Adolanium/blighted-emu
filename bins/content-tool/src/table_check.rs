@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nw_content::breach_tiers::BreachTiers;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::dungeon_entrances::DungeonEntrances;
 use nw_content::dungeon_gates::{DungeonGates, GateRules};
@@ -306,7 +305,6 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "territory-areas" => done(LevelTerritoryAreas::parse(text)),
         "mob-prefabs" => done(MobPrefabs::parse(text)),
         "ftue-entities" => done(FtueEntities::parse(text)),
-        "breach-tiers" => done(BreachTiers::parse(text)),
         "fragment-states" => done(FragmentStates::parse(text)),
         "town-props" | "encounter-roots" | "encounter-objects" => done(TownProps::parse(text)),
         "spell-slices" => done(SpellSlices::parse(text)),

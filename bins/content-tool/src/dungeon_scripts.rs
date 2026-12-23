@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
-use nw_content::breach_tiers::{BreachTier, BreachTiers};
 use nw_content::instances::InstanceCatalog;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
@@ -43,6 +42,7 @@ use nw_world::records::{Capital, PatrolPath};
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::spawner_slices::SpawnerSlice;
 
+use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
 use crate::roads::without_azcs;
 
@@ -66,9 +66,6 @@ const ROW_DIFFICULTY_MARK: &str = "_DT";
 /// The difficulties of a corrupted breach (Observed: the reward lists name `DT1` to `DT6`).
 const FIRST_DIFFICULTY: u32 = 1;
 const LAST_DIFFICULTY: u32 = 6;
-/// Metres within which a retail map point is a breach place's (the map points of one place lay
-/// within a few metres of its encounter root in the breach ledgers; our margin).
-const TIER_MATCH_M: f32 = 15.0;
 /// The scale of a capital without one.
 const UNIT_SCALE: f32 = 1.0;
 /// The suffix of a metadata file.
@@ -146,9 +143,25 @@ pub enum DungeonScriptsBuildError {
     /// The gates file cannot be written or read back.
     #[error(transparent)]
     Gates(#[from] nw_content::dungeon_gates::DungeonGatesError),
-    /// The breach tiers file cannot be read.
+    /// The territory areas file cannot be read.
     #[error(transparent)]
-    Tiers(#[from] nw_content::breach_tiers::BreachTiersError),
+    Areas(#[from] nw_world::territory_areas::TerritoryAreasError),
+    /// A pak entry of a zone lacks a part.
+    #[error("{path}: the zone has not {part}")]
+    Zone {
+        /// The entry.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A data table does not parse.
+    #[error("{path}: {source}")]
+    Datasheet {
+        /// The entry.
+        path: String,
+        /// Why.
+        source: nw_formats::datasheet::DatasheetError,
+    },
     /// The file read back is not the one written.
     #[error("{0}: the file read back differs from the one written")]
     Reload(PathBuf),
@@ -298,10 +311,8 @@ pub struct DungeonScriptsReport {
     pub grouped_encounters: usize,
     /// Mobs of grouped encounters' difficulties that come from a sibling difficulty's row.
     pub sibling_mobs: usize,
-    /// Grouped encounters whose difficulty a retail map point at their place gives.
-    pub observed_difficulties: usize,
-    /// Grouped encounters whose difficulty is their group's or the nearest group's.
-    pub inferred_difficulties: usize,
+    /// Grouped encounters of the open world whose difficulty follows their territory's level.
+    pub level_difficulties: usize,
     /// Encounters with a detection volume of a shape this reader places.
     pub detectors: usize,
     /// Encounters whose detection volume's shape is of a kind not read (they keep its radius).
@@ -995,6 +1006,7 @@ pub fn build_dungeon_scripts(
         }
     }
     let points = encounter_points(index, OPEN_WORLD_LEVEL, &names)?;
+    let difficulties = BreachDifficulties::read(index, &mut slices, layout)?;
     let mut open_world = LevelScript {
         level: OPEN_WORLD_LEVEL.to_owned(),
         ..LevelScript::default()
@@ -1008,6 +1020,13 @@ pub fn build_dungeon_scripts(
         if is_darkness_event(&script) {
             for encounter in &mut group.encounters {
                 encounter.difficulty = Some(DARKNESS_EVENT_DIFFICULTY);
+            }
+        }
+        if is_breach_group(&script) {
+            let cap = slices.root(&script)?.as_ref().and_then(difficulty_cap);
+            for encounter in &mut group.encounters {
+                encounter.level_difficulty = difficulties.of(encounter.position, cap);
+                report.level_difficulties += usize::from(encounter.level_difficulty.is_some());
             }
         }
         open_world.encounters.extend(group.encounters);
@@ -1032,8 +1051,7 @@ pub fn build_dungeon_scripts(
             open_world.encounters.push(arena);
         }
     }
-    let tiers = BreachTiers::load(layout)?.tiers;
-    finish_grouped_encounters(&mut open_world.encounters, &tiers, levels, &mut report);
+    fill_grouped_encounters(&mut open_world.encounters, levels, &mut report);
     report.open_world_encounters = open_world.encounters.len();
     scripts
         .game_modes
@@ -1195,7 +1213,7 @@ pub fn build_level(
                     // The level's encounter points are no help here: the metadata lists every
                     // difficulty's mob of every breach kind at a group's place, so the mobs of a
                     // grouped encounter come from the mob prefab table
-                    // ([`finish_grouped_encounters`]).
+                    // ([`fill_grouped_encounters`]).
                     let mut encounter = build_encounter(
                         source,
                         mobs,
@@ -1516,6 +1534,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             spawner: None,
             spawn_group: None,
             difficulty: None,
+            level_difficulty: None,
             rewards: None,
             participant_tracker: None,
             map_type: None,
@@ -2630,18 +2649,12 @@ fn prefab_mobs(
 }
 
 /// Gives the grouped encounters (the corrupted breaches) the mobs of the difficulties no capture
-/// showed and their difficulty (their target slices have the mobs the retail captures showed for
-/// their assets, [`EncounterBuilder::mob_of`], Observed):
-///
-/// - a slice or nested slice of a difficulty without a mob takes the row of a sibling
-///   difficulty's with that difficulty's mark (`Corruption_Impaler_DT2` gives
-///   `Corruption_Impaler_DT5` when the vitals table has it; Inferred from the rows' names);
-/// - the difficulty is the number of the retail map point at the encounter's place (Observed,
-///   [`crate::breach_tiers`]); an encounter without one takes the most common difficulty of its
-///   group, a group without one that of the nearest group with one (Inferred).
-fn finish_grouped_encounters(
+/// showed (their target slices have the mobs the retail captures showed for their assets,
+/// [`EncounterBuilder::mob_of`], Observed): a slice or nested slice of a difficulty without a mob
+/// takes the row of a sibling difficulty's with that difficulty's mark (`Corruption_Impaler_DT2`
+/// gives `Corruption_Impaler_DT5` when the vitals table has it; Inferred from the rows' names).
+fn fill_grouped_encounters(
     encounters: &mut [Encounter],
-    tiers: &[BreachTier],
     levels: &HashMap<String, u32>,
     report: &mut DungeonScriptsReport,
 ) {
@@ -2652,62 +2665,12 @@ fn finish_grouped_encounters(
         for target in &mut encounter.targets {
             fill_sibling_mobs(target, levels, report);
         }
-        encounter.difficulty = observed_difficulty(encounter.position, tiers);
-        if encounter.difficulty.is_some() {
-            report.observed_difficulties += 1;
-        }
-    }
-    let mut by_group: BTreeMap<String, BTreeMap<u32, usize>> = BTreeMap::new();
-    for encounter in encounters.iter() {
-        if let (Some(group), Some(difficulty)) = (&encounter.spawn_group, encounter.difficulty) {
-            *by_group
-                .entry(group.clone())
-                .or_default()
-                .entry(difficulty)
-                .or_default() += 1;
-        }
-    }
-    let group_difficulty: BTreeMap<&String, u32> = by_group
-        .iter()
-        .filter_map(|(group, counts)| {
-            let (difficulty, _) = counts.iter().rev().max_by_key(|(_, seen)| **seen)?;
-            Some((group, *difficulty))
-        })
-        .collect();
-    let known: Vec<([f32; 3], u32)> = encounters
-        .iter()
-        .filter_map(|encounter| {
-            let group = encounter.spawn_group.as_ref()?;
-            Some((encounter.position, *group_difficulty.get(group)?))
-        })
-        .collect();
-    for encounter in encounters
-        .iter_mut()
-        .filter(|encounter| encounter.spawn_group.is_some() && encounter.difficulty.is_none())
-    {
-        let of_group = encounter
-            .spawn_group
-            .as_ref()
-            .and_then(|group| group_difficulty.get(group))
-            .copied();
-        encounter.difficulty = of_group.or_else(|| {
-            known
-                .iter()
-                .min_by(|(a, _), (b, _)| {
-                    distance_2d(*a, encounter.position)
-                        .total_cmp(&distance_2d(*b, encounter.position))
-                })
-                .map(|(_, difficulty)| *difficulty)
-        });
-        if encounter.difficulty.is_some() {
-            report.inferred_difficulties += 1;
-        }
     }
 }
 
 /// Gives the difficulty slices of `target` without a mob, and the missing difficulties of the
 /// nested slices' mobs, a sibling difficulty's row with their mark (see
-/// [`finish_grouped_encounters`]).
+/// [`fill_grouped_encounters`]).
 fn fill_sibling_mobs(
     target: &mut Target,
     levels: &HashMap<String, u32>,
@@ -2768,21 +2731,6 @@ fn sibling_mob(
             level,
         })
     })
-}
-
-/// The difficulty of the retail map point nearest `place` within [`TIER_MATCH_M`].
-fn observed_difficulty(place: [f32; 3], tiers: &[BreachTier]) -> Option<u32> {
-    tiers
-        .iter()
-        .map(|tier| (distance_2d([tier.x, tier.y, 0.0], place), tier.difficulty))
-        .filter(|(distance, _)| *distance <= TIER_MATCH_M)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, difficulty)| difficulty)
-}
-
-/// The distance of two places on the ground plane.
-fn distance_2d(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// The `EventType` value of `event`.
@@ -4692,45 +4640,6 @@ mod tests {
         assert!(
             sibling_mob(&other, 5, &levels).is_none(),
             "a row without the mark"
-        );
-    }
-
-    #[test]
-    fn a_breach_takes_its_place_s_map_difficulty_else_its_group_s_or_the_nearest() {
-        const GROUP_A: &str = "a#1";
-        const GROUP_B: &str = "b#1";
-        let at = |x: f32, group: &str| Encounter {
-            position: [x, 0.0, 0.0],
-            spawn_group: Some(group.to_owned()),
-            ..Encounter::default()
-        };
-        let mut encounters = vec![
-            at(0.0, GROUP_A),
-            at(100.0, GROUP_A),
-            at(1_000.0, GROUP_B),
-            at(5.0, ""),
-        ];
-        encounters[3].spawn_group = None;
-        let tiers = [BreachTier {
-            x: 3.0,
-            y: 4.0,
-            difficulty: 3,
-            ledgers: 2,
-        }];
-        let mut report = DungeonScriptsReport::default();
-        finish_grouped_encounters(&mut encounters, &tiers, &HashMap::new(), &mut report);
-        let difficulties: Vec<Option<u32>> = encounters
-            .iter()
-            .map(|encounter| encounter.difficulty)
-            .collect();
-        assert_eq!(
-            difficulties,
-            [Some(3), Some(3), Some(3), None],
-            "the map point, its group, the nearest group; none for an encounter of no group"
-        );
-        assert_eq!(
-            (report.observed_difficulties, report.inferred_difficulties),
-            (1, 2)
         );
     }
 

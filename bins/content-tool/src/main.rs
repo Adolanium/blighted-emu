@@ -19,7 +19,6 @@ use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
 use content_tool::alias_spawners::build_alias_spawners;
-use content_tool::breach_tiers::build_breach_tiers;
 use content_tool::build::run_build;
 use content_tool::camp_slices::build_camp_slices;
 use content_tool::capture::CaptureReport;
@@ -86,22 +85,21 @@ use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
 use nw_content::ContentBundle;
-use nw_content::breach_tiers::BreachTiers;
 use nw_content::client_build::load_client_pin;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL,
-    CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
-    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
-    FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
-    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
-    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
-    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS,
-    STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES,
-    TOWN_PROPS, TOWN_STATIONS, WATER, WATER_LEVELS, write_atomic,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
+    CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
+    DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
+    INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT,
+    MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS,
+    PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
+    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
+    SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES,
+    Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WATER,
+    WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -331,13 +329,6 @@ enum Command {
         /// Runs to make (seeds 0 and up).
         #[arg(long, default_value_t = DEFAULT_CATACOMB_RUNS)]
         runs: u64,
-    },
-    /// Writes the breach tiers file: the difficulty of each corrupted breach place, from the
-    /// world map points of the retail ledgers (read by `dungeon-scripts`).
-    BreachTiers {
-        /// Retail `ledger.bin` files.
-        #[arg(required = true)]
-        ledgers: Vec<PathBuf>,
     },
     /// Writes the dungeon script file: the encounters and loot containers of every instance
     /// level's script slice, from the game paks and the merged content bundle.
@@ -1322,14 +1313,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             })?;
             print_catacombs(&report);
         }
-        Command::BreachTiers { ledgers } => {
-            let tiers = BreachTiers {
-                tiers: build_breach_tiers(&ledgers)?,
-            };
-            let path = tiers.write(&layout)?;
-            record(&layout, &[FileRef::build(BREACH_TIERS)], MADE_BY)?;
-            println!("{}: {} breach places", path.display(), tiers.tiers.len());
-        }
         Command::Judge { recorded, table } => {
             let recorded = ContentLayout::new(&recorded, &client_build);
             for report in judge(&layout, &recorded, table.as_deref())? {
@@ -1628,9 +1611,10 @@ fn print_dungeon_scripts(report: &DungeonScriptsReport) {
         report.chests
     );
     println!(
-        "open world spawn groups: {} encounters; {} of alias spawners; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
+        "open world spawn groups: {} encounters; {} of alias spawners; {} of a territory level's difficulty; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
         report.open_world_encounters,
         report.grouped_encounters,
+        report.level_difficulties,
         report.encounters_with_spawner_rules,
         report.encounters_with_schedule,
         report.detectors,
