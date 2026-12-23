@@ -214,6 +214,30 @@ const RANGED_CONDITION: i64 = 0x150;
 /// round trip it counts (`FUN_144614980`, `DAT_147fc332c` is the second of a microsecond).
 const STEP_END_S: i64 = 0xc;
 const MOST_ROUND_TRIP_S: f32 = 2.0;
+/// Its own fields: the seconds the slowing took so far, the sequence time it slows from, and
+/// whether it waits while the camera turns the player.
+const SLOW_LOST_S: i64 = 0x48;
+const SLOW_FROM_S: i64 = 0x4c;
+const SLOW_WAITS: i64 = 0x54;
+/// The script instance's entry that has the script answer a question (`FUN_14608b930`):
+/// (instance, question). The question's name is at [`QUESTION_NAME`], the answer in its own
+/// fields.
+const INSTANCE_ASKS: i64 = 0x470;
+const QUESTION_NAME: i64 = 0x10;
+/// Whether the attack of the player waits (`FUN_144610540`, answered by `FUN_14214cbe0`, which
+/// names its abilities): the state and the sequence asked for, none for the ones that run, and
+/// the answer.
+const WAITS_QUESTION: u32 = 0x336f_b11c;
+const WAITS_OBJECT: i64 = 0x20;
+const WAITS_STATE: i64 = 0x28;
+const WAITS_SEQUENCE: i64 = 0x2c;
+const WAITS_ANSWER: i64 = 0x34;
+const NONE_ASKED: u32 = u32::MAX;
+/// The sequence time while the camera turns the player (`FUN_141ff9e60`: the markers `0x21` and
+/// `0x22`); the script leaves [`NOT_TURNING`] with none.
+const TURNS_QUESTION: u32 = 0x7d58_5297;
+const TURNS_ANSWER: i64 = 0x20;
+const NOT_TURNING: f32 = -1.0;
 /// The ctx slot that gives the number of the layer that updates.
 const CTX_LAYER: i64 = 0x58;
 /// The ctx slot that gives the script instance.
@@ -743,8 +767,11 @@ impl StepRun<'_, '_> {
                     _ => Ok(()),
                 }
             }
-            // its start only readies the delay the client shows reactions with (`FUN_144610540`)
-            Class::SlowDown | Class::ClientOnly => Ok(()),
+            Class::SlowDown => {
+                let waits = self.waits_for_the_camera()?;
+                self.set_flag(SLOW_WAITS, waits)
+            }
+            Class::ClientOnly => Ok(()),
         }
     }
 
@@ -801,23 +828,94 @@ impl StepRun<'_, '_> {
     /// the next swing): 17 records below 36 ms, 18 from 36 ms, 19 from about 70 ms. The
     /// client's cvar `g_actionStateLocalAttackAnimDelayToOffsetInterpDelayInReactionInMS` adds
     /// its default, 0.
+    ///
+    /// An attack that waits starts to slow once the camera no longer turns the player, and
+    /// spreads the round trip over the rest. The client's setting
+    /// `javelin.alc-disable-attack-slowdown-while-camera-facing-active` turns the wait on;
+    /// Observed on (client trace 2026-12-23, Whirling Blade and the void blade).
     fn slow_down(&mut self, seconds: f32) -> Result<(), MachineError> {
+        if seconds <= 0.0 {
+            return Ok(());
+        }
+        let waits = self.flag(SLOW_WAITS)?;
+        let lost_s = self.float(SLOW_LOST_S)?;
+        if waits
+            && lost_s == 0.0
+            && let Some(time_s) = self.camera_turns_at()?
+        {
+            return self.set_float(SLOW_FROM_S, time_s);
+        }
         let end_s = self.float(STEP_END_S)?;
         let layer = self.layer()?;
         let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
         let time_s = call_method(self.machine, ctx, LAYER_TIME, &[Value::Bits(layer.into())])?
             .float
             .float()?;
-        if seconds <= 0.0 || time_s >= end_s || seconds >= end_s {
+        if time_s >= end_s || seconds >= end_s {
             return Ok(());
         }
+        let from_s = if waits { self.float(SLOW_FROM_S)? } else { 0.0 };
         let round_trip_s = self
             .machine
             .host
             .round_trip
             .as_secs_f32()
             .min(MOST_ROUND_TRIP_S);
-        self.set_layer_speed(end_s / (round_trip_s + end_s))
+        let speed = (end_s - from_s) / (round_trip_s + end_s - from_s);
+        self.set_float(SLOW_LOST_S, lost_s + seconds * (PLAIN_SPEED - speed))?;
+        self.set_layer_speed(speed)
+    }
+
+    /// Whether the player's attack slows only once the camera no longer turns the player.
+    fn waits_for_the_camera(&mut self) -> Result<bool, MachineError> {
+        let none = Value::Bits(NONE_ASKED.into());
+        let answer = self.ask_script(
+            WAITS_QUESTION,
+            &[
+                (WAITS_OBJECT, QWORD, Value::Bits(0)),
+                (WAITS_STATE, DWORD, none),
+                (WAITS_SEQUENCE, DWORD, none),
+                (WAITS_ANSWER, BYTE, Value::Bits(0)),
+            ],
+            (WAITS_ANSWER, BYTE),
+        )?;
+        Ok(low_byte(answer)? != 0)
+    }
+
+    /// The sequence time while the camera turns the player; `None` while it does not.
+    fn camera_turns_at(&mut self) -> Result<Option<f32>, MachineError> {
+        let time_s = self
+            .ask_script(
+                TURNS_QUESTION,
+                &[(TURNS_ANSWER, DWORD, Value::of_float(NOT_TURNING))],
+                (TURNS_ANSWER, DWORD),
+            )?
+            .float()?;
+        Ok((time_s != NOT_TURNING).then_some(time_s))
+    }
+
+    /// Has the script answer the question `name` with these fields; gives the field at `answer`.
+    fn ask_script(
+        &mut self,
+        name: u32,
+        fields: &[(i64, u32, Value)],
+        (answer, bytes): (i64, u32),
+    ) -> Result<Value, MachineError> {
+        let instance = self.instance()?;
+        let question = self.machine.allocate();
+        let name = (QUESTION_NAME, DWORD, Value::Bits(name.into()));
+        for (at, bytes, value) in std::iter::once(&name).chain(fields) {
+            self.machine.write(question.at(*at), *bytes, *value)?;
+        }
+        call_method(
+            self.machine,
+            instance,
+            INSTANCE_ASKS,
+            &[Value::Address(question)],
+        )?;
+        let answer = self.machine.read(question.at(answer), bytes)?;
+        self.machine.free(question)?;
+        Ok(answer)
     }
 
     /// The number of the layer the step runs on.
@@ -828,11 +926,16 @@ impl StepRun<'_, '_> {
 
     fn set_layer_speed(&mut self, speed: f32) -> Result<(), MachineError> {
         let layer = self.layer()?;
-        let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
-        let instance = call_method(self.machine, ctx, CTX_INSTANCE, &[])?
-            .integer
-            .address()?;
+        let instance = self.instance()?;
         set_layer_speed(self.machine, instance, layer, speed)
+    }
+
+    /// The script instance the step runs in.
+    fn instance(&mut self) -> Result<Address, MachineError> {
+        let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
+        call_method(self.machine, ctx, CTX_INSTANCE, &[])?
+            .integer
+            .address()
     }
 
     fn start_damage(&mut self) -> Result<(), MachineError> {
