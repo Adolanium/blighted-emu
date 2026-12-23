@@ -7906,6 +7906,15 @@ impl Neighbourhood<'_> {
                     if let Some(member) = player.status_effects.take_member(first) {
                         put_member(&mut group.members, member);
                     }
+                    let version = player.list_version + 1;
+                    if let Some(member) = player.status_effects.take_speed_member(
+                        &self.content.status_effects,
+                        first,
+                        version,
+                    ) {
+                        player.list_version = version;
+                        put_member(&mut group.members, member);
+                    }
                     if let Some(lists) = player.afflictions.take_lists() {
                         afflictions::put_afflictions(&mut group.members, lists);
                     }

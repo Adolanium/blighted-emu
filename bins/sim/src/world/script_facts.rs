@@ -203,6 +203,8 @@ pub(super) struct Surroundings {
     pub(super) in_tutorial: bool,
     /// The road under it.
     pub(super) road: RoadUnder,
+    /// What its status effects make of its speeds.
+    pub(super) multipliers: StatMultipliers,
 }
 
 /// The road of `ground` under feet at `feet`.
@@ -260,7 +262,7 @@ pub(super) fn script_state(
             now: player.abilities.mana.current,
             most: player.abilities.mana.max,
         },
-        multipliers: StatMultipliers::default(),
+        multipliers: around.multipliers,
         grit: Gauge {
             now: vitals.grit.value_at(now_ms),
             most: GRIT_MAX,
@@ -367,7 +369,7 @@ pub(super) struct LastStep {
     pub(super) output_mps: [f32; 3],
     /// How far the body went in it, over its time, m/s.
     pub(super) went_mps: [f32; 3],
-    /// The velocity of the body's own motion in it, without the road's share, m/s
+    /// The velocity of the body's own motion in it, m/s
     /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
     pub(super) own_mps: [f32; 3],
 }

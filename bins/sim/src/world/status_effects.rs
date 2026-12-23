@@ -27,12 +27,16 @@ use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffect
 use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
+use nw_messages::stat_multipliers::{
+    MOVE_SPEED_STAT, PLAIN_STAT_MULTIPLIER, SPRINT_SPEED_STAT, StatMultiplierTableState,
+};
 use nw_messages::{
     BundleMember, DamageDealtMsg, DamageItem, EffectMap, HIT_TAG, LocalEffect, MemberState,
     NEUTRAL_SCALE, OnDamageMsg, RemoteEffect, STATUS_EFFECTS_COMPONENT, ServerMessage,
     StatusEffectsState,
 };
 use nw_sim_core::EquipLoad;
+use nw_sim_core::slayer_script::components::StatMultipliers;
 
 use super::attack::Vitals;
 use super::gear::{server_ms_of, unix_ns};
@@ -263,6 +267,49 @@ impl EffectClock {
     }
 }
 
+/// What the held effects make of its holder's speeds, in ten-thousandths: the script and the
+/// client's table (1525) get the same values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpeedMultipliers {
+    move_speed: u32,
+    sprint_speed: u32,
+}
+
+impl Default for SpeedMultipliers {
+    fn default() -> Self {
+        Self {
+            move_speed: PLAIN_STAT_MULTIPLIER,
+            sprint_speed: PLAIN_STAT_MULTIPLIER,
+        }
+    }
+}
+
+impl SpeedMultipliers {
+    /// The stats the script asks for. No effect row changes a mana cost or a mount's dash.
+    pub(super) fn stats(self) -> StatMultipliers {
+        // A multiple of a few units, in ten-thousandths.
+        #[allow(clippy::cast_precision_loss)]
+        let scale = |value: u32| value as f32 / PLAIN_STAT_MULTIPLIER as f32;
+        StatMultipliers {
+            move_speed: scale(self.move_speed),
+            sprint_speed: scale(self.sprint_speed),
+            ..StatMultipliers::default()
+        }
+    }
+
+    /// The stats that are not as in `sent`.
+    fn changes_since(self, sent: Self) -> Vec<(u8, u32)> {
+        [
+            (MOVE_SPEED_STAT, sent.move_speed, self.move_speed),
+            (SPRINT_SPEED_STAT, sent.sprint_speed, self.sprint_speed),
+        ]
+        .into_iter()
+        .filter(|(_, sent, now)| sent != now)
+        .map(|(stat, _, now)| (stat, now))
+        .collect()
+    }
+}
+
 /// The status effects of one holder.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct StatusEffects {
@@ -286,6 +333,8 @@ pub(super) struct StatusEffects {
     /// The newest state, and whether its client has not got it yet.
     state: Option<StatusEffectsState>,
     state_due: bool,
+    /// The speeds its client has.
+    sent_speeds: SpeedMultipliers,
     /// The running lifestyle buffs of the territory the holder is in (CRC-32 of the lowercase
     /// buff id, end in ns since 1970-01-01), by end; `None` outside every territory.
     territory_effects: Option<Vec<(u32, u64)>>,
@@ -1138,6 +1187,39 @@ impl StatusEffects {
     /// effects raise or lower.
     fn scale_of(&self, rules: &StatusEffectRules, value: impl Fn(&StatusEffectRule) -> f64) -> f64 {
         (PLAIN_POTENCY + self.sum_of(rules, value)).max(0.0)
+    }
+
+    /// The multiples of the holder's speeds: one plus the sum of `MoveSpeedMod` and one plus the
+    /// sum of `SprintSpeedMod`. The shares add (retail pairs 11000 and 9500, 12800 and 11300: an
+    /// exhausted player's sprint is 0.15 below its move speed).
+    pub(super) fn speed_multipliers(&self, rules: &StatusEffectRules) -> SpeedMultipliers {
+        // A multiple of a few units, at least 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ten_thousandths =
+            |scale: f64| (scale * f64::from(PLAIN_STAT_MULTIPLIER)).round() as u32;
+        SpeedMultipliers {
+            move_speed: ten_thousandths(self.scale_of(rules, |rule| rule.move_speed_mod)),
+            sprint_speed: ten_thousandths(self.scale_of(rules, |rule| rule.sprint_speed_mod)),
+        }
+    }
+
+    /// The change of the owner's stat multipliers for its next bundle, at `version`. The first
+    /// card holds each at 1.0, so a change goes after it.
+    pub(super) fn take_speed_member(
+        &mut self,
+        rules: &StatusEffectRules,
+        first: bool,
+        version: u64,
+    ) -> Option<BundleMember> {
+        let speeds = if first {
+            SpeedMultipliers::default()
+        } else {
+            self.speed_multipliers(rules)
+        };
+        let sent = std::mem::replace(&mut self.sent_speeds, speeds);
+        let changes = speeds.changes_since(sent);
+        (!first && !changes.is_empty())
+            .then(|| StatMultiplierTableState::own_changes(version, &changes).own_member())
     }
 
     /// The multiple of the holder's stamina regen (`StaminaRate`: the exhaust effects).
@@ -2715,6 +2797,56 @@ mod tests {
         let played = [AdjustFxScriptsMsg::on(HOLDER, crc(&rules, INSTANT))];
         assert_eq!(scripts(HOLDER), played);
         assert_eq!(scripts(SEER), played);
+    }
+
+    /// `Traversal_RoadSprintBoost_Haste` (`SprintSpeedMod` 0.15): retail sent stat `0x35` as
+    /// 11500 when it started and 10000 when it ended (`Playthrough_Part_14` ledger offsets
+    /// 7556578 and 7588071). With 0.1 on both speeds and `ExhaustedState` (-0.15) retail sent
+    /// 11000 and 9500 (`NH-MSQ-1` offset 2927833).
+    #[test]
+    fn the_client_gets_each_change_of_its_speeds() {
+        const ROAD: &str = "Traversal_RoadSprintBoost_Haste";
+        const EXHAUSTED: &str = "ExhaustedState";
+        const HASTE: &str = "Haste";
+        const VERSION: u64 = 4;
+        let speeds = |id: &str, move_speed_mod, sprint_speed_mod| EffectSourceRow {
+            move_speed_mod,
+            sprint_speed_mod,
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                speeds(ROAD, None, Some(0.15)),
+                speeds(EXHAUSTED, None, Some(-0.15)),
+                speeds(HASTE, Some(0.1), Some(0.1)),
+            ],
+            ..StatusEffectSource::default()
+        });
+        let sent = |changes: &[(u8, u32)]| {
+            Some(StatMultiplierTableState::own_changes(VERSION, changes).own_member())
+        };
+        let mut held = StatusEffects::default();
+        assert!(held.add_by_id(&rules, ROAD, PLAIN_POTENCY, PLAYER, START_MS));
+        assert_eq!(held.take_speed_member(&rules, true, VERSION), None);
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(SPRINT_SPEED_STAT, 11_500)])
+        );
+        assert_eq!(held.take_speed_member(&rules, false, VERSION), None);
+        held.end(&rules, crc(&rules, ROAD), PLAYER, START_MS);
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(SPRINT_SPEED_STAT, 10_000)])
+        );
+        for id in [HASTE, EXHAUSTED] {
+            assert!(held.add_by_id(&rules, id, PLAIN_POTENCY, PLAYER, START_MS));
+        }
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(MOVE_SPEED_STAT, 11_000), (SPRINT_SPEED_STAT, 9_500)])
+        );
+        let stats = held.speed_multipliers(&rules).stats();
+        assert_eq!((stats.move_speed, stats.sprint_speed), (1.1, 0.95));
     }
 
     #[test]

@@ -64,7 +64,7 @@ use crate::social::states::{
     GROUPS_STATE_TYPE_INDEX, GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX, GroupsState,
     GuildsState, SocialState,
 };
-use crate::stat_multipliers::STAT_MULTIPLIER_TABLE_TYPE_INDEX;
+use crate::stat_multipliers::{PLAIN_STAT_MULTIPLIER, STAT_MULTIPLIER_TABLE_TYPE_INDEX};
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX;
 use crate::title_choice::{SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX, ShownSocial};
@@ -434,8 +434,6 @@ const RETAIL_FIRST_BODIES: [(u64, &[u8]); 5] = [
 
 /// The stats of the stat multiplier table (`StatMultiplierData` rows, keys 1 to 84).
 const STAT_MULTIPLIERS: u8 = 84;
-/// The multiplier of a stat that nothing changes: 1.0 in ten-thousandths.
-const PLAIN_STAT_MULTIPLIER: u32 = 10_000;
 /// The keys whose entry carries the flag 1 (Observed in both new-character cards; Inferred from
 /// the row order: the "Max" stats, `MaxHealth`, `MaxFood`, `MaxDrink`, `MaxStamina`, `MaxMana`,
 /// `PhysicalArmorMaxHealth`).

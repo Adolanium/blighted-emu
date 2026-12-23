@@ -468,6 +468,9 @@ pub struct StatusEffectRule {
     /// `MoveSpeedMod`: the share added to its holder's move speed (`Musket_Sticky_Slow` -0.15,
     /// `Musket_Pass_HasteOnDodge` 0.07).
     pub move_speed_mod: f64,
+    /// `SprintSpeedMod`: the share added to its holder's sprint speed
+    /// (`Traversal_RoadSprintBoost_Haste` 0.15, `ExhaustedState` -0.15).
+    pub sprint_speed_mod: f64,
     /// `AddOnStackSize`, `AddOnStackSizeComparison` and `OnStackStatusEffect`: the effects an
     /// application adds when its stacks reach a count.
     pub on_stack: Option<OnStack>,
@@ -748,6 +751,8 @@ pub struct EffectSourceRow {
     pub rewards: RewardMods,
     /// `MoveSpeedMod`.
     pub move_speed_mod: Option<f64>,
+    /// `SprintSpeedMod`.
+    pub sprint_speed_mod: Option<f64>,
     /// `AddOnStackSize`.
     pub add_on_stack_size: Option<i64>,
     /// `AddOnStackSizeComparison`.
@@ -930,6 +935,7 @@ impl EffectSourceRow {
             jump_mod_scalar: row.jump_mod_scalar,
             rewards: RewardMods::of(row),
             move_speed_mod: row.move_speed_mod,
+            sprint_speed_mod: row.sprint_speed_mod,
             add_on_stack_size: row.add_on_stack_size,
             add_on_stack_comparison: row.add_on_stack_size_comparison.clone(),
             on_stack: row.on_stack_status_effect.clone(),
@@ -1232,6 +1238,7 @@ fn rule(
             }),
         rewards: row.rewards.clone(),
         move_speed_mod: row.move_speed_mod.unwrap_or(0.0),
+        sprint_speed_mod: row.sprint_speed_mod.unwrap_or(0.0),
         on_stack: on_stack(row),
     }
 }

@@ -16,7 +16,7 @@ use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
 use nw_sim_core::Posture;
 use nw_sim_core::among::AmongCharacters;
-use nw_sim_core::character::{ROAD_SPRINT_SPEED_MOD, ScriptedStep, yaw_axes};
+use nw_sim_core::character::{ScriptedStep, yaw_axes};
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
@@ -114,10 +114,6 @@ const PULL_POWER_LEVEL: i32 = 3;
 /// The side of the pull's hit, degrees clockwise of the facing: straight ahead (the reaction
 /// table's `damaged_front`, the `F` of `r_R3_F`).
 const PULL_ANGLE_DEG: f32 = 0.0;
-/// The status effect of a sprint on a road, which the script puts on (`FUN_14248b3d0`), and what
-/// the fragments of a sprint start with: it makes the sprint [`ROAD_SPRINT_SPEED_MOD`] faster.
-const ROAD_HASTE: &str = "Traversal_RoadSprintBoost_Haste";
-const SPRINT_FRAGMENTS: &str = "Sprint";
 /// The fragments that jump the body, on foot and on each kind of mount.
 const JUMP_FRAGMENTS: [&str; 12] = [
     "Jump",
@@ -781,6 +777,7 @@ pub(super) fn run_record(
             emote_allowed: emote_allowed(content, player, facts.record),
             in_tutorial: facts.world.in_tutorial,
             road: road_under(ground.ground, feet),
+            multipliers: player.status_effects.speed_multipliers(rules).stats(),
         },
         now_ms,
     );
@@ -1089,21 +1086,12 @@ pub(super) fn run_body(
             .as_ref()
             .is_some_and(|gear| gear.drawn().is_some()),
     );
-    let mut motion = run.motion;
-    let mut road_boost = 0.0;
-    if fragment.starts_with(SPRINT_FRAGMENTS)
-        && player.status_effects.holds(lowercase_crc32(ROAD_HASTE))
-        && let Some(asked_mps) = &mut motion.asked_mps
-    {
-        road_boost = ROAD_SPRINT_SPEED_MOD;
-        *asked_mps = asked_mps.map(|part| part * (1.0 + road_boost));
-    }
     let BodyStep {
         step: asked,
         own_mps,
     } = {
         let [x, y, _] = player.script.last.own_mps;
-        motion.body_step(run.clip_step, [x, y], frame_s)
+        run.motion.body_step(run.clip_step, [x, y], frame_s)
     };
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
@@ -1156,11 +1144,7 @@ pub(super) fn run_body(
     player.script.last = LastStep {
         output_mps: output_velocity(asked_mps, (normal, step.gravity), went_mps[2]),
         went_mps,
-        own_mps: [
-            own_mps[0] / (1.0 + road_boost),
-            own_mps[1] / (1.0 + road_boost),
-            own_mps[2],
-        ],
+        own_mps,
     };
     let playing = run
         .layers
