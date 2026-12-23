@@ -2908,7 +2908,8 @@ impl Character {
         self.update_mount_pace(ground, surface, dt_s);
         let posture = self.posture;
         self.change_posture(intent, wading);
-        if self.posture != posture {
+        // the script holds its own posture changes
+        if self.posture != posture && scripted.is_none() {
             self.posture_change_s = POSTURE_CHANGE_S
                 .iter()
                 .find(|(from, to, _)| *from == posture && *to == self.posture)
@@ -5128,6 +5129,30 @@ mod tests {
             [0.0, 0.0]
         );
         assert!(!character.is_dodging());
+    }
+
+    /// a scripted body takes each posture its script asks for, one after the other
+    #[test]
+    fn a_scripted_body_crouches_and_stands_up_again() {
+        let still = ScriptedStep {
+            move_m: [0.0; 2],
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
+        };
+        let mut character = Character::new(origin());
+        for (asked, shape) in [
+            (Posture::Crouch, CapsuleShape::Crouch),
+            (Posture::Stand, CapsuleShape::Default),
+            (Posture::Prone, CapsuleShape::Prone),
+            (Posture::Crouch, CapsuleShape::Crouch),
+            (Posture::Stand, CapsuleShape::Default),
+        ] {
+            let mut asks = input(0, 0);
+            asks.intent = asks.intent.toward_posture(character.posture(), asked);
+            character.step_scripted(asks, still, &Flat, SEA);
+            assert_eq!(character.capsule_shape(), shape, "{asked:?}");
+        }
     }
 
     /// Flat ground at 0 m whose round bottom's rest, for the player's capsule and a plain
