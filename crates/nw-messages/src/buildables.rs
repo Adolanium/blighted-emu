@@ -590,6 +590,24 @@ pub struct OwnershipState {
 }
 
 impl OwnershipState {
+    /// The state of a structure that no company and no player owns, with the permission rule
+    /// `permission_rule`: every child, no name, raid 0, faction 0.
+    pub fn unowned(permission_rule: u8) -> Self {
+        Self {
+            guild_id: Some([0; GUILD_ID_LEN]),
+            guild_owner: Some(Vec::new()),
+            guild_crest: Some(GuildCrest::NONE),
+            owner: Some(OwnerIdentification::none()),
+            permission_rule: Some(permission_rule),
+            structure_name: Some(Vec::new()),
+            raid_id: Some(0),
+            faction_type: Some(0),
+            owner_pvp: Some(false),
+            owner_ffa: Some(false),
+            permission_options: Some(0),
+        }
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors

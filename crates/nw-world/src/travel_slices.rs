@@ -21,7 +21,7 @@ const HOUSING_PLOT: [u8; UUID_LEN] = uuid(0xd578_bbb4_7e11_4c5a_8352_a95b_f5a6_c
 /// `Javelin::InteractTeleportComponent`.
 const INTERACT_TELEPORT: [u8; UUID_LEN] = uuid(0xa149_ec6d_cf0f_4051_a244_3e07_d7c4_b605);
 /// `AZ::Entity`.
-pub(crate) const ENTITY: [u8; UUID_LEN] = uuid(0x7565_1658_8663_478d_9090_2432_dfca_fa44);
+pub const ENTITY: [u8; UUID_LEN] = uuid(0x7565_1658_8663_478d_9090_2432_dfca_fa44);
 /// Floats of a `m_localTM`: three basis columns, then the translation.
 const TRANSFORM_FLOATS: usize = 12;
 /// Bytes of one float.

@@ -135,9 +135,7 @@ use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
 use super::gates::merge_members;
 use super::shot_entity::ProjectileSpawn;
 use super::siege_structures::{NO_INTERACTORS, StructureBody, StructureRun, spawn_members};
-use super::turrets::{
-    ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED, turret_ownership,
-};
+use super::turrets::{ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED};
 use super::war_fight::replace_member;
 use super::{Player, SimWorld, gather_answer, send_now, unix_ns};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -353,10 +351,7 @@ fn completed_member(component: u64) -> BundleMember {
 /// The resting ownership of a level structure (module doc, **Level structures**): no company,
 /// no owner, rule [`LEVEL_PERMISSION_RULE`], raid 0, faction 0.
 pub(super) fn level_ownership() -> OwnershipState {
-    OwnershipState {
-        permission_rule: Some(LEVEL_PERMISSION_RULE),
-        ..turret_ownership(&nw_messages::ClaimOwner::NONE)
-    }
+    OwnershipState::unowned(LEVEL_PERMISSION_RULE)
 }
 
 /// The turn of `structure`: the rotation of its retail place member.

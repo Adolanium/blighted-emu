@@ -210,7 +210,6 @@ use nw_bus::ConnectionRef;
 use nw_content::passive_abilities::Trigger;
 use nw_content::status_effects::RowKey;
 use nw_content::war_forts::{FortStructure, SiegeArea, TurretKind};
-use nw_messages::buildables::OwnerIdentification;
 use nw_messages::client_input::{PICKUP_BUILDABLE_KIND, REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
 use nw_messages::combat_effects::{AUTHORITATIVE_PROJECTILE_FLAG, CombatEffectMsg};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
@@ -286,9 +285,6 @@ pub(super) const HEAT_RISE_SEND_MS: u64 = 530;
 const UNCOUNTED_AMMO: u16 = u16::MAX;
 /// The ownership of a turret (Observed, module doc).
 const TURRET_PERMISSION_RULE: u8 = 3;
-const TURRET_RAID: u64 = 0;
-const TURRET_FACTION: u8 = 0;
-const TURRET_PERMISSION_OPTIONS: u8 = 0;
 /// The step of the walk along a shot's line to the ground, metres.
 pub(super) const GROUND_STEP_M: f32 = 0.5;
 /// The step of a cannon ball's flight, seconds.
@@ -792,14 +788,7 @@ pub(super) fn turret_ownership(owner: &ClaimOwner) -> OwnershipState {
         guild_id: Some(owner.guild_id),
         guild_owner: Some(owner.guild_name.clone()),
         guild_crest: Some(owner.crest),
-        owner: Some(OwnerIdentification::none()),
-        permission_rule: Some(TURRET_PERMISSION_RULE),
-        structure_name: Some(Vec::new()),
-        raid_id: Some(TURRET_RAID),
-        faction_type: Some(TURRET_FACTION),
-        owner_pvp: Some(false),
-        owner_ffa: Some(false),
-        permission_options: Some(TURRET_PERMISSION_OPTIONS),
+        ..OwnershipState::unowned(TURRET_PERMISSION_RULE)
     }
 }
 
@@ -2251,6 +2240,7 @@ fn projectile_ref(gde_ref: [u8; nw_messages::wire::RAW_ID_LEN]) -> [u8; TURRET_G
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_messages::buildables::OwnerIdentification;
     use std::sync::Arc;
 
     use nw_bus::WarInstance;

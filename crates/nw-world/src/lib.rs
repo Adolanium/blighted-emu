@@ -38,6 +38,7 @@ pub mod script;
 pub mod seasonal_spawns;
 pub mod settlements;
 pub mod sign_boards;
+pub mod slice_components;
 pub mod slice_data;
 pub mod spawner_slices;
 pub mod station_buildings;

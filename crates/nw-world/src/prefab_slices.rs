@@ -17,8 +17,8 @@ pub use crate::camps::{DAMAGE_RECEIVER, POSITION, VITALS};
 pub use crate::stations::DELAYED_EVENT;
 
 use crate::camps::VITALS_ROW;
-use crate::stations::replication_index;
-use crate::travel_slices::{SliceEntities, UUID_LEN, descendants, uuid};
+use crate::slice_components::replicated_among;
+use crate::travel_slices::{UUID_LEN, descendants, uuid};
 
 /// `ALCReplicatedState`'s component (member class 11).
 pub const ALC: [u8; UUID_LEN] = uuid(0x30ed_0ace_51dd_48b9_ba41_2fa6_775c_d106);
@@ -30,9 +30,6 @@ pub const PAPERDOLL: [u8; UUID_LEN] = uuid(0xba93_b9ff_7a7e_4028_889e_12d4_18a1_
 pub const ALIGN_TO_TERRAIN: [u8; UUID_LEN] = uuid(0x1154_125c_dc3e_479f_b336_41b7_6e19_63e7);
 /// The projectile spawner (member class 57, retail body `01 03 ffff 00` on 74 of 84 members).
 pub const PROJECTILE_SPAWNER: [u8; UUID_LEN] = uuid(0x8067_684d_6238_4cf7_b7ef_3300_73f1_56cc);
-/// The slice component of a slice's own wrapper entity: it holds the slice's entities, so a
-/// search under it finds their replica numbers.
-const SLICE_COMPONENT: [u8; UUID_LEN] = uuid(0xafd3_04e4_1773_47c8_855a_8b62_2398_934f);
 
 /// The name of the entity whose delayed events start when the creature dies (Observed: the
 /// retail death group of 2,321 of 2,515 dying kinds sets exactly the delayed events of the slice
@@ -51,10 +48,6 @@ const GATHERABLE_STATE_FIELD: u32 = 0x818c_0be2;
 pub const ITEM_NAME_FIELD: &str = "m_itemname";
 /// The paperdoll slot field of a paperdoll item (name Unknown, CRC Observed).
 pub const ITEM_SLOT_FIELD_CRC: u32 = 0x5cdb_aa46;
-/// The name field of an entity.
-const ENTITY_NAME_FIELD: &str = "Name";
-/// The component list field of an entity.
-const COMPONENTS_FIELD: &str = "Components";
 
 /// What a replicated component of a slice holds for its member.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,7 +114,7 @@ impl PrefabSlice {
     /// vitals components (the barrels with child barrels), the lowest number is the creature's.
     pub fn of(root: &Element) -> Option<Self> {
         let all = descendants(root);
-        let components = replicated_components(&all);
+        let components = components_of(&all);
         let lowest = |class: [u8; UUID_LEN]| {
             components
                 .iter()
@@ -163,40 +156,21 @@ impl PrefabSlice {
 }
 
 /// The replicated components of the entities among `all` (a slice's elements), each with its
-/// element, lowest number first; the slice component of the slice's own wrapper entity is left
-/// out ([`SLICE_COMPONENT`]).
-fn replicated_components<'a>(all: &[&'a Element]) -> Vec<(SliceComponent, &'a Element)> {
-    let name = lowercase_crc32(ENTITY_NAME_FIELD);
-    let components_field = lowercase_crc32(COMPONENTS_FIELD);
-    let entities = SliceEntities::of(all);
-    let mut found = Vec::new();
-    for (_, entity) in entities.all() {
-        let on_death = entity
-            .child(name)
-            .and_then(|name| name.as_string().ok())
-            .is_some_and(|name| name == ON_DEATH_ENTITY);
-        let Some(list) = entity.child(components_field) else {
-            continue;
-        };
-        for element in &list.children {
-            if element.type_id == SLICE_COMPONENT {
-                continue;
-            }
-            let Some(index) = replication_index(element).filter(|index| *index > 0) else {
-                continue;
-            };
-            found.push((
+/// element, lowest number first.
+fn components_of<'a>(all: &[&'a Element]) -> Vec<(SliceComponent, &'a Element)> {
+    replicated_among(all)
+        .into_iter()
+        .map(|component| {
+            (
                 SliceComponent {
-                    index,
-                    class: element.type_id,
-                    value: value_of(element, on_death),
+                    index: component.index,
+                    class: component.class,
+                    value: value_of(component.element, component.entity == ON_DEATH_ENTITY),
                 },
-                element,
-            ));
-        }
-    }
-    found.sort_by_key(|(component, _)| component.index);
-    found
+                component.element,
+            )
+        })
+        .collect()
 }
 
 /// What component `element` holds for its member.
@@ -215,11 +189,20 @@ fn value_of(element: &Element, on_death: bool) -> SliceValue {
             block_weapon_slot_alias: field(BLOCK_ALIAS_FIELD)?.as_u32().ok()?,
         }),
         GATHERABLE_CONTROLLER => Some(SliceValue::GatherableController {
-            state: field(GATHERABLE_STATE_FIELD)?.as_u8().ok()?,
+            state: gatherable_state(element)?,
         }),
         _ => None,
     };
     read().unwrap_or(SliceValue::None)
+}
+
+/// The `gatherableState` that the gatherable controller `element` has at its spawn.
+pub fn gatherable_state(element: &Element) -> Option<u8> {
+    descendants(element)
+        .into_iter()
+        .find(|child| child.name_crc == Some(GATHERABLE_STATE_FIELD))?
+        .as_u8()
+        .ok()
 }
 
 /// The paperdoll items among `all` (a slice's elements): each element with an item name and a
@@ -253,6 +236,9 @@ mod tests {
     use super::*;
     use crate::travel_slices::ENTITY;
 
+    const ENTITY_NAME_FIELD: &str = "Name";
+    const COMPONENTS_FIELD: &str = "Components";
+    const SLICE_COMPONENT: [u8; UUID_LEN] = uuid(0xafd3_04e4_1773_47c8_855a_8b62_2398_934f);
     const WOLF_ROW: &str = "Wolf_Grey_20";
     const ALC_INDEX: u8 = 4;
     const VITALS_INDEX: u8 = 5;
