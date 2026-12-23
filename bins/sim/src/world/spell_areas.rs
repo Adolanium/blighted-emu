@@ -42,6 +42,7 @@ use nw_sim_core::{Position, mob_hit};
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
 use super::attack::Pace;
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
+use super::status_effects::SpellGiver;
 use super::{Body, Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
@@ -1091,17 +1092,18 @@ impl SimWorld {
                 }
                 inside
             };
+            let cast = self.cast_of(area.spell.damage_row.as_deref(), area.starts_ms);
             for player in &inside {
                 let held = area.players_in.contains(player);
                 if !held {
                     area.players_in.push(*player);
                 }
-                self.spell_effects_on_player(
-                    *player,
-                    &effects,
-                    (area.source, area.hit_amount),
-                    held,
-                );
+                let giver = SpellGiver {
+                    source: area.source,
+                    hit_amount: area.hit_amount,
+                    cast: Some(cast),
+                };
+                self.spell_effects_on_player(*player, &effects, giver, held);
             }
             if area.spell.clear_on_exit {
                 self.clear_area(area, &[], &left(&area.players_in, &inside));
@@ -1149,7 +1151,8 @@ impl SimWorld {
                 }
             }
             if area.foes_in.contains(foe) {
-                self.spell_effects_on_player(*foe, &effects, (area.source, damage_base), !first);
+                let giver = SpellGiver::plain(area.source, damage_base);
+                self.spell_effects_on_player(*foe, &effects, giver, !first);
             }
         }
         if area.spell.clear_on_exit {
@@ -1204,7 +1207,7 @@ impl SimWorld {
                     self.spell_effects_on_player(
                         *player,
                         &effects,
-                        (area.source, area.hit_amount),
+                        SpellGiver::plain(area.source, area.hit_amount),
                         !first,
                     );
                 }

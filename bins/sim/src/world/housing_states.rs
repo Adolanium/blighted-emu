@@ -52,6 +52,7 @@ use nw_messages::{
     MemberState, NS_PER_MS, RAW_ID_LEN, ReplicatedList, as_dynamic_raw_id,
 };
 use nw_sim_core::Position;
+use nw_world::settlements::settlement_storage;
 use uuid::Uuid;
 
 use crate::travel_rules::{HousingRules, TravelRules};
@@ -66,6 +67,8 @@ use super::{Player, SimWorld, unix_ns};
 const HOUSE_DATA_ASSET: [u8; RAW_ID_LEN] = [
     0x90, 0x1e, 0x86, 0xd0, 0x93, 0xa2, 0x5f, 0x4b, 0xbf, 0xe7, 0x6f, 0x0b, 0x3c, 0xef, 0x35, 0x4b,
 ];
+/// The interaction kind of a piece of furniture (`InteractWithHousingItem`).
+pub(super) const HOUSING_ITEM_KIND: u8 = 69;
 /// The components of a house data entity's furniture list and position (Observed: 330 and 283
 /// retail members).
 const HOUSE_DATA_COMPONENT: u64 = 1;
@@ -473,11 +476,36 @@ impl SimWorld {
     }
 
     /// Player `entity` uses the piece of furniture `index` of the house it is in (3730), or
-    /// stops (695, `None`).
+    /// stops (695, `None`). A storage chest shows the town's storage in the second container
+    /// until the 2473 that comes with the 695 (Observed: `3v3_arena_group` 25.071 s, item 0,
+    /// 186 ms after the call; `Hive_Container` 198.659 s, item 47, 259 ms after it).
     pub(super) fn use_housing_item(&mut self, entity: Entity, index: Option<u16>) {
+        let storage = index.and_then(|index| self.house_chest_storage(entity, index));
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.houses.in_use = index;
+            if let Some(storage) = storage
+                && let Some(gear) = player.gear.as_mut()
+            {
+                gear.open_storage(storage, true);
+            }
         }
+    }
+
+    /// The storage that item `index` of the house of player `entity` opens: that of the
+    /// settlement nearest to the house (Inferred: its town), when the player is inside its own
+    /// house and the item is a storage chest. Unknown: what another player's chest does for a
+    /// guest; no capture holds one.
+    fn house_chest_storage(&self, entity: Entity, index: u16) -> Option<[u8; RAW_ID_LEN]> {
+        let plot = self.owned_home_inside(entity)?;
+        let player = self.world.get::<Player>(entity)?;
+        let home = player.travel.home(&plot)?;
+        let item = home.items.iter().find(|item| item.index == index)?.item;
+        if !self.content.travel.furniture(item)?.storage {
+            return None;
+        }
+        let at = home.position.point();
+        let (settlement, _) = self.content.settlements.closest(at.x, at.y)?;
+        Some(settlement_storage(settlement))
     }
 
     /// The houses of the plot of player `entity`'s last housing interaction go to the plot
@@ -588,6 +616,7 @@ mod tests {
                         ranking_points: CHAIR_POINTS,
                         duplicate_limit: Some(2),
                         trophy_effect: None,
+                        storage: false,
                     },
                 ),
                 (
@@ -597,6 +626,7 @@ mod tests {
                         ranking_points: TROPHY_POINTS,
                         duplicate_limit: Some(1),
                         trophy_effect: Some(TROPHY_EFFECT.to_owned()),
+                        storage: false,
                     },
                 ),
             ]),

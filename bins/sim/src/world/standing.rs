@@ -9,8 +9,9 @@
 //!   ([`nw_content::passive_abilities::CrowdVolume`]), which its hits read too;
 //! - the status effects of its own rows, of the auras it casts on its group, of the volumes and
 //!   the spell areas of the players near it, and of what it wears ([`Standing`]);
-//! - the shares its rows add to its armor, its mana costs, its max health and the time of the
-//!   effects it gives and takes.
+//! - the shares its rows add to its armor, its mana costs, its max health, the heals of its
+//!   consumables, how far a hit pushes it, the time of the effects it gives and takes and the
+//!   potency of those it gives; and whether its taunts are active.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -54,8 +55,29 @@ pub(super) struct StandingState {
     pub(super) elemental_armor: f64,
     /// The max health its armor adds.
     pub(super) armor_health: u32,
+    /// The share of its max health added to it.
+    pub(super) max_health: f64,
+    /// The shares added to the potency of the effects it gives.
+    pub(super) given_potencies: Vec<(EffectMatch, f64)>,
+    /// The share taken from how far a hit pushes it, and the same while it blocks.
+    pub(super) knockback_taken: f64,
+    pub(super) blocking_knockback_taken: f64,
+    /// Its taunts are active.
+    pub(super) taunts: bool,
     /// Its block stops projectiles.
     pub(super) blocks_ranged: bool,
+}
+
+impl StandingState {
+    /// The multiple of how far a hit pushes the player, which `blocks` or not.
+    pub(super) fn push_scale(&self, blocks: bool) -> f64 {
+        let blocking = if blocks {
+            self.blocking_knockback_taken
+        } else {
+            0.0
+        };
+        (1.0 - self.knockback_taken - blocking).max(0.0)
+    }
 }
 
 /// What a pass finds for one player.
@@ -66,6 +88,8 @@ struct Found {
     taken_times: Vec<(EffectMatch, f64)>,
     /// The shares added to its mana costs, each with the costs it is for (none: all).
     mana_shares: Vec<(Vec<u32>, f64)>,
+    /// The share added to the heals of its consumables.
+    consumable_heal: f64,
 }
 
 /// A player of a pass.
@@ -173,7 +197,7 @@ impl SimWorld {
             player.status_effects.set_ability_effects(
                 &content.status_effects,
                 effects,
-                found.taken_times,
+                (found.taken_times, found.consumable_heal),
                 server_ms,
             );
         }
@@ -352,7 +376,7 @@ impl SimWorld {
                         side: Side::Holder,
                         ids,
                     } if ability.holds_on(effect) => {
-                        let potency = self.worn_perk_potency(holder.entity, &ability.id);
+                        let potency = fired.potency;
                         if ability.cooldown_ms > 0 {
                             if let Some(mut player) = self.world.get_mut::<Player>(holder.entity) {
                                 for id in ids {
@@ -429,6 +453,27 @@ impl SimWorld {
                     }
                     Effect::ArmorHealth(health) => armor_share += health * share,
                     Effect::BlocksRanged => found.state.blocks_ranged = true,
+                    Effect::MaxHealth(health) => found.state.max_health += health * share,
+                    Effect::ConsumableHeal(heal) => found.consumable_heal += heal * share,
+                    Effect::KnockbackTaken {
+                        share: taken,
+                        blocking,
+                    } => {
+                        let sum = if *blocking {
+                            &mut found.state.blocking_knockback_taken
+                        } else {
+                            &mut found.state.knockback_taken
+                        };
+                        *sum += taken * share;
+                    }
+                    Effect::GivenPotency {
+                        matched,
+                        share: potency,
+                    } => {
+                        let given = (matched.clone(), potency * share);
+                        found.state.given_potencies.push(given);
+                    }
+                    Effect::Taunts => found.state.taunts = true,
                     _ => {}
                 }
             }

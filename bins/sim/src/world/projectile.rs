@@ -45,6 +45,7 @@ use super::SimWorld;
 use super::attack::{Aim, Pace};
 use super::hit_shape::{MetVolume, PLAYER_CAPSULE};
 use super::mob_timeline::yaw_toward;
+use super::status_effects::SpellGiver;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
@@ -920,7 +921,12 @@ impl SimWorld {
             .get(attacker)
             .copied()
             .map_or(0.0, |caster| self.spell_heal_base(caster));
-        self.spell_effects_on_player(entity, effects, (source, hit_amount), false);
+        self.spell_effects_on_player(
+            entity,
+            effects,
+            SpellGiver::plain(source, hit_amount),
+            false,
+        );
     }
 }
 

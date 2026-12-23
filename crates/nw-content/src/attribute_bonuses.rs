@@ -35,6 +35,15 @@ pub struct AbilityStats {
 }
 
 impl AbilityStats {
+    /// These stats of an ability held with potency `potency`.
+    fn times(self, potency: f64) -> Self {
+        Self {
+            max_mana: self.max_mana * potency,
+            mana_rate: self.mana_rate * potency,
+            cooldown: self.cooldown * potency,
+        }
+    }
+
     fn plus(self, other: Self) -> Self {
         Self {
             max_mana: self.max_mana + other.max_mana,
@@ -228,12 +237,18 @@ impl AttributeBonuses {
             .map(String::as_str)
     }
 
-    /// The summed stats of `abilities` (any case; one without stats adds nothing).
-    pub fn stats_of<'a>(&self, abilities: impl IntoIterator<Item = &'a str>) -> AbilityStats {
+    /// The summed stats of `abilities` (any case, each with the potency it is held with; one
+    /// without stats adds nothing).
+    pub fn stats_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> AbilityStats {
         abilities
             .into_iter()
-            .filter_map(|ability| self.stats.get(&ability.to_lowercase()))
-            .fold(AbilityStats::default(), |sum, stats| sum.plus(*stats))
+            .filter_map(|(ability, potency)| {
+                Some(self.stats.get(&ability.to_lowercase())?.times(potency))
+            })
+            .fold(AbilityStats::default(), AbilityStats::plus)
     }
 }
 
@@ -243,6 +258,7 @@ mod tests {
 
     const FOCUS: u32 = 1;
     const STRENGTH: u32 = 2;
+    const PLAIN: f64 = 1.0;
 
     /// The Focus rows 25 and 100 and their abilities (build 25810808).
     fn bonuses() -> AttributeBonuses {
@@ -312,14 +328,17 @@ mod tests {
                 "Foc_Bonus_100_2"
             ]
         );
-        let stats = bonuses.stats_of(bonuses.abilities(focus(250)));
+        let held = bonuses.abilities(focus(250));
+        let stats = bonuses.stats_of(held.iter().map(|ability| (*ability, PLAIN)));
         assert!((stats.max_mana - 0.1).abs() < 1e-9);
         assert!((stats.mana_rate - 0.2).abs() < 1e-9);
         assert!((stats.cooldown + 0.03).abs() < 1e-9);
         assert_eq!(
-            bonuses.stats_of(["foc_bonus_25_2"]),
+            bonuses.stats_of([("foc_bonus_25_2", PLAIN)]),
             AbilityStats::default()
         );
+        let perk = bonuses.stats_of([("Foc_Bonus_100_1", 2.5)]);
+        assert!((perk.max_mana - 0.25).abs() < 1e-9, "a worn perk's potency");
     }
 
     #[test]
@@ -338,14 +357,15 @@ mod tests {
     fn the_real_event_cuts_are_no_lasting_share() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let bonuses = AttributeBonuses::from_tables(&bundle.tables);
-        assert!((bonuses.stats_of(["Foc_Bonus_25_1"]).cooldown + 0.03).abs() < 1e-9);
+        assert!((bonuses.stats_of([("Foc_Bonus_25_1", PLAIN)]).cooldown + 0.03).abs() < 1e-9);
         for event_cut in [
             "Foc_Bonus_350_1",
             "Upgrade_Flail_Slam_Upgrade1",
             "Passive_Flail_Eldritch_Passive2",
             "GlobalPerk_Ability_Flail_DefensiveStrike",
         ] {
-            assert_eq!(bonuses.stats_of([event_cut]).cooldown, 0.0, "{event_cut}");
+            let stats = bonuses.stats_of([(event_cut, PLAIN)]);
+            assert_eq!(stats.cooldown, 0.0, "{event_cut}");
         }
     }
 

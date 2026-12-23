@@ -56,7 +56,7 @@ const TOOL_SLOT: u32 = 0x9;
 /// The ctx's `PaperdollComponent`.
 const CTX_PAPERDOLL: i64 = 0x60;
 /// The paperdoll's entry `0x118`: the slot of a slot alias.
-const SLOT_OF_ALIAS: i64 = 0x118;
+pub(super) const SLOT_OF_ALIAS: i64 = 0x118;
 /// The interface's entry `0x78`: the slot an alias holds now.
 const ACTIVE_SLOT_OF_ALIAS: i64 = 0x78;
 
@@ -113,7 +113,7 @@ fn clear_consume_slot(
 
 /// The slot an entry of the object at `object` (the paperdoll or its interface) gives for
 /// `asked`.
-fn slot_of(
+pub(super) fn slot_of(
     machine: &mut Machine<'_, PlayerHost>,
     object: Address,
     entry: i64,
@@ -129,7 +129,7 @@ fn slot_of(
 }
 
 /// The paperdoll of the ctx a function is called for, and its second argument.
-fn asked(
+pub(super) fn asked(
     machine: &mut Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<(Address, u32), MachineError> {

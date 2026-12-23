@@ -22,6 +22,7 @@
 //!   paperdoll component ([`set_gear`]), filled with the server's slot maps and worn items.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::{ItemClass, PaperdollSlot};
@@ -270,6 +271,10 @@ const FACET_RESIZE: u64 = 0x1_4486_4ac0;
 ///   ([`PlayerHost::take_status_effects`]).
 const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
 const STATUS_EFFECT_ID: i64 = 0x8;
+/// The script instance's entry `0x4d0` (`FUN_146084910`): whether the condition of a name holds.
+/// It finds the condition by the CRC at the name's `+8` in the maps of its template and calls it
+/// (the columns `SlayerScriptCondition` and `PostHitSlayerScriptCondition` of `AbilityData`).
+const INSTANCE_CONDITION: i64 = 0x4d0;
 /// The argument that holds a status effect's name or a category's (its id CRC at
 /// [`STATUS_EFFECT_ID`]), and the one that asks for the entity's own effects.
 const STATUS_EFFECT_NAME: usize = 1;
@@ -368,9 +373,10 @@ pub const HOST_RUNS: [u64; 6] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 122] = [
+pub const HOST_FUNCTIONS: [u64; 123] = [
     PLAYER_FLAG,
-    super::items::ACTIVE_IS_WEAPON,
+    super::items::ALIAS_IS_WEAPON,
+    super::items::WEAPON_NEEDS_MET,
     super::extras::ANALYTICS_JUMP.1,
     super::extras::IN_GROUP,
     super::extras::ATTRIBUTE,
@@ -533,10 +539,13 @@ const ENCUMBERED_MOST_ARGUMENT: u8 = 4;
 const CTX_PLAYER_COMPONENT: i64 = 0x68;
 const PLAYER_COMPONENT_INTERFACE: i64 = 0x98;
 const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
-/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the terrain height at the
-/// body, at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the
-/// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
-const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
+/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the water's surface at the body,
+/// at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the least
+/// positive float, and nothing else writes it. The surface is the first of the three fields of a
+/// `region.waterqt` cell (`FUN_146a0f1d0`; the floor is `FUN_146a0f1b0`, the flags
+/// `FUN_146a0f180`). The ctx's entry `0x1020` asks it: the swim test `FUN_1421ad840` wants the
+/// feet 1.4 m under it.
+const WATER_HEIGHT: u64 = 0x1_4483_fc30;
 
 /// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
 /// interface `+0xe68`) gives it. The ALC's activate (`FUN_144843310`, through `FUN_145bde1d0`)
@@ -889,8 +898,11 @@ pub struct PlayerHost {
     stack_config: KeyStack,
     /// The component interfaces the server answers ([`super::components`]).
     pub(super) components: super::components::Components,
-    /// The terrain's height at the body, none where the server has no terrain.
-    terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    water_height_m: Option<f32>,
+    /// The round trip of the player's network, as its last input says it
+    /// ([`nw_messages::InputHead::round_trip`]).
+    pub(super) round_trip: Duration,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
     /// The ctx's interactor handler, once the ctx is made.
@@ -954,7 +966,8 @@ impl PlayerHost {
             components: super::components::Components::default(),
             item_facts: BTreeMap::new(),
             tag_lists: BTreeMap::new(),
-            terrain_height_m: None,
+            water_height_m: None,
+            round_trip: Duration::ZERO,
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }
@@ -1381,11 +1394,11 @@ impl Host for PlayerHost {
                     &asked,
                 )
             }
-            Target::Code(Code::Function(GROUND_HEIGHT)) => {
-                let terrain = machine.host.terrain_height_m.unwrap_or(f32::MIN_POSITIVE);
+            Target::Code(Code::Function(WATER_HEIGHT)) => {
+                let water = machine.host.water_height_m.unwrap_or(f32::MIN_POSITIVE);
                 Ok(Returned {
                     integer: Value::Bits(0),
-                    float: float(terrain.max(f32::MIN_POSITIVE)),
+                    float: float(water.max(f32::MIN_POSITIVE)),
                 })
             }
             Target::Code(Code::Function(FACET_RESIZE)) => {
@@ -1477,8 +1490,8 @@ pub struct PlayerBody {
     pub output_velocity: [f32; 3],
     /// How far the body went in the last step, over its time, m/s.
     pub moved_velocity: [f32; 3],
-    /// The terrain's height at the body, none where there is no terrain.
-    pub terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    pub water_height_m: Option<f32>,
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
@@ -1797,6 +1810,39 @@ pub fn marker(
     test_bit(machine, objects, PLAYER_STATE_MARKERS, bit)
 }
 
+/// Whether the script condition whose lowercase name has the CRC-32 `name` holds: the script
+/// instance's own test ([`INSTANCE_CONDITION`]), with the name object `name_object`.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code fails.
+pub fn condition(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    (name_object, name): (Address, u32),
+) -> Result<bool, MachineError> {
+    machine.host.fill(
+        name_object.at(STATUS_EFFECT_ID),
+        DWORD,
+        Value::Bits(u128::from(name)),
+    )?;
+    let table = machine.read(objects.instance, QWORD)?.address()?;
+    let holds = machine
+        .call(
+            Target::Slot {
+                table,
+                slot: INSTANCE_CONDITION,
+            },
+            &Arguments::integers(&[
+                Value::Address(objects.instance),
+                Value::Address(name_object),
+            ]),
+        )?
+        .integer
+        .bits()?;
+    Ok(holds & FLAG_BYTE != 0)
+}
+
 /// Runs the [`BIT_SET_TEST`] of the `PlayerState`'s bit set at `part` on `bit`.
 fn test_bit(
     machine: &mut Machine<'_, PlayerHost>,
@@ -1910,7 +1956,7 @@ pub fn set_body(
     ] {
         host.fill(at.at(field), VECTOR, floats([x, y, z, 0.0]))?;
     }
-    host.terrain_height_m = body.terrain_height_m;
+    host.water_height_m = body.water_height_m;
     let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
     let rows = [
         [right_x, forward_x, 0.0, x],
@@ -2515,17 +2561,18 @@ fn copy_record(
     Ok(())
 }
 
-/// The input words of the input record at `record` ([`RECORD_WORDS_START`]).
+/// The input words of the input record at `record` ([`RECORD_WORDS_START`]). A client that loads
+/// sends a record with none: every input is off then (`FUN_142a23f30`).
 fn record_words(
     machine: &mut Machine<'_, PlayerHost>,
     record: Address,
 ) -> Result<Vec<u32>, MachineError> {
-    let start = machine
-        .read(record.at(RECORD_WORDS_START), QWORD)?
-        .address()?;
-    let end = machine
-        .read(record.at(RECORD_WORDS_END), QWORD)?
-        .address()?;
+    let start = machine.read(record.at(RECORD_WORDS_START), QWORD)?;
+    let end = machine.read(record.at(RECORD_WORDS_END), QWORD)?;
+    if start == end {
+        return Ok(Vec::new());
+    }
+    let (start, end) = (start.address()?, end.address()?);
     (0..(end.offset - start.offset) / WORD_BYTES)
         .map(|number| Ok(machine.read(start.at(number * WORD_BYTES), DWORD)?.bits()? as u32))
         .collect()
@@ -2663,7 +2710,7 @@ pub(super) mod local_data_tests {
         velocity: [1.5, -2.0, 0.0],
         output_velocity: [1.25, -1.75, 0.5],
         moved_velocity: [1.0, -1.5, 0.25],
-        terrain_height_m: Some(83.5),
+        water_height_m: Some(83.5),
         yaw: 0.5,
     };
 
@@ -3276,7 +3323,8 @@ pub(super) mod local_data_tests {
     /// The ctx's entries that call its bus handlers give the server's values of the player: its
     /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
     /// (`0x1100`), the game modes (`0x15b0`, `0x15b8`), the war (`0x1538`), a touched character (`0x13c0`), the auto traverse
-    /// option (`0x1400`), a housing placement (`0x1410`) and an unstuck (`0x1428`).
+    /// option (`0x1400`), a housing placement (`0x1410`), an unstuck (`0x1428`) and the gender
+    /// (`0xea8`).
     #[test]
     fn the_script_reads_the_bus_handlers() {
         const HAS_ABILITY: i64 = 0x10f0;
@@ -3292,6 +3340,7 @@ pub(super) mod local_data_tests {
         const PLACING_HOUSING: i64 = 0x1410;
         const IN_HOUSING_PLOT: i64 = 0x13d0;
         const UNSTUCK: i64 = 0x1428;
+        const IS_FEMALE: i64 = 0xea8;
         const HELD: &str = "Ability_Sword_Whirlwind";
         const OTHER: &str = "Ability_Bow_Multishot";
         const PASSIVE: &str = "Passive_Sword_Bleed";
@@ -3312,6 +3361,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, IN_WAR, &[ON, ON]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), OFF);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), OFF);
         machine
             .host
             .set_buses(PlayerBuses {
@@ -3336,6 +3386,7 @@ pub(super) mod local_data_tests {
                     flags: [0, 1 << (IN_FLAG % 8), 0, 0, 0, 0],
                 },
                 touches_character: true,
+                female: true,
             })
             .unwrap();
         for (name, held, learned, on) in [
@@ -3390,6 +3441,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, PLACING_HOUSING, &[]), ON);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), ON);
         assert_eq!(plain(&mut machine, UNSTUCK, &[]), ON);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), ON);
         let pressed = record_of(&[nw_messages::abilities::ABILITY_KEYS[1]]);
         give_record(&mut machine, &objects, pressed, CONTROL_FREE).unwrap();
         assert_eq!(ask(&mut machine, ABILITY_INPUT, HELD, &[OFF, OFF, OFF]), ON);
@@ -3443,11 +3495,11 @@ pub(super) mod local_data_tests {
             let answer = machine.call(target, &Arguments::integers(&[table]));
             answer.unwrap().float.float().unwrap()
         };
-        let terrain = BODY.terrain_height_m.unwrap();
-        assert_eq!(number(&mut machine, GROUND), terrain);
+        let water = BODY.water_height_m.unwrap();
+        assert_eq!(number(&mut machine, GROUND), water);
         assert_eq!(
             number(&mut machine, GROUND_BELOW),
-            terrain - (BODY.place[2] - BODY.ground_distance_m)
+            water - (BODY.place[2] - BODY.ground_distance_m)
         );
         for (degrees, steeper) in [
             (GROUND_ANGLE_DEGREES - 1.0, ON),
@@ -3628,6 +3680,22 @@ pub(super) mod local_data_tests {
         {
             assert!((got - want).abs() < 1e-6, "{got} against {want}");
         }
+    }
+
+    /// A record with no input words, as a client sends while it loads, turns every input off
+    /// (`FUN_142a23f30`), and the next key counts again.
+    #[test]
+    fn a_record_without_input_words_turns_every_input_off() {
+        const KEY: u32 = 26;
+        let (mut machine, objects) = player_machine();
+        let mut on = |record| {
+            give_record(&mut machine, &objects, record, CONTROL_FREE).unwrap();
+            machine.host.states[KEY as usize].on
+        };
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
     }
 
     /// The server's record is the record the client's reader makes of the one asked for: the

@@ -28,6 +28,10 @@ use nw_world::water::WaterMap;
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
 use crate::movement::{CapsuleContact, Ground, Position};
 
+/// How far a rest may lie over the feet that already rest there, m: the rounding of a rest
+/// found again at the same place.
+const REST_TOLERANCE_M: f32 = 1e-3;
+
 /// The ground a player walks on in `level` of the content of `layout`
 /// ([`LevelGround::of_player`]): its terrain, its level collision without the solids that only
 /// a shown level asset brings, its water and its roads when it has them; and its sea height, m.
@@ -154,12 +158,18 @@ impl<T: Ground> Ground for LevelGround<T> {
     /// [`Self::floor_at`] for a round bottom of radius `radius_m`: the structures' rest
     /// ([`CollisionIndex::round_floor_at`]) when it is above the terrain's, else the terrain's,
     /// the structures' rest on an edge or a corner with its feet at most `rise_m` over the floor
-    /// under the centre and that rim at most a radius over the feet `z` (the centre of the bottom
-    /// sphere there); never under the floor under the centre.
+    /// under the centre, or no higher than the feet `z`, and that rim at most a radius over `z`
+    /// (the centre of the bottom sphere there); never under the floor under the centre.
+    ///
+    /// A body that walks off a drop deeper than `rise_m` rests on the rim until its bottom slides
+    /// off. Observed (own client trace 2026-12-13, records 482 to 484): the client's feet follow
+    /// the rim with its middle 0.19 m past it, 0.69 m over the floor.
     fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
         let under_centre = self.floor_at(x, y, z);
         let tops = RestTops {
-            rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| floor + rise_m),
+            rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| {
+                (floor + rise_m).max(z + REST_TOLERANCE_M)
+            }),
             rim: z + radius_m,
         };
         let terrain = self.terrain.round_floor_at(x, y, z, radius_m, rise_m);
@@ -413,6 +423,39 @@ mod tests {
         assert!(
             (rest(&tall, 0.0, on_top) - on_top).abs() < TOLERANCE,
             "on its top: the floor under the centre"
+        );
+    }
+
+    /// A body on a tall step rests on its edge with its middle past it, until the edge touches its
+    /// bottom steeper than [`MAX_WALKABLE_SLOPE_DEG`] (0.385 m past it). The drop is the client's
+    /// own (trace 2026-12-13, record 483: 0.19 m past the rim, 0.69 m over the floor, and still on
+    /// the ground).
+    #[test]
+    fn a_body_that_walks_off_a_tall_step_rests_on_its_edge() {
+        use crate::character::PLAYER_RADIUS_M;
+        const DROP_M: f32 = 0.69;
+        const PAST_RIM_M: f32 = 0.19;
+        const OFF_THE_RIM_M: f32 = 0.4;
+        let ground = step_on_terrain(DROP_M);
+        let top = TERRAIN_Z + DROP_M;
+        let rest = |past_m: f32, z: f32| {
+            ground
+                .round_floor_at(-5.0 - past_m, 0.0, z, PLAYER_RADIUS_M, STEP_UP_M)
+                .expect("a rest")
+        };
+        let on_rim = top - PLAYER_RADIUS_M
+            + (PLAYER_RADIUS_M * PLAYER_RADIUS_M - PAST_RIM_M * PAST_RIM_M).sqrt();
+        let walked_off = rest(PAST_RIM_M, top);
+        assert!(
+            (walked_off - on_rim).abs() < TOLERANCE,
+            "on the rim: {walked_off}"
+        );
+        let again = rest(PAST_RIM_M, walked_off);
+        assert!((again - on_rim).abs() < TOLERANCE, "it stays: {again}");
+        let slid_off = rest(OFF_THE_RIM_M, walked_off);
+        assert!(
+            (slid_off - TERRAIN_Z).abs() < TOLERANCE,
+            "slid off the rim: {slid_off}"
         );
     }
 

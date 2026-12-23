@@ -70,6 +70,7 @@ use uuid::Uuid;
 
 use super::attack::Vitals;
 use super::crafting::Station;
+use super::placed_weapons::PlacedWeapon;
 use super::siege_areas::SiegeUses;
 use super::siege_structures::{PendingBuild, StructureRun};
 use super::turrets::TurretRun;
@@ -79,6 +80,9 @@ use crate::combat::RespawnRefusal;
 /// The capture progress at which a point is taken (Observed: the last hot value of a capture is
 /// 97 to 99, then the point is locked with hot 0).
 pub(super) const CAPTURE_DONE: u8 = 100;
+/// The team limits of the buildable counts (`playerbaseattributes`): `SmallDeployables` and
+/// `AttackerTurrets`, by the lowercase CRC-32 of their names.
+const TEAM_LIMITS: [u32; 2] = [1_478_985_693, 3_278_957_618];
 /// Most rise of an outer point's progress per capture tick (Observed: steps of 1 and 2 in
 /// `everfall_war_2`, median 1.94 a second).
 pub(super) const OUTER_STEP_MAX: u8 = 2;
@@ -185,6 +189,9 @@ pub(crate) struct WarFight {
     pub(super) turrets: Vec<TurretRun>,
     /// The fort's other siege structures, once they spawned ([`super::siege_structures`]).
     pub(super) structures: Vec<StructureRun>,
+    /// The weapons players placed ([`super::placed_weapons`]), and whether one ever was.
+    pub(super) placed_weapons: Vec<PlacedWeapon>,
+    pub(super) weapon_was_placed: bool,
     /// The builds that wait for their time, and how many structures were built.
     pub(super) builds: Vec<PendingBuild>,
     pub(super) built: usize,
@@ -235,6 +242,8 @@ impl WarFight {
             next_capture_ms: 0,
             turrets: Vec::new(),
             structures: Vec::new(),
+            placed_weapons: Vec::new(),
+            weapon_was_placed: false,
             builds: Vec::new(),
             built: 0,
             uses: SiegeUses::default(),
@@ -369,7 +378,8 @@ impl WarFight {
     }
 
     /// The siege warfare data, its lists at `version`: the points' cold and hot data, the major
-    /// structures and the weapons (Inferred: the buildable counts are left out).
+    /// structures and the weapons, and from the first placed weapon on both sides' counts of the
+    /// team limits, which no shop weapon raises (Observed: `RS_offensive_war` 853.074 s).
     fn siege_state(&self, value: u64, version: u64) -> SiegeWarfareDataState {
         let cold = (0..self.points.len())
             .filter_map(|index| Some((self.fort.points[index].key(), self.cold(index, value)?)))
@@ -382,12 +392,16 @@ impl WarFight {
             .map(|(point, run)| (point.key(), run.progress))
             .collect();
         let SiegeEntries { majors, weapons } = self.entries();
+        let limits = self
+            .weapon_was_placed
+            .then(|| KeyedList::full(version, TEAM_LIMITS.map(|limit| (limit, 0)).to_vec()));
         SiegeWarfareDataState {
             points_cold: Some(KeyedList::full(version, cold)),
             points_hot: Some(KeyedList::full(version, hot)),
             structures: (!majors.is_empty()).then(|| KeyedList::full(version, majors)),
             weapons: (!weapons.is_empty()).then(|| KeyedList::full(version, weapons)),
-            ..SiegeWarfareDataState::default()
+            attacker_buildables: limits.clone(),
+            defender_buildables: limits,
         }
     }
 

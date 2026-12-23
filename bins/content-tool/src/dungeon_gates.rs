@@ -226,7 +226,10 @@ impl Reader<'_> {
                     }
                     ReplicatedKind::Position
                     | ReplicatedKind::Gatherable
-                    | ReplicatedKind::Interact => continue,
+                    | ReplicatedKind::Interact
+                    | ReplicatedKind::Manager
+                    | ReplicatedKind::Stage
+                    | ReplicatedKind::Arena => continue,
                 });
             }
             if !components.is_empty() {

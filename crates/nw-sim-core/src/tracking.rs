@@ -695,16 +695,6 @@ impl TrackedBody {
         self.character.set_base_idle(base_idle);
     }
 
-    /// The traversal action the player's runner runs, with its clip
-    /// ([`Character::set_traversal`]).
-    pub fn set_traversal(
-        &mut self,
-        traversal: Option<nw_formats::mannequin_motion::Traversal>,
-        clip: crate::character::TraversalClip,
-    ) {
-        self.character.set_traversal(traversal, clip);
-    }
-
     /// The slide of the player's `Sprint_*_180` turn clip ([`Character::set_sprint_180_root`]).
     pub const fn set_sprint_180_root(&mut self, root: Option<crate::character::Sprint180Root>) {
         self.character.set_sprint_180_root(root);
@@ -713,12 +703,6 @@ impl TrackedBody {
     /// Whether the runner plays a side sprint 180 ([`Character::set_sprint_180_turns`]).
     pub const fn set_sprint_180_turns(&mut self, turns: bool) {
         self.character.set_sprint_180_turns(turns);
-    }
-
-    /// The way the body's traversal detection looks
-    /// ([`crate::traversal::TraversalFacts::ahead`], [`Character::traversal_way`]).
-    pub const fn traversal_way(&self) -> [f32; 2] {
-        self.character.traversal_way()
     }
 
     /// Its equip load category.

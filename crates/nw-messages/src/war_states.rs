@@ -709,8 +709,30 @@ const TURN_FULL_LEN: usize = 3;
 const TURN_SHORT_BIT: u8 = 0x02;
 const TURN_DROP_BITS: [u8; 2] = [0x04, 0x08];
 const TURN_LAST_DROP_BIT: u8 = 0x10;
+/// The flags of a turn about the up axis: its `z` part kept, or its `w`.
+const TURN_KEEPS_Z: u8 = 0x66;
+const TURN_KEEPS_W: u8 = 0x46;
 
 impl PackedTurn {
+    /// The turn of a body that faces `yaw`, radians: the smaller of the two parts of its
+    /// quaternion in one byte, the larger dropped (fitted on the `initialOrientation` and the
+    /// place state of 81 turrets of the war forts: 80 the same, one with another form).
+    pub fn of_yaw(yaw: f32) -> Self {
+        let (z, w) = (yaw / 2.0).sin_cos();
+        let (flag, kept) = if w.abs() >= z.abs() {
+            (TURN_KEEPS_Z, z * w.signum())
+        } else {
+            (TURN_KEEPS_W, w * z.signum())
+        };
+        let share = (kept / std::f32::consts::FRAC_1_SQRT_2 + 1.0) / 2.0;
+        // In [0, 255].
+        let byte = (share * f32::from(u8::MAX)).clamp(0.0, f32::from(u8::MAX)) as u8;
+        Self {
+            flag,
+            bytes: [byte, 0, 0],
+        }
+    }
+
     /// The bytes after the flag (`FUN_14087aa70`: 3, 2 with bit 1; one fewer for each of bits 2
     /// and 3, and for bit 4 while any are left).
     pub fn len(&self) -> usize {
@@ -928,6 +950,21 @@ pub(crate) fn write_war_text(writer: &mut Writer, text: &str) -> Result<(), Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `initialOrientation` of three turrets of the war forts and their yaw from the place
+    /// state beside it.
+    #[test]
+    fn a_packed_turn_of_a_yaw_is_the_retail_turrets() {
+        for (yaw, flag, byte) in [
+            (-0.681, 0x66, 0x43),
+            (-2.879, 0x46, 0x67),
+            (-2.843_208_3, 0x46, 0x64),
+            (-0.773_515_8, 0x66, 0x3b),
+        ] {
+            let turn = PackedTurn::of_yaw(yaw);
+            assert_eq!((turn.flag, turn.bytes[0]), (flag, byte), "yaw {yaw}");
+        }
+    }
     use crate::gear::tests::hex;
     use crate::items::FullList;
     use crate::keyed_list::{ListIndex, MapChange};

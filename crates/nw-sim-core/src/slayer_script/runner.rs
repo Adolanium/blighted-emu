@@ -7,7 +7,9 @@
 
 pub mod calls;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PlayerScript;
@@ -28,12 +30,13 @@ use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
-    PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
-    set_builder, set_gear, set_input, tag,
+    PlayerObjects, StatusEffectEnd, collision_ignores, condition, hand_maps, make_player, marker,
+    set_body, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
 use super::steps::{StepEvent, take_steps};
 use super::template::{build_template, make_sequence_times};
+use super::value::Address;
 use crate::character::CapsuleShape;
 
 /// The number of an input's newest record.
@@ -93,7 +96,12 @@ impl RunnerTemplate {
         let objects = make_player(&mut machine, body, gear)?;
         motion::make(&mut machine.host, &objects)?;
         abilities::make(&mut machine, &objects)?;
-        Ok(PlayerRunner { machine, objects })
+        let condition_name = machine.host.object();
+        Ok(PlayerRunner {
+            machine,
+            objects,
+            condition_name,
+        })
     }
 }
 
@@ -123,6 +131,8 @@ pub struct RunnerFacts<'a> {
     pub hit: Option<&'a PlayerHit>,
     /// Its camp builder state (`playerBuilderState`).
     pub builder: u8,
+    /// The round trip of its network ([`nw_messages::InputHead::round_trip`]).
+    pub round_trip: Duration,
 }
 
 /// What one input record left.
@@ -153,6 +163,8 @@ pub struct RunnerStep {
 pub struct PlayerRunner {
     machine: Machine<'static, PlayerHost>,
     objects: PlayerObjects,
+    /// The name object its conditions are asked with.
+    condition_name: Address,
 }
 
 impl PlayerRunner {
@@ -168,7 +180,9 @@ impl PlayerRunner {
         frame_s: f32,
         facts: RunnerFacts<'_>,
     ) -> Result<RunnerStep, MachineError> {
-        let Self { machine, objects } = self;
+        let Self {
+            machine, objects, ..
+        } = self;
         set_body(&mut machine.host, objects, &facts.body)?;
         motion::reset(&mut machine.host, objects, facts.body.yaw)?;
         set_gear(machine, objects, facts.gear)?;
@@ -182,6 +196,7 @@ impl PlayerRunner {
         set_cooldowns(&mut machine.host, facts.cooldowns);
         machine.host.set_buses(facts.buses)?;
         machine.host.set_status_effects(facts.status_effects);
+        machine.host.round_trip = facts.round_trip;
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
         facets::place_climb(machine, objects)?;
@@ -221,6 +236,31 @@ impl PlayerRunner {
     pub fn marker(&mut self, bit: u32) -> Result<bool, MachineError> {
         marker(&mut self.machine, &self.objects, bit)
     }
+
+    /// The conditions of `names` (CRC-32 of the lowercase names) that hold for the player while it
+    /// holds the status effects `held`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn conditions(
+        &mut self,
+        names: &BTreeSet<u32>,
+        held: Vec<HeldStatusEffect>,
+    ) -> Result<BTreeSet<u32>, MachineError> {
+        self.machine.host.set_status_effects(held);
+        let mut holding = BTreeSet::new();
+        for name in names {
+            if condition(
+                &mut self.machine,
+                &self.objects,
+                (self.condition_name, *name),
+            )? {
+                holding.insert(*name);
+            }
+        }
+        Ok(holding)
+    }
 }
 
 #[cfg(all(test, feature = "local-data"))]
@@ -247,7 +287,7 @@ mod local_data_tests {
     use nw_messages::wire::RAW_ID_LEN;
 
     use super::super::CONTROL_FREE;
-    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer};
+    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
     use super::super::components::{ComponentTables, Gauge, PlayerVitals, PredictedEffect};
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
@@ -349,6 +389,8 @@ mod local_data_tests {
         presses: Option<(u16, u32)>,
         /// The place its camera is locked on.
         locked_on: Option<InputPosition>,
+        /// The round trip of its network.
+        round_trip: Duration,
     }
 
     /// The effects a player of a scene holds, with the record each ends before.
@@ -428,6 +470,7 @@ mod local_data_tests {
                 locked_on: None,
                 effects: None,
                 spell_says: None,
+                round_trip: Duration::ZERO,
             }
         }
     }
@@ -525,12 +568,13 @@ mod local_data_tests {
                         .filter(|(from, _)| counter >= *from)
                         .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
+                    round_trip: scene.round_trip,
                 };
                 if let Some((from, start)) = scene.start
                     && counter == from
                 {
                     start
-                        .on(&mut runner)
+                        .on(&mut runner, 0.0)
                         .map_err(|error| format!("record {counter} (start): {error}"))?;
                 }
                 let step = runner
@@ -620,6 +664,59 @@ mod local_data_tests {
             assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
             assert_eq!(body.sequence, Some(IDLE), "record {number}");
         }
+    }
+
+    /// The 17 names of build 25810808 `AbilityData` `SlayerScriptCondition` and
+    /// `PostHitSlayerScriptCondition`: the client's own code answers each. `BaseStacks`
+    /// (`FUN_14182cdb0`) holds with the ability it asks for on, `WeaponHeldTenSeconds`
+    /// (`FUN_141827f50`) not at a player's first record.
+    #[test]
+    fn the_script_answers_every_condition_of_the_perks() {
+        const BASE_STACKS_ABILITY: &str = "AbilityTable_SetBonus_Enrage_Perk1_DmgBonus";
+        const BASE_STACKS: &str = "SetBonus_Enrage1_BaseStacks";
+        const HELD_LONG: &str = "WeaponHeldTenSeconds";
+        const NAMES: [&str; 17] = [
+            "ActiveWeapon_Blunderbuss",
+            "ActiveWeapon_Not_Blunderbuss",
+            "Dagger_FullComboFalse",
+            "Dagger_FullComboTrue",
+            "Dagger_NotHaveFinalAmbushUpgrade",
+            "Hatchet_Berserk_ExtendDuration",
+            "Healing_Cast",
+            "MagicWeaponUnsheathed",
+            "NonMagicWeaponUnsheathed",
+            BASE_STACKS,
+            "SetBonus_Enrage1_StacksTracker_FullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks_SlowWeapon",
+            "SetBonus_Enrage2_IncreasedStacks",
+            "SetBonus_Enrage3_IncreasedStacks_Duration",
+            "SetBonus_ProtectorsBlessing_FullStacks",
+            HELD_LONG,
+        ];
+        let mut runner = template()
+            .player(PLAYER_ENTITY, &BODY, &gear(MAIN_HAND_1))
+            .unwrap();
+        let names: BTreeSet<u32> = NAMES.map(lowercase_crc32).into();
+        let mut holding = |on: Vec<u32>| {
+            let abilities = AbilitiesOfPlayer {
+                on,
+                ..AbilitiesOfPlayer::default()
+            };
+            let buses = PlayerBuses {
+                abilities,
+                ..PlayerBuses::default()
+            };
+            runner.machine.host.set_buses(buses).unwrap();
+            runner
+                .conditions(&names, Vec::new())
+                .unwrap_or_else(|error| panic!("{error}"))
+        };
+        let plain = holding(Vec::new());
+        let stacked = holding(vec![lowercase_crc32(BASE_STACKS_ABILITY)]);
+        assert!(!plain.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(stacked.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(!plain.contains(&lowercase_crc32(HELD_LONG)));
     }
 
     const IDLE: u32 = 1080;
@@ -912,6 +1009,51 @@ mod local_data_tests {
         assert_eq!(hit_rows(&records), [LIGHT_ROW, HEAVY_ROW]);
     }
 
+    /// The second swing of the sword and shield, until the third, as long as the retail server's
+    /// own (ledger of `Playthrough_Part_02`: records 11582 to 11595 at a round trip of 39 ms, and
+    /// 10162 to 10176 at 53 ms).
+    #[test]
+    fn a_swing_lasts_as_long_as_retail_at_its_round_trip() {
+        const SECOND_SWING: u32 = 3225;
+        const CLICKS: usize = 10;
+        let mut held = gear(MAIN_HAND_1);
+        let sword = &held.worn[0];
+        let names = |names: [&str; 2]| names.map(str::to_owned).to_vec();
+        held.worn.push(WornItem {
+            slot: OFF_HAND_1,
+            classes: names(["EquippableOffHand", "Shield"]),
+            facts: ItemFacts {
+                tags: names(["Offhand", "Shield_OH"]),
+                ..sword.facts.clone()
+            },
+            loaded_ammo: 0,
+        });
+        held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+        held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+        let click: [(u16, &[ClientKey]); 2] = [(3, &[ClientKey::Attack]), (4, &[])];
+        let keys: Vec<_> = [REST].into_iter().chain([click; CLICKS].concat()).collect();
+        for (round_trip_ms, records) in [(39, 13), (53, 14)] {
+            let scene = Scene {
+                gear: held.clone(),
+                round_trip: Duration::from_millis(round_trip_ms),
+                ..Scene::default()
+            };
+            let played: Vec<_> = play_scene(template(), &scene, &keys)
+                .unwrap()
+                .iter()
+                .filter_map(|record| record.step.layers[0].sequence)
+                .collect();
+            let swing = played
+                .chunk_by(|a, b| a == b)
+                .find(|run| run[0] == SECOND_SWING);
+            assert_eq!(
+                swing.map(<[u32]>::len),
+                Some(records),
+                "{round_trip_ms} ms: {played:?}"
+            );
+        }
+    }
+
     /// A held block raises the guard, holds it and lowers it with the key.
     #[test]
     fn a_held_block_guards_until_the_key_goes_up() {
@@ -996,7 +1138,7 @@ mod local_data_tests {
         const FIGHTS: [bool; 5] = [false, false, true, true, false];
         let gear = gear(MAIN_HAND_1);
         let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
-        Start::State(STATE).on(&mut runner).unwrap();
+        Start::State(STATE).on(&mut runner, 0.0).unwrap();
         let mut record = InputRecord {
             mask: 2273,
             u16_after_mask: 36,
@@ -1040,6 +1182,7 @@ mod local_data_tests {
                 status_effects: Vec::new(),
                 hit: None,
                 builder: nw_messages::BUILDER_IDLE,
+                round_trip: Duration::ZERO,
             };
             runner.step(&record, LIVE_FRAME_S, facts).unwrap();
             let barred = runner.objects.paperdoll.at(PAPERDOLL_SWAPS_BARRED);

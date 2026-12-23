@@ -52,6 +52,7 @@ use nw_world::station_buildings::StationBuildings;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
+use super::camp_rests::RestPlace;
 use super::gear::{Gear, ItemReason, unix_ns};
 use super::land_claims::station_fee;
 use super::loot_bag::LimitsSent;
@@ -194,6 +195,8 @@ pub(super) struct Station {
 pub(super) struct Stations {
     stations: Vec<Station>,
     by_ref: HashMap<[u8; RAW_ID_LEN], usize>,
+    /// The level's camps a player can rest at, by `GdeRef` ([`super::camp_rests`]).
+    rests: HashMap<[u8; RAW_ID_LEN], RestPlace>,
     camps: BTreeMap<u64, Station>,
     /// The camps placed in this sim so far.
     camps_placed: u64,
@@ -201,6 +204,10 @@ pub(super) struct Stations {
     /// changed members and the ticks left that send them.
     changes: BTreeMap<u64, (Vec<BundleMember>, u8)>,
 }
+
+/// The facing of a level station: the level data gives none, and the level's rest camps have
+/// their interact on their own place.
+const NO_YAW: f32 = 0.0;
 
 /// How many ticks send a camp's state change to the viewers that have its card. Retail sent
 /// each change of a projectile in 2 to 5 bundles in a row (Observed; 3 is Inferred).
@@ -350,6 +357,14 @@ impl Stations {
         props: &TownProps,
         buildings: &StationBuildings,
     ) -> Self {
+        let rests = stations
+            .iter()
+            .filter_map(|station| {
+                let [x, y, z] = station.position;
+                let rest = RestPlace::of_slice(&station.slice, Position { x, y, z }, NO_YAW)?;
+                Some((gde_ref_of(station.id), rest))
+            })
+            .collect();
         let mut stations: Vec<Station> = stations
             .iter()
             .map(|station| {
@@ -373,6 +388,7 @@ impl Stations {
         Self {
             stations,
             by_ref,
+            rests,
             camps: BTreeMap::new(),
             camps_placed: 0,
             changes: BTreeMap::new(),
@@ -527,6 +543,12 @@ impl Stations {
                     .horizontal_distance(position)
                     .total_cmp(&right.position.horizontal_distance(position))
             })
+    }
+
+    /// The place to rest at of the level camp whose `GdeRef` is `gde_ref`; `None` for a station
+    /// without one.
+    pub(super) fn rest_place(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<RestPlace> {
+        self.rests.get(gde_ref).copied()
     }
 
     /// The station whose `GdeRef` is `gde_ref`.

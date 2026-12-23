@@ -2795,6 +2795,16 @@ impl Mobs {
         counts
     }
 
+    /// `attacker` taunts mob `entity` until `until_ms` ([`nw_sim_core::Threat::taunt`]).
+    pub fn taunt(&mut self, entity: u64, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.taunt(attacker, threat, until_ms),
+            Some(Mind::Chase(brain)) => brain.taunt(attacker, threat, until_ms),
+            Some(Mind::Still) | None => {}
+        }
+    }
+
     /// The dead world and GM mobs whose corpse is still shown, with when they died.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {

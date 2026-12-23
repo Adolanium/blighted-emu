@@ -64,11 +64,12 @@ pub(super) fn body_frame(at: Position, facing: f32) -> Rigid {
 }
 
 /// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, and its head
-/// shot flag ([`HitVolume::headshot`]).
+/// shot and leg shot flags ([`HitVolume`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MetVolume {
     pub(super) name_crc: u32,
     pub(super) headshot: bool,
+    pub(super) legshot: bool,
 }
 
 /// One hit volume of a body in world space: a capsule, a sphere when its ends are one point.
@@ -94,6 +95,7 @@ pub(super) fn placed_volumes(
             met: MetVolume {
                 name_crc: lowercase_crc32(&volume.name),
                 headshot: volume.headshot,
+                legshot: volume.legshot,
             },
             ends: volume.segment_m(scale).map(|end| frame.apply(end)),
             radius_m: volume.radius_m(scale),
@@ -472,6 +474,7 @@ mod tests {
             to_mm: place_mm,
             radius_mm,
             headshot,
+            legshot: false,
         };
         let volumes = [
             ball("Torso", [0, 0, 1_000], 300, false),
@@ -482,6 +485,7 @@ mod tests {
             Some(MetVolume {
                 name_crc: lowercase_crc32(name),
                 headshot,
+                legshot: false,
             })
         };
         let body = at(0.0, 2.0);

@@ -61,12 +61,10 @@ use std::sync::Arc;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::gameplay_config::KeyStack;
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{
-    Function, HostCall, Node, NodeId, Operation, PlayerScript, StepClass,
-};
+use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript, StepClass};
 use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::slayer_script::runner::RunnerTemplate;
-use nw_sim_core::slayer_script::runner::calls::{CallsError, calls_of};
+use nw_sim_core::slayer_script::runner::calls::{CallsError, ScriptRun, run_through};
 use nw_sim_core::slayer_script::steps::is_host_step;
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library, MachineError};
 
@@ -359,30 +357,28 @@ pub struct PlayerScriptReport {
     pub animations: usize,
 }
 
-/// Every call the script of `table` can make of the server ([`PlayerScript::host_calls`]), for a
-/// client with the input actions `inputs` and the rows `tables`. It prints how far it is.
+/// Runs the script of `table` through, for a client with the input actions `inputs` and the rows
+/// `tables`: what it asks of the server ([`PlayerScript::host_calls`]). It prints how far it is.
 ///
 /// # Errors
 ///
-/// Returns [`PlayerScriptError`] when the script cannot run through, or makes a call the server
-/// does not answer.
-pub fn host_calls(
+/// Returns [`PlayerScriptError`] when the script cannot run through.
+pub fn run_script(
     table: &PlayerScript,
     inputs: Vec<String>,
     tables: ComponentTables,
-) -> Result<Vec<HostCall>, PlayerScriptError> {
+) -> Result<ScriptRun, PlayerScriptError> {
     /// A line for each state, and for one sequence of so many.
     const SEQUENCES_PER_LINE: usize = 100;
     // The runner keeps its script for the life of the process.
     let script = Box::leak(Box::new(table.clone()));
     let template = RunnerTemplate::new(script, inputs, KeyStack::default(), Arc::new(tables))
         .map_err(PlayerScriptError::Template)?;
-    let calls = calls_of(&template, &|start, number, all| {
+    Ok(run_through(&template, &|start, number, all| {
         if start.starts_with("State") || number % SEQUENCES_PER_LINE == 0 {
             println!("player-script: run through {number} of {all}: {start}");
         }
-    })?;
-    Ok(calls)
+    })?)
 }
 
 /// Reads the table out of the game program and the paks of the install at `game_dir`.
@@ -554,13 +550,26 @@ fn thread_template(image: &ProgramImage) -> Result<Vec<u8>, PlayerScriptError> {
     Ok(template)
 }
 
+/// Writes what `run` came to ([`ScriptRun::listing`]) at `path`.
+///
+/// # Errors
+///
+/// Returns [`PlayerScriptError::Io`] when the file cannot be written.
+pub fn write_run(run: &ScriptRun, path: &Path) -> Result<(), PlayerScriptError> {
+    write_text(path, &run.listing())
+}
+
 /// Writes the listing of `table` ([`listing::listing`]: every value in full) at `path`.
 ///
 /// # Errors
 ///
 /// Returns [`PlayerScriptError::Io`] when the file cannot be written.
 pub fn write_listing(table: &PlayerScript, path: &Path) -> Result<(), PlayerScriptError> {
-    write_atomic(path, listing::listing(table).as_bytes()).map_err(|source| PlayerScriptError::Io {
+    write_text(path, &listing::listing(table))
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), PlayerScriptError> {
+    write_atomic(path, text.as_bytes()).map_err(|source| PlayerScriptError::Io {
         path: path.to_path_buf(),
         source,
     })

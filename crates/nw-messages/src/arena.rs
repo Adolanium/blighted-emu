@@ -40,6 +40,10 @@ pub const PLAYER_ARENA_FACET: u64 = 0x0adf_8519_a10c_374d;
 pub const TELEPORT_INTO_DUNGEON_TYPE_INDEX: u64 = 946;
 /// Type index of `PlayerArenaComponentServerFacet_ForfeitArena`.
 pub const FORFEIT_ARENA_TYPE_INDEX: u64 = 926;
+/// Type index of `ArenaComponentClientFacet_OnArenaActivateResult`.
+pub const ARENA_ACTIVATE_RESULT_TYPE_INDEX: u64 = 2392;
+/// Type index of `ArenaReplicatedState`, the state of a key arena.
+pub const KEY_ARENA_STATE_TYPE_INDEX: u64 = 1296;
 /// Type index of `PlayerArenaComponentServerFacet_RequestRemoteEnterDungeon`.
 pub const REQUEST_REMOTE_ENTER_DUNGEON_TYPE_INDEX: u64 = 5037;
 /// Type index of `PlayerArenaComponentServerFacet_RequestRemoteInteract`.
@@ -566,6 +570,44 @@ pub enum ArenaServerMsg {
         /// The response.
         response: ActivateResponse,
     },
+    /// 2392: the answer to the key a player put in a key arena (`UseArenaItem`). Body from the
+    /// client's reader `FUN_14274aa80`: the header and one boolean; no capture holds one.
+    KeyArenaActivateResult {
+        /// The header.
+        header: FacetHeader,
+        /// Whether the fight starts.
+        activated: bool,
+    },
+}
+
+/// The state of a key arena (1296): one slot of three children (`isActive`,
+/// `currentStageEntityId`, `currentStageStartTime`), from the client's member layout. The client
+/// shows the time left from it (`FUN_142781850`). No capture holds one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyArenaState {
+    /// A fight runs.
+    pub active: bool,
+    /// The client's id of the stage that runs.
+    pub stage: u64,
+    /// When it started: server ns since 2000-01-01 (Inferred: the client takes it from its
+    /// synchronized server clock, `FUN_14172eaf0`).
+    pub stage_started_ns: u64,
+}
+
+impl KeyArenaState {
+    /// The member body: every child.
+    pub fn encode(&self) -> Vec<u8> {
+        const SLOT_0: u8 = 1;
+        const ALL_CHILDREN: u8 = 0b111;
+        let mut writer = Writer::new();
+        writer
+            .u8(SLOT_0)
+            .u8(ALL_CHILDREN)
+            .boolean(self.active)
+            .u64(self.stage)
+            .u64(self.stage_started_ns);
+        writer.finish()
+    }
 }
 
 impl ArenaServerMsg {
@@ -573,7 +615,9 @@ impl ArenaServerMsg {
     pub const fn is_type(type_index: u64) -> bool {
         matches!(
             type_index,
-            REMOTE_INTERACT_RESULT_TYPE_INDEX | DUNGEON_ACTIVATE_RESULT_TYPE_INDEX
+            REMOTE_INTERACT_RESULT_TYPE_INDEX
+                | DUNGEON_ACTIVATE_RESULT_TYPE_INDEX
+                | ARENA_ACTIVATE_RESULT_TYPE_INDEX
         )
     }
 
@@ -582,6 +626,7 @@ impl ArenaServerMsg {
         match self {
             Self::RemoteInteractResult { .. } => REMOTE_INTERACT_RESULT_TYPE_INDEX,
             Self::ActivateResult { .. } => DUNGEON_ACTIVATE_RESULT_TYPE_INDEX,
+            Self::KeyArenaActivateResult { .. } => ARENA_ACTIVATE_RESULT_TYPE_INDEX,
         }
     }
 
@@ -600,6 +645,10 @@ impl ArenaServerMsg {
             Self::ActivateResult { header, response } => {
                 header.write(&mut writer);
                 writer.u32(response.number());
+            }
+            Self::KeyArenaActivateResult { header, activated } => {
+                header.write(&mut writer);
+                writer.boolean(*activated);
             }
         }
         writer.finish()
@@ -630,6 +679,10 @@ impl ArenaServerMsg {
                     })?,
                 }
             }
+            ARENA_ACTIVATE_RESULT_TYPE_INDEX => Self::KeyArenaActivateResult {
+                header,
+                activated: reader.boolean()?,
+            },
             _ => {
                 return Err(MessageError::BadTag {
                     field: "arena answer type",
@@ -674,6 +727,35 @@ mod tests {
         let body = state.encode().expect("encode");
         assert_eq!(body, expected);
         assert_eq!(&PlayerArenaState::decode(&body).expect("decode"), state);
+    }
+
+    /// The key arena bodies: the answer from the client's reader `FUN_14274aa80` (the header, then
+    /// one boolean) and the state from its member layout (three children, big-endian numbers).
+    #[test]
+    fn a_key_arena_answers_with_one_flag_and_shows_its_stage() {
+        const STAGE: u64 = 0xbf39_3943_282a_28bc;
+        const STARTED_NS: u64 = 0x0bb5_50d9_463d_8651;
+        let answer = ArenaServerMsg::KeyArenaActivateResult {
+            header: header(),
+            activated: true,
+        };
+        let mut expected = header_bytes();
+        expected.push(1);
+        assert_eq!(answer.encode(), expected);
+        assert_eq!(answer.type_index(), 2392);
+        assert_eq!(
+            ArenaServerMsg::decode(answer.type_index(), &expected).expect("decode"),
+            answer
+        );
+        let state = KeyArenaState {
+            active: true,
+            stage: STAGE,
+            stage_started_ns: STARTED_NS,
+        };
+        assert_eq!(
+            hex::encode(state.encode()),
+            "010701bf393943282a28bc0bb550d9463d8651"
+        );
     }
 
     #[test]

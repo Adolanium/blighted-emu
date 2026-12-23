@@ -268,13 +268,14 @@ impl SimWorld {
 
     /// Moves each player's max health to its level and Constitution: after a level up, a spend,
     /// a refund and a food that adds Constitution (`MODConstitution`; the vitals change goes with
-    /// the next bundle), and by the health its armor adds ([`super::standing`]).
+    /// the next bundle), and by the share and the health its abilities add ([`super::standing`]:
+    /// "increase max health by 3 % of the base value").
     pub(super) fn tick_max_health(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let base = self.combat.data.player_base_health();
         let mut query = self.world.query::<(&Player, &mut Vitals)>();
         for (player, mut vitals) in query.iter_mut(&mut self.world) {
-            let max = max_health(
+            let base_max = max_health(
                 &content.progression,
                 base,
                 player.experience,
@@ -282,8 +283,13 @@ impl SimWorld {
                 player
                     .status_effects
                     .attribute_bonus(&content.status_effects, CONSTITUTION as usize),
-            )
-            .saturating_add(player.standing.armor_health);
+            );
+            // A max health of some ten thousand points.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let share = (f64::from(base_max) * player.standing.max_health).round() as u32;
+            let max = base_max
+                .saturating_add(share)
+                .saturating_add(player.standing.armor_health);
             if vitals.health.max() != max {
                 vitals.health.set_max(max);
             }

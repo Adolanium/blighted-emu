@@ -141,6 +141,14 @@ const CONTROLLER_TOUCHES_CHARACTER: (i64, u64) = (0xa8, 0x1_4168_7600);
 /// tags, so it never does.
 const CONTROLLER_TOUCHES_STRUCTURE: (i64, u64) = (0xb0, 0x1_4168_7620);
 
+/// The ctx's handler of the player's look (bus `FUN_141028c70`; the constructor `FUN_1466f5ed0`
+/// stores the table `0x148536498` at `+0x48`).
+const CTX_LOOK: i64 = 0x190;
+/// The gender: 1 is female (`playerGender` of the retail looks). The ctx's entry `0xea8`
+/// (`FUN_14489c8b0`) asks for 1, and a condition of the upper body's sequences asks the entry
+/// (`FUN_141833690`).
+const LOOK_GENDER: (i64, u64) = (0x8, 0x1_406c_88c0);
+
 /// The argument that holds what a handler is asked for, after the handler.
 const ASKED: usize = 1;
 
@@ -289,6 +297,8 @@ pub struct PlayerBuses {
     pub interaction: Interaction,
     /// Its body touches another character that its collision does not ignore.
     pub touches_character: bool,
+    /// It is female.
+    pub female: bool,
 }
 
 /// Gives the ctx at `ctx` the handlers, and the `OwnershipMessageComponent` `messages` its
@@ -302,7 +312,7 @@ pub(super) fn make(
     ctx: Address,
     messages: Address,
 ) -> Result<(), MachineError> {
-    let handlers: [(i64, &[(i64, u64)]); 7] = [
+    let handlers: [(i64, &[(i64, u64)]); 8] = [
         (
             CTX_ABILITIES,
             &[
@@ -336,6 +346,7 @@ pub(super) fn make(
             &[CONTROLLER_TOUCHES_CHARACTER, CONTROLLER_TOUCHES_STRUCTURE],
         ),
         (CTX_INTERACTOR, &[INTERACTOR_STATE, INTERACTOR_ACCEPTED]),
+        (CTX_LOOK, &[LOOK_GENDER]),
     ];
     for (field, methods) in handlers {
         let handler = host.object();
@@ -477,6 +488,7 @@ pub(super) fn answer(
         }),
         _ if method == CONTROLLER_TOUCHES_CHARACTER.1 => flag(buses.touches_character),
         _ if method == CONTROLLER_TOUCHES_STRUCTURE.1 => flag(false),
+        _ if method == LOOK_GENDER.1 => flag(buses.female),
         _ if method == INTERACTOR_ACCEPTED.1 => flag(buses.interaction != Interaction::None),
         _ => return None,
     };

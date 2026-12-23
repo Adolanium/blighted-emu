@@ -818,11 +818,12 @@ pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) ->
 mod local_data_tests {
     use super::super::buses::PlayerBuses;
     use super::super::components::local_data_tests::{call, holds, name_of};
-    use super::super::components::{GatheringWork, set_gathering};
+    use super::super::components::{GatheringWork, SpellPlace, set_gathering};
     use super::super::items::ItemFacts;
     use super::super::layers::local_data_tests::player;
-    use super::super::player::local_data_tests::{LOADED_ARROWS, MAIN_HAND_2, gear};
+    use super::super::player::local_data_tests::{LOADED_ARROWS, MAIN_HAND_1, MAIN_HAND_2, gear};
     use super::super::player::{ALC_INTERFACE, HeldStatusEffect, collision_ignores};
+    use super::super::spells::set_spell_place;
     use super::super::steps::take_steps;
     use super::super::{PlayerGear, WornItem, set_gear};
     use super::*;
@@ -935,6 +936,52 @@ mod local_data_tests {
         let events = take_steps(&mut machine.host);
         let message = lowercase_crc32(MESSAGE);
         assert_eq!(events[0].action, StepAction::TellSpells(message));
+    }
+
+    /// The script reads how the ray of the shown spell went as it set it (ctx `0xf40`
+    /// `FUN_14488f4b0`: -1 for a failed ray, else 0; ctx `0x10d8` `FUN_14488b9c0`).
+    #[test]
+    fn the_script_reads_the_ray_it_showed() {
+        const CTX_SHOW_RAY: i64 = 0xf40;
+        const CTX_RAY_IS: i64 = 0x10d8;
+        let (mut machine, objects) = player();
+        for (place, shown) in [(SpellPlace::Failed, -1i32), (SpellPlace::Passed, 0)] {
+            set_spell_place(&mut machine.host, place);
+            call(&mut machine, objects.ctx, CTX_SHOW_RAY, &[], &[]);
+            for ray in [-1i32, 0, SpellPlace::Passed as i32] {
+                let asked = Value::Bits(u128::from(ray.cast_unsigned()));
+                let is = call(
+                    &mut machine,
+                    objects.ctx,
+                    CTX_RAY_IS,
+                    &[(ASKED, asked)],
+                    &[],
+                );
+                assert_eq!(
+                    truth_of(is.integer).unwrap(),
+                    ray == shown,
+                    "{place:?} {ray}"
+                );
+            }
+        }
+    }
+
+    /// The script asks for the weapon of a slot alias (ctx `0xbb0` `FUN_14489ebd0`) and whether its
+    /// needs are met (ctx `0x1368` `FUN_144898560`): yes for the sword in the main hand, no for
+    /// the empty off hand.
+    #[test]
+    fn the_script_reads_the_weapon_of_a_slot_alias() {
+        const CTX_IS_WEAPON: i64 = 0xbb0;
+        const CTX_NEEDS_MET: i64 = 0x1368;
+        const MAIN_HAND: u32 = 0x34;
+        let (mut machine, objects) = player();
+        set_gear(&mut machine, &objects, &gear(MAIN_HAND_1)).unwrap();
+        for (alias, weapon) in [(MAIN_HAND, true), (OFF_HAND, false)] {
+            for entry in [CTX_IS_WEAPON, CTX_NEEDS_MET] {
+                let alias = [Value::Bits(u128::from(alias))];
+                assert_eq!(holds(&mut machine, &objects, entry, &alias), weapon);
+            }
+        }
     }
 
     /// The mana of a cost row goes at once to the server, by the row's id.
