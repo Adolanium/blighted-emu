@@ -211,7 +211,7 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::status_effects::RowKey;
 use nw_content::war_forts::{FortStructure, SiegeArea, TurretKind};
 use nw_messages::buildables::OwnerIdentification;
-use nw_messages::client_input::{REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
+use nw_messages::client_input::{PICKUP_BUILDABLE_KIND, REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
 use nw_messages::combat_effects::{AUTHORITATIVE_PROJECTILE_FLAG, CombatEffectMsg};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
 use nw_messages::facet::facet_entity;
@@ -237,7 +237,8 @@ use super::projectile::AimLine;
 use super::shot_entity::{BODY_HIT_VOLUME, ProjectileSpawn, velocity};
 use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of};
 use super::siege_structures::{
-    Hurt, NO_INTERACTORS, OPEN_SELECTION_KIND, StructureBody, StructureRun, spawn_members,
+    Hurt, NO_INTERACTORS, OPEN_SELECTION_KIND, StructureBody, StructureRun, built_members,
+    spawn_members,
 };
 use super::supply_generators::CONTAINER_KIND;
 use super::war_fight::{WarFight, replace_member};
@@ -961,6 +962,46 @@ impl SimWorld {
         vulnerable: bool,
     ) -> Option<TurretRun> {
         let mut run = TurretRun::new(turret, kind)?;
+        self.stand_turret(&mut run, ownership, vulnerable);
+        Some(run)
+    }
+
+    /// [`Self::place_turret`] of a weapon a player just placed: unbuilt, its placer in
+    /// `ownership` ([`super::placed_weapons`]).
+    pub(super) fn place_unbuilt_turret(
+        &mut self,
+        turret: FortStructure,
+        kind: TurretKind,
+        ownership: OwnershipState,
+        vulnerable: bool,
+    ) -> Option<TurretRun> {
+        let mut run = TurretRun::new(turret, kind)?;
+        run.body.unbuilt = true;
+        run.used = true;
+        self.stand_turret(&mut run, ownership, vulnerable);
+        Some(run)
+    }
+
+    /// The build of `run` is done: it shows the states it brings.
+    pub(super) fn finish_turret(&mut self, run: &mut TurretRun) {
+        run.body.unbuilt = false;
+        let brought = built_members(&run.body, |member| run.own_member(member));
+        let mut partial = run.body.built_changes();
+        partial.extend(
+            brought
+                .iter()
+                .filter(|member| Some(member.component) != run.body.structure.interact_component)
+                .cloned(),
+        );
+        self.stations.change_camp(
+            run.body.number,
+            |members| members.extend(brought.iter().cloned()),
+            Vec::new(),
+        );
+        self.sync_turret(run, partial);
+    }
+
+    fn stand_turret(&mut self, run: &mut TurretRun, ownership: OwnershipState, vulnerable: bool) {
         run.body.invulnerable = !vulnerable;
         let members = spawn_members(&run.body, |member| run.own_member(member), ownership);
         let gde_ref = run.body.structure.gde_ref;
@@ -972,7 +1013,6 @@ impl SimWorld {
             name: Vec::new(),
             members,
         });
-        Some(run)
     }
 
     /// Runs `body` on the war fight of this sim and puts it back; `None` when it runs none (the
@@ -1209,6 +1249,7 @@ impl SimWorld {
             OPEN_SELECTION_KIND => {
                 return self.open_structure_selection(entity, number, request, name);
             }
+            PICKUP_BUILDABLE_KIND => return self.take_down_weapon(entity, number, request, name),
             REPAIR_BUILDABLE_KIND => return self.repair_structure(entity, number, request, name),
             TRIGGER_KIND => return self.structure_trigger(entity, number, request, name, now_ms),
             CONTAINER_KIND => return self.open_generator(entity, number, request, name),
@@ -1231,7 +1272,10 @@ impl SimWorld {
                 return false;
             };
             let run = &mut turrets[index];
-            let free = run.user.is_none() && !run.interaction_blocked && !run.body.broken;
+            let free = run.user.is_none()
+                && !run.interaction_blocked
+                && !run.body.broken
+                && !run.body.unbuilt;
             if !free || side != Some(run.body.structure.side) {
                 let refused = gather_answer(number, request, USE_REFUSED, name);
                 send_now(&mut world.combat_messages, &connection, &[refused]);
@@ -2088,6 +2132,7 @@ impl SimWorld {
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         self.spawn_level_droppers();
         self.with_turrets(|world, fight| world.tick_siege_builds(fight, now_ms));
+        self.tick_placed_weapons(now_ms);
         let mut outcomes = Vec::new();
         let (structure_hits, shell_areas) = self
             .with_turret_runs(|world, turrets| {

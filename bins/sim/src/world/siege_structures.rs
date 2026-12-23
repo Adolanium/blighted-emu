@@ -104,8 +104,11 @@ use nw_messages::buildables::{CommittedResources, GUILD_ID_LEN, GuildCrest, Reso
 use nw_messages::item_descriptor::ItemDescriptor;
 use nw_messages::items::SYNC_CRAFT_USED;
 use nw_messages::keyed_list::KeyedList;
-use nw_messages::position::POSITION_IN_THE_WORLD_TYPE_INDEX;
-use nw_messages::turrets::BuildDefensiveStructureMsg;
+use nw_messages::position::{
+    POSITION_IN_THE_WORLD_TYPE_INDEX, PositionInTheWorldReplicatedState, Rotation, WorldPosition,
+};
+use nw_messages::turrets::{BuildDefensiveStructureMsg, PROJECTILE_SPAWNER_TYPE_INDEX};
+use nw_messages::war_states::{PackedTurn, TURRET_TYPE_INDEX, TurretState};
 use nw_messages::{
     AssetId, BUILDABLE_CONTROLLER_TYPE_INDEX, BuildableControllerState, BundleMember, ClaimOwner,
     DYNAMIC_SLICE_SUB_ID, FIRST_DAMAGE_FLAGS, GdeMetadataReplicatedState, INTERACT_TYPE_INDEX,
@@ -136,6 +139,17 @@ const BUILD_NAMESPACE: u64 = 0x5345_4745_4255_494c;
 pub(super) const BUILT_STATE: u8 = 5;
 pub(super) const BROKEN_STATE: u8 = 6;
 pub(super) const BROKEN_RUIN_TYPE: u8 = 10;
+/// The buildable state of a structure whose build is not done, its list version with no resource
+/// and its `max_health` (Observed: the placed cannon of `RS_offensive_war`, 852.940 s).
+const UNBUILT_STATE: u8 = 3;
+const UNBUILT_VERSION: u64 = 2;
+const UNBUILT_MAX_HEALTH: u16 = 1;
+/// The states a structure gets with its build (Observed there, 853.125 s).
+const BUILT_CLASSES: [u64; 3] = [
+    PROJECTILE_SPAWNER_TYPE_INDEX,
+    TURRET_TYPE_INDEX,
+    INTERACT_TYPE_INDEX,
+];
 /// The `invulnerability` of a structure open to damage and of one closed to it (Observed).
 pub(super) const VULNERABLE: u8 = 0;
 pub(super) const INVULNERABLE: u8 = 1;
@@ -197,6 +211,8 @@ pub(crate) struct StructureBody {
     pub(super) invulnerable: bool,
     /// It broke at 0 health.
     pub(super) broken: bool,
+    /// A player just placed it and its build is not done ([`super::placed_weapons`]).
+    pub(super) unbuilt: bool,
     /// The timer its break starts (a gate's `RepairDelay`, module doc).
     pub(super) repair_delay: Option<SiegeTimer>,
     /// The interact its break turns off and its mend on (a gate's door, module doc).
@@ -266,6 +282,7 @@ impl StructureBody {
             committed,
             invulnerable: true,
             broken: false,
+            unbuilt: false,
             repair_delay: None,
             door_interact: None,
             reach_m: None,
@@ -317,10 +334,12 @@ impl StructureBody {
             .clamp(0.0, WHOLE_PERCENT) as u8
     }
 
-    /// Its buildable state now ([`BUILT_STATE`] or [`BROKEN_STATE`]).
+    /// Its buildable state now ([`BUILT_STATE`], [`BROKEN_STATE`] or [`UNBUILT_STATE`]).
     pub(super) const fn state(&self) -> u8 {
         if self.broken {
             BROKEN_STATE
+        } else if self.unbuilt {
+            UNBUILT_STATE
         } else {
             BUILT_STATE
         }
@@ -355,6 +374,11 @@ impl StructureBody {
                     health_amount: Some(self.health),
                     vitals_data: self.vitals_data(),
                     invulnerability: Some(self.invulnerability()),
+                    max_health: if self.unbuilt {
+                        Some(UNBUILT_MAX_HEALTH)
+                    } else {
+                        slot.max_health
+                    },
                     ..slot
                 }),
                 ..state.clone()
@@ -388,6 +412,9 @@ impl StructureBody {
     /// Its committed resources at the version last sent.
     pub(super) fn committed_list(&self) -> Option<CommittedResources> {
         let committed = self.committed.as_ref()?;
+        if self.unbuilt {
+            return Some(KeyedList::full(UNBUILT_VERSION, Vec::new()));
+        }
         let entries = if committed.shown == 0 {
             Vec::new()
         } else {
@@ -414,17 +441,33 @@ impl StructureBody {
         self.committed_list()
     }
 
+    /// What its build changes of the states it had: the buildable state and the vitals.
+    pub(super) fn built_changes(&self) -> Vec<BundleMember> {
+        let max_health = self
+            .vitals
+            .as_ref()
+            .and_then(|(_, state)| state.slot_0?.max_health);
+        self.buildable_change(BuildableControllerState {
+            current_state: Some(self.state()),
+            check_foundation_events: Some(false),
+            committed_resources: self.committed_list(),
+            ..BuildableControllerState::default()
+        })
+        .into_iter()
+        .chain(self.vitals_change(VitalsSlot0 {
+            max_health,
+            ..VitalsSlot0::default()
+        }))
+        .collect()
+    }
+
     /// Its full buildable member now.
     pub(super) fn buildable_member(&self) -> Option<BundleMember> {
         let (component, state) = self.buildable.as_ref()?;
         Some(BundleMember {
             component: *component,
             state: MemberState::BuildableController(BuildableControllerState {
-                current_state: Some(if self.broken {
-                    BROKEN_STATE
-                } else {
-                    BUILT_STATE
-                }),
+                current_state: Some(self.state()),
                 committed_resources: self.committed_list(),
                 ruin_damage_type: if self.broken {
                     Some(BROKEN_RUIN_TYPE)
@@ -697,7 +740,21 @@ pub(super) fn spawn_members(
             state: MemberState::Ownership(ownership),
         });
     }
+    if body.unbuilt {
+        members.retain(|member| !BUILT_CLASSES.contains(&member.state.type_index()));
+    }
     members
+}
+
+/// The states that the build of `body` brings, with those `own` gives.
+pub(super) fn built_members(
+    body: &StructureBody,
+    own: impl Fn(&BundleMember) -> Option<BundleMember>,
+) -> Vec<BundleMember> {
+    spawn_members(body, own, OwnershipState::default())
+        .into_iter()
+        .filter(|member| BUILT_CLASSES.contains(&member.state.type_index()))
+        .collect()
 }
 
 /// One siege structure of the fort that is not a turret (module doc).
@@ -749,42 +806,111 @@ pub(crate) struct PendingBuild {
 
 /// Where a structure of a fort is in the fight's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Placed {
+pub(super) enum Placed {
     Turret(usize),
     Other(usize),
 }
 
-/// `structure` of `kind` as a build makes it in the place of `old` with `gde_ref`: the kind's
-/// template members with the old structure's place member, its place, facing and side.
-fn built_structure(
-    kind: &StructureKind,
-    template: &FortStructure,
-    old: &FortStructure,
-    gde_ref: [u8; nw_messages::RAW_ID_LEN],
-) -> FortStructure {
-    let place_member = old.members.iter().find(|bytes| {
+/// Where a new structure stands and whose it is.
+pub(super) struct Spot {
+    place: [f32; 3],
+    yaw: f32,
+    side: u8,
+    /// Its place state's bytes.
+    member: Option<Vec<u8>>,
+}
+
+impl Spot {
+    /// The spot of the structure `old`.
+    fn of(old: &FortStructure) -> Self {
+        Self {
+            place: old.place,
+            yaw: old.yaw,
+            side: old.side,
+            member: place_member(old),
+        }
+    }
+
+    /// The spot at `place` with the quaternion `rotation` for a structure of `template`; `None`
+    /// for a template with no place state.
+    pub(super) fn of_place(
+        template: &FortStructure,
+        place: [f32; 3],
+        rotation: [f32; 4],
+        side: u8,
+    ) -> Option<Self> {
+        let (member, _) = BundleMember::read_from(&place_member(template)?).ok()?;
+        let [x, y, z] = place;
+        let [_, _, turn_z, turn_w] = rotation;
+        let member = BundleMember {
+            component: member.component,
+            state: MemberState::Position(PositionInTheWorldReplicatedState {
+                position: WorldPosition::from_metres(x, y, z),
+                rotation: Some(Rotation::of_quaternion(rotation)),
+                scale: None,
+            }),
+        };
+        Some(Self {
+            place,
+            yaw: 2.0 * turn_z.atan2(turn_w),
+            side,
+            member: Some(member.encode().ok()?),
+        })
+    }
+}
+
+/// The bytes of the place state of `structure`.
+fn place_member(structure: &FortStructure) -> Option<Vec<u8>> {
+    let is_place = |bytes: &&Vec<u8>| {
         BundleMember::read_from(bytes)
             .is_ok_and(|(member, _)| member.state.type_index() == POSITION_IN_THE_WORLD_TYPE_INDEX)
-    });
+    };
+    structure.members.iter().find(is_place).cloned()
+}
+
+/// The structure of `kind` that a build makes at `spot` with `gde_ref`: the kind's template
+/// members with the spot's place, facing and side, a turret turned as the spot.
+pub(super) fn built_structure(
+    kind: &StructureKind,
+    template: &FortStructure,
+    spot: Spot,
+    gde_ref: [u8; nw_messages::RAW_ID_LEN],
+) -> FortStructure {
     let members = template
         .members
         .iter()
         .map(|bytes| {
-            let is_place = BundleMember::read_from(bytes).is_ok_and(|(member, _)| {
-                member.state.type_index() == POSITION_IN_THE_WORLD_TYPE_INDEX
-            });
-            match place_member {
-                Some(place) if is_place => place.clone(),
-                _ => bytes.clone(),
-            }
+            let changed = match BundleMember::read_from(bytes)
+                .ok()
+                .map(|(member, _)| member)
+            {
+                Some(BundleMember {
+                    state: MemberState::Position(_),
+                    ..
+                }) => spot.member.clone(),
+                Some(BundleMember {
+                    component,
+                    state: MemberState::Turret(state),
+                }) => BundleMember {
+                    component,
+                    state: MemberState::Turret(TurretState {
+                        orientation: Some(PackedTurn::of_yaw(spot.yaw)),
+                        ..state
+                    }),
+                }
+                .encode()
+                .ok(),
+                _ => None,
+            };
+            changed.unwrap_or_else(|| bytes.clone())
         })
         .collect();
     FortStructure {
         asset: kind.asset,
         gde_ref,
-        place: old.place,
-        yaw: old.yaw,
-        side: old.side,
+        place: spot.place,
+        yaw: spot.yaw,
+        side: spot.side,
         members,
         ..template.clone()
     }
@@ -1272,12 +1398,9 @@ impl SimWorld {
         }
     }
 
-    fn replace_structure(&mut self, fight: &mut WarFight, build: &PendingBuild) {
-        let (Some(placed), Some(template)) = (fight.placed(&build.old), &build.kind.template)
-        else {
-            return;
-        };
-        let old = match placed {
+    /// The structure at `placed` leaves `fight` and the world, its user let go.
+    pub(super) fn take_down(&mut self, fight: &mut WarFight, placed: Placed) -> FortStructure {
+        let body = match placed {
             Placed::Turret(index) => {
                 let mut run = fight.turrets.remove(index);
                 if run.in_use() {
@@ -1287,13 +1410,27 @@ impl SimWorld {
             }
             Placed::Other(index) => fight.structures.remove(index).body,
         };
-        self.stations.remove_camp(old.number);
-        let old = old.structure;
+        self.stations.remove_camp(body.number);
+        body.structure
+    }
+
+    /// The `GdeRef` of the next structure a player makes in `fight`.
+    pub(super) fn next_built_ref(&self, fight: &mut WarFight) -> [u8; nw_messages::RAW_ID_LEN] {
         let (war_high, _) = fight.war().war.as_u64_pair();
         let namespace = BUILD_NAMESPACE ^ self.me.generation ^ war_high;
         let gde_ref = dynamic_ref(namespace, fight.built);
         fight.built = fight.built.saturating_add(1);
-        let structure = built_structure(&build.kind, template, &old, gde_ref);
+        gde_ref
+    }
+
+    fn replace_structure(&mut self, fight: &mut WarFight, build: &PendingBuild) {
+        let (Some(placed), Some(template)) = (fight.placed(&build.old), &build.kind.template)
+        else {
+            return;
+        };
+        let old = self.take_down(fight, placed);
+        let gde_ref = self.next_built_ref(fight);
+        let structure = built_structure(&build.kind, template, Spot::of(&old), gde_ref);
         let content = std::sync::Arc::clone(&self.content);
         match (
             structure.turret_component,
@@ -1307,7 +1444,7 @@ impl SimWorld {
 
 impl WarFight {
     /// Where the structure of `gde_ref` is in the fight's lists.
-    fn placed(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> Option<Placed> {
+    pub(super) fn placed(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> Option<Placed> {
         self.turrets
             .iter()
             .position(|run| &run.body.structure.gde_ref == gde_ref)

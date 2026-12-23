@@ -48,6 +48,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use nw_formats::objectstream::lowercase_crc32;
+
 use crate::Tables;
 use crate::layout::{ContentLayout, WAR_FORTS};
 
@@ -751,12 +753,85 @@ impl WarFort {
             .map(|major| major.kind)
     }
 
+    /// Whether `at` is in one of the boxes of the fort's gates where no attacker places a weapon
+    /// ([`CLOSED_BOXES`]).
+    pub fn closed_to_attackers(&self, at: [f32; 3]) -> bool {
+        let point = |number: u32| {
+            self.points
+                .iter()
+                .find(|point| point.number == number)
+                .map(|point| point.place)
+        };
+        let (Some(claim), Some(first), Some(third)) = (
+            point(CLAIM_POINT_NUMBER),
+            point(FIRST_POINT_NUMBER),
+            point(THIRD_POINT_NUMBER),
+        ) else {
+            return false;
+        };
+        let yaw = (first[1] - third[1]).atan2(first[0] - third[0]) - POINTS_YAW;
+        let offset = [at[0] - claim[0], at[1] - claim[1]];
+        let [x, y] = turned(offset, -yaw);
+        let z = at[2] - claim[2] + CLAIM_POINT_RISE_M;
+        CLOSED_BOXES.iter().any(|closed| closed.contains([x, y, z]))
+    }
+
     /// Whether `[x, y]` is inside the frame.
     pub fn frames(&self, x: f32, y: f32) -> bool {
         let [left, bottom, width, height] = self.frame;
         (left..left + width).contains(&x) && (bottom..bottom + height).contains(&y)
     }
 }
+
+/// A box of the fort slices, in the fort's frame.
+struct ClosedBox {
+    centre: [f32; 3],
+    size: [f32; 3],
+    yaw: f32,
+}
+
+impl ClosedBox {
+    fn contains(&self, [x, y, z]: [f32; 3]) -> bool {
+        let [cx, cy, cz] = self.centre;
+        let [x, y] = turned([x - cx, y - cy], -self.yaw);
+        let half = self.size.map(|side| side / 2.0);
+        x.abs() <= half[0] && y.abs() <= half[1] && (z - cz).abs() <= half[2]
+    }
+}
+
+/// `[x, y]` turned by `yaw`, radians.
+fn turned([x, y]: [f32; 2], yaw: f32) -> [f32; 2] {
+    let (sin, cos) = yaw.sin_cos();
+    [x * cos - y * sin, x * sin + y * cos]
+}
+
+/// The boxes with the tag `WarAttackersRestriction` (`BuildRestrictionVolumes`; the same three in
+/// all 12 `structures/siege/siege_fort_*` slices): before the middle, right and left gate.
+const CLOSED_BOXES: [ClosedBox; 3] = [
+    ClosedBox {
+        centre: [0.0, -7.0, 0.0],
+        size: [30.0, 30.0, 20.0],
+        yaw: 0.0,
+    },
+    ClosedBox {
+        centre: [34.645, -6.391, 3.0],
+        size: [20.0, 15.0, 20.0],
+        yaw: -std::f32::consts::FRAC_PI_4 * 3.0,
+    },
+    ClosedBox {
+        centre: [-36.021, -6.435, 3.0],
+        size: [15.0, 20.0, 20.0],
+        yaw: -std::f32::consts::FRAC_PI_4 * 3.0,
+    },
+];
+/// The outer points on the two sides of the fort.
+const FIRST_POINT_NUMBER: u32 = 1;
+const THIRD_POINT_NUMBER: u32 = 3;
+/// The yaw from the third to the first point in the fort slices' frame (`atan2(-1.7, 183.7)`).
+/// The large gate comes out within 0.05 m of its slice place in the six forts with both points.
+const POINTS_YAW: f32 = -0.009_254;
+/// How far the claim point is over the fort's root, metres.
+const CLAIM_POINT_RISE_M: f32 = 0.4;
 
 /// What a siege structure slice is (from its slice name: `turret_t<n>_ballista`,
 /// `turret_t<n>_repeater`, `turret_t<n>_explosivelauncher`, `dropper_t<n>_firebarrel`,
@@ -865,8 +940,8 @@ impl StructureRole {
     }
 
     /// The `BlueprintID` of the role's structure of `tier` (`BlueprintItemDefinitions`); `None`
-    /// for a platform (its blueprints name the weapon, not the role) and a gate (no blueprint
-    /// names one).
+    /// for a platform (its blueprints name the weapon, not the role), a gate and a rest tent (no
+    /// blueprint names one).
     pub fn blueprint(self, tier: u8) -> Option<String> {
         let name = match self {
             Self::Ballista => "TurretBallista",
@@ -973,6 +1048,46 @@ pub struct GeneratorRecipe {
     pub capacity: u32,
 }
 
+/// An item that a player places as a siege weapon in a war (`MasterItemDefinitions`, class
+/// [`WAR_ONLY_CLASS`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponItem {
+    /// `ItemID`, also its blueprint's id.
+    pub item_id: String,
+    /// The pak path of the slice it makes (`PrefabPath`).
+    pub slice: String,
+    /// Only the attackers place it.
+    pub attackers_only: bool,
+    /// It may not stand in the fort's closed boxes ([`WarFort::closed_to_attackers`]).
+    pub restricted: bool,
+}
+
+impl WeaponItem {
+    /// The weapon of item `item_id` of `class` that makes `prefab`; `None` for another item.
+    pub fn of_item(item_id: &str, class: &str, prefab: &str) -> Option<Self> {
+        let has = |name: &str| {
+            class
+                .split(ITEM_CLASS_SEPARATOR)
+                .any(|part| part.eq_ignore_ascii_case(name))
+        };
+        (has(WAR_ONLY_CLASS) && !prefab.is_empty()).then(|| Self {
+            item_id: item_id.to_owned(),
+            slice: format!("{SLICES_FOLDER}{prefab}{SLICE_SUFFIX}").to_ascii_lowercase(),
+            attackers_only: has(ATTACKERS_ONLY_CLASS),
+            restricted: has(RESTRICTED_CLASS),
+        })
+    }
+}
+
+/// The item classes of a siege weapon's place rules (the client's `FUN_1447b1c80`).
+const WAR_ONLY_CLASS: &str = "SiegeWarOnly";
+const ATTACKERS_ONLY_CLASS: &str = "SiegeWarAttackersOnly";
+const RESTRICTED_CLASS: &str = "SiegeWarAttackersPlacementRestricted";
+const ITEM_CLASS_SEPARATOR: char = '+';
+/// What a `PrefabPath` leaves out of its slice's pak path.
+const SLICES_FOLDER: &str = "slices/";
+const SLICE_SUFFIX: &str = ".dynamicslice";
+
 /// The build costs of the siege structures and the supply generator recipes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SiegeBlueprints {
@@ -980,6 +1095,8 @@ pub struct SiegeBlueprints {
     costs: std::collections::HashMap<String, u32>,
     /// The generator recipes by tier.
     generators: std::collections::HashMap<u8, GeneratorRecipe>,
+    /// The placed weapons by the lowercase CRC-32 of their item id (the skin of a 2236).
+    weapons: std::collections::HashMap<u32, WeaponItem>,
 }
 
 impl SiegeBlueprints {
@@ -1022,7 +1139,18 @@ impl SiegeBlueprints {
                 };
                 Some((tier, recipe))
             });
-        Self::build(costs, generators)
+        let weapons = tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                WeaponItem::of_item(
+                    &row.item_id,
+                    row.item_class.as_deref()?,
+                    row.prefab_path.as_deref()?,
+                )
+            });
+        Self::build(costs, generators).with_weapons(weapons)
     }
 
     /// The blueprints of `costs` (`BlueprintID`, `SiegeSupply` cost) and the generator recipes
@@ -1037,7 +1165,22 @@ impl SiegeBlueprints {
                 .map(|(id, cost)| (id.to_ascii_lowercase(), cost))
                 .collect(),
             generators: generators.into_iter().collect(),
+            weapons: std::collections::HashMap::new(),
         }
+    }
+
+    /// These blueprints with the placed weapons `weapons`.
+    pub fn with_weapons(mut self, weapons: impl IntoIterator<Item = WeaponItem>) -> Self {
+        self.weapons = weapons
+            .into_iter()
+            .map(|weapon| (lowercase_crc32(&weapon.item_id), weapon))
+            .collect();
+        self
+    }
+
+    /// The placed weapon whose item id has the lowercase CRC-32 `crc`.
+    pub fn weapon(&self, crc: u32) -> Option<&WeaponItem> {
+        self.weapons.get(&crc)
     }
 
     /// The `SiegeSupply` a structure of `kind` costs; `None` when no blueprint names it.
@@ -1191,6 +1334,17 @@ impl WarForts {
             .find(|dropper| dropper.structure.gde_ref == structure.gde_ref)
             .map(|dropper| &dropper.kind)
             .or_else(|| self.structure_kind(&structure.asset))
+    }
+
+    /// The structure kind and the turret kind of the placed weapon `weapon`; `None` when the table
+    /// cannot make it ([`Self::buildable`]).
+    pub fn weapon_kind(&self, weapon: &WeaponItem) -> Option<(&StructureKind, &TurretKind)> {
+        let kind = self
+            .structure_kinds
+            .iter()
+            .find(|kind| kind.slice.eq_ignore_ascii_case(&weapon.slice))
+            .filter(|kind| self.buildable(kind))?;
+        Some((kind, self.kind(&kind.asset)?))
     }
 
     /// The structure kind of slice asset `asset`.
@@ -1517,6 +1671,60 @@ pub(crate) mod tests {
            "place": [5972.198, 5363.1045, 56.932175], "kind": 4, "position": "020d010345baa19645a798d6132103b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 3}
         ]}]}"#;
+
+    /// The shop cannon's item row (`MasterItemDefinitions`) and the skin of its retail 2236
+    /// (`RS_offensive_war` 852.839 s).
+    #[test]
+    fn a_placed_weapon_is_found_by_the_skin_of_its_call() {
+        const SKIN: u32 = 0x63b9_f98a;
+        let class = "Blueprint+SiegeWarOnly+SiegeWarAttackersPlacementRestricted+\
+            SiegeWarAttackersOnly";
+        let prefab = "Structures/Siege/Platform/Platform_T3_Cannon_AutoBuild";
+        let item = WeaponItem::of_item("PlatformCannonT3AutoBuild", class, prefab);
+        let blueprints = SiegeBlueprints::build([], []).with_weapons(item);
+        let weapon = blueprints.weapon(SKIN).expect("the cannon");
+        assert!(weapon.attackers_only && weapon.restricted);
+        assert_eq!(
+            weapon.slice,
+            "slices/structures/siege/platform/platform_t3_cannon_autobuild.dynamicslice"
+        );
+        assert_eq!(
+            WeaponItem::of_item("AmmoKit", "Resource+SiegeWarOnly", ""),
+            None
+        );
+        assert_eq!(WeaponItem::of_item("Camp", "Blueprint", prefab), None);
+    }
+
+    /// The box before the middle gate of the fort slices, 30 m wide: a fort turned by a quarter
+    /// has it turned too.
+    #[test]
+    fn the_closed_boxes_turn_with_the_fort() {
+        let place_of = |number: u32, place: [f32; 3]| FortPoint {
+            number,
+            place,
+            ..WarForts::parse(TABLE).expect("table").forts[0].points[0].clone()
+        };
+        let mut fort = WarForts::parse(TABLE).expect("table").forts[0].clone();
+        const CLAIM: [f32; 3] = [100.0, 100.0, 50.0];
+        // The outer points of the slice's frame, not turned.
+        fort.points = vec![
+            place_of(FIRST_POINT_NUMBER, [191.0, 37.5, 50.0]),
+            place_of(THIRD_POINT_NUMBER, [7.3, 39.2, 50.0]),
+            place_of(CLAIM_POINT_NUMBER, CLAIM),
+        ];
+        let before_gate =
+            |x: f32, y: f32| fort.closed_to_attackers([CLAIM[0] + x, CLAIM[1] + y, 50.0]);
+        assert!(before_gate(0.0, -21.0) && before_gate(14.0, 7.0));
+        assert!(!before_gate(0.0, -23.0) && !before_gate(0.0, 9.0));
+        // A quarter turn: x becomes y, y becomes -x.
+        let mut turned_fort = fort.clone();
+        turned_fort.points[0].place = [162.5, 191.0, 50.0];
+        turned_fort.points[1].place = [160.8, 7.3, 50.0];
+        assert!(turned_fort.closed_to_attackers([CLAIM[0] + 21.0, CLAIM[1], 50.0]));
+        assert!(!turned_fort.closed_to_attackers([CLAIM[0], CLAIM[1] - 21.0, 50.0]));
+        fort.points.truncate(2);
+        assert!(!fort.closed_to_attackers(CLAIM), "no claim point");
+    }
 
     /// The retail key rule with made-up ids (`arvaysa_ES_attacker_war_45vs45` 1783537199924: the
     /// 4103 key and the 4062 entity of each point are its `GdeRef`'s first eight bytes reversed).

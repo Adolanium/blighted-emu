@@ -165,6 +165,7 @@ mod outpost_rush_structures;
 mod outpost_rush_summons;
 mod own_floor;
 mod passives;
+mod placed_weapons;
 #[cfg(all(test, feature = "local-data"))]
 mod player_drive;
 mod points;

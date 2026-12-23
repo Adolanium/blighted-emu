@@ -96,7 +96,8 @@ use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
 use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
-    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
+    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, NO_DEPLOYABLES,
+    placed_deployables,
 };
 use super::dungeon_respawns::{DungeonPoint, ReachedPoint, dungeon_home_state};
 use super::gear::ItemReason;
@@ -192,6 +193,20 @@ const PLACEMENT_PLACED: u8 = 0;
 const PLACEMENT_REFUSED: u8 = 1;
 /// The second number of 441 (0 in all 5 retail answers).
 const PLACEMENT_VALUE: u32 = 0;
+
+/// The 441 to player `number`: its structure was `placed` or refused.
+fn placement_answer(number: u64, placed: bool) -> ServerMessage {
+    ServerMessage::Travel(TravelServerMsg::PlacementResults {
+        header: header(BUILDER_COMPONENT, number),
+        result: if placed {
+            PLACEMENT_PLACED
+        } else {
+            PLACEMENT_REFUSED
+        },
+        value: PLACEMENT_VALUE,
+    })
+}
+
 /// The status of a refused interaction (the crafting station's refusal).
 pub(super) const INTERACTION_REFUSED: u8 = 2;
 /// How far above its breadcrumb's floor an unstuck puts the player, which then falls onto it.
@@ -450,7 +465,7 @@ impl TravelState {
     pub(super) fn camp_lost(&mut self, unix_ms: u64) {
         self.camp_lost_ms = Some(unix_ms);
         self.due.camping = true;
-        self.builder_changed(placed_deployables(false));
+        self.builder_changed(placed_deployables(NO_DEPLOYABLES));
     }
 
     /// The builder state changes by `change`: its set slots go out with the next travel states.
@@ -743,7 +758,13 @@ impl SimWorld {
                 self.remove_all_furniture(entity, number, now_ms);
             }
             TravelClientMsg::PlaceStructure { placement, .. } => {
-                self.place_camp(entity, number, &placement, now_ms);
+                match self.place_siege_weapon(entity, &placement, now_ms) {
+                    Some(placed) => {
+                        let answer = placement_answer(number, placed);
+                        self.send_travel(entity, &[answer]);
+                    }
+                    None => self.place_camp(entity, number, &placement, now_ms),
+                }
             }
             TravelClientMsg::InteractHousingItem { index, .. } => {
                 self.use_housing_item(entity, Some(index));
@@ -1630,7 +1651,9 @@ impl SimWorld {
                     player.travel.due.camping = true;
                     player.travel.due.homes = true;
                     if had_camp {
-                        player.travel.builder_changed(placed_deployables(false));
+                        player
+                            .travel
+                            .builder_changed(placed_deployables(NO_DEPLOYABLES));
                     }
                 }
                 let demolish = ServerMessage::Travel(TravelServerMsg::DemolishCamp {
@@ -2336,15 +2359,7 @@ impl SimWorld {
                 self.start_camp_build(entity, &costs, now_ms);
             }
         }
-        answers.push(ServerMessage::Travel(TravelServerMsg::PlacementResults {
-            header: header(BUILDER_COMPONENT, number),
-            result: if placed.is_ok() {
-                PLACEMENT_PLACED
-            } else {
-                PLACEMENT_REFUSED
-            },
-            value: PLACEMENT_VALUE,
-        }));
+        answers.push(placement_answer(number, placed.is_ok()));
         self.send_travel(entity, &answers);
     }
 

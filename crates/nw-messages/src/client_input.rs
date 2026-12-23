@@ -258,6 +258,9 @@ pub enum Bit8 {
     Body(Vec<u8>),
 }
 
+/// The interaction kind that takes down a structure its player placed (`InteractionUIActions` value
+/// 2, `PickupBuildable`; Observed: `RS_offensive_war` 881.487 s, a placed platform cannon).
+pub const PICKUP_BUILDABLE_KIND: u8 = 2;
 /// The interaction kind of a repair of a siege structure with its resources
 /// (`InteractionUIActions` value 3, `RepairBuildable`).
 pub const REPAIR_BUILDABLE_KIND: u8 = 3;
