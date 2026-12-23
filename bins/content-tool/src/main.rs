@@ -42,6 +42,7 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
+use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
@@ -84,7 +85,7 @@ use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
 use nw_content::ContentBundle;
 use nw_content::breach_tiers::BreachTiers;
-use nw_content::client_build::load_client_build;
+use nw_content::client_build::load_client_pin;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
@@ -630,18 +631,13 @@ fn print_design(report: &DesignReport, layout: &ContentLayout) {
     }
 }
 
-/// The install folder, for the commands that read it.
-fn game_dir(game_dir: Option<&Path>) -> Result<&Path, ToolError> {
-    game_dir.ok_or(ToolError::MissingGameDir)
-}
-
 /// What the content steps read besides the content folder.
 #[derive(Clone, Copy)]
 struct StepContext<'a> {
     /// The content folder.
     layout: &'a ContentLayout,
-    /// The install folder, when given.
-    game_dir: Option<&'a Path>,
+    /// The game install.
+    install: &'a GameInstall,
     /// The design files.
     design_dir: &'a Path,
     /// The Server.pak file.
@@ -693,12 +689,15 @@ fn run_step(
 ) -> Result<Vec<FileRef>, ToolError> {
     let layout = context.layout;
     let paks = || {
-        PakIndex::open(game_dir(context.game_dir)?)
+        PakIndex::open(context.install.dir()?)
             .map_err(CollisionError::from)
             .map_err(ToolError::from)
     };
     let source = || {
-        game_dir(context.game_dir).and_then(|dir| GameSource::open(dir).map_err(ToolError::from))
+        context
+            .install
+            .dir()
+            .and_then(|dir| GameSource::open(dir).map_err(ToolError::from))
     };
     let at_levels = |file: LevelFile| -> Vec<FileRef> {
         levels
@@ -805,7 +804,7 @@ fn run_step(
         }
         Step::SlayerRecipes => {
             let out = layout.file(SLAYER_RECIPES);
-            let (rows, report) = build_recipes(game_dir(context.game_dir)?, &source()?)?;
+            let (rows, report) = build_recipes(context.install.dir()?, &source()?)?;
             let text = recipes_text(&rows).map_err(PlayerSlayerError::from)?;
             write_atomic(&out, &text).map_err(|source| PlayerSlayerError::Io {
                 path: out.clone(),
@@ -831,7 +830,7 @@ fn run_step(
         }
         Step::PlayerScript => {
             let out = layout.file(PLAYER_SCRIPT);
-            let (mut table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let (mut table, report) = build_player_script(context.install.dir()?)?;
             table.host_calls = run_installed_script(&table, layout)?
                 .answered()
                 .map_err(PlayerScriptError::from)?;
@@ -1032,7 +1031,7 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let prefabs = MobPrefabs::load(layout)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
-            let dir = game_dir(context.game_dir)?;
+            let dir = context.install.dir()?;
             let (rows, report) = build_rows(&GameSource::open(dir)?, dir, &prefabs, &tables)?;
             write_rows(&out, &rows)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
@@ -1074,7 +1073,7 @@ fn run_step(
         }
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
-            let dir = game_dir(context.game_dir)?;
+            let dir = context.install.dir()?;
             let (data, report) =
                 build_ai_data(&GameSource::open(dir)?, dir, context.server_pak, &creatures)?;
             let path = data.save(layout)?;
@@ -1114,7 +1113,9 @@ fn run_design_step(
 }
 
 fn run(cli: Cli) -> Result<(), ToolError> {
-    let client_build = load_client_build(&cli.client_build_config)?;
+    let pin = load_client_pin(&cli.client_build_config)?;
+    let client_build = pin.steam_build_id.clone();
+    let install = GameInstall::new(cli.game_dir, pin);
     // A command that reads no content file does not read the manifest either, so a bad one
     // stops only the commands that need it. `check-tables` reads the manifest itself and reports
     // a bad one.
@@ -1129,7 +1130,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
     };
     let context = StepContext {
         layout: &layout,
-        game_dir: cli.game_dir.as_deref(),
+        install: &install,
         design_dir: &cli.design_dir,
         server_pak: &cli.server_pak,
         remote_gameplay: &cli.remote_gameplay,
@@ -1139,7 +1140,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
     let with_build_levels = |step: Step| at_levels(step, &build_levels(spec_of(step)));
     match cli.command {
         Command::Codegen { out_dir } => {
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             let summary = run_codegen(&source, &client_build, &out_dir)?;
             println!(
                 "codegen: {} datasheets, {} table types, {} files written, {} stale files removed",
@@ -1211,10 +1212,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::QuestGuide => with_build_levels(Step::QuestGuide)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
-                Some(names) => TypeNames::load(
-                    &game_dir(cli.game_dir.as_deref())?.join(TYPE_INDEX_FILE),
-                    &names,
-                )?,
+                Some(names) => TypeNames::load(&install.dir()?.join(TYPE_INDEX_FILE), &names)?,
                 None => TypeNames::default(),
             };
             let report = run_capture_check(&ledgers)?;
@@ -1230,7 +1228,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             y_index,
             formats_only,
         } => {
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             print_map_tiles(&run_map_tiles(
                 &source,
                 &level,
@@ -1243,7 +1241,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             let bundle = ContentBundle::load(&layout)?;
             let catalog = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
             drop(bundle);
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             print_item_icons(&run_item_icons(
                 &source,
                 &catalog,
@@ -1262,7 +1260,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             );
         }
         Command::MobPrefabs { roots, jobs } => {
-            let dir = game_dir(cli.game_dir.as_deref())?;
+            let dir = install.dir()?;
             let global_args = [
                 OsString::from("--game-dir"),
                 dir.as_os_str().to_owned(),
@@ -1292,8 +1290,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         }
         Command::CatacombCheck { game_mode, runs } => {
             let tables = ContentBundle::load(&layout)?.tables;
-            let index =
-                PakIndex::open(game_dir(cli.game_dir.as_deref())?).map_err(CollisionError::from)?;
+            let index = PakIndex::open(install.dir()?).map_err(CollisionError::from)?;
             let report = catacomb_check(&tables, &game_mode, runs, |wanted| {
                 index
                     .paths(|path| wanted.contains(path))
@@ -1346,7 +1343,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
     let options = |rebuild, derived_only| BuildOptions {
         rebuild,
         derived_only,
-        has_game_dir: context.game_dir.is_some(),
+        has_game_dir: context.install.is_given(),
         design_dir: context.design_dir.to_path_buf(),
         server_pak: context.server_pak.to_path_buf(),
     };

@@ -9,16 +9,29 @@ use serde::Deserialize;
 /// Environment variable prefix for overrides of the client build file.
 pub const CLIENT_BUILD_ENV_PREFIX: &str = "NW_CLIENT_";
 
-#[derive(Debug, Deserialize)]
+/// The pinned client build.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClientBuildConfig {
-    steam_build_id: String,
+pub struct ClientBuild {
+    /// The Steam build id.
+    pub steam_build_id: String,
+    /// The SHA-256 of the build's official `Bin64/NewWorld.exe`; only the content tool, which
+    /// reads the install, needs it.
+    pub new_world_exe_sha256: Option<String>,
+}
+
+/// Reads the pinned client build.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] when the file is missing or invalid.
+pub fn load_client_pin(path: &Path) -> Result<ClientBuild, ConfigError> {
+    load_config(path, CLIENT_BUILD_ENV_PREFIX)
 }
 
 /// Reads the pinned Steam build id.
 pub fn load_client_build(path: &Path) -> Result<String, ConfigError> {
-    load_config::<ClientBuildConfig>(path, CLIENT_BUILD_ENV_PREFIX)
-        .map(|config| config.steam_build_id)
+    load_client_pin(path).map(|build| build.steam_build_id)
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ pub mod effect_areas;
 pub mod error;
 pub mod extra_members;
 pub mod ftue_entities;
+pub mod install_build;
 pub mod interaction_animations;
 pub mod item_icons;
 pub mod leaderboards;

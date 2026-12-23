@@ -219,6 +219,9 @@ pub enum ToolError {
     /// The command reads the game install, and none was given.
     #[error("this command reads the game install: set NW_GAME_DIR or pass --game-dir")]
     MissingGameDir,
+    /// The install is not the pinned build.
+    #[error(transparent)]
+    InstallBuild(#[from] crate::install_build::InstallBuildError),
     /// A step of `content build` reads the game install, its files are missing, and no install
     /// was given.
     #[error(
