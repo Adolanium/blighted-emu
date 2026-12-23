@@ -158,8 +158,8 @@ pub(super) struct Application {
     pub(super) time_share: f64,
     /// The cast that applied it.
     pub(super) cast: Option<CastOf>,
-    /// The holder's script put it on, so its time runs on the clock of its input records.
-    pub(super) by_record: bool,
+    /// The input record in which the holder's script put it on: its end is a record too.
+    pub(super) record: Option<OwnRecord>,
 }
 
 impl Application {
@@ -173,10 +173,33 @@ impl Application {
             hit_amount: 0.0,
             time_share: 0.0,
             cast: None,
-            by_record: false,
+            record: None,
         }
     }
 }
+
+/// An input record in which a player's script puts an effect on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnRecord {
+    /// Its number.
+    pub(super) counter: u16,
+    /// How many records the client makes in a second.
+    pub(super) per_second: u64,
+}
+
+impl OwnRecord {
+    /// The first record without an effect of `duration_ms`: the client counts its whole records,
+    /// rounded (`FUN_142a29f30`, half up). `None` for a time past the span a number can tell.
+    fn end_of(self, duration_ms: u64) -> Option<u16> {
+        let records = (duration_ms * self.per_second + MS_PER_SECOND / 2) / MS_PER_SECOND;
+        let records = u16::try_from(records).ok()?;
+        (records < RECORDS_AHEAD).then(|| self.counter.wrapping_add(records))
+    }
+}
+
+/// Half the span of the record numbers: a number is past another below this distance
+/// (`FUN_142a28a50`).
+const RECORDS_AHEAD: u16 = 0x7fff;
 
 /// One effect a holder has.
 #[derive(Debug, Clone, PartialEq)]
@@ -198,8 +221,8 @@ struct Held {
     hit_amount: f64,
     /// The cast that applied it last.
     cast: Option<CastOf>,
-    /// [`Application::by_record`] of its last application.
-    by_record: bool,
+    /// The input record from which it is over ([`Application::record`]).
+    ends_record: Option<u16>,
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
@@ -523,6 +546,10 @@ impl StatusEffects {
             .or(rule.duration_ms)
             .map(|ms| self.scaled_duration(rules, rule, (ms, application.time_share)));
         let ends_ms = duration_ms.map(|ms| now_ms.saturating_add(ms));
+        let ends_record = |ends_ms: Option<u64>| {
+            let left_ms = ends_ms?.saturating_sub(now_ms);
+            application.record?.end_of(left_ms)
+        };
         let stacks_before = self.index(crc).map_or(0, |index| self.held[index].stacks);
         match self.index(crc) {
             Some(index) => {
@@ -542,7 +569,9 @@ impl StatusEffects {
                 held.potency = application.potency;
                 held.hit_amount = application.hit_amount;
                 held.cast = application.cast;
-                held.by_record = application.by_record;
+                if rule.stack_duration || rule.refresh_duration {
+                    held.ends_record = ends_record(held.ends_ms);
+                }
             }
             None => self.held.push(Held {
                 crc,
@@ -559,7 +588,7 @@ impl StatusEffects {
                     .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
                 hit_amount: application.hit_amount,
                 cast: application.cast,
-                by_record: application.by_record,
+                ends_record: ends_record(ends_ms),
                 hits_taken: 0,
                 kept: None,
             }),
@@ -692,7 +721,7 @@ impl StatusEffects {
                 .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
             hit_amount: 0.0,
             cast: None,
-            by_record: false,
+            ends_record: None,
             hits_taken: 0,
             kept: Some(Kept {
                 consumable_id: kept.consumable_id.clone(),
@@ -793,19 +822,19 @@ impl StatusEffects {
         }
     }
 
-    /// Adds effect `crc` of a potency that the holder's script (its number) puts on, at the
-    /// server time `now_ms` of its input record ([`Self::add`]); `false` for an id the data does
+    /// Adds effect `crc` of a potency that the holder's script (its number) puts on in its input
+    /// record `record` of server time `now_ms` ([`Self::add`]); `false` for an id the data does
     /// not have.
     pub(super) fn add_own(
         &mut self,
         rules: &StatusEffectRules,
         crc: u32,
         (potency, holder): (f64, u64),
-        now_ms: u64,
+        (record, now_ms): (OwnRecord, u64),
     ) -> bool {
         let application = Application {
             potency,
-            by_record: true,
+            record: Some(record),
             ..Application::plain(holder)
         };
         rules.get(crc).is_some() && self.add(rules, crc, application, now_ms)
@@ -1155,7 +1184,7 @@ impl StatusEffects {
         // The records end what the script put on; without records it ends at the most their
         // clock may lag.
         follow_ups.extend(self.take_ended(rules, |held| {
-            let late_ms = if held.by_record {
+            let late_ms = if held.ends_record.is_some() {
                 MAX_INPUT_CLOCK_LAG_MS
             } else {
                 0
@@ -1167,14 +1196,15 @@ impl StatusEffects {
         changes
     }
 
-    /// Ends the effects the holder's script put on that are over at an input record of server
-    /// time `record_ms`: the client is free at the first record at or past the end (live client
-    /// trace 2026-12-23: a `Sprint_Delay_Timer` of record 1178 held through record 1203).
-    pub(super) fn end_by_record(&mut self, rules: &StatusEffectRules, record_ms: u64) {
+    /// Ends the effects the holder's script put on that are over at its input record `counter` of
+    /// server time `now_ms`. The client ends them by the number of the record too
+    /// (`FUN_142a28a50`), so the pace of the records changes nothing.
+    pub(super) fn end_by_record(&mut self, rules: &StatusEffectRules, counter: u16, now_ms: u64) {
         let follow_ups = self.take_ended(rules, |held| {
-            held.by_record && held.ends_ms.is_some_and(|ends| ends <= record_ms)
+            held.ends_record
+                .is_some_and(|end| counter.wrapping_sub(end) < RECORDS_AHEAD)
         });
-        self.add_follow_ups(rules, follow_ups, record_ms);
+        self.add_follow_ups(rules, follow_ups, now_ms);
     }
 
     /// Takes off the effects that are `over`; what their ends add (`OnEndStatusEffect`) comes
@@ -2885,29 +2915,47 @@ mod tests {
         assert!(!held.holds(sprint), "gone at its end");
     }
 
-    /// The live client trace 2026-12-23: the script put `Sprint_Delay_Timer` on in record 1178 and
-    /// 7384, the client walked slowly through 1203 and 7409, and was free in the 26th record. The
-    /// world's clock runs ahead of the records.
+    /// The client traces of 2026-12-23: the script put `Sprint_Delay_Timer` (0.85 s) on in records
+    /// 1178 and 7384 of the first, 12367 and 15824 of the second, and the client was free in the
+    /// 26th record after each. The world's clock runs ahead of the records, and theirs is not
+    /// even. At 20 records a second the client counts 17 (`FUN_142a29f30`).
     #[test]
     fn the_script_s_sprint_delay_ends_by_its_records() {
-        const RECORDS_PER_S: u64 = 30;
         const DELAY_MS: u64 = 850;
-        const LAST_HELD: u64 = 25;
         const RECORD_LAG_MS: u64 = 60;
+        const WRAPS: u16 = u16::MAX - 5;
         let rules = rules();
         let sprint = crc(&rules, SPRINT);
-        let record_ms = |records: u64| START_MS + records * MS_PER_SECOND / RECORDS_PER_S;
-        let mut held = StatusEffects::default();
-        assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), START_MS));
-        for records in 1..=LAST_HELD {
-            held.end_by_record(&rules, record_ms(records));
-            held.tick(&rules, record_ms(records) + RECORD_LAG_MS, MAX_HEALTH);
-            assert!(held.holds(sprint), "record {records}");
+        let put_on = |counter, per_second| {
+            let mut held = StatusEffects::default();
+            let record = OwnRecord {
+                counter,
+                per_second,
+            };
+            assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), (record, START_MS)));
+            held
+        };
+        for (counter, per_second, records) in [
+            (1178, 30, 26),
+            (7384, 30, 26),
+            (12367, 30, 26),
+            (15824, 30, 26),
+            (WRAPS, 30, 26),
+            (1178, 20, 17),
+        ] {
+            let mut held = put_on(counter, per_second);
+            for after in 1..records {
+                // the clock of the records passes the whole time one record early
+                let record_ms = START_MS + DELAY_MS * u64::from(after) / u64::from(records - 1);
+                held.end_by_record(&rules, counter.wrapping_add(after), record_ms);
+                held.tick(&rules, record_ms + RECORD_LAG_MS, MAX_HEALTH);
+                assert!(held.holds(sprint), "record {counter} + {after}");
+            }
+            held.end_by_record(&rules, counter.wrapping_add(records), START_MS + DELAY_MS);
+            assert!(!held.holds(sprint), "free in record {counter} + {records}");
         }
-        held.end_by_record(&rules, record_ms(LAST_HELD + 1));
-        assert!(!held.holds(sprint), "free in the 26th");
 
-        assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), START_MS));
+        let mut held = put_on(1178, 30);
         let latest_ms = START_MS + DELAY_MS + MAX_INPUT_CLOCK_LAG_MS;
         held.tick(&rules, latest_ms, MAX_HEALTH);
         assert!(!held.holds(sprint), "a client without records keeps none");
