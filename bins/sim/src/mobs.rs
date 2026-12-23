@@ -6492,6 +6492,8 @@ mod retail_tests {
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
+        /// how fast the player walks round, m/s
+        const WALK_SPEED_MPS: f32 = 2.0;
         const CLOSE_PREFIX: &str = "Attack_Close_";
         const MIN_CLOSE_STRIKES: usize = 5;
         const MS_PER_S: f32 = 1_000.0;
@@ -6509,7 +6511,7 @@ mod retail_tests {
         let centre = at(&mobs, 0);
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
             #[allow(clippy::cast_precision_loss, reason = "ms of a two-minute fight")]
-            let angle = nw_sim_core::character::WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
+            let angle = WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
             let player = Seen {
                 entity: PLAYER,
                 position: Position {

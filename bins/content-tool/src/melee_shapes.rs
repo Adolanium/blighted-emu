@@ -745,7 +745,6 @@ pub fn melee_shape(
         step_ms,
         poses,
         damage_row: None,
-        condition: None,
         damage_key: clip.param(DAMAGE_KEY).unwrap_or_default().to_owned(),
     }))
 }

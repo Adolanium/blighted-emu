@@ -14,7 +14,6 @@ use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
-use nw_sim_core::Posture;
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::character::{ScriptedStep, yaw_axes};
 use nw_sim_core::movement::{Ground, Position};
@@ -29,8 +28,9 @@ use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
 use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps, HeldStatusEffect};
-use nw_sim_core::tracking::{TrackInput, Tracked};
+use nw_sim_core::tracking::Tracked;
 use nw_sim_core::traversal::TraversalFacts;
+use nw_sim_core::{CharacterInput, Posture};
 
 use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
@@ -51,7 +51,9 @@ use super::script_facts::{
     mapped_abilities, output_velocity, road_under, script_abilities, script_body, script_gear,
     script_state,
 };
-use super::{Player, SimWorld, duel, unix_ns};
+use super::spell_place::ToldSpellPlace;
+use super::status_effects::OwnRecord;
+use super::{MAX_INPUT_FRAME_S, Player, SimWorld, duel, unix_ns};
 
 /// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
 /// Observed): the ability's aim view (`AimDownSightsAbility`), the strafe (`ForceStrafeNav`), the
@@ -294,8 +296,8 @@ pub(super) struct PlayerScript {
     pub(super) quick_slot: Option<u32>,
     /// The homing that runs.
     homing: Option<HomingRun>,
-    /// The answer to the ray the script asked for in its last record.
-    spell_place: Option<SpellPlace>,
+    /// The place of its spell, as its client is told it.
+    pub(super) spell_place: ToldSpellPlace,
     /// The name CRCs of what the things it placed told it since the last record.
     pub(super) messages: Vec<u32>,
     /// The slot key of the slice its script spawned last ([`super::script_slices`]).
@@ -383,7 +385,7 @@ impl PlayerScript {
         self.block_disabled = false;
         self.no_reaction = false;
         self.homing = None;
-        self.spell_place = None;
+        self.spell_place.reset();
         self.conditions.clear();
     }
 
@@ -480,6 +482,24 @@ pub(super) struct RecordFacts<'a> {
     pub(super) world: &'a WorldFacts,
     /// The height of the sea, m.
     pub(super) sea_level_m: f32,
+}
+
+/// The input records a client makes in a second, and with its input throttled.
+const RECORDS_PER_S: u64 = 30;
+const THROTTLED_RECORDS_PER_S: u64 = 20;
+
+impl RecordFacts<'_> {
+    /// The record as an effect of the script counts from it.
+    const fn own_record(&self) -> OwnRecord {
+        OwnRecord {
+            counter: self.counter,
+            per_second: if self.frame_s < MAX_INPUT_FRAME_S {
+                RECORDS_PER_S
+            } else {
+                THROTTLED_RECORDS_PER_S
+            },
+        }
+    }
 }
 
 /// What the run of one record left for the body and the world.
@@ -597,15 +617,24 @@ fn spend_costs(
             StepAction::MountStamina { change, delay_s } => {
                 player.mount.script_pay(change, delay_s);
             }
-            StepAction::AimEnds => player.script.spell_place = None,
+            StepAction::AimSpell(_) => player.script.spell_place.aim(),
+            StepAction::AimEnds => {
+                let loadout_open = player.looking_through_loadout;
+                player.script.spell_place.aim_ends(loadout_open);
+            }
             // The place is as far as the spell goes ([`super::abilities`]), so the ray of a known
             // spell always has one.
-            StepAction::AimSpell(spell) | StepAction::PlaceSpell(spell) => {
-                player.script.spell_place = Some(if data.script_spell(spell).is_some() {
+            StepAction::PlaceSpell(spell) => {
+                let known = data.script_spell(spell).is_some();
+                player.script.spell_place.found(if known {
                     SpellPlace::Passed
                 } else {
                     SpellPlace::Failed
                 });
+            }
+            StepAction::Cast { .. } => {
+                player.script.spell_place.cast();
+                others.push(event);
             }
             StepAction::AddCharge(points) => player.abilities.charge.add(points),
             StepAction::ChargeOverTime {
@@ -668,8 +697,11 @@ pub(super) fn run_record(
 ) -> Result<RecordRun, MachineError> {
     let (now_ms, server_ms) = facts.at_ms;
     let (_, record_server_ms) = facts.clock_ms;
+    let own_record = facts.own_record();
     let rules = &content.status_effects;
-    player.status_effects.end_by_record(rules, record_server_ms);
+    player
+        .status_effects
+        .end_by_record(rules, own_record.counter, record_server_ms);
     let abilities_on = abilities_on(
         (data, content),
         (
@@ -829,7 +861,7 @@ pub(super) fn run_record(
             body,
             gear: &gear,
             state,
-            spell_place: player.script.spell_place.take(),
+            spell_place: player.script.spell_place.take_answer(facts.counter),
             gathering: facts.world.gathering,
             cooldowns,
             buses,
@@ -882,9 +914,12 @@ pub(super) fn run_record(
     );
     let events = spend_costs(player, events, (data, tables), facts.at_ms);
     for id in status_effects {
-        player
-            .status_effects
-            .add_own(rules, id, (OWN_EFFECT_POTENCY, number), record_server_ms);
+        player.status_effects.add_own(
+            rules,
+            id,
+            (OWN_EFFECT_POTENCY, number),
+            (own_record, record_server_ms),
+        );
     }
     for end in status_effect_ends {
         player
@@ -927,9 +962,9 @@ pub(super) struct BodyRun {
 }
 
 /// The way the keys or the stick of `input` ask for, rad; `None` with none.
-fn input_way(input: TrackInput) -> Option<f32> {
-    let intent = input.character.intent;
-    let (forward, right) = yaw_axes(input.character.yaw);
+fn input_way(input: CharacterInput) -> Option<f32> {
+    let intent = input.intent;
+    let (forward, right) = yaw_axes(input.yaw);
     let (ahead, aside) = (f32::from(intent.forward), f32::from(intent.right));
     let along = [0, 1].map(|axis| forward[axis] * ahead + right[axis] * aside);
     (along != [0.0; 2]).then(|| (-along[0]).atan2(along[1]))
@@ -973,9 +1008,7 @@ fn kneels_for_travel(player: &Player) -> bool {
 /// Picks the weapon accuracy of `player` by the layers its script played in the record of
 /// `now_ms`, with the cooldowns `cooldowns` that ran as the record started.
 fn note_accuracy(data: &CombatData, player: &mut Player, cooldowns: &[(u32, u64)], now_ms: u64) {
-    let Some(names) = data.player_sequences().slayer_shared() else {
-        return;
-    };
+    let names = data.player_slayer();
     let name = |layer: &Layer| names.fragment_name(layer.sequence?);
     let layers = player.slayer.newest_first();
     let body = layers.iter().find(|(layer, _)| layer.layer == 0);
@@ -1014,7 +1047,7 @@ pub(super) fn run_body(
     (entity, player): (Entity, &mut Player),
     ground: &AmongCharacters<'_, dyn Ground + '_>,
     facts: RecordFacts<'_>,
-    (mut input, targets): (TrackInput, &[Target]),
+    (mut input, targets): (CharacterInput, &[Target]),
 ) -> BodyRun {
     let cooldowns = player.abilities.running_cooldowns();
     let ran = if player.script.may_run(facts.at_ms.0) {
@@ -1041,10 +1074,10 @@ pub(super) fn run_body(
     let run = match ran {
         Some(run) => run,
         None => {
-            input.character.intent = input.character.intent.without_moves();
+            input.intent = input.intent.without_moves();
             let still = ScriptedStep {
                 move_m: [0.0; 2],
-                yaw: player.tracked.body_yaw().unwrap_or(input.character.yaw),
+                yaw: player.tracked.body_yaw().unwrap_or(input.yaw),
                 lift_m: 0.0,
                 gravity: 1.0,
             };
@@ -1068,15 +1101,15 @@ pub(super) fn run_body(
         .slayer
         .took(&run.layers, run.tags, (facts.counter, frame_s));
     note_accuracy(data, player, &cooldowns, facts.at_ms.0);
-    let slayer = data.player_sequences().slayer_shared();
+    let slayer = data.player_slayer();
     let fragment = body
-        .and_then(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .and_then(|layer| slayer.fragment_name(layer.sequence?))
         .unwrap_or_default();
     let dodged = started
         && DODGE_FRAGMENTS
             .iter()
             .any(|dodge| fragment.eq_ignore_ascii_case(dodge));
-    let intent = &mut input.character.intent;
+    let intent = &mut input.intent;
     *intent = intent.toward_posture(player.tracked.posture(), run.tags.desired_posture());
     intent.jump = JUMP_FRAGMENTS
         .iter()
@@ -1130,7 +1163,7 @@ pub(super) fn run_body(
     };
     let normal = player
         .tracked
-        .is_grounded()
+        .follows_floor(ground.ground)
         .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
     let tracked = player
         .tracked
@@ -1150,7 +1183,7 @@ pub(super) fn run_body(
     let playing = run
         .layers
         .iter()
-        .filter_map(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .filter_map(|layer| slayer.fragment_name(layer.sequence?))
         .map(lowercase_crc32)
         .collect();
     let batch = (!events.is_empty()).then_some(ScriptBatch {
@@ -1574,11 +1607,16 @@ mod tests {
         ];
         let costs = (&*data, &ComponentTables::default());
         assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
-        assert_eq!(player.script.spell_place, Some(SpellPlace::Failed));
+        assert_eq!(
+            player.script.spell_place.take_answer(0),
+            Some(SpellPlace::Failed)
+        );
+        let asked = vec![event(StepAction::PlaceSpell(NO_SPELL))];
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
         assert!(!worn(&player));
         let ended = vec![event(StepAction::AimEnds)];
         assert!(spend_costs(&mut player, ended, costs, (0, 0)).is_empty());
-        assert_eq!(player.script.spell_place, None);
+        assert_eq!(player.script.spell_place.take_answer(0), None);
     }
 
     /// Grit and the reaction switch each keep their last state.

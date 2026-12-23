@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     /// The key motion activities are body motion: an action with one moves the body by its keys,
-    /// so its clip's root is not the body's only motion (`DrivenStep::root_only` of the sim).
+    /// so its clip's root is not the body's only motion.
     #[test]
     fn the_key_motion_activities_read_as_key_body_motion() {
         const NAV_SPEED_MPS: Vec3 = [4.0; 3];

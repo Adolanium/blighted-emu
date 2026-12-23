@@ -1513,10 +1513,12 @@ mod local_data_tests {
         }
 
         /// How far the body goes in each of `records` records from the first of `sequence`, m,
-        /// when a player who learned the whole tree holds the key of `ability` for `held` records.
+        /// when a player who learned the whole tree holds the key of `ability` for `held` records
+        /// at a round trip of `round_trip`.
         fn cast_moves(
             &'static self,
             (ability, held): (&str, u16),
+            round_trip: Duration,
             sequence: u32,
             records: usize,
         ) -> Vec<f32> {
@@ -1530,6 +1532,7 @@ mod local_data_tests {
                 gear: self.gear(weapon),
                 effects: Some(&self.effects),
                 abilities: on_the_first_key(lowercase_crc32(ability), learned),
+                round_trip,
                 ..Scene::default()
             };
             let keys: [(u16, &[ClientKey]); 3] =
@@ -1585,8 +1588,9 @@ mod local_data_tests {
         const LOOP: u32 = 25;
         const STOP: u32 = 946;
         let arsenal = arsenal();
-        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, LOOP, 1), &[0.299]);
-        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, STOP, 3), &[0.309, 0.250, 0.197]);
+        let went = |sequence, records| arsenal.cast_moves(LUNGE, Duration::ZERO, sequence, records);
+        assert_went_as_the_client(&went(LOOP, 1), &[0.299]);
+        assert_went_as_the_client(&went(STOP, 3), &[0.309, 0.250, 0.197]);
     }
 
     /// The blunderbuss's net shot jumps back as the client's own body did in the owner's client
@@ -1597,9 +1601,24 @@ mod local_data_tests {
         const NET_SHOT: (&str, u16) = ("Ability_Blunderbuss_NetShot", 6);
         const SHOT: u32 = 4465;
         assert_went_as_the_client(
-            &arsenal().cast_moves(NET_SHOT, SHOT, 7),
+            &arsenal().cast_moves(NET_SHOT, Duration::ZERO, SHOT, 7),
             &[0.0, 0.0, 0.0, 0.0, 0.0, 0.077, 0.012],
         );
+    }
+
+    /// Whirling Blade slows for the round trip only once the camera no longer turns the player,
+    /// 0.2 s in: it goes as the client's own body did in the owner's second client trace of
+    /// 2026-12-23, records 12141 to 12147 of the use at 12133, at a round trip of 44 ms.
+    #[test]
+    fn a_whirling_blade_waits_for_the_camera_as_the_client_s() {
+        const WHIRLING_BLADE: (&str, u16) = ("Ability_Sword_WhirlingBlade", 6);
+        const SPIN: u32 = 4957;
+        const ROUND_TRIP: Duration = Duration::from_millis(44);
+        const STANDS: usize = 8;
+        let client_m = [0.065, 0.230, 0.348, 0.414, 0.439, 0.430, 0.386];
+        let records = STANDS + client_m.len();
+        let went = arsenal().cast_moves(WHIRLING_BLADE, ROUND_TRIP, SPIN, records);
+        assert_went_as_the_client(&went[STANDS..], &client_m);
     }
 
     /// A name, and the keys held one after another with their count of records.

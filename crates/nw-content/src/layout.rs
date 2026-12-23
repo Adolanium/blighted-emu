@@ -350,11 +350,9 @@ content_files! {
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
     /// What a character can wear and spend its weapon points on (the light client bot).
     PLAYER_BUILDS: BuildFile = "player-builds", Combat, "player-builds.json", Scope::Build, Derived;
-    /// The attack, block, aim, dodge and jump sequences.
-    PLAYER_SEQUENCES: BuildFile = "player-sequences", Combat, "player-sequences.json", Scope::Build, Pack;
     /// The recipes of the client's player Slayer sequences, read out of the game program.
     SLAYER_RECIPES: BuildFile = "slayer-recipes", Combat, "slayer-recipes.json", Scope::Build, Install;
-    /// The player's Slayer sequence of each fragment and tag state.
+    /// The fragment and tags of each of the player's Slayer sequences.
     PLAYER_SLAYER: BuildFile = "player-slayer", Combat, "player-slayer.json", Scope::Build, Install;
     /// The player Slayer script as programs (`content-tool player-script`).
     PLAYER_SCRIPT: BuildFile = "player-script", Combat, "player-script.bin", Scope::Build, Install;
@@ -1545,9 +1543,9 @@ mod tests {
     }
 
     #[test]
-    fn the_pack_tables_are_the_16_capture_made_files() {
+    fn the_pack_tables_are_the_15_capture_made_files() {
         let names: Vec<_> = pack_files().map(|file| file.name).collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 15);
         assert!(
             !names.contains(&"slayer-recipes"),
             "read out of the game program"

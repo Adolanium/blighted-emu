@@ -8,6 +8,7 @@
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use thiserror::Error;
@@ -19,7 +20,7 @@ use crate::generated::{DamageData, SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_items::{ComboRule, PlayerItems};
-use crate::player_sequences::PlayerSequences;
+use crate::player_slayer::PlayerSlayer;
 use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
@@ -1465,7 +1466,7 @@ pub struct CombatData {
     /// What the players' script asks of each item.
     player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
-    player_sequences: PlayerSequences,
+    player_slayer: Arc<PlayerSlayer>,
     vision_offsets: HashMap<String, f32>,
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
@@ -1724,7 +1725,7 @@ impl CombatData {
             player_abilities: PlayerAbilities::default(),
             item_weapon_classes,
             player_items,
-            player_sequences: PlayerSequences::default(),
+            player_slayer: Arc::default(),
             vision_offsets: source.vision_offsets.into_iter().collect(),
             player_base_health,
             power_level_shifts: source.power_level_shifts,
@@ -1819,15 +1820,11 @@ impl CombatData {
         self.player_rows.get(&row).map(String::as_str)
     }
 
-    /// The spell a player's script casts, by the CRC-32 of its lower-case id: the one of the
-    /// player's own tables, else its `SpellData` row. `None` for an unknown id, and for a spell
-    /// that flies and whose flight no table has.
+    /// The spell a player's script casts, by the CRC-32 of its lower-case id. `None` for an
+    /// unknown id, and for a spell that flies and has no flight in the data.
     #[must_use]
     pub fn script_spell(&self, id: u32) -> Option<&SpellRow> {
-        self.script_hits.spell(id).or_else(|| {
-            let spell = self.mob_spells.get(self.spell_names.get(&id)?)?;
-            (!spell.flies).then_some(&spell.row)
-        })
+        self.script_hits.spell(id)
     }
 
     /// The time, seconds, over which the spell `id` of a player's script (CRC-32 of its
@@ -1969,18 +1966,18 @@ impl CombatData {
         self.mob_spells.get(&name.to_lowercase())
     }
 
-    /// The same data with the player sequence table `sequences`.
+    /// The same data with the player's Slayer sequences `slayer`.
     #[must_use]
-    pub fn with_player_sequences(self, sequences: PlayerSequences) -> Self {
+    pub fn with_player_slayer(self, slayer: Arc<PlayerSlayer>) -> Self {
         Self {
-            player_sequences: sequences,
+            player_slayer: slayer,
             ..self
         }
     }
 
-    /// The player sequence table.
-    pub const fn player_sequences(&self) -> &PlayerSequences {
-        &self.player_sequences
+    /// The player's Slayer sequences.
+    pub fn player_slayer(&self) -> &PlayerSlayer {
+        &self.player_slayer
     }
 
     /// The stance of key `key` ([`WeaponRow::stance`]).
@@ -2904,15 +2901,8 @@ mod tests {
         let stance = Stance {
             tags: "1H_Melee,Sword".to_owned(),
             light: None,
-            light_from_ms: 0,
-            heavy_from_ms: None,
             heavy: None,
-            charged_at_ms: None,
             charged: None,
-            charge_motion: None,
-            light_when_not_held: false,
-            sheathe_ms: None,
-            uses: Vec::new(),
             combo: Vec::new(),
             variants: Vec::new(),
             aimed: None,

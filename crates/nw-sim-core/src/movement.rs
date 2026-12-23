@@ -36,6 +36,23 @@ impl Ground for NoGround {
     }
 }
 
+/// how far over the feet the client's ray down to the floor under the middle starts, m
+/// (`FUN_141714b40`, `DAT_14804e2a0`)
+pub const FLOOR_RAY_ABOVE_M: f32 = 1.7;
+/// how long that ray is, m (`FUN_141714b40`, `DAT_14804e430`)
+pub const FLOOR_RAY_M: f32 = 10.0;
+/// how far to a side of the middle a ground that knows only heights reads its slope, m
+const SLOPE_SIDE_M: f32 = 0.05;
+
+/// the plane of the surface under a point
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorPlane {
+    /// its height there, m
+    pub height_m: f32,
+    /// its unit normal
+    pub normal: [f32; 3],
+}
+
 /// Ground height of a level.
 pub trait Ground {
     /// Ground height at (`x`, `y`), or `None` where the level has no height data.
@@ -62,6 +79,30 @@ pub trait Ground {
     /// [`Self::round_floor_at`] on the ground alone ([`Self::height_at`]).
     fn round_height_at(&self, x: f32, y: f32, _radius_m: f32) -> Option<f32> {
         self.height_at(x, y)
+    }
+
+    /// the plane the client's ray down through the middle of a body at `feet` meets
+    /// (`FUN_141714b40`), from [`FLOOR_RAY_ABOVE_M`] over the feet on. a ground that knows only
+    /// heights gives the flatter side of each axis: an edge beside the point is no slope
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        let height_m = self.floor_at(feet.x, feet.y, feet.z)?;
+        let slope = |way: [f32; 2]| {
+            [SLOPE_SIDE_M, -SLOPE_SIDE_M]
+                .into_iter()
+                .filter_map(|side_m| {
+                    let (x, y) = (feet.x + way[0] * side_m, feet.y + way[1] * side_m);
+                    let run_m = (x - feet.x) + (y - feet.y);
+                    Some((self.floor_at(x, y, feet.z)? - height_m) / run_m)
+                })
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or_default()
+        };
+        let [east, north] = [[1.0, 0.0], [0.0, 1.0]].map(slope);
+        let length = (east * east + north * north + 1.0).sqrt();
+        Some(FloorPlane {
+            height_m,
+            normal: [-east / length, -north / length, 1.0 / length],
+        })
     }
 
     /// Whether a solid stands on the straight line from `_from` to `_to`: a wall between them.
@@ -176,6 +217,10 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).round_height_at(x, y, radius_m)
     }
 
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        (**self).plane_under(feet)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         (**self).blocked(from, to)
     }
@@ -251,6 +296,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         (**self).round_height_at(x, y, radius_m)
+    }
+
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        (**self).plane_under(feet)
     }
 
     fn blocked(&self, from: Position, to: Position) -> bool {

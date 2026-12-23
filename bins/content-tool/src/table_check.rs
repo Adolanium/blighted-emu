@@ -63,7 +63,6 @@ pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
     ("store", Some("mounts"), "entitlement"),
     ("store", Some("tokens"), "entitlement"),
     ("player-attacks", None, "tags"),
-    ("player-sequences", Some("abilities"), "ability"),
     ("creature-animations", None, "asset"),
     ("ftue-entities", Some("asset_entities"), "retail_gde_ref"),
     ("ftue-entities", Some("mobs"), "retail_gde_ref"),

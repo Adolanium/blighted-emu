@@ -6,23 +6,20 @@
 //! the Mannequin fragments of the basic attacks: `Attack_Start_Charge` starts at the attack key's
 //! press and holds the transitions to the light attack (the key let go), the heavy attack (let
 //! go after the heavy hold) and the charged attack (held to the end of the charge). Each attack's
-//! fragment holds when it hits: a melee attack's `CAGE-Damage` window and its `Homing`, a ranged
+//! fragment holds when it hits: a melee attack's `CAGE-Damage` window, a ranged
 //! attack's `CAGE-RangedAttack`, a magic attack's `CAGE-CastSpell` (the projectile of its
 //! `SpellData` row). The ranged attack database (`rangedattackdatabase.radb`) gives a
-//! projectile's range and radius, its slice how it flies. The stance's `Dodge_Roll` gives the
-//! roll's invulnerability, its `Use` fragments when an item takes effect.
+//! projectile's range and radius, its slice how it flies. When an attack starts, how it moves its
+//! player and when it goes on to the next is the player's script's (`player_script`), not here.
 //!
 //! Melee shapes (build 25810808, 2026-09-18): each `CAGE-Damage` clip casts its shape on the
 //! weapon (the attach database's clips play in the weapon's context): the weapon's joint, its
 //! offset and rotation, sampled at each clip frame of the attack's animation over the clip's
-//! window, as a transform in the character's root (`Xform`) space ([`MeleeShape`]). Combos: an
-//! attack's `CAGE-Transition*` clips to a later charge action, on `CanAttack_Heavy` (the attack key
-//! pressed), start the next step of the stance's chain ([`ComboLink`], [`ChargeStep`]). A stance
-//! tag that a status effect sets (`SetMannequinTag` of an action active while the effect is on,
-//! `GenericTagA` for `Greatsword_Stance_Offense`) gives a variant of the stance ([`Stance::variants`]).
-//!
-//! Motion: an attack action with an `AnimationDrivenMotion` activity moves the player by its
-//! animation's root motion, not by the movement keys ([`AttackMotion`]).
+//! window, as a transform in the character's root (`Xform`) space ([`MeleeShape`]). Combos: the
+//! later charge actions that an attack's `CAGE-Transition*` clips lead to are the steps of the
+//! stance's chain ([`ChargeStep`]). A stance tag that a status effect sets (`SetMannequinTag` of an
+//! action active while the effect is on, `GenericTagA` for `Greatsword_Stance_Offense`) gives a
+//! variant of the stance ([`Stance::variants`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -97,24 +94,6 @@ pub enum PlayerAttacksError {
     /// The file is not the table's JSON.
     #[error("player attack table: {0}")]
     Json(#[from] serde_json::Error),
-}
-
-/// An attack's `Homing` clip: it turns the attacker to the best target in its reach and moves it
-/// in (Observed parameters).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Homing {
-    /// `Radius`: how far a target may be.
-    pub radius_m: f32,
-    /// `MaxAngle`: how far off the facing a target may be, degrees.
-    pub max_angle_deg: f32,
-    /// `Height`: how far apart in height a target may be.
-    pub height_m: f32,
-    /// `RadiusWeight`: the weight of a target's share of the radius in its score.
-    pub radius_weight: f32,
-    /// `AngleWeight`: the weight of a target's share of the angle in its score.
-    pub angle_weight: f32,
-    /// `UseRadiusforAITarget`: the distance to an AI target counts to its body's edge.
-    pub use_radius_for_ai_target: bool,
 }
 
 /// How a projectile flies (its slice's projectile component, Observed fields).
@@ -194,13 +173,8 @@ impl Flight {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum AttackHit {
-    /// A melee attack: its `CAGE-Damage` clips are live in this window after the attack starts,
-    /// and its homing finds the target.
+    /// A melee attack.
     Melee {
-        /// The first clip's start and the last clip's end, ms.
-        window_ms: [u64; 2],
-        /// Its `Homing` clip, when it has one.
-        homing: Option<Homing>,
         /// Each clip's shape and its path over the clip's window.
         #[serde(default)]
         shapes: Vec<MeleeShape>,
@@ -239,45 +213,12 @@ pub struct BasicAttack {
     /// How long its fragment plays: its longest animation layer, ms; 0 when it has none.
     #[serde(default)]
     pub length_ms: u64,
-    /// The presses of the attack key that start the next combo step.
-    #[serde(default)]
-    pub links: Vec<ComboLink>,
     /// The start of its fragment's `CAGE-Named` `CanTransition` clip, ms: the action list's
     /// "Disable AttackAction on CanTransition" unsets `AttackAction` there, and an attack action
     /// starts only without it (`playeractions_firearms.actionlist`,
     /// `Firearm_Shoot_HipFire_FullBody`). `None`: the fragment has no such clip.
     #[serde(default)]
     pub can_transition_ms: Option<u64>,
-    /// The windows of its fragment's `CAGE-Named` `CanDodgeCancel` clips, ms: a dodge starts
-    /// only in them while the attack plays (`IfCanDodge`; retail tutorial and open world, the
-    /// sword light attack: dodges at 17, 566 and 1182 ms in the windows 0-200 and 500-1420 were
-    /// taken, the three at 252 to 414 ms in its `CanDodgeBuffer` 200-500 refused). `None`: the
-    /// fragment has no such clip, a dodge is free.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dodge_cancel_ms: Option<Vec<[u64; 2]>>,
-    /// The windows of its fragment's `CAGE-Named` `BlockDisabled` clips, ms: the block does not
-    /// rise in them (the action list's `Block_UpperBody` needs `Not IfMannequinMarker
-    /// BlockDisabled`; the sword light attack's 200-533 ms). From the data only: no retail block
-    /// in an attack was matched to it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub block_disabled_ms: Vec<[u64; 2]>,
-    /// The windows of its fragment's `CAGE-Named` `ForceWalk` clips, ms: while one holds,
-    /// `playeractions_nav.actionlist` selects `Stand_Walk` (1.65 m/s) and `Nav_Stop` selects the
-    /// `Walk` stop (`Nav_Stop_MagicStaff_Stand_Walk_Fire`, `Nav_Stop_MagicGauntlet_Stand_Walk_Ice`).
-    /// Observed (`player_magicstaff_fire.adb`, `player_magicgauntlet_ice.adb`, client trace
-    /// 2026-12-04): fire staff and ice gauntlet casts hold `ForceWalk` for the whole fragment and
-    /// walk at 1.65 m/s; their charge fragments do not and run at 3.25 m/s.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub force_walk_ms: Vec<[u64; 2]>,
-    /// How it moves the player; `None`: its action leaves the motion to the movement keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motion: Option<AttackMotion>,
-    /// The windows of its fragment's `ActivateGrit` clips: grit is on in them, so a hit of power
-    /// level 1 to 3 shakes only the upper body (`playeractions_reaction.actionlist`, `Reaction`
-    /// needs no active grit with a value above 0). Observed: the great sword's `Attack_Primary`
-    /// holds one to 433 ms on `GRIT_On_Basic_Attacks` (`player_greatsword.adb`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grit: Vec<GritWindow>,
     /// The ranged clips, else the cast clips, of its fragment when one has a named `Condition`
     /// that reads the character's state, in file order (a clip without one is a `True` case): it
     /// hits as the first whose condition holds as it starts, and not at all when none holds
@@ -327,37 +268,16 @@ pub struct HitCase {
     pub spell: Option<Box<SpellRow>>,
 }
 
-/// One `ActivateGrit` clip of an attack's fragment (`OptionOnEnter` `Activate`, `OptionOnExit`
-/// `Deactivate`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GritWindow {
-    /// The clip's start and end, ms after the attack starts.
-    pub window_ms: [u64; 2],
-    /// The clip's named `Condition`, resolved, when it holds only at run time (an active
-    /// ability or upgrade: `GRIT_On_Basic_Attacks` is `IfAbilityActive Con_Bonus_300_1`); the
-    /// grit is on only while it holds. `None`: always.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<Condition>,
-}
-
-impl GritWindow {
-    /// Whether its window holds `since_start_ms` after the attack starts.
-    pub fn on(&self, since_start_ms: u64) -> bool {
-        (self.window_ms[0]..self.window_ms[1]).contains(&since_start_ms)
-    }
-}
-
-/// How an attack moves its player (its action's `AnimationDrivenMotion`): the root motion of its
-/// animation (the fragment's first shown clip, the `Xform` joint), times the multiplier of the
-/// row its markers pick, and the velocity it keeps from the attack's start.
+/// How an attack moves its body: the root motion of its animation (the fragment's first shown
+/// clip, the `Xform` joint), and the velocity it keeps from the attack's start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttackMotion {
     /// The time between two offsets, ms: one frame of the animation at its speed.
     pub step_ms: f32,
-    /// The player's offset from its place at the attack's start, in its frame then (right and
+    /// The body's offset from its place at the attack's start, in its frame then (right and
     /// forward, m), one per step from the start to the fragment's end.
     pub offsets: Vec<[f32; 2]>,
-    /// It keeps the player's velocity at the start (`InheritVelocity`).
+    /// It keeps the body's velocity at the start (`InheritVelocity`).
     #[serde(default)]
     pub inherit_velocity: bool,
     /// The most speed it keeps, m/s (`InheritVelocityMaxSpeed`); `None`: no limit.
@@ -407,14 +327,6 @@ impl AttackMotion {
         )
         .unwrap_or([0.0; 2])
     }
-
-    /// How long its offsets run, ms.
-    pub fn length_ms(&self) -> f32 {
-        // An offset count is small.
-        #[allow(clippy::cast_precision_loss)]
-        let steps = self.offsets.len().saturating_sub(1) as f32;
-        steps * self.step_ms
-    }
 }
 
 impl BasicAttack {
@@ -422,17 +334,6 @@ impl BasicAttack {
     /// marker, else when its fragment ends (the action holds `AttackAction` until it ends).
     pub fn next_attack_from_ms(&self) -> u64 {
         self.can_transition_ms.unwrap_or(self.length_ms)
-    }
-
-    /// Keeps only the melee shapes that strike now and the grit windows that are on now: those
-    /// without a run-time condition and those whose condition `holds`
-    /// ([`MeleeShape::condition`], [`GritWindow::condition`]).
-    pub fn keep_held(&mut self, holds: impl Fn(&Condition) -> bool) {
-        if let AttackHit::Melee { shapes, .. } = &mut self.hit {
-            shapes.retain(|shape| shape.condition.as_ref().is_none_or(&holds));
-        }
-        self.grit
-            .retain(|grit| grit.condition.as_ref().is_none_or(&holds));
     }
 
     /// Takes the row, the hit and the shot of its first case whose condition `holds`
@@ -450,20 +351,6 @@ impl BasicAttack {
         self.ranged_attack = case.ranged_attack;
         self.spell.clone_from(&case.spell);
         true
-    }
-
-    /// Whether a melee shape, a grit window or a hit case of it has a run-time condition.
-    pub fn has_run_time_conditions(&self) -> bool {
-        !self.hit_cases.is_empty()
-            || self.grit.iter().any(|grit| grit.condition.is_some())
-            || matches!(&self.hit, AttackHit::Melee { shapes, .. }
-            if shapes.iter().any(|shape| shape.condition.is_some()))
-    }
-
-    /// Whether one of its grit windows is on `since_start_ms` after it starts (its conditions
-    /// read already, [`BasicAttack::keep_held`]).
-    pub fn grit_on(&self, since_start_ms: u64) -> bool {
-        self.grit.iter().any(|grit| grit.on(since_start_ms))
     }
 }
 
@@ -516,10 +403,6 @@ pub struct MeleeShape {
     /// clip, `playermaleanims_1h_meleeattach.adb`).
     #[serde(default)]
     pub damage_row: Option<String>,
-    /// The clip's named `Condition`, resolved, when it holds only at run time (an active
-    /// ability or upgrade, the equipment); the shape hits only while it holds. `None`: always.
-    #[serde(default)]
-    pub condition: Option<Condition>,
     /// The clip's `DamageKey`: the shapes of one key are one hit, and a target takes one hit
     /// per key of an attack ([`MeleeShape::same_hit`]). Empty in an older table: all its shapes
     /// are then one hit.
@@ -565,56 +448,17 @@ impl MeleeShape {
     }
 }
 
-/// A press of the attack key in a live attack that starts the next combo step: a
-/// `CAGE-TransitionInstant` or `CAGE-TransitionBuffered` clip on `CanAttack_Heavy` (the attack key
-/// pressed, `playeractions_attack.actionlist`) whose new action is a charge action of the chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComboLink {
-    /// A press counts from this long after the attack starts...
-    pub from_ms: u64,
-    /// ...until this long.
-    pub until_ms: u64,
-    /// A buffered press starts the step at the start of the instant clip after it (ms after the
-    /// attack starts); `None`: the step starts at the press.
-    pub starts_at_ms: Option<u64>,
-    /// The step it starts: 0 for the stance's own, `n` for `Stance::combo[n - 1]`.
-    pub step: usize,
-}
-
-/// A later step of a stance's combo: its charge action's schedule and attacks.
+/// A later step of a stance's combo: its charge action's attacks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChargeStep {
     /// The charge action (`Attack_Start_Charge_C2`).
     pub action: String,
     /// The light attack.
     pub light: Option<BasicAttack>,
-    /// When a release starts the light attack at the earliest, after the step starts.
-    pub light_from_ms: u64,
-    /// A release this long after the step starts or later makes the heavy attack...
-    pub heavy_from_ms: Option<u64>,
-    /// ...this one.
+    /// The heavy attack.
     pub heavy: Option<BasicAttack>,
-    /// The key still held this long after the step starts makes the charged attack...
-    pub charged_at_ms: Option<u64>,
-    /// ...this one.
+    /// The charged attack.
     pub charged: Option<BasicAttack>,
-    /// How its charge moves its player ([`Stance::charge_motion`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charge_motion: Option<AttackMotion>,
-}
-
-impl ChargeStep {
-    /// Its schedule.
-    pub fn schedule(&self) -> Schedule<'_> {
-        Schedule {
-            light: self.light.as_ref(),
-            light_from_ms: self.light_from_ms,
-            heavy_from_ms: self.heavy_from_ms,
-            heavy: self.heavy.as_ref(),
-            charged_at_ms: self.charged_at_ms,
-            charged: self.charged.as_ref(),
-        }
-    }
 }
 
 /// A stance of another tag set: the stance with the tag that a status effect sets.
@@ -628,98 +472,18 @@ pub struct StanceVariant {
     pub stance: Stance,
 }
 
-/// The light, heavy and charged attacks of one combo step and when each starts.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Schedule<'a> {
-    /// The light attack.
-    pub light: Option<&'a BasicAttack>,
-    /// When a release starts the light attack at the earliest.
-    pub light_from_ms: u64,
-    /// A release this long after the step starts or later makes the heavy attack.
-    pub heavy_from_ms: Option<u64>,
-    /// The heavy attack.
-    pub heavy: Option<&'a BasicAttack>,
-    /// The key still held this long after the step starts makes the charged attack.
-    pub charged_at_ms: Option<u64>,
-    /// The charged attack.
-    pub charged: Option<&'a BasicAttack>,
-}
-
-impl<'a> Schedule<'a> {
-    /// The attack of `kind`.
-    pub const fn attack(&self, kind: AttackKind) -> Option<&'a BasicAttack> {
-        match kind {
-            AttackKind::Light => self.light,
-            AttackKind::Heavy => self.heavy,
-            AttackKind::Charged => self.charged,
-        }
-    }
-
-    /// The attack a key let go `held_ms` after the step starts makes, and when it starts after
-    /// the step's start: the charged attack when it was held to the charge, the heavy attack when
-    /// it was held past the heavy hold, else the light attack; `None` when the step has none.
-    pub fn released(&self, held_ms: u64) -> Option<(AttackKind, u64)> {
-        if self.charged_at_ms.is_some_and(|at| held_ms >= at) {
-            return self.charged_at_ms.map(|at| (AttackKind::Charged, at));
-        }
-        if self.heavy_from_ms.is_some_and(|from| held_ms >= from) && self.heavy.is_some() {
-            return Some((AttackKind::Heavy, held_ms));
-        }
-        self.light
-            .map(|_| (AttackKind::Light, held_ms.max(self.light_from_ms)))
-    }
-}
-
-/// When a used item of one `MannequinTag` takes effect (the `UsePaperdollItem` clip of the
-/// stance's `Use` fragment).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemUse {
-    /// The consumable's `MannequinTag` (`Potion`).
-    pub tag: String,
-    /// How long after the use starts, ms.
-    pub effect_ms: u64,
-}
-
-/// One stance: the basic attacks of a weapon's tags, its dodge and its item uses.
+/// One stance: the basic attacks of a weapon's tags and its reactions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stance {
     /// The weapon rows' `MannequinTag` cell (empty: no weapon).
     pub tags: String,
-    /// The light attack: the key let go before the heavy hold...
+    /// The light attack: the key let go before the heavy hold.
     pub light: Option<BasicAttack>,
-    /// ...which starts at the release, at the earliest this long after the press.
-    pub light_from_ms: u64,
-    /// The heavy attack: the key let go this long after the press or later...
-    pub heavy_from_ms: Option<u64>,
-    /// ...starts at the release.
+    /// The heavy attack: the key let go after it.
     pub heavy: Option<BasicAttack>,
-    /// The charged attack: the key still held this long after the press...
-    pub charged_at_ms: Option<u64>,
-    /// ...starts then.
+    /// The charged attack: the key held to the end of the charge.
     pub charged: Option<BasicAttack>,
-    /// How the charge of its first combo step moves its player: the root motion of the charge
-    /// fragment's clip (its action's `AnimationDrivenMotion`, as for the attacks), from the
-    /// charge's start; `None` when the charge has no such action or clip. Inferred from the
-    /// data (build 25810808): the hatchet's second and fourth charges move 0.82 m, the great
-    /// sword's third 0.89 m, the war hammer's 0.80 m, the rapier's 1.50 m; the sword's and the
-    /// spear's do not move.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charge_motion: Option<AttackMotion>,
-    /// The light attack of each of its combo steps comes as soon as an input record holds
-    /// neither the key's `attack_primary` nor its `attack_primary_hold` input: the step's charge
-    /// fragment takes its light on a "not held" test (`Attack_Heavy_NotHeld`,
-    /// `CanAttack_Light_LifeStaff`), not at the key's release (`Attack_Primary_Released`, the
-    /// sword's first step).
-    #[serde(default)]
-    pub light_when_not_held: bool,
-    /// When its sheathe action puts the weapon away, ms after the action starts: the marker of
-    /// the sheathe fragment's entry for a standing character ([`crate::sheathe`]); `None` when
-    /// no entry has the marker.
-    #[serde(default)]
-    pub sheathe_ms: Option<u64>,
-    /// When its item uses take effect, by consumable tag.
-    pub uses: Vec<ItemUse>,
-    /// The later steps of its combo, in chain order ([`ComboLink::step`]).
+    /// The later steps of its combo, in chain order.
     #[serde(default)]
     pub combo: Vec<ChargeStep>,
     /// The stance while a status effect sets one more Mannequin tag.
@@ -760,13 +524,9 @@ pub struct HitReaction {
     pub entry: Option<ReactionEntry>,
 }
 
-/// A stance's entry of a reaction fragment: how long it holds the player and how it moves it.
+/// A stance's entry of a reaction fragment: how long it holds the player.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReactionEntry {
-    /// The entry's animation names, in layer order, joined by `+`: the client numbers its
-    /// slayer sequences by the entry it plays, so stances whose entries play the same animations
-    /// get the same sequence (Observed: `2960` in the great sword, the spear and no weapon).
-    pub animations: String,
     /// Its longest animation layer, ms, a clip that a negative blend `ExitTime` chains after the
     /// clip before counted from that clip's end (the knockdowns' `unarmed_prn_idle_to_idle`:
     /// 2,467 ms, its `CanTransition` at 1,667 ms).
@@ -776,112 +536,6 @@ pub struct ReactionEntry {
     /// `None`: only its end does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_transition_ms: Option<u64>,
-    /// How it moves the player: the root motion of its main animation (the action's
-    /// `ReactionMotion`) up to its `CanTransition` marker, else over the fragment; `None` when
-    /// the animation moves its root by less than a millimetre.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motion: Option<AttackMotion>,
-}
-
-/// What kind of reaction a fragment of the player reaction table plays (Observed names of
-/// `playerreactiontableharness.actionlist`: `r_B0_Break`, `r_B0`, `r_R0_<side>`, `r_R<1-3>_<side>`
-/// and their `_Disarm` variants, `r_R4_<side>`, `r_R4_F_Overhead`, `r_R4_F_Crumple`,
-/// `r_R4_F_Stumble`, `r_R4_Upyr_Consumed`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ReactionKind {
-    /// `r_B0_Break`: the guard break of the full-body `Reaction`.
-    GuardBreak,
-    /// `r_R1` to `r_R3`: the full-body `Reaction`.
-    Stagger,
-    /// `r_R4`: `Reaction_Knockdown`.
-    Knockdown,
-    /// `r_B0` and `r_R0`: the additive `UpperBodyReaction`.
-    UpperBody,
-}
-
-/// The side a reaction fragment plays for, in the order around the body (front, right, back,
-/// left), so that two sides' distance is the quarter turns between them.
-const REACTION_SIDES: [char; 4] = ['F', 'R', 'B', 'L'];
-/// The quarter turns of a full turn.
-const QUARTER_TURNS: usize = REACTION_SIDES.len();
-/// The level a knockdown fragment starts at (`r_R4`).
-const KNOCKDOWN_FRAGMENT_LEVEL: u32 = 4;
-/// The prefix of every reaction fragment name.
-const REACTION_PREFIX: &str = "r_";
-/// The prefix of the block fragments (`r_B0`, `r_B0_Break`).
-const BLOCK_PREFIX: &str = "B0";
-/// The suffix of the guard break's block fragment.
-const GUARD_BREAK_SUFFIX: &str = "Break";
-/// The separator of a fragment name's parts.
-const FRAGMENT_PART_SEPARATOR: char = '_';
-
-/// A reaction fragment's name read as its kind, level, side and variant
-/// ([`ReactionFragment::parse`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReactionFragment<'a> {
-    /// What it plays.
-    pub kind: ReactionKind,
-    /// Its `R` level (0 for the block fragments).
-    pub level: u32,
-    /// Its side's index in [`REACTION_SIDES`]; a fragment without a side letter
-    /// (`r_R4_Upyr_Consumed`, `r_B0_Break`) plays for the front (Inferred: its animation plays
-    /// forward).
-    side: usize,
-    /// What follows the side (`Disarm`, `Overhead`, ...); empty for the plain fragment.
-    pub variant: &'a str,
-}
-
-impl<'a> ReactionFragment<'a> {
-    /// Reads fragment name `name`; `None` for a name of no reaction fragment.
-    pub fn parse(name: &'a str) -> Option<Self> {
-        let rest = name.strip_prefix(REACTION_PREFIX)?;
-        let (head, tail) = rest
-            .split_once(FRAGMENT_PART_SEPARATOR)
-            .unwrap_or((rest, ""));
-        if head == BLOCK_PREFIX {
-            let kind = if tail == GUARD_BREAK_SUFFIX {
-                ReactionKind::GuardBreak
-            } else {
-                ReactionKind::UpperBody
-            };
-            return Some(Self {
-                kind,
-                level: 0,
-                side: 0,
-                variant: "",
-            });
-        }
-        let level: u32 = head.strip_prefix('R')?.parse().ok()?;
-        let (side_part, variant) = tail
-            .split_once(FRAGMENT_PART_SEPARATOR)
-            .unwrap_or((tail, ""));
-        let mut letters = side_part.chars();
-        let side = match (letters.next(), letters.next()) {
-            (Some(letter), None) => REACTION_SIDES.iter().position(|side| *side == letter),
-            _ => None,
-        };
-        let (side, variant) = match side {
-            Some(side) => (side, variant),
-            None => (0, tail),
-        };
-        let kind = match level {
-            0 => ReactionKind::UpperBody,
-            KNOCKDOWN_FRAGMENT_LEVEL.. => ReactionKind::Knockdown,
-            _ => ReactionKind::Stagger,
-        };
-        Some(Self {
-            kind,
-            level,
-            side,
-            variant,
-        })
-    }
-
-    /// The quarter turns between its side and `other`'s (0 to 2).
-    pub fn side_turns(&self, other: &Self) -> usize {
-        let apart = self.side.abs_diff(other.side);
-        apart.min(QUARTER_TURNS - apart)
-    }
 }
 
 /// One frame of a damage row's `HitStun`, ms (30 frames a second).
@@ -927,30 +581,6 @@ pub enum AttackKind {
 }
 
 impl Stance {
-    /// The schedule of combo step `step` (0: the stance's own); `None` past the chain.
-    pub fn schedule(&self, step: usize) -> Option<Schedule<'_>> {
-        match step.checked_sub(1) {
-            None => Some(Schedule {
-                light: self.light.as_ref(),
-                light_from_ms: self.light_from_ms,
-                heavy_from_ms: self.heavy_from_ms,
-                heavy: self.heavy.as_ref(),
-                charged_at_ms: self.charged_at_ms,
-                charged: self.charged.as_ref(),
-            }),
-            Some(later) => self.combo.get(later).map(ChargeStep::schedule),
-        }
-    }
-
-    /// How the charge of combo step `step` (0 for the stance's own) moves its player
-    /// ([`Self::charge_motion`]).
-    pub fn step_charge_motion(&self, step: usize) -> Option<&AttackMotion> {
-        match step.checked_sub(1) {
-            None => self.charge_motion.as_ref(),
-            Some(later) => self.combo.get(later)?.charge_motion.as_ref(),
-        }
-    }
-
     /// The attack of `kind` of the first combo step.
     pub const fn attack(&self, kind: AttackKind) -> Option<&BasicAttack> {
         match kind {
@@ -993,53 +623,6 @@ impl Stance {
             })
     }
 
-    /// The attack that an attack of `kind` in combo step `step` plays: with the right-click held
-    /// (`aiming`) the aimed shot of a stance that aims ([`Stance::aimed_attack`]), else the
-    /// step's attack of `kind`.
-    pub fn played(&self, step: usize, kind: AttackKind, aiming: bool) -> Option<&BasicAttack> {
-        self.aimed_attack(kind)
-            .filter(|_| aiming)
-            .or_else(|| self.schedule(step)?.attack(kind))
-    }
-
-    /// The combo step and kind of the basic attack whose fragment is `fragment` (any case): the
-    /// first step that plays it (a heavy or charged attack that several steps share is the first
-    /// one's, the same attack); `None` for a fragment of no basic attack of this stance. The
-    /// player's action lists start the attack and the full-body layer plays its fragment
-    /// (build 25810808, the sword's `Attack_Start_Charge` fragment row: transitions to
-    /// `Attack_Primary_C1` from 0 ms, `Attack_Heavy` from 333 ms, `Attack_Heavy_Charged` at
-    /// 667 ms).
-    pub fn attack_of_fragment(&self, fragment: &str) -> Option<(usize, AttackKind)> {
-        (0..=self.combo.len())
-            .filter_map(|step| Some((step, self.schedule(step)?)))
-            .find_map(|(step, schedule)| {
-                [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
-                    .into_iter()
-                    .find(|kind| {
-                        schedule
-                            .attack(*kind)
-                            .is_some_and(|attack| attack.fragment.eq_ignore_ascii_case(fragment))
-                    })
-                    .map(|kind| (step, kind))
-            })
-    }
-
-    /// The attack a key let go `held_ms` after its press makes in the first combo step
-    /// ([`Schedule::released`]).
-    pub fn released(&self, held_ms: u64) -> Option<(AttackKind, u64)> {
-        self.schedule(0)?.released(held_ms)
-    }
-
-    /// The stance of a character that holds the status effects `holds` says it does (by the
-    /// effect's id as the variant names it): the first variant whose effect it holds, else
-    /// itself.
-    pub fn with_effects(&self, holds: impl Fn(&str) -> bool) -> &Self {
-        self.variants
-            .iter()
-            .find(|variant| holds(&variant.status_effect))
-            .map_or(self, |variant| &variant.stance)
-    }
-
     /// The reaction of a hit of power level `power_level` whose facts `holds` tells: the first
     /// row of the table for that level (or every level) whose tests hold.
     pub fn reaction(
@@ -1050,14 +633,6 @@ impl Stance {
         self.reactions.iter().find(|row| {
             row.power_level.is_none_or(|level| level == power_level) && holds(&row.condition)
         })
-    }
-
-    /// When an item use of consumable tag `tag` takes effect after it starts.
-    pub fn use_effect_ms(&self, tag: &str) -> Option<u64> {
-        self.uses
-            .iter()
-            .find(|item| item.tag.eq_ignore_ascii_case(tag))
-            .map(|item| item.effect_ms)
     }
 }
 
@@ -1177,19 +752,9 @@ mod tests {
             action: action.to_owned(),
             fragment: action.to_owned(),
             damage_row: action.to_owned(),
-            hit: AttackHit::Melee {
-                window_ms: [0, 1],
-                homing: None,
-                shapes: Vec::new(),
-            },
+            hit: AttackHit::Melee { shapes: Vec::new() },
             length_ms: 0,
-            links: Vec::new(),
             can_transition_ms: None,
-            dodge_cancel_ms: None,
-            block_disabled_ms: Vec::new(),
-            force_walk_ms: Vec::new(),
-            motion: None,
-            grit: Vec::new(),
             hit_cases: Vec::new(),
             ranged_attack: None,
             spell: None,
@@ -1235,7 +800,6 @@ mod tests {
                 UPGRADE_SHOT,
             ),
         ];
-        assert!(attack.has_run_time_conditions());
         fn holds(condition: &Condition, on: &[&str]) -> bool {
             match condition {
                 Condition::All(parts) => parts.iter().all(|part| holds(part, on)),
@@ -1261,108 +825,24 @@ mod tests {
         assert_eq!(attack.hit, melee("x").hit, "picking works on a copy");
     }
 
-    /// An attack whose press from 433 ms (buffered to 700 ms) starts combo step `step`, as the
-    /// greatsword's `Attack_Primary` (`player_greatsword.adb`).
-    fn linked(action: &str, step: usize) -> BasicAttack {
-        BasicAttack {
-            length_ms: 1_990,
-            links: vec![
-                ComboLink {
-                    from_ms: 433,
-                    until_ms: 700,
-                    starts_at_ms: Some(700),
-                    step,
-                },
-                ComboLink {
-                    from_ms: 700,
-                    until_ms: 1_990,
-                    starts_at_ms: None,
-                    step,
-                },
-            ],
-            ..melee(action)
-        }
-    }
-
-    /// The greatsword's charge schedule (`player_greatsword.adb`): heavy from 329 ms, charged at
-    /// 667 ms; put away 833 ms into its sheathe (`player.adb` `From_Greatsword`).
+    /// The greatsword's basic attacks (`player_greatsword.adb`), with its second combo step.
     fn greatsword() -> Stance {
         Stance {
             tags: "2H_Melee,GreatSword".to_owned(),
             light: Some(melee("Attack_Primary_C1")),
-            light_from_ms: 0,
-            heavy_from_ms: Some(329),
             heavy: Some(melee("Attack_Heavy")),
-            charged_at_ms: Some(667),
             charged: Some(melee("Attack_Heavy_Charged")),
-            charge_motion: None,
-            light_when_not_held: false,
-            sheathe_ms: Some(833),
-            uses: vec![ItemUse {
-                tag: "Potion".to_owned(),
-                effect_ms: 333,
-            }],
             combo: vec![ChargeStep {
                 action: "Attack_Start_Charge_C2".to_owned(),
-                light: Some(linked("Attack_Primary_C2", 0)),
-                light_from_ms: 0,
-                heavy_from_ms: Some(333),
+                light: Some(melee("Attack_Primary_C2")),
                 heavy: Some(melee("Attack_Heavy_C2")),
-                charged_at_ms: None,
                 charged: None,
-                charge_motion: None,
             }],
             variants: Vec::new(),
             aimed: None,
             aimed_charged: None,
             reactions: Vec::new(),
         }
-    }
-
-    /// The full-body fragment names its basic attack: the step that plays it and its kind; a
-    /// heavy attack of a later step is that step's own when only it plays it.
-    #[test]
-    fn a_fragment_names_its_step_and_kind() {
-        let stance = greatsword();
-        assert_eq!(
-            stance.attack_of_fragment("Attack_Primary_C1"),
-            Some((0, AttackKind::Light))
-        );
-        assert_eq!(
-            stance.attack_of_fragment("attack_heavy_charged"),
-            Some((0, AttackKind::Charged))
-        );
-        assert_eq!(
-            stance.attack_of_fragment("Attack_Primary_C2"),
-            Some((1, AttackKind::Light))
-        );
-        assert_eq!(
-            stance.attack_of_fragment("Attack_Heavy_C2"),
-            Some((1, AttackKind::Heavy))
-        );
-        assert_eq!(stance.attack_of_fragment("Attack_Start_Charge_C2"), None);
-    }
-
-    /// A combo step's charge motion is its own: the stance's for step 0, the combo's after.
-    #[test]
-    fn a_step_s_charge_motion_is_its_own() {
-        const STEP_MS: f32 = 100.0;
-        const OWN_WAY_M: f32 = 0.16;
-        const SECOND_WAY_M: f32 = 0.89;
-        const NO_SUCH_STEP: usize = 2;
-        let motion = |way_m: f32| AttackMotion {
-            step_ms: STEP_MS,
-            offsets: vec![[0.0, 0.0], [0.0, way_m]],
-            inherit_velocity: false,
-            inherit_max_mps: None,
-            decel_mps2: [0.0; 2],
-        };
-        let mut stance = greatsword();
-        stance.charge_motion = Some(motion(OWN_WAY_M));
-        stance.combo[0].charge_motion = Some(motion(SECOND_WAY_M));
-        assert_eq!(stance.step_charge_motion(0), Some(&motion(OWN_WAY_M)));
-        assert_eq!(stance.step_charge_motion(1), Some(&motion(SECOND_WAY_M)));
-        assert_eq!(stance.step_charge_motion(NO_SUCH_STEP), None);
     }
 
     #[test]
@@ -1379,70 +859,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_picks_the_light_heavy_or_charged_attack() {
-        let stance = greatsword();
-        assert_eq!(stance.released(100), Some((AttackKind::Light, 100)));
-        assert_eq!(stance.released(328), Some((AttackKind::Light, 328)));
-        assert_eq!(stance.released(329), Some((AttackKind::Heavy, 329)));
-        assert_eq!(stance.released(500), Some((AttackKind::Heavy, 500)));
-        assert_eq!(stance.released(667), Some((AttackKind::Charged, 667)));
-        assert_eq!(stance.released(2_000), Some((AttackKind::Charged, 667)));
-        let knife = Stance {
-            light_from_ms: 167,
-            heavy_from_ms: None,
-            heavy: None,
-            ..greatsword()
-        };
-        assert_eq!(
-            knife.released(50),
-            Some((AttackKind::Light, 167)),
-            "a light attack starts no earlier than its transition"
-        );
-        assert_eq!(
-            knife.released(400),
-            Some((AttackKind::Light, 400)),
-            "no heavy"
-        );
-    }
-
-    #[test]
-    fn a_table_finds_a_stance_by_its_key_and_an_item_use() {
+    fn a_table_finds_a_stance_by_its_key() {
         let text = serde_json::to_string(&[greatsword()]).expect("json");
         let table = PlayerAttacks::parse(&text).expect("table");
-        let stance = table
-            .stance(stance_key("2H_Melee,GreatSword"))
-            .expect("stance");
-        assert_eq!(stance.use_effect_ms("potion"), Some(333));
-        assert_eq!(stance.use_effect_ms("Bandage"), None);
+        assert_eq!(
+            table.stance(stance_key("2H_Melee,GreatSword")),
+            Some(&greatsword())
+        );
         assert_eq!(table.stance(stance_key("Bow")), None);
         assert_eq!(table.len(), 1);
-    }
-
-    #[test]
-    fn a_combo_step_has_its_own_schedule() {
-        let stance = greatsword();
-        let second = stance.schedule(1).expect("step 2");
-        assert_eq!(
-            second.light.map(|attack| attack.action.as_str()),
-            Some("Attack_Primary_C2")
-        );
-        assert_eq!(second.released(400), Some((AttackKind::Heavy, 400)));
-        assert_eq!(
-            second.released(700),
-            Some((AttackKind::Heavy, 700)),
-            "no charge in this step: held on, still the heavy attack"
-        );
-        assert_eq!(stance.schedule(2), None, "past the chain");
-        let first = stance.schedule(0).expect("step 1");
-        assert_eq!(
-            first.attack(AttackKind::Charged),
-            stance.attack(AttackKind::Charged)
-        );
-        let link = second.light.expect("light").links[0];
-        assert_eq!(
-            (link.from_ms, link.starts_at_ms, link.step),
-            (433, Some(700), 0)
-        );
     }
 
     /// A fired shot plays the stance's shot of its fragment, whatever its list action: the
@@ -1540,60 +965,6 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_plays_the_aimed_shot_only_while_it_aims() {
-        const SHOT_ROW: &str = "BowAttack1";
-        let bow = Stance {
-            aimed: Some(BasicAttack {
-                damage_row: SHOT_ROW.to_owned(),
-                ..melee("Bow_AimChargeShoot_SubState")
-            }),
-            ..greatsword()
-        };
-        let played = |aiming| {
-            bow.played(0, AttackKind::Light, aiming)
-                .map(|attack| attack.damage_row.clone())
-        };
-        assert_eq!(played(true).as_deref(), Some(SHOT_ROW));
-        assert_eq!(
-            played(false),
-            bow.light.as_ref().map(|attack| attack.damage_row.clone())
-        );
-        assert_eq!(
-            greatsword().played(0, AttackKind::Light, true),
-            greatsword().light.as_ref(),
-            "a stance that does not aim plays its own attack"
-        );
-    }
-
-    #[test]
-    fn a_status_effect_picks_the_stance_variant_with_its_tag() {
-        let base = greatsword();
-        let offense = Stance {
-            charged_at_ms: Some(500),
-            ..greatsword()
-        };
-        let stance = Stance {
-            variants: vec![StanceVariant {
-                status_effect: "Greatsword_Stance_Offense".to_owned(),
-                tag: "GenericTagA".to_owned(),
-                stance: offense,
-            }],
-            ..base.clone()
-        };
-        assert_eq!(stance.with_effects(|_| false).charged_at_ms, Some(667));
-        assert_eq!(
-            stance
-                .with_effects(|effect| effect.eq_ignore_ascii_case("greatsword_stance_offense"))
-                .charged_at_ms,
-            Some(500)
-        );
-        assert_eq!(
-            stance.with_effects(|effect| effect == "Greatsword_Stance_Defense"),
-            &stance
-        );
-    }
-
-    #[test]
     fn a_shape_pose_blends_between_its_frames() {
         let shape = MeleeShape {
             window_ms: [400, 500],
@@ -1607,7 +978,6 @@ mod tests {
                 Rigid::translation([3.0, 0.0, 0.0]),
             ],
             damage_row: None,
-            condition: None,
             damage_key: "atk1".to_owned(),
         };
         let at = |ms| shape.pose_at(ms).expect("pose").translation[0];
@@ -1631,7 +1001,6 @@ mod tests {
             step_ms: 0.0,
             poses: Vec::new(),
             damage_row: None,
-            condition: None,
             damage_key: "Atk1".to_owned(),
         };
         assert!(shape.same_hit("atk1"));
@@ -1645,7 +1014,7 @@ mod tests {
         let stance = table.stance(stance_key("1H_Melee,Sword")).expect("stance");
         assert!(stance.combo.is_empty() && stance.variants.is_empty());
         let light = stance.attack(AttackKind::Light).expect("light");
-        assert!(matches!(&light.hit, AttackHit::Melee { shapes, .. } if shapes.is_empty()));
+        assert!(matches!(&light.hit, AttackHit::Melee { shapes } if shapes.is_empty()));
         assert_eq!(
             light.can_transition_ms, None,
             "an older table has no marker"
@@ -1653,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_moves_its_player_between_its_offsets_and_stops_at_the_last() {
+    fn an_attack_moves_its_body_between_its_offsets_and_stops_at_the_last() {
         let motion = AttackMotion {
             step_ms: 100.0,
             offsets: vec![[0.0, 0.0], [0.0, 0.4], [0.2, 1.0]],
@@ -1668,12 +1037,6 @@ mod tests {
         assert!(close(motion.offset_at(50.0), [0.0, 0.2]));
         assert!(close(motion.offset_at(150.0), [0.1, 0.7]));
         assert!(close(motion.offset_at(900.0), [0.2, 1.0]), "the last");
-        assert!((motion.length_ms() - 200.0).abs() < CLOSE);
-        let file = serde_json::to_string(&melee("Attack_Primary_C1")).expect("json");
-        assert!(
-            !file.contains("motion"),
-            "an attack without motion leaves it out"
-        );
     }
 
     #[test]
@@ -1683,15 +1046,11 @@ mod tests {
         let hip_fire = BasicAttack {
             length_ms: 900,
             can_transition_ms: Some(767),
-            dodge_cancel_ms: None,
-            block_disabled_ms: Vec::new(),
             ..melee("Firearm_Shoot_HipFire_FullBody")
         };
         assert_eq!(hip_fire.next_attack_from_ms(), 767);
         let without_marker = BasicAttack {
             can_transition_ms: None,
-            dodge_cancel_ms: None,
-            block_disabled_ms: Vec::new(),
             ..hip_fire
         };
         assert_eq!(without_marker.next_attack_from_ms(), 900);
@@ -1768,10 +1127,8 @@ mod tests {
     #[test]
     fn a_reaction_stuns_to_its_marker_else_for_the_hits_stun_else_its_length() {
         let stagger = ReactionEntry {
-            animations: "unarmed_r2_f+grtswrd_r2_f".to_owned(),
             length_ms: 800,
             can_transition_ms: None,
-            motion: None,
         };
         assert_eq!(stagger.stun_ms(18), 600, "18 frames");
         assert_eq!(stagger.stun_ms(0), 800, "no stun: the fragment");
@@ -1780,33 +1137,6 @@ mod tests {
             ..stagger
         };
         assert_eq!(knockdown.stun_ms(18), 1_667);
-    }
-
-    #[test]
-    fn grit_is_on_in_its_window_while_its_condition_holds() {
-        let upgrade = Condition::AbilityActive("Con_Bonus_300_1".to_owned());
-        let mut attack = BasicAttack {
-            grit: vec![
-                GritWindow {
-                    window_ms: [0, 433],
-                    condition: Some(upgrade.clone()),
-                },
-                GritWindow {
-                    window_ms: [500, 600],
-                    condition: None,
-                },
-            ],
-            ..melee("Attack_Primary")
-        };
-        assert!(attack.has_run_time_conditions());
-        let mut held = attack.clone();
-        held.keep_held(|condition| *condition == upgrade);
-        assert!(held.grit_on(432));
-        assert!(!held.grit_on(433), "the window ends at 433 ms");
-        attack.keep_held(|_| false);
-        assert!(!attack.grit_on(100), "without the upgrade");
-        assert!(attack.grit_on(550), "the window without a condition stays");
-        assert!(!attack.has_run_time_conditions());
     }
 
     /// Retail input records (frames) per second.
@@ -1957,43 +1287,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_reaction_fragment_name_reads_as_its_kind_level_side_and_variant() {
-        fn read(name: &str) -> Option<(ReactionKind, u32, usize, &str)> {
-            ReactionFragment::parse(name).map(|fragment| {
-                (
-                    fragment.kind,
-                    fragment.level,
-                    fragment.side,
-                    fragment.variant,
-                )
-            })
-        }
-        assert_eq!(read("r_R2_L"), Some((ReactionKind::Stagger, 2, 3, "")));
-        assert_eq!(
-            read("r_R2_B_Disarm"),
-            Some((ReactionKind::Stagger, 2, 2, "Disarm"))
-        );
-        assert_eq!(
-            read("r_R4_F_Overhead"),
-            Some((ReactionKind::Knockdown, 4, 0, "Overhead"))
-        );
-        assert_eq!(
-            read("r_R4_Upyr_Consumed"),
-            Some((ReactionKind::Knockdown, 4, 0, "Upyr_Consumed"))
-        );
-        assert_eq!(
-            read("r_B0_Break"),
-            Some((ReactionKind::GuardBreak, 0, 0, ""))
-        );
-        assert_eq!(read("r_B0"), Some((ReactionKind::UpperBody, 0, 0, "")));
-        assert_eq!(read("r_R0_R"), Some((ReactionKind::UpperBody, 0, 1, "")));
-        assert_eq!(read("Attack_Primary"), None);
-        let side = |name| ReactionFragment::parse(name).expect("fragment");
-        assert_eq!(side("r_R1_F").side_turns(&side("r_R1_B")), 2);
-        assert_eq!(side("r_R1_L").side_turns(&side("r_R1_F")), 1);
-        assert_eq!(side("r_R1_L").side_turns(&side("r_R1_R")), 2);
     }
 }

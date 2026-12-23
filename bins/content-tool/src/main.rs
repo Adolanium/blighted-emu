@@ -1762,14 +1762,13 @@ fn print_slayer_recipes(report: &SlayerRecipesReport, out: &Path) {
 
 fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
     println!(
-        "player-slayer: {} fragments, {} entries, {} sequences ({} named, {} with tags), {} \
-         locomotion fragments with tags -> {}",
+        "player-slayer: {} fragments, {} entries, {} sequences ({} named, {} with tags) \
+         -> {}",
         report.fragments,
         report.entries,
         report.sequences,
         report.named,
         report.tagged,
-        report.move_fragments,
         out.display()
     );
 }

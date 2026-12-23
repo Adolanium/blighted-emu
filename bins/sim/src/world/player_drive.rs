@@ -15,7 +15,6 @@ use nw_content::kill_rewards::KillRewards;
 use nw_content::layout::repo_layout;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::alc::LookDir;
@@ -24,7 +23,6 @@ use nw_messages::paperdoll::slot;
 use nw_messages::{
     ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice, MOUNT_FACET,
 };
-use nw_sim_core::character::ROAD_SPRINT_SPEED_MOD;
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
 use nw_world::WorldFile;
@@ -118,9 +116,7 @@ fn installed() -> &'static Installed {
         let layout = repo_layout();
         let bundle = ContentBundle::load(&layout).expect("bundle");
         let abilities = PlayerAbilities::load(&layout).expect("abilities");
-        let sequences = PlayerSequences::load(&layout)
-            .expect("sequences")
-            .with_slayer(Arc::new(PlayerSlayer::load(&layout).expect("slayer")));
+        let slayer = Arc::new(PlayerSlayer::load(&layout).expect("slayer"));
         let scripts = Arc::new(PlayerScripts::new(ScriptSource {
             layout: layout.clone(),
             inputs: abilities.inputs.clone(),
@@ -132,7 +128,7 @@ fn installed() -> &'static Installed {
             .expect("combat")
             .with_player_attacks(PlayerAttacks::load(&layout).expect("attacks"))
             .with_player_abilities(abilities)
-            .with_player_sequences(sequences);
+            .with_player_slayer(slayer);
         let rewards = KillRewards::from_tables(&bundle.tables);
         let mut weapons: Vec<(String, String)> = Vec::new();
         for weapon in crate::combat::test_support::WEAPONS {
@@ -306,13 +302,14 @@ impl Drive {
         self.world
             .tick(self.now_ms, SERVER_AHEAD_MS + self.now_ms)
             .expect("tick");
-        let slayer = self.world.combat.data.player_sequences().slayer_shared();
+        let data = Arc::clone(&self.world.combat.data);
+        let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
             let before = layers.iter().find(|before| before.layer == layer.layer);
             if before.is_none_or(|before| layer.starts_after(before)) {
                 let fragment = layer
                     .sequence
-                    .and_then(|sequence| slayer.as_ref()?.fragment_name(sequence))
+                    .and_then(|sequence| slayer.fragment_name(sequence))
                     .unwrap_or("-")
                     .to_owned();
                 self.started.push((layer.layer, fragment));
@@ -596,6 +593,9 @@ const TO_FULL_SPEED: usize = 200;
 /// A long sprint goes faster on a road, by the share of the road's effect.
 #[test]
 fn a_sprint_on_a_road_is_faster() {
+    /// `SprintSpeedMod` of `Traversal_RoadSprintBoost_Haste`
+    /// (`javelindata_statuseffects_common.datasheet`)
+    const ROAD_SPRINT_SPEED_MOD: f32 = 0.15;
     const SHARE_NEAR: f32 = 0.01;
     let sprint_m = |road_share: f32| {
         let mut drive = Drive::new(&[], false);

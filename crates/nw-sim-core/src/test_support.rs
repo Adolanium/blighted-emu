@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use nw_world::WorldFile;
 
 use crate::LevelGround;
+use crate::character::{Character, CharacterInput, SPRINT_SPEED_MPS, ScriptedStep, yaw_axes};
 pub use crate::movement::NoGround;
 use crate::movement::{Ground, Position};
 
@@ -47,19 +48,41 @@ impl Ground for FlatGround {
     }
 }
 
-/// A level with flat ground at one height everywhere that is road everywhere
-/// ([`Ground::road_share`] 1: the road boost's `IfOnRoad` holds).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FlatRoad(pub f32);
-
-impl Ground for FlatRoad {
-    fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-        Some(self.0)
+/// The step a script asks for in a sprint by the keys of `input`, for a body that goes at
+/// `velocity_mps`: along the keys' way, faster by the sprint's `Accel` up to its `Speed`
+/// (`playeractions_sprint.actionlist` `ServerValidatedCanSprint`), and none with no key.
+#[must_use]
+pub fn sprint_step(input: CharacterInput, velocity_mps: [f32; 2]) -> ScriptedStep {
+    const SPRINT_ACCEL_MPS2: f32 = 20.0;
+    let CharacterInput { intent, yaw, dt_s } = input;
+    let (forward, right) = yaw_axes(yaw);
+    let (ahead, aside) = (f32::from(intent.forward), f32::from(intent.right));
+    let way = [0, 1].map(|axis| forward[axis] * ahead + right[axis] * aside);
+    let length = way[0].hypot(way[1]);
+    let speed_mps =
+        (velocity_mps[0].hypot(velocity_mps[1]) + SPRINT_ACCEL_MPS2 * dt_s).min(SPRINT_SPEED_MPS);
+    ScriptedStep {
+        move_m: if length > 0.0 {
+            way.map(|part| part / length * speed_mps * dt_s)
+        } else {
+            [0.0; 2]
+        },
+        yaw,
+        lift_m: 0.0,
+        gravity: 1.0,
     }
+}
 
-    fn road_share(&self, _: f32, _: f32) -> f32 {
-        1.0
-    }
+/// Moves `character` one record of a sprint ([`sprint_step`]) over `ground` with the sea at
+/// `sea_level_m`.
+pub fn sprint(
+    character: &mut Character,
+    input: CharacterInput,
+    ground: &(impl Ground + ?Sized),
+    sea_level_m: f32,
+) {
+    let step = sprint_step(input, character.velocity());
+    character.step_scripted(input, step, ground, sea_level_m);
 }
 
 /// A box on flat ground at 0 m: its west face stands at [`BlockAhead::FACE_X`], its top

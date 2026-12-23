@@ -35,8 +35,7 @@ pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, wa
 pub use camera_check::CameraView;
 pub use cells::{CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, level_bounds};
 pub use character::{
-    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, Sprint180Root,
-    landing_place, out_of_solid,
+    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, landing_place, out_of_solid,
 };
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,
@@ -58,4 +57,4 @@ pub use new_player::{
 };
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};
 pub use tick::{DueTicks, TICKS_PER_SECOND, TickClock};
-pub use tracking::{TrackInput, Tracked, TrackedBody};
+pub use tracking::{Tracked, TrackedBody};

@@ -26,8 +26,7 @@ use nw_formats::mannequin::{
 
 use crate::melee_shapes::WeaponBody;
 use crate::player_attacks::{
-    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, SPELL_NAME, WeaponStance, fragment_attack,
-    weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, WeaponStance, fragment_attack, weapon_body,
 };
 
 /// Milliseconds per second.
@@ -173,6 +172,25 @@ impl<'a> AbilityRows<'a> {
             (slice_lasting_ms, blasts),
         ))
     }
+
+    /// Every spell of the game data by id: a player's script can cast any of them, also ones no
+    /// action list of a weapon names. A flying spell with no flight goes into `skipped`.
+    fn every_spell(
+        &self,
+        sources: &AnimationSources,
+        skipped: &mut Vec<(String, String)>,
+    ) -> Vec<SpellRow> {
+        self.spells
+            .iter()
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .filter_map(|(id, row)| {
+                let spell = self.spell(id, sources, skipped, true)?;
+                let flies = row.ranged_attack_profile.is_some();
+                (spell.projectile.is_some() || !flies).then_some(spell)
+            })
+            .collect()
+    }
 }
 
 /// The projectile of the spell `row`: its ranged attack `profile` / `name` and its prefab's
@@ -277,35 +295,19 @@ fn transitions_of(
     (next, conditions)
 }
 
-/// The spells of the `CAGE-CastSpell` clips of `fragments` that play for `tags` and that do not
-/// fly (a flying one is the fragment's hit, [`fragment_attack`]), each with the clip's condition; a
-/// clip whose spell has no row goes into `skipped`.
-fn casts_of(
-    (sources, data): (&AnimationSources, &AbilityRows<'_>),
-    fragments: &[&Fragment],
-    tags: &[&str],
-    skipped: &mut Vec<(String, String)>,
-) -> Vec<(SpellRow, Option<Condition>)> {
-    let mut casts = Vec::new();
-    for clip in fragments
+/// The conditions of the `CAGE-CastSpell` clips of `fragments` that can play for `tags`.
+fn cast_conditions<'a>(
+    sources: &'a AnimationSources,
+    fragments: &'a [&Fragment],
+    tags: &'a [&str],
+) -> impl Iterator<Item = Condition> + 'a {
+    fragments
         .iter()
         .flat_map(|fragment| fragment.clips_of(CAST_CLIP))
-    {
-        let condition = match sources.clip_play(clip, tags) {
-            ClipPlay::Always => None,
+        .filter_map(|clip| match sources.clip_play(clip, tags) {
             ClipPlay::When(condition) => Some(condition),
-            ClipPlay::Never => continue,
-        };
-        let name = clip.param(SPELL_NAME).unwrap_or_default();
-        let Some(spell) = data.spell(name, sources, skipped, true) else {
-            skipped.push((name.to_owned(), "cast clip spell: no row".to_owned()));
-            continue;
-        };
-        if spell.projectile.is_none() {
-            casts.push((spell, condition));
-        }
-    }
-    casts
+            ClipPlay::Always | ClipPlay::Never => None,
+        })
 }
 
 /// The Mannequin tags that an action of `list` sets: as it starts, as it stops or in a branch
@@ -509,8 +511,7 @@ fn root_scope_entry<'a>(
 #[derive(Debug, Default)]
 struct FragmentParts {
     hit: Option<FragmentHit>,
-    casts: Vec<(SpellRow, Option<Condition>)>,
-    /// The fragments its transitions go on with, and the conditions of its transitions.
+    /// The fragments its transitions go on with, and the conditions of its transitions and casts.
     next: Vec<String>,
     conditions: Vec<Condition>,
 }
@@ -580,13 +581,13 @@ fn fragment_parts(
             .ok()
     });
     skipped.extend(spell_notes.take());
-    let (next, conditions) = transitions_of(&found, action_list, shared);
+    let (next, mut conditions) = transitions_of(&found, action_list, shared);
+    conditions.extend(cast_conditions(sources, &found, entry));
     Some(FragmentParts {
         hit: hit.map(|attack| FragmentHit {
             tags: entry.iter().map(|tag| (*tag).to_owned()).collect(),
             attack,
         }),
-        casts: casts_of((sources, data), &found, entry, skipped),
         next,
         conditions,
     })
@@ -596,7 +597,6 @@ fn fragment_parts(
 #[derive(Debug, Default)]
 struct ListParts {
     hits: Vec<FragmentHit>,
-    spells: Vec<SpellRow>,
     /// The `Cooldowns_Player` times, ms, by ability id.
     cooldowns_ms: BTreeMap<String, u64>,
 }
@@ -696,22 +696,7 @@ fn list_parts(
             for condition in &own.conditions {
                 tested_cooldowns(condition, &mut cooldowns);
             }
-            for (spell, condition) in own.casts {
-                if let Some(condition) = &condition {
-                    tested_cooldowns(condition, &mut cooldowns);
-                }
-                parts.spells.push(spell);
-            }
             parts.hits.extend(own.hit);
-        }
-    }
-    for (action, cast) in actions
-        .iter()
-        .flat_map(|action| action.casts.iter().map(move |cast| (action, cast)))
-    {
-        match data.spell(&cast.spell, sources, skipped, true) {
-            Some(spell) => parts.spells.push(spell),
-            None => skipped.push((action.name.clone(), format!("spell {}: no row", cast.spell))),
         }
     }
     for id in cooldowns {
@@ -793,7 +778,6 @@ pub fn build_abilities(
         ..PlayerAbilities::default()
     };
     let mut lists = Vec::new();
-    let mut spells: BTreeMap<String, SpellRow> = BTreeMap::new();
     for grid_list in &sources.grid {
         let path = grid_list.pak_path();
         let Some(index) = sources.action_paths.iter().position(|own| *own == path) else {
@@ -820,9 +804,6 @@ pub fn build_abilities(
             skipped.extend(notes);
         }
         table.hits.extend(parts.hits);
-        for spell in parts.spells {
-            spells.entry(spell.id.to_lowercase()).or_insert(spell);
-        }
         if !parts.cooldowns_ms.is_empty() {
             table.cooldowns.push(WeaponCooldowns {
                 weapon_classes: grid_list.weapon_classes.clone(),
@@ -831,7 +812,7 @@ pub fn build_abilities(
         }
         lists.push(action_list);
     }
-    table.spells = spells.into_values().collect();
+    table.spells = data.every_spell(sources, &mut skipped);
     table.accuracy = accuracy_of(&lists, &mut skipped);
     skipped.sort();
     skipped.dedup();
@@ -892,8 +873,6 @@ mod tests {
             action_paths: Vec::new(),
             grid: Vec::new(),
             controller: nw_formats::mannequin::ControllerDef::default(),
-            tags: nw_formats::mannequin::TagDefinition::default(),
-            sheathe: None,
             reactions: Vec::new(),
             ranged: HashMap::from([
                 (
@@ -961,44 +940,35 @@ mod tests {
         assert!(conditions.is_empty(), "no clip names one");
     }
 
-    /// The fire staff's Incinerate loop, cut (`player_magicstaff_fire.adb`, build 25810808): it
-    /// casts `Spell_Ability_FireStaff_Incinerate` by a `CAGE-CastSpell` clip. A flying spell's
-    /// clip is the hit, not an area cast, and a clip whose condition no list names never plays.
+    /// The table holds each spell of the data, with its flight when it flies; one that flies and
+    /// has no flight is left out and named.
     #[test]
-    fn a_fragment_keeps_the_spells_of_its_area_cast_clips() {
-        use nw_formats::mannequin::AnimDatabase;
-
-        const INCINERATE: &str = "Spell_Ability_FireStaff_Incinerate";
-        const ADB: &str = r#"<AnimDB><FragmentList>
- <Incinerate_Loop><Fragment Tags="MagicStaff+Fire">
-  <ProcLayer><Blend ExitTime="0.1"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_FireStaff_Incinerate"/><Condition value=""/></ProceduralParams></Procedural></ProcLayer>
-  <ProcLayer><Blend ExitTime="0.2"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_Firestaff_Fireball"/></ProceduralParams></Procedural></ProcLayer>
-  <ProcLayer><Blend ExitTime="0.3"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_FireStaff_Incinerate"/><Condition value="Unknown_Condition"/></ProceduralParams></Procedural></ProcLayer>
- </Fragment></Incinerate_Loop>
-</FragmentList></AnimDB>"#;
-        let adb = AnimDatabase::parse(ADB).expect("adb");
-        let tags = ["MagicStaff", "Fire"];
-        let fragment = adb.best("Incinerate_Loop", &tags).expect("fragment");
+    fn the_table_holds_every_spell_that_can_fly_or_lie() {
+        const AREA: &str = "FireStaff_Incinerate";
+        const FLYING: &str = "FireStaff_Siege_Shoot";
+        const LOST: &str = "Spell_Lost";
         let area: SpellData =
-            serde_json::from_value(serde_json::json!({ "spell_id": INCINERATE })).expect("row");
-        let flying = row(SIEGE, PREFAB);
+            serde_json::from_value(serde_json::json!({ "spell_id": AREA })).expect("row");
+        let named = |id: &str, prefab: &str| SpellData {
+            spell_id: id.to_owned(),
+            ..row(SIEGE, prefab)
+        };
+        let (flying, lost) = (named(FLYING, PREFAB), named(LOST, "Items/None"));
         let data = AbilityRows {
             cooldowns: HashMap::new(),
             mana: HashMap::new(),
-            spells: HashMap::from([
-                (INCINERATE.to_lowercase(), &area),
-                (flying.spell_id.to_lowercase(), &flying),
-            ]),
+            spells: [&area, &flying, &lost]
+                .map(|row| (row.spell_id.to_lowercase(), row))
+                .into(),
         };
-        let sources = sources();
         let mut skipped = Vec::new();
-        let casts = casts_of((&sources, &data), &[fragment], &tags, &mut skipped);
-        let cast: Vec<(&str, bool)> = casts
+        let spells = data.every_spell(&sources(), &mut skipped);
+        let held: Vec<(&str, bool)> = spells
             .iter()
-            .map(|(spell, condition)| (spell.id.as_str(), condition.is_some()))
+            .map(|spell| (spell.id.as_str(), spell.projectile.is_some()))
             .collect();
-        assert_eq!(cast, [(INCINERATE, false)]);
-        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(held, [(AREA, false), (FLYING, true)]);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
     }
 
     /// The musket's Powder Burn load, cut (`player_rifle.adb` and `playermalecontrollerdefs.xml`,
@@ -1387,16 +1357,17 @@ mod tests {
     }
 
     #[test]
-    fn a_list_holds_the_casts_of_the_fragment_of_each_fragment_case() {
+    fn a_list_holds_the_cooldowns_of_the_fragment_of_each_fragment_case() {
         use nw_formats::mannequin::AnimDatabase;
 
         const AIM_LONG: &str = "Ability_IceMagic_WindChill_Aim_Long";
-        const SPELL: &str = "IceMagic_Spell_WindChill";
+        const CHILL: &str = "Ability_IceMagic_WindChill";
+        const CHILL_MS: u64 = 15_000;
         // `IceMagic_WindChill_AimSubState` of the ice gauntlet's action list, trimmed: the
-        // perk plays the long aim in place of the aim.
+        // perk plays the long aim in place of the aim. The cast's condition is the test's own.
         const ADB: &str = r#"<AnimDB><FragmentList>
  <Ability_IceMagic_WindChill_Aim><Fragment Tags="MagicGauntlet+Ice"><ProcLayer><Blend ExitTime="0"/></ProcLayer></Fragment></Ability_IceMagic_WindChill_Aim>
- <Ability_IceMagic_WindChill_Aim_Long><Fragment Tags="MagicGauntlet+Ice"><ProcLayer><Blend ExitTime="0"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="IceMagic_Spell_WindChill"/></ProceduralParams></Procedural></ProcLayer></Fragment></Ability_IceMagic_WindChill_Aim_Long>
+ <Ability_IceMagic_WindChill_Aim_Long><Fragment Tags="MagicGauntlet+Ice"><ProcLayer><Blend ExitTime="0"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="IceMagic_Spell_WindChill"/><Condition value="IsChilling"/></ProceduralParams></Procedural></ProcLayer></Fragment></Ability_IceMagic_WindChill_Aim_Long>
 </FragmentList></AnimDB>"#;
         const ACTIONS: &str = r#"<ActionList><Actions>
  <Action Name="IceMagic_WindChill_AimSubState" FragmentName="Ability_IceMagic_WindChill_Aim"><Activities>
@@ -1408,10 +1379,12 @@ mod tests {
 </Actions>
 <Conditions>
  <And Name="EnduringChill"><IfAbilityActive AbilityName="WindChillEnduringChill"/></And>
+ <And Name="IsChilling"><IfCooldownTimer AbilityID="Ability_IceMagic_WindChill"/></And>
 </Conditions></ActionList>"#;
         let mut sources = sources();
         sources.player = vec![AnimDatabase::parse(ADB).expect("adb")];
         let list = ActionList::parse(ACTIONS).expect("actions");
+        sources.actions = vec![list.clone()];
         assert_eq!(
             list.actions[0]
                 .fragment_cases
@@ -1421,8 +1394,6 @@ mod tests {
             [AIM_LONG],
             "the action plays the long aim in a case"
         );
-        let spell: SpellData =
-            serde_json::from_value(serde_json::json!({ "spell_id": SPELL })).expect("row");
         let grid = GridList {
             path: String::new(),
             aliased: Vec::new(),
@@ -1434,9 +1405,12 @@ mod tests {
                 &sources,
                 &BundleRows::with_weapon_classes(BTreeMap::new()),
                 &AbilityRows {
-                    cooldowns: HashMap::new(),
+                    cooldowns: HashMap::from([(
+                        CHILL.to_lowercase(),
+                        (CHILL.to_owned(), CHILL_MS),
+                    )]),
                     mana: HashMap::new(),
-                    spells: HashMap::from([(SPELL.to_lowercase(), &spell)]),
+                    spells: HashMap::new(),
                 },
             ),
             &grid,
@@ -1444,8 +1418,10 @@ mod tests {
             &possible,
             &mut Vec::new(),
         );
-        let casts: Vec<&str> = built.spells.iter().map(|spell| spell.id.as_str()).collect();
-        assert_eq!(casts, [SPELL]);
+        assert_eq!(
+            built.cooldowns_ms,
+            BTreeMap::from([(CHILL.to_owned(), CHILL_MS)])
+        );
     }
 
     /// Oblivion's area (`VoidGauntlet_NullChamber_AoE`, `Duration` -1, no projectile) lasts as
@@ -1532,6 +1508,14 @@ mod tests {
             ),
             "Blunderbuss_ZeroDamage_Mortar"
         );
+        let casts = |id: &str| {
+            table
+                .spells
+                .iter()
+                .any(|spell| spell.id == id && spell.projectile.is_some())
+        };
+        // the server had no row for this one (live 2026-12-23, spell 3158265660)
+        assert!(casts("Blunderbuss_Mortar_Charge_Heavy"));
     }
 
     /// Actions that play the same fragment with the same weapon accuracy give one entry, and a

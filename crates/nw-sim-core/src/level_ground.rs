@@ -26,7 +26,9 @@ use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
 
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{
+    CapsuleContact, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
+};
 
 /// How far a rest may lie over the feet that already rest there, m: the rounding of a rest
 /// found again at the same place.
@@ -188,6 +190,29 @@ impl<T: Ground> Ground for LevelGround<T> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         self.terrain.round_height_at(x, y, radius_m)
+    }
+
+    /// the higher of the terrain's plane and the first solid's on the ray
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        let top_m = feet.z + FLOOR_RAY_ABOVE_M;
+        let solid = self
+            .collision
+            .entering_hit(
+                [feet.x, feet.y, top_m],
+                [feet.x, feet.y, top_m - FLOOR_RAY_M],
+            )
+            .map(|hit| FloorPlane {
+                height_m: hit.point[2],
+                normal: hit.normal,
+            });
+        let terrain = self
+            .terrain
+            .plane_under(feet)
+            .filter(|plane| plane.height_m <= top_m);
+        solid
+            .into_iter()
+            .chain(terrain)
+            .max_by(|a, b| a.height_m.total_cmp(&b.height_m))
     }
 
     /// A wall: a wall of the terrain's ground, or the first solid surface of the structures on
@@ -596,24 +621,27 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn a_strafe_at_a_table_edge_stops_with_the_client_and_keeps_the_standing_fit() {
-        use crate::character::{CapsuleShape, Intent, capsule_fits};
+        use crate::character::{CapsuleShape, Intent, ScriptedStep, capsule_fits, yaw_axes};
+        use crate::test_support::sprint_step;
         use crate::{Character, CharacterInput};
         /// The records' frame, s.
         const FRAME_S: f32 = 1.0 / 30.0;
         /// The most the stop may lie off the client's place, m. The face is 71° steep and the
-        /// client's round bottom meets it under the plain step; the capsule slide stops ours
-        /// 0.020 m off the client's (2026-12-14; the ray walls 0.015 m, the upright lines only
-        /// 0.06 m). Our feet stand 0.011 m over the client's there, and the client's bottom
+        /// client's round bottom meets it under the plain step; with the client's own steps the
+        /// capsule slide stops ours 0.016 m off the client's (worked out on the level's faces,
+        /// 2026-12-23), nearly all of it along the face. Our feet stand 0.011 m over the client's there, and the client's bottom
         /// middle stays 0.417 m off the face where ours reaches the radius: that last 0.007 m is
         /// open.
         const MATCH_M: f32 = 0.025;
-        /// The client's place at the first record of the strafe (the server's stood 0.025 m
-        /// lower).
+        /// The client's place before the strafe.
         const START: Position = Position {
-            x: 9176.636,
-            y: 9407.96,
-            z: 545.379,
+            x: 9176.64,
+            y: 9407.938,
+            z: 545.374,
         };
+        /// how far the client went in each record before it met the face, m (records 21023 to
+        /// 21029)
+        const CLIENT_STEPS_M: [f32; 7] = [0.0224, 0.0405, 0.0602, 0.0791, 0.0990, 0.1186, 0.1499];
         /// Each record's right key and camera yaw.
         const RECORDS: [(i8, f32); 18] = [
             (1, 1.941_783_5),
@@ -641,18 +669,23 @@ mod tests {
             crate::test_support::installed_player_ground(nw_content::layout::OPEN_WORLD_LEVEL);
         let mut character = Character::new(START);
         for (record, (right, yaw)) in RECORDS.into_iter().enumerate() {
-            character.step(
-                CharacterInput {
-                    intent: Intent {
-                        right,
-                        ..Intent::default()
-                    },
-                    yaw,
-                    dt_s: FRAME_S,
+            let input = CharacterInput {
+                intent: Intent {
+                    right,
+                    ..Intent::default()
                 },
-                &ground,
-                0.0,
-            );
+                yaw,
+                dt_s: FRAME_S,
+            };
+            let mut step = sprint_step(input, character.velocity());
+            if let Some(step_m) = CLIENT_STEPS_M.get(record) {
+                let (_, right_way) = yaw_axes(yaw);
+                step = ScriptedStep {
+                    move_m: right_way.map(|part| part * step_m),
+                    ..step
+                };
+            }
+            character.step_scripted(input, step, &ground, 0.0);
             let at = character.position();
             assert!(
                 capsule_fits(&ground, at, CapsuleShape::Default),
