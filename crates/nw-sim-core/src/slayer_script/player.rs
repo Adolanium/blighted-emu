@@ -2519,17 +2519,18 @@ fn copy_record(
     Ok(())
 }
 
-/// The input words of the input record at `record` ([`RECORD_WORDS_START`]).
+/// The input words of the input record at `record` ([`RECORD_WORDS_START`]). A client that loads
+/// sends a record with none: every input is off then (`FUN_142a23f30`).
 fn record_words(
     machine: &mut Machine<'_, PlayerHost>,
     record: Address,
 ) -> Result<Vec<u32>, MachineError> {
-    let start = machine
-        .read(record.at(RECORD_WORDS_START), QWORD)?
-        .address()?;
-    let end = machine
-        .read(record.at(RECORD_WORDS_END), QWORD)?
-        .address()?;
+    let start = machine.read(record.at(RECORD_WORDS_START), QWORD)?;
+    let end = machine.read(record.at(RECORD_WORDS_END), QWORD)?;
+    if start == end {
+        return Ok(Vec::new());
+    }
+    let (start, end) = (start.address()?, end.address()?);
     (0..(end.offset - start.offset) / WORD_BYTES)
         .map(|number| Ok(machine.read(start.at(number * WORD_BYTES), DWORD)?.bits()? as u32))
         .collect()
@@ -3637,6 +3638,22 @@ pub(super) mod local_data_tests {
         {
             assert!((got - want).abs() < 1e-6, "{got} against {want}");
         }
+    }
+
+    /// A record with no input words, as a client sends while it loads, turns every input off
+    /// (`FUN_142a23f30`), and the next key counts again.
+    #[test]
+    fn a_record_without_input_words_turns_every_input_off() {
+        const KEY: u32 = 26;
+        let (mut machine, objects) = player_machine();
+        let mut on = |record| {
+            give_record(&mut machine, &objects, record, CONTROL_FREE).unwrap();
+            machine.host.states[KEY as usize].on
+        };
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
     }
 
     /// The server's record is the record the client's reader makes of the one asked for: the
