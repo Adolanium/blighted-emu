@@ -34,7 +34,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::data::{
-    AiData, Archetype, CageAction, FacingMode, FragmentLength, NO_FACING_RAD, TagEffect,
+    AiData, Archetype, CageAction, FacingMode, FragmentLength, NAMED_CLIP, NAMED_CLIP_NAME,
+    NO_FACING_RAD, TagEffect, markers_of,
 };
 use crate::keys::{
     CAGE_TASK_PREFIX, CAGE_TASK_SUFFIX, EngineKey, KeySource, PLAYING_TASK_STATE,
@@ -260,6 +261,8 @@ pub struct Runtime {
     /// For each name, the first name of the data with the same text in any letter case
     /// ([`Blackboard::text_of`]).
     one_case: Vec<NameId>,
+    /// [`NAMED_CLIP`] and [`NAMED_CLIP_NAME`], when the data has them.
+    marker_clip: Option<(NameId, NameId)>,
 }
 
 impl Runtime {
@@ -315,6 +318,7 @@ impl Runtime {
             .map(|(id, name)| *first_of.entry(name.to_lowercase()).or_insert(id))
             .collect();
         let selected_pos = data.key(EngineKey::SelectedPos.name());
+        let marker_clip = name_id(NAMED_CLIP).zip(name_id(NAMED_CLIP_NAME));
         Self {
             data,
             name_ids,
@@ -323,6 +327,7 @@ impl Runtime {
             task_keys,
             task_state_keys,
             one_case,
+            marker_clip,
         }
     }
 
@@ -424,12 +429,23 @@ struct Active {
     state: State,
 }
 
-/// A tag change that waits for its `DelayTimer`.
+/// A tag change that waits for its `DelayTimer` or for a marker of the mob's fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DelayedTag {
     at_ms: u64,
     tag: NameId,
     set: bool,
+    /// The node whose fragment sets the marker; `None` for a `DelayTimer`.
+    marked_by: Option<Marked>,
+}
+
+/// The node that a marker's tag change belongs to: the change is gone with it, but a branch
+/// that is on then ends ([`Ctx::end_marked_tags`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marked {
+    slot: Slot,
+    /// When the branch that this change ends began; `None` for the change of its start.
+    ends_branch_of_ms: Option<u64>,
 }
 
 /// A child of a UtilitySelector that planned: its index, utility and own plan choices.
@@ -964,18 +980,84 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn tag_effect(&mut self, tag: NameId, effect: TagEffect, delay_s: f32) {
-        let set = match effect {
-            TagEffect::Set => true,
-            TagEffect::Clear => false,
-            TagEffect::NoEffect => return,
+        let Some(set) = effect.sets() else {
+            return;
         };
         if delay_s > 0.0 {
             self.brain.delayed_tags.push(DelayedTag {
                 at_ms: self.now + ms_of(f64::from(delay_s)),
                 tag,
                 set,
+                marked_by: None,
             });
         } else {
+            self.set_tag(tag, set);
+        }
+    }
+
+    /// Lines up the tag activities of `action` in branches that wait for a marker of the
+    /// fragment that node `slot` starts now: each turns on with its marker and off at the
+    /// marker's end (`Light_Fuse` of `risen_combat.actionlist`: `LitFuse` at
+    /// `LightFuseMarker`).
+    fn mark_tags(&mut self, slot: Slot, action: &CageAction) {
+        let Some(named) = self.rt.marker_clip else {
+            return;
+        };
+        let data = self.data();
+        let tags = &self.brain.tags;
+        let has_tag = |tag: NameId| tags.contains(&tag);
+        let after = |seconds: f32| self.now + ms_of(f64::from(seconds));
+        let mut waiting = Vec::new();
+        for activity in &action.tags {
+            if activity.condition.holds(&has_tag) {
+                continue;
+            }
+            let branches = markers_of(action, &has_tag, named).filter(|window| {
+                let has_marker = |marker: NameId| data.same_text(marker, window.marker);
+                activity.condition.holds_marked(&has_tag, &has_marker)
+            });
+            for window in branches {
+                let begin_ms = after(window.start_s);
+                let changes = [
+                    (
+                        activity.on_enter,
+                        Some(window.start_s + activity.delay_s),
+                        None,
+                    ),
+                    (activity.on_exit, window.end_s, Some(begin_ms)),
+                ];
+                waiting.extend(changes.into_iter().filter_map(
+                    |(effect, at_s, ends_branch_of_ms)| {
+                        Some(DelayedTag {
+                            at_ms: at_s.map_or(u64::MAX, after),
+                            tag: activity.tag,
+                            set: effect.sets()?,
+                            marked_by: Some(Marked {
+                                slot,
+                                ends_branch_of_ms,
+                            }),
+                        })
+                    },
+                ));
+            }
+        }
+        self.brain.delayed_tags.extend(waiting);
+    }
+
+    /// Node `slot` ends: its markers come no more, and its branches that are on turn off.
+    fn end_marked_tags(&mut self, slot: Slot) {
+        let now = self.now;
+        let mut ended = Vec::new();
+        self.brain.delayed_tags.retain(|delayed| {
+            let Some(marked) = delayed.marked_by.filter(|marked| marked.slot == slot) else {
+                return true;
+            };
+            if marked.ends_branch_of_ms.is_some_and(|began| began <= now) {
+                ended.push((delayed.tag, delayed.set));
+            }
+            false
+        });
+        for (tag, set) in ended {
             self.set_tag(tag, set);
         }
     }
@@ -1911,6 +1993,9 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 {
                     self.tag_effect(activity.tag, activity.on_enter, activity.delay_s);
                 }
+                if cage.wait_for_completion {
+                    self.mark_tags(slot, cage_action);
+                }
                 self.out.push(Command::PlayTask {
                     slot,
                     node: id,
@@ -2174,6 +2259,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                     for (tag, effect) in exits {
                         self.tag_effect(tag, effect, 0.0);
                     }
+                    self.end_marked_tags(slot);
                 }
                 if cancelled {
                     self.out.push(Command::EndTask { slot });
@@ -3013,6 +3099,61 @@ mod tests {
             mob.resolve(&runtime, &world, &Param::of_key(counter)),
             Some(Value::Int(4))
         );
+    }
+
+    /// The action lists' `IfThenElse` on `IfMannequinMarker`: `Light_Fuse` of
+    /// `risen_combat.actionlist` sets `LitFuse` at its marker, and the bomber's tree lights its
+    /// fuse again and again without it.
+    #[test]
+    fn a_tag_behind_a_marker_changes_with_the_marker_while_its_action_plays() {
+        use crate::data::ProcWindow;
+        const MARKER_S: (f32, f32) = (0.5, 0.8);
+        let mut build = Build::default();
+        let (lit, held) = (build.name("LitFuse"), build.name("Held"));
+        let marker = build.name("LightFuseMarker");
+        let tag = |tag, on_exit| TagActivity {
+            condition: CageCondition::Marker(marker),
+            tag,
+            on_enter: TagEffect::Set,
+            on_exit,
+            delay_s: 0.0,
+        };
+        let fuse = build.cage(
+            "Light_Fuse",
+            FragmentLength::Seconds(GORE_S),
+            vec![tag(lit, TagEffect::NoEffect), tag(held, TagEffect::Clear)],
+        );
+        let (clip, param) = (build.name(NAMED_CLIP), build.name(NAMED_CLIP_NAME));
+        let shown = build.name("lightfusemarker");
+        build.data.cage_actions[0].variants[0]
+            .windows
+            .push(ProcWindow {
+                kind: clip,
+                start_s: MARKER_S.0,
+                end_s: Some(MARKER_S.1),
+                params: vec![(param, shown)],
+            });
+        let root = build.sequence(&[fuse]);
+        let data = build.finish(root);
+        let runtime = Runtime::new(data.clone());
+        let mut world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        let mut tags_at = |mob: &mut Brain, now| {
+            world.now = now;
+            mob.tick(&runtime, &world, &mut out);
+            (mob.has_tag(lit), mob.has_tag(held))
+        };
+        assert_eq!(tags_at(&mut mob, 0), (false, false), "before the marker");
+        assert_eq!(tags_at(&mut mob, 400), (false, false));
+        assert_eq!(tags_at(&mut mob, 600), (true, true), "at the marker");
+        assert_eq!(tags_at(&mut mob, 900), (true, false), "after its end");
+
+        let mut cut = brain(&data);
+        assert_eq!(tags_at(&mut cut, 0), (false, false));
+        let world = TestWorld::default();
+        cut.engine_action(&runtime, &world, 0, &mut Vec::new());
+        assert!(cut.delayed_tags.is_empty(), "a cut action sets no marker");
     }
 
     /// A turn whose entry is a blend space of clips of different lengths ends by the angle to

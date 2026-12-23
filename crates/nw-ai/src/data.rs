@@ -198,6 +198,12 @@ impl Archetype {
     }
 }
 
+/// The procedural clip of a fragment marker (`npc_damned_anims.adb`:
+/// `<Procedural type="CAGE-Named"><ProceduralParams><Name value="DisableBlock"/>`).
+pub const NAMED_CLIP: &str = "CAGE-Named";
+/// The param of [`NAMED_CLIP`] with the marker's name.
+pub const NAMED_CLIP_NAME: &str = "Name";
+
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CageCondition {
@@ -235,9 +241,18 @@ impl CageCondition {
     /// Whether it holds for a mob that has the tags `has_tag` says it has, with no marker, no
     /// status effect and no other test that holds.
     pub fn holds(&self, has_tag: &impl Fn(NameId) -> bool) -> bool {
+        self.holds_marked(has_tag, &|_| false)
+    }
+
+    /// [`Self::holds`] while the mob's fragment sets the markers `has_marker` says it sets.
+    pub fn holds_marked(
+        &self,
+        has_tag: &impl Fn(NameId) -> bool,
+        has_marker: &impl Fn(NameId) -> bool,
+    ) -> bool {
         self.holds_with(&MobCage {
             has_tag,
-            has_marker: &|_| false,
+            has_marker,
             has_effect: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
@@ -265,6 +280,43 @@ impl CageCondition {
             Self::Other(test) => (mob.holds_test)(*test),
         }
     }
+}
+
+/// A marker that a fragment sets, in seconds after the fragment's start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerWindow {
+    /// The marker's name.
+    pub marker: NameId,
+    /// Its start.
+    pub start_s: f32,
+    /// Its end; `None`: to the fragment's end.
+    pub end_s: Option<f32>,
+}
+
+/// The markers that the fragment entry of `action` for a mob with the tags `has_tag` sets: its
+/// procedural clips of kind `named.0` ([`NAMED_CLIP`]), named by their param `named.1`
+/// ([`NAMED_CLIP_NAME`]).
+pub fn markers_of(
+    action: &CageAction,
+    has_tag: &impl Fn(NameId) -> bool,
+    named: (NameId, NameId),
+) -> impl Iterator<Item = MarkerWindow> {
+    action
+        .variant(has_tag)
+        .into_iter()
+        .flat_map(|variant| &variant.windows)
+        .filter(move |window| window.kind == named.0)
+        .flat_map(move |window| {
+            window
+                .params
+                .iter()
+                .filter(move |(param, _)| *param == named.1)
+                .map(|(_, marker)| MarkerWindow {
+                    marker: *marker,
+                    start_s: window.start_s,
+                    end_s: window.end_s,
+                })
+        })
 }
 
 /// What a mob's CAGE conditions read: its Mannequin tags, the markers its playing fragment sets
@@ -335,6 +387,17 @@ pub enum TagEffect {
     Clear,
     /// `NoEffect`.
     NoEffect,
+}
+
+impl TagEffect {
+    /// Whether it sets the tag (`true`) or clears it; `None`: it leaves the tag.
+    pub const fn sets(self) -> Option<bool> {
+        match self {
+            Self::Set => Some(true),
+            Self::Clear => Some(false),
+            Self::NoEffect => None,
+        }
+    }
 }
 
 /// What an `ActivateBlock` activity does to a mob's block when it starts or ends.
@@ -917,9 +980,8 @@ impl AiData {
     }
 
     /// Whether the fragment entry of `action` that a mob with the tags `has_tag` plays sets
-    /// marker `marker` `elapsed_s` after its start: a procedural clip of kind `named.0`
-    /// (`CAGE-Named`) whose param `named.1` (`Name`) is the marker (any case), from its start to
-    /// its end (to the fragment's end without one).
+    /// marker `marker` `elapsed_s` after its start (any case: the lists write `Block`, the
+    /// fragments `block`, `npc_damned_anims.adb`).
     pub fn sets_marker(
         &self,
         action: &CageAction,
@@ -927,18 +989,16 @@ impl AiData {
         (elapsed_s, marker): (f32, NameId),
         named: (NameId, NameId),
     ) -> bool {
-        action.variant(has_tag).is_some_and(|variant| {
-            variant.windows.iter().any(|window| {
-                window.kind == named.0
-                    && window.start_s <= elapsed_s
-                    && window.end_s.is_none_or(|end| elapsed_s < end)
-                    && window.params.iter().any(|(param, value)| {
-                        // The lists write `Block`, the fragments `block` (`npc_damned_anims.adb`).
-                        *param == named.1
-                            && self.name(*value).eq_ignore_ascii_case(self.name(marker))
-                    })
-            })
+        markers_of(action, has_tag, named).any(|window| {
+            window.start_s <= elapsed_s
+                && window.end_s.is_none_or(|end| elapsed_s < end)
+                && self.same_text(window.marker, marker)
         })
+    }
+
+    /// Whether names `a` and `b` are the same text in any letter case.
+    pub fn same_text(&self, a: NameId, b: NameId) -> bool {
+        self.name(a).eq_ignore_ascii_case(self.name(b))
     }
 
     /// The key named `text`, when the data has it.
