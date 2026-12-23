@@ -1906,6 +1906,186 @@ fn clip_to_planes(want: [f32; 2], planes: &[SidePlane]) -> [f32; 2] {
         .unwrap_or([0.0, 0.0])
 }
 
+/// how near a floor's contact stops the capsule, m. Observed (client traces of 2026-12-23): it goes
+/// along a face or an edge 0.001 to 0.012 m off it
+const TOUCH_GAP_M: f32 = 0.005;
+/// how much nearer than its stop a contact counts as touched, m: the rounding of a place in the
+/// world
+const TOUCH_ROUNDING_M: f32 = 5e-4;
+/// the longest part of a step that [`slide_over_floors`] looks for a new contact in, m. Inferred:
+/// our choice, longer parts meet an edge late (0.021 m off the client with 0.055 m)
+const TOUCH_PART_M: f32 = 0.02;
+/// how many contacts one part of a step may meet
+const TOUCHES_PER_PART: usize = 6;
+/// the least cosine between the normals of two contacts that are the same plane
+const SAME_PLANE_COS: f32 = 0.999;
+
+/// a contact plane: its unit normal and the least a step goes along it, m
+type ContactPush = ([f32; 3], f32);
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `to` plus `share` of `way`
+fn add_share(to: [f32; 3], way: [f32; 3], share: f32) -> [f32; 3] {
+    [0, 1, 2].map(|axis| way[axis].mul_add(share, to[axis]))
+}
+
+/// the step nearest `want` that goes along each of `pushes` as far as it asks: `want` itself,
+/// `want` on one plane, on the line of two or at the corner of three
+fn clip_to_pushes(want: [f32; 3], pushes: &[ContactPush]) -> [f32; 3] {
+    let free = |step: [f32; 3]| {
+        pushes
+            .iter()
+            .all(|(normal, least_m)| dot(step, *normal) >= least_m - PLANE_ROUNDING_M)
+    };
+    if free(want) {
+        return want;
+    }
+    let mut steps = Vec::new();
+    for (first, (a, least_a)) in pushes.iter().enumerate() {
+        let short_a = least_a - dot(want, *a);
+        steps.push(add_share(want, *a, short_a));
+        for (second, (b, least_b)) in pushes.iter().enumerate().skip(first + 1) {
+            let short_b = least_b - dot(want, *b);
+            let both = dot(*a, *b);
+            let apart = both.mul_add(-both, 1.0);
+            if apart <= f32::EPSILON {
+                continue;
+            }
+            let on_a = add_share(want, *a, both.mul_add(-short_b, short_a) / apart);
+            steps.push(add_share(on_a, *b, both.mul_add(-short_a, short_b) / apart));
+            let line = cross(*a, *b);
+            for (c, least_c) in &pushes[second + 1..] {
+                let volume = dot(line, *c);
+                if volume.abs() <= f32::EPSILON {
+                    continue;
+                }
+                let corner = add_share([0.0; 3], cross(*b, *c), least_a / volume);
+                let corner = add_share(corner, cross(*c, *a), least_b / volume);
+                steps.push(add_share(corner, line, least_c / volume));
+            }
+        }
+    }
+    let off = |step: &[f32; 3]| {
+        let gap = add_share(*step, want, -1.0);
+        dot(gap, gap)
+    };
+    steps
+        .into_iter()
+        .filter(|step| free(*step))
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .unwrap_or_default()
+}
+
+/// where the step of the capsule of `shape` from `from` to `to`, heights too, ends when it touches
+/// a contact it can stand on; `None` where it touches none. a contact it touches stays a plane for
+/// the rest of the step: the step goes on along it and not into it. it stays out of the sides too:
+/// all of them when it `flies`, else those over the step-up's height ([`slide_along_solids`] has
+/// the lower ones). The client's controller keeps its contacts as such planes (`FUN_1410fc930`:
+/// `ManifoldPlane` `Normal` `PlaneDistance`); that they last for one record is Inferred. Observed
+/// (client trace of 2026-12-23, 22 records at a curb, a ramp's side, a rock and a box's top edge:
+/// 4010 to 4020, 18091 to 18093, 18467 to 18471, 18837 to 18839): it ends 0.004 m off the client in
+/// the mean and 0.011 m at most
+fn slide_over_floors(
+    ground: &(impl Ground + ?Sized),
+    (from, to): (Position, Position),
+    shape: CapsuleShape,
+    flies: bool,
+) -> Option<Position> {
+    let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
+    let step = [to.x - from.x, to.y - from.y, to.z - from.z];
+    let step_m = dot(step, step).sqrt();
+    let after = |gone: [f32; 3]| Position {
+        x: from.x + gone[0],
+        y: from.y + gone[1],
+        z: from.z + gone[2],
+    };
+    let into = |contact: &CapsuleContact, step: [f32; 3]| -dot(contact.normal, step);
+    let is_floor = |contact: &CapsuleContact| contact.normal[2] >= min_up;
+    let stop_m = |contact: &CapsuleContact| if is_floor(contact) { TOUCH_GAP_M } else { 0.0 };
+    let near = |at: Position, reach_m: f32, contacts: &mut Vec<CapsuleContact>| {
+        contacts.clear();
+        ground.capsule_contacts(capsule_line(at, shape), PLAYER_RADIUS_M, reach_m, contacts);
+    };
+    let mut contacts = Vec::new();
+    near(from, step_m + TOUCH_GAP_M, &mut contacts);
+    // a face is convex: a step leaves at least the gap less the way into its plane
+    let may_touch = contacts.iter().any(|contact| {
+        let into_m = into(contact, step);
+        is_floor(contact)
+            && !contact.of_character
+            && into_m > PLANE_ROUNDING_M
+            && contact.gap_m - into_m < TOUCH_GAP_M
+    });
+    if !may_touch {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few parts of one record's step"
+    )]
+    let parts = (step_m / TOUCH_PART_M).ceil().max(1.0) as u16;
+    let part = add_share([0.0; 3], step, f32::from(parts).recip());
+    let mut gone = [0.0; 3];
+    let mut on_floor = false;
+    // each plane it touched and how far along its normal the step was there
+    let mut touched: Vec<ContactPush> = Vec::new();
+    for _ in 0..parts {
+        let mut pushes: Vec<ContactPush> = touched
+            .iter()
+            .map(|(normal, at_m)| (*normal, at_m - dot(gone, *normal)))
+            .collect();
+        let known = pushes.len();
+        let mut moved = clip_to_pushes(part, &pushes);
+        for _ in 0..TOUCHES_PER_PART {
+            near(
+                after(add_share(gone, moved, 1.0)),
+                TOUCH_GAP_M,
+                &mut contacts,
+            );
+            let met = contacts
+                .iter()
+                .filter(|contact| !contact.of_character)
+                .filter(|contact| {
+                    is_floor(contact) || flies || contact.point[2] >= from.z + AUTO_STEP_UP_M
+                })
+                .map(|contact| (contact, stop_m(contact) - contact.gap_m))
+                .filter(|(contact, deep_m)| {
+                    *deep_m > TOUCH_ROUNDING_M && into(contact, moved) > PLANE_ROUNDING_M
+                })
+                .max_by(|(_, a), (_, b)| a.total_cmp(b));
+            let Some((contact, deep_m)) = met else {
+                break;
+            };
+            on_floor |= is_floor(contact);
+            let into_m = into(contact, moved);
+            pushes.push((contact.normal, deep_m.min(into_m) - into_m));
+            moved = clip_to_pushes(part, &pushes);
+        }
+        gone = add_share(gone, moved, 1.0);
+        for (normal, _) in &pushes[known..] {
+            if touched
+                .iter()
+                .all(|(other, _)| dot(*other, *normal) <= SAME_PLANE_COS)
+            {
+                touched.push((*normal, dot(gone, *normal)));
+            }
+        }
+    }
+    on_floor.then(|| after(gone))
+}
+
 /// The arc of [`Character::set_halt_arc`].
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct HaltArc {
@@ -4192,6 +4372,23 @@ impl Character {
                 .floor_at(next.x, next.y, start.z)
                 .map(|floor| height_m - floor.max(swim))
                 .filter(|over_m| *over_m > 0.0 && step.gravity > 0.0 && !self.swimming);
+            let to = Position {
+                z: height_m,
+                ..*next
+            };
+            let slid = (step.gravity > 0.0 && !self.swimming)
+                .then(|| slide_over_floors(ground, (start, to), self.capsule_shape(), false))
+                .flatten()
+                // a rest over it is the terrain's or a step's too high to slide over
+                .filter(|at| {
+                    ground
+                        .floor_at(at.x, at.y, start.z)
+                        .is_none_or(|rest| at.z >= rest - REST_GAP_M)
+                });
+            if let Some(slid) = slid {
+                *next = keep_head_room(ground, start, slid, self.capsule_shape());
+                return;
+            }
             let Some(over_m) = over_m else {
                 self.script_fall_mps = 0.0;
                 self.walk(next, NO_MORE_SLOPE_M, ground, swim_climbs);
@@ -4213,10 +4410,19 @@ impl Character {
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
         let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
         next.z += rise_m + lift_m - self.script_fall_mps * dt_s;
-        let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
-        if landed {
-            self.script_fall_mps = 0.0;
-        }
+        let slid = slide_over_floors(ground, (start, *next), self.capsule_shape(), true);
+        let landed = if let Some(slid) = slid {
+            // on an edge with no floor near its middle the fall goes on (`FUN_142a29f70`), else
+            // the next record ends it. the terrain has no contacts
+            *next = slid;
+            self.lands(next, ground) || step.gravity > 0.0
+        } else {
+            let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
+            if landed {
+                self.script_fall_mps = 0.0;
+            }
+            landed
+        };
         let stands = landed
             || ((leaves_rim || keeps_height)
                 && ground
@@ -4831,6 +5037,69 @@ mod tests {
             CLOSE_M,
         );
         assert!(bodies.iter().all(Character::is_lifted), "it still flies");
+    }
+
+    /// the client slides up and along a curb and a ramp's side on its round bottom and stays on its
+    /// feet. ours went the whole way and then up onto them, up to 0.09 m off in a record
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_run_slides_over_low_edges() {
+        const CLOSE_M: f32 = 0.012;
+        let bodies = step_like_the_client(
+            &[
+                ClientStep {
+                    record: 18091,
+                    from: [7367.19, 3756.146, 111.506],
+                    ask_m: [-0.139, 0.139],
+                    up_m: 0.0,
+                    went_m: [-0.118, 0.080, 0.070],
+                },
+                ClientStep {
+                    record: 18092,
+                    from: [7367.072, 3756.226, 111.576],
+                    ask_m: [-0.139, 0.139],
+                    up_m: 0.0,
+                    went_m: [-0.116, 0.072, 0.080],
+                },
+                ClientStep {
+                    record: 18837,
+                    from: [7403.082, 3725.898, 106.934],
+                    ask_m: [-0.1532, 0.1001],
+                    up_m: 0.0,
+                    went_m: [-0.124, 0.054, 0.094],
+                },
+                ClientStep {
+                    record: 18838,
+                    from: [7402.958, 3725.952, 107.028],
+                    ask_m: [-0.1537, 0.0994],
+                    up_m: 0.0,
+                    went_m: [-0.124, 0.057, 0.097],
+                },
+            ],
+            false,
+            CLOSE_M,
+        );
+        assert!(bodies.iter().all(Character::is_grounded));
+    }
+
+    /// the client's jump comes down on the top edge of a rock, 0.76 m over the floor: it slides
+    /// along the edge and lands in the next record (action 11 at 18468). ours fell past it
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_jump_lands_on_an_edge_and_slides_along_it() {
+        const CLOSE_M: f32 = 0.012;
+        let bodies = step_like_the_client(
+            &[ClientStep {
+                record: 18467,
+                from: [7381.719, 3739.362, 112.214],
+                ask_m: [0.115, -0.1426],
+                up_m: -0.0784,
+                went_m: [0.071, -0.042, 0.003],
+            }],
+            true,
+            CLOSE_M,
+        );
+        assert!(bodies.iter().all(Character::is_grounded), "it landed");
     }
 
     /// A floor at 0 m that ends 5 cm east, over a floor 5 m lower.
