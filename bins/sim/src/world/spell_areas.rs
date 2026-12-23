@@ -41,10 +41,10 @@ use nw_messages::{
 use nw_sim_core::{Position, mob_hit};
 
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
-use super::attack::Pace;
+use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
 use super::status_effects::SpellGiver;
-use super::{Body, Player, SimWorld};
+use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
 
@@ -107,14 +107,49 @@ const TRAP_STATIC_MEMBERS: &[&[u8]] = &[
         0x00, 0x00, 0x00,
     ],
 ];
-/// the slice of `Musket_StickyBomb_Explosion`
-const STICKY_BLAST_ASSET: [u8; ASSET_ID_LEN] = [
-    0xe9, 0xc6, 0xf4, 0xbf, 0x43, 0x0f, 0x56, 0x06, 0x85, 0xda, 0x81, 0x3d, 0xb3, 0x06, 0xcf, 0xdb,
+/// the health state a slice leaves out of its table row
+const UNFILLED_HEALTH: &str = "1:15";
+
+/// a slice with a health state of its own
+struct HealthFill {
+    asset: [u8; ASSET_ID_LEN],
+    /// the state as retail sent it
+    vitals: &'static [u8],
+    /// its health as a share of its caster's most health; `None`: the health of `vitals`
+    owner_share: Option<f32>,
+}
+
+const HEALTH_FILLS: [HealthFill; 2] = [
+    // `Musket_StickyBomb_Explosion`
+    HealthFill {
+        asset: 0xe9c6_f4bf_430f_5606_85da_813d_b306_cfdb_u128.to_be_bytes(),
+        vitals: STICKY_BLAST_VITALS,
+        owner_share: None,
+    },
+    // [`TOMB_SPELL`]
+    HealthFill {
+        asset: 0x9363_23a8_0c2d_52a4_b367_6921_668f_d72b_u128.to_be_bytes(),
+        vitals: TOMB_VITALS,
+        owner_share: Some(TOMB_HEALTH_SHARE),
+    },
 ];
-/// the health state it leaves out of its table row (`1:15`)
-const STICKY_BLAST_UNFILLED: &str = "1:15";
-/// that state on all 90 retail cards of the slice (8 captures), but for the time of its birth:
-/// 16 health, level 1, vitals row `Trap`
+/// the ice around a player (Entomb)
+const TOMB_SPELL: &str = "IceMagic_Spell_Entomb";
+/// `HealthOverride_PercentSpellOwnerMaxHealth` of its vitals row `IceMagicEntomb`. Observed
+/// (`06a_msq_10_talktospeaker`): 8426.865 health for a caster with 16853.73
+const TOMB_HEALTH_SHARE: f32 = 0.5;
+/// what the script tells the ice as the player leaves it (`FUN_141a6be60`, `FUN_142153810`) or
+/// bursts it (`FUN_141a67860`)
+const TOMB_ENDS: [&str; 2] = ["Cancel_Entomb", "Burst_Entomb"];
+/// the ice's health state (`Playthrough_Part_12` 219.129): 7042.172 health, level 60
+const TOMB_VITALS: &[u8] = &[
+    0x01, 0x0f, 0x01, 0xff, 0x45, 0xdc, 0x11, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xbf, 0xc5,
+    0xbb, 0x48, 0x25, 0xa6, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x45,
+    0xdc, 0x11, 0x61, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xb2, 0x67, 0xe8, 0x5f,
+    0x00, 0x00, 0x00, 0x3c, 0x1b, 0x83,
+];
+/// the health state on all 90 retail cards of the sticky bomb's blast (8 captures), but for the
+/// time of its birth: 16 health, level 1, vitals row `Trap`
 const STICKY_BLAST_VITALS: &[u8] = &[
     0x01, 0x0f, 0x01, 0xff, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xb3, 0xc5,
     0x89, 0x7b, 0xe9, 0x53, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x41,
@@ -167,6 +202,33 @@ pub(super) struct SpawnedEntity {
     pub(super) raw_id: [u8; RAW_ID_LEN],
     /// The spell entity of the ability instance that its own instance put out of its slot.
     pub(super) evicted: Option<u64>,
+}
+
+/// the retail health state `bytes` of a spell's thing born at `server_ms`, with `health` in place
+/// of its own. Its most health goes out rounded up (Observed: 118 of 118 retail cards of the
+/// pylons and the ice, as 2021.121 with 2022).
+pub(super) fn born_vitals(
+    bytes: &[u8],
+    health: Option<f32>,
+    server_ms: u64,
+) -> Option<BundleMember> {
+    let (mut member, _) = BundleMember::read_from(bytes).ok()?;
+    let MemberState::Vitals(VitalsState {
+        slot_0: Some(slot), ..
+    }) = &mut member.state
+    else {
+        return None;
+    };
+    if let Some(health) = health {
+        // a share of a player's health, some thousands
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let most = health.ceil() as u16;
+        slot.health_amount = Some(health);
+        slot.health_max = Some(health);
+        slot.max_health = Some(most);
+    }
+    slot.vitals_data = Some(VitalsData::alive_since(server_ms));
+    Some(member)
 }
 
 /// Who cast a spell area.
@@ -587,9 +649,9 @@ impl SimWorld {
         results
     }
 
-    /// Ends now the areas and the spell entities of the ability instances in `evicted`: the
-    /// oldest instances of full rows
-    /// ([`super::ability_instances::AbilityInstances`]).
+    /// Ends now the areas and the spell entities in `evicted`: the oldest ability instances of
+    /// full rows ([`super::ability_instances::AbilityInstances`]), or the ice a player leaves
+    /// ([`SimWorld::tell_tomb`]).
     pub(super) fn end_evicted_instances(&mut self, evicted: &[u64], now_ms: u64) {
         for area in &mut self.spell_areas {
             if area.entity.is_some_and(|entity| evicted.contains(&entity)) {
@@ -787,22 +849,41 @@ impl SimWorld {
 
     /// the states retail sent with `slice` that its table row has no bytes for; `None` when one
     /// of them is not known
-    fn unfilled_states(&self, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
+    fn unfilled_states(&self, area: &SpellArea, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
         if slice.unfilled.is_empty() {
             return Some(Vec::new());
         }
-        if slice.asset != STICKY_BLAST_ASSET || slice.unfilled != [STICKY_BLAST_UNFILLED] {
-            return None;
-        }
-        let (mut vitals, _) = BundleMember::read_from(STICKY_BLAST_VITALS).ok()?;
-        let MemberState::Vitals(VitalsState {
-            slot_0: Some(slot), ..
-        }) = &mut vitals.state
-        else {
-            return None;
+        let fill = HEALTH_FILLS
+            .iter()
+            .find(|fill| fill.asset == slice.asset && slice.unfilled == [UNFILLED_HEALTH])?;
+        let health = match (fill.owner_share, &area.caster) {
+            (None, _) => None,
+            (Some(share), AreaCaster::Player { entity, .. }) => {
+                let most = self.world.get::<Vitals>(*entity)?.health.max();
+                Some(amount_of(most) * share)
+            }
+            (Some(_), AreaCaster::Mob { .. } | AreaCaster::GameMode) => return None,
         };
-        slot.vitals_data = Some(VitalsData::alive_since(self.server_ms));
-        Some(vec![vitals])
+        born_vitals(fill.vitals, health, self.server_ms).map(|vitals| vec![vitals])
+    }
+
+    /// the script of `owner` tells the ice around it the message of CRC-32 `message`: the ice
+    /// goes at once. Observed: 13 of 13 own casts of three captures (`Playthrough_Part_10`, `12`
+    /// and `14`), gone within 0.03 s of the start of the clip that leaves it
+    pub(super) fn tell_tomb(&mut self, owner: Entity, message: u32, now_ms: u64) {
+        if !TOMB_ENDS.map(lowercase_crc32).contains(&message) {
+            return;
+        }
+        let tombs: Vec<u64> = self
+            .spell_areas
+            .iter()
+            .filter(|area| {
+                area.spell.id == TOMB_SPELL
+                    && matches!(area.caster, AreaCaster::Player { entity, .. } if entity == owner)
+            })
+            .filter_map(|area| area.entity)
+            .collect();
+        self.end_evicted_instances(&tombs, now_ms);
     }
 
     /// Spawns the spell entity of `area`, when its spell has a slice that the server can fill
@@ -811,7 +892,7 @@ impl SimWorld {
     fn spawn_spell_entity(&mut self, area: &SpellArea) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
         let slice = self.content.spell_slices.of(spell).cloned()?;
-        let Some(mut states) = self.unfilled_states(&slice) else {
+        let Some(mut states) = self.unfilled_states(area, &slice) else {
             tracing::debug!(
                 spell = %area.spell.id,
                 unfilled = ?slice.unfilled,

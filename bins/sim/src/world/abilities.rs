@@ -3302,6 +3302,74 @@ mod tests {
         assert_eq!(hex::encode(vitals), RETAIL.join(born.as_str()));
     }
 
+    /// the ice of Entomb stands with half of its caster's most health, as the retail one
+    /// (`Playthrough_Part_12` 219.129, but for its health), and goes as the script leaves it
+    #[test]
+    fn the_ice_of_entomb_has_half_its_caster_s_health_until_the_script_ends_it() {
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 1535840369,
+            "asset": "936323a80c2d52a4b3676921668fd72b",
+            "spell_component": 4,
+            "ownership_component": 5,
+            "position_component": null,
+            "members": ["0983310103493c00"],
+            "unfilled": ["1:15"],
+            "cards": 723
+        }]}"#;
+        /// 7042.5 health, 7043 shown
+        const CASTER_HEALTH: u32 = 14_085;
+        const HEALTH: &str = "45dc1400";
+        const SERVER_MS: u64 = 843_000_000_000;
+        const VITALS_COMPONENT: u64 = 1;
+        const LASTING_MS: u64 = 10_467;
+        const LEFT_MS: u64 = NOW + 2_000;
+        const OTHER_MESSAGE: &str = "Pylon_Dodge";
+        for ends in ["Cancel_Entomb", "Burst_Entomb"] {
+            let (mut world, caster) = spell_fight(&[]);
+            world.server_ms = SERVER_MS;
+            world
+                .world
+                .get_mut::<crate::world::Vitals>(caster)
+                .expect("caster")
+                .health = nw_sim_core::Health::at(CASTER_HEALTH, CASTER_HEALTH);
+            let entomb = SpellRow {
+                id: "IceMagic_Spell_Entomb".to_owned(),
+                cast_distance_m: Some(0.0),
+                duration_ms: Some(-1),
+                slice_lasting_ms: Some(LASTING_MS),
+                ..spell()
+            };
+            Arc::make_mut(&mut world.content).spell_slices =
+                nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+            world.cast_ability_spell(caster, "Test", &entomb, CastKind::Plain, NOW);
+            world.tick_spell_areas(NOW);
+            let (number, _) = *world.spell_entities.first().expect("the ice");
+            let vitals = world
+                .stations
+                .members(number)
+                .expect("its states")
+                .iter()
+                .find(|member| member.component == VITALS_COMPONENT)
+                .expect("its health")
+                .encode()
+                .expect("bytes");
+            let born = hex::encode((SERVER_MS * NS_PER_MS).to_be_bytes());
+            let retail = format!(
+                "010f01ff{HEALTH}0000000000{born}0000000000000000ff00{HEALTH}00003f800000\
+                 4b0000b267e85f0000003c1b83"
+            );
+            assert_eq!(hex::encode(vitals), retail);
+
+            world.tell_tomb(caster, lowercase_crc32(OTHER_MESSAGE), LEFT_MS);
+            world.tick_spell_areas(LEFT_MS);
+            assert!(world.has_spell_entity(number), "not its message");
+            world.tell_tomb(caster, lowercase_crc32(ends), LEFT_MS);
+            world.tick_spell_areas(LEFT_MS);
+            assert!(!world.has_spell_entity(number), "{ends}");
+            assert!(world.stations.members(number).is_none(), "{ends}");
+        }
+    }
+
     /// A slice with a state the captures give no bytes for (a vitals state) spawns no entity.
     #[test]
     fn a_slice_with_an_unfilled_state_spawns_no_entity() {

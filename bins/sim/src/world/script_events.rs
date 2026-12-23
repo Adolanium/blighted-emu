@@ -311,7 +311,10 @@ impl SimWorld {
                 }
                 StepAction::LeaveCrafting => self.close_station(entity),
                 StepAction::LeaveInteraction => self.leave_interaction(entity, now_ms),
-                StepAction::TellSpells(message) => self.tell_pylons(entity, *message, now_ms),
+                StepAction::TellSpells(message) => {
+                    self.tell_pylons(entity, *message, now_ms);
+                    self.tell_tomb(entity, *message, now_ms);
+                }
                 StepAction::SummonMount => self.summon(entity, now_ms),
                 StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
                 StepAction::UseItem => {
