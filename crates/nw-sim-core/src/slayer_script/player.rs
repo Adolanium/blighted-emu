@@ -477,7 +477,6 @@ pub const HOST_FUNCTIONS: [u64; 123] = [
     super::extras::ITEM_ANIMATION_PLAYS,
     super::extras::ITEM_ANIMATION_STARTS,
     super::extras::ITEM_ANIMATION_STOPS,
-    super::extras::RUMBLE,
     super::extras::SET_STEALTH,
     super::extras::STAMINA_STOPS,
     super::extras::STAMINA_DELAY,
@@ -497,6 +496,7 @@ pub const HOST_FUNCTIONS: [u64; 123] = [
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
     super::components::STAT_MULTIPLIER,
+    super::components::SPEED_MULTIPLIER,
     super::components::ALC_SERVER_STATE,
 ];
 

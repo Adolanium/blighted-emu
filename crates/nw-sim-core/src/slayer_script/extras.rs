@@ -59,10 +59,9 @@ const CTX_MOUNT: i64 = 0x138;
 /// without a handler, and the server draws nothing, so it has none (Inferred for the limits,
 /// which ask only for the local player, and the lean, which goes with the pose blend).
 const CTX_DRAWN: [i64; 4] = [0xc8, 0x118, 0x188, 0x198];
-/// The ctx's entries that only draw or shake: the controller's rumble (`0xb48`), the word to
-/// the `IGameCameraManager` (`0x6f0`), and the start and the stop of an animation of the held
-/// item's own mesh (`0x8f8`, `0x900`). The server does nothing for them.
-pub(super) const RUMBLE: u64 = 0x1_4488_c440;
+/// The ctx's entries that only draw: the word to the `IGameCameraManager` (`0x6f0`), and the
+/// start and the stop of an animation of the held item's own mesh (`0x8f8`, `0x900`). The server
+/// does nothing for them.
 pub(super) const CAMERA_STATE: u64 = 0x1_4488_ba70;
 pub(super) const ITEM_ANIMATION_STARTS: u64 = 0x1_448a_44d0;
 pub(super) const ITEM_ANIMATION_STOPS: u64 = 0x1_448a_be20;
@@ -400,8 +399,7 @@ pub(super) fn answer(
         return None;
     };
     Some(match function {
-        RUMBLE
-        | CAMERA_STATE
+        CAMERA_STATE
         | ITEM_ANIMATION_STARTS
         | ITEM_ANIMATION_STOPS
         | ITEM_ANIMATION_PLAYS

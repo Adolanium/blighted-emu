@@ -290,7 +290,9 @@ mod local_data_tests {
 
     use super::super::CONTROL_FREE;
     use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
-    use super::super::components::{ComponentTables, Gauge, PlayerVitals, PredictedEffect};
+    use super::super::components::{
+        ComponentTables, Gauge, PlayerVitals, PredictedEffect, StatMultipliers,
+    };
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
@@ -888,6 +890,29 @@ mod local_data_tests {
         let last_run = usize::from(REST.0) + RUN - 1;
         assert!((speed(last_run) - SPRINT_SPEED_MPS).abs() < LEVEL_MPS);
         assert!(speed(records.len() - 1).abs() < LEVEL_MPS);
+    }
+
+    /// A sprint is as much faster as the player's `SprintSpeedMod`: the road boost's 1.15 gives the
+    /// 6.32 m/s of the retail capture `walk_running_crouch_prone` on a road (5.50 before it).
+    #[test]
+    fn a_sprint_goes_by_the_sprint_speed_stat() {
+        const ROAD_BOOST: f32 = 1.15;
+        const RETAIL_ROAD_MPS: f32 = 6.32;
+        const LEVEL_MPS: f32 = 0.01;
+        const RUN: &[(u16, &[ClientKey])] = &[REST, (40, &[ClientKey::Forward])];
+        let scene = Scene {
+            state: PlayerState {
+                multipliers: StatMultipliers {
+                    sprint_speed: ROAD_BOOST,
+                    ..StatMultipliers::default()
+                },
+                ..Scene::default().state
+            },
+            ..Scene::default()
+        };
+        let records = play_scene(template(), &scene, RUN).unwrap();
+        let speed = records.last().unwrap().body.velocity[1];
+        assert!((speed - RETAIL_ROAD_MPS).abs() < LEVEL_MPS, "{speed} m/s");
     }
 
     /// A running jump rises as the retail server's own places did (the newchar capture, record
