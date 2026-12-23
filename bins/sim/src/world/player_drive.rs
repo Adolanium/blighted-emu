@@ -620,18 +620,24 @@ fn a_sprint_on_a_road_is_faster() {
 
 /// With the sprint delay on, a walk with a drawn weapon is slow: the client clears `IfCanSprint`
 /// for each `NoSprint` effect (`FUN_142a2e1a0`) and its walk (`FUN_1423fd8e0`) then goes at 3.25
-/// m/s (live client trace 2026-12-23, bow records 1199 to 1203), else at 4.0 (records 1137 to 1144).
+/// m/s (live client trace 2026-12-23, bow records 1199 to 1202, forward and left), else at 4.0
+/// (records 1137 to 1144, back: with no delay the way forward is a sprint).
 #[test]
 fn the_sprint_delay_slows_a_walk_with_a_drawn_weapon() {
     const TO_WALK: usize = 10;
     const WALKED: usize = 5;
     const NEAR_MPS: f32 = 0.05;
+    /// whether the delay is on, the keys held and the client's speed, m/s
+    const CASES: [(bool, &[ClientKey], f32); 2] = [
+        (true, &[ClientKey::Forward, ClientKey::Left], 3.25),
+        (false, &[ClientKey::Back], 4.0),
+    ];
     let bow = installed()
         .weapons
         .iter()
         .find(|(_, class)| class.contains("Bow"))
         .expect("a bow");
-    for (delayed, client_mps) in [(true, 3.25), (false, 4.0)] {
+    for (delayed, keys, client_mps) in CASES {
         let mut drive = Drive::new(&[&bow.0], false);
         drive.tap(ClientKey::Weapon1, REST);
         drive.ends("draw");
@@ -647,9 +653,9 @@ fn the_sprint_delay_slows_a_walk_with_a_drawn_weapon() {
             );
             assert!(on, "the delay is on");
         }
-        drive.hold(&[ClientKey::Forward], TO_WALK);
+        drive.hold(keys, TO_WALK);
         let from = drive.at();
-        drive.hold(&[ClientKey::Forward], WALKED);
+        drive.hold(keys, WALKED);
         drive.ends("walk");
         assert_no_error(&drive.errors);
         // A few records.
