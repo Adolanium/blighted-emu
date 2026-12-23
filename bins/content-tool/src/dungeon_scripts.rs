@@ -24,18 +24,19 @@ use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, slice_as
 use nw_formats::azcs::AzcsError;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::PakError;
-use nw_world::capitals::parse_capitals;
+use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
-    AliasMob, AreaRefill, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
+    AliasMob, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
     Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice,
     SliceVariant, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
     Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::level_script::{
-    Action, AliasSlice, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX, LevelScriptError,
-    ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform,
-    VitalsVariant, alias_slices, pak_path, slice_script, timeline_asset_layers,
+    Action, AliasSlice, ArenaParts, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX,
+    LevelScriptError, ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner,
+    SpawnerKind, Transform, VitalsVariant, alias_slices, pak_path, slice_script,
+    timeline_asset_layers,
 };
 use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{Capital, PatrolPath};
@@ -424,6 +425,15 @@ pub(crate) fn is_spawn_group(path: &str) -> bool {
             .any(|prefix| file.starts_with(prefix))
 }
 
+/// The file name start of a key arena of the open world. Observed: the world file holds two
+/// capitals of such a slice, both `enc_arena_angryearth_spriggan_00_c`.
+const ARENA_PREFIX: &str = "enc_arena_";
+
+/// Whether the slice at `path` is a key arena.
+fn is_arena(path: &str) -> bool {
+    file_name(path).starts_with(ARENA_PREFIX)
+}
+
 /// The pak path of a game mode's `SlicePath` (`Dungeon/LevelScripts/AmrineDungeon`).
 pub fn script_slice_path(slice_path: &str) -> String {
     pak_path(&format!("{SLICES_DIR}/{slice_path}{DYNAMIC_SLICE_SUFFIX}"))
@@ -434,13 +444,35 @@ fn is_capitals_of(path: &str, folder: &str) -> bool {
     path.starts_with(&format!("{COATLICUE_DIR}/{folder}/")) && path.ends_with(CAPITALS_SUFFIX)
 }
 
-/// The levels of every capital of `paths` whose slice is a level script of `wanted`, as
+/// A capital of a level whose slice is a level script.
+struct ScriptCapital {
+    /// The pak path of its slice.
+    script: String,
+    /// Its GUID text.
+    guid: String,
+    /// Its place.
+    place: Transform,
+}
+
+/// The place of every capital of level `folder` whose slice is a level script of `wanted`, as
 /// (script path, placement).
 pub(crate) fn script_placements(
     index: &PakIndex,
     folder: &str,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Vec<(String, Transform)>, DungeonScriptsBuildError> {
+    Ok(script_capitals(index, folder, wanted)?
+        .into_iter()
+        .map(|capital| (capital.script, capital.place))
+        .collect())
+}
+
+/// The capitals of level `folder` whose slice is a level script of `wanted`.
+fn script_capitals(
+    index: &PakIndex,
+    folder: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<ScriptCapital>, DungeonScriptsBuildError> {
     let paths = index.paths(|path| is_capitals_of(path, folder));
     let mut found = Vec::new();
     for (path, bytes) in index.read_each(&paths, |_, bytes| bytes) {
@@ -452,14 +484,15 @@ pub(crate) fn script_placements(
             .map_err(|source| DungeonScriptsBuildError::Capitals { path, source })?;
         for capital in capitals {
             if let Some(script) = placed_script(&capital.slice_name, &wanted) {
-                found.push((
+                found.push(ScriptCapital {
                     script,
-                    Transform::placed(
+                    guid: capital.id,
+                    place: Transform::placed(
                         capital.position,
                         capital.rotation,
                         capital.scale.unwrap_or(UNIT_SCALE),
                     ),
-                ));
+                });
             }
         }
     }
@@ -514,8 +547,21 @@ fn retail_placed_encounter(
         [0.0, 0.0, half_yaw.sin(), half_yaw.cos()],
         UNIT_SCALE,
     );
+    let spawned = (placement.name, placement.slice, &script, placed);
+    lone_encounter(source, spawned, mobs, points, report).map(Some)
+}
+
+/// The encounter of `script` (the slice at the given path) at a place, under a name, that no
+/// spawner of a level script spawns.
+fn lone_encounter(
+    source: &mut impl SliceSource,
+    (name, slice, script, placed): (&str, &str, &SliceScript, Transform),
+    mobs: MobSources<'_>,
+    points: &[EncounterPoint],
+    report: &mut DungeonScriptsReport,
+) -> Result<Encounter, DungeonScriptsBuildError> {
     let entity = ScriptEntity {
-        name: placement.name.to_owned(),
+        name: name.to_owned(),
         ..ScriptEntity::default()
     };
     build_encounter(
@@ -525,10 +571,79 @@ fn retail_placed_encounter(
             ..mobs
         },
         report,
-        (&entity, placement.slice, &script, placed),
+        (&entity, slice, script, placed),
         points,
     )
-    .map(Some)
+}
+
+/// The key arena of `capital`; `None` when its slice is not in the paks or holds no whole arena.
+fn arena_encounter(
+    source: &mut impl SliceSource,
+    capital: &ScriptCapital,
+    mobs: MobSources<'_>,
+    points: &[EncounterPoint],
+    report: &mut DungeonScriptsReport,
+) -> Result<Option<Encounter>, DungeonScriptsBuildError> {
+    let Some(script) = read_script(source, &capital.script, &mut report.missing_slices)? else {
+        return Ok(None);
+    };
+    let Some(arena) = arena_of(&script, capital) else {
+        return Ok(None);
+    };
+    let name = script
+        .entity(arena.main_entity)
+        .map_or("", |root| root.name.as_str());
+    let spawned = (name, capital.script.as_str(), &script, capital.place);
+    let encounter = lone_encounter(source, spawned, mobs, points, report)?;
+    Ok(Some(Encounter {
+        arena: Some(arena),
+        ..encounter
+    }))
+}
+
+/// The key arena part of `script` where `capital` places it.
+fn arena_of(script: &SliceScript, capital: &ScriptCapital) -> Option<Arena> {
+    let (root, _) = script.manager()?;
+    let ArenaParts {
+        component_id,
+        interact,
+        key_wait,
+        bounds,
+        activation,
+        exit,
+    } = root.arena?;
+    let place = |entity: u64| capital.place.then(&script.placement_of(entity));
+    let volume = |entity: u64| {
+        Some(Detector {
+            shape: script.entity(entity)?.shape.clone()?,
+            place: affine_of(&place(entity)),
+        })
+    };
+    let exit = place(exit);
+    #[allow(clippy::cast_possible_truncation, reason = "degrees")]
+    let exit_yaw_deg = exit.yaw_degrees() as f32;
+    Some(Arena {
+        capital: capital_id(&capital.guid)?,
+        main_entity: root.id,
+        component_id,
+        component: root.component_of(&ReplicatedKind::Arena)?,
+        manager: root.component_of(&ReplicatedKind::Manager)?,
+        stages: script
+            .entities
+            .iter()
+            .filter(|entity| entity.stage.is_some())
+            .map(|entity| entity.component_of(&ReplicatedKind::Stage))
+            .collect::<Option<Vec<_>>>()?,
+        key_wait,
+        interact: position_of(&place(interact)),
+        interact_component: script
+            .entity(interact)?
+            .component_of(&ReplicatedKind::Interact)?,
+        bounds: volume(bounds)?,
+        activation: volume(activation)?,
+        exit: position_of(&exit),
+        exit_yaw_deg,
+    })
 }
 
 /// The level of each vitals row (`VitalsLevelVariantData`), by lower-case id.
@@ -899,6 +1014,11 @@ pub fn build_dungeon_scripts(
             retail_placed_encounter(&mut slices, placement, mobs, &points, &mut report)?
         {
             open_world.encounters.push(encounter);
+        }
+    }
+    for capital in script_capitals(index, OPEN_WORLD_LEVEL, is_arena)? {
+        if let Some(arena) = arena_encounter(&mut slices, &capital, mobs, &points, &mut report)? {
+            open_world.encounters.push(arena);
         }
     }
     let tiers = BreachTiers::load(layout)?.tiers;
@@ -1326,6 +1446,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     }
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
+                    ObjectiveKind::TeamWipe => ObjectiveSpec::TeamWipe,
                     ObjectiveKind::SliceSpawned {
                         slice,
                         alias,
@@ -1350,8 +1471,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 children: stage.stages.iter().filter_map(index_of).collect(),
                 spawns,
                 objectives,
-                start_actions: self.actions(&stage.start_actions)?,
-                end_actions: self.actions(&stage.end_actions)?,
+                start_actions: self.actions(&stage.start_actions, script, &placed)?,
+                end_actions: self.actions(&stage.end_actions, script, &placed)?,
             });
         }
         #[allow(clippy::cast_possible_truncation, reason = "degrees")]
@@ -1389,12 +1510,16 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             map_type: None,
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
+            arena: None,
         })
     }
 
+    /// The actions `actions` of a stage of `script`, whose slice stands at `placed`.
     fn actions(
         &mut self,
         actions: &[Action],
+        script: &SliceScript,
+        placed: &Transform,
     ) -> Result<Vec<StageAction>, DungeonScriptsBuildError> {
         let mut built = Vec::with_capacity(actions.len());
         for action in actions {
@@ -1414,6 +1539,15 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     target: self.target(slice.as_ref(), alias.as_ref())?,
                 },
                 Action::KillSpawns => StageAction::KillSpawns,
+                Action::Teleport { to } => {
+                    let place = placed.then(&script.placement_of(*to));
+                    #[allow(clippy::cast_possible_truncation, reason = "degrees")]
+                    let yaw_deg = place.yaw_degrees() as f32;
+                    StageAction::Teleport {
+                        at: position_of(&place),
+                        yaw_deg,
+                    }
+                }
             });
         }
         Ok(built)
@@ -2660,6 +2794,7 @@ const fn event_value(event: nw_world::slice_triggers::TriggerEvent) -> u32 {
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::UUID_SIZE;
+    use nw_world::collision::Geometry;
     use nw_world::level_script::{
         AREA_SPAWNER_TYPE, AREA_STATUS_EFFECT_TYPE, CLIP_END_NAME, CLIP_START_NAME,
         DETECTABLE_OBJECT_TYPE, DETECTION_VOLUME_TYPE, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME,
@@ -2672,7 +2807,8 @@ mod tests {
         POINT_SPAWNER_TYPE, PREFAB_SPAWNER_TYPE, VARIANT_PROVIDER_TYPE, objective_type,
     };
     use nw_world::level_script::{
-        GATHERABLE_ENTRY_NAME, SELECTED_VARIANT_NAME, VARIATION_DATA_TYPE, VARIATION_TABLE_NAME,
+        EncounterManager, EncounterStage, GATHERABLE_ENTRY_NAME, ReplicatedComponent,
+        SELECTED_VARIANT_NAME, VARIATION_DATA_TYPE, VARIATION_TABLE_NAME,
     };
 
     use super::*;
@@ -2692,6 +2828,88 @@ mod tests {
     const LEVEL: u32 = 25;
     const PLACE: [f32; 3] = [780.0, 674.0, 134.0];
     const ENCOUNTER_OFFSET: [f32; 3] = [106.0, 232.0, 7.0];
+
+    /// A made-up arena slice: every entity its arena part names, at the place of a turned capital.
+    /// The capital's id is the retail pair of `nw_world::capitals`.
+    #[test]
+    fn an_arena_is_the_parts_its_root_names_at_the_place_of_its_capital() {
+        const ROOT: u64 = 1;
+        const STAGE: u64 = 2;
+        const INTERACT: u64 = 3;
+        const KEY_WAIT: u64 = 4;
+        const VOLUME: u64 = 5;
+        const EXIT: u64 = 6;
+        const RADIUS_M: f32 = 20.0;
+        let part = |kind, index| ReplicatedComponent { kind, index };
+        let entity = |id: u64, x: f64, replicated: Vec<ReplicatedComponent>| ScriptEntity {
+            id,
+            replicated,
+            local: Transform {
+                translation: [x, 0.0, 0.0],
+                ..Transform::default()
+            },
+            ..ScriptEntity::default()
+        };
+        let mut script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    manager: Some(EncounterManager::default()),
+                    arena: Some(ArenaParts {
+                        component_id: 77,
+                        interact: INTERACT,
+                        key_wait: KEY_WAIT,
+                        bounds: VOLUME,
+                        activation: VOLUME,
+                        exit: EXIT,
+                    }),
+                    ..entity(
+                        ROOT,
+                        0.0,
+                        vec![
+                            part(ReplicatedKind::Arena, 7),
+                            part(ReplicatedKind::Manager, 8),
+                        ],
+                    )
+                },
+                ScriptEntity {
+                    stage: Some(EncounterStage::default()),
+                    ..entity(STAGE, 0.0, vec![part(ReplicatedKind::Stage, 9)])
+                },
+                entity(INTERACT, 3.0, vec![part(ReplicatedKind::Interact, 10)]),
+                entity(KEY_WAIT, 0.0, Vec::new()),
+                ScriptEntity {
+                    shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+                    ..entity(VOLUME, 0.0, Vec::new())
+                },
+                entity(EXIT, 30.0, Vec::new()),
+            ],
+        };
+        // A quarter turn: the slice's x is the level's y.
+        let half_turn = std::f32::consts::FRAC_PI_4;
+        let capital = ScriptCapital {
+            script: SCRIPT.to_owned(),
+            guid: "f6593b66-abc3-7460-7a4d-5afaeb8b2620".to_owned(),
+            place: Transform::placed(
+                [100.0, 200.0, 50.0],
+                [0.0, 0.0, half_turn.sin(), half_turn.cos()],
+                UNIT_SCALE,
+            ),
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let arena = arena_of(&script, &capital).expect("arena");
+        assert_eq!(Some(arena.capital), capital_id(&capital.guid));
+        assert_eq!((arena.main_entity, arena.component_id), (ROOT, 77));
+        assert_eq!((arena.component, arena.manager), (7, 8));
+        assert_eq!((arena.stages, arena.interact_component), (vec![9], 10));
+        assert_eq!(arena.key_wait, KEY_WAIT);
+        assert!(near(arena.interact, [100.0, 203.0, 50.0]));
+        assert!(near(arena.exit, [100.0, 230.0, 50.0]));
+        assert!((arena.exit_yaw_deg - 90.0).abs() < 1e-3);
+        assert_eq!(arena.bounds.shape, Geometry::Sphere { radius: RADIUS_M });
+        script.entities.pop();
+        script.entities[0].arena = None;
+        assert_eq!(arena_of(&script, &capital), None, "no arena part");
+    }
 
     /// An area spawner that keeps its population refills at its location entities in its
     /// respawn range; a point spawner, an area spawner without locations and one that does not

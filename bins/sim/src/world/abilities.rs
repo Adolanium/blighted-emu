@@ -46,7 +46,7 @@ use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
 use super::spell_areas::{AreaHolder, SpellArea};
-use super::status_effects::{Application, StatusEffects};
+use super::status_effects::{Application, CastOf, SpellGiver, StatusEffects};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -435,9 +435,16 @@ impl Mana {
     }
 }
 
+/// An ability a player holds (its `AbilityID`), with the potency of that copy of it: the numbers
+/// of the ability are of it ([`nw_content::perk_effects`]).
+pub(super) type HeldAbility<'a> = (&'a str, f64);
+
+/// The potency of an ability no perk gives.
+pub(super) const PLAIN_ABILITY: f64 = 1.0;
+
 /// The abilities player `player` holds now: the points it spent in its weapon masteries (each an
-/// `AbilityID`), the `EquipAbility` of its worn perks and the threshold abilities of its
-/// attributes (food adds its points).
+/// `AbilityID`), the abilities of its worn perks and the threshold abilities of its attributes
+/// (food adds its points).
 /// The parts are the player's fields, so a caller may hold others of them.
 pub(super) fn held_abilities<'a>(
     (masteries, gear, attributes, effects): (
@@ -447,21 +454,31 @@ pub(super) fn held_abilities<'a>(
         &StatusEffects,
     ),
     content: &'a PlayerContent,
-) -> Vec<&'a str> {
+) -> Vec<HeldAbility<'a>> {
     let rules = &content.status_effects;
-    let mut abilities: Vec<&str> = masteries.spent_points().collect();
-    abilities.extend(gear.into_iter().flat_map(|gear| {
-        gear.worn_perks()
-            .into_iter()
-            .filter_map(|(perk, _)| content.perk_effects.ability_of(perk))
-    }));
     // An attribute id is its place in `ATTRIBUTE_NAMES`.
-    abilities.extend(content.attribute_bonuses.abilities(|attribute| {
+    let of_attributes = content.attribute_bonuses.abilities(|attribute| {
         attributes
             .value(&content.progression.points, attribute)
             .saturating_add(effects.attribute_bonus(rules, attribute as usize))
-    }));
-    abilities
+    });
+    let perks = &content.perk_effects;
+    let of_perks = gear
+        .into_iter()
+        .flat_map(Gear::worn_perks)
+        .flat_map(|(perk, gear_score)| {
+            let potency = perks.ability_potency(perk, gear_score);
+            perks
+                .abilities_of(perk)
+                .iter()
+                .map(move |ability| (ability.as_str(), potency))
+        });
+    masteries
+        .spent_points()
+        .chain(of_attributes)
+        .map(|ability| (ability, PLAIN_ABILITY))
+        .chain(of_perks)
+        .collect()
 }
 
 /// The markers of a player's running fragments that hold its body's moves, after one record
@@ -871,11 +888,12 @@ pub(super) fn abilities_on<'a>(
         &Attributes,
         &StatusEffects,
     ),
-) -> Vec<&'a str> {
+) -> Vec<HeldAbility<'a>> {
     let mut abilities = held_abilities((masteries, gear, attributes, effects), content);
     abilities.extend(
         gear.and_then(|gear| gear.worn_item(slot::HEART_GEM))
-            .and_then(|rune| data.equip_ability_of_item(rune)),
+            .and_then(|rune| data.equip_ability_of_item(rune))
+            .map(|ability| (ability, PLAIN_ABILITY)),
     );
     abilities
 }
@@ -958,7 +976,7 @@ impl SimWorld {
                 ),
             )
             .iter()
-            .any(|own| own.eq_ignore_ascii_case(ability))
+            .any(|(own, _)| own.eq_ignore_ascii_case(ability))
         })
     }
 
@@ -1420,15 +1438,29 @@ impl SimWorld {
         }
     }
 
-    /// Puts the spell `effects` of player `source`, whose spell hits for `hit_amount`, on player
-    /// `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
-    /// its healer (`UseHealScalingValue`) takes `hit_amount` times the healer's scaling
+    /// The cast of the spell of damage row `row` that opened or got to its target at `at_ms`.
+    pub(super) fn cast_of(&self, row: Option<&str>, at_ms: u64) -> CastOf {
+        CastOf {
+            row: row
+                .and_then(|row| self.combat.data.attack(row))
+                .map(|row| RowKey::of(&row.table, &row.damage_id)),
+            at_ms,
+        }
+    }
+
+    /// Puts the spell `effects` of player `giver.source`, whose spell hits for
+    /// `giver.hit_amount`, on player `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
+    /// its healer (`UseHealScalingValue`) takes `giver.hit_amount` times the healer's scaling
     /// ([`SimWorld::healer_scaling`]).
     pub(super) fn spell_effects_on_player(
         &mut self,
         entity: Entity,
         effects: &[String],
-        (source, hit_amount): (u64, f64),
+        SpellGiver {
+            source,
+            hit_amount,
+            cast,
+        }: SpellGiver,
         keep_held: bool,
     ) {
         let content = Arc::clone(&self.content);
@@ -1440,6 +1472,7 @@ impl SimWorld {
         for effect in effects {
             let application = Application {
                 hit_amount: self.effect_heal(effect, (source, hit_amount), target),
+                cast,
                 ..self.given_by(source, lowercase_crc32(effect))
             };
             if let Some(mut player) = self.world.get_mut::<Player>(entity)
@@ -1578,21 +1611,21 @@ impl SimWorld {
                 takers.push(flight.target);
             }
             let caster = self.player_by_number(flight.source);
-            let row = flight
-                .row
-                .as_deref()
-                .and_then(|row| self.combat.data.attack(row))
-                .map(|row| RowKey::of(&row.table, &row.damage_id));
+            let cast = self.cast_of(flight.row.as_deref(), flight.land_ms);
             for taker in takers {
                 let taker_number = self.world.get::<Player>(taker).map(|player| player.number);
                 if let Some((caster, taker)) = caster.zip(taker_number) {
                     let passed = [Trigger::ProjectilePassed];
-                    self.run_passives((caster, taker), &passed, (row, 0), now_ms);
+                    self.run_passives((caster, taker), &passed, (cast.row, 0), now_ms);
                 }
                 self.spell_effects_on_player(
                     taker,
                     &flight.effects,
-                    (flight.source, flight.hit_amount),
+                    SpellGiver {
+                        source: flight.source,
+                        hit_amount: flight.hit_amount,
+                        cast: Some(cast),
+                    },
                     false,
                 );
             }
@@ -2737,7 +2770,12 @@ mod tests {
             vitals.health.current()
         };
         world.server_ms = HEAL_START_MS;
-        world.spell_effects_on_player(entity, &[effect.to_owned()], (HEALER, heal_base), false);
+        world.spell_effects_on_player(
+            entity,
+            &[effect.to_owned()],
+            SpellGiver::plain(HEALER, heal_base),
+            false,
+        );
         let health = |world: &mut SimWorld, at_ms: u64| {
             world.server_ms = at_ms;
             world.tick_status_effects(NOW);

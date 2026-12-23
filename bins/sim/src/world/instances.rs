@@ -151,6 +151,8 @@ pub(super) struct ArenaPlayer {
     /// The entrance capital whose menu it opened or that it entered at last
     /// ([`super::dungeon_entrances`]).
     entrance: Option<u64>,
+    /// It fights in a key arena of the open world.
+    fights: bool,
 }
 
 impl ArenaPlayer {
@@ -214,9 +216,21 @@ impl ArenaPlayer {
     }
 
     /// Its `isInArena` state: from the 946 on, cleared at the 926 before the level change
-    /// ([`Self::state`]).
+    /// ([`Self::state`]), and in a key arena's fight: the client's `escapemenu` then offers to
+    /// leave the arena.
     pub(super) const fn in_arena(&self) -> bool {
-        self.record.stay.is_some() && !self.exiting
+        self.record.stay.is_some() && !self.exiting || self.fights
+    }
+
+    /// Whether it fights in a key arena.
+    pub(super) const fn fights(&self) -> bool {
+        self.fights
+    }
+
+    /// It starts (`fights`) or ends a key arena's fight.
+    pub(super) const fn set_fights(&mut self, fights: bool) {
+        self.fights = fights;
+        self.touched = true;
     }
 
     /// The state its client should have; `mode` is the game mode of its reservation or stay.
@@ -594,7 +608,11 @@ impl SimWorld {
                 }
                 self.teleport_in(entity, now_ms);
             }
-            ArenaClientMsg::ForfeitArena { .. } => self.exit_instance(entity),
+            ArenaClientMsg::ForfeitArena { .. } => {
+                if !self.forfeit_key_arena(entity, now_ms) {
+                    self.exit_instance(entity);
+                }
+            }
         }
     }
 

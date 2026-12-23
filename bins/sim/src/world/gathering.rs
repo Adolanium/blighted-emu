@@ -1167,6 +1167,7 @@ impl SimWorld {
             ),
             &self.content,
         );
+        let held = held.into_iter().map(|(ability, _)| ability);
         self.content.attribute_bonuses.equip_effects(held).collect()
     }
 
@@ -1728,7 +1729,13 @@ impl SimWorld {
         // `OnGatheringComplete` row has no condition that names a kind of gather).
         self.run_own_passives(
             entity,
-            (Trigger::GatheringComplete, EventCause::default()),
+            (
+                Trigger::GatheringComplete,
+                EventCause {
+                    gathered: gather.gatherable.tradeskill.as_deref().map(lowercase_crc32),
+                    ..EventCause::default()
+                },
+            ),
             now_ms,
         );
         if let Some(event) = &gather.gatherable.game_event {

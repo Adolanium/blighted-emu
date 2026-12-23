@@ -28,7 +28,7 @@ use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
 use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
-use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps};
+use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps, HeldStatusEffect};
 use nw_sim_core::tracking::{TrackInput, Tracked};
 use nw_sim_core::traversal::TraversalFacts;
 
@@ -306,6 +306,11 @@ pub(super) struct PlayerScript {
     pub(super) slice: Option<u64>,
     /// How many hits the client was told of ([`HitReactionState::count`]).
     pub(super) hits_told: u8,
+    /// The script conditions that the player's passives name
+    /// ([`nw_content::passive_abilities::PassiveAbilities::script_conditions_of`]).
+    asked_conditions: BTreeSet<u32>,
+    /// Those of them that hold since the last record.
+    pub(super) conditions: BTreeSet<u32>,
     /// The errors its code stopped with, each written to the log in full once.
     faults: BTreeSet<String>,
 }
@@ -383,6 +388,28 @@ impl PlayerScript {
         self.no_reaction = false;
         self.homing = None;
         self.spell_place = None;
+        self.conditions.clear();
+    }
+
+    /// Asks the script which conditions of the player's passives hold while it holds the status
+    /// effects `held` ([`Self::conditions`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`MachineError`] that stopped the client's code: none holds then.
+    pub(super) fn ask_conditions(
+        &mut self,
+        held: Vec<HeldStatusEffect>,
+    ) -> Result<(), MachineError> {
+        self.conditions.clear();
+        if let Some(runner) = self
+            .runner
+            .as_mut()
+            .filter(|_| !self.asked_conditions.is_empty())
+        {
+            self.conditions = runner.conditions(&self.asked_conditions, held)?;
+        }
+        Ok(())
     }
 
     /// Whether a homing moves the player.
@@ -657,6 +684,9 @@ pub(super) fn run_record(
     let stats = content
         .attribute_bonuses
         .stats_of(abilities_on.iter().copied());
+    let asked_conditions = content
+        .passive_abilities
+        .script_conditions_of(abilities_on.iter().map(|(ability, _)| *ability));
     let held = player
         .gear
         .as_ref()
@@ -674,7 +704,7 @@ pub(super) fn run_record(
     let mut free: BTreeMap<u32, u32> = BTreeMap::new();
     for (id, count) in content
         .attribute_bonuses
-        .free_cooldowns_of(abilities_on.iter().copied())
+        .free_cooldowns_of(abilities_on.iter().map(|(ability, _)| *ability))
     {
         *free.entry(lowercase_crc32(id)).or_default() += count;
     }
@@ -870,6 +900,10 @@ pub(super) fn run_record(
     player.script.block_disabled = block_disabled;
     player.script.blocks_early = blocks_early;
     player.script.knocked_down = knocked_down;
+    player.script.asked_conditions = asked_conditions;
+    player
+        .script
+        .ask_conditions(held_status_effects(&player.status_effects, rules))?;
     Ok(RecordRun {
         layers,
         tags,

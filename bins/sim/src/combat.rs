@@ -392,6 +392,8 @@ pub mod test_support {
             coefficient: 1.0,
             can_crit: false,
             threat: 0,
+            threat_multiplier: 1.0,
+            taunt: None,
             damage_type: None,
             table: crate::mob_ai::test_support::TEST_MOB_TABLE.to_owned(),
             block_stamina_mod: 0.0,
@@ -433,6 +435,8 @@ pub mod test_support {
                 // The test sword never crits by its chance (0); a hit from behind does.
                 can_crit: true,
                 threat: 0,
+                threat_multiplier: 1.0,
+                taunt: None,
                 damage_type: None,
                 table: table.to_owned(),
                 block_stamina_mod: 0.0,

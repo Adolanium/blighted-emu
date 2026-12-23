@@ -270,6 +270,15 @@ pub enum Bit8 {
     Body(Vec<u8>),
 }
 
+/// The interaction kind of a tip for the performers of a performance (`InteractionUIActions` value
+/// 83, `TipPerformers`). No capture holds a request of it.
+pub const TIP_PERFORMERS_KIND: u8 = 83;
+/// The interaction kind that takes down a structure its player placed (`InteractionUIActions` value
+/// 2, `PickupBuildable`; Observed: `RS_offensive_war` 881.487 s, a placed platform cannon).
+pub const PICKUP_BUILDABLE_KIND: u8 = 2;
+/// The interaction kind of a repair of a siege structure with its resources
+/// (`InteractionUIActions` value 3, `RepairBuildable`).
+pub const REPAIR_BUILDABLE_KIND: u8 = 3;
 /// The interaction kind of a gather.
 pub const GATHER_KIND: u8 = 14;
 /// The interaction kind of a camp build (`InteractionUIActions` `ApplyAllResources`).
@@ -313,6 +322,21 @@ pub const PLAY_CINEMATIC_VIDEO_KIND: u8 = 81;
 /// 15.14 s, answered with 3743 kind 64 status 1 at 15.73 s; `20261008-195114-465`: a pig's at
 /// 2801.36 s).
 pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
+/// The interaction kind of a fast travel point's map option (`InteractionUIActions` value 77,
+/// `OpenMap`). The client's `unifiedinteractcard` opens the map itself (`OnInteractExecute`), and
+/// no message of the client carries a map to open, so the server only takes the request. No retail
+/// capture has one (Inferred: the same 3743 as the other kinds the client carries out itself).
+pub const OPEN_MAP_KIND: u8 = 77;
+/// The interaction kind of a key arena's menu (`InteractionUIActions` value 66,
+/// `OpenArenaMenu`). The client opens its `arenaentermenu` once the request is taken.
+pub const OPEN_ARENA_MENU_KIND: u8 = 66;
+/// The interaction kind of the key a player puts in a key arena (`InteractionUIActions` value 68,
+/// `UseArenaItem`): the button of the `arenaentermenu`.
+pub const USE_ARENA_ITEM_KIND: u8 = 68;
+/// The interaction kind of a rest at a camp (`InteractionUIActions` value 48,
+/// `ModifyStatusEffect`; its one option in the client's list is `RestAtCamp`). Observed:
+/// `everfall_war` 80.766 s and 209.711 s, `@TentT2_MasterName`.
+pub const MODIFY_STATUS_EFFECT_KIND: u8 = 48;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;

@@ -30,7 +30,7 @@ use std::sync::Arc;
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
-    RangedBlock, WeaponRow,
+    RangedBlock, TauntRow, WeaponRow,
 };
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
@@ -65,6 +65,7 @@ use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
+use super::status_effects::Application;
 use super::turrets::point_on;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
@@ -733,6 +734,10 @@ struct Strike<'a> {
     pull_to: Option<Position>,
 }
 
+/// The status effect of a taunted mob (Observed: `TauntAI` of the category `Taunt`, 4 s where the
+/// damage row names no time, shown in its nameplate).
+const TAUNT_EFFECT: &str = "TauntAI";
+
 /// How [`SimWorld::hit_paced`] counts a hit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Pace {
@@ -1043,8 +1048,8 @@ impl SimWorld {
             .get::<Player>(target_entity)
             .and_then(Player::body_facing);
         let aim = HitAim {
-            headshot: false,
             behind: row.backstab && self.stands_behind(entity, facing, at),
+            ..HitAim::default()
         };
         let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
             .chain(aim.triggers())
@@ -1052,7 +1057,7 @@ impl SimWorld {
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
         let armor_share = rent_share(
             self.worn_armor_share(target, number, row.category),
-            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(),
+            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(aim),
             row.category,
         );
         let attack = PlayerAttack {
@@ -1126,7 +1131,7 @@ impl SimWorld {
             ranged: false,
             blockable: row.blockable,
             category: row.category,
-            power_level: row.power_level,
+            power_level: mods.power_level.unwrap_or(row.power_level),
             hit_stun: row.hit_stun,
             stagger: row.stagger(&weapon) as f32,
             breakout: row.stun_breakout as f32,
@@ -1238,7 +1243,7 @@ impl SimWorld {
         if vitals.health.is_dead() {
             return Err(AttackRefusal::Dead);
         }
-        if let Some(outcome) = self.structure_hit(entity, number, target, damage_id) {
+        if let Some(outcome) = self.structure_hit((entity, number), target, damage_id, now_ms) {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
@@ -1433,13 +1438,19 @@ impl SimWorld {
             headshot: headshot && row.headshot,
             behind: row.backstab
                 && self.stands_behind(entity, self.mobs.facing(target), view.position),
+            legshot: volume.is_some_and(|volume| volume.legshot)
+                && self
+                    .content
+                    .passive_abilities
+                    .hit(row_key)
+                    .is_some_and(|hit| hit.ranged),
         };
         // The passives that the hit fires change its crit before the roll.
         let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
             .chain(aim.triggers())
             .collect();
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
-        let armor_share = rent_share(plain_share, rend * mods.armor_scale(), row.category);
+        let armor_share = rent_share(plain_share, rend * mods.armor_scale(aim), row.category);
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let (crit_chance, crit_multiplier) = (
             if aim.headshot || aim.behind {
@@ -1548,8 +1559,10 @@ impl SimWorld {
             clippy::cast_precision_loss,
             reason = "a scaled threat stays a few thousand points"
         )]
-        let threat = (row.threat.saturating_add(u64::from(hit.amount)) as f64 * mods.threat_scale())
-            .round() as u64;
+        let threat = (row.threat.saturating_add(u64::from(hit.amount)) as f64
+            * row.threat_multiplier
+            * mods.threat_scale())
+        .round() as u64;
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
@@ -1601,6 +1614,9 @@ impl SimWorld {
                 );
             }
             if view.owner.is_none() {
+                if let Some(taunt) = row.taunt {
+                    self.taunt_mob(target, (entity, number), taunt, now_ms);
+                }
                 let pull_m = row.impact.of_hit(block.is_some(), hit.crit).pull_m();
                 self.pull_mob(entity, target, pull_m, pull_to);
             }
@@ -1649,6 +1665,43 @@ impl SimWorld {
         };
         self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(message));
         Ok(outcome)
+    }
+
+    /// A hit of the taunt row `taunt` of player `entity` (`number`), whose taunts are active, on mob
+    /// `mob` of this sim at `now_ms`: the mob holds [`TAUNT_EFFECT`] for the row's time and goes for
+    /// the player that long. A mob whose effects take that time away (`AI_Taunt_Immunity`:
+    /// `Taunt=-1.0`) is not taunted.
+    fn taunt_mob(
+        &mut self,
+        mob: u64,
+        (entity, number): (Entity, u64),
+        taunt: TauntRow,
+        now_ms: u64,
+    ) {
+        let active = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.standing.taunts);
+        if !active {
+            return;
+        }
+        let effect = lowercase_crc32(TAUNT_EFFECT);
+        let application = Application {
+            duration_ms: Some(taunt.duration_ms),
+            ..self.given_by(number, effect)
+        };
+        let content = Arc::clone(&self.content);
+        let server_ms = self.server_ms;
+        let effects = self.mob_effects.entry(mob).or_default();
+        effects.add(&content.status_effects, effect, application, server_ms);
+        let left_ms = effects
+            .ends_ms(effect)
+            .map_or(0, |ends_ms| ends_ms.saturating_sub(server_ms));
+        if left_ms > 0 {
+            let threat = (taunt.least_threat, taunt.boost);
+            self.mobs
+                .taunt(mob, number, threat, now_ms.saturating_add(left_ms));
+        }
     }
 
     /// Mob `mob` of this sim goes up to `metres` over the floor toward `centre`, the centre of
@@ -2115,6 +2168,8 @@ impl SimWorld {
                 .get(&number)
                 .map_or(TUTORIAL_START, Tutorial::respawn_at)
         } else if let Some(at) = self.dungeon_respawn(entity) {
+            at
+        } else if let Some((at, _)) = self.leave_key_arena(entity) {
             at
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
@@ -3828,7 +3883,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nw_sim_core::MobState;
 
     use super::*;
@@ -5290,7 +5345,10 @@ mod tests {
     }
 
     /// The passive `rows` held by every player of `world` (an ability at 0 attribute points).
-    fn holding(world: &mut SimWorld, rows: &[nw_content::generated::AbilityData]) {
+    pub(in crate::world) fn holding(
+        world: &mut SimWorld,
+        rows: &[nw_content::generated::AbilityData],
+    ) {
         use nw_content::attribute_bonuses::AttributeBonuses;
         use nw_content::passive_abilities::PassiveAbilities;
         let mut content = (*world.content).clone();
@@ -5936,7 +5994,7 @@ mod tests {
             join(&mut world, PLAYER_2, MOB_X + 3.0);
             holding(&mut world, &[stamina_passive("on_healed")]);
             stamina_back(&mut world, |world| {
-                world.healed_passives((1, target), HEALED, NOW);
+                world.healed_passives((1, target), (HEALED, None), NOW);
             })
         };
         #[allow(clippy::cast_precision_loss, reason = "ten points")]
@@ -6906,6 +6964,8 @@ mod tests {
                 coefficient,
                 can_crit: false,
                 threat: 0,
+                threat_multiplier: 1.0,
+                taunt: None,
                 damage_type: Some(SLASH),
                 table: BOSS_TABLE.to_owned(),
                 block_stamina_mod: 0.2,

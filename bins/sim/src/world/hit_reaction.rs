@@ -404,10 +404,11 @@ impl SimWorld {
                 Some((_, own)) if own.hit.stun == blow.hit_stun => impact.stun,
                 _ => blow.hit_stun,
             };
+            let push_scale = player.standing.push_scale(hit.blocked);
             // Metres and rates of a table cell.
             #[allow(clippy::cast_possible_truncation, reason = "a push of a few metres")]
             let (push_m, push_decay) = (
-                impact.push_m.map(|metres| metres as f32),
+                impact.push_m.map(|metres| (metres * push_scale) as f32),
                 impact.decay as f32,
             );
             let taken = PlayerHit {
