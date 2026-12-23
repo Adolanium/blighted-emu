@@ -10135,6 +10135,9 @@ mod tests {
         // back after the stop on retail, and snapped to the camera's way on ours. Retail's own
         // `rotation` is the body's facing and comes only when the body turns; `lookDir` is the
         // camera's (`OwnTurn`, `arvaysa_running_back_freedom_movement`).
+        // Retail names the facing in the login card, not again: ledger `20261008-210740-358`, cards up to
+        // 1.881 s with `rotation` 6728, the next own state at 1.982 s with a new `lookDir` and none
+        // (19 of 20 logins; in the other one the body ran and turned).
         /// The own `rotation` and `lookDir` children.
         const ROTATION_CHILD: usize = 11;
         const LOOK_DIR_CHILD: usize = 12;
@@ -13550,11 +13553,11 @@ mod tests {
         const BESIDE_M: f32 = 5.0;
         const JUMP_RECORD: u16 = 4;
         const LAST_RECORD: u16 = 90;
-        /// The retail standing jump's peak over the floor, m (`Jump_Standing` in 8 of 9 jumps
-        /// from a stand of the own player in 60 retail ledgers).
+        /// The retail standing jump's peak over the floor, m (retail ledger `WEAPON-CODEX`, 1288.9 s,
+        /// own state 53146; the same in 8 of 9 jumps from a stand in 60 ledgers).
         const PLAIN_PEAK_M: f32 = 1.175;
-        /// The retail peak over a `GM_JumpPad_High` pad, m (13 own launches in two ledgers:
-        /// 12.71 to 12.72).
+        /// The retail peak over a `GM_JumpPad_High` pad, m (retail ledger `20261204-151614-142`,
+        /// 438.1 s, own state 12434; 13 own launches in two ledgers: 12.71 to 12.72).
         const PAD_PEAK_M: f32 = 12.72;
         /// The share a peak may be off its scale: the records cut the flight.
         const SCALE_TOLERANCE: f32 = 0.05;
