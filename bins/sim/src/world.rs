@@ -37,7 +37,8 @@ use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::shop::ShopCatalog;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
-    PLAY_CINEMATIC_VIDEO_KIND, PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
+    MODIFY_STATUS_EFFECT_KIND, OPEN_MAP_KIND, PLAY_CINEMATIC_VIDEO_KIND,
+    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
     TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
@@ -85,6 +86,7 @@ mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
 mod camp_raids;
+mod camp_rests;
 mod camps;
 mod capture_the_flag;
 mod catacombs;
@@ -1285,6 +1287,8 @@ struct Player {
     last_interaction: Option<LastInteraction>,
     /// The gear set its last interaction request names ([`item_calls::EQUIP_GEAR_SET_KIND`]).
     asked_gear_set: Option<u8>,
+    /// The rest it takes at a camp ([`camp_rests`]).
+    rest: Option<camp_rests::Rest>,
     /// The open-world interaction it runs and the interact tags of its object, from its start
     /// to the client's end of it (`TaskInteract`).
     open_interaction: Option<(u64, Vec<String>)>,
@@ -3856,6 +3860,7 @@ impl SimWorld {
         self.tick_afk(now_ms);
         self.tick_chatting(now_ms);
         self.tick_max_health();
+        self.tick_rests(now_ms);
         self.tick_status_effects(now_ms);
         self.tick_deaths_door(now_ms);
         self.tick_falls(now_ms);
@@ -5110,6 +5115,7 @@ impl SimWorld {
         self.interaction_ended(entity, interaction, now_ms);
         self.cancel_gather(entity, interaction, now_ms);
         self.cancel_camp_build(entity, interaction);
+        self.rest_interaction_ended(entity, interaction);
         self.turret_interaction_ended(entity, interaction);
         self.outpost_rush_shed_closed(entity, Some(interaction));
         self.leave_station(entity, interaction);
@@ -5245,6 +5251,7 @@ impl SimWorld {
             TALK_KIND => self.talk(entity, number, request, name, now_ms),
             TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
             WAR_BOARD_KIND => self.open_war_board(entity, number, request, name),
+            MODIFY_STATUS_EFFECT_KIND => self.start_rest(entity, number, request, name, now_ms),
             governance::GOVERNOR_DESK_KIND | town_projects::PLANNING_BOARD_KIND => {
                 self.open_governor_desk(entity, number, request, name);
             }
@@ -5277,8 +5284,9 @@ impl SimWorld {
             // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
             // once (3743 status 1); its interact tags count at the client's end after the
             // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
-            // interaction animation is taken with the same 3743 status 1 (kind 64).
-            PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
+            // interaction animation is taken with the same 3743 status 1 (kind 64). The client
+            // opens the map of a travel point itself.
+            PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND | OPEN_MAP_KIND => {
                 let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
                 self.send_to(entity, &[accepted]);
             }
@@ -6723,6 +6731,7 @@ impl SimWorld {
                     ),
                     last_interaction: None,
                     asked_gear_set: None,
+                    rest: None,
                     open_interaction: None,
                     open_board: None,
                     board_version: arrival.list_versions.board,

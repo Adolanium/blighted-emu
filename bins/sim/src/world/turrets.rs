@@ -211,7 +211,7 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::status_effects::RowKey;
 use nw_content::war_forts::{FortStructure, SiegeArea, TurretKind};
 use nw_messages::buildables::OwnerIdentification;
-use nw_messages::client_input::TRIGGER_KIND;
+use nw_messages::client_input::{REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
 use nw_messages::combat_effects::{AUTHORITATIVE_PROJECTILE_FLAG, CombatEffectMsg};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
 use nw_messages::facet::facet_entity;
@@ -1176,7 +1176,7 @@ impl SimWorld {
     }
 
     /// Sends the turret of `run`'s full state to its spawn members and `partial` to its viewers.
-    fn sync_turret(&mut self, run: &TurretRun, partial: Vec<BundleMember>) {
+    pub(super) fn sync_turret(&mut self, run: &TurretRun, partial: Vec<BundleMember>) {
         let full: Vec<BundleMember> = Self::turret_members(run)
             .into_iter()
             .chain(run.body.vitals_member())
@@ -1209,6 +1209,7 @@ impl SimWorld {
             OPEN_SELECTION_KIND => {
                 return self.open_structure_selection(entity, number, request, name);
             }
+            REPAIR_BUILDABLE_KIND => return self.repair_structure(entity, number, request, name),
             TRIGGER_KIND => return self.structure_trigger(entity, number, request, name, now_ms),
             CONTAINER_KIND => return self.open_generator(entity, number, request, name),
             _ => return false,

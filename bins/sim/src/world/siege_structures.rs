@@ -86,6 +86,13 @@
 //! one build at a time per structure; a refused build gets no answer, as no build did. A kind
 //! with no retail template, or a turret kind whose shot the table does not hold
 //! ([`nw_content::war_forts::WarForts::buildable`]), is not built.
+//!
+//! **A repair with resources** (kind [`nw_messages::client_input::REPAIR_BUILDABLE_KIND`]; no
+//! retail capture holds one). The client offers it when a resource of the structure's cost is more
+//! than what is committed (`FUN_1447aab00`) and the player holds some of one (`FUN_1447ad130`),
+//! and a hit takes the committed share its health lost (Observed). Inferred: a repair commits
+//! what the player's bag holds of the missing quantity, and the health rises by its share. Only a
+//! player of the structure's side repairs, and never a broken one (its interact is off).
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -529,6 +536,22 @@ impl StructureBody {
             }));
         }
         partial
+    }
+
+    /// The resource its lost health took and how much of it is missing; `None` for a whole
+    /// structure, a broken one and one with no committed resource.
+    fn missing_resource(&self) -> Option<(String, u32)> {
+        let committed = self.committed.as_ref().filter(|_| !self.broken)?;
+        let item = String::from_utf8_lossy(&committed.item.0).into_owned();
+        let missing = committed.whole.saturating_sub(self.committed_share());
+        (missing > 0).then_some((item, missing))
+    }
+
+    /// `quantity` of its missing resource is committed: the changed members.
+    fn commit(&mut self, quantity: u32) -> Vec<BundleMember> {
+        let whole = self.committed.as_ref().map_or(1, |cost| cost.whole.max(1));
+        // A few hundred at most.
+        self.repair(self.max_health * quantity as f32 / whole as f32)
     }
 
     /// The war started: it may be hurt (one with no vitals never is); the changed members.
@@ -1153,10 +1176,7 @@ impl SimWorld {
             return false;
         };
         let status = self.war_fight().and_then(|fight| {
-            let body = match fight.placed(&request.target)? {
-                Placed::Turret(index) => &fight.turrets[index].body,
-                Placed::Other(index) => &fight.structures[index].body,
-            };
+            let body = fight.body(fight.placed(&request.target)?);
             Some(if side == Some(body.structure.side) && !body.broken {
                 USE_ACCEPTED
             } else {
@@ -1169,6 +1189,60 @@ impl SimWorld {
         let answer = gather_answer(number, request, status, name);
         send_now(&mut self.combat_messages, &connection, &[answer]);
         true
+    }
+
+    /// The repair `request` of player `entity` (`number`) with resources on a structure of this
+    /// sim's war (module doc, **A repair with resources**): its 3743 answer; `false` when it names
+    /// no structure.
+    pub(super) fn repair_structure(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) -> bool {
+        let side = self.war_side(entity);
+        self.with_turrets(|world, fight| {
+            let Some(placed) = fight.placed(&request.target) else {
+                return false;
+            };
+            let missing = fight
+                .body(placed)
+                .missing_resource()
+                .filter(|_| side == Some(fight.body(placed).structure.side));
+            let given =
+                missing.and_then(|(item, missing)| world.give_resource(entity, &item, missing));
+            if let Some(quantity) = given {
+                match placed {
+                    Placed::Turret(index) => {
+                        let partial = fight.turrets[index].body.commit(quantity);
+                        world.sync_turret(&fight.turrets[index], partial);
+                    }
+                    Placed::Other(index) => {
+                        let partial = fight.structures[index].body.commit(quantity);
+                        world.sync_structure(&fight.structures[index], partial);
+                    }
+                }
+            }
+            let status = if given.is_some() {
+                USE_ACCEPTED
+            } else {
+                USE_REFUSED
+            };
+            world.send_to(entity, &[gather_answer(number, request, status, name)]);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Player `entity` gives up to `most` of `item` from its bag to a structure: how many; `None` for none.
+    pub(super) fn give_resource(&mut self, entity: Entity, item: &str, most: u32) -> Option<u32> {
+        let mut player = self.world.get_mut::<Player>(entity)?;
+        let gear = player.gear.as_mut()?;
+        let quantity = gear.bag_count(item).min(most);
+        let given =
+            quantity > 0 && gear.take_as(item, (quantity, SYNC_CRAFT_USED), ItemReason::Pvp);
+        given.then_some(quantity)
     }
 
     /// Player `entity` pays `cost` `SiegeSupply` from its bag; whether it held that many.
@@ -1246,6 +1320,14 @@ impl WarFight {
             })
     }
 
+    /// The body of the structure at `placed`.
+    fn body(&self, placed: Placed) -> &StructureBody {
+        match placed {
+            Placed::Turret(index) => &self.turrets[index].body,
+            Placed::Other(index) => &self.structures[index].body,
+        }
+    }
+
     /// Whether a build of the structure of `gde_ref` waits.
     fn building(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> bool {
         self.builds.iter().any(|build| &build.old == gde_ref)
@@ -1258,6 +1340,7 @@ pub(crate) mod tests {
 
     use nw_content::war_forts::{SIDE_ATTACKER, SIDE_DEFENDER, SiegeBlueprints, WarForts};
     use nw_messages::FacetHeader;
+    use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
     use nw_messages::turrets::gde_ref_of;
 
     use super::*;
@@ -1624,6 +1707,52 @@ pub(crate) mod tests {
             world.structure_hit((defender, DEFENDER), number, SWORD, NOW_MS),
             Some(Err(crate::combat::AttackRefusal::UnknownTarget))
         ));
+    }
+
+    /// The client's own rule of the repair option: the resource of the retail repeater's
+    /// `BuildableController` state is short after a hit (`FUN_1447aab00`) and the player holds
+    /// some of it (`FUN_1447ad130`).
+    #[test]
+    fn a_repair_with_resources_gives_back_what_the_hits_took() {
+        const HIT: u32 = 45_000;
+        const FEW: u32 = 3;
+        const MANY: u32 = 500;
+        let (mut world, entity) = siege_world(SIDE_DEFENDER);
+        world.with_turrets(|world, fight| {
+            world.turrets_at_start(fight);
+            let runs = &mut fight.turrets;
+            let run = runs
+                .iter_mut()
+                .find(|run| run.body.structure.gde_ref == REPEATER_REF);
+            world.hurt_turret(run.expect("repeater"), HIT);
+        });
+        let repair = |world: &mut SimWorld| {
+            let request = InteractionRequest {
+                kind: REPAIR_BUILDABLE_KIND,
+                ..use_request(REPEATER_REF)
+            };
+            assert!(world.turret_interaction(entity, DEFENDER, request, &[], NOW_MS));
+            answer_status(world)
+        };
+        let hurt = repeater_body(&world);
+        let (item, missing) = hurt.missing_resource().expect("a cost");
+        assert_eq!(item, SIEGE_SUPPLY);
+        assert!(missing > FEW);
+        assert_eq!(repair(&mut world), Some(USE_REFUSED), "no resource");
+        give(&mut world, entity, SIEGE_SUPPLY, FEW);
+        assert_eq!(repair(&mut world), Some(USE_ACCEPTED));
+        assert_eq!(bag_count(&world, entity, SIEGE_SUPPLY), 0);
+        let mended = repeater_body(&world);
+        assert!(mended.health > hurt.health);
+        assert_eq!(mended.missing_resource(), Some((item, missing - FEW)));
+        give(&mut world, entity, SIEGE_SUPPLY, MANY);
+        assert_eq!(repair(&mut world), Some(USE_ACCEPTED));
+        assert_eq!(
+            bag_count(&world, entity, SIEGE_SUPPLY),
+            MANY - (missing - FEW)
+        );
+        assert_eq!(repeater_body(&world).missing_resource(), None);
+        assert_eq!(repair(&mut world), Some(USE_REFUSED), "whole");
     }
 
     /// Retail `fort-equipements-territory` 24.974 -> 25.006 s: the kind 62 interaction is

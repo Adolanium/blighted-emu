@@ -785,6 +785,9 @@ pub enum StructureRole {
     /// in the war's run (Observed: it takes the attacker's raid id at the start,
     /// `joining_defending_war_2` 83.710 s).
     WarCampGate,
+    /// A rest tent of a war camp (`siege_restcamp`): a side's players rest at it (Observed,
+    /// `everfall_war` 80.766 s).
+    RestTent,
 }
 
 /// The defensive structures of a 2646 build by its choice (Observed, `fort-equipements-territory`:
@@ -813,6 +816,9 @@ const OUTPOST_RUSH_VAT_TIER: u8 = 1;
 /// `Dropper_T3_FireBarrel_Projectile` (`coatgen/a4041713/dropper_fire_poi_2209365890`).
 const LEVEL_DROPPER: &str = "dropper_fire_poi_";
 const LEVEL_DROPPER_TIER: u8 = 1;
+/// The name of the war camps' rest tent and its tier (its master name is `@TentT2_MasterName`).
+const REST_TENT: &str = "siege_restcamp";
+const REST_TENT_TIER: u8 = 2;
 /// The tier part of a slice name, and the parts that name each role.
 const TIER_PREFIX: &str = "_t";
 const ROLE_PARTS: [(&str, StructureRole); 9] = [
@@ -837,6 +843,9 @@ impl StructureRole {
         }
         if name.starts_with(LEVEL_DROPPER) {
             return Some((Self::FireBarrelDropper, LEVEL_DROPPER_TIER));
+        }
+        if name.starts_with(REST_TENT) {
+            return Some((Self::RestTent, REST_TENT_TIER));
         }
         // A platform's own name also holds the weapon (`platform_t3_repeater`): the platform
         // part goes first.
@@ -866,7 +875,9 @@ impl StructureRole {
             Self::FireBarrelDropper => "DropperFireBarrel",
             Self::HornOfResilience => "SupportHornOfResilience",
             Self::SupplyGenerator => return Some(format!("Siege_SupplyGenerator_T{tier}")),
-            Self::Platform | Self::FortGate | Self::WarCampGate => return None,
+            Self::Platform | Self::FortGate | Self::WarCampGate | Self::RestTent => {
+                return None;
+            }
         };
         Some(format!("{name}T{tier}"))
     }
@@ -1877,6 +1888,10 @@ pub(crate) mod tests {
         );
         assert_eq!(StructureRole::FortGate.blueprint(2), None);
         assert_eq!(StructureRole::WarCampGate.blueprint(3), None);
+        assert_eq!(
+            StructureRole::of_slice("slices/structures/siege/siege_restcamp.dynamicslice"),
+            Some((StructureRole::RestTent, REST_TENT_TIER))
+        );
         assert!(!DEFENSE_CHOICES.contains(&StructureRole::FortGate));
     }
 

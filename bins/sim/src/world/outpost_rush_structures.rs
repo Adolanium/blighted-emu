@@ -45,7 +45,9 @@
 //! status loses the bit when it is whole (5 to 1 at 1016.780 s; 7 to 3 in
 //! `OPR-Coral-Divide-2` 1009.255 s). Inferred: a hit takes the committed share its health lost,
 //! so a repair of a damaged or ruined structure costs that share again; a hit takes the level
-//! amount of the attack as on the war structures ([`super::turrets`]) at the turret body.
+//! amount of the attack as on the war structures ([`super::turrets`]) at the turret body. The
+//! repair option ([`REPAIR_BUILDABLE_KIND`]) commits resources as a build does (Inferred, as on
+//! the war structures: [`super::siege_structures`] module doc, **A repair with resources**).
 //!
 //! **A turret** (the repeater, ballista and cannon slices; [`super::turrets`] module doc): at
 //! its first build it becomes a turret of the match ([`OutpostStructures::turrets`]) of its
@@ -74,9 +76,9 @@ use nw_content::outpost_structures::{
 };
 use nw_content::war_forts::FortStructure;
 use nw_messages::buildables::GUILD_ID_LEN;
+use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::entity_ids::facet_of_raw_id;
 use nw_messages::facet::{InteractionEndedMsg, component};
-use nw_messages::items::SYNC_CRAFT_USED;
 use nw_messages::turrets::PROJECTILE_SPAWNER_TYPE_INDEX;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -90,7 +92,6 @@ use super::camps::APPLY_ALL_RESOURCES_KIND;
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
-use super::gear::ItemReason;
 use super::outpost_rush::NO_TEAM;
 use super::outpost_rush_doors::{layout_placement, retail_half_yaw, team_ownership_on};
 use super::siege_areas::{SiegeUses, apply_ownership_change};
@@ -922,7 +923,9 @@ impl SimWorld {
         for pending in due {
             let raid = raid_of(pending.number).unwrap_or(NO_TEAM_RAID);
             let accepted = match pending.request.kind {
-                APPLY_ALL_RESOURCES_KIND => self.apply_resources(set, &pending, raid),
+                APPLY_ALL_RESOURCES_KIND | REPAIR_BUILDABLE_KIND => {
+                    self.apply_resources(set, &pending, raid)
+                }
                 UPGRADE_BUILDABLE_KIND => self.upgrade_structure(set, &pending, raid),
                 _ => false,
             };
@@ -953,16 +956,9 @@ impl SimWorld {
             return false;
         }
         let needed = set.structures[index].needed();
-        let Some(mut player) = self.world.get_mut::<Player>(pending.entity) else {
-            return false;
-        };
-        let Some(gear) = player.gear.as_mut() else {
-            return false;
-        };
         let mut taken_any = false;
         for (slot, item, left) in needed {
-            let quantity = gear.bag_count(&item).min(left);
-            if quantity > 0 && gear.take_as(&item, (quantity, SYNC_CRAFT_USED), ItemReason::Pvp) {
+            if let Some(quantity) = self.give_resource(pending.entity, &item, left) {
                 set.structures[index].committed[slot] += quantity;
                 set.deposits.push((pending.number, item.clone(), quantity));
                 taken_any = true;

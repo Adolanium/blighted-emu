@@ -193,7 +193,7 @@ const PLACEMENT_REFUSED: u8 = 1;
 /// The second number of 441 (0 in all 5 retail answers).
 const PLACEMENT_VALUE: u32 = 0;
 /// The status of a refused interaction (the crafting station's refusal).
-const INTERACTION_REFUSED: u8 = 2;
+pub(super) const INTERACTION_REFUSED: u8 = 2;
 /// How far above its breadcrumb's floor an unstuck puts the player, which then falls onto it.
 /// Observed (13 retail landings on the open world, `local-data/scratch-work/overnight-2026-11-29/
 /// unstuck/`): each landed on the player's own earlier place, 0.00 to 0.17 m above the level's

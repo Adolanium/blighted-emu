@@ -92,6 +92,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ArenaSeat;
 use nw_content::instances::{InstanceKind, InstanceMap};
 use nw_content::outpost_structures::StructureRole;
+use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 use nw_messages::game_mode_state::{GameModeState, Keyed};
 use nw_messages::list_delta::{ListChange, ReplicatedList};
@@ -1151,7 +1152,7 @@ impl SimWorld {
         }
         if !matches!(
             request.kind,
-            APPLY_ALL_RESOURCES_KIND | UPGRADE_BUILDABLE_KIND
+            APPLY_ALL_RESOURCES_KIND | REPAIR_BUILDABLE_KIND | UPGRADE_BUILDABLE_KIND
         ) {
             return false;
         }
