@@ -20218,6 +20218,65 @@ pub(crate) mod tests {
         );
     }
 
+    /// A border walk (the players of a moved block walk too) and a layer change take no spell
+    /// place and no effect of the script along.
+    #[test]
+    fn a_taken_player_s_script_starts_anew() {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        use nw_formats::objectstream::lowercase_crc32;
+        use nw_sim_core::slayer_script::components::SpellPlace;
+
+        use super::status_effects::OwnRecord;
+        const SPRINT_DELAY: &str = "Sprint_Delay_Timer";
+        const DELAY_S: f64 = 0.85;
+        const POTENCY: f64 = 1.0;
+        const RECORD: OwnRecord = OwnRecord {
+            counter: 1178,
+            per_second: 30,
+        };
+        let content = Arc::new(PlayerContent {
+            status_effects: StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: SPRINT_DELAY.to_owned(),
+                    base_duration_s: Some(DELAY_S),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            }),
+            ..PlayerContent::default()
+        });
+        let delay = lowercase_crc32(SPRINT_DELAY);
+        let (mut old, _, _) = border_world();
+        old.content = Arc::clone(&content);
+        let entity = old.player_by_number(1).expect("player");
+        let mut player = old.world.get_mut::<Player>(entity).expect("player");
+        player.script.spell_place.found(SpellPlace::Passed);
+        assert!(player.status_effects.add_own(
+            &content.status_effects,
+            delay,
+            (POTENCY, 1),
+            (RECORD, SERVER_TIME),
+        ));
+        tick(&mut old, NOW);
+        let walks = tick_offer(&mut old);
+        let changes_layer = HandoffOffer {
+            enters_from: Some(EntersFrom::Layer),
+            ..walks.clone()
+        };
+        for offer in [walks, changes_layer] {
+            let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
+            new.content = Arc::clone(&content);
+            new.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            new.take(&offer, NOW, SERVER_TIME).expect("take");
+            let entity = new.player_by_number(1).expect("player");
+            let mut player = new.world.get_mut::<Player>(entity).expect("player");
+            assert!(!player.status_effects.holds(delay));
+            let place = &mut player.script.spell_place;
+            assert_eq!(place.take_answer(RECORD.counter), None);
+            assert!(place.take_member(false, offer.bundles_sent).is_none());
+        }
+    }
+
     /// The offer of the frozen player of a border world.
     fn tick_offer(world: &mut SimWorld) -> HandoffOffer {
         let mover = connection(1);
