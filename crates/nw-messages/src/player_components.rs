@@ -180,7 +180,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (28, COMBAT_STATUS_TYPE_INDEX),
     (29, 6234),
     (REACTION_TRACKING_COMPONENT, REACTION_TRACKING_TYPE_INDEX),
-    (32, 2895),
+    (MAGIC_COMPONENT, MAGIC_TYPE_INDEX),
     (crate::loot::LOOT_TRACKER_COMPONENT, LOOT_TRACKER_TYPE_INDEX),
     (34, 4913),
     (35, 3765),
@@ -305,8 +305,11 @@ const POINTS_ACCUMULATOR_COMPONENT: u64 = 1;
 const POINTS_CHILD: u8 = 1;
 const MOST_POINTS_CHILD: u8 = 1 << 1;
 const POINTS_CLEAR_CHILD: u8 = 1 << 2;
-/// Type index of `MB::MagicComponentReplicatedState` (component 32).
+/// Type index of `MB::MagicComponentReplicatedState`: slot 0 child 0 the raycast state of the
+/// spell's place, child 1 the channel's.
 const MAGIC_TYPE_INDEX: u64 = 2895;
+/// The player component of the magic state.
+const MAGIC_COMPONENT: u64 = 32;
 /// Type index of `Javelin::InstancedSlayerScriptReplicatedState` (component 29).
 const INSTANCED_SLAYER_SCRIPT_TYPE_INDEX: u64 = 6234;
 /// Type index of `MB::RewardTrackComponentReplicatedState` (component 34).
@@ -1250,6 +1253,20 @@ pub fn water_level_member(gathered: bool) -> BundleMember {
 /// The stealth state with `m_isStealthed` `stealthed`.
 pub fn stealth_member(stealthed: bool) -> BundleMember {
     child_0_member(STEALTH_COMPONENT, STEALTH_TYPE_INDEX, u8::from(stealthed))
+}
+
+/// The magic state with the raycast state `state` of the spell's place, big-endian (retail own:
+/// `010100000001` at the aim, `010100000002` with the place, `0101ffffffff` for none).
+pub fn spell_place_member(state: i32) -> BundleMember {
+    let mut body = vec![crate::slots::SLOT_0, CHILD_0];
+    body.extend(state.to_be_bytes());
+    BundleMember {
+        component: MAGIC_COMPONENT,
+        state: MemberState::Recorded {
+            class: MAGIC_TYPE_INDEX,
+            body,
+        },
+    }
 }
 
 /// What changed of a player's combo points.

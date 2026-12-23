@@ -51,6 +51,7 @@ use super::script_facts::{
     mapped_abilities, output_velocity, road_under, script_abilities, script_body, script_gear,
     script_state,
 };
+use super::spell_place::ToldSpellPlace;
 use super::{Player, SimWorld, duel, unix_ns};
 
 /// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
@@ -294,8 +295,8 @@ pub(super) struct PlayerScript {
     pub(super) quick_slot: Option<u32>,
     /// The homing that runs.
     homing: Option<HomingRun>,
-    /// The answer to the ray the script asked for in its last record.
-    spell_place: Option<SpellPlace>,
+    /// The place of its spell, as its client is told it.
+    pub(super) spell_place: ToldSpellPlace,
     /// The name CRCs of what the things it placed told it since the last record.
     pub(super) messages: Vec<u32>,
     /// The slot key of the slice its script spawned last ([`super::script_slices`]).
@@ -383,7 +384,7 @@ impl PlayerScript {
         self.block_disabled = false;
         self.no_reaction = false;
         self.homing = None;
-        self.spell_place = None;
+        self.spell_place.reset();
         self.conditions.clear();
     }
 
@@ -597,15 +598,24 @@ fn spend_costs(
             StepAction::MountStamina { change, delay_s } => {
                 player.mount.script_pay(change, delay_s);
             }
-            StepAction::AimEnds => player.script.spell_place = None,
+            StepAction::AimSpell(_) => player.script.spell_place.aim(),
+            StepAction::AimEnds => {
+                let loadout_open = player.looking_through_loadout;
+                player.script.spell_place.aim_ends(loadout_open);
+            }
             // The place is as far as the spell goes ([`super::abilities`]), so the ray of a known
             // spell always has one.
-            StepAction::AimSpell(spell) | StepAction::PlaceSpell(spell) => {
-                player.script.spell_place = Some(if data.script_spell(spell).is_some() {
+            StepAction::PlaceSpell(spell) => {
+                let known = data.script_spell(spell).is_some();
+                player.script.spell_place.found(if known {
                     SpellPlace::Passed
                 } else {
                     SpellPlace::Failed
                 });
+            }
+            StepAction::Cast { .. } => {
+                player.script.spell_place.cast();
+                others.push(event);
             }
             StepAction::AddCharge(points) => player.abilities.charge.add(points),
             StepAction::ChargeOverTime {
@@ -829,7 +839,7 @@ pub(super) fn run_record(
             body,
             gear: &gear,
             state,
-            spell_place: player.script.spell_place.take(),
+            spell_place: player.script.spell_place.take_answer(facts.counter),
             gathering: facts.world.gathering,
             cooldowns,
             buses,
@@ -1574,11 +1584,16 @@ mod tests {
         ];
         let costs = (&*data, &ComponentTables::default());
         assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
-        assert_eq!(player.script.spell_place, Some(SpellPlace::Failed));
+        assert_eq!(
+            player.script.spell_place.take_answer(0),
+            Some(SpellPlace::Failed)
+        );
+        let asked = vec![event(StepAction::PlaceSpell(NO_SPELL))];
+        assert!(spend_costs(&mut player, asked, costs, (0, 0)).is_empty());
         assert!(!worn(&player));
         let ended = vec![event(StepAction::AimEnds)];
         assert!(spend_costs(&mut player, ended, costs, (0, 0)).is_empty());
-        assert_eq!(player.script.spell_place, None);
+        assert_eq!(player.script.spell_place.take_answer(0), None);
     }
 
     /// Grit and the reaction switch each keep their last state.

@@ -159,7 +159,7 @@ impl InputPosition {
 /// Head step 9 (`FUN_1461ac530`): a flag, a prefix-coded integer when the flag is 1, a `u64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HeadStep9 {
-    /// The integer after a flag of 1.
+    /// The integer after a flag of 1 ([`InputHead::newest_bundle`]).
     pub prefixed: Option<u64>,
     /// The big-endian `u64` at the end.
     pub u64_at_end: u64,
@@ -199,6 +199,14 @@ impl InputHead {
     #[must_use]
     pub const fn round_trip(&self) -> Duration {
         Duration::from_millis(self.step_5)
+    }
+
+    /// The number of the newest replication bundle the client had when it made the input's
+    /// newest record (step 9). Observed (3 retail ledgers, 385,940 inputs): it follows the
+    /// `leading` number of [`crate::ReplicatedStateBundle`], mostly 0 to 3 behind the newest one sent.
+    #[must_use]
+    pub const fn newest_bundle(&self) -> Option<u64> {
+        self.step_9.prefixed
     }
 }
 

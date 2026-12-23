@@ -207,6 +207,7 @@ mod social_bus;
 mod social_states;
 mod soul_trials;
 mod spell_areas;
+mod spell_place;
 mod staff;
 mod stamina;
 mod standing;
@@ -2814,6 +2815,12 @@ impl SimWorld {
             && let Some(mut player) = self.world.get_mut::<Player>(*entity)
         {
             player.script.round_trip.said = input.head.round_trip();
+            if let Some(newest) = records.first() {
+                player
+                    .script
+                    .spell_place
+                    .note_input(newest.u16_after_mask, input.head.newest_bundle());
+            }
         }
         let moved = self.move_from_input(connection, records, now_ms);
         parts.input(InputPart::Move);
@@ -7922,6 +7929,11 @@ impl Neighbourhood<'_> {
                         afflictions::put_afflictions(&mut group.members, lists);
                     }
                     if let Some(member) = player.mount.take_own_member(first) {
+                        put_member(&mut group.members, member);
+                    }
+                    // The own group goes in the first bundle of the tick.
+                    let bundle = player.bundles_sent;
+                    if let Some(member) = player.script.spell_place.take_member(first, bundle) {
                         put_member(&mut group.members, member);
                     }
                     if let Some(member) = player.abilities.instances.take_member(first) {
