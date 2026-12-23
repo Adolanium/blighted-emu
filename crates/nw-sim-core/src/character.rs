@@ -83,6 +83,12 @@ pub const AUTO_STEP_UP_M: f32 = 0.65;
 /// The most the floor falls under a walking body in one input record before it falls, m
 /// (Observed: the 99.9th percentile of the retail drops while walking, same records).
 pub const STEP_DOWN_M: f32 = 0.282;
+/// how far under a scripted body's middle its floor may be and still hold it, m
+/// (`FUN_142a29f70`, `DAT_147fdfb04`)
+const SCRIPT_HOLD_M: f32 = 0.4;
+/// how far over its rest a body that starts to fall off a rim still stands, m. Inferred: the
+/// client's own trace stands at gaps up to 0.167 and not at 0.350, its tolerance is Unknown
+const RIM_STAND_M: f32 = 0.2;
 /// The radius of the player's capsule, m (`slices/player.dynamicslice`: the character's capsule
 /// shape, radius 0.41).
 pub const PLAYER_RADIUS_M: f32 = 0.41;
@@ -2526,6 +2532,7 @@ impl Character {
     pub const fn land_at(&mut self, at: Position) {
         self.position = at;
         self.vertical = Vertical::Grounded;
+        self.script_fall_mps = 0.0;
     }
 
     /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
@@ -2539,6 +2546,7 @@ impl Character {
         self.position = at;
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
+        self.script_fall_mps = 0.0;
         self.dodge = None;
     }
 
@@ -4062,7 +4070,9 @@ impl Character {
     /// jumps. Observed (`FUN_142a29f70`): the body goes up by the clip's root and what the script
     /// adds, and down by a speed that grows by gravity's share while it is off the floor and
     /// gravity is on, and is 0 else. So a jump holds its height over a drop until its clip lifts
-    /// it.
+    /// it. A body on a rim falls as soon as no floor holds its middle
+    /// ([`Self::script_floor_holds`]), and still stands while its round bottom is at the rim
+    /// ([`RIM_STAND_M`]).
     fn script_height(
         &mut self,
         next: &mut Position,
@@ -4075,29 +4085,51 @@ impl Character {
         let on_floor = self.vertical == Vertical::Grounded;
         // Inferred: a clip that shakes the root on the floor does not lift the body off it.
         let lifts = step.lift_m > 0.0 && (jumps || step.gravity <= 0.0);
-        self.script_fall_mps = if on_floor || step.gravity <= 0.0 {
+        let leaves_rim =
+            on_floor && !lifts && step.gravity > 0.0 && !self.script_floor_holds(ground);
+        self.script_fall_mps = if (on_floor && !leaves_rim) || step.gravity <= 0.0 {
             0.0
         } else {
             self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
         };
-        if on_floor && !lifts {
+        if on_floor && !lifts && !leaves_rim {
             let distance = start.horizontal_distance(*next);
             self.walk(next, distance, ground, swim_climbs);
             return;
         }
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
-        next.z += step.lift_m - self.script_fall_mps * dt_s;
+        let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
+        next.z += lift_m - self.script_fall_mps * dt_s;
         let landed = self.lands(next, ground);
+        if landed {
+            self.script_fall_mps = 0.0;
+        }
+        let stands = landed
+            || (leaves_rim
+                && ground
+                    .floor_at(next.x, next.y, next.z)
+                    .is_some_and(|rest| next.z - rest <= RIM_STAND_M));
         let rise_mps = if dt_s > 0.0 {
             (next.z - start.z) / dt_s
         } else {
             0.0
         };
-        self.vertical = match (landed, jumps) {
+        self.vertical = match (stands, jumps) {
             (true, _) => Vertical::Grounded,
             (false, true) => Vertical::Jumping(rise_mps),
             (false, false) => Vertical::Falling(rise_mps),
         };
+    }
+
+    /// whether the floor under a scripted body's middle is near enough to hold it: the client's
+    /// ray down is at most [`SCRIPT_HOLD_M`] (`FUN_142a29f70`, `FUN_141714b40`). Water holds a
+    /// swimmer
+    fn script_floor_holds(&self, ground: &(impl Ground + ?Sized)) -> bool {
+        let Position { x, y, z } = self.position;
+        self.swimming
+            || ground
+                .round_floor_at(x, y, z, POINT_BOTTOM_M, POINT_BOTTOM_M)
+                .is_none_or(|floor| z - floor <= SCRIPT_HOLD_M)
     }
 
     /// One record in the air: up by `rise`, pulled down by `pull` (its rising pull to the top,
@@ -4322,6 +4354,50 @@ mod tests {
         let fall_m = FALL_GRAVITY_MPS2 * DT * DT;
         assert!((height_after(step(0.0, 1.0)) - (LIFT_M - fall_m)).abs() < CLOSE);
         assert!((height_after(step(0.0, 1.0)) - (LIFT_M - 3.0 * fall_m)).abs() < CLOSE);
+    }
+
+    /// the client's own trace of 2026-12-23, records 9760 to 9762: it runs off a ledge 1.96 m
+    /// high and drops 0.010, 0.022 and 0.033 m from the first record on. ours went down onto
+    /// the rim first and fell two records late
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_body_falls_when_its_middle_leaves_a_ledge() {
+        const START: Position = Position {
+            x: 7369.941,
+            y: 3745.314,
+            z: 113.695,
+        };
+        const CLIENT_STEPS: [[f32; 3]; 3] = [
+            [0.184, -0.013, -0.010],
+            [0.182, -0.022, -0.022],
+            [0.181, -0.026, -0.033],
+        ];
+        /// the trace's places are rounded to 1 mm
+        const TRACE_CLOSE_M: f32 = 0.004;
+        let (ground, sea) = open_world();
+        let mut character = Character::new(START);
+        let mut stood = Vec::new();
+        for [x, y, down_m] in CLIENT_STEPS {
+            let before = character.position();
+            let step = ScriptedStep {
+                move_m: [x, y],
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            character.step_scripted(input(0, 0), step, &ground, sea);
+            let fell_m = character.position().z - before.z;
+            assert!(
+                (fell_m - down_m).abs() < TRACE_CLOSE_M,
+                "fell {fell_m}, the client {down_m}"
+            );
+            stood.push(character.is_grounded());
+        }
+        assert_eq!(
+            (stood.first(), stood.last()),
+            (Some(&true), Some(&false)),
+            "it stands at the rim, then it is off it"
+        );
     }
 
     /// A floor at 0 m that ends 5 cm east, over a floor 5 m lower.
