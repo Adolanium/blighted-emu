@@ -25,7 +25,7 @@
 //! 3743 with status 1 (`FUN_14409f800`, `FUN_1440a3110`). Inferred: the tip leaves the giver's
 //! coins at once, and the performer gets the pool when it closes (the client's currency reason
 //! `TippingPoolReward`; its pool tax's default is 0). A performer that is gone gets none: the
-//! givers have their coins back.
+//! givers have their coins back, one that is away at its next join.
 //!
 //! Every player within the zone radius watches the performance (`observingPerformanceId`) and
 //! counts in `performanceZonePlayerCount`. A viewer outside the zone gets slot 0 of the state, a
@@ -200,8 +200,8 @@ enum Next {
 struct TipPool {
     /// Its state; empty until the first post show.
     state: TippingPoolState,
-    /// Who gave a tip, by number, not paid out yet.
-    givers: Vec<u64>,
+    /// The character of each tip not paid out yet.
+    givers: Vec<Uuid>,
     /// The change not yet published, and the last published one.
     pending: TippingPoolState,
     published: TippingPoolState,
@@ -1037,7 +1037,7 @@ impl SimWorld {
     /// The tips of each closed pool go to its performer, or back to their givers when it is gone
     /// (module doc).
     fn settle_tips(&mut self) {
-        let settled: Vec<(u64, Vec<u64>)> = self
+        let settled: Vec<(u64, Vec<Uuid>)> = self
             .performances
             .by_number
             .values_mut()
@@ -1049,13 +1049,18 @@ impl SimWorld {
             })
             .collect();
         for (performer, givers) in settled {
-            let here = self.player_by_number(performer).is_some();
-            tracing::info!(performer, tips = givers.len(), here, "tips settled");
+            let here = self
+                .player_by_number(performer)
+                .and_then(|entity| self.world.get::<Player>(entity))
+                .map(|player| player.character);
+            tracing::info!(
+                performer,
+                tips = givers.len(),
+                here = here.is_some(),
+                "tips settled"
+            );
             for giver in givers {
-                let taker = if here { performer } else { giver };
-                self.player_by_number(taker)
-                    .and_then(|entity| self.world.get_mut::<Player>(entity))
-                    .and_then(|mut player| player.change_coins(TIP_COINS as i64, CoinReason::Tip));
+                self.pay_coins(here.unwrap_or(giver), TIP_COINS, CoinReason::Tip);
             }
         }
     }
@@ -1080,15 +1085,12 @@ impl SimWorld {
                 feet.is_some_and(|feet| feet.distance(performance.position) <= ZONE_RADIUS_M)
             });
         let paid = pool.is_some_and(|performance| {
-            let paid = self
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| player.change_coins(-(TIP_COINS as i64), CoinReason::Tip))
-                .is_some();
-            if paid {
-                performance.pool.givers.push(number);
-            }
-            paid
+            let giver = self.world.get_mut::<Player>(entity).and_then(|mut player| {
+                player.change_coins(-(TIP_COINS as i64), CoinReason::Tip)?;
+                Some(player.character)
+            });
+            performance.pool.givers.extend(giver);
+            giver.is_some()
         });
         let status = if paid { USE_ACCEPTED } else { USE_REFUSED };
         self.send_to(entity, &[gather_answer(number, request, status, name)]);
@@ -1607,10 +1609,12 @@ mod tests {
     /// The client's own rule of who may tip (`FUN_14409f800`) and the retail cost, 10.00.
     #[test]
     fn a_tip_goes_into_the_open_pool_and_to_the_performer_at_its_close() {
+        use crate::world::economy::EconomyJob;
         use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, world_with_spawns};
         const COINS: u64 = 2_500;
         const TIP: u64 = 1_000;
         const AWAY_M: f32 = 40.0;
+        const AWAY: Uuid = Uuid::from_u128(0xaa);
         let mut world = world_with_spawns(Vec::new());
         for (number, x) in [(PERFORMER, 0.0), (OTHER, 1.0)] {
             world
@@ -1626,6 +1630,7 @@ mod tests {
             player.set_coins(COINS, CoinReason::GmSet);
         }
         let place = world.living_feet(performer).expect("the performer's place");
+        let giver = world.world.get::<Player>(other).expect("player").character;
         world.performances = performances();
         let change = |world: &mut SimWorld, change: &dyn Fn(&mut Performance)| {
             change(
@@ -1677,15 +1682,25 @@ mod tests {
         world.settle_tips();
         world.settle_tips();
         assert_eq!(coins(&world, performer), COINS + 2 * TIP, "once");
-        // The performer is gone at the close: the giver has its coins back.
+        // The performer is gone at the close: the giver has its coins back, one that is away too
+        // has them owed.
         change(&mut world, &|performance| {
             open(performance);
-            performance.pool.givers.push(OTHER);
+            performance.pool.givers.extend([giver, AWAY]);
             performance.performer = 0;
             performance.end(0);
         });
         world.settle_tips();
         assert_eq!(coins(&world, other), COINS - TIP);
+        let jobs = world.take_economy_jobs();
+        let [EconomyJob::Return { deliveries }] = jobs.as_slice() else {
+            panic!("one owed tip: {jobs:?}");
+        };
+        let owed: Vec<(Uuid, u64)> = deliveries
+            .iter()
+            .map(|delivery| (delivery.character, delivery.coins))
+            .collect();
+        assert_eq!(owed, [(AWAY, TIP)]);
     }
 
     #[test]
