@@ -202,7 +202,6 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
 | `combat/player-slayer.json` | install | `content-tool player-slayer` | The sim does not start: its hits read the fragment and tags of each player sequence here |
 | `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs, and every call they make of the server; it runs the script through first and writes no table with a call the server does not answer; a table of another build is refused) | The player's Slayer script cannot run on the server |
-| `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim runs without it: only its tests read it |
 | `combat/shot-entities.json` | install | `content-tool shot-entities`: the projectile slice, attack, speed and lifetimes of each weapon shot and flying spell | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
 | `mobs/mob-prefabs.json` | capture | `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
@@ -211,12 +210,12 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
 | `instances/dungeon-gate-rules.json` | capture | No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
-| `instances/dungeon-entrances.json` | capture | No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
+| `instances/dungeon-entrances.json` | install | `content-tool dungeon-entrances` (reads the slices): the entrance state component and the first states of each instance entrance | No entrance shows its runs |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
 | `open-world/town-props.json` | install | `content-tool town-stations` | Lights, armories and house plots do not show |
 | `open-world/town-stations.json` | install | `content-tool town-stations` | The settlements have no crafting station, refining station or trading post |
-| `open-world/encounter-roots.json` | capture | No tool here. It is mined with `town-props` | The world events show no encounter states |
-| `open-world/encounter-objects.json` | capture | No tool here. It is mined with `town-props` | World events that wait for a start object do not go on |
+| `open-world/encounter-roots.json` | install | `content-tool encounter-slices` (reads the slices, the dungeon scripts, the catacomb tiles, the seasonal spawns and the merged bundle): the first states of each encounter's entity | The world events show no encounter states |
+| `open-world/encounter-objects.json` | install | The same `content-tool encounter-slices` run: the first states of each object that an encounter, a tile or a seasonal group spawns | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
 | `open-world/station-buildings.json` | install | `content-tool station-buildings` | The settlement stations stand without their buildings |

@@ -21,6 +21,7 @@
 //! - a buildable grid sends each point of its sides (front, back, right, left), numbered from 1
 //!   on each side, active when it is at one of the grid's heights;
 //! - a projectile spawner has its `m_curAmmo` when it has `m_usesAmmo`, else none;
+//! - a slayer script names none of its spawned entities yet;
 //! - an ownership names no owner and the rule `m_initialPermissionRule`, or the first that its
 //!   `m_canBe...` fields allow.
 
@@ -69,6 +70,18 @@ pub const DOOR: ComponentClass = uuid(0x0ff5_32c2_e078_4f5f_a559_3473_a4ae_b5b5)
 /// The container component (member class 1755).
 pub const CONTAINER: ComponentClass = uuid(0x91b8_850b_3bdf_1d1f_16bb_4b7c_b8dd_c4e1);
 
+/// The encounter manager component (member class 6786).
+pub const ENCOUNTER_MANAGER: ComponentClass = uuid(0x4886_6f1b_791b_4606_a20c_2215_3d17_50fa);
+/// The encounter stage component (member class 2133).
+pub const ENCOUNTER_STAGE: ComponentClass = uuid(0xd1bc_08ce_e244_4f31_84f4_dbd4_d4be_d1c8);
+/// The level object's slayer script component (member class 3362).
+pub const SLAYER_SCRIPT: ComponentClass = uuid(0x3d93_9617_3f24_41dc_a05f_2f29_8e8f_4cb8);
+
+/// `MB::SlayerScriptReplicatedState`.
+const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
+/// A slayer script that has spawned nothing: slot 0, its third child, a full list at
+/// [`FIRST_LIST_VERSION`] without elements.
+const NOTHING_SPAWNED: [u8; 6] = [0x01, 0x04, 0x00, 0x01, 0x02, 0x00];
 /// `MB::EventTimelineComponentReplicatedState`.
 const EVENT_TIMELINE_TYPE_INDEX: u64 = 363;
 /// The slot byte and child mask of an event timeline's status alone.
@@ -187,6 +200,7 @@ pub fn rest_state(component: &ReplicatedComponent) -> Option<MemberState> {
             };
             Some(recorded(PROJECTILE_SPAWNER_TYPE_INDEX, state.encode()))
         }
+        SLAYER_SCRIPT => Some(recorded(SLAYER_SCRIPT_TYPE_INDEX, NOTHING_SPAWNED.to_vec())),
         OWNERSHIP => Some(MemberState::Ownership(OwnershipState::unowned(
             permission_rule(component)?,
         ))),
@@ -319,7 +333,7 @@ fn permission_rule(component: &ReplicatedComponent) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nw_world::slice_components::replicated_components;
     use nw_world::travel_slices::ENTITY;
@@ -336,7 +350,11 @@ mod tests {
     }
 
     /// A component of class `class` and number `index` with the fields `fields`.
-    fn component(class: ComponentClass, index: u32, mut fields: Vec<Element>) -> Element {
+    pub(crate) fn component(
+        class: ComponentClass,
+        index: u32,
+        mut fields: Vec<Element>,
+    ) -> Element {
         fields.push(element(
             "m_replicationIndex",
             &index.to_be_bytes(),
@@ -349,7 +367,7 @@ mod tests {
     }
 
     /// A slice of one entity with the components `components`.
-    fn slice(active: bool, components: Vec<Element>) -> Element {
+    pub(crate) fn slice(active: bool, components: Vec<Element>) -> Element {
         let id = element(
             "Id",
             &[],

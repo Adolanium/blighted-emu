@@ -35,7 +35,6 @@ pub mod fill;
 #[rustfmt::skip]
 pub mod generated;
 pub mod fishing;
-pub mod fragment_states;
 pub mod ftue_entities;
 pub mod game_mode_rewards;
 pub mod gameplay_config;

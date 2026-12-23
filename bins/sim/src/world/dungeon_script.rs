@@ -197,11 +197,10 @@ pub(super) trait ScriptHost {
         at: [f32; 3],
         yaw_deg: f32,
     ) -> Option<u64>;
-    /// Whether slice `slice` is a start object of the encounter objects table: it spawns as
-    /// that retail object card, also where the mob prefab table names a mob of its slice (the
-    /// Preiddeu Farms supplies `DestructibleSupplies_A_12MB04`: a standing prefab that retail
-    /// hurt, whose start object row holds its retail card and its break).
-    fn is_start_object(&self, _slice: &str) -> bool {
+    /// Whether slice `slice` is a start object that takes hits: it spawns as that object, also
+    /// where the mob prefab table names a mob of its slice (the Preiddeu Farms supplies
+    /// `DestructibleSupplies_A_12MB04`, whose break the object plays).
+    fn is_defended_object(&self, _slice: &str) -> bool {
         false
     }
     /// Removes encounter mob or start object `entity`.
@@ -1200,9 +1199,10 @@ impl DungeonRun {
     /// and each stage's in stage order. An idle or due encounter has not started; a done one
     /// succeeded.
     pub(super) fn client_status(&self, index: usize) -> Option<(u32, Vec<u32>)> {
-        use super::encounter_roots::{
+        use nw_messages::encounter_state::{
             STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED,
         };
+
         let run = self.encounters.get(index)?;
         let manager = match run.status {
             EncounterStatus::Idle | EncounterStatus::Due(_) => STATUS_NOT_STARTED,
@@ -2536,7 +2536,7 @@ fn spawn_one(
         .enumerate()
         .filter(|(_, slice)| of_difficulty(target, slice, difficulty))
         .filter_map(|(index, slice)| {
-            if host.is_start_object(&slice.path) {
+            if host.is_defended_object(&slice.path) {
                 return None;
             }
             let mob = spawner_mob(encounter, slice, difficulty)?;
@@ -3776,8 +3776,8 @@ impl ScriptHost for SimHost<'_> {
         self.world.encounter_objects.spawn(slice, at, yaw_deg)
     }
 
-    fn is_start_object(&self, slice: &str) -> bool {
-        self.world.encounter_objects.is_kind(slice)
+    fn is_defended_object(&self, slice: &str) -> bool {
+        self.world.encounter_objects.is_defended(slice)
     }
 
     fn remove(&mut self, entity: u64) {
@@ -4187,15 +4187,9 @@ impl SimWorld {
         self.world_events = Some(run);
     }
 
-    /// The start objects of the open world's encounters table, each with the variation row of
-    /// its slice's selected variant in this build's tables
-    /// ([`EncounterObjects::with_variation_rows`]).
+    /// The start objects of the open world's encounters table.
     pub(super) fn open_world_objects(&self) -> EncounterObjects {
-        let content = &self.content;
-        EncounterObjects::build(&content.encounter_objects).with_variation_rows(|slice| {
-            let variant = content.dungeon_scripts.slice_variant(slice)?;
-            content.variation_rows.row(&variant.table, &variant.id)
-        })
+        EncounterObjects::build(&self.content.encounter_objects)
     }
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its
@@ -4229,6 +4223,9 @@ impl SimWorld {
             if let Some((manager, stages)) = run.client_status(index) {
                 let shown = *owned && run.chosen(index);
                 self.encounter_roots.set(index, shown, manager, &stages);
+                if let Some(difficulty) = run.script.encounters[index].difficulty {
+                    self.encounter_roots.set_difficulty(index, difficulty);
+                }
                 self.encounter_roots
                     .set_objective(index, |tasks| run.objective_phase(index, tasks));
             }
@@ -4848,8 +4845,8 @@ mod tests {
         assert_eq!(
             run.client_status(0),
             Some((
-                super::super::encounter_roots::STATUS_IN_PROGRESS,
-                vec![super::super::encounter_roots::STATUS_IN_PROGRESS]
+                nw_messages::encounter_state::STATUS_IN_PROGRESS,
+                vec![nw_messages::encounter_state::STATUS_IN_PROGRESS]
             ))
         );
         // The gather ends the object.

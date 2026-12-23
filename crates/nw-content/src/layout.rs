@@ -356,8 +356,6 @@ content_files! {
     PLAYER_SLAYER: BuildFile = "player-slayer", Combat, "player-slayer.json", Scope::Build, Install;
     /// The player Slayer script as programs (`content-tool player-script`).
     PLAYER_SCRIPT: BuildFile = "player-script", Combat, "player-script.bin", Scope::Build, Install;
-    /// The Slayer layer and state of each player fragment, measured in the retail captures.
-    FRAGMENT_STATES: BuildFile = "fragment-states", Combat, "fragment-states.json", Scope::Build, Pack;
     /// The instance type of every ability instance slice.
     ABILITY_INSTANCES: BuildFile = "ability-instances", Combat, "ability-instances.json", Scope::Build, Install;
     /// The entities a cast spell shows.
@@ -379,7 +377,7 @@ content_files! {
     /// When each gate opens.
     DUNGEON_GATE_RULES: BuildFile = "dungeon-gate-rules", Instances, "dungeon-gate-rules.json", Scope::Build, Pack;
     /// The runs each dungeon entrance shows.
-    DUNGEON_ENTRANCES: BuildFile = "dungeon-entrances", Instances, "dungeon-entrances.json", Scope::Build, Pack;
+    DUNGEON_ENTRANCES: BuildFile = "dungeon-entrances", Instances, "dungeon-entrances.json", Scope::Build, Install;
     /// The catacombs tile variations.
     CATACOMB_TILES: BuildFile = "catacomb-tiles", Instances, "catacomb-tiles.json", Scope::Build, Derived;
     /// The station buildings, lights and house plots of the towns.
@@ -387,9 +385,9 @@ content_files! {
     /// The crafting and refining stations of the towns.
     TOWN_STATIONS: BuildFile = "town-stations", OpenWorld, "town-stations.json", Scope::Build, Install;
     /// The encounter states of the world events.
-    ENCOUNTER_ROOTS: BuildFile = "encounter-roots", OpenWorld, "encounter-roots.json", Scope::Build, Pack;
+    ENCOUNTER_ROOTS: BuildFile = "encounter-roots", OpenWorld, "encounter-roots.json", Scope::Build, Install;
     /// The start objects of the world events.
-    ENCOUNTER_OBJECTS: BuildFile = "encounter-objects", OpenWorld, "encounter-objects.json", Scope::Build, Pack;
+    ENCOUNTER_OBJECTS: BuildFile = "encounter-objects", OpenWorld, "encounter-objects.json", Scope::Build, Install;
     /// The land claim entities of every territory.
     CLAIM_PLOTS: BuildFile = "claim-plots", OpenWorld, "claim-plots.json", Scope::Build, Install;
     /// The camp slices.
@@ -543,6 +541,10 @@ pub enum Step {
     CatacombTiles,
     /// `dungeon-scripts`.
     DungeonScripts,
+    /// `encounter-slices`.
+    EncounterSlices,
+    /// `dungeon-entrances`.
+    DungeonEntrances,
     /// `effect-areas`.
     EffectAreas,
     /// `ai-data`.
@@ -635,7 +637,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 43] = [
+pub const STEPS: [StepSpec; 45] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -965,6 +967,28 @@ pub const STEPS: [StepSpec; 43] = [
             StepFile::Build(MOB_PREFABS),
             StepFile::Build(BUNDLE),
         ],
+    ),
+    install_step(
+        Step::EncounterSlices,
+        "encounter-slices",
+        StepLevels::None,
+        &[
+            StepFile::Build(ENCOUNTER_ROOTS),
+            StepFile::Build(ENCOUNTER_OBJECTS),
+        ],
+        &[
+            StepFile::Build(DUNGEON_SCRIPTS),
+            StepFile::Build(CATACOMB_TILES),
+            StepFile::Build(SEASONAL_SPAWNS),
+            StepFile::Build(BUNDLE),
+        ],
+    ),
+    install_step(
+        Step::DungeonEntrances,
+        "dungeon-entrances",
+        StepLevels::None,
+        &[StepFile::Build(DUNGEON_ENTRANCES)],
+        &[],
     ),
     install_step(
         Step::EffectAreas,

@@ -167,10 +167,7 @@ use nw_world::dungeon_scripts::{Detector, START_AREA_ENTITY};
 
 use super::afflictions::{AfflictionMeters, Change};
 use super::dungeon_script::DungeonRun;
-use super::encounter_roots::{
-    EncounterObjects, STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED,
-    STATUS_UNINITIALIZED,
-};
+use super::encounter_roots::EncounterObjects;
 use super::expedition_scripts::{
     AreaTask, ExpeditionScript, ScriptObjective, TaskEvent, expedition_script,
 };
@@ -181,6 +178,9 @@ use super::game_mode_entity::{
 use super::spell_areas::SpellArea;
 use super::trial_scripts::{BossFight, TrialScript, quest_twin, trial_script};
 use super::{Body, Player, SimWorld, Vitals, unix_ns};
+use nw_messages::encounter_state::{
+    STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED, STATUS_UNINITIALIZED,
+};
 
 /// The namespace of the `GdeRef` of an expedition's game mode entity ("expemode").
 const NAMESPACE: u64 = 0x6578_7065_6d6f_6465;

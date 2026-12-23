@@ -14509,6 +14509,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// The wire value of the first slot's state `state`.
+    fn wire_state(state: u64) -> Vec<u8> {
+        vec![u8::try_from(state).expect("a one byte state")]
+    }
+
     /// [`runner_world`] over the combat data `data` (its weapon and stance rows).
     fn runner_world_over(data: nw_content::combat::CombatData) -> SimWorld {
         let combat = crate::config::tests::committed().combat_settings(
@@ -14522,22 +14527,18 @@ pub(crate) mod tests {
 
     #[test]
     fn the_script_runner_gives_the_own_state_the_client_s_stand_then_its_sprint_start() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
         const RECORDS: u16 = 30;
         const FRAME_MS: u64 = 33;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
         // With the weapon away, the first record of a move key starts `Nav_Start` and then, in
         // the next resolve pass, `Sprint_Start` over it, as the client plays (live try
         // 2026-12-03, record 869).
-        let (idle, moving) = (wire_state("Idle"), wire_state("Sprint_Start"));
+        let (idle, moving) = (
+            wire_state(slayer::body_state::IDLE),
+            wire_state(slayer::body_state::SPRINT),
+        );
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
         let a = connection(1);
@@ -14588,7 +14589,6 @@ pub(crate) mod tests {
     /// keyboard (forward key) and with the pad (left stick), the weapon away: the sprint's stop.
     #[test]
     fn a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14601,13 +14601,10 @@ pub(crate) mod tests {
         /// The offset of an `IfFragmentDone` with no `ExitOffsetSeconds`. Observed (client build
         /// 25810808): the test's maker `FUN_142c120c0` sets 0.2 s.
         const UNNAMED_EXIT_OFFSET_MS: u64 = 200;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (stop, idle) = (wire_state("Nav_Stop"), wire_state("Idle"));
+        let (stop, idle) = (
+            wire_state(slayer::body_state::NAV),
+            wire_state(slayer::body_state::IDLE),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             join(&mut world, 1, 0.0);
@@ -14671,7 +14668,6 @@ pub(crate) mod tests {
     /// `Sprint_Start` to `Idle` and held the body still. With the keyboard and with the pad.
     #[test]
     fn a_short_run_let_go_in_its_sprint_start_stops_with_the_stop_and_slides() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14682,13 +14678,10 @@ pub(crate) mod tests {
         const FRAME_MS: u64 = 33;
         /// The least slide after the release: the client's own went on 0.26 m and more.
         const LEAST_SLIDE_M: f32 = 0.1;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
+        let (start, stop) = (
+            wire_state(slayer::body_state::SPRINT),
+            wire_state(slayer::body_state::NAV),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             // inside the level: at x 0 a step west leaves it

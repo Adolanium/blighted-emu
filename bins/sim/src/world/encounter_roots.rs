@@ -40,6 +40,10 @@ use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
 use nw_content::town_props::{TownProp, TownProps};
 use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
+use nw_messages::encounter_state::{
+    History, MANAGER_CLASS, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_NOT_STARTED, manager_body,
+    spawn_tag_body,
+};
 use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
@@ -52,7 +56,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
-use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks};
+use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
 use crate::player_content::MobLook;
 
@@ -79,26 +83,6 @@ const OBJECT_NAMESPACE: u64 = 0x656e_636f_626a_6563;
 const ROOT_NAMESPACE: u64 = 0x656e_636f_756e_7472;
 /// `MB::PositionInTheWorldReplicatedState`.
 const POSITION_CLASS: u64 = 13;
-/// `MB::EncounterManagerComponentReplicatedState`.
-pub(super) const MANAGER_CLASS: u64 = 6786;
-/// `MB::EncounterComponentReplicatedState`.
-pub(super) const STAGE_CLASS: u64 = 2133;
-/// The slot byte and child mask of a manager or stage state.
-const STATE_HEAD: [u8; 2] = [0x01, 0x01];
-/// `eEncounterStatus_Uninitialized`.
-pub(super) const STATUS_UNINITIALIZED: u32 = 0;
-/// `eEncounterStatus_NotStarted`.
-pub(super) const STATUS_NOT_STARTED: u32 = 1;
-/// `eEncounterStatus_InProgress`.
-pub(super) const STATUS_IN_PROGRESS: u32 = 2;
-/// `eEncounterStatus_Succeeded`.
-pub(super) const STATUS_SUCCEEDED: u32 = 3;
-/// `eEncounterStatus_Failed`.
-pub(super) const STATUS_FAILED: u32 = 4;
-/// The most entries a stage history keeps (Observed: the corrupted breach ledgers of
-/// 2026-10-28 send histories of up to 10 entries, the longest from sequence 150 to 159: the
-/// stage's newest 10, as a ring).
-const MAX_HISTORY: usize = 10;
 /// The entity event changes a root keeps for its viewers (Inferred: a viewer catches up within a
 /// tick; a stage sends at most a few at once).
 const MAX_EVENT_CHANGES: usize = 16;
@@ -107,56 +91,6 @@ const DELAY_DONE: DelayedEventState = DelayedEventState {
     total_delay_s: Some(0.0),
     completed: Some(true),
 };
-
-/// The status history of one stage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct History {
-    /// Its entries, oldest first: (sequence, status).
-    entries: Vec<(u32, u32)>,
-    /// The sequence of the next entry.
-    next: u32,
-}
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            entries: vec![(0, STATUS_UNINITIALIZED), (1, STATUS_NOT_STARTED)],
-            next: 2,
-        }
-    }
-}
-
-impl History {
-    /// Its newest status.
-    pub(super) fn status(&self) -> u32 {
-        self.entries
-            .last()
-            .map_or(STATUS_UNINITIALIZED, |entry| entry.1)
-    }
-
-    /// Adds `status` when it is not the newest; `true` when it changed.
-    pub(super) fn set(&mut self, status: u32) -> bool {
-        if self.status() == status {
-            return false;
-        }
-        self.entries.push((self.next, status));
-        self.next += 1;
-        if self.entries.len() > MAX_HISTORY {
-            self.entries.remove(0);
-        }
-        true
-    }
-
-    pub(super) fn body(&self) -> Vec<u8> {
-        let mut body = STATE_HEAD.to_vec();
-        body.push(u8::try_from(self.entries.len()).unwrap_or(u8::MAX));
-        for (sequence, status) in &self.entries {
-            body.extend_from_slice(&sequence.to_be_bytes());
-            body.extend_from_slice(&status.to_be_bytes());
-        }
-        body
-    }
-}
 
 /// The root group of one encounter.
 #[derive(Debug, Clone, PartialEq)]
@@ -675,35 +609,6 @@ fn row_members(members: &[Vec<u8>]) -> Option<Vec<BundleMember>> {
         .ok()
 }
 
-/// The class of `MB::VariationComponentReplicatedState`: the variant row a slice shows.
-const VARIATION_CLASS: u64 = 14;
-/// The first byte of a variation state body.
-const VARIATION_HEAD: u8 = 0x01;
-/// The field mask of a variation row of one byte (`Variation Index`).
-const VARIATION_INDEX_8_BIT: u8 = 0x01;
-/// The field mask of a variation row of two bytes, big end first (`Variation Index 16 Bit`).
-const VARIATION_INDEX_16_BIT: u8 = 0x02;
-
-/// The variation state body of row `row`: one byte for a row below 256, else two. Observed:
-/// all 46 retail start object cards of a row below 256 send `01 01 row`, all 28 of a higher
-/// row `01 02 row:u16` (the open world encounter objects table).
-fn variation_body(row: u16) -> Vec<u8> {
-    match u8::try_from(row) {
-        Ok(small) => vec![VARIATION_HEAD, VARIATION_INDEX_8_BIT, small],
-        Err(_) => {
-            let [high, low] = row.to_be_bytes();
-            vec![VARIATION_HEAD, VARIATION_INDEX_16_BIT, high, low]
-        }
-    }
-}
-
-/// The encounter manager state body of `status` (`01 01 status:u32`).
-pub(super) fn manager_body(status: u32) -> Vec<u8> {
-    let mut body = STATE_HEAD.to_vec();
-    body.extend_from_slice(&status.to_be_bytes());
-    body
-}
-
 pub(super) fn recorded(component: u64, class: u64, body: Vec<u8>) -> BundleMember {
     BundleMember {
         component,
@@ -804,6 +709,26 @@ impl EncounterRoots {
         }
         if changed {
             root.version += 1;
+        }
+    }
+
+    /// The root of encounter `encounter` tells the difficulty it runs at, when its slice has the
+    /// spawn settings for it. An encounter keeps its difficulty while its root shows
+    /// ([`super::dungeon_script::DungeonRun::set_breach_levels`]).
+    pub(super) fn set_difficulty(&mut self, encounter: usize, difficulty: u32) {
+        let Some(root) = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index))
+        else {
+            return;
+        };
+        for member in &mut root.members {
+            if let MemberState::Recorded { class, body } = &mut member.state
+                && *class == SPAWN_TAG_CLASS
+            {
+                *body = spawn_tag_body(difficulty);
+            }
         }
     }
 
@@ -1538,7 +1463,10 @@ impl EncounterObjects {
             .iter()
             .filter_map(|row| {
                 let slice = row.slice.clone()?;
-                let members = row_members(&row.members)?;
+                let mut members = row_members(&row.members)?;
+                if let Some(script) = object_scripts::script_of(&slice) {
+                    script.at_card(&mut members);
+                }
                 let vanish = GATHER_VANISHES
                     .iter()
                     .find(|vanish| vanish.slice == slice)
@@ -1567,43 +1495,19 @@ impl EncounterObjects {
         }
     }
 
-    /// The objects with the variation row of each kind's slice that `row_of` gives (the row of
-    /// its selected variant in this build's table); a kind without a row keeps its recorded one.
-    /// A recorded row is of the ledger's client build: the wolf lure's card names 673, a
-    /// Marauders quest object in the 25810808 table, where the lure is 675.
-    pub(super) fn with_variation_rows(mut self, row_of: impl Fn(&str) -> Option<u16>) -> Self {
-        for (slice, kind) in &mut self.kinds {
-            let Some(row) = row_of(slice) else {
-                continue;
-            };
-            for member in &mut kind.members {
-                if let MemberState::Recorded { class, body } = &mut member.state
-                    && *class == VARIATION_CLASS
-                {
-                    *body = variation_body(row);
-                }
-            }
-        }
-        self
-    }
-
-    /// The variation row the card of slice `slice` names ([`variation_body`]); `None` for a
-    /// slice without a variation member.
-    #[cfg(test)]
+    /// The variation row the card of slice `slice` names; `None` for a slice without a variation
+    /// member.
+    #[cfg(all(test, feature = "local-data"))]
     pub(super) fn variation_row(&self, slice: &str) -> Option<u16> {
         self.kinds
             .get(slice)?
             .members
             .iter()
             .find_map(|member| match &member.state {
-                MemberState::Recorded { class, body } if *class == VARIATION_CLASS => {
-                    match body[..] {
-                        [VARIATION_HEAD, VARIATION_INDEX_8_BIT, row] => Some(u16::from(row)),
-                        [VARIATION_HEAD, VARIATION_INDEX_16_BIT, high, low] => {
-                            Some(u16::from_be_bytes([high, low]))
-                        }
-                        _ => None,
-                    }
+                MemberState::Recorded { class, body }
+                    if *class == nw_messages::variation_state::VARIATION_TYPE_INDEX =>
+                {
+                    nw_messages::variation_state::variation_row(body)
                 }
                 _ => None,
             })
@@ -1982,6 +1886,19 @@ impl EncounterObjects {
         self.kinds.contains_key(slice)
     }
 
+    /// Whether slice `slice` is a start object that takes hits ([`DEFENDED_OBJECTS`]).
+    pub(super) fn is_defended(&self, slice: &str) -> bool {
+        self.kinds
+            .get(slice)
+            .is_some_and(|kind| kind.defended.is_some())
+    }
+
+    /// Whether a target of slice `slice` spawns a start object: a mob's slice does so only when
+    /// the object takes hits.
+    pub(super) fn spawns_object(&self, slice: &TargetSlice) -> bool {
+        self.is_defended(&slice.path) || (slice.mob.is_none() && self.is_kind(&slice.path))
+    }
+
     /// Whether `entity` is a start object's number.
     pub(super) const fn is_object(entity: u64) -> bool {
         entity >= ENCOUNTER_OBJECT_ENTITY_BASE
@@ -2121,6 +2038,8 @@ impl EncounterObjects {
 pub(in crate::world) mod tests {
     use nw_world::dungeon_scripts::Stage;
 
+    use nw_messages::encounter_state::STATUS_IN_PROGRESS;
+
     use super::*;
 
     const SLICE: &str =
@@ -2212,6 +2131,7 @@ pub(in crate::world) mod tests {
             0
         );
         roots.set(1, true, STATUS_NOT_STARTED, &[STATUS_NOT_STARTED; STAGES]);
+        roots.set_difficulty(1, 4);
         let near = Position {
             x: AT[0],
             y: AT[1],
@@ -2501,40 +2421,6 @@ pub(in crate::world) mod tests {
     /// A kind's variation row is its slice's row in this build's table: the wolf lure's retail
     /// card names 673 (`01 02 02a1`), a Marauders object in the 25810808 table, which holds the
     /// lure at 675; a row below 256 takes one byte; a kind without a row keeps its own.
-    #[test]
-    fn a_start_object_shows_its_variant_s_row_of_this_build() {
-        const LURE: &str =
-            "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
-        const SMALL: &str = "slices/small.dynamicslice";
-        const KEPT: &str = "slices/kept.dynamicslice";
-        const LURE_ROW: u16 = 675;
-        const SMALL_ROW: u16 = 18;
-        const RETAIL_LURE_VARIATION: &str = "010e010202a1";
-        const RETAIL_KEPT_VARIATION: &str = "010e010107";
-        let table = TownProps::parse(&format!(
-            r#"{{"props": [
-            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{LURE}", "members": ["{RETAIL_LURE_VARIATION}"]}},
-            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{SMALL}", "members": ["{RETAIL_LURE_VARIATION}"]}},
-            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{KEPT}", "members": ["{RETAIL_KEPT_VARIATION}"]}}]}}"#
-        ))
-        .expect("table");
-        let objects = EncounterObjects::build(&table).with_variation_rows(|slice| match slice {
-            LURE => Some(LURE_ROW),
-            SMALL => Some(SMALL_ROW),
-            _ => None,
-        });
-        let body = |slice: &str| match &objects.kinds[slice].members[0].state {
-            MemberState::Recorded { class, body } if *class == VARIATION_CLASS => body.clone(),
-            other => panic!("no variation member: {other:?}"),
-        };
-        assert_eq!(body(LURE), [0x01, 0x02, 0x02, 0xa3], "row 675");
-        assert_eq!(body(SMALL), [0x01, 0x01, 0x12], "row 18 in one byte");
-        assert_eq!(body(KEPT), [0x01, 0x01, 0x07], "no row: the recorded one");
-        assert_eq!(objects.variation_row(LURE), Some(LURE_ROW));
-        assert_eq!(objects.variation_row(SMALL), Some(SMALL_ROW));
-        assert_eq!(objects.variation_row("slices/other.dynamicslice"), None);
-    }
-
     #[test]
     fn a_start_object_spawns_at_its_place_shows_once_and_goes_when_removed() {
         let mut objects = EncounterObjects::build(&object_table());
@@ -3306,28 +3192,5 @@ pub(in crate::world) mod tests {
                 .all(|member| member.component != OBSTRUCTION),
             "a change goes to a viewer once"
         );
-    }
-
-    #[test]
-    fn a_history_keeps_its_newest_entries() {
-        // A repeated wave, as the breaches' sub-waves run: in progress and waiting by turns.
-        const TURNS: u32 = 5;
-        let mut history = History::default();
-        for _ in 0..TURNS {
-            assert!(history.set(STATUS_IN_PROGRESS));
-            assert!(history.set(STATUS_NOT_STARTED));
-        }
-        assert!(history.set(STATUS_SUCCEEDED));
-        assert!(
-            !history.set(STATUS_SUCCEEDED),
-            "the same status adds nothing"
-        );
-        assert_eq!(history.entries.len(), MAX_HISTORY);
-        assert_eq!(history.entries.first(), Some(&(3, STATUS_NOT_STARTED)));
-        assert_eq!(history.entries.last(), Some(&(12, STATUS_SUCCEEDED)));
-        // Retail breach body (2026-10-28 ledgers): its first and last bytes.
-        let body = history.body();
-        assert_eq!(&body[..3], &[1, 1, 10]);
-        assert_eq!(&body[body.len() - 8..], &[0, 0, 0, 12, 0, 0, 0, 3]);
     }
 }

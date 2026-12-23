@@ -44,6 +44,9 @@ pub enum ToolError {
     /// A catacombs tile does not read, or the tile file cannot be written.
     #[error(transparent)]
     CatacombTiles(#[from] nw_world::catacomb_tiles::CatacombTilesError),
+    /// The dungeon script file cannot be read or written.
+    #[error(transparent)]
+    DungeonScriptFile(#[from] nw_world::dungeon_scripts::DungeonScriptsError),
     /// Reading the install failed.
     #[error(transparent)]
     Source(#[from] SourceError),

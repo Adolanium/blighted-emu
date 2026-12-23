@@ -50,11 +50,10 @@ use nw_world::collision::{Body, SliceState};
 
 use super::crafting::{Station, dynamic_ref};
 use super::dungeon_script::DungeonRun;
-use super::encounter_roots::{
-    STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED, card, place_member,
-};
+use super::encounter_roots::{card, place_member};
 use super::{Player, SimWorld};
 use crate::asset_solids::{ShownSolids, SliceSolids};
+use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED};
 
 /// The namespace of the `GdeRef`s of gate entities ("gatesdor").
 const GATE_NAMESPACE: u64 = 0x6761_7465_7364_6f72;

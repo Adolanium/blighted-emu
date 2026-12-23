@@ -3374,7 +3374,7 @@ mod retail_room_tests {
     /// (`CATACOMBS5` 1593.9 to 1617.7 s); its falling debris (`Catacombs_Hazard_Debris`, 6.4 s
     /// each without a place, 173 sightings) is a hazard object, no mob: three at a time, each
     /// lives 6.5 s and stuns (`Stunned_Afflict`) in a 1.2 m sphere from 4.0 to 4.6 s, and the
-    /// encounter objects table spawns it with the retail states and no position state.
+    /// encounter objects table spawns it with its slice's states, its place among them.
     #[test]
     fn the_survive_wave_keeps_its_mobs_alive_and_spawns_no_debris_mob() {
         use nw_content::town_props::TownProps;
@@ -3428,8 +3428,8 @@ mod retail_room_tests {
             group
                 .members
                 .iter()
-                .all(|member| member.state.type_index() != POSITION_CLASS),
-            "no position state, as retail"
+                .any(|member| member.state.type_index() == POSITION_CLASS),
+            "its place"
         );
         assert!(
             group

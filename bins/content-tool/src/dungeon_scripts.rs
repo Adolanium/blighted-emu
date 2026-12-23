@@ -27,9 +27,9 @@ use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
-    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice,
-    SliceVariant, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
-    Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
+    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice, Spawn,
+    SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective, Target, TargetMob,
+    TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::level_script::{
     Action, AliasSlice, ArenaParts, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX,
@@ -1818,13 +1818,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         let gatherable = script
             .as_ref()
             .and_then(|script| self.gatherable_of(script));
-        let variant = script
-            .as_ref()
-            .and_then(SliceScript::selected_variant)
-            .map(|(table, id)| SliceVariant {
-                table: table.to_owned(),
-                id: id.to_owned(),
-            });
         Ok(TargetSlice {
             path: slice.path.clone(),
             guid: slice.guid,
@@ -1839,7 +1832,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             alias_mobs,
             spawned_slices,
             gatherable,
-            variant,
             family,
             timed_mobs,
             lifetime_s,
@@ -3820,18 +3812,6 @@ mod tests {
             gathers(&mut builder, LURE).as_deref(),
             Some(LURE_GATHERABLE),
             "no row of its variant: its own"
-        );
-        let lure = AssetRef {
-            path: LURE.to_owned(),
-            guid: [3; ASSET_ID_LEN],
-        };
-        assert_eq!(
-            builder.target_slice(&lure, 0).expect("slice").variant,
-            Some(SliceVariant {
-                table: LURE_TABLE.to_owned(),
-                id: LURE_GATHERABLE.to_owned(),
-            }),
-            "the card names the variant the slice selects"
         );
     }
 

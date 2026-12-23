@@ -36,9 +36,11 @@ use content_tool::content::{
     content_status, made_from, migrate, plan_migration, record_pack_files,
 };
 use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
+use content_tool::dungeon_entrances::build_dungeon_entrances;
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
+use content_tool::encounter_slices::build_encounter_slices;
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::install_build::GameInstall;
@@ -95,15 +97,15 @@ use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
-    DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
-    INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES,
-    PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE,
-    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE,
-    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES,
-    SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
-    TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS,
-    write_atomic,
+    DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
+    ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS,
+    INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS,
+    MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS,
+    PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
+    QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
+    SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS,
+    TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -337,6 +339,14 @@ enum Command {
     /// Writes the dungeon script file: the encounters and loot containers of every instance
     /// level's script slice, from the game paks and the merged content bundle.
     DungeonScripts,
+    /// Writes the encounter root and object files: the first states of the entity of each
+    /// encounter slice and of each object an encounter, a catacomb tile or a seasonal group
+    /// spawns, from the game paks (reads the dungeon scripts, the catacomb tiles, the seasonal
+    /// spawns and the merged bundle).
+    EncounterSlices,
+    /// Writes the dungeon entrance file: the entrance state component and the first states of each
+    /// instance entrance slice, from the game paks.
+    DungeonEntrances,
     /// Writes the gates file: the gates, doors, switches and arena blockers of every instance
     /// level's script slice, and the replicated entities of its encounter slices, from the game
     /// paks and the merged content bundle.
@@ -1130,6 +1140,23 @@ fn run_step(
             print_dungeon_scripts(&build_dungeon_scripts(&paks()?, &tables, layout)?);
             vec![FileRef::build(DUNGEON_SCRIPTS)]
         }
+        Step::EncounterSlices => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_encounter_slices(&paks()?, &tables, layout)?;
+            println!(
+                "{:?}: {:?} rows, missing {:?}",
+                report.paths, report.rows, report.missing
+            );
+            vec![
+                FileRef::build(ENCOUNTER_ROOTS),
+                FileRef::build(ENCOUNTER_OBJECTS),
+            ]
+        }
+        Step::DungeonEntrances => {
+            let report = build_dungeon_entrances(&paks()?, layout)?;
+            println!("{}: {} slices", report.path.display(), report.slices);
+            vec![FileRef::build(DUNGEON_ENTRANCES)]
+        }
         Step::EffectAreas => {
             let tables = ContentBundle::load(layout)?.tables;
             print_effect_areas(&build_effect_areas(&paks()?, &tables, levels, layout)?);
@@ -1255,6 +1282,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             print_script_run(&run, &out);
         }
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
+        Command::EncounterSlices => with_build_levels(Step::EncounterSlices)?,
+        Command::DungeonEntrances => with_build_levels(Step::DungeonEntrances)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,

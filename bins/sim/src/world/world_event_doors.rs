@@ -64,9 +64,9 @@ mod tests {
     };
     use crate::world::encounter_roots::{
         ENCOUNTER_OBJECT_ENTITY_BASE, ENCOUNTER_ROOT_ENTITY_BASE, EncounterObjects, EncounterRoots,
-        STATUS_IN_PROGRESS, STATUS_SUCCEEDED,
     };
     use crate::world::slots::Slot;
+    use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_SUCCEEDED};
 
     /// The holdout's encounter slice.
     const HOLDOUT_SLICE: &str =
@@ -487,8 +487,8 @@ mod tests {
             self.objects.spawn(slice, at, yaw_deg)
         }
 
-        fn is_start_object(&self, slice: &str) -> bool {
-            self.objects.is_kind(slice)
+        fn is_defended_object(&self, slice: &str) -> bool {
+            self.objects.is_defended(slice)
         }
 
         fn remove(&mut self, entity: u64) {

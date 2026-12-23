@@ -41,13 +41,10 @@ use crate::dungeon_scripts::{
     PakSlices, ScriptCapital, position_of, read_alias, script_capitals, vitals_levels,
 };
 use crate::error::ToolError;
-use crate::slice_states::{member, rest_state};
+use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state};
 use crate::town_stations::settlement_territory;
 use crate::war_forts::{FORT_PREFIX, SiegeSlices, Slice, file_of, yaw_of};
 
-/// The encounter manager and the encounter stage of a fort slice.
-const MANAGER: [u8; 16] = 0x4886_6f1b_791b_4606_a20c_2215_3d17_50fa_u128.to_be_bytes();
-const STAGE: [u8; 16] = 0xd1bc_08ce_e244_4f31_84f4_dbd4_d4be_d1c8_u128.to_be_bytes();
 /// The field of a spawner that numbers its structure in the siege data.
 const FORT_SPAWN_ID: &str = "m_fortSpawnId";
 /// The kinds of objective a mob slice goes for.
@@ -172,7 +169,7 @@ impl Maker<'_> {
         let stage_component = |entity: &ScriptEntity| {
             components
                 .iter()
-                .find(|part| part.class == STAGE && part.entity_id == entity.id)
+                .find(|part| part.class == ENCOUNTER_STAGE && part.entity_id == entity.id)
                 .map(|part| u64::from(part.index))
                 .ok_or_else(|| slice.lacks("stage component"))
         };
@@ -532,11 +529,13 @@ fn encounter(
         capital,
         card_component: CARD_COMPONENT,
         ownership_component: component(OWNERSHIP, "ownership component")?,
-        manager_component: component(MANAGER, "encounter manager")?,
+        manager_component: component(ENCOUNTER_MANAGER, "encounter manager")?,
         defense_component,
         members: components
             .iter()
-            .filter(|component| ![OWNERSHIP, MANAGER, STAGE].contains(&component.class))
+            .filter(|component| {
+                ![OWNERSHIP, ENCOUNTER_MANAGER, ENCOUNTER_STAGE].contains(&component.class)
+            })
             .filter_map(|component| Some(member(component, rest_state(component)?)))
             .map(|member| Ok(member.encode()?))
             .collect::<Result<Vec<_>, ToolError>>()?,

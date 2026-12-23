@@ -62,7 +62,8 @@ struct SlicePaths {
 }
 
 impl SliceSpawns {
-    /// Reads the slices at `starts` and every slice that they or their spawns spawn.
+    /// Reads the slices at `starts` and every slice that they or their spawns spawn, by a
+    /// spawner or by an encounter stage ([`Self::walk`] visits the spawners' alone).
     ///
     /// # Errors
     ///
@@ -89,7 +90,7 @@ impl SliceSpawns {
                         path: path.to_owned(),
                         source,
                     })?;
-                Ok::<_, DungeonScriptsBuildError>(spawners_of(&script, |guid, stored| {
+                let path_of = |guid: &[u8; GUID_LEN], stored: &str| {
                     if index.has(stored) {
                         stored.to_owned()
                     } else {
@@ -99,30 +100,33 @@ impl SliceSpawns {
                             .cloned()
                             .unwrap_or_else(|| stored.to_owned())
                     }
-                }))
+                };
+                Ok::<_, DungeonScriptsBuildError>((
+                    spawners_of(&script, path_of),
+                    stage_slices(&script, path_of),
+                ))
             });
-            for (path, spawners) in read {
-                spawns.spawners.insert(path, spawners??);
+            for (path, slice) in read {
+                let (spawners, of_stages) = slice??;
+                next.extend(spawners.iter().map(|spawner| spawner.slice.clone()));
+                next.extend(of_stages);
+                spawns.spawners.insert(path, spawners);
             }
-            for path in wanted {
-                match spawns.spawners.get(&path) {
-                    Some(spawners) => next.extend(
-                        spawners
-                            .iter()
-                            .map(|spawner| &spawner.slice)
-                            .filter(|slice| {
-                                !spawns.spawners.contains_key(*slice)
-                                    && !spawns.missing.contains(*slice)
-                            })
-                            .cloned(),
-                    ),
-                    None => {
-                        spawns.missing.insert(path);
-                    }
-                }
-            }
+            spawns.missing.extend(
+                wanted
+                    .into_iter()
+                    .filter(|path| !spawns.spawners.contains_key(path)),
+            );
+            next.retain(|slice| {
+                !spawns.spawners.contains_key(slice) && !spawns.missing.contains(slice)
+            });
         }
         Ok(spawns)
+    }
+
+    /// The pak path of every slice read.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.spawners.keys().map(String::as_str)
     }
 
     /// The spawners of the slice at `path`.
@@ -165,6 +169,21 @@ impl SliceSpawns {
             }
         }
     }
+}
+
+/// The slices that the encounter stages of `script` spawn; `path_of` as in [`spawners_of`].
+fn stage_slices(
+    script: &SliceScript,
+    path_of: impl Fn(&[u8; GUID_LEN], &str) -> String,
+) -> Vec<String> {
+    script
+        .entities
+        .iter()
+        .filter_map(|entity| entity.stage.as_ref())
+        .flat_map(|stage| &stage.spawns)
+        .filter_map(|spawn| spawn.slice.as_ref())
+        .map(|slice| path_of(&slice.guid, &slice.path))
+        .collect()
 }
 
 /// The spawners of `script` that name a slice; `path_of` gives the pak path of a slice by its

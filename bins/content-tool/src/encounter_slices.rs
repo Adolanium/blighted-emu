@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `content-tool encounter-slices`: the first states of the encounters' root entities and of the
+//! objects that encounters, seasonal groups and catacomb tiles spawn
+//! ([`nw_content::town_props`]), from the game paks.
+//!
+//! - **Roots.** One row for each encounter slice of the level scripts and of the catacomb
+//!   tiles. The manager waits and each stage has the history of a waiting stage; the sim writes
+//!   the live states over them.
+//! - **Objects.** One row for each slice that a target, a tile slot or a seasonal group names
+//!   and for each slice that these spawn, when it has a place component and no ALC (a slice
+//!   with one is a mob, `mob-prefabs`). An object that is itself an encounter which activates
+//!   at once runs its first stage (Observed: the four `enc_worldevent_brazier_off_to_on`
+//!   slices).
+//!
+//! Every other component has its rest state ([`crate::slice_states`]). A variation component
+//! names the row of its variant in the variation table of this build; a vitals component has the
+//! health of its vitals row at the row's own level.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+use nw_content::Tables;
+use nw_content::combat::{CombatData, CombatRows};
+use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS};
+use nw_content::service_table;
+use nw_content::town_props::{TownPropRow, TownPropsFile};
+use nw_content::variation_rows::VariationRows;
+use nw_formats::asset_catalog::SLICES_FOLDER;
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::encounter_state::{
+    History, MANAGER_CLASS, NO_SPAWN_TAG, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_IN_PROGRESS,
+    STATUS_NOT_STARTED, manager_body, spawn_tag_body,
+};
+use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
+use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
+use nw_messages::vitals::NO_CATEGORY_ID;
+use nw_messages::{BundleMember, MemberState, VitalsData, VitalsState};
+use nw_sim_core::combat::mob_max_health;
+use nw_world::camps::{POSITION, VITALS};
+use nw_world::catacomb_tiles::CatacombTiles;
+use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
+use nw_world::level_script::SPAWNER_SETTINGS_TYPE;
+use nw_world::prefab_slices::ALC;
+use nw_world::seasonal_spawns::SeasonalSpawns;
+use nw_world::slice_components::{ReplicatedComponent, replicated_components};
+
+use crate::collision::PakIndex;
+use crate::dungeon_scripts::vitals_levels;
+use crate::error::ToolError;
+use crate::slice_spawns::SliceSpawns;
+use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state};
+use crate::war_forts::Slice;
+
+/// The variation component (member class 14).
+const VARIATION: [u8; 16] = 0x4a2d_9c0a_b147_4186_a9e0_5805_b610_d3cc_u128.to_be_bytes();
+
+/// A quaternion that turns nothing.
+const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// What `encounter-slices` wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncounterSlicesReport {
+    /// The root and object files.
+    pub paths: [PathBuf; 2],
+    /// Their rows.
+    pub rows: [usize; 2],
+    /// Slices named but not in the paks.
+    pub missing: BTreeSet<String>,
+}
+
+/// The slices the servers name.
+#[derive(Debug, Default)]
+struct Named {
+    /// The encounters, and whether each runs at a difficulty.
+    encounters: BTreeMap<String, bool>,
+    objects: BTreeSet<String>,
+    /// The target slices that spawn a mob.
+    mobs: BTreeSet<String>,
+}
+
+impl Named {
+    fn encounter(&mut self, encounter: &Encounter) {
+        // A key arena's root is a capital of the level, not a spawned slice.
+        if encounter.arena.is_none() {
+            *self.encounters.entry(encounter.slice.clone()).or_default() |=
+                encounter.difficulty.is_some() || encounter.level_difficulty.is_some();
+        }
+        for slice in encounter.targets.iter().flat_map(|target| &target.slices) {
+            self.target(slice);
+        }
+    }
+
+    fn target(&mut self, slice: &TargetSlice) {
+        if slice.mob.is_some() {
+            self.mobs.insert(slice.path.clone());
+        }
+        self.objects.insert(slice.path.clone());
+        self.objects.extend(slice.spawned_slices.iter().cloned());
+        self.objects
+            .extend(slice.hazard.iter().map(|hazard| hazard.slice.clone()));
+    }
+
+    fn of(layout: &ContentLayout) -> Result<Self, ToolError> {
+        let mut named = Self::default();
+        for script in DungeonScripts::load(layout)?.game_modes.values() {
+            script
+                .encounters
+                .iter()
+                .for_each(|encounter| named.encounter(encounter));
+        }
+        for tile in CatacombTiles::load(layout)?.by_variation.values() {
+            tile.encounters
+                .iter()
+                .for_each(|room| named.encounter(&room.encounter));
+            named
+                .objects
+                .extend(tile.props.iter().map(|prop| prop.piece.slice.clone()));
+        }
+        let seasonal = SeasonalSpawns::load(layout)?;
+        named.objects.extend(
+            seasonal
+                .groups
+                .iter()
+                .chain(seasonal.gimmicks.iter().map(|gimmick| &gimmick.spawns))
+                .chain(&seasonal.ffa_chests)
+                .map(|group| group.slice.clone()),
+        );
+        Ok(named)
+    }
+}
+
+/// The rows a first state is made with.
+struct Rows {
+    variants: VariationRows,
+    /// The vitals of an object of each vitals row at the row's own level, by lower-case id.
+    vitals: HashMap<String, VitalsState>,
+    /// The encounters that run at a difficulty.
+    graded: BTreeSet<String>,
+    /// The target slices that spawn a mob.
+    mobs: BTreeSet<String>,
+}
+
+/// Writes the encounter root and object files of `layout` from the paks of `index` and the rows
+/// of `tables`.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when an input table or a slice cannot be read, or a file cannot be
+/// written.
+pub fn build_encounter_slices(
+    index: &PakIndex,
+    tables: &Tables,
+    layout: &ContentLayout,
+) -> Result<EncounterSlicesReport, ToolError> {
+    let named = Named::of(layout)?;
+    let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
+    let rows = Rows {
+        variants: VariationRows::from_tables(tables),
+        vitals: object_vitals(tables)?,
+        graded: named
+            .encounters
+            .iter()
+            .filter(|(_, graded)| **graded)
+            .map(|(path, _)| path.clone())
+            .collect(),
+        mobs: named.mobs,
+    };
+    let assets = index.slice_assets(SLICES_FOLDER)?;
+    let table = |paths: Vec<String>, of: SliceMembers| -> Result<TownPropsFile, ToolError> {
+        let mut file = TownPropsFile::default();
+        for (path, slice) in index.read_each(&paths, Slice::read) {
+            let slice = slice??;
+            let (Some(members), Some((asset, _))) = (of(&slice, &rows), assets.get(&path)) else {
+                continue;
+            };
+            file.props.push(TownPropRow {
+                asset: hex::encode(asset),
+                slice: Some(path),
+                members: members
+                    .iter()
+                    .map(|member| Ok(hex::encode(member.encode()?)))
+                    .collect::<Result<_, ToolError>>()?,
+                ..TownPropRow::default()
+            });
+        }
+        file.props.sort_by(|a, b| a.slice.cmp(&b.slice));
+        Ok(file)
+    };
+    let mut missing = spawns.missing.clone();
+    missing.extend(
+        named
+            .encounters
+            .keys()
+            .filter(|path| !index.has(path))
+            .cloned(),
+    );
+    let mut report = EncounterSlicesReport {
+        missing,
+        ..EncounterSlicesReport::default()
+    };
+    let files: [(_, _, SliceMembers); 2] = [
+        (
+            ENCOUNTER_ROOTS,
+            named.encounters.into_keys().collect(),
+            root_members,
+        ),
+        (
+            ENCOUNTER_OBJECTS,
+            spawns.paths().map(str::to_owned).collect(),
+            object_members,
+        ),
+    ];
+    for (place, (file, paths, of)) in files.into_iter().enumerate() {
+        let table = table(paths, of)?;
+        report.paths[place] = layout.file(file);
+        report.rows[place] = table.props.len();
+        service_table::write(&table, &report.paths[place])?;
+    }
+    Ok(report)
+}
+
+/// The first members of a slice; `None` for a slice the table leaves out.
+type SliceMembers = fn(&Slice, &Rows) -> Option<Vec<BundleMember>>;
+
+/// The first members of an encounter's root; `None` for a slice without a manager. The root of
+/// an encounter that runs at a difficulty has its spawn tag (Observed: no other root sends one);
+/// the sim writes the difficulty over it.
+fn root_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
+    let components = replicated_components(&slice.root);
+    if !components
+        .iter()
+        .any(|component| component.class == ENCOUNTER_MANAGER)
+    {
+        return None;
+    }
+    let tag = components
+        .iter()
+        .find(|component| component.class == SPAWNER_SETTINGS_TYPE)
+        .filter(|_| rows.graded.contains(&slice.path))
+        .map(|component| {
+            let state = MemberState::Recorded {
+                class: SPAWN_TAG_CLASS,
+                body: spawn_tag_body(NO_SPAWN_TAG),
+            };
+            member(component, state)
+        });
+    let mut members = first_members(&components, None, rows);
+    members.extend(tag);
+    Some(members)
+}
+
+/// The first members of a spawned object; `None` for a slice without a place, for a mob and for
+/// a mob's spawner (a mob target without vitals of its own).
+fn object_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
+    let components = replicated_components(&slice.root);
+    let has = |class| components.iter().any(|component| component.class == class);
+    if !has(POSITION) || has(ALC) || (rows.mobs.contains(&slice.path) && !has(VITALS)) {
+        return None;
+    }
+    let running = slice.script.entities.iter().find_map(|entity| {
+        let manager = entity.manager.as_ref()?;
+        (manager.auto_activate && manager.auto_activate_delay_ms == 0)
+            .then(|| manager.stages.first().copied())?
+    });
+    Some(first_members(&components, running, rows))
+}
+
+/// The first members of `components`, whose encounter runs the stage of entity `running`.
+fn first_members(
+    components: &[ReplicatedComponent],
+    running: Option<u64>,
+    rows: &Rows,
+) -> Vec<BundleMember> {
+    components
+        .iter()
+        .filter_map(|component| Some(member(component, first_state(component, running, rows)?)))
+        .collect()
+}
+
+fn first_state(
+    component: &ReplicatedComponent,
+    running: Option<u64>,
+    rows: &Rows,
+) -> Option<MemberState> {
+    let recorded = |class, body| Some(MemberState::Recorded { class, body });
+    match component.class {
+        POSITION => Some(MemberState::Position(PositionInTheWorldReplicatedState {
+            position: WorldPosition::from_metres(0.0, 0.0, 0.0),
+            rotation: Some(Rotation::of_quaternion(NO_TURN)),
+            scale: None,
+        })),
+        ENCOUNTER_MANAGER => recorded(
+            MANAGER_CLASS,
+            manager_body(running.map_or(STATUS_NOT_STARTED, |_| STATUS_IN_PROGRESS)),
+        ),
+        ENCOUNTER_STAGE => {
+            let mut history = History::default();
+            if running == Some(component.entity_id) {
+                history.set(STATUS_IN_PROGRESS);
+            }
+            recorded(STAGE_CLASS, history.body())
+        }
+        VARIATION => {
+            let row = rows.variants.row(
+                component.text("m_variationTableUniqueName")?,
+                component.text("m_selectedVariant")?,
+            )?;
+            recorded(VARIATION_TYPE_INDEX, variation_body(row))
+        }
+        VITALS => rows
+            .vitals
+            .get(&component.text("m_rowReference")?.to_lowercase())
+            .cloned()
+            .map(MemberState::Vitals),
+        _ => rest_state(component),
+    }
+}
+
+/// The vitals of an object of each vitals row ([`Rows::vitals`]).
+fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsState>, ToolError> {
+    let combat = CombatData::from_tables(tables, &CombatRows::default())?;
+    let of_row = |row: &str, level: u32| {
+        let vitals_id = lowercase_crc32(row);
+        let kind = combat.mob_type(vitals_id)?;
+        let health = mob_max_health(
+            combat.level(level)?.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+        );
+        Some(
+            VitalsState::creature(health, health, vitals_id, NO_CATEGORY_ID, level)
+                .with_life(VitalsData::alive_since(0)),
+        )
+    };
+    Ok(vitals_levels(tables)
+        .into_iter()
+        .filter_map(|(row, level)| {
+            let vitals = of_row(&row, level)?;
+            Some((row, vitals))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_formats::objectstream::Element;
+    use nw_world::level_script::{EncounterManager, ScriptEntity, SliceScript};
+
+    use super::*;
+    use crate::slice_states::tests::{component, slice};
+
+    const PATH: &str = "slices/test/enc_test.dynamicslice";
+    /// The entity id that [`slice`] gives its entity.
+    const ENTITY_ID: u64 = 1;
+
+    fn rows(graded: &[&str]) -> Rows {
+        let tables = Tables::default();
+        Rows {
+            variants: VariationRows::from_tables(&tables),
+            vitals: HashMap::new(),
+            graded: graded.iter().map(|path| (*path).to_owned()).collect(),
+            mobs: BTreeSet::new(),
+        }
+    }
+
+    fn read(components: Vec<Element>, entities: Vec<ScriptEntity>) -> Slice {
+        Slice {
+            path: PATH.to_owned(),
+            root: slice(true, components),
+            script: SliceScript { entities },
+        }
+    }
+
+    fn encounter() -> Vec<Element> {
+        vec![
+            component(SPAWNER_SETTINGS_TYPE, 1, Vec::new()),
+            component(ENCOUNTER_MANAGER, 2, Vec::new()),
+            component(POSITION, 3, Vec::new()),
+            component(ENCOUNTER_STAGE, 4, Vec::new()),
+        ]
+    }
+
+    fn body(members: &[BundleMember], of: u64) -> Option<Vec<u8>> {
+        members.iter().find_map(|member| match &member.state {
+            MemberState::Recorded { class, body } if *class == of => Some(body.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_root_waits_and_only_a_graded_one_has_a_spawn_tag() {
+        let root = read(encounter(), Vec::new());
+        let plain = root_members(&root, &rows(&[])).expect("a root");
+        assert_eq!(plain.len(), 3);
+        assert_eq!(
+            body(&plain, MANAGER_CLASS),
+            Some(manager_body(STATUS_NOT_STARTED))
+        );
+        assert_eq!(body(&plain, STAGE_CLASS), Some(History::default().body()));
+        let graded = root_members(&root, &rows(&[PATH])).expect("a root");
+        assert_eq!(
+            body(&graded, SPAWN_TAG_CLASS),
+            Some(spawn_tag_body(NO_SPAWN_TAG))
+        );
+        let no_manager = read(vec![component(POSITION, 3, Vec::new())], Vec::new());
+        assert_eq!(root_members(&no_manager, &rows(&[])), None);
+    }
+
+    #[test]
+    fn an_object_that_activates_at_once_runs_its_first_stage() {
+        let manager = |delay| ScriptEntity {
+            manager: Some(EncounterManager {
+                auto_activate: true,
+                auto_activate_delay_ms: delay,
+                stages: vec![ENTITY_ID],
+                ..EncounterManager::default()
+            }),
+            ..ScriptEntity::default()
+        };
+        let status = |delay| {
+            let object = read(encounter(), vec![manager(delay)]);
+            let members = object_members(&object, &rows(&[])).expect("an object");
+            (body(&members, MANAGER_CLASS), body(&members, STAGE_CLASS))
+        };
+        let mut running = History::default();
+        running.set(STATUS_IN_PROGRESS);
+        assert_eq!(
+            status(0),
+            (Some(manager_body(STATUS_IN_PROGRESS)), Some(running.body()))
+        );
+        assert_eq!(
+            status(1),
+            (
+                Some(manager_body(STATUS_NOT_STARTED)),
+                Some(History::default().body())
+            )
+        );
+    }
+
+    #[test]
+    fn a_mob_and_a_slice_without_a_place_are_no_objects() {
+        let place = || component(POSITION, 1, Vec::new());
+        let mob = read(vec![place(), component(ALC, 2, Vec::new())], Vec::new());
+        assert_eq!(object_members(&mob, &rows(&[])), None);
+        let placeless = read(vec![component(ENCOUNTER_STAGE, 2, Vec::new())], Vec::new());
+        assert_eq!(object_members(&placeless, &rows(&[])), None);
+        let placed = read(vec![place()], Vec::new());
+        assert!(object_members(&placed, &rows(&[])).is_some());
+        let spawner_rows = Rows {
+            mobs: BTreeSet::from([PATH.to_owned()]),
+            ..rows(&[])
+        };
+        assert_eq!(object_members(&placed, &spawner_rows), None);
+    }
+}

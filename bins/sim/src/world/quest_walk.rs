@@ -3904,7 +3904,7 @@ impl SimWorld {
                                 let spawns_object =
                                     encounter.targets.get(spawn.target).is_some_and(|target| {
                                         target.slices.iter().any(|slice| {
-                                            self.encounter_objects.is_kind(&slice.path)
+                                            self.encounter_objects.spawns_object(slice)
                                         })
                                     });
                                 let spawned_at = if spawn.locations.is_empty() {

@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::dungeon_entrances::DungeonEntrances;
 use nw_content::dungeon_gates::{DungeonGates, GateRules};
-use nw_content::fragment_states::FragmentStates;
 use nw_content::ftue_entities::FtueEntities;
 use nw_content::invasion_forts::InvasionForts;
 use nw_content::layout::{
@@ -305,7 +304,6 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "territory-areas" => done(LevelTerritoryAreas::parse(text)),
         "mob-prefabs" => done(MobPrefabs::parse(text)),
         "ftue-entities" => done(FtueEntities::parse(text)),
-        "fragment-states" => done(FragmentStates::parse(text)),
         "town-props" | "encounter-roots" | "encounter-objects" => done(TownProps::parse(text)),
         "spell-slices" => done(SpellSlices::parse(text)),
         "shot-entities" => done(ShotEntities::parse(text)),

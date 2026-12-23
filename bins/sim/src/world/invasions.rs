@@ -102,10 +102,7 @@ use uuid::Uuid;
 
 use super::crafting::Station;
 use super::dungeon_script::CORPSE_MS;
-use super::encounter_roots::{
-    History, MANAGER_CLASS, STAGE_CLASS, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED,
-    STATUS_SUCCEEDED, manager_body, recorded,
-};
+use super::encounter_roots::recorded;
 use super::gates::merge_members;
 use super::instances::InstanceRun;
 use super::town_projects::ProjectSlots;
@@ -114,6 +111,10 @@ use super::wars::WarAnswer;
 use super::{Player, SimWorld};
 use crate::login::OPEN_WORLD_PHASE_ID;
 use crate::mob_ai::{ObjectivePlace, SpawnAi};
+use nw_messages::encounter_state::{
+    History, MANAGER_CLASS, STAGE_CLASS, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED,
+    STATUS_SUCCEEDED, manager_body,
+};
 use nw_protocol::gm_text::DONE;
 
 /// The fort slice stage that runs from the invasion's start to its end (module text).
