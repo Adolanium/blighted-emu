@@ -348,10 +348,7 @@ impl TerritoryJob {
 }
 
 /// The control points of the world and the captures that run on `layer`.
-async fn read_control_points(
-    world: &PgPool,
-    layer: Option<LayerId>,
-) -> Result<(Vec<ControlPoint>, BTreeMap<u8, u8>), DbError> {
+async fn read_control_points(world: &PgPool, layer: Option<LayerId>) -> PointsRead {
     let points = control_points(world).await?;
     let captures = match layer {
         Some(layer) => running_captures(world, layer.number()).await?,
@@ -371,12 +368,15 @@ pub(crate) struct TerritoryDone {
     wars: Option<WarsDone>,
     /// The races and conflicts, read with the wars.
     conflicts: Option<Result<Vec<TerritoryConflict>, DbError>>,
-    /// The control points and the running captures by point, read with the wars.
-    points: Option<Result<(Vec<ControlPoint>, BTreeMap<u8, u8>), DbError>>,
+    /// The control points, read with the wars.
+    points: Option<PointsRead>,
 }
 
 /// The answers of a job's war jobs and the wars read after them.
 type WarsDone = (Vec<WarAnswer>, Result<Vec<TerritoryWar>, DbError>);
+
+/// The control points and the faction of each running capture by point.
+type PointsRead = Result<(Vec<ControlPoint>, BTreeMap<u8, u8>), DbError>;
 
 /// The upkeep of an owned claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
