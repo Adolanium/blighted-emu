@@ -7,6 +7,7 @@
 
 pub mod calls;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nw_content::gameplay_config::KeyStack;
@@ -28,12 +29,13 @@ use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
-    PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
-    set_builder, set_gear, set_input, tag,
+    PlayerObjects, StatusEffectEnd, collision_ignores, condition, hand_maps, make_player, marker,
+    set_body, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
 use super::steps::{StepEvent, take_steps};
 use super::template::{build_template, make_sequence_times};
+use super::value::Address;
 use crate::character::CapsuleShape;
 
 /// The number of an input's newest record.
@@ -93,7 +95,12 @@ impl RunnerTemplate {
         let objects = make_player(&mut machine, body, gear)?;
         motion::make(&mut machine.host, &objects)?;
         abilities::make(&mut machine, &objects)?;
-        Ok(PlayerRunner { machine, objects })
+        let condition_name = machine.host.object();
+        Ok(PlayerRunner {
+            machine,
+            objects,
+            condition_name,
+        })
     }
 }
 
@@ -153,6 +160,8 @@ pub struct RunnerStep {
 pub struct PlayerRunner {
     machine: Machine<'static, PlayerHost>,
     objects: PlayerObjects,
+    /// The name object its conditions are asked with.
+    condition_name: Address,
 }
 
 impl PlayerRunner {
@@ -168,7 +177,9 @@ impl PlayerRunner {
         frame_s: f32,
         facts: RunnerFacts<'_>,
     ) -> Result<RunnerStep, MachineError> {
-        let Self { machine, objects } = self;
+        let Self {
+            machine, objects, ..
+        } = self;
         set_body(&mut machine.host, objects, &facts.body)?;
         motion::reset(&mut machine.host, objects, facts.body.yaw)?;
         set_gear(machine, objects, facts.gear)?;
@@ -221,6 +232,31 @@ impl PlayerRunner {
     pub fn marker(&mut self, bit: u32) -> Result<bool, MachineError> {
         marker(&mut self.machine, &self.objects, bit)
     }
+
+    /// The conditions of `names` (CRC-32 of the lowercase names) that hold for the player while it
+    /// holds the status effects `held`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn conditions(
+        &mut self,
+        names: &BTreeSet<u32>,
+        held: Vec<HeldStatusEffect>,
+    ) -> Result<BTreeSet<u32>, MachineError> {
+        self.machine.host.set_status_effects(held);
+        let mut holding = BTreeSet::new();
+        for name in names {
+            if condition(
+                &mut self.machine,
+                &self.objects,
+                (self.condition_name, *name),
+            )? {
+                holding.insert(*name);
+            }
+        }
+        Ok(holding)
+    }
 }
 
 #[cfg(all(test, feature = "local-data"))]
@@ -247,7 +283,7 @@ mod local_data_tests {
     use nw_messages::wire::RAW_ID_LEN;
 
     use super::super::CONTROL_FREE;
-    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer};
+    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
     use super::super::components::{ComponentTables, Gauge, PlayerVitals, PredictedEffect};
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
@@ -620,6 +656,59 @@ mod local_data_tests {
             assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
             assert_eq!(body.sequence, Some(IDLE), "record {number}");
         }
+    }
+
+    /// The 17 names of build 25810808 `AbilityData` `SlayerScriptCondition` and
+    /// `PostHitSlayerScriptCondition`: the client's own code answers each. `BaseStacks`
+    /// (`FUN_14182cdb0`) holds with the ability it asks for on, `WeaponHeldTenSeconds`
+    /// (`FUN_141827f50`) not at a player's first record.
+    #[test]
+    fn the_script_answers_every_condition_of_the_perks() {
+        const BASE_STACKS_ABILITY: &str = "AbilityTable_SetBonus_Enrage_Perk1_DmgBonus";
+        const BASE_STACKS: &str = "SetBonus_Enrage1_BaseStacks";
+        const HELD_LONG: &str = "WeaponHeldTenSeconds";
+        const NAMES: [&str; 17] = [
+            "ActiveWeapon_Blunderbuss",
+            "ActiveWeapon_Not_Blunderbuss",
+            "Dagger_FullComboFalse",
+            "Dagger_FullComboTrue",
+            "Dagger_NotHaveFinalAmbushUpgrade",
+            "Hatchet_Berserk_ExtendDuration",
+            "Healing_Cast",
+            "MagicWeaponUnsheathed",
+            "NonMagicWeaponUnsheathed",
+            BASE_STACKS,
+            "SetBonus_Enrage1_StacksTracker_FullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks_SlowWeapon",
+            "SetBonus_Enrage2_IncreasedStacks",
+            "SetBonus_Enrage3_IncreasedStacks_Duration",
+            "SetBonus_ProtectorsBlessing_FullStacks",
+            HELD_LONG,
+        ];
+        let mut runner = template()
+            .player(PLAYER_ENTITY, &BODY, &gear(MAIN_HAND_1))
+            .unwrap();
+        let names: BTreeSet<u32> = NAMES.map(lowercase_crc32).into();
+        let mut holding = |on: Vec<u32>| {
+            let abilities = AbilitiesOfPlayer {
+                on,
+                ..AbilitiesOfPlayer::default()
+            };
+            let buses = PlayerBuses {
+                abilities,
+                ..PlayerBuses::default()
+            };
+            runner.machine.host.set_buses(buses).unwrap();
+            runner
+                .conditions(&names, Vec::new())
+                .unwrap_or_else(|error| panic!("{error}"))
+        };
+        let plain = holding(Vec::new());
+        let stacked = holding(vec![lowercase_crc32(BASE_STACKS_ABILITY)]);
+        assert!(!plain.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(stacked.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(!plain.contains(&lowercase_crc32(HELD_LONG)));
     }
 
     const IDLE: u32 = 1080;

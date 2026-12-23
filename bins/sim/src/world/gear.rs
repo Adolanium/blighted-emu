@@ -912,6 +912,18 @@ impl Gear {
         self.load_held(AmmoLoad::Count(loaded.saturating_sub(taken)), now_ms);
     }
 
+    /// Gives one shot back to the weapon in the hand at `now_ms`, up to what it holds
+    /// ([`nw_content::passive_abilities::Effect::RefundAmmo`]).
+    pub(super) fn give_shot(&mut self, now_ms: u64) {
+        let Some(index) = self.held_option().and_then(ammo_index) else {
+            return;
+        };
+        let Ammo { loaded, max, .. } = self.ammo[index];
+        if loaded < max {
+            self.load_held(AmmoLoad::Count(loaded + 1), now_ms);
+        }
+    }
+
     /// Moves the hands on to `now_ms`, server time `time_ns` ([`unix_ns`]): the drawn weapon
     /// reaches the hand, the sheathe action puts it away at its marker, an empty weapon is loaded
     /// again.

@@ -67,6 +67,9 @@ pub struct HitVolume {
     /// A hit on it is a head shot (`m_isHeadshot`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headshot: bool,
+    /// A hit on it is a leg shot (`m_isLegshot`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legshot: bool,
 }
 
 impl HitVolume {

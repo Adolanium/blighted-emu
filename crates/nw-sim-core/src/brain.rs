@@ -228,8 +228,8 @@ impl ChaseBrain {
 
     /// The target to chase now: the top threat that is still near, else the nearest player in
     /// sight. Threat of an attacker that is not near is dropped.
-    fn choose_target(&mut self, at: Position, seen: &[Seen]) -> Option<Seen> {
-        while let Some(top) = self.threat.top() {
+    fn choose_target(&mut self, at: Position, seen: &[Seen], now_ms: u64) -> Option<Seen> {
+        while let Some(top) = self.threat.top(now_ms) {
             if let Some(found) = seen.iter().find(|player| player.entity == top) {
                 return Some(*found);
             }
@@ -294,7 +294,7 @@ impl ChaseBrain {
         reach: &dyn Fn(f32) -> f32,
         settings: &ChaseSettings,
     ) -> BrainAction {
-        let Some(target) = self.choose_target(at, seen) else {
+        let Some(target) = self.choose_target(at, seen, now_ms) else {
             self.target = None;
             if self.state != ChaseState::Idle {
                 self.enter(ChaseState::Return);
@@ -354,6 +354,11 @@ impl ChaseBrain {
             self.enter(ChaseState::Chase);
         }
         true
+    }
+
+    /// `attacker` taunts the mob ([`Threat::taunt`]).
+    pub fn taunt(&mut self, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        self.threat.taunt(attacker, threat, until_ms);
     }
 
     /// The mob died.

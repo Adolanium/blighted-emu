@@ -1356,6 +1356,20 @@ impl SimWorld {
         self.place_player(entity, to, channel.facing, Placement::Drop, now_ms);
     }
 
+    /// Adds `azoth` to the azoth balance of player `entity`, up to its cap.
+    pub(super) fn give_azoth(&mut self, entity: Entity, azoth: u32) {
+        let progression = &self.content.progression;
+        let Some(currency) = progression.categorical(AZOTH_PROGRESSION).cloned() else {
+            return;
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let balance = player.masteries.experience(&currency);
+            player
+                .masteries
+                .set(&currency, balance.saturating_add(azoth));
+        }
+    }
+
     /// Takes `azoth` from the azoth balance of `entity`: `false` (nothing taken) when it has
     /// less.
     fn spend_azoth(&mut self, entity: Entity, azoth: u32) -> bool {

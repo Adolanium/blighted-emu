@@ -282,6 +282,15 @@ impl StructureBody {
         self.vitals.is_some()
     }
 
+    /// Its health as a share of its most; whole for one with no vitals.
+    pub(super) fn health_share(&self) -> f64 {
+        if self.max_health > 0.0 {
+            f64::from(self.health / self.max_health)
+        } else {
+            1.0
+        }
+    }
+
     /// Its health in percent of its most, rounded up (Inferred: a whole one shows 100 and only a
     /// broken one 0; Observed values 100, 85, 66, 43, 32 and 0 with the break,
     /// `RS_offensive_war`). One with no vitals shows 100 while it stands (Observed:
@@ -1558,7 +1567,7 @@ pub(crate) mod tests {
             "invulnerable before the start"
         );
         assert!(matches!(
-            world.structure_hit(attacker, DEFENDER, number, SWORD),
+            world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS),
             Some(Err(crate::combat::AttackRefusal::UnknownTarget))
         ));
         world.with_turrets(|world, fight| world.turrets_at_start(fight));
@@ -1570,16 +1579,34 @@ pub(crate) mod tests {
             "a defender structure in reach"
         );
         let before = repeater_body(&world).health;
-        let outcome = world.structure_hit(attacker, DEFENDER, number, SWORD);
+        let outcome = world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS);
         let Some(Ok(crate::combat::AttackOutcome::Hit { target, amount })) = outcome else {
             panic!("a hit: {outcome:?}");
         };
         assert_eq!(target, number);
         assert!(amount > 0);
         assert!((before - repeater_body(&world).health - amount as f32).abs() < 1.0);
+        // `RuinousPerk3` as its row stands in build 25810808.
+        const RUINOUS_SHARE: f64 = 0.4;
+        let ruinous = serde_json::json!({
+            "ability_id": "RuinousPerk3",
+            "base_damage": RUINOUS_SHARE,
+            "on_blocked_hit": true,
+            "on_hit": true,
+            "target_collision_filters": "Structure"
+        });
+        let ruinous = serde_json::from_value(ruinous).expect("row");
+        crate::world::attack::tests::holding(&mut world, &[ruinous]);
+        let Some(Ok(crate::combat::AttackOutcome::Hit { amount: more, .. })) =
+            world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS)
+        else {
+            panic!("a hit");
+        };
+        let expected = (f64::from(amount) * (1.0 + RUINOUS_SHARE)).round() as u32;
+        assert!(more.abs_diff(expected) <= 1, "{more} for {expected}");
         assert!(
             world
-                .structure_hit(attacker, DEFENDER, u64::MAX, SWORD)
+                .structure_hit((attacker, DEFENDER), u64::MAX, SWORD, NOW_MS)
                 .is_none(),
             "no structure: the hit goes on to the mobs and players"
         );
@@ -1594,7 +1621,7 @@ pub(crate) mod tests {
             "its own side"
         );
         assert!(matches!(
-            world.structure_hit(defender, DEFENDER, number, SWORD),
+            world.structure_hit((defender, DEFENDER), number, SWORD, NOW_MS),
             Some(Err(crate::combat::AttackRefusal::UnknownTarget))
         ));
     }

@@ -616,8 +616,18 @@ pub enum DamageCategory {
 }
 
 impl DamageCategory {
+    /// The category of each damage type of `tables`, by its `TypeID`.
+    pub(crate) fn by_type(tables: &Tables) -> HashMap<&str, Self> {
+        tables
+            .damage_type_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.type_id.as_str(), Self::of(&row.category)))
+            .collect()
+    }
+
     /// The category of a `Category` cell.
-    fn of(cell: &str) -> Self {
+    pub(crate) fn of(cell: &str) -> Self {
         match cell {
             "True" => Self::True,
             "Elemental" => Self::Elemental,
@@ -691,6 +701,39 @@ pub struct AttackRow {
     pub forced: bool,
     /// How its hit moves its target ([`ImpactRow`]).
     pub impact: ImpactRow,
+    /// `ThreatMultiplier`: multiplies the threat of its hit; 1 for an empty cell.
+    pub threat_multiplier: f64,
+    /// How its hit taunts a mob, for a taunt (`IsTaunt`: 76 rows).
+    pub taunt: Option<TauntRow>,
+}
+
+/// How a hit of a taunt row of `DamageData` taunts a mob, for a player whose taunts are active
+/// (`EnableTaunt`; the tip: "Socket a Carnelian Gem into a weapon to unlock Taunts on some
+/// abilities").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TauntRow {
+    /// How long the mob is taunted (`TauntDuration`).
+    pub duration_ms: u64,
+    /// The threat the attacker has at least after it (`TauntMinimumThreatValue`).
+    pub least_threat: u64,
+    /// The share by which that threat is above the highest of the others
+    /// (`TauntThreatBoostPercentage`; Inferred from the name).
+    pub boost: f64,
+}
+
+impl TauntRow {
+    fn of(row: &DamageData) -> Option<Self> {
+        (row.is_taunt == Some(true)).then(|| Self {
+            // A few seconds.
+            duration_ms: (row.taunt_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND).round()
+                as u64,
+            least_threat: row
+                .taunt_minimum_threat_value
+                .and_then(|threat| u64::try_from(threat).ok())
+                .unwrap_or_default(),
+            boost: row.taunt_threat_boost_percentage.unwrap_or_default(),
+        })
+    }
 }
 
 /// How a hit of a `DamageData` row moves and stuns the player it hits, by the hit's outcome, and
@@ -963,12 +1006,7 @@ impl CombatSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.type_id.as_str(), u8::try_from(row.int_id).ok()?)))
             .collect();
-        let categories: HashMap<&str, DamageCategory> = tables
-            .damage_type_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .map(|row| (row.type_id.as_str(), DamageCategory::of(&row.category)))
-            .collect();
+        let categories = DamageCategory::by_type(tables);
         let affixes: HashMap<&str, AffixDamage> = tables
             .affix_stat_data
             .iter()
@@ -1278,6 +1316,8 @@ impl CombatSource {
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
                     impact: ImpactRow::of_row(index, row),
+                    threat_multiplier: row.threat_multiplier.unwrap_or(PLAIN_MOD),
+                    taunt: TauntRow::of(row),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -2674,6 +2714,8 @@ mod tests {
                     coefficient,
                     can_crit: true,
                     threat,
+                    threat_multiplier: 1.0,
+                    taunt: None,
                     damage_type: None,
                     table: PLAYER_TABLE.to_owned(),
                     block_stamina_mod: 0.0,

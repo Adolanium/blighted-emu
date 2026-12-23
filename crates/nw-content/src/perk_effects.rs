@@ -13,15 +13,18 @@
 //! bags, 525 and 580, give 2.94 and 3.19). A perk without the cell has potency 1
 //! (`Status_Perk_Weapon_OnCritEmpower`, potency 1 in the same map).
 //!
-//! A perk with an `EquipAbility` turns that ability on while it is worn ([`PerkEffects::ability_of`]:
-//! the ability lists test it with `IfAbilityActive`). Such a perk has its own `ScalingPerGearScore`
-//! too (`PerkID_Weapon_Melee_ChargedHeavy_Rend`: `0.005,550:0.00`, no `Affix`): the effects its
-//! ability applies take that potency ([`PerkEffects::ability_potency`]; Inferred: the cell has no
-//! other use on a perk without an affix). **Unknown**: `ScalingPerGearScoreAttributes`.
+//! A perk with an `EquipAbility`, one ability or a comma list of them (246 perks), turns them on
+//! while it is worn ([`PerkEffects::abilities_of`]: the ability lists test them with
+//! `IfAbilityActive`). Such a perk has its own `ScalingPerGearScore` too
+//! (`PerkID_Weapon_Melee_ChargedHeavy_Rend`: `0.005,550:0.00`, no `Affix`): the numbers of its
+//! abilities take that potency ([`PerkEffects::ability_potency`]; Observed: the client's
+//! `FUN_1467ead40` adds up the potency of the held copies of an ability, and 189 of the 191 texts
+//! of the perks with a scale write `{perkMultiplier}`). **Unknown**: `ScalingPerGearScoreAttributes`.
 
 use std::collections::HashMap;
 
 use crate::Tables;
+use crate::passive_abilities::list_of;
 
 /// The gear score from which the scale counts (module notes).
 const SCALE_FROM_GEAR_SCORE: u32 = 100;
@@ -107,31 +110,33 @@ fn steps_of(cell: &str) -> Vec<(u32, f64)> {
     steps
 }
 
-/// The ability a perk turns on while it is worn, with the perk's `ScalingPerGearScore`.
+/// The abilities a perk turns on while it is worn, with the perk's `ScalingPerGearScore`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PerkAbility {
-    /// `EquipAbility`: the ability's `AbilityID`.
-    pub ability: String,
+pub struct PerkAbilities {
+    /// `EquipAbility`: the `AbilityID` of each.
+    abilities: Vec<String>,
     /// `ScalingPerGearScore`.
     scale: GearScoreScale,
 }
 
-impl PerkAbility {
-    /// Ability `ability` with the scale of `ScalingPerGearScore` cell `scaling`.
-    pub fn new(ability: &str, scaling: Option<&str>) -> Self {
-        Self {
-            ability: ability.to_owned(),
+impl PerkAbilities {
+    /// The abilities of `EquipAbility` cell `cell` with the scale of `ScalingPerGearScore` cell
+    /// `scaling`; `None` for an empty cell.
+    pub fn of_cells(cell: Option<&str>, scaling: Option<&str>) -> Option<Self> {
+        let abilities = list_of(cell);
+        (!abilities.is_empty()).then(|| Self {
+            abilities,
             scale: GearScoreScale::of_cell(scaling),
-        }
+        })
     }
 }
 
-/// The effect of every perk that holds one, and the ability of every perk that turns one on, by
+/// The effect of every perk that holds one, and the abilities of every perk that turns some on, by
 /// lowercase `PerkID`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PerkEffects {
     by_perk: HashMap<String, PerkEffect>,
-    abilities: HashMap<String, PerkAbility>,
+    abilities: HashMap<String, PerkAbilities>,
 }
 
 impl PerkEffects {
@@ -143,13 +148,11 @@ impl PerkEffects {
             .iter()
             .flat_map(|table| &table.rows)
             .filter_map(|row| {
-                let ability = row.equip_ability.as_deref()?.trim();
-                (!ability.is_empty()).then(|| {
-                    (
-                        row.perk_id.to_lowercase(),
-                        PerkAbility::new(ability, row.scaling_per_gear_score.as_deref()),
-                    )
-                })
+                let abilities = PerkAbilities::of_cells(
+                    row.equip_ability.as_deref(),
+                    row.scaling_per_gear_score.as_deref(),
+                )?;
+                Some((row.perk_id.to_lowercase(), abilities))
             })
             .collect();
         let effects: HashMap<String, &str> = tables
@@ -181,20 +184,20 @@ impl PerkEffects {
         .with_abilities(abilities)
     }
 
-    /// These effects, with the `EquipAbility` of each perk (lowercase id to its ability).
-    pub fn with_abilities(self, abilities: HashMap<String, PerkAbility>) -> Self {
+    /// These effects, with the `EquipAbility` of each perk (lowercase id to its abilities).
+    pub fn with_abilities(self, abilities: HashMap<String, PerkAbilities>) -> Self {
         Self { abilities, ..self }
     }
 
-    /// The ability perk `perk` (any case) turns on while it is worn.
-    pub fn ability_of(&self, perk: &str) -> Option<&str> {
+    /// The abilities perk `perk` (any case) turns on while it is worn.
+    pub fn abilities_of(&self, perk: &str) -> &[String] {
         self.abilities
             .get(&perk.to_lowercase())
-            .map(|perk| perk.ability.as_str())
+            .map_or(&[], |perk| perk.abilities.as_slice())
     }
 
-    /// The potency of the effects that the ability of perk `perk` (any case) applies, on an item
-    /// of gear score `gear_score` (module notes); 1 for a perk with no ability or no scale.
+    /// The potency of the abilities of perk `perk` (any case) on an item of gear score
+    /// `gear_score` (module notes); 1 for a perk with no ability or no scale.
     pub fn ability_potency(&self, perk: &str, gear_score: u32) -> f64 {
         self.abilities
             .get(&perk.to_lowercase())
@@ -274,7 +277,7 @@ mod tests {
         const ABILITY: &str = "Global_Weapon_Melee_ChargedHeavy_Rend";
         let effects = PerkEffects::build([]).with_abilities(HashMap::from([(
             PERK.to_lowercase(),
-            PerkAbility::new(ABILITY, Some("0.005,550:0.00")),
+            PerkAbilities::of_cells(Some(ABILITY), Some("0.005,550:0.00")).expect("ability"),
         )]));
         assert!((effects.ability_potency(PERK, 500) - (1.0 + 0.005 * 400.0)).abs() < 1e-9);
         assert!(
@@ -284,17 +287,23 @@ mod tests {
         assert!((effects.ability_potency("PerkID_Common_Luck", 600) - 1.0).abs() < 1e-12);
     }
 
+    /// The `EquipAbility` cell of `PerkID_WeaponMastery_Musket_Traps` (build 25810808).
     #[test]
-    fn a_perk_names_the_ability_it_turns_on_in_any_case() {
-        const ABILITY: &str = "GlobalPerk_Ability_Sword_WhirlingBlade";
+    fn a_perk_names_the_abilities_it_turns_on_in_any_case() {
+        const CELL: &str =
+            "MasteryPerk_Ability_Musket_Traps,MasteryPerk_Ability_Musket_Traps_Bleed";
         let effects = PerkEffects::build([]).with_abilities(HashMap::from([(
-            "perkid_ability_sword_whirlingblade".to_owned(),
-            PerkAbility::new(ABILITY, None),
+            "perkid_weaponmastery_musket_traps".to_owned(),
+            PerkAbilities::of_cells(Some(CELL), None).expect("abilities"),
         )]));
         assert_eq!(
-            effects.ability_of("PerkID_Ability_Sword_WhirlingBlade"),
-            Some(ABILITY)
+            effects.abilities_of("PerkID_WeaponMastery_Musket_Traps"),
+            [
+                "MasteryPerk_Ability_Musket_Traps",
+                "MasteryPerk_Ability_Musket_Traps_Bleed"
+            ]
         );
-        assert_eq!(effects.ability_of("PerkID_Common_Luck"), None);
+        assert!(effects.abilities_of("PerkID_Common_Luck").is_empty());
+        assert_eq!(PerkAbilities::of_cells(Some(" "), None), None);
     }
 }

@@ -2394,7 +2394,7 @@ impl MindState {
             self.target_reason = Some(TargetReason::OutOfSight);
         }
         if !(self.locked && self.target.is_some()) {
-            while let Some(top) = self.threat.top() {
+            while let Some(top) = self.threat.top(around.now_ms) {
                 if near(top).is_some() {
                     if self.target != Some(top) {
                         self.target_reason = Some(TargetReason::Threat);
@@ -4023,6 +4023,12 @@ impl TreeMind {
         // A hit wakes a waiting tree at once.
         self.state.next_tick_ms = 0;
         true
+    }
+
+    /// `attacker` taunts the mob ([`Threat::taunt`]).
+    pub fn taunt(&mut self, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        self.state.threat.taunt(attacker, threat, until_ms);
+        self.state.next_tick_ms = 0;
     }
 
     /// The mob never takes the players `players` as targets, and drops its target and their

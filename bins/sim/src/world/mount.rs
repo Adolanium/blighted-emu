@@ -22,6 +22,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, MountMotion, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
+use nw_content::passive_abilities::Trigger;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
@@ -39,6 +40,7 @@ use nw_sim_core::{MountPaces, MoveLimits};
 use super::attack::{Vitals, counter_is_newer};
 use super::gear::{Gear, unix_ns};
 use super::level_flow::AchievementRules;
+use super::passives::EventCause;
 use super::replica::PAPERDOLL_COMPONENT;
 use super::{MESSAGE_CHANNEL, Outgoing, Player, SimWorld, gather_answer};
 
@@ -1426,6 +1428,12 @@ impl SimWorld {
             let connection = player.connection.clone();
             push_mount_message(&mut self.combat_messages, connection, &message);
         }
+        // The names of the enum are those of the column `DismountReasons`.
+        let cause = EventCause {
+            dismounted: Some(lowercase_crc32(&format!("{reason:?}"))),
+            ..EventCause::default()
+        };
+        self.run_own_passives(entity, (Trigger::Dismount, cause), now_ms);
     }
 
     /// The dismount cooldown of `mount_id`'s type, ms: voluntary or forced.

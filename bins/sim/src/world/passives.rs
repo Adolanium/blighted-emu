@@ -35,7 +35,7 @@
 //! Not run: the passives of the mobs' own tables (`AIAbilityTable`), a knockback of a player
 //! (Unknown), and a hit on a mob of another sim gives no effect to that mob.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
@@ -43,7 +43,6 @@ use nw_content::passive_abilities::{
     AppliedHit, Condition, CooldownScope, Effect, EffectMatch, HitRule, PassiveAbilities,
     PassiveAbility, Scale, Side, Trigger, Vital,
 };
-use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
@@ -52,37 +51,23 @@ use nw_messages::items::FIRST_VERSION;
 use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
 use nw_sim_core::{EquipLoad, Position};
 
-use super::abilities::held_abilities;
+use super::abilities::{HeldAbility, PLAIN_ABILITY, held_abilities};
 use super::attack::Vitals;
-use super::gates::seconds_ms;
 use super::gear::Gear;
+use super::script_facts::held_status_effects;
 use super::script_step::tree_of;
-use super::status_effects::{Application, StatusEffects, VitalsTick};
+use super::status_effects::{Application, CastOf, StatusEffects, VitalsTick};
 use super::{Body, Player, SimWorld};
 use crate::mobs::spawn_index;
 use crate::player_content::PlayerContent;
 
 /// The vitals category of every player (`VitalsCategories` of `Player`), lowercase.
 const PLAYER_CATEGORY: &str = "player";
-/// The potency of an effect a passive applies when no worn perk scales it ([`perk_potency`]).
-const PASSIVE_POTENCY: f64 = 1.0;
-
-/// The potency of the effects that passive `ability` applies, from the worn perks `worn` (perk,
-/// item gear score): the highest of the perks that turn it on
-/// ([`nw_content::perk_effects::PerkEffects::ability_potency`]; Inferred: the highest, when two
-/// perks turn one ability on); [`PASSIVE_POTENCY`] for an ability no worn perk turns on.
-fn perk_potency(perks: &PerkEffects, worn: &[(&str, u32)], ability: &str) -> f64 {
-    worn.iter()
-        .filter(|(perk, _)| {
-            perks
-                .ability_of(perk)
-                .is_some_and(|held| held.eq_ignore_ascii_case(ability))
-        })
-        .map(|(perk, gear_score)| perks.ability_potency(perk, *gear_score))
-        .fold(PASSIVE_POTENCY, f64::max)
-}
-/// The copies of a helper ability: one with its helped ability.
-const ONE_HELPER: u32 = 1;
+/// Milliseconds per second.
+const MS_PER_SECOND: f64 = 1_000.0;
+/// How long a heal's cast is kept to tell its first heal of a target from the next ones: longer
+/// than any heal area or heal effect of the players' spells lasts.
+const CAST_KEPT_MS: u64 = 120_000;
 /// An `ExcludeFromGameModes` entry that names every mutated instance.
 const MUTATION_MODE: &str = "Mutation";
 /// The other side of an event that has none (a consumable's use, a weapon swap): no player or
@@ -159,6 +144,9 @@ pub(super) struct PassiveEvent<'a> {
     pub(super) in_combat: bool,
     /// The fragments the holder plays; `None` for a mob, which runs no compiled script.
     pub(super) plays: Option<&'a PlayWindows>,
+    /// The script conditions that hold for the holder
+    /// ([`super::script_step::PlayerScript::conditions`]); `None` for a mob.
+    pub(super) script: Option<&'a BTreeSet<u32>>,
     /// What the event applied or used.
     pub(super) cause: EventCause,
 }
@@ -178,6 +166,14 @@ pub(super) struct EventCause {
     /// The fragment whose play ended, by CRC-32 of the lowercase name
     /// ([`Condition::PlayEnded`]).
     pub(super) ended: Option<u32>,
+    /// Why the holder came off its mount, by CRC-32 of the lowercase name
+    /// ([`Condition::Dismounted`]).
+    pub(super) dismounted: Option<u32>,
+    /// The trade skill of the holder's gather, by CRC-32 of the lowercase id
+    /// ([`Condition::Gathered`]).
+    pub(super) gathered: Option<u32>,
+    /// The heal is the first of its cast on its target ([`Condition::FirstHealOfCast`]).
+    pub(super) first_heal: bool,
 }
 
 impl EventCause {
@@ -359,6 +355,8 @@ impl PlayWindows {
 pub(super) struct PassiveReady {
     /// Server time from which each ability (lowercase id) fires again.
     ready_ms: HashMap<String, u64>,
+    /// The casts of the player that healed others lately, each with the target.
+    healed: HashSet<(CastOf, u64)>,
 }
 
 impl PassiveReady {
@@ -366,6 +364,13 @@ impl PassiveReady {
         self.ready_ms
             .get(&id.to_lowercase())
             .is_none_or(|ready| *ready <= now_ms)
+    }
+
+    /// Notes a heal of `target` by `cast` at `now_ms`; whether it is the first of that cast.
+    fn first_heal(&mut self, cast: CastOf, target: u64, now_ms: u64) -> bool {
+        self.healed
+            .retain(|(cast, _)| now_ms.saturating_sub(cast.at_ms) < CAST_KEPT_MS);
+        self.healed.insert((cast, target))
     }
 
     pub(super) fn fired(&mut self, ability: &PassiveAbility, now_ms: u64) {
@@ -376,11 +381,12 @@ impl PassiveReady {
     }
 }
 
-/// A fired ability, the copies of it that count and how its numbers grow.
+/// A fired ability and how its numbers grow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Fired<'a> {
     pub(super) ability: &'a PassiveAbility,
-    pub(super) copies: u32,
+    /// What its held copies make of its numbers ([`PassiveAbility::potency`]).
+    pub(super) potency: f64,
     /// The multiple its [`Scale`] gives at the event.
     pub(super) scale: f64,
     /// The health of its holder at the event, as a share of its max.
@@ -390,15 +396,16 @@ pub(super) struct Fired<'a> {
 impl Fired<'_> {
     /// The multiple of its numbers.
     pub(super) fn share(&self) -> f64 {
-        f64::from(self.copies) * self.scale
+        self.potency * self.scale
     }
 }
 
-/// Where a hit met its target: on the head (a ranged head shot), from behind.
+/// Where a hit met its target: on the head or the leg (a ranged shot), from behind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct HitAim {
     pub(super) headshot: bool,
     pub(super) behind: bool,
+    pub(super) legshot: bool,
 }
 
 impl HitAim {
@@ -407,6 +414,7 @@ impl HitAim {
         [
             self.headshot.then_some(Trigger::HeadShot),
             self.behind.then_some(Trigger::HitBehind),
+            self.legshot.then_some(Trigger::LegShot),
         ]
         .into_iter()
         .flatten()
@@ -430,6 +438,12 @@ pub(super) struct HitMods {
     pub(super) behind_share: f64,
     /// A share of the target's armor the holder's hit passes by.
     pub(super) armor_penetration: f64,
+    /// The same, of its head shot alone.
+    pub(super) headshot_penetration: f64,
+    /// The same, of its hit from behind alone.
+    pub(super) behind_penetration: f64,
+    /// The power level of the holder's hit instead of its row's.
+    pub(super) power_level: Option<u32>,
     /// A share added to the stamina the holder's blocked hit takes from the guard.
     pub(super) block_stamina: f64,
     /// A share added to the threat of the holder's hit.
@@ -459,6 +473,13 @@ impl HitMods {
                     Effect::HeadshotShare(share) => mods.headshot_share += share * copies,
                     Effect::BehindShare(share) => mods.behind_share += share * copies,
                     Effect::ArmorPenetration(share) => mods.armor_penetration += share * copies,
+                    Effect::HeadshotArmorPenetration(share) => {
+                        mods.headshot_penetration += share * copies;
+                    }
+                    Effect::BehindArmorPenetration(share) => {
+                        mods.behind_penetration += share * copies;
+                    }
+                    Effect::PowerLevel(level) => mods.power_level = Some(*level),
                     Effect::BlockStamina(share) => mods.block_stamina += share * copies,
                     Effect::ThreatShare(share) => mods.threat += share * copies,
                     Effect::CritTakenShare(share) => mods.crit_taken += share * copies,
@@ -476,9 +497,14 @@ impl HitMods {
         mods
     }
 
-    /// The scale of the armor the holder's hit meets: the share its armor penetration leaves.
-    pub(super) fn armor_scale(&self) -> f64 {
-        (1.0 - self.armor_penetration).max(0.0)
+    /// The scale of the armor the holder's hit aimed as `aim` meets: the share its armor
+    /// penetration leaves.
+    pub(super) fn armor_scale(&self, aim: HitAim) -> f64 {
+        let on = |holds: bool, share: f64| if holds { share } else { 0.0 };
+        (1.0 - self.armor_penetration
+            - on(aim.headshot, self.headshot_penetration)
+            - on(aim.behind, self.behind_penetration))
+        .max(0.0)
     }
 
     /// The scale of the stamina the holder's blocked hit takes from the guard.
@@ -526,40 +552,43 @@ impl HitMods {
 struct HeldAbilities {
     /// The lowercase ids it holds itself.
     own: HashSet<String>,
-    /// The copies of each, the helper abilities too, by lowercase id.
-    copies: BTreeMap<String, u32>,
+    /// The potency of each copy of each, the helper abilities too, by lowercase id.
+    copies: BTreeMap<String, Vec<f64>>,
 }
 
 impl HeldAbilities {
-    /// Those of `held` (ids, a copy per entry) by `book`.
-    fn of(book: &PassiveAbilities, held: &[&str]) -> Self {
-        let own: HashSet<String> = held.iter().map(|id| id.to_lowercase()).collect();
-        let mut copies: BTreeMap<String, u32> = BTreeMap::new();
-        for id in held {
-            *copies.entry(id.to_lowercase()).or_default() += 1;
+    /// Those of `held` (a copy per entry) by `book`.
+    fn of(book: &PassiveAbilities, held: &[HeldAbility<'_>]) -> Self {
+        let mut copies: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for (id, potency) in held {
+            copies.entry(id.to_lowercase()).or_default().push(*potency);
         }
+        let own: HashSet<String> = copies.keys().cloned().collect();
         // A helper ability comes with the ability it helps.
         for helper in own.iter().flat_map(|id| book.helpers_of(id)) {
-            copies.entry(helper.id.to_lowercase()).or_insert(ONE_HELPER);
+            copies
+                .entry(helper.id.to_lowercase())
+                .or_insert_with(|| vec![PLAIN_ABILITY]);
         }
         Self { own, copies }
     }
 
-    /// The abilities of `book` it holds with all they require, and the copies that count.
+    /// The abilities of `book` it holds with all they require, and what their copies make of
+    /// their numbers.
     fn usable<'a>(
         &self,
         book: &'a PassiveAbilities,
-    ) -> impl Iterator<Item = (&'a PassiveAbility, u32)> {
+    ) -> impl Iterator<Item = (&'a PassiveAbility, f64)> {
         self.copies
             .iter()
-            .filter_map(|(id, copies)| Some((book.get(id)?, *copies)))
+            .filter_map(|(id, copies)| Some((book.get(id)?, copies)))
             .filter(|(ability, _)| {
                 ability
                     .requires
                     .iter()
                     .all(|required| self.own.contains(&required.to_lowercase()))
             })
-            .map(|(ability, copies)| (ability, copies.min(ability.stack_max)))
+            .map(|(ability, copies)| (ability, ability.potency(copies)))
     }
 }
 
@@ -567,7 +596,7 @@ impl HeldAbilities {
 /// with the effects of each side read from `effects` (holder, other) by `rules`.
 pub(super) fn fired<'a>(
     book: &'a PassiveAbilities,
-    held: &[&str],
+    held: &[HeldAbility<'_>],
     ready: &PassiveReady,
     event: &PassiveEvent<'_>,
     (rules, effects): (
@@ -590,7 +619,7 @@ pub(super) fn fired<'a>(
 /// those with an effect that lasts ([`Effect::lasts`]: the client tests no event of them).
 fn standing<'a>(
     book: &'a PassiveAbilities,
-    held: &[&str],
+    held: &[HeldAbility<'_>],
     ready: &PassiveReady,
     event: &PassiveEvent<'_>,
     (rules, effects): (
@@ -606,9 +635,13 @@ fn standing<'a>(
         effects,
         now_ms,
     };
-    judge.picked(ready, &HeldAbilities::of(book, held), |ability| {
-        ability.standing || ability.effects.iter().any(Effect::lasts)
-    })
+    let toward = event.other.is_some();
+    judge.picked(
+        ready,
+        &HeldAbilities::of(book, held),
+        |ability| ability.standing || ability.effects.iter().any(Effect::lasts),
+        |ability, condition| ability.lasts_by(condition, toward),
+    )
 }
 
 /// What decides whether an event meets the conditions of an ability of `book`.
@@ -624,33 +657,42 @@ struct Judge<'a, 'e> {
 impl<'a> Judge<'a, '_> {
     /// The abilities of `held` that the event fires.
     fn fired(&self, ready: &PassiveReady, held: &HeldAbilities) -> Vec<Fired<'a>> {
-        self.picked(ready, held, |ability| {
-            self.event
-                .triggers
-                .iter()
-                .any(|trigger| ability.fired_by(*trigger))
-        })
+        self.picked(
+            ready,
+            held,
+            |ability| {
+                self.event
+                    .triggers
+                    .iter()
+                    .any(|trigger| ability.fired_by(*trigger))
+            },
+            PassiveAbility::runs_by,
+        )
     }
 
-    /// The abilities of `held` that `pick` picks, are ready and whose conditions hold.
+    /// The abilities of `held` that `pick` picks, are ready and whose conditions that `asks` asks
+    /// of them hold.
     fn picked(
         &self,
         ready: &PassiveReady,
         held: &HeldAbilities,
         pick: impl Fn(&PassiveAbility) -> bool,
+        asks: impl Fn(&PassiveAbility, &Condition) -> bool,
     ) -> Vec<Fired<'a>> {
         held.usable(self.book)
             .filter(|(ability, _)| {
                 ability.fires() && pick(ability) && ready.ready(&ability.id, self.now_ms)
             })
-            .filter_map(|(ability, copies)| {
+            .filter_map(|(ability, potency)| {
                 let hits = self.hits(ability);
                 ability
-                    .event_conditions()
+                    .conditions
+                    .iter()
+                    .filter(|condition| asks(ability, condition))
                     .all(|condition| self.holds(ability, condition, hits))
                     .then(|| Fired {
                         ability,
-                        copies,
+                        potency,
                         scale: self.scale(ability, hits),
                         health: self.event.holder.health,
                     })
@@ -799,6 +841,9 @@ impl<'a> Judge<'a, '_> {
                 types,
                 traits.and_then(|traits| traits.damage_type.as_deref()),
             ),
+            Condition::DamageCategory(category) => {
+                traits.is_some_and(|traits| traits.category == *category)
+            }
             Condition::Vital {
                 side: which,
                 vital,
@@ -910,7 +955,16 @@ impl<'a> Judge<'a, '_> {
                 .other
                 .as_ref()
                 .is_some_and(|other| other.structure && named(filters, Some(STRUCTURE_FILTER))),
-            Condition::Script(test) => test.holds(&event.arms.weapon_tags),
+            Condition::Script(name) => event.script.is_some_and(|holding| holding.contains(name)),
+            Condition::Dismounted(reasons) => event
+                .cause
+                .dismounted
+                .is_some_and(|reason| reasons.contains(&reason)),
+            Condition::Gathered(tradeskills) => event
+                .cause
+                .gathered
+                .is_some_and(|tradeskill| tradeskills.contains(&tradeskill)),
+            Condition::FirstHealOfCast => event.cause.first_heal,
         }
     }
 }
@@ -929,7 +983,7 @@ const fn equip_load_name(load: EquipLoad) -> &'static str {
 /// the content), what it holds in its hands and its equip load.
 struct PlayerFacts<'a> {
     view: SideView,
-    abilities: Vec<&'a str>,
+    abilities: Vec<HeldAbility<'a>>,
     arms: HolderArms,
     equip_load: Option<EquipLoad>,
 }
@@ -945,6 +999,14 @@ fn scope_holds(scope: &CooldownScope, weapon_cooldowns: &HashSet<u32>, ability: 
         }
         CooldownScope::All => true,
     }
+}
+
+/// `seconds` of a cell in whole milliseconds, below 0 for a time taken away.
+fn signed_ms(seconds: f64) -> i64 {
+    // A few seconds.
+    #[allow(clippy::cast_possible_truncation)]
+    let ms = (seconds * MS_PER_SECOND).round() as i64;
+    ms
 }
 
 /// The distance between two places.
@@ -995,7 +1057,7 @@ impl SimWorld {
             content,
         );
         let own = content.passive_abilities.held_by_default();
-        abilities.extend(own.map(|ability| ability.id.as_str()));
+        abilities.extend(own.map(|ability| (ability.id.as_str(), PLAIN_ABILITY)));
         Some(PlayerFacts {
             view,
             abilities,
@@ -1076,10 +1138,23 @@ impl SimWorld {
         })
     }
 
-    /// The view at `now_ms` of the other side `other` of an event: a mob of this sim, or a player.
+    /// The view at `now_ms` of the other side `other` of an event: a mob or a siege structure of
+    /// this sim, or a player.
     fn other_view(&self, other: u64, content: &PlayerContent, now_ms: u64) -> Option<SideView> {
         if spawn_index(other).is_some() {
             return self.mob_view(other, now_ms);
+        }
+        if let Some(health) = self.structure_health(other) {
+            return Some(SideView {
+                number: other,
+                health,
+                stamina: None,
+                mana: None,
+                categories: Vec::new(),
+                grit: false,
+                markers: Vec::new(),
+                structure: true,
+            });
         }
         let entity = self.player_entity(other)?;
         self.player_facts(entity, content, now_ms)
@@ -1108,7 +1183,13 @@ impl SimWorld {
         let other_at = if spawn_index(other).is_some() {
             self.mobs.get(other).map(|live| live.position)
         } else {
-            self.player_entity(other).and_then(place)
+            self.player_entity(other).and_then(place).or_else(|| {
+                let structures = self.structure_places(entity).into_iter();
+                structures
+                    .filter(|(number, _, _)| *number == other)
+                    .map(|(_, at, _)| at)
+                    .next()
+            })
         };
         place(entity)
             .zip(other_at)
@@ -1127,7 +1208,7 @@ impl SimWorld {
         (row, dealt): (Option<RowKey>, bool),
         now_ms: u64,
         judge: impl FnOnce(
-            &[&str],
+            &[HeldAbility<'_>],
             &PassiveReady,
             &PassiveEvent<'_>,
             (
@@ -1155,6 +1236,7 @@ impl SimWorld {
             mutated: self.instance_mutation().is_some(),
             in_combat: player.combat.in_combat(),
             plays: Some(&player.plays),
+            script: Some(&player.script.conditions),
             cause,
         };
         Some(judge(
@@ -1320,17 +1402,6 @@ impl SimWorld {
         .max()
     }
 
-    /// The potency of the effects that passive `ability` of player `entity` applies
-    /// ([`perk_potency`] of its worn perks).
-    pub(super) fn worn_perk_potency(&self, entity: Entity, ability: &str) -> f64 {
-        self.world
-            .get::<Player>(entity)
-            .and_then(|player| player.gear.as_ref())
-            .map_or(PASSIVE_POTENCY, |gear| {
-                perk_potency(&self.content.perk_effects, &gear.worn_perks(), ability)
-            })
-    }
-
     /// The status effects of `other`, the other side of a passive's event: a mob of this sim, or
     /// a player.
     fn other_effects_mut(&mut self, other: u64) -> Option<&mut StatusEffects> {
@@ -1393,7 +1464,7 @@ impl SimWorld {
                 let left = self.other_effects_mut(on).map_or_else(Vec::new, |effects| {
                     effects.cleanse(
                         rules,
-                        matched,
+                        (matched, giver),
                         (*count, *stacks),
                         (server_ms, f64::from(max_health)),
                     )
@@ -1453,6 +1524,63 @@ impl SimWorld {
             hit,
             (&fired, now_ms),
         );
+        let (after_hit, at_once): (Vec<_>, Vec<_>) = fired
+            .into_iter()
+            .partition(|fired| !fired.ability.after_hit.is_empty());
+        self.run_fired(
+            &content,
+            (entity, mob),
+            triggers,
+            (row, amount),
+            (&at_once, now_ms),
+        );
+        if after_hit.is_empty() {
+            return;
+        }
+        let holding = self.script_conditions_now(entity);
+        let after_hit: Vec<Fired<'_>> = after_hit
+            .into_iter()
+            .filter(|fired| {
+                fired.ability.after_hit.iter().all(|condition| {
+                    matches!(condition, Condition::Script(name) if holding.contains(name))
+                })
+            })
+            .collect();
+        self.run_fired(
+            &content,
+            (entity, mob),
+            triggers,
+            (row, amount),
+            (&after_hit, now_ms),
+        );
+    }
+
+    /// The script conditions of the passives of player `entity` that hold with the status effects
+    /// it holds now, after a hit's other rows ran. A script that stops with an error holds none.
+    fn script_conditions_now(&mut self, entity: Entity) -> BTreeSet<u32> {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return BTreeSet::new();
+        };
+        let player = &mut *player;
+        let held = held_status_effects(&player.status_effects, &self.content.status_effects);
+        if let Err(error) = player.script.ask_conditions(held) {
+            tracing::error!(player = player.number, %error, "player script condition stopped");
+            return BTreeSet::new();
+        }
+        player.script.conditions.clone()
+    }
+
+    /// Carries out the effects of `fired`, abilities of player `entity` that `triggers` of a landed
+    /// hit between it and `mob` (damage row `row`, `amount` dealt) fired at `now_ms`, and starts
+    /// their cooldowns.
+    fn run_fired(
+        &mut self,
+        content: &PlayerContent,
+        (entity, mob): (Entity, u64),
+        triggers: &[Trigger],
+        (row, amount): (Option<RowKey>, u32),
+        (fired, now_ms): (&[Fired<'_>], u64),
+    ) {
         if fired.is_empty() {
             return;
         }
@@ -1481,10 +1609,10 @@ impl SimWorld {
         let friend = self
             .player_entity(mob)
             .filter(|other| !self.pvp_foes(entity, *other));
-        for fired in &fired {
+        for fired in fired {
             let ability = fired.ability;
             let copies_f = fired.share();
-            let potency = self.worn_perk_potency(entity, &ability.id);
+            let potency = fired.potency;
             let hit_amount = match &ability.applied_hit {
                 AppliedHit::Row(row) => self.row_hit(entity, row),
                 AppliedHit::Hit => None,
@@ -1526,22 +1654,31 @@ impl SimWorld {
                             } else {
                                 hit_amount
                             };
+                            let given = self.given_by(number, lowercase_crc32(id));
                             let application = Application {
-                                potency,
+                                potency: potency * given.potency,
                                 hit_amount,
-                                ..self.given_by(number, lowercase_crc32(id))
+                                ..given
                             };
                             if let Some(effects) = self.other_effects_mut(mob) {
                                 effects.add_named(rules, id, application, server_ms);
                             }
                         }
                     }
-                    Effect::LengthenOther { matched, seconds } => {
-                        if let Some(effects) = self.other_effects_mut(mob) {
+                    Effect::Lengthen {
+                        side,
+                        matched,
+                        seconds,
+                    } => {
+                        let on = match side {
+                            Side::Holder => number,
+                            Side::Other => mob,
+                        };
+                        if let Some(effects) = self.other_effects_mut(on) {
                             effects.lengthen(
                                 rules,
                                 matched,
-                                seconds_ms((seconds * copies_f) as f32),
+                                signed_ms(seconds * copies_f),
                                 server_ms,
                             );
                         }
@@ -1622,8 +1759,44 @@ impl SimWorld {
                             );
                         }
                     }
+                    Effect::Transfer {
+                        category,
+                        effects: count,
+                    } => self.transfer_effects((entity, number), mob, (category, *count)),
+                    Effect::ExtendCooldowns(share) => {
+                        let foe = self.player_entity(mob);
+                        if let Some(mut foe) = foe.and_then(|foe| self.world.get_mut::<Player>(foe))
+                        {
+                            let table_ms =
+                                |ability: u32| data.player_abilities().cooldown_ms(ability);
+                            foe.abilities.cut_cooldowns(
+                                (|_| true, table_ms),
+                                share * copies_f,
+                                (now_ms, server_ms),
+                            );
+                        }
+                    }
+                    Effect::RefundAmmo(chance) => {
+                        let ranged = row
+                            .and_then(|row| content.passive_abilities.hit(row))
+                            .is_some_and(|hit| hit.ranged);
+                        if ranged && self.dice.chance(chance * copies_f) {
+                            let player = self.world.get_mut::<Player>(entity);
+                            if let Some(gear) =
+                                player.and_then(|player| player.into_inner().gear.as_mut())
+                            {
+                                gear.give_shot(now_ms);
+                            }
+                        }
+                    }
+                    Effect::Azoth { amount, chance } => {
+                        if self.dice.chance(chance * copies_f) {
+                            self.give_azoth(entity, *amount);
+                        }
+                    }
                     // The hit's changes ran before it, the health a fatal hit leaves with it
-                    // ([`super::attack`]), and the others stand ([`super::standing`]).
+                    // ([`super::attack`]), a consumable is given back at its use
+                    // ([`Self::refunds_consumable`]), and the others stand ([`super::standing`]).
                     Effect::DamageShare(_)
                     | Effect::TakenShare(_)
                     | Effect::CritChance(_)
@@ -1643,7 +1816,16 @@ impl SimWorld {
                     | Effect::ManaCostShare { .. }
                     | Effect::ArmorHealth(_)
                     | Effect::BlocksRanged
-                    | Effect::SurviveAt(_) => {}
+                    | Effect::SurviveAt(_)
+                    | Effect::HeadshotArmorPenetration(_)
+                    | Effect::BehindArmorPenetration(_)
+                    | Effect::PowerLevel(_)
+                    | Effect::MaxHealth(_)
+                    | Effect::ConsumableHeal(_)
+                    | Effect::KnockbackTaken { .. }
+                    | Effect::GivenPotency { .. }
+                    | Effect::Taunts
+                    | Effect::RefundConsumable(_) => {}
                 }
             }
             let ran = ability.effects.iter().any(|effect| runs(&effect));
@@ -1675,7 +1857,11 @@ impl SimWorld {
         let Some(effects) = self.mob_effects.get(&mob) else {
             return Vec::new();
         };
-        let held = effects.equip_abilities(&content.status_effects);
+        let held: Vec<HeldAbility<'_>> = effects
+            .equip_abilities(&content.status_effects)
+            .into_iter()
+            .map(|ability| (ability, PLAIN_ABILITY))
+            .collect();
         if held.is_empty() {
             return Vec::new();
         }
@@ -1702,6 +1888,7 @@ impl SimWorld {
             mutated: self.instance_mutation().is_some(),
             in_combat: true,
             plays: None,
+            script: None,
             cause: EventCause::default(),
         };
         let unfired = PassiveReady::default();
@@ -1758,7 +1945,10 @@ impl SimWorld {
             hit_amount: f64::from(amount),
             ..Application::plain(number)
         };
-        for Fired { ability, .. } in &fired {
+        for Fired {
+            ability, potency, ..
+        } in &fired
+        {
             for effect in &ability.effects {
                 match effect {
                     Effect::Apply {
@@ -1767,7 +1957,7 @@ impl SimWorld {
                     } => {
                         let effects = self.mob_effects.entry(mob).or_default();
                         for id in ids {
-                            effects.add_by_id(rules, id, PASSIVE_POTENCY, mob, server_ms);
+                            effects.add_by_id(rules, id, *potency, mob, server_ms);
                         }
                     }
                     Effect::Apply {
@@ -1780,14 +1970,17 @@ impl SimWorld {
                             }
                         }
                     }
-                    Effect::LengthenOther { matched, seconds } => {
-                        if let Some(mut player) = self.world.get_mut::<Player>(attacker) {
-                            player.status_effects.lengthen(
-                                rules,
-                                matched,
-                                seconds_ms(*seconds as f32),
-                                server_ms,
-                            );
+                    Effect::Lengthen {
+                        side,
+                        matched,
+                        seconds,
+                    } => {
+                        let on = match side {
+                            Side::Holder => mob,
+                            Side::Other => number,
+                        };
+                        if let Some(effects) = self.other_effects_mut(on) {
+                            effects.lengthen(rules, matched, signed_ms(*seconds), server_ms);
                         }
                     }
                     Effect::RemoveOwn(ids) => {
@@ -1840,7 +2033,20 @@ impl SimWorld {
                     | Effect::ManaCostShare { .. }
                     | Effect::ArmorHealth(_)
                     | Effect::BlocksRanged
-                    | Effect::SurviveAt(_) => {}
+                    | Effect::SurviveAt(_)
+                    | Effect::HeadshotArmorPenetration(_)
+                    | Effect::BehindArmorPenetration(_)
+                    | Effect::PowerLevel(_)
+                    | Effect::MaxHealth(_)
+                    | Effect::ConsumableHeal(_)
+                    | Effect::KnockbackTaken { .. }
+                    | Effect::GivenPotency { .. }
+                    | Effect::Taunts
+                    | Effect::Transfer { .. }
+                    | Effect::ExtendCooldowns(_)
+                    | Effect::RefundAmmo(_)
+                    | Effect::Azoth { .. }
+                    | Effect::RefundConsumable(_) => {}
                 }
             }
             self.mob_passives
@@ -1905,11 +2111,12 @@ impl SimWorld {
     /// (`general-other-01`, findings 2026-10-31 ability use wire): retail sent the healer a
     /// 4298 `OnHealed` 70 to 95 ms after each tick of its Sacred Ground heal, and no 4298 of
     /// 8,991 in 14 ledgers named the player it went to; Inferred: the rows fire at the same
-    /// event, for a heal of another player only.
+    /// event, for a heal of another player only. `cast` is the cast of the spell that heals: its
+    /// damage row is the event's.
     pub(super) fn healed_passives(
         &mut self,
         (healer, target): (u64, u64),
-        healed: u32,
+        (healed, cast): (u32, Option<CastOf>),
         now_ms: u64,
     ) {
         if healer == target || healed == 0 {
@@ -1918,7 +2125,19 @@ impl SimWorld {
         let Some(entity) = self.player_entity(healer) else {
             return;
         };
-        self.run_passives((entity, target), &[Trigger::Healed], (None, healed), now_ms);
+        let first_heal = cast
+            .zip(self.world.get_mut::<Player>(entity))
+            .is_some_and(|(cast, mut player)| player.passives.first_heal(cast, target, now_ms));
+        let cause = EventCause {
+            first_heal,
+            ..EventCause::default()
+        };
+        self.run_caused_passives(
+            (entity, target),
+            (&[Trigger::Healed], cause),
+            (cast.and_then(|cast| cast.row), healed),
+            now_ms,
+        );
     }
 
     /// Plays the visual script (608) of each instant effect applied to a player since the last
@@ -1930,16 +2149,28 @@ impl SimWorld {
     /// added `Greatsword_Passive_NextHitCrit` a median 52 ms after the stance (3,461 times,
     /// p90 230 ms), `Passive_Greatsword_Def_4` `Greatsword_Passive_NextHitReduce` 50 ms after
     /// `Greatsword_Stance_Defense` (1,293). An effect a passive applies here fires the next
-    /// call's events.
+    /// call's events. A debuff that another player took off a player since the last call fires the
+    /// passives of that other player (`OnTargetStatusEffectRemoved`), one event per debuff.
     pub(super) fn run_applied_effects(&mut self, now_ms: u64) {
         let mut query = self.world.query::<(Entity, &mut Player)>();
+        let mut debuffs_removed: Vec<(u64, u64, Option<CastOf>)> = Vec::new();
         let applied: Vec<(Entity, u64, Vec<u32>)> = query
             .iter_mut(&mut self.world)
             .map(|(entity, mut player)| {
-                (entity, player.number, player.status_effects.take_applied())
+                let number = player.number;
+                let removed = player.status_effects.take_debuffs_removed();
+                debuffs_removed.extend(removed.into_iter().map(|(by, cast)| (by, number, cast)));
+                (entity, number, player.status_effects.take_applied())
             })
             .filter(|(_, _, applied)| !applied.is_empty())
             .collect();
+        for (by, target, cast) in debuffs_removed {
+            if let Some(entity) = self.player_entity(by).filter(|_| by != target) {
+                let removed = [Trigger::TargetEffectRemoved];
+                let row = cast.and_then(|cast| cast.row);
+                self.run_passives((entity, target), &removed, (row, 0), now_ms);
+            }
+        }
         for (entity, number, effects) in applied {
             let rules = &self.content.status_effects;
             let scripts: Vec<ServerMessage> = effects
@@ -1956,6 +2187,58 @@ impl SimWorld {
                     ..EventCause::default()
                 };
                 self.run_own_passives(entity, (Trigger::StatusEffectApplied, cause), now_ms);
+            }
+        }
+    }
+
+    /// The chance of its passives gives player `entity` the consumable `item` back that it uses at
+    /// `now_ms` ([`Effect::RefundConsumable`]).
+    pub(super) fn refunds_consumable(&mut self, entity: Entity, item: &str, now_ms: u64) -> bool {
+        let content = Arc::clone(&self.content);
+        let chance: f64 = self
+            .fired_on_player(
+                &content,
+                (entity, NO_OTHER),
+                (&[Trigger::UsedConsumable], EventCause::used(item)),
+                (None, false),
+                now_ms,
+            )
+            .iter()
+            .flat_map(|fired| {
+                fired.ability.effects.iter().map(|effect| match effect {
+                    Effect::RefundConsumable(chance) => chance * fired.share(),
+                    _ => 0.0,
+                })
+            })
+            .sum();
+        self.dice.chance(chance)
+    }
+
+    /// The first `count` effects of `category` that player `holder` holds go to `other`
+    /// ([`Effect::Transfer`]).
+    fn transfer_effects(
+        &mut self,
+        (holder, number): (Entity, u64),
+        other: u64,
+        (category, count): (&str, u32),
+    ) {
+        let content = Arc::clone(&self.content);
+        let rules = &content.status_effects;
+        let server_ms = self.server_ms;
+        if self.other_effects_mut(other).is_none() {
+            return;
+        }
+        let given = self
+            .world
+            .get_mut::<Player>(holder)
+            .map_or_else(Vec::new, |mut player| {
+                player
+                    .status_effects
+                    .give_away(rules, (category, count), number, server_ms)
+            });
+        if let Some(effects) = self.other_effects_mut(other) {
+            for (crc, application) in given {
+                effects.add(rules, crc, application, server_ms);
             }
         }
     }
@@ -2067,6 +2350,7 @@ mod tests {
             mutated: false,
             in_combat: false,
             plays: None,
+            script: None,
             cause: EventCause::default(),
         }
     }
@@ -2076,17 +2360,18 @@ mod tests {
         held: &[&str],
         ready: &PassiveReady,
         event: &PassiveEvent<'_>,
-    ) -> Vec<(String, u32)> {
+    ) -> Vec<(String, f64)> {
+        let held: Vec<HeldAbility<'_>> = held.iter().map(|id| (*id, PLAIN_ABILITY)).collect();
         fired(
             book,
-            held,
+            &held,
             ready,
             event,
             (&StatusEffectRules::default(), (None, None)),
             NOW,
         )
         .into_iter()
-        .map(|fired| (fired.ability.id.clone(), fired.copies))
+        .map(|fired| (fired.ability.id.clone(), fired.potency))
         .collect()
     }
 
@@ -2109,7 +2394,7 @@ mod tests {
         );
         let rules = StatusEffectRules::default();
         let ready = PassiveReady::default();
-        let held = [CONSECUTIVE];
+        let held = [(CONSECUTIVE, PLAIN_ABILITY)];
         let mut plays = PlayWindows::default();
         let mut hit = |target: u64| {
             let mut event = event(&[Trigger::Hit], 1.0);
@@ -2164,24 +2449,104 @@ mod tests {
         );
     }
 
-    /// `PerkID_Weapon_Melee_ChargedHeavy_Rend` (build 25810808, `ScalingPerGearScore`
-    /// `0.005,550:0.00`) on an item of gear score 500: its ability's effects take potency 3; an
-    /// ability no worn perk turns on keeps potency 1.
+    /// `Global_Armor_RangeDefense_Physical` (build 25810808: `IsStackableAbility`, no
+    /// `IsStackableMax`, `BaseDamageReduction` 0.016). The client's `FUN_1467ead40` adds the
+    /// potencies of all its copies, those of gear score 700 armor (`ScalingPerGearScore`) here.
     #[test]
-    fn a_perk_ability_s_effects_take_the_worn_perk_s_potency() {
-        use nw_content::perk_effects::PerkAbility;
-        const PERK: &str = "PerkID_Weapon_Melee_ChargedHeavy_Rend";
-        const ABILITY: &str = "Global_Weapon_Melee_ChargedHeavy_Rend";
-        const GEAR_SCORE: u32 = 500;
-        let perks = PerkEffects::build([]).with_abilities(std::collections::HashMap::from([(
-            PERK.to_lowercase(),
-            PerkAbility::new(ABILITY, Some("0.005,550:0.00")),
-        )]));
-        let worn = [(PERK, GEAR_SCORE), ("PerkID_Other", GEAR_SCORE)];
-        let potency = 1.0 + 0.005 * f64::from(GEAR_SCORE - 100);
-        assert!((perk_potency(&perks, &worn, ABILITY) - potency).abs() < 1e-9);
-        assert!((perk_potency(&perks, &[], ABILITY) - PASSIVE_POTENCY).abs() < 1e-12);
-        assert!((perk_potency(&perks, &worn, EXECUTE) - PASSIVE_POTENCY).abs() < 1e-12);
+    fn a_stackable_perk_ability_adds_the_potency_of_each_worn_copy() {
+        const PERK_ABILITY: &str = "Global_Armor_RangeDefense_Physical";
+        const POTENCY: f64 = 2.0;
+        let book = PassiveAbilities::build(
+            &[row(serde_json::json!({
+                "ability_id": PERK_ABILITY,
+                "base_damage_reduction": 0.016,
+                "is_stackable_ability": true,
+                "on_hit_taken": true
+            }))],
+            [],
+        );
+        let taken = |held: &[HeldAbility<'_>]| {
+            HitMods::of(&fired(
+                &book,
+                held,
+                &PassiveReady::default(),
+                &event(&[Trigger::HitTaken], 1.0),
+                (&StatusEffectRules::default(), (None, None)),
+                NOW,
+            ))
+            .taken_share
+        };
+        let two = [(PERK_ABILITY, POTENCY), (PERK_ABILITY, PLAIN_ABILITY)];
+        assert!((taken(&two) - 0.016 * 3.0).abs() < 1e-9);
+    }
+
+    /// A row whose script condition does not hold does not fire (`WeaponHeldTenSeconds` of
+    /// `AbilityTable_SetBonus_Focused_Perk2_NoSwap`, client `FUN_141827f50`), and its first heal
+    /// of a cast on a target is one.
+    #[test]
+    fn a_script_condition_and_a_first_heal_gate_their_rows() {
+        const HELD_LONG: &str = "WeaponHeldTenSeconds";
+        const FOCUSED: &str = "AbilityTable_SetBonus_Focused_Perk2_NoSwap";
+        let book = PassiveAbilities::build(
+            &[row(serde_json::json!({
+                "ability_id": FOCUSED,
+                "limit_on_healed_to_first_cast": true,
+                "on_healed": true,
+                "slayer_script_condition": HELD_LONG,
+                "stamina": 5
+            }))],
+            [],
+        );
+        let holding = BTreeSet::from([lowercase_crc32(HELD_LONG)]);
+        assert_eq!(book.script_conditions_of([FOCUSED]), holding);
+        let ready = PassiveReady::default();
+        let fires = |script, first_heal| {
+            let mut event = event(&[Trigger::Healed], 1.0);
+            event.script = script;
+            event.cause.first_heal = first_heal;
+            !fired_ids(&book, &[FOCUSED], &ready, &event).is_empty()
+        };
+        assert!(fires(Some(&holding), true));
+        assert!(!fires(None, true), "the script says no");
+        assert!(!fires(Some(&holding), false), "a later heal");
+        let mut ready = PassiveReady::default();
+        let cast = CastOf {
+            row: None,
+            at_ms: NOW,
+        };
+        assert!(ready.first_heal(cast, 2, NOW));
+        assert!(!ready.first_heal(cast, 2, NOW + 1));
+        assert!(ready.first_heal(cast, 3, NOW + 1), "another ally");
+    }
+
+    /// `GlobalPerk_Artifact_Set1_TowerShieldPerk` (build 25810808): its `ElementalArmor` holds
+    /// with no hit, though its row names `OnHitTaken` and asks for elemental damage (client
+    /// `FUN_1467a2970` tests the holder's own conditions alone).
+    #[test]
+    fn a_lasting_effect_of_an_event_row_holds_with_no_event() {
+        const SHIELD: &str = "GlobalPerk_Artifact_Set1_TowerShieldPerk";
+        let book = PassiveAbilities::build(
+            &[row(serde_json::json!({
+                "ability_id": SHIELD,
+                "base_damage_reduction": 0.13,
+                "damage_category": "Elemental",
+                "elemental_armor": 0.1,
+                "on_hit_taken": true,
+                "require_reaction": true
+            }))],
+            [],
+        );
+        let mut nothing = event(&[], 1.0);
+        nothing.other = None;
+        nothing.dealt = false;
+        let effects = (&StatusEffectRules::default(), (None, None));
+        let held = [(SHIELD, PLAIN_ABILITY)];
+        let ready = PassiveReady::default();
+        assert_eq!(
+            standing(&book, &held, &ready, &nothing, effects, NOW).len(),
+            1
+        );
+        assert!(fired(&book, &held, &ready, &nothing, effects, NOW).is_empty());
     }
 
     #[test]
@@ -2195,7 +2560,7 @@ mod tests {
         );
         assert_eq!(
             fired_ids(&book, &held, &ready, &event(&[Trigger::Hit], 0.2)),
-            [(EXECUTE.to_owned(), 2)],
+            [(EXECUTE.to_owned(), 2.0)],
             "three copies, at most two count"
         );
         assert!(
@@ -2231,14 +2596,14 @@ mod tests {
         );
         let mods = HitMods::of(&[Fired {
             ability: &ability,
-            copies: 1,
+            potency: PLAIN_ABILITY,
             scale: 1.0,
             health: 1.0,
         }]);
-        assert!((mods.armor_scale() - 0.9).abs() < 1e-9);
+        assert!((mods.armor_scale(HitAim::default()) - 0.9).abs() < 1e-9);
         assert!((mods.block_stamina_scale() - 1.5).abs() < 1e-9);
         let plain = HitMods::default();
-        assert!((plain.armor_scale() - 1.0).abs() < 1e-9);
+        assert!((plain.armor_scale(HitAim::default()) - 1.0).abs() < 1e-9);
         assert!((plain.block_stamina_scale() - 1.0).abs() < 1e-9);
     }
 
@@ -2266,7 +2631,7 @@ mod tests {
         let ready = PassiveReady::default();
         assert_eq!(
             fired_ids(&book, &[PARENT], &ready, &event(&[Trigger::HitTaken], 1.0)),
-            [(PARENT.to_owned(), 1), (HELPER.to_owned(), 1)]
+            [(PARENT.to_owned(), 1.0), (HELPER.to_owned(), 1.0)]
         );
         assert!(
             fired_ids(&book, &[KILL], &ready, &event(&[Trigger::Kill], 0.0)).is_empty(),
@@ -2279,7 +2644,7 @@ mod tests {
                 &ready,
                 &event(&[Trigger::Kill], 0.0)
             ),
-            [(KILL.to_owned(), 1)]
+            [(KILL.to_owned(), 1.0)]
         );
     }
 
@@ -2289,7 +2654,7 @@ mod tests {
         let execute = book.get(EXECUTE).expect("execute");
         let mods = HitMods::of(&[Fired {
             ability: execute,
-            copies: 2,
+            potency: 2.0,
             scale: 1.0,
             health: 1.0,
         }]);
@@ -2297,6 +2662,7 @@ mod tests {
         assert!((mods.dealt_share_for(HitAim::default()) - 0.2).abs() < 1e-9);
         let aimed = HitMods {
             headshot_share: 0.1,
+            headshot_penetration: 0.045,
             behind_share: 0.3,
             ..mods.clone()
         };
@@ -2306,8 +2672,10 @@ mod tests {
         );
         let head = HitAim {
             headshot: true,
-            behind: false,
+            ..HitAim::default()
         };
+        assert!((aimed.armor_scale(head) - 0.955).abs() < 1e-9);
+        assert!((aimed.armor_scale(HitAim::default()) - 1.0).abs() < 1e-9);
         assert!((aimed.dealt_share_for(head) - 0.3).abs() < 1e-9);
         assert_eq!(
             head.triggers().collect::<Vec<_>>(),

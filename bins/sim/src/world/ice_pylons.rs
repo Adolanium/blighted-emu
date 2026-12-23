@@ -45,6 +45,7 @@ use super::camps::put_member;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::projectile::muzzle_of;
 use super::spell_areas::{SpawnedEntity, SpellArea};
+use super::status_effects::SpellGiver;
 use super::{Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -559,7 +560,7 @@ impl SimWorld {
         pylon.frosts = frosts;
         let effects = [FROST_EFFECT.to_owned()];
         if frosts {
-            let source = (pylon.owner_number, f64::default());
+            let source = SpellGiver::plain(pylon.owner_number, f64::default());
             self.spell_effects_on_player(pylon.owner, &effects, source, true);
         } else {
             self.clear_spell_effects_on_player(pylon.owner, &effects);

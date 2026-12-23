@@ -30,7 +30,7 @@ use nw_sim_core::traversal::TraversalFacts;
 use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
 
 use super::Player;
-use super::abilities::MAX_CHARGE;
+use super::abilities::{HeldAbility, MAX_CHARGE};
 use super::attack::Vitals;
 use super::gear::Gear;
 use super::hit_reaction::GRIT_MAX;
@@ -317,7 +317,7 @@ pub(super) fn script_state(
 pub(super) fn script_abilities(
     masteries: &Masteries,
     held: Option<u32>,
-    on: &[&str],
+    on: &[HeldAbility<'_>],
     hits_in_a_row: BTreeMap<u32, u8>,
     tracked_spell_lives: bool,
 ) -> PlayerAbilities {
@@ -326,7 +326,10 @@ pub(super) fn script_abilities(
             .map(|pool| masteries.learned_in(pool).collect())
             .unwrap_or_default(),
         learned: masteries.spent_points().map(lowercase_crc32).collect(),
-        on: on.iter().map(|ability| lowercase_crc32(ability)).collect(),
+        on: on
+            .iter()
+            .map(|(ability, _)| lowercase_crc32(ability))
+            .collect(),
         hits_in_a_row,
         mapped: masteries
             .mapped()

@@ -596,6 +596,7 @@ impl SimWorld {
             .item_rules
             .item(&item_id)
             .is_some_and(|rule| rule.consume_on_use);
+        let refunded = consumes && self.refunds_consumable(entity, &item_id, now_ms);
         let server_ms = self.server_ms;
         let now_us = server_ms.saturating_mul(US_PER_MS);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -628,6 +629,7 @@ impl SimWorld {
             return;
         }
         let taken = !consumes
+            || refunded
             || player.gear.as_mut().is_some_and(|gear| match from {
                 UsedFrom::Bag(bag_slot) => gear.take_from_slot(bag_slot, 1, ItemReason::Use),
                 UsedFrom::Worn(slot_id) => gear.use_one(slot_id, ItemReason::Use).is_some(),

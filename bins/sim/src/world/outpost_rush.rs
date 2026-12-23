@@ -1237,6 +1237,12 @@ impl SimWorld {
             .is_some_and(|running| running.structures.holds(number))
     }
 
+    /// The health of the structure of slot key `number` of the match as a share of its max.
+    pub(super) fn outpost_rush_structure_health(&self, number: u64) -> Option<f64> {
+        let running = self.arena_matches.outpost_rush.as_ref()?;
+        running.structures.health_of(number)
+    }
+
     /// A hit of `amount` by player `entity` on the structure of slot key `target`: `None` when
     /// it meets no structure open to that player; the board counts its `DamageToOther`
     /// ([`board`]); a foe's hit on an owned outpost reports it attacked

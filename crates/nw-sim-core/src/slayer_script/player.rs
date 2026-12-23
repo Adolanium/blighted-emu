@@ -270,6 +270,10 @@ const FACET_RESIZE: u64 = 0x1_4486_4ac0;
 ///   ([`PlayerHost::take_status_effects`]).
 const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
 const STATUS_EFFECT_ID: i64 = 0x8;
+/// The script instance's entry `0x4d0` (`FUN_146084910`): whether the condition of a name holds.
+/// It finds the condition by the CRC at the name's `+8` in the maps of its template and calls it
+/// (the columns `SlayerScriptCondition` and `PostHitSlayerScriptCondition` of `AbilityData`).
+const INSTANCE_CONDITION: i64 = 0x4d0;
 /// The argument that holds a status effect's name or a category's (its id CRC at
 /// [`STATUS_EFFECT_ID`]), and the one that asks for the entity's own effects.
 const STATUS_EFFECT_NAME: usize = 1;
@@ -1796,6 +1800,39 @@ pub fn marker(
     bit: u32,
 ) -> Result<bool, MachineError> {
     test_bit(machine, objects, PLAYER_STATE_MARKERS, bit)
+}
+
+/// Whether the script condition whose lowercase name has the CRC-32 `name` holds: the script
+/// instance's own test ([`INSTANCE_CONDITION`]), with the name object `name_object`.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code fails.
+pub fn condition(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    (name_object, name): (Address, u32),
+) -> Result<bool, MachineError> {
+    machine.host.fill(
+        name_object.at(STATUS_EFFECT_ID),
+        DWORD,
+        Value::Bits(u128::from(name)),
+    )?;
+    let table = machine.read(objects.instance, QWORD)?.address()?;
+    let holds = machine
+        .call(
+            Target::Slot {
+                table,
+                slot: INSTANCE_CONDITION,
+            },
+            &Arguments::integers(&[
+                Value::Address(objects.instance),
+                Value::Address(name_object),
+            ]),
+        )?
+        .integer
+        .bits()?;
+    Ok(holds & FLAG_BYTE != 0)
 }
 
 /// Runs the [`BIT_SET_TEST`] of the `PlayerState`'s bit set at `part` on `bit`.

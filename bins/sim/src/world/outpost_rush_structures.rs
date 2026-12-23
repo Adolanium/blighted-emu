@@ -589,6 +589,16 @@ impl OutpostStructures {
         self.index_of(number).is_some()
     }
 
+    /// The health of the structure of slot key `number` as a share of its max.
+    pub(super) fn health_of(&self, number: u64) -> Option<f64> {
+        let structure = &self.structures[self.index_of(number)?];
+        Some(if structure.max_health > 0.0 {
+            f64::from(structure.health / structure.max_health)
+        } else {
+            1.0
+        })
+    }
+
     /// The structure of slot key `number`.
     fn index_of(&self, number: u64) -> Option<usize> {
         self.structures

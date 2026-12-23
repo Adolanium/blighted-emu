@@ -351,6 +351,8 @@ pub fn mob_hit(attack: &MobAttack, armor_share: f64) -> Hit {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Threat {
     by_attacker: HashMap<u64, u64>,
+    /// The attacker whose taunt holds, and when it ends.
+    taunt: Option<(u64, u64)>,
 }
 
 impl Threat {
@@ -363,19 +365,49 @@ impl Threat {
     /// Removes `attacker`.
     pub fn forget(&mut self, attacker: u64) {
         self.by_attacker.remove(&attacker);
+        self.taunt = self.taunt.filter(|(taunter, _)| *taunter != attacker);
     }
 
-    /// The attacker with the most threat; a tie goes to the lower entity number.
-    pub fn top(&self) -> Option<u64> {
-        self.by_attacker
+    /// `attacker` taunts the target until `until_ms`: its threat is at least `least` and a share
+    /// `boost` above the highest of the others.
+    pub fn taunt(&mut self, attacker: u64, (least, boost): (u64, f64), until_ms: u64) {
+        let highest = self
+            .by_attacker
             .iter()
-            .max_by(|(one, a), (two, b)| a.cmp(b).then(two.cmp(one)))
-            .map(|(attacker, _)| *attacker)
+            .filter(|(other, _)| **other != attacker)
+            .map(|(_, threat)| *threat)
+            .max()
+            .unwrap_or_default();
+        // Threat of some thousand points.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss
+        )]
+        let above = (highest as f64 * (1.0 + boost)).ceil() as u64;
+        let threat = self.by_attacker.entry(attacker).or_default();
+        *threat = (*threat).max(least).max(above);
+        self.taunt = Some((attacker, until_ms));
+    }
+
+    /// The attacker whose taunt holds at `now_ms`, else the one with the most threat; a tie goes
+    /// to the lower entity number.
+    pub fn top(&self, now_ms: u64) -> Option<u64> {
+        self.taunt
+            .filter(|(_, until_ms)| now_ms < *until_ms)
+            .map(|(taunter, _)| taunter)
+            .or_else(|| {
+                self.by_attacker
+                    .iter()
+                    .max_by(|(one, a), (two, b)| a.cmp(b).then(two.cmp(one)))
+                    .map(|(attacker, _)| *attacker)
+            })
     }
 
     /// Removes every attacker.
     pub fn clear(&mut self) {
         self.by_attacker.clear();
+        self.taunt = None;
     }
 }
 
@@ -670,18 +702,43 @@ mod tests {
 
     #[test]
     fn threat_tops_the_largest_and_forgets() {
+        const NOW_MS: u64 = 1_000;
         let mut threat = Threat::default();
-        assert_eq!(threat.top(), None);
+        assert_eq!(threat.top(NOW_MS), None);
         threat.add(1, 10);
         threat.add(2, 15);
         threat.add(1, 10);
-        assert_eq!(threat.top(), Some(1));
+        assert_eq!(threat.top(NOW_MS), Some(1));
         threat.forget(1);
-        assert_eq!(threat.top(), Some(2));
+        assert_eq!(threat.top(NOW_MS), Some(2));
         threat.add(3, 15);
-        assert_eq!(threat.top(), Some(2), "a tie goes to the lower number");
+        assert_eq!(
+            threat.top(NOW_MS),
+            Some(2),
+            "a tie goes to the lower number"
+        );
         threat.clear();
-        assert_eq!(threat.top(), None);
+        assert_eq!(threat.top(NOW_MS), None);
+    }
+
+    /// Build 25810808 `DamageData` `1H_Sword_Attack_Light2` (`TauntDuration` 0.5,
+    /// `TauntMinimumThreatValue` 2000, `TauntThreatBoostPercentage` 0.2).
+    #[test]
+    fn a_taunt_holds_the_target_and_leaves_the_highest_threat() {
+        const TAUNT: (u64, f64) = (2_000, 0.2);
+        const UNTIL_MS: u64 = 500;
+        let mut threat = Threat::default();
+        threat.add(1, 10_000);
+        threat.taunt(2, TAUNT, UNTIL_MS);
+        assert_eq!(threat.top(0), Some(2));
+        threat.add(1, 1_999);
+        assert_eq!(threat.top(UNTIL_MS), Some(2), "a fifth above the other");
+        threat.add(1, 2);
+        assert_eq!(threat.top(UNTIL_MS - 1), Some(2), "the taunt holds");
+        assert_eq!(threat.top(UNTIL_MS), Some(1), "it ended");
+        threat.taunt(2, TAUNT, UNTIL_MS);
+        threat.forget(2);
+        assert_eq!(threat.top(0), Some(1), "a taunter that left");
     }
 
     #[test]
