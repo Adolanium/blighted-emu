@@ -297,8 +297,9 @@ mod tests {
         const TUTORIAL_SEA_M: f32 = 20.0;
         /// The deck's lowest point in the fight's area, m.
         const DECK_LOW_M: f32 = 89.27;
-        /// How close the body stands to the deck, m.
-        const ON_DECK_M: f32 = 1e-3;
+        /// how far over the deck the body goes, m: the client goes up to this far over a floor it
+        /// touches (client traces of 2026-12-23)
+        const ON_DECK_M: f32 = 0.012;
         let (start, inputs) = ship_fight();
         let ground = galleon();
         let mut body = TrackedBody::new(start);
