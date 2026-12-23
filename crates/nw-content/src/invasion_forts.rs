@@ -47,22 +47,6 @@ pub enum InvasionFortsError {
     },
 }
 
-/// A list of byte strings as hex texts.
-mod hex_list {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer>(list: &[Vec<u8>], to: S) -> Result<S::Ok, S::Error> {
-        to.collect_seq(list.iter().map(hex::encode))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Vec<u8>>, D::Error> {
-        Vec::<String>::deserialize(from)?
-            .iter()
-            .map(|text| hex::decode(text).map_err(D::Error::custom))
-            .collect()
-    }
-}
-
 /// The table as its file holds it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableFile {
@@ -146,7 +130,7 @@ pub struct InvasionEncounter {
     /// The component of its defense stage, `Setup`.
     pub defense_component: u64,
     /// Every other member of its first state, each as one bundle member's bytes.
-    #[serde(with = "hex_list")]
+    #[serde(with = "crate::hex_list")]
     pub members: Vec<Vec<u8>>,
 }
 

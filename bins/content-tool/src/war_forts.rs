@@ -71,7 +71,7 @@ use crate::town_stations::{entry_root, place_member, settlement_territory};
 /// structures.
 const SIEGE_FOLDER: &str = "slices/structures/siege/";
 const SIEGE_DATA_FOLDER: &str = "slices/siege/";
-const OUTPOST_FOLDER: &str = "slices/outpostrush/structures/";
+pub(crate) const OUTPOST_FOLDER: &str = "slices/outpostrush/structures/";
 /// The Outpost Rush slices that work as a siege turret, and as a siege dropper.
 const OUTPOST_TURRETS: [&str; 3] = ["or_turretrepeater", "or_turretballista", "or_turretcannon"];
 const OUTPOST_DROPPERS: [&str; 2] = ["or_turretfire", "or_turretfire_trench"];
@@ -113,12 +113,13 @@ const REPAIR_ENTITY: &str = "RepairDelay";
 /// The interaction options that drop a barrel and that pass a gate's door (its start).
 const DROP_OPTION: &str = "DropFlameBarrel";
 const DOOR_OPTION: &str = "TeleportToOtherSideOfDoor";
-/// The type of a completion state event that turns an entity off.
+/// The types of a buildable state's event that turn an entity on and off.
+const TURNS_ON: u32 = 2;
 const TURNS_OFF: u32 = 3;
 /// The upgrade category of a spawn that follows none.
 const NO_UPGRADE: u32 = u32::MAX;
 /// The component number of every card.
-const CARD_COMPONENT: u64 = 0;
+pub(crate) const CARD_COMPONENT: u64 = 0;
 /// The spawn number of a point or structure with none.
 const NO_SPAWN_NUMBER: u32 = 0;
 /// The most stamina of a structure (it has none to spend).
@@ -135,7 +136,7 @@ const fn uuid(value: u128) -> [u8; 16] {
 /// The component with `m_orientToTerrain` and `m_maxRotationAngle`: its slice stands on the
 /// ground, not at its spawner's height (Observed for the capture points of nine forts).
 const SNAP_TO_TERRAIN: [u8; 16] = uuid(0x861f_0d51_7058_4f27_acdb_5eb5_a9a9_bca8);
-const TURRET: [u8; 16] = uuid(0x19e7_311e_d60b_4049_a589_c519_d868_80c3);
+pub(crate) const TURRET: [u8; 16] = uuid(0x19e7_311e_d60b_4049_a589_c519_d868_80c3);
 const ITEM_GENERATOR: [u8; 16] = uuid(0x9a4e_9675_05b6_41a5_8cc9_fd42_bc16_eeb0);
 const EXPLOSION: [u8; 16] = uuid(0x7c72_56b3_cad2_4782_a5fd_7edf_e8d9_e311);
 const DAMAGE_VOLUME: [u8; 16] = uuid(0x600b_d47c_b128_4473_9f63_eb2e_30f7_2c5c);
@@ -264,7 +265,7 @@ pub(crate) struct Slice {
 }
 
 impl Slice {
-    fn read(path: &str, bytes: Vec<u8>) -> Result<Self, DungeonScriptsBuildError> {
+    pub(crate) fn read(path: &str, bytes: Vec<u8>) -> Result<Self, DungeonScriptsBuildError> {
         let root = slice_root(path, bytes)?;
         let script = slice_script(&root).map_err(|source| DungeonScriptsBuildError::Script {
             path: path.to_owned(),
@@ -384,20 +385,72 @@ impl Slice {
     }
 
     /// The entities that its completion turns off.
-    fn turned_off(&self) -> HashSet<u64> {
+    pub(crate) fn turned_off(&self) -> HashSet<u64> {
+        self.completion_events()
+            .iter()
+            .filter(|event| !event.turns_on)
+            .map(|event| event.entity)
+            .collect()
+    }
+
+    /// What its completion turns on and off, in order.
+    pub(crate) fn completion_events(&self) -> Vec<StateEvent> {
+        self.controller_field("m_completionStates")
+            .map(state_events)
+            .unwrap_or_default()
+    }
+
+    /// What it turns on and off as a foundation with no resource given, in order.
+    pub(crate) fn foundation_events(&self) -> Vec<StateEvent> {
+        self.controller_field("m_foundationStates")
+            .into_iter()
+            .flat_map(|states| &states.children)
+            .filter(|state| {
+                state
+                    .child(lowercase_crc32("percentComplete"))
+                    .is_some_and(|percent| percent.as_f32() == Ok(0.0))
+            })
+            .filter_map(|state| state.child(lowercase_crc32("Events")))
+            .flat_map(state_events)
+            .collect()
+    }
+
+    fn controller_field(&self, name: &str) -> Option<&Element> {
         self.parts()
             .iter()
             .filter(|part| part.class == BUILDABLE_CONTROLLER)
-            .filter_map(|part| part.field("m_completionStates"))
-            .flat_map(|events| &events.children)
-            .filter(|event| {
-                event
-                    .child(lowercase_crc32("m_type"))
-                    .is_some_and(|kind| kind.as_u32() == Ok(TURNS_OFF))
-            })
-            .filter_map(|event| entity_ref(event.child(lowercase_crc32("m_entityRef"))?))
-            .collect()
+            .find_map(|part| part.field(name))
     }
+}
+
+/// One event of a buildable state that turns an entity on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateEvent {
+    pub(crate) entity: u64,
+    pub(crate) turns_on: bool,
+    /// The entities below it turn too.
+    pub(crate) recursive: bool,
+}
+
+fn state_events(events: &Element) -> Vec<StateEvent> {
+    events
+        .children
+        .iter()
+        .filter_map(|event| {
+            let kind = event.child(lowercase_crc32("m_type"))?.as_u32().ok()?;
+            Some(StateEvent {
+                entity: entity_ref(event.child(lowercase_crc32("m_entityRef"))?)?,
+                turns_on: match kind {
+                    TURNS_ON => true,
+                    TURNS_OFF => false,
+                    _ => return None,
+                },
+                recursive: event
+                    .child(lowercase_crc32("m_applyRecursively"))
+                    .is_some_and(|flag| flag.as_bool() == Ok(true)),
+            })
+        })
+        .collect()
 }
 
 fn hex64(value: u64) -> String {
@@ -411,7 +464,7 @@ fn holds_text(element: &Element, text: &str) -> bool {
 }
 
 /// The component number of the first component of class `class`.
-fn index_of(components: &[ReplicatedComponent], class: [u8; 16]) -> Option<u64> {
+pub(crate) fn index_of(components: &[ReplicatedComponent], class: [u8; 16]) -> Option<u64> {
     components
         .iter()
         .find(|component| component.class == class)
@@ -779,8 +832,16 @@ impl SiegeSlices {
             }
             let state = match component.class {
                 OWNERSHIP => None,
-                VITALS => vitals(component, blueprint),
-                BUILDABLE_CONTROLLER => Some(MemberState::BuildableController(built(blueprint))),
+                VITALS => vitals(
+                    component,
+                    blueprint.map(|row| row.health),
+                    Some(INVULNERABLE),
+                ),
+                BUILDABLE_CONTROLLER => Some(MemberState::BuildableController(built(
+                    blueprint
+                        .map(|row| (SIEGE_SUPPLY.to_owned(), row.supply))
+                        .as_slice(),
+                ))),
                 INTERACT if slice.hangs_on(component.entity_id, &off) => {
                     Some(MemberState::Interact(InteractState {
                         enabled: Some(false),
@@ -1139,17 +1200,19 @@ fn arrivals(holder: &Slice, place: &Transform, side: u8) -> Vec<ArrivalRow> {
         .collect()
 }
 
-/// The first vitals of a structure: whole, with the health of its blueprint; `None` for one
-/// whose blueprint has no health (a war camp gate).
+/// The first vitals of a structure: whole, with the health `health` of its blueprint; `None` for
+/// one with no health (a war camp gate).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the low bits of a health, as the state has them"
 )]
-fn vitals(component: &ReplicatedComponent, blueprint: Option<&Blueprint>) -> Option<MemberState> {
-    let health = blueprint
-        .map(|blueprint| blueprint.health)
-        .filter(|health| *health > 0.0)?;
+pub(crate) fn vitals(
+    component: &ReplicatedComponent,
+    health: Option<f32>,
+    invulnerability: Option<u8>,
+) -> Option<MemberState> {
+    let health = health.filter(|health| *health > 0.0)?;
     let row = component.text("m_rowReference")?;
     Some(MemberState::Vitals(VitalsState {
         slot_0: Some(VitalsSlot0 {
@@ -1162,7 +1225,7 @@ fn vitals(component: &ReplicatedComponent, blueprint: Option<&Blueprint>) -> Opt
             stamina_max: Some(STRUCTURE_STAMINA_MAX),
             stamina_tick_rate: Some(0),
             vitals_id: Some(lowercase_crc32(row)),
-            invulnerability: Some(INVULNERABLE),
+            invulnerability,
             max_health: Some(health as u32 as u16),
             ..VitalsSlot0::default()
         }),
@@ -1170,17 +1233,17 @@ fn vitals(component: &ReplicatedComponent, blueprint: Option<&Blueprint>) -> Opt
     }))
 }
 
-/// The buildable state of a whole structure of `blueprint`: its cost is given.
-fn built(blueprint: Option<&Blueprint>) -> BuildableControllerState {
-    let given = blueprint
-        .map(|blueprint| {
-            committed_resource(
-                SIEGE_SUPPLY,
-                lowercase_crc32(SIEGE_SUPPLY),
-                blueprint.supply,
-            )
-        })
+/// The buildable state of a whole structure: its `cost` (item, quantity) is given, in the order
+/// of the item CRCs (Observed).
+pub(crate) fn built(cost: &[(String, u32)]) -> BuildableControllerState {
+    let mut given: Vec<_> = cost
+        .iter()
+        .map(|(item, quantity)| (lowercase_crc32(item), item, *quantity))
+        .collect();
+    given.sort_unstable();
+    let given = given
         .into_iter()
+        .map(|(crc, item, quantity)| committed_resource(item, crc, quantity))
         .collect();
     BuildableControllerState {
         current_state: Some(BUILT),
@@ -1191,7 +1254,7 @@ fn built(blueprint: Option<&Blueprint>) -> BuildableControllerState {
 }
 
 /// The state of a turret that faces `yaw` and that nobody uses.
-fn resting_turret(yaw: f32) -> TurretState {
+pub(crate) fn resting_turret(yaw: f32) -> TurretState {
     let mut interactor = [0; GDE_REF_LEN];
     interactor[GDE_REF_LEN - NO_INTERACTOR_SLOT.len()..].copy_from_slice(&NO_INTERACTOR_SLOT);
     TurretState {
@@ -1294,11 +1357,8 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_structure_has_the_health_and_the_cost_of_its_blueprint() {
-        let state = built(Some(&Blueprint {
-            health: 5.0,
-            supply: 7,
-        }));
+    fn a_whole_structure_has_the_cost_of_its_blueprint() {
+        let state = built(&[(SIEGE_SUPPLY.to_owned(), 7)]);
         let Some(KeyedList::Full(list)) = state.committed_resources else {
             panic!("a full list");
         };

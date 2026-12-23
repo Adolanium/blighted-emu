@@ -40,6 +40,7 @@ pub mod ftue_entities;
 pub mod game_mode_rewards;
 pub mod gameplay_config;
 pub mod gathering;
+pub(crate) mod hex_list;
 pub mod ids;
 pub mod instances;
 pub mod interact_tags;

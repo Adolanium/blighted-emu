@@ -690,7 +690,7 @@ impl SimWorld {
         let template = content
             .outpost_structures
             .slice(&STONE_ASSET)
-            .and_then(|slice| slice.foundation.as_ref());
+            .map(|slice| &slice.foundation);
         let members: Vec<BundleMember> = template.map_or_else(Vec::new, |template| {
             std::iter::once(card(STONE_ASSET, gde_ref))
                 .chain([place_member(

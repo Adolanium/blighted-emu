@@ -18,24 +18,29 @@
 //! - a beam attack sends one empty element per `m_beamData` entry;
 //! - a buildable has its `m_initialState` and no resource given yet, a placement obstruction
 //!   whether it has a completion obstruction, a territory interface that its references are set;
+//! - a buildable grid sends each point of its sides (front, back, right, left), numbered from 1
+//!   on each side, active when it is at one of the grid's heights;
 //! - a projectile spawner has its `m_curAmmo` when it has `m_usesAmmo`, else none;
 //! - an ownership names no owner and the rule `m_initialPermissionRule`, or the first that its
 //!   `m_canBe...` fields allow.
 
+use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::player_components::ALIGN_TO_TERRAIN_TYPE_INDEX;
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::turrets::{PROJECTILE_SPAWNER_TYPE_INDEX, ProjectileSpawnerState};
 use nw_messages::{
-    BuildableControllerState, BundleMember, ContainerState, DamageReceiverState, DelayedEventState,
-    DoorComponentState, DoorState, FullList, GatherableControllerState, InteractState, MemberState,
-    MessageError, OwnershipState, PlacementObstructionState, TerritoryInterfaceState,
+    BuildableControllerState, BuildableGridState, BundleMember, ContainerState,
+    DamageReceiverState, DelayedEventState, DoorComponentState, DoorState, FullList,
+    GatherableControllerState, GridSide, InteractState, MemberState, MessageError, OwnershipState,
+    PlacementObstructionState, TerritoryInterfaceState,
 };
 use nw_world::prefab_slices::{
     ALIGN_TO_TERRAIN, DAMAGE_RECEIVER, DELAYED_EVENT, GATHERABLE_CONTROLLER, PROJECTILE_SPAWNER,
 };
 use nw_world::slice_components::ReplicatedComponent;
-use nw_world::stations::OWNERSHIP;
+use nw_world::stations::{BUILDABLE_GRID, GRID_SIDES, OWNERSHIP};
+use nw_world::travel_slices::descendants;
 
 use crate::extra_members::BEAM_ATTACK_TYPE_INDEX;
 
@@ -149,6 +154,12 @@ pub fn rest_state(component: &ReplicatedComponent) -> Option<MemberState> {
                 ..BuildableControllerState::default()
             }))
         }
+        BUILDABLE_GRID => Some(MemberState::BuildableGrid(BuildableGridState {
+            grid_sides_active: Some(FullList {
+                version: Some(FIRST_LIST_VERSION),
+                elements: grid_points(component)?,
+            }),
+        })),
         PLACEMENT_OBSTRUCTION => Some(MemberState::PlacementObstruction(
             PlacementObstructionState {
                 has_completion_obstruction: Some(0),
@@ -254,6 +265,42 @@ fn beam_attack(component: &ReplicatedComponent) -> Option<MemberState> {
     Some(recorded(BEAM_ATTACK_TYPE_INDEX, body))
 }
 
+/// The points of the grid `component` (module doc).
+fn grid_points(component: &ReplicatedComponent) -> Option<Vec<GridSide>> {
+    let heights = &component.field("m_gridHeightsData")?.children;
+    let points_of = |height: &Element, side: &str| -> Option<Vec<GridSide>> {
+        let side = height.child(lowercase_crc32(side))?;
+        let number = u8::try_from(side.child(lowercase_crc32("m_side"))?.as_u32().ok()?).ok()?;
+        let points = side.child(lowercase_crc32("m_activeGridPoints"))?;
+        let active = lowercase_crc32("m_active");
+        Some(
+            points
+                .children
+                .iter()
+                .zip(1..)
+                .map(|(point, index)| GridSide {
+                    side: number,
+                    points: index,
+                    active: descendants(point)
+                        .into_iter()
+                        .any(|field| field.name_crc == Some(active) && field.as_bool() == Ok(true)),
+                })
+                .collect(),
+        )
+    };
+    let mut all = Vec::new();
+    for side in GRID_SIDES {
+        let mut points = points_of(heights.first()?, side)?;
+        for height in &heights[1..] {
+            for (point, other) in points.iter_mut().zip(points_of(height, side)?) {
+                point.active |= other.active;
+            }
+        }
+        all.extend(points);
+    }
+    Some(all)
+}
+
 fn permission_rule(component: &ReplicatedComponent) -> Option<u8> {
     let named = component.number("m_initialPermissionRule")?;
     if named > 0 {
@@ -274,7 +321,6 @@ fn permission_rule(component: &ReplicatedComponent) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_formats::objectstream::{Element, lowercase_crc32};
     use nw_world::slice_components::replicated_components;
     use nw_world::travel_slices::ENTITY;
 
@@ -409,6 +455,50 @@ mod tests {
             Some(PRIVATE_RULE)
         );
         assert_eq!(rule(Vec::new()), Some(PUBLIC_RULE));
+    }
+
+    #[test]
+    fn a_grid_point_is_active_when_it_is_at_one_height() {
+        let points = |states: &[u8]| {
+            let children = states
+                .iter()
+                .map(|state| {
+                    let active = element("m_active", &[*state], Vec::new());
+                    element("Element", &[], vec![active])
+                })
+                .collect();
+            element("m_activeGridPoints", &[], children)
+        };
+        let height = |front: &[u8]| {
+            let sides = GRID_SIDES
+                .iter()
+                .zip(1_u32..)
+                .map(|(name, number)| {
+                    let number = element("m_side", &number.to_be_bytes(), Vec::new());
+                    let points = points(if *name == GRID_SIDES[0] { front } else { &[] });
+                    element(name, &[], vec![number, points])
+                })
+                .collect();
+            element("Element", &[], sides)
+        };
+        let heights = element(
+            "m_gridHeightsData",
+            &[],
+            vec![height(&[0, 0]), height(&[0, 1])],
+        );
+        let root = slice(true, vec![component(BUILDABLE_GRID, 7, vec![heights])]);
+        let components = replicated_components(&root);
+        let Some(MemberState::BuildableGrid(state)) = rest_state(&components[0]) else {
+            panic!("a grid");
+        };
+        let sent: Vec<_> = state
+            .grid_sides_active
+            .expect("list")
+            .elements
+            .iter()
+            .map(|point| (point.side, point.points, point.active))
+            .collect();
+        assert_eq!(sent, [(1, 1, false), (1, 2, true)]);
     }
 
     #[test]

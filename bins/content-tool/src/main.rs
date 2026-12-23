@@ -57,6 +57,7 @@ use content_tool::mob_prefabs::{
     worker_process, write_entries,
 };
 use content_tool::music_charts::build_music_charts;
+use content_tool::outpost_structures::build_outpost_structures;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
@@ -96,12 +97,13 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
     INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
-    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
-    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
-    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS,
-    STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES,
-    TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
+    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES,
+    PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE,
+    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE,
+    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES,
+    SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
+    TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS,
+    write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -410,6 +412,9 @@ enum Command {
     /// Makes the invasion fort table: the encounter, the waves, the claim and the objectives of
     /// each fort, from the game paks and the content bundle.
     InvasionForts,
+    /// Makes the Outpost Rush structure table: the structure spawners of each map and the first
+    /// members of each structure slice, from the game paks and the content bundle.
+    OutpostStructures,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -1019,6 +1024,17 @@ fn run_step(
             );
             vec![FileRef::build(INVASION_FORTS)]
         }
+        Step::OutpostStructures => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_outpost_structures(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} slices, spawners {:?}",
+                report.path.display(),
+                report.kinds,
+                report.spawners
+            );
+            vec![FileRef::build(OUTPOST_STRUCTURES)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -1253,6 +1269,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
         Command::WarForts => with_build_levels(Step::WarForts)?,
         Command::InvasionForts => with_build_levels(Step::InvasionForts)?,
+        Command::OutpostStructures => with_build_levels(Step::OutpostStructures)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,

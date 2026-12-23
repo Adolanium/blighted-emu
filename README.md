@@ -228,7 +228,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/quest-guide.json` | derived | `content-tool quest-guide` (reads the merged bundle and the open world's world and quest volume files; needs no install). Read by the light client bot, not by the sim | The bots have no quest guide |
 | `wars/war-forts.json` | install | `content-tool war-forts` (reads the merged bundle and the territory areas): every fort with its war camp, points, gates, sockets and arrivals, and what each siege slice does | No war instance runs on this sim |
 | `wars/invasion-forts.json` | install | `content-tool invasion-forts` (reads the merged bundle and the territory areas): the encounter, the waves, the claim and the objectives of each fort | No invasion runs on this sim |
-| `wars/outpost-structures.json` | capture | No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
+| `wars/outpost-structures.json` | install | `content-tool outpost-structures` (reads the merged bundle): the structure spawners of each Outpost Rush map and the first members of each structure slice, as a foundation and built | Outpost Rush has no structures |
 | `activities/music-charts.json` | install | `content-tool music-charts` | Each played note counts as missed |
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |

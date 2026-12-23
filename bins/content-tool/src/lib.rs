@@ -43,6 +43,7 @@ pub mod melee_shapes;
 pub mod mob_prefab_slices;
 pub mod mob_prefabs;
 pub mod music_charts;
+pub mod outpost_structures;
 pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;

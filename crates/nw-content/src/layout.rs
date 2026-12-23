@@ -413,7 +413,7 @@ content_files! {
     /// The invasions of every fort.
     INVASION_FORTS: BuildFile = "invasion-forts", Wars, "invasion-forts.json", Scope::Build, Install;
     /// The Outpost Rush structures.
-    OUTPOST_STRUCTURES: BuildFile = "outpost-structures", Wars, "outpost-structures.json", Scope::Build, Pack;
+    OUTPOST_STRUCTURES: BuildFile = "outpost-structures", Wars, "outpost-structures.json", Scope::Build, Install;
     /// The notes of every music sheet.
     MUSIC_CHARTS: BuildFile = "music-charts", Activities, "music-charts.json", Scope::Build, Install;
     /// The nodes of every mount race, rally, tour and time trial.
@@ -525,6 +525,8 @@ pub enum Step {
     WarForts,
     /// `invasion-forts`.
     InvasionForts,
+    /// `outpost-structures`.
+    OutpostStructures,
     /// `quick-courses`.
     QuickCourses,
     /// `store`.
@@ -633,7 +635,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 42] = [
+pub const STEPS: [StepSpec; 43] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -862,6 +864,13 @@ pub const STEPS: [StepSpec; 42] = [
         StepLevels::None,
         &[StepFile::Build(INVASION_FORTS)],
         &[StepFile::Build(BUNDLE), StepFile::Level(TERRITORY_AREAS)],
+    ),
+    install_step(
+        Step::OutpostStructures,
+        "outpost-structures",
+        StepLevels::None,
+        &[StepFile::Build(OUTPOST_STRUCTURES)],
+        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::QuickCourses,
