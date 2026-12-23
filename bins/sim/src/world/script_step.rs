@@ -1142,7 +1142,7 @@ pub(super) fn run_body(
     let normal = player
         .tracked
         .is_grounded()
-        .then(|| ground_normal(ground.ground, from));
+        .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
     let tracked = player
         .tracked
         .record_scripted(input, step, ground, facts.sea_level_m);

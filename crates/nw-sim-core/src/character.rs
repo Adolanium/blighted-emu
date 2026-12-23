@@ -1720,6 +1720,35 @@ const FACE_SIDE_M: f32 = 0.01;
 /// the plain step of a scripted body in the air: none. No client function steps a body up in the
 /// air (`FUN_142a29f70`, `FUN_142a256a0`), so a side with its top over the feet stops it
 const AIR_STEP_UP_M: f32 = 0.0;
+/// how far to a side of the middle [`floor_steepness`] reads the floor, m
+const POINT_SIDE_M: f32 = 0.05;
+/// the distance [`Character::walk`] shortens by the slope of a step that follows it already: none
+const NO_MORE_SLOPE_M: f32 = 0.0;
+
+/// how much the floor under the middle of a body at `feet` rises along `way` (a unit vector in
+/// the ground plane), m per m: the plane at the one point the client's ray down meets
+/// (`FUN_141714b40`, `FUN_142a256a0`), along which it moves the body (`FUN_142a2ac20`). The
+/// flatter side counts, so an edge beside the point is no slope. Observed (client traces to
+/// 2026-12-23, 43 sprint steps on structures where the two slopes differ): the client's steps are
+/// a mean 0.0024 m off this one, 0.0162 m off the slope across the capsule
+pub fn floor_steepness(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> f32 {
+    let rise = |from_m: f32, to_m: f32| {
+        let [from, to] = [from_m, to_m].map(|side_m| Position {
+            x: feet.x + way[0] * side_m,
+            y: feet.y + way[1] * side_m,
+            ..feet
+        });
+        let floor =
+            |at: Position| ground.round_floor_at(at.x, at.y, at.z, POINT_BOTTOM_M, POINT_BOTTOM_M);
+        Some((floor(to)? - floor(from)?) / from.horizontal_distance(to))
+    };
+    [rise(0.0, POINT_SIDE_M), rise(-POINT_SIDE_M, 0.0)]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or_default()
+}
+
 /// How far a solid may reach into the capsule where the capsule still fits ([`capsule_fits`]),
 /// m: a body the slide stopped at a solid touches it, within the rounding of its contact. From
 /// the retail places on structures: the nearest stood 0.408 m from a solid, 0.002 m inside the
@@ -4130,8 +4159,8 @@ impl Character {
             self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
-            let distance = start.horizontal_distance(*next);
-            self.walk(next, distance, ground, swim_climbs);
+            self.follow_floor(next, ground);
+            self.walk(next, NO_MORE_SLOPE_M, ground, swim_climbs);
             return;
         }
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
@@ -4156,6 +4185,20 @@ impl Character {
             (false, true) => Vertical::Jumping(rise_mps),
             (false, false) => Vertical::Falling(rise_mps),
         };
+    }
+
+    /// turns a scripted step to `next` along the slope under the middle, as long as before
+    /// ([`floor_steepness`]). a swimmer has no floor under it
+    fn follow_floor(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) {
+        let start = self.position;
+        let distance = start.horizontal_distance(*next);
+        if self.swimming || distance <= f32::EPSILON {
+            return;
+        }
+        let way = [(next.x - start.x) / distance, (next.y - start.y) / distance];
+        let along = floor_steepness(ground, start, way).hypot(1.0).recip();
+        next.x = start.x + (next.x - start.x) * along;
+        next.y = start.y + (next.y - start.y) * along;
     }
 
     /// whether a scripted body that falls to `next` comes down on a rim its round bottom does not
@@ -4494,6 +4537,36 @@ mod tests {
             (Some(&true), Some(&false)),
             "it stands at the rim, then it is off it"
         );
+    }
+
+    /// the client's own traces, 2026-12-22 record 6922 (at a ledge) and 2026-12-23 record 1257 (up
+    /// a ramp): a sprint goes as far as the slope under its middle lets it. ours took the slope
+    /// across the capsule, 0.146 and 0.164 m
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_step_follows_the_slope_under_the_middle() {
+        /// place, way asked and how far the client went on the ground plane, m
+        const CASES: [([f32; 3], [f32; 2], f32); 2] = [
+            ([7079.255, 3091.428, 40.979], [0.1132, 0.1442], 0.1830),
+            ([7399.782, 3729.912, 111.277], [-0.1115, 0.1456], 0.1398),
+        ];
+        const CLOSE_M: f32 = 0.004;
+        let (ground, sea) = open_world();
+        for ([x, y, z], move_m, client_m) in CASES {
+            let mut character = Character::new(Position { x, y, z });
+            let step = ScriptedStep {
+                move_m,
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            let [went_x, went_y] = character.step_scripted(input(1, 0), step, &ground, sea);
+            let went_m = went_x.hypot(went_y);
+            assert!(
+                (went_m - client_m).abs() < CLOSE_M,
+                "went {went_m}, the client {client_m}"
+            );
+        }
     }
 
     /// the client's own trace of 2026-12-22, record 528: it falls onto a top edge with its middle

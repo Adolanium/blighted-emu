@@ -12,7 +12,7 @@ use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::{DATA_BITS_ACTIVE, MAX_MAPPED_SLOTS, with_floor_bit};
-use nw_sim_core::character::PLAYER_RADIUS_M;
+use nw_sim_core::character::{PLAYER_RADIUS_M, floor_steepness};
 use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::buses::PlayerAbilities;
@@ -399,23 +399,25 @@ pub(super) struct BodyClock {
     pub(super) time_us: u64,
 }
 
-/// The unit normal of the floor under `feet`, from its rise across the body's capsule.
-pub(super) fn ground_normal(ground: &dyn Ground, feet: Position) -> [f32; 3] {
+/// The unit normal of the floor under `feet`: on foot the plane at the one point under the middle
+/// ([`floor_steepness`]), on a mount the rise across the body's capsule.
+pub(super) fn ground_normal(ground: &dyn Ground, feet: Position, mounted: bool) -> [f32; 3] {
     let floor = |x: f32, y: f32| ground.floor_at(x, y, feet.z);
-    let rise = |ahead: Option<f32>, behind: Option<f32>| match (ahead, behind) {
-        (Some(ahead), Some(behind)) => (ahead - behind) / (2.0 * PLAYER_RADIUS_M),
-        _ => 0.0,
+    let across = |[x, y]: [f32; 2]| {
+        let [side_x, side_y] = [x * PLAYER_RADIUS_M, y * PLAYER_RADIUS_M];
+        floor(feet.x + side_x, feet.y + side_y)
+            .zip(floor(feet.x - side_x, feet.y - side_y))
+            .map_or(0.0, |(ahead, behind)| {
+                (ahead - behind) / (2.0 * PLAYER_RADIUS_M)
+            })
     };
-    let slope = [
-        rise(
-            floor(feet.x + PLAYER_RADIUS_M, feet.y),
-            floor(feet.x - PLAYER_RADIUS_M, feet.y),
-        ),
-        rise(
-            floor(feet.x, feet.y + PLAYER_RADIUS_M),
-            floor(feet.x, feet.y - PLAYER_RADIUS_M),
-        ),
-    ];
+    let slope = [[1.0, 0.0], [0.0, 1.0]].map(|way| {
+        if mounted {
+            across(way)
+        } else {
+            floor_steepness(ground, feet, way)
+        }
+    });
     let length = (slope[0] * slope[0] + slope[1] * slope[1] + 1.0).sqrt();
     [-slope[0] / length, -slope[1] / length, 1.0 / length]
 }
@@ -460,7 +462,7 @@ pub(super) fn script_body(
                     (feet.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M)
                 })
         },
-        ground_normal: ground_normal(ground, feet),
+        ground_normal: ground_normal(ground, feet, tracked.is_mounted()),
         on_character: false,
         velocity: last.own_mps,
         output_velocity: last.output_mps,
@@ -676,6 +678,35 @@ mod tests {
         let [jump_x, jump_y, rise] = output_velocity(asked, (Some(normal), NO_GRAVITY), 0.0);
         assert!((jump_x.hypot(jump_y) - JUMP_M / RECORD_S).abs() < CLOSE_MPS);
         assert!(rise.abs() < CLOSE_MPS);
+    }
+
+    /// the client's own trace of 2026-12-23, records 1474 to 1476: it sprints off a ledge 1.92 m
+    /// high, 0.12 m past the edge, and keeps 0.183 m a record into its jump. ours took the ledge
+    /// for a steep slope and cut the jump to 0.100 m
+    #[test]
+    fn a_ledge_beside_the_middle_is_no_slope() {
+        const LEDGE_M: f32 = 1.92;
+        const PAST_EDGE_M: f32 = 0.12;
+        const RECORD_S: f32 = 1.0 / 30.0;
+        const CLIENT_STEP_M: [f32; 2] = [-0.073, 0.168];
+        const GRAVITY: f32 = 1.0;
+        const CLOSE_MPS: f32 = 0.05;
+        struct Ledge;
+        impl Ground for Ledge {
+            fn height_at(&self, _: f32, y: f32) -> Option<f32> {
+                Some(if y < 0.0 { LEDGE_M } else { 0.0 })
+            }
+        }
+        let feet = Position {
+            x: 0.0,
+            y: PAST_EDGE_M,
+            z: LEDGE_M,
+        };
+        let asked = CLIENT_STEP_M.map(|part| part / RECORD_S);
+        let normal = ground_normal(&Ledge, feet, false);
+        let [x, y, _] = output_velocity(asked, (Some(normal), GRAVITY), 0.0);
+        assert!((x - asked[0]).abs() < CLOSE_MPS, "{x}");
+        assert!((y - asked[1]).abs() < CLOSE_MPS, "{y}");
     }
 
     /// Live 2026-12-13 05:32:06.076 UTC, record 207: the client sprinted down a slope, from
