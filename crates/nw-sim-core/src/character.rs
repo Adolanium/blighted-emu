@@ -4137,7 +4137,7 @@ impl Character {
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
         let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
         next.z += lift_m - self.script_fall_mps * dt_s;
-        let landed = self.lands(next, ground);
+        let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
         if landed {
             self.script_fall_mps = 0.0;
         }
@@ -4156,6 +4156,23 @@ impl Character {
             (false, true) => Vertical::Jumping(rise_mps),
             (false, false) => Vertical::Falling(rise_mps),
         };
+    }
+
+    /// whether a scripted body that falls to `next` comes down on a rim its round bottom does not
+    /// pass, and puts `next` on it. [`Self::lands`] knows no rim more than a plain step over the
+    /// floor under the middle. Observed (client traces 2026-12-22 and 2026-12-23, all 4 falls of
+    /// 2,211 falling records that reach such a rim, 1.2 to 3.9 m over the floor): the client's own
+    /// place stayed 0.02 m or less under the rest and up to 0.04 m over it, where a free fall
+    /// ends up to 0.1 m under it
+    fn lands_on_rim(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) -> bool {
+        let start_m = self.position.z;
+        let rest = ground
+            .floor_at(next.x, next.y, start_m)
+            .filter(|rest| next.z < *rest && *rest <= start_m);
+        if let Some(rest) = rest {
+            next.z = rest;
+        }
+        rest.is_some()
     }
 
     /// whether the floor under a scripted body's middle is near enough to hold it: the client's
@@ -4477,6 +4494,38 @@ mod tests {
             (Some(&true), Some(&false)),
             "it stands at the rim, then it is off it"
         );
+    }
+
+    /// the client's own trace of 2026-12-22, record 528: it falls onto a top edge with its middle
+    /// past it, 1.33 m over the floor, and lands on the edge. ours fell on beside it, into the solid
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_fall_lands_on_a_rim() {
+        const START: Position = Position {
+            x: 6452.331,
+            y: 7922.376,
+            z: 115.264,
+        };
+        /// how fast the client fell in the record before
+        const FALL_MPS: f32 = 0.153 / DT;
+        const CLIENT_STEP: [f32; 2] = [-0.134, -0.135];
+        const CLIENT_DOWN_M: f32 = -0.043;
+        /// a free fall goes 0.164 m down
+        const CLOSE_M: f32 = 0.03;
+        let (ground, sea) = open_world();
+        let mut character = Character::new(START);
+        character.vertical = Vertical::Falling(-FALL_MPS);
+        character.script_fall_mps = FALL_MPS;
+        let step = ScriptedStep {
+            move_m: CLIENT_STEP,
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
+        };
+        character.step_scripted(input(0, 0), step, &ground, sea);
+        let down_m = character.position().z - START.z;
+        assert!((down_m - CLIENT_DOWN_M).abs() < CLOSE_M, "went {down_m}");
+        assert!(character.is_grounded());
     }
 
     /// the client's own trace of 2026-12-23, records 1753 to 1757: it jumps at a rock, stops at
