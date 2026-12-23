@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use nw_bus::{
     Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, Heartbeat, InputBatch, Join,
-    JoinCancel, JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
+    JoinCancel, JoinReply, LayerWish, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
     Subscription, split_batches, subject,
 };
 use nw_common::time::unix_ms;
@@ -92,8 +92,8 @@ pub enum WorldEvent {
 
 /// The world as the server loop sees it.
 pub trait World: Clone + Send + Sync + 'static {
-    /// Asks the world to take the character of `record` on `connection`; what it said about the
-    /// account.
+    /// Asks the world to take the character of `record` on `connection`, on the layer its player
+    /// wants (`wish`); what it said about the account.
     ///
     /// # Errors
     ///
@@ -102,11 +102,16 @@ pub trait World: Clone + Send + Sync + 'static {
         &self,
         connection: u64,
         record: &EntryRecord,
+        wish: LayerWish,
     ) -> impl Future<Output = Result<Admission, Refusal>> + Send;
 
     /// Forwards one client message envelope, unchanged, without waiting; `reliable` when the
     /// client sent it reliably (the world must not lose it).
     fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool);
+
+    /// Tells the world the round trip of a connection, as this gateway measured it, without
+    /// waiting.
+    fn round_trip(&self, connection: u64, ms: u64);
 
     /// Tells the world that a connection is gone, without waiting.
     fn left(&self, connection: u64);
@@ -141,7 +146,7 @@ type PendingInputs = BTreeMap<BusId, (Vec<SimInput>, usize)>;
 /// How an input is treated when its sim's backlog is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backlog {
-    /// An unreliable client message: dropped.
+    /// An unreliable client message or a round trip: dropped.
     Droppable,
     /// A reliable client message: its connection closes.
     Reliable,
@@ -366,12 +371,14 @@ impl BusWorld {
         connection: u64,
         account: Uuid,
         character: Uuid,
+        wish: LayerWish,
         resume: Option<ResumeOf>,
     ) -> Result<JoinReply, BusError> {
         let join = Join {
             connection: self.connection(connection),
             account,
             character,
+            wish,
             resume,
         };
         self.bus
@@ -481,10 +488,20 @@ impl BusWorld {
             handoffs: job.handoffs,
             bundles_sent: job.bundles_sent,
         };
+        let wish = LayerWish {
+            layer: None,
+            pings: job.pings.clone(),
+        };
         let mut reply = Err(BusError::NoReplySubject);
         for _ in 0..RESUME_ATTEMPTS {
             reply = self
-                .ask_director(job.connection, job.account, job.character, Some(resume))
+                .ask_director(
+                    job.connection,
+                    job.account,
+                    job.character,
+                    wish.clone(),
+                    Some(resume),
+                )
                 .await;
             if reply.is_ok() {
                 break;
@@ -531,19 +548,33 @@ impl BusWorld {
 }
 
 impl World for BusWorld {
-    async fn join(&self, connection: u64, record: &EntryRecord) -> Result<Admission, Refusal> {
+    async fn join(
+        &self,
+        connection: u64,
+        record: &EntryRecord,
+        wish: LayerWish,
+    ) -> Result<Admission, Refusal> {
+        let pings = wish.pings.clone();
         let reply = self
-            .ask_director(connection, record.account_id, record.character_id, None)
+            .ask_director(
+                connection,
+                record.account_id,
+                record.character_id,
+                wish,
+                None,
+            )
             .await;
         match reply {
             Ok(JoinReply::Joined {
                 sim,
                 generation,
+                layer,
                 entity,
                 game_master,
             }) => {
+                tracing::info!(connection, %sim, %layer, "player joined the world");
                 self.routes()
-                    .joined(connection, record, sim, generation, entity);
+                    .joined(connection, record, pings, sim, generation, entity);
                 Ok(Admission { game_master })
             }
             Ok(JoinReply::Refused { reason }) => {
@@ -587,6 +618,17 @@ impl World for BusWorld {
                 self.event(connection, WorldEvent::Close { connection });
             }
             Hold::Unknown => metrics::counter!(METRIC_INPUTS_WITHOUT_ROUTE).increment(1),
+        }
+    }
+
+    fn round_trip(&self, connection: u64, ms: u64) {
+        let sim = self.routes().target(connection).cloned();
+        if let Some(sim) = sim {
+            let input = SimInput::RoundTrip {
+                connection: self.connection(connection),
+                ms,
+            };
+            self.input(&sim, connection, input, Backlog::Droppable);
         }
     }
 
@@ -656,6 +698,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Sent {
         ClientMessage(u64, Vec<u8>),
+        RoundTrip(u64, u64),
         Left(u64),
         JoinCancelled(u64),
     }
@@ -711,7 +754,12 @@ pub(crate) mod tests {
     }
 
     impl World for TestWorld {
-        async fn join(&self, connection: u64, _: &EntryRecord) -> Result<Admission, Refusal> {
+        async fn join(
+            &self,
+            connection: u64,
+            _: &EntryRecord,
+            _: LayerWish,
+        ) -> Result<Admission, Refusal> {
             self.joins.lock().expect("lock").push(connection);
             if self.hold {
                 std::future::pending::<()>().await;
@@ -734,6 +782,13 @@ pub(crate) mod tests {
                 .lock()
                 .expect("lock")
                 .push(Sent::ClientMessage(connection, envelope));
+        }
+
+        fn round_trip(&self, connection: u64, ms: u64) {
+            self.sent
+                .lock()
+                .expect("lock")
+                .push(Sent::RoundTrip(connection, ms));
         }
 
         fn left(&self, connection: u64) {
@@ -784,8 +839,8 @@ pub(crate) mod tests {
 
 #[cfg(all(test, feature = "infra"))]
 mod bus_tests {
-    use nw_bus::SimSlot;
     use nw_bus::test_support::test_bus;
+    use nw_bus::{LayerId, SimSlot};
 
     use super::*;
     use crate::workers::first_connection;
@@ -800,6 +855,7 @@ mod bus_tests {
     const GENERATION: u64 = 1_800_000_000_000;
     const ENTITY: u64 = 12;
     const ENVELOPE: [u8; 2] = [4, 5];
+    const ROUND_TRIP_MS: u64 = 40;
 
     fn id(prefix: &str) -> BusId {
         BusId::try_from(format!("{prefix}-{}", Uuid::new_v4().simple())).expect("id")
@@ -829,6 +885,7 @@ mod bus_tests {
         JoinReply::Joined {
             sim: sim.clone(),
             generation: GENERATION,
+            layer: LayerId::FIRST,
             entity: ENTITY,
             game_master: false,
         }
@@ -1016,6 +1073,7 @@ mod bus_tests {
             cell_size_m: 2048.0,
             columns: 0,
             rows: 0,
+            blocks: Vec::new(),
             sims: sims
                 .iter()
                 .map(|sim| SimSlot {
@@ -1023,7 +1081,8 @@ mod bus_tests {
                     generation: GENERATION,
                 })
                 .collect(),
-            owners: Vec::new(),
+            layers: Vec::new(),
+            switch_wait_ms: 0,
             maintenance_left_ms: None,
         }
     }
@@ -1043,7 +1102,9 @@ mod bus_tests {
         bus.flush().await.expect("flush");
         let (world, _events) = start_one(&bus, settings.clone()).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldUnavailable)
         );
         let asked = tokio::time::timeout(WAIT, joins.next())
@@ -1072,7 +1133,9 @@ mod bus_tests {
         let settings = settings();
         let (world, _events) = start_one(&bus, settings.clone()).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldUnavailable)
         );
         let sim = id("sim");
@@ -1081,7 +1144,9 @@ mod bus_tests {
         };
         director(&bus, settings.world_id, joined(&sim), refused).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Ok(Admission { game_master: false })
         );
 
@@ -1098,7 +1163,9 @@ mod bus_tests {
         )
         .await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldRefused)
         );
     }
@@ -1112,8 +1179,12 @@ mod bus_tests {
         let mut inputs = inputs_of(&bus, settings.world_id, &sim).await;
         let (world, mut events) = start_one(&bus, settings.clone()).await;
         world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
+        world.round_trip(CONNECTION, ROUND_TRIP_MS);
         world.left(CONNECTION);
         world.unknown(UNKNOWN_CONNECTION, &sim);
         let connection = |number| ConnectionRef {
@@ -1125,6 +1196,13 @@ mod bus_tests {
             SimInput::ClientMessage {
                 connection: connection(CONNECTION),
                 envelope: ENVELOPE.to_vec(),
+            }
+        );
+        assert_eq!(
+            next_input(&mut inputs).await,
+            SimInput::RoundTrip {
+                connection: connection(CONNECTION),
+                ms: ROUND_TRIP_MS,
             }
         );
         assert_eq!(
@@ -1162,7 +1240,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&first), joined(&first)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &second).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let route = GatewayOutput::Route {
             connection: CONNECTION,
             sim: second.clone(),
@@ -1184,7 +1265,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&lost), joined(&other)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))
             .await
@@ -1197,7 +1281,10 @@ mod bus_tests {
         };
         director(&bus, refusing.world_id, joined(&lost), refused).await;
         let (world, mut events) = start_one(&bus, refusing.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(refusing.world_id);
         bus.publish(tables, &table_of(&[])).await.expect("table");
         assert_eq!(
@@ -1263,7 +1350,10 @@ mod bus_tests {
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
         for connection in CONNECTIONS {
-            world.join(connection, &record()).await.expect("join");
+            world
+                .join(connection, &record(), LayerWish::default())
+                .await
+                .expect("join");
         }
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))

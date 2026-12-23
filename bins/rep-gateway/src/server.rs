@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
+use nw_bus::LayerWish;
 use nw_common::time::unix_seconds;
 use nw_dtls::{DtlsServerConfig, FirstDatagram};
 use nw_login::queue::{EntryRecord, QueueStore};
@@ -225,6 +226,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                         }
                         PeerEvent::RoundTrip { ms } => {
                             metrics::histogram!(METRIC_ROUND_TRIP_MS).record(ms as f64);
+                            self.gateway.world.round_trip(connection, ms);
                         }
                     }
                 }
@@ -350,10 +352,19 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         let results = self.results.clone();
         tokio::spawn(async move {
             let result = match check_ticket(&store, &key, world_id, &claims, unix_seconds()).await {
-                Ok(record) => world
-                    .join(connection, &record)
-                    .await
-                    .map(|admission| (record, admission)),
+                Ok(record) => {
+                    let wish = store
+                        .take_wish(world_id, record.account_id)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "layer wish not read; the world chooses");
+                            LayerWish::default()
+                        });
+                    world
+                        .join(connection, &record, wish)
+                        .await
+                        .map(|admission| (record, admission))
+                }
                 Err(refusal) => Err(refusal),
             };
             match &result {
@@ -975,8 +986,13 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(received, vec![(MESSAGE_CHANNEL, Some(LOGIN_TYPE_INDEX))]);
         let connection = first_join(&world).await;
-        wait_for(|| !sent(&world).is_empty()).await;
-        assert_eq!(sent(&world), vec![Sent::Left(connection)]);
+        wait_for(|| sent(&world).contains(&Sent::Left(connection))).await;
+        let sent = sent(&world);
+        let (last, before) = sent.split_last().expect("a departure");
+        assert_eq!(*last, Sent::Left(connection));
+        assert!(!before.is_empty(), "no round trip");
+        let measured = |sent: &Sent| matches!(sent, Sent::RoundTrip(of, _) if *of == connection);
+        assert!(before.iter().all(measured), "{before:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

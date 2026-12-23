@@ -20,6 +20,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use nw_bus::Bus;
 use nw_common::time::unix_seconds;
 use nw_db::{Character, NewCharacter, SteamIdBind};
 use nw_protocol::game_api::{
@@ -39,6 +40,7 @@ use crate::config::{EdgeConfig, QUEUE_LIMIT_WINDOW_SECONDS, WorldConfig};
 use crate::contact_keys::ContactKeys;
 use crate::error::{ApiError, parse_json};
 use crate::keys::{is_game_session_key, new_random_token};
+use crate::layers::gateway_address;
 use crate::look;
 use crate::names::check_character_name;
 use crate::queue::{QueueAction, QueueSettings, QueueStatus, QueueStore, QueueTime, queue_reply};
@@ -97,6 +99,8 @@ pub struct GameState<G, C, R, Q> {
     pub queue: Q,
     /// Entry ticket signing key.
     pub signing_key: SigningKey,
+    /// The bus of the world directors, for a world whose layers have gateways of their own.
+    pub bus: Option<Bus>,
     /// The machine's contact key: makes the ban key of the client address.
     pub contact_keys: ContactKeys,
     /// The key that checks the Steam tickets ([`TicketKey::valve`]).
@@ -627,20 +631,27 @@ async fn queue_step<G, C: CharacterStore, R, Q: QueueStore>(
         )
         .await?
         .ok_or(ApiError::UnknownTicket)?;
-    let steam_id = match status {
-        QueueStatus::Admitted(_) => state
-            .characters
-            .account_steam_id(account)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%account, %error, "steam id not read for the queue token");
-                None
-            }),
-        QueueStatus::Waiting { .. } => None,
+    let (steam_id, rep_address) = match &status {
+        QueueStatus::Admitted(record) => {
+            let steam_id = state
+                .characters
+                .account_steam_id(account)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%account, %error, "steam id not read for the queue token");
+                    None
+                });
+            let wish = state.queue.wish(world.id, account).await?;
+            let address =
+                gateway_address(state.bus.as_ref(), world, record.character_id, wish).await;
+            (steam_id, address)
+        }
+        QueueStatus::Waiting { .. } => (None, world.rep_address.clone()),
     };
     Ok(Json(queue_reply(
         &status,
         world,
+        rep_address,
         &state.signing_key,
         steam_id,
         unix_seconds(),
@@ -913,6 +924,7 @@ pub(crate) mod tests {
             limits: MemoryRateLimiter::default(),
             queue: MemoryQueue::default(),
             signing_key: SigningKey::from_hex(KEY_HEX).expect("key"),
+            bus: None,
             contact_keys: crate::test_support::test_contact_keys(),
             ticket_key: signer.key.clone(),
         };

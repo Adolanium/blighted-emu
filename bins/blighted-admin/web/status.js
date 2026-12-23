@@ -17,24 +17,28 @@ const PAGE_KEY = 'page:';
 const GROUP_ORDER = [STATUS_GROUPS.SIMS, STATUS_GROUPS.PAGES];
 const MS_PER_SECOND = 1000;
 const P99_DECIMALS = 1;
+const PERMILLE_PER_PERCENT = 10;
 
 /**
  * The status of a sim. An instance sim is named with its game mode and lists its players by
  * name (`players` of the view). A sim with players but no snapshot is strained: its players are
- * in no list and GM commands cannot find them.
+ * in no list and GM commands cannot find them. A sim with late ticks is strained too: it takes no
+ * new players.
  */
 function simStatus(sim, players) {
   const full = sim.max_players > 0 && sim.players >= sim.max_players;
   const blind = sim.players > 0 && sim.snapshots === false;
+  const late = !sim.takes_players && !full;
   const names = sim.instance_role
     ? players.filter((player) => player.sim === sim.id).map((player) => player.name).sort()
     : [];
   return {
     key: `${SIM_KEY}${sim.id}`,
     group: STATUS_GROUPS.SIMS,
-    name: simLabel(sim.id, sim.game_mode),
-    state: full || blind ? STATUS_STATES.STRAINED : STATUS_STATES.READY,
+    name: simLabel(sim.id, sim.game_mode, sim.layer),
+    state: full || blind || late ? STATUS_STATES.STRAINED : STATUS_STATES.READY,
     blind,
+    latePercent: late ? sim.late_permille / PERMILLE_PER_PERCENT : null,
     names,
     players: sim.players,
     maxPlayers: sim.max_players,
@@ -116,6 +120,9 @@ export function statusText(status, nowMs) {
     const count = `${status.players} / ${status.maxPlayers} players`;
     if (status.blind) {
       return { reason: 'no snapshots', detail: `${count}: its players are not listed` };
+    }
+    if (status.latePercent !== null && status.latePercent !== undefined) {
+      return { reason: 'late ticks', detail: `${count}: takes no new players, ${status.latePercent.toFixed(P99_DECIMALS)} % of its ticks are late` };
     }
     const reason = status.state === STATUS_STATES.STRAINED ? 'full' : 'ready';
     const names = status.names?.length ? `: ${status.names.join(', ')}` : '';

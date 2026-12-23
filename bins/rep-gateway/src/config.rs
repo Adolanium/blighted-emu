@@ -44,6 +44,11 @@ pub struct GatewayConfig {
     pub valkey_url: String,
     /// Internal Prometheus listener.
     pub metrics_listen: SocketAddr,
+    /// Public plain HTTP listener that answers the launcher's ping, for a gateway on a machine
+    /// of its own (`ping_address` of its `[[world.layers]]` in `config/edge.toml`). Not set (the
+    /// default): no listener; the launcher measures the way to `edge-http`.
+    #[serde(default)]
+    pub ping_listen: Option<SocketAddr>,
     /// DTLS MTU.
     pub mtu: u32,
     /// `tracing` filter, for example `info`.
@@ -238,6 +243,7 @@ pub(crate) mod tests {
         let config = committed();
         assert_eq!(config.limits.ping_interval_ms, 1000);
         assert_eq!(config.client_ledger_dir, None, "the client ledgers are off");
+        assert_eq!(config.ping_listen, None, "edge-http answers the ping");
         assert_eq!(config.peer_settings().mtu, config.mtu);
         let link = config.world_link();
         assert_eq!(link.world_id, config.world_id);

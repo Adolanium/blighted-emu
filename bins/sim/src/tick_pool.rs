@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The kept threads of the tick. The mob trees and the bundles split their work over one pool
-//! that lives as long as the sim process, so no tick starts or ends a thread. Observed (250-bot
+//! The kept threads of the tick. The heavy parts of a tick split their work over one pool that
+//! lives as long as the sim process, so no tick starts or ends a thread. The worlds of a process
+//! that runs several layers share it: a busy one takes the threads a quiet one leaves. Observed (250-bot
 //! runs of 2026-12-10): starting the threads again each tick cost 0.17 to 0.32 ms a tick under
 //! load.
 
@@ -9,6 +10,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::tail_trace::{JoinSite, join_wait};
+use crate::world_scope::{WorldScope, within};
 
 /// Starts the pool of the process with `threads` threads (0: one for every core).
 ///
@@ -25,7 +27,7 @@ pub fn start(threads: usize) -> Result<(), rayon::ThreadPoolBuildError> {
 
 /// The results of `work` on `items` cut into `parts` runs of neighbouring items, in the items'
 /// order. One part (or no item) runs on the calling thread; more parts run on the pool while the
-/// caller waits, timed as `site`.
+/// caller waits, timed as `site`, in the scope of the caller's world.
 pub fn map_parts<T: Send, R: Send>(
     items: &mut [T],
     parts: usize,
@@ -36,9 +38,10 @@ pub fn map_parts<T: Send, R: Send>(
         return vec![work(items)];
     }
     let waiting = Instant::now();
+    let scope = WorldScope::here();
     let results = items
         .par_chunks_mut(items.len().div_ceil(parts))
-        .map(work)
+        .map(|part| within(scope.as_ref(), || work(part)))
         .collect();
     join_wait(site, waiting);
     results

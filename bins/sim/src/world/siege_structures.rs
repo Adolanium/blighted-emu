@@ -86,6 +86,13 @@
 //! one build at a time per structure; a refused build gets no answer, as no build did. A kind
 //! with no retail template, or a turret kind whose shot the table does not hold
 //! ([`nw_content::war_forts::WarForts::buildable`]), is not built.
+//!
+//! **A repair with resources** (kind [`nw_messages::client_input::REPAIR_BUILDABLE_KIND`]; no
+//! retail capture holds one). The client offers it when a resource of the structure's cost is more
+//! than what is committed (`FUN_1447aab00`) and the player holds some of one (`FUN_1447ad130`),
+//! and a hit takes the committed share its health lost (Observed). Inferred: a repair commits
+//! what the player's bag holds of the missing quantity, and the health rises by its share. Only a
+//! player of the structure's side repairs, and never a broken one (its interact is off).
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
@@ -97,8 +104,11 @@ use nw_messages::buildables::{CommittedResources, GUILD_ID_LEN, GuildCrest, Reso
 use nw_messages::item_descriptor::ItemDescriptor;
 use nw_messages::items::SYNC_CRAFT_USED;
 use nw_messages::keyed_list::KeyedList;
-use nw_messages::position::POSITION_IN_THE_WORLD_TYPE_INDEX;
-use nw_messages::turrets::BuildDefensiveStructureMsg;
+use nw_messages::position::{
+    POSITION_IN_THE_WORLD_TYPE_INDEX, PositionInTheWorldReplicatedState, Rotation, WorldPosition,
+};
+use nw_messages::turrets::{BuildDefensiveStructureMsg, PROJECTILE_SPAWNER_TYPE_INDEX};
+use nw_messages::war_states::{PackedTurn, TURRET_TYPE_INDEX, TurretState};
 use nw_messages::{
     AssetId, BUILDABLE_CONTROLLER_TYPE_INDEX, BuildableControllerState, BundleMember, ClaimOwner,
     DYNAMIC_SLICE_SUB_ID, FIRST_DAMAGE_FLAGS, GdeMetadataReplicatedState, INTERACT_TYPE_INDEX,
@@ -129,6 +139,17 @@ const BUILD_NAMESPACE: u64 = 0x5345_4745_4255_494c;
 pub(super) const BUILT_STATE: u8 = 5;
 pub(super) const BROKEN_STATE: u8 = 6;
 pub(super) const BROKEN_RUIN_TYPE: u8 = 10;
+/// The buildable state of a structure whose build is not done, its list version with no resource
+/// and its `max_health` (Observed: the placed cannon of `RS_offensive_war`, 852.940 s).
+const UNBUILT_STATE: u8 = 3;
+const UNBUILT_VERSION: u64 = 2;
+const UNBUILT_MAX_HEALTH: u16 = 1;
+/// The states a structure gets with its build (Observed there, 853.125 s).
+const BUILT_CLASSES: [u64; 3] = [
+    PROJECTILE_SPAWNER_TYPE_INDEX,
+    TURRET_TYPE_INDEX,
+    INTERACT_TYPE_INDEX,
+];
 /// The `invulnerability` of a structure open to damage and of one closed to it (Observed).
 pub(super) const VULNERABLE: u8 = 0;
 pub(super) const INVULNERABLE: u8 = 1;
@@ -190,6 +211,8 @@ pub(crate) struct StructureBody {
     pub(super) invulnerable: bool,
     /// It broke at 0 health.
     pub(super) broken: bool,
+    /// A player just placed it and its build is not done ([`super::placed_weapons`]).
+    pub(super) unbuilt: bool,
     /// The timer its break starts (a gate's `RepairDelay`, module doc).
     pub(super) repair_delay: Option<SiegeTimer>,
     /// The interact its break turns off and its mend on (a gate's door, module doc).
@@ -259,6 +282,7 @@ impl StructureBody {
             committed,
             invulnerable: true,
             broken: false,
+            unbuilt: false,
             repair_delay: None,
             door_interact: None,
             reach_m: None,
@@ -282,6 +306,15 @@ impl StructureBody {
         self.vitals.is_some()
     }
 
+    /// Its health as a share of its most; whole for one with no vitals.
+    pub(super) fn health_share(&self) -> f64 {
+        if self.max_health > 0.0 {
+            f64::from(self.health / self.max_health)
+        } else {
+            1.0
+        }
+    }
+
     /// Its health in percent of its most, rounded up (Inferred: a whole one shows 100 and only a
     /// broken one 0; Observed values 100, 85, 66, 43, 32 and 0 with the break,
     /// `RS_offensive_war`). One with no vitals shows 100 while it stands (Observed:
@@ -301,10 +334,12 @@ impl StructureBody {
             .clamp(0.0, WHOLE_PERCENT) as u8
     }
 
-    /// Its buildable state now ([`BUILT_STATE`] or [`BROKEN_STATE`]).
+    /// Its buildable state now ([`BUILT_STATE`], [`BROKEN_STATE`] or [`UNBUILT_STATE`]).
     pub(super) const fn state(&self) -> u8 {
         if self.broken {
             BROKEN_STATE
+        } else if self.unbuilt {
+            UNBUILT_STATE
         } else {
             BUILT_STATE
         }
@@ -339,6 +374,11 @@ impl StructureBody {
                     health_amount: Some(self.health),
                     vitals_data: self.vitals_data(),
                     invulnerability: Some(self.invulnerability()),
+                    max_health: if self.unbuilt {
+                        Some(UNBUILT_MAX_HEALTH)
+                    } else {
+                        slot.max_health
+                    },
                     ..slot
                 }),
                 ..state.clone()
@@ -372,6 +412,9 @@ impl StructureBody {
     /// Its committed resources at the version last sent.
     pub(super) fn committed_list(&self) -> Option<CommittedResources> {
         let committed = self.committed.as_ref()?;
+        if self.unbuilt {
+            return Some(KeyedList::full(UNBUILT_VERSION, Vec::new()));
+        }
         let entries = if committed.shown == 0 {
             Vec::new()
         } else {
@@ -398,17 +441,33 @@ impl StructureBody {
         self.committed_list()
     }
 
+    /// What its build changes of the states it had: the buildable state and the vitals.
+    pub(super) fn built_changes(&self) -> Vec<BundleMember> {
+        let max_health = self
+            .vitals
+            .as_ref()
+            .and_then(|(_, state)| state.slot_0?.max_health);
+        self.buildable_change(BuildableControllerState {
+            current_state: Some(self.state()),
+            check_foundation_events: Some(false),
+            committed_resources: self.committed_list(),
+            ..BuildableControllerState::default()
+        })
+        .into_iter()
+        .chain(self.vitals_change(VitalsSlot0 {
+            max_health,
+            ..VitalsSlot0::default()
+        }))
+        .collect()
+    }
+
     /// Its full buildable member now.
     pub(super) fn buildable_member(&self) -> Option<BundleMember> {
         let (component, state) = self.buildable.as_ref()?;
         Some(BundleMember {
             component: *component,
             state: MemberState::BuildableController(BuildableControllerState {
-                current_state: Some(if self.broken {
-                    BROKEN_STATE
-                } else {
-                    BUILT_STATE
-                }),
+                current_state: Some(self.state()),
                 committed_resources: self.committed_list(),
                 ruin_damage_type: if self.broken {
                     Some(BROKEN_RUIN_TYPE)
@@ -520,6 +579,22 @@ impl StructureBody {
             }));
         }
         partial
+    }
+
+    /// The resource its lost health took and how much of it is missing; `None` for a whole
+    /// structure, a broken one and one with no committed resource.
+    fn missing_resource(&self) -> Option<(String, u32)> {
+        let committed = self.committed.as_ref().filter(|_| !self.broken)?;
+        let item = String::from_utf8_lossy(&committed.item.0).into_owned();
+        let missing = committed.whole.saturating_sub(self.committed_share());
+        (missing > 0).then_some((item, missing))
+    }
+
+    /// `quantity` of its missing resource is committed: the changed members.
+    fn commit(&mut self, quantity: u32) -> Vec<BundleMember> {
+        let whole = self.committed.as_ref().map_or(1, |cost| cost.whole.max(1));
+        // A few hundred at most.
+        self.repair(self.max_health * quantity as f32 / whole as f32)
     }
 
     /// The war started: it may be hurt (one with no vitals never is); the changed members.
@@ -665,7 +740,21 @@ pub(super) fn spawn_members(
             state: MemberState::Ownership(ownership),
         });
     }
+    if body.unbuilt {
+        members.retain(|member| !BUILT_CLASSES.contains(&member.state.type_index()));
+    }
     members
+}
+
+/// The states that the build of `body` brings, with those `own` gives.
+pub(super) fn built_members(
+    body: &StructureBody,
+    own: impl Fn(&BundleMember) -> Option<BundleMember>,
+) -> Vec<BundleMember> {
+    spawn_members(body, own, OwnershipState::default())
+        .into_iter()
+        .filter(|member| BUILT_CLASSES.contains(&member.state.type_index()))
+        .collect()
 }
 
 /// One siege structure of the fort that is not a turret (module doc).
@@ -717,42 +806,111 @@ pub(crate) struct PendingBuild {
 
 /// Where a structure of a fort is in the fight's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Placed {
+pub(super) enum Placed {
     Turret(usize),
     Other(usize),
 }
 
-/// `structure` of `kind` as a build makes it in the place of `old` with `gde_ref`: the kind's
-/// template members with the old structure's place member, its place, facing and side.
-fn built_structure(
-    kind: &StructureKind,
-    template: &FortStructure,
-    old: &FortStructure,
-    gde_ref: [u8; nw_messages::RAW_ID_LEN],
-) -> FortStructure {
-    let place_member = old.members.iter().find(|bytes| {
+/// Where a new structure stands and whose it is.
+pub(super) struct Spot {
+    place: [f32; 3],
+    yaw: f32,
+    side: u8,
+    /// Its place state's bytes.
+    member: Option<Vec<u8>>,
+}
+
+impl Spot {
+    /// The spot of the structure `old`.
+    fn of(old: &FortStructure) -> Self {
+        Self {
+            place: old.place,
+            yaw: old.yaw,
+            side: old.side,
+            member: place_member(old),
+        }
+    }
+
+    /// The spot at `place` with the quaternion `rotation` for a structure of `template`; `None`
+    /// for a template with no place state.
+    pub(super) fn of_place(
+        template: &FortStructure,
+        place: [f32; 3],
+        rotation: [f32; 4],
+        side: u8,
+    ) -> Option<Self> {
+        let (member, _) = BundleMember::read_from(&place_member(template)?).ok()?;
+        let [x, y, z] = place;
+        let [_, _, turn_z, turn_w] = rotation;
+        let member = BundleMember {
+            component: member.component,
+            state: MemberState::Position(PositionInTheWorldReplicatedState {
+                position: WorldPosition::from_metres(x, y, z),
+                rotation: Some(Rotation::of_quaternion(rotation)),
+                scale: None,
+            }),
+        };
+        Some(Self {
+            place,
+            yaw: 2.0 * turn_z.atan2(turn_w),
+            side,
+            member: Some(member.encode().ok()?),
+        })
+    }
+}
+
+/// The bytes of the place state of `structure`.
+fn place_member(structure: &FortStructure) -> Option<Vec<u8>> {
+    let is_place = |bytes: &&Vec<u8>| {
         BundleMember::read_from(bytes)
             .is_ok_and(|(member, _)| member.state.type_index() == POSITION_IN_THE_WORLD_TYPE_INDEX)
-    });
+    };
+    structure.members.iter().find(is_place).cloned()
+}
+
+/// The structure of `kind` that a build makes at `spot` with `gde_ref`: the kind's template
+/// members with the spot's place, facing and side, a turret turned as the spot.
+pub(super) fn built_structure(
+    kind: &StructureKind,
+    template: &FortStructure,
+    spot: Spot,
+    gde_ref: [u8; nw_messages::RAW_ID_LEN],
+) -> FortStructure {
     let members = template
         .members
         .iter()
         .map(|bytes| {
-            let is_place = BundleMember::read_from(bytes).is_ok_and(|(member, _)| {
-                member.state.type_index() == POSITION_IN_THE_WORLD_TYPE_INDEX
-            });
-            match place_member {
-                Some(place) if is_place => place.clone(),
-                _ => bytes.clone(),
-            }
+            let changed = match BundleMember::read_from(bytes)
+                .ok()
+                .map(|(member, _)| member)
+            {
+                Some(BundleMember {
+                    state: MemberState::Position(_),
+                    ..
+                }) => spot.member.clone(),
+                Some(BundleMember {
+                    component,
+                    state: MemberState::Turret(state),
+                }) => BundleMember {
+                    component,
+                    state: MemberState::Turret(TurretState {
+                        orientation: Some(PackedTurn::of_yaw(spot.yaw)),
+                        ..state
+                    }),
+                }
+                .encode()
+                .ok(),
+                _ => None,
+            };
+            changed.unwrap_or_else(|| bytes.clone())
         })
         .collect();
     FortStructure {
         asset: kind.asset,
         gde_ref,
-        place: old.place,
-        yaw: old.yaw,
-        side: old.side,
+        place: spot.place,
+        yaw: spot.yaw,
+        side: spot.side,
         members,
         ..template.clone()
     }
@@ -1144,10 +1302,7 @@ impl SimWorld {
             return false;
         };
         let status = self.war_fight().and_then(|fight| {
-            let body = match fight.placed(&request.target)? {
-                Placed::Turret(index) => &fight.turrets[index].body,
-                Placed::Other(index) => &fight.structures[index].body,
-            };
+            let body = fight.body(fight.placed(&request.target)?);
             Some(if side == Some(body.structure.side) && !body.broken {
                 USE_ACCEPTED
             } else {
@@ -1160,6 +1315,60 @@ impl SimWorld {
         let answer = gather_answer(number, request, status, name);
         send_now(&mut self.combat_messages, &connection, &[answer]);
         true
+    }
+
+    /// The repair `request` of player `entity` (`number`) with resources on a structure of this
+    /// sim's war (module doc, **A repair with resources**): its 3743 answer; `false` when it names
+    /// no structure.
+    pub(super) fn repair_structure(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) -> bool {
+        let side = self.war_side(entity);
+        self.with_turrets(|world, fight| {
+            let Some(placed) = fight.placed(&request.target) else {
+                return false;
+            };
+            let missing = fight
+                .body(placed)
+                .missing_resource()
+                .filter(|_| side == Some(fight.body(placed).structure.side));
+            let given =
+                missing.and_then(|(item, missing)| world.give_resource(entity, &item, missing));
+            if let Some(quantity) = given {
+                match placed {
+                    Placed::Turret(index) => {
+                        let partial = fight.turrets[index].body.commit(quantity);
+                        world.sync_turret(&fight.turrets[index], partial);
+                    }
+                    Placed::Other(index) => {
+                        let partial = fight.structures[index].body.commit(quantity);
+                        world.sync_structure(&fight.structures[index], partial);
+                    }
+                }
+            }
+            let status = if given.is_some() {
+                USE_ACCEPTED
+            } else {
+                USE_REFUSED
+            };
+            world.send_to(entity, &[gather_answer(number, request, status, name)]);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Player `entity` gives up to `most` of `item` from its bag to a structure: how many; `None` for none.
+    pub(super) fn give_resource(&mut self, entity: Entity, item: &str, most: u32) -> Option<u32> {
+        let mut player = self.world.get_mut::<Player>(entity)?;
+        let gear = player.gear.as_mut()?;
+        let quantity = gear.bag_count(item).min(most);
+        let given =
+            quantity > 0 && gear.take_as(item, (quantity, SYNC_CRAFT_USED), ItemReason::Pvp);
+        given.then_some(quantity)
     }
 
     /// Player `entity` pays `cost` `SiegeSupply` from its bag; whether it held that many.
@@ -1189,12 +1398,9 @@ impl SimWorld {
         }
     }
 
-    fn replace_structure(&mut self, fight: &mut WarFight, build: &PendingBuild) {
-        let (Some(placed), Some(template)) = (fight.placed(&build.old), &build.kind.template)
-        else {
-            return;
-        };
-        let old = match placed {
+    /// The structure at `placed` leaves `fight` and the world, its user let go.
+    pub(super) fn take_down(&mut self, fight: &mut WarFight, placed: Placed) -> FortStructure {
+        let body = match placed {
             Placed::Turret(index) => {
                 let mut run = fight.turrets.remove(index);
                 if run.in_use() {
@@ -1204,13 +1410,27 @@ impl SimWorld {
             }
             Placed::Other(index) => fight.structures.remove(index).body,
         };
-        self.stations.remove_camp(old.number);
-        let old = old.structure;
+        self.stations.remove_camp(body.number);
+        body.structure
+    }
+
+    /// The `GdeRef` of the next structure a player makes in `fight`.
+    pub(super) fn next_built_ref(&self, fight: &mut WarFight) -> [u8; nw_messages::RAW_ID_LEN] {
         let (war_high, _) = fight.war().war.as_u64_pair();
         let namespace = BUILD_NAMESPACE ^ self.me.generation ^ war_high;
         let gde_ref = dynamic_ref(namespace, fight.built);
         fight.built = fight.built.saturating_add(1);
-        let structure = built_structure(&build.kind, template, &old, gde_ref);
+        gde_ref
+    }
+
+    fn replace_structure(&mut self, fight: &mut WarFight, build: &PendingBuild) {
+        let (Some(placed), Some(template)) = (fight.placed(&build.old), &build.kind.template)
+        else {
+            return;
+        };
+        let old = self.take_down(fight, placed);
+        let gde_ref = self.next_built_ref(fight);
+        let structure = built_structure(&build.kind, template, Spot::of(&old), gde_ref);
         let content = std::sync::Arc::clone(&self.content);
         match (
             structure.turret_component,
@@ -1224,7 +1444,7 @@ impl SimWorld {
 
 impl WarFight {
     /// Where the structure of `gde_ref` is in the fight's lists.
-    fn placed(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> Option<Placed> {
+    pub(super) fn placed(&self, gde_ref: &[u8; nw_messages::RAW_ID_LEN]) -> Option<Placed> {
         self.turrets
             .iter()
             .position(|run| &run.body.structure.gde_ref == gde_ref)
@@ -1235,6 +1455,14 @@ impl WarFight {
                     .position(|run| &run.body.structure.gde_ref == gde_ref)
                     .map(Placed::Other)
             })
+    }
+
+    /// The body of the structure at `placed`.
+    fn body(&self, placed: Placed) -> &StructureBody {
+        match placed {
+            Placed::Turret(index) => &self.turrets[index].body,
+            Placed::Other(index) => &self.structures[index].body,
+        }
     }
 
     /// Whether a build of the structure of `gde_ref` waits.
@@ -1249,6 +1477,7 @@ pub(crate) mod tests {
 
     use nw_content::war_forts::{SIDE_ATTACKER, SIDE_DEFENDER, SiegeBlueprints, WarForts};
     use nw_messages::FacetHeader;
+    use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
     use nw_messages::turrets::gde_ref_of;
 
     use super::*;
@@ -1558,7 +1787,7 @@ pub(crate) mod tests {
             "invulnerable before the start"
         );
         assert!(matches!(
-            world.structure_hit(attacker, DEFENDER, number, SWORD),
+            world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS),
             Some(Err(crate::combat::AttackRefusal::UnknownTarget))
         ));
         world.with_turrets(|world, fight| world.turrets_at_start(fight));
@@ -1570,16 +1799,34 @@ pub(crate) mod tests {
             "a defender structure in reach"
         );
         let before = repeater_body(&world).health;
-        let outcome = world.structure_hit(attacker, DEFENDER, number, SWORD);
+        let outcome = world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS);
         let Some(Ok(crate::combat::AttackOutcome::Hit { target, amount })) = outcome else {
             panic!("a hit: {outcome:?}");
         };
         assert_eq!(target, number);
         assert!(amount > 0);
         assert!((before - repeater_body(&world).health - amount as f32).abs() < 1.0);
+        // `RuinousPerk3` as its row stands in build 25810808.
+        const RUINOUS_SHARE: f64 = 0.4;
+        let ruinous = serde_json::json!({
+            "ability_id": "RuinousPerk3",
+            "base_damage": RUINOUS_SHARE,
+            "on_blocked_hit": true,
+            "on_hit": true,
+            "target_collision_filters": "Structure"
+        });
+        let ruinous = serde_json::from_value(ruinous).expect("row");
+        crate::world::attack::tests::holding(&mut world, &[ruinous]);
+        let Some(Ok(crate::combat::AttackOutcome::Hit { amount: more, .. })) =
+            world.structure_hit((attacker, DEFENDER), number, SWORD, NOW_MS)
+        else {
+            panic!("a hit");
+        };
+        let expected = (f64::from(amount) * (1.0 + RUINOUS_SHARE)).round() as u32;
+        assert!(more.abs_diff(expected) <= 1, "{more} for {expected}");
         assert!(
             world
-                .structure_hit(attacker, DEFENDER, u64::MAX, SWORD)
+                .structure_hit((attacker, DEFENDER), u64::MAX, SWORD, NOW_MS)
                 .is_none(),
             "no structure: the hit goes on to the mobs and players"
         );
@@ -1594,9 +1841,55 @@ pub(crate) mod tests {
             "its own side"
         );
         assert!(matches!(
-            world.structure_hit(defender, DEFENDER, number, SWORD),
+            world.structure_hit((defender, DEFENDER), number, SWORD, NOW_MS),
             Some(Err(crate::combat::AttackRefusal::UnknownTarget))
         ));
+    }
+
+    /// The client's own rule of the repair option: the resource of the retail repeater's
+    /// `BuildableController` state is short after a hit (`FUN_1447aab00`) and the player holds
+    /// some of it (`FUN_1447ad130`).
+    #[test]
+    fn a_repair_with_resources_gives_back_what_the_hits_took() {
+        const HIT: u32 = 45_000;
+        const FEW: u32 = 3;
+        const MANY: u32 = 500;
+        let (mut world, entity) = siege_world(SIDE_DEFENDER);
+        world.with_turrets(|world, fight| {
+            world.turrets_at_start(fight);
+            let runs = &mut fight.turrets;
+            let run = runs
+                .iter_mut()
+                .find(|run| run.body.structure.gde_ref == REPEATER_REF);
+            world.hurt_turret(run.expect("repeater"), HIT);
+        });
+        let repair = |world: &mut SimWorld| {
+            let request = InteractionRequest {
+                kind: REPAIR_BUILDABLE_KIND,
+                ..use_request(REPEATER_REF)
+            };
+            assert!(world.turret_interaction(entity, DEFENDER, request, &[], NOW_MS));
+            answer_status(world)
+        };
+        let hurt = repeater_body(&world);
+        let (item, missing) = hurt.missing_resource().expect("a cost");
+        assert_eq!(item, SIEGE_SUPPLY);
+        assert!(missing > FEW);
+        assert_eq!(repair(&mut world), Some(USE_REFUSED), "no resource");
+        give(&mut world, entity, SIEGE_SUPPLY, FEW);
+        assert_eq!(repair(&mut world), Some(USE_ACCEPTED));
+        assert_eq!(bag_count(&world, entity, SIEGE_SUPPLY), 0);
+        let mended = repeater_body(&world);
+        assert!(mended.health > hurt.health);
+        assert_eq!(mended.missing_resource(), Some((item, missing - FEW)));
+        give(&mut world, entity, SIEGE_SUPPLY, MANY);
+        assert_eq!(repair(&mut world), Some(USE_ACCEPTED));
+        assert_eq!(
+            bag_count(&world, entity, SIEGE_SUPPLY),
+            MANY - (missing - FEW)
+        );
+        assert_eq!(repeater_body(&world).missing_resource(), None);
+        assert_eq!(repair(&mut world), Some(USE_REFUSED), "whole");
     }
 
     /// Retail `fort-equipements-territory` 24.974 -> 25.006 s: the kind 62 interaction is

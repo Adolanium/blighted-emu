@@ -10,7 +10,7 @@ use std::path::Path;
 
 use nw_bus::{
     AccountBalances, AdminAction, AdminCommand, AdminReply, Admit, BusId, ConnectionRef,
-    PlayerInventory, PlayerProgression, PlayerQuests, Point, StaffHolds,
+    PlayerInventory, PlayerLayer, PlayerProgression, PlayerQuests, Point, StaffHolds,
 };
 use nw_sim_core::Position;
 use uuid::Uuid;
@@ -27,13 +27,14 @@ const OFFLINE_GATEWAY: &str = "offline";
 /// The offline client's connection inside its gateway.
 const OFFLINE_CONNECTION: u64 = 1;
 /// The entity number of the offline client's player.
-const OFFLINE_ENTITY: u64 = 1;
+pub(crate) const OFFLINE_ENTITY: u64 = 1;
 /// The name of the offline client's character (made up).
 const OFFLINE_NAME: &str = "OfflineBot";
 /// [`OfflineSim::unanswered`]: attacks on a target of another sim.
 const REMOTE_HIT: &str = "remote hit";
 /// [`OfflineSim::unanswered`]: a game master's kick.
 const KICK: &str = "kick";
+const ASK_SIMS: &str = "ask_sims";
 /// [`OfflineSim::unanswered`]: a title request (database).
 const TITLE: &str = "title request";
 /// [`OfflineSim::unanswered`]: a player data request (database).
@@ -57,6 +58,47 @@ pub enum OfflineError {
         /// The world's answer.
         reply: AdminReply,
     },
+}
+
+/// The gateway that offline clients come through.
+pub(crate) fn offline_gateway() -> Result<BusId, RunError> {
+    BusId::try_from(OFFLINE_GATEWAY.to_owned()).map_err(RunError::WalkId)
+}
+
+/// The admit of a new game master character with entity number `entity` at `at` for the offline
+/// client of `connection`.
+pub(crate) fn offline_admit(connection: ConnectionRef, entity: u64, at: Position) -> Admit {
+    Admit {
+        connection,
+        account: Uuid::new_v4(),
+        character: Uuid::new_v4(),
+        name: OFFLINE_NAME.to_owned(),
+        entity,
+        position: Point {
+            x: at.x,
+            y: at.y,
+            z: at.z,
+        },
+        facing: None,
+        login: true,
+        handoffs: 0,
+        bundles_sent: 0,
+        look: None,
+        backstory: None,
+        // An empty saved bag: the GM lines dress the player (`None` gives no bag without a
+        // starter kit, and `!wear` needs a bag).
+        items: Some(Vec::new()),
+        inventory: PlayerInventory::default(),
+        quests: PlayerQuests::default(),
+        progression: PlayerProgression::default(),
+        game_master: true,
+        account_in_probation: false,
+        steam_id: None,
+        entitlements: Vec::new(),
+        balances: AccountBalances::default(),
+        holds: StaffHolds::default(),
+        layer: PlayerLayer::default(),
+    }
 }
 
 /// One level's world for one offline client.
@@ -84,11 +126,10 @@ impl OfflineSim {
     /// `world` (an offline world, [`offline_world`]) for an offline client, whose clock starts
     /// at `unix_ms`.
     fn of(world: SimWorld, unix_ms: u64) -> Result<Self, RunError> {
-        let gateway = BusId::try_from(OFFLINE_GATEWAY.to_owned()).map_err(RunError::WalkId)?;
         Ok(Self {
             world,
             connection: ConnectionRef {
-                gateway,
+                gateway: offline_gateway()?,
                 connection: OFFLINE_CONNECTION,
             },
             now_ms: START_MS,
@@ -97,8 +138,8 @@ impl OfflineSim {
         })
     }
 
-    /// Admits a new game master character at `at`, at `level` when given; returns its login
-    /// messages.
+    /// Admits a new game master character at `at`, its body at the yaw `facing` and at `level`
+    /// when given; returns its login messages.
     ///
     /// # Errors
     ///
@@ -106,37 +147,12 @@ impl OfflineSim {
     pub fn admit(
         &mut self,
         at: Position,
+        facing: Option<f32>,
         level: Option<u32>,
     ) -> Result<Vec<Outgoing>, OfflineError> {
         let admit = Admit {
-            connection: self.connection.clone(),
-            account: Uuid::new_v4(),
-            character: Uuid::new_v4(),
-            name: OFFLINE_NAME.to_owned(),
-            entity: OFFLINE_ENTITY,
-            position: Point {
-                x: at.x,
-                y: at.y,
-                z: at.z,
-            },
-            facing: None,
-            login: true,
-            handoffs: 0,
-            bundles_sent: 0,
-            look: None,
-            backstory: None,
-            // An empty saved bag: the GM lines dress the player (`None` gives no bag without a
-            // starter kit, and `!wear` needs a bag).
-            items: Some(Vec::new()),
-            inventory: PlayerInventory::default(),
-            quests: PlayerQuests::default(),
-            progression: PlayerProgression::default(),
-            game_master: true,
-            account_in_probation: false,
-            steam_id: None,
-            entitlements: Vec::new(),
-            balances: AccountBalances::default(),
-            holds: StaffHolds::default(),
+            facing,
+            ..offline_admit(self.connection.clone(), OFFLINE_ENTITY, at)
         };
         let login = self
             .world
@@ -180,6 +196,7 @@ impl OfflineSim {
                     continue;
                 }
                 LoopCall::Kick(_) => KICK,
+                LoopCall::AskSims { .. } => ASK_SIMS,
                 LoopCall::Title(_) => TITLE,
                 LoopCall::PlayerData(_) => PLAYER_DATA,
                 LoopCall::Guilds(_) => GUILDS,
@@ -258,8 +275,9 @@ mod tests {
 
     use super::*;
     use crate::quest_walk::tests::retail_config_and_world;
-    use crate::wire_counts::{WIRE_COUNTS, Way};
+    use crate::wire_counts::Way;
     use crate::world::OWN_CARD_DELAY_MS;
+    use crate::world_scope;
 
     /// A place of the level where a retail player stood (the retail run's bow window start).
     const RETAIL_PLACE: Position = Position {
@@ -276,7 +294,7 @@ mod tests {
     fn an_offline_player_joins_and_each_tick_steps_the_clock_one_sim_tick() {
         let (_, _, world) = retail_config_and_world("offline-join");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        let login = sim.admit(RETAIL_PLACE, Some(LEVEL)).expect("admit");
+        let login = sim.admit(RETAIL_PLACE, None, Some(LEVEL)).expect("admit");
         assert!(
             login
                 .iter()
@@ -301,7 +319,7 @@ mod tests {
     fn a_database_call_gets_no_answer_offline_and_is_counted() {
         let (_, _, world) = retail_config_and_world("offline-unanswered");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        sim.admit(RETAIL_PLACE, None).expect("admit");
+        sim.admit(RETAIL_PLACE, None, None).expect("admit");
         let request = GuildsRequest {
             header: FacetHeader {
                 target: 1,
@@ -326,7 +344,7 @@ mod tests {
         const NOT_READ_TYPE: u64 = 8_100;
         let (_, _, world) = retail_config_and_world("offline-wire-counts");
         let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
-        sim.admit(RETAIL_PLACE, None).expect("admit");
+        sim.admit(RETAIL_PLACE, None, None).expect("admit");
         let envelope = |index, body: Vec<u8>| {
             Envelope::message(TypeId::FileSlot(index), body)
                 .encode()
@@ -340,18 +358,16 @@ mod tests {
             request: [1; RAW_ID_LEN],
             guilds: vec![[2; RAW_ID_LEN]],
         };
-        let counts = |way| WIRE_COUNTS.get(way, REQUEST_GET_GUILDS_TYPE_INDEX);
+        let count_of = |way, index| world_scope::counts(|counts| counts.wire.get(way, index));
+        let counts = |way| count_of(way, REQUEST_GET_GUILDS_TYPE_INDEX);
         let unread_before = counts(Way::Unread);
-        let ignored_before = WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE);
+        let ignored_before = count_of(Way::Ignored, NOT_READ_TYPE);
         sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, request.encode()));
         sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, vec![1]));
         sim.client_message(&envelope(NOT_READ_TYPE, vec![1]));
         assert!(counts(Way::Handled) > 0);
         assert_eq!(counts(Way::Unread), unread_before + 1);
-        assert_eq!(
-            WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE),
-            ignored_before + 1
-        );
-        assert_eq!(WIRE_COUNTS.get(Way::Handled, NOT_READ_TYPE), 0);
+        assert_eq!(count_of(Way::Ignored, NOT_READ_TYPE), ignored_before + 1);
+        assert_eq!(count_of(Way::Handled, NOT_READ_TYPE), 0);
     }
 }

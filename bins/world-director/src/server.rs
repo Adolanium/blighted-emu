@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The loop of `world-director` (M5 spec sections 3.1, 3.6, 3.7, 6 and 9).
 //!
-//! One task owns the sim list and the assignment. Each join runs in its own task with a copy of
-//! the assignment, so a slow database or sim never stops the heartbeats. A new director waits one
-//! silence window to hear every sim before it publishes a table or routes a join.
+//! One task owns the sim list and the owners of the blocks of each layer. Each join runs in its
+//! own task with a copy of the assignment, so a slow database or sim never stops the heartbeats.
+//! A new director waits one silence window to hear every sim before it publishes a table or
+//! routes a join.
 //!
 //! The director owns the world's maintenance countdown, on its own clock: a GM starts and cancels
 //! it ([`subject::director_admin`]). From its start until a cancel or the director's stop every
@@ -16,26 +17,32 @@
 //! the database only after those saves or the takeover timeout ([`release_old_session`]). One
 //! join of a character runs at a time; a gateway can cancel a login while it waits.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nw_bus::{
-    AdminAction, AdminCommand, AdminReply, Bus, BusError, BusId, CellTable, ConnectionRef,
-    Incoming, InstanceRequest, Join, JoinCancel, JoinReply, Publisher, QueueCall, SimHeartbeat,
-    SimSlot, heartbeat_silence, subject,
+    AdminAction, AdminCommand, AdminReply, Bus, BusError, BusId, CellTable, Companions,
+    ConnectionRef, Incoming, InstanceRequest, Join, JoinCancel, JoinReply, LayerAsk, LayerId,
+    Publisher, QueueCall, SimHeartbeat, SimSlot, heartbeat_silence, subject,
 };
 use nw_db::PgPool;
 use nw_login::queue::QueueStore;
-use nw_sim_core::{CellGrid, Position, TUTORIAL_FOLDER};
+use nw_sim_core::map_cut::MapCut;
+use nw_sim_core::{Position, TUTORIAL_FOLDER};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::blocks::{Assignment, BlockOwners};
+use crate::hot_blocks::{BlockMoveSettings, next_move};
 use crate::instance_loop::{INSTANCE_QUEUE, InstanceLoop};
 use crate::instances::{InstanceSettings, InstanceTable};
-use crate::join::{JoinContext, JoinRefusal, admit_join, place_join, release_old_session};
-use crate::sims::{Assignment, SimRegistry};
+use crate::join::{
+    Body, JoinContext, JoinRefusal, Placed, Released, admit_join, answer_layer, companions_of,
+    place_join, release_old_session,
+};
+use crate::sims::SimRegistry;
 
 /// Tables that may wait for NATS.
 const TABLE_QUEUE: usize = 16;
@@ -59,7 +66,15 @@ const MAINTENANCE: &str = "maintenance";
 /// is not there.
 const NO_FREE_SLOTS: u32 = 0;
 /// The answer to a GM command that is not the director's.
-const NOT_A_DIRECTOR_ACTION: &str = "the director takes only the maintenance start and cancel";
+const NOT_A_DIRECTOR_ACTION: &str =
+    "the director takes only the maintenance start and cancel and the move of a block";
+/// The answer to a block move to a sim that is not a live open-map sim of the layer.
+const NO_SUCH_SIM: &str = "the layer has no live open-world sim with this id";
+/// The answer to a block move that changes nothing.
+const NO_SUCH_MOVE: &str = "the layer has no such block, or the sim runs it already";
+/// The refusal of a move of a block that its sim holds.
+const HELD_BLOCK: &str =
+    "players fight in an event or take a fort there, or a free-for-all drop lies there";
 /// The answer to a countdown that the director's clock cannot hold.
 const COUNTDOWN_TOO_LONG: &str = "the countdown is too long";
 /// Join refusal while another join of the same character runs, and its metric label.
@@ -74,8 +89,12 @@ pub struct DirectorSettings {
     pub level: String,
     /// Where characters that were never in the world appear, in turn.
     pub starts: Vec<Position>,
-    /// The cells of the level.
-    pub grid: CellGrid,
+    /// The blocks of the level, the same on every layer.
+    pub cut: Arc<MapCut>,
+    /// How long a player waits between two moves to another layer by hand.
+    pub switch_wait: Duration,
+    /// When a block goes from a hot sim to a cool one; `None` moves none by itself.
+    pub block_moves: Option<BlockMoveSettings>,
     /// Longest wait for a sim to take a player.
     pub admit_timeout: Duration,
     /// Longest wait of a login for the sims to end and save the character's old session.
@@ -84,7 +103,7 @@ pub struct DirectorSettings {
     pub chat_probation_hours: u32,
     /// Time between table publications and free-slot reports.
     pub heartbeat_interval: Duration,
-    /// Missed sim heartbeats before its cells move.
+    /// Missed sim heartbeats before its blocks move.
     pub heartbeat_misses: u32,
     /// The instances; `None` for a world without them.
     pub instances: Option<InstanceSettings>,
@@ -103,7 +122,11 @@ struct Loop<Q> {
     context: Arc<JoinContext>,
     store: Q,
     sims: SimRegistry,
+    /// The sim of each block of each layer.
+    owners: BlockOwners,
     assignment: Option<Arc<Assignment>>,
+    /// When a block of each layer moved last.
+    moved: BTreeMap<LayerId, Instant>,
     version: u64,
     tables: Publisher<CellTable>,
     /// Join tasks report each sim that took a player here.
@@ -174,6 +197,9 @@ pub async fn serve<Q: QueueStore>(
     let mut admin_commands = bus
         .subscribe::<AdminCommand>(subject::director_admin(world_id))
         .await?;
+    let mut layer_asks = bus
+        .subscribe::<LayerAsk>(subject::director_layer(world_id))
+        .await?;
     let mut join_cancels = bus
         .subscribe::<JoinCancel>(subject::director_join_cancel(world_id))
         .await?;
@@ -189,6 +215,7 @@ pub async fn serve<Q: QueueStore>(
             starts: settings.starts.clone(),
             admit_timeout: settings.admit_timeout,
             takeover_timeout: settings.takeover_timeout,
+            switch_wait_ms: millis(settings.switch_wait),
             chat_probation_hours: settings.chat_probation_hours,
             db,
             ranks,
@@ -203,6 +230,8 @@ pub async fn serve<Q: QueueStore>(
         )
         .with_wars(war_db),
         tables: Publisher::start(bus, TABLE_QUEUE),
+        owners: BlockOwners::new(Arc::clone(&settings.cut)),
+        moved: BTreeMap::new(),
         settings,
         store,
         assignment: None,
@@ -242,6 +271,10 @@ pub async fn serve<Q: QueueStore>(
                 Ok(call) => state.instances.queue_call(call.message, &state.sims),
                 Err(error) => tracing::warn!(%error, "bad queue call"),
             },
+            Some(ask) = layer_asks.next() => match ask {
+                Ok(ask) => state.layer_asked(ask),
+                Err(error) => tracing::warn!(%error, "bad layer question"),
+            },
             Some(command) = admin_commands.next() => match command {
                 Ok(command) => state.admin(command).await,
                 Err(error) => tracing::warn!(%error, "bad admin command"),
@@ -251,10 +284,15 @@ pub async fn serve<Q: QueueStore>(
     }
 }
 
+/// Whole milliseconds of `time`.
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// What one join task needs, taken from the loop when the join came.
 struct JoinTask {
     context: Arc<JoinContext>,
-    /// The cell owners; `None` before the first table.
+    /// The owners of the blocks; `None` before the first table.
     assignment: Option<Arc<Assignment>>,
     instances: InstanceTable,
     /// The tutorial sim with the fewest players, if one is live.
@@ -266,55 +304,97 @@ struct JoinTask {
 }
 
 impl JoinTask {
+    /// [`place_join`] on the sims of `assignment`.
+    async fn place(
+        &self,
+        assignment: &Assignment,
+        join: &Join,
+        body: Option<&Body>,
+        companions: &Companions,
+    ) -> Result<Placed, JoinRefusal> {
+        place_join(
+            &self.context,
+            assignment,
+            &self.instances,
+            self.tutorial.as_ref(),
+            join,
+            body,
+            companions,
+        )
+        .await
+    }
+
     /// The answer to `join`: a login first has every live sim end and save the character's old
     /// session ([`release_old_session`]); `cancelled` (the gateway's cancel) ends that wait and
-    /// the reads, before any sim took the player.
+    /// the reads, before any sim took the player. When the sim filled up since its last
+    /// heartbeat, the player goes to the next closest layer.
     async fn answer(&self, join: &Join, mut cancelled: oneshot::Receiver<()>) -> JoinReply {
         let character = join.character;
-        let Some(assignment) = &self.assignment else {
+        let Some(mut assignment) = self.assignment.clone() else {
             return JoinReply::Refused {
                 reason: STARTING.to_owned(),
             };
         };
         let placed = async {
-            let mut lingering = None;
-            if join.resume.is_none() {
-                let released = release_old_session(&self.context, &self.sims, join).await;
-                if !released.saved.is_empty() {
-                    tracing::info!(%character, sims = ?released.saved, "the old session was saved before the login");
-                }
-                lingering = released.lingering;
+            // The question about the companions runs beside the release, so it costs no time.
+            let (released, companions) = if join.resume.is_none() {
+                tokio::join!(
+                    release_old_session(&self.context, &self.sims, join),
+                    companions_of(&self.context, &assignment, character),
+                )
+            } else {
+                Default::default()
+            };
+            let Released {
+                saved, lingering, ..
+            } = released;
+            if !saved.is_empty() {
+                tracing::info!(%character, sims = ?saved, "the old session was saved before the login");
             }
-            place_join(
-                &self.context,
-                assignment,
-                &self.instances,
-                self.tutorial.as_ref(),
-                join,
-                lingering,
-            )
-            .await
+            let placed = self
+                .place(&assignment, join, lingering.as_ref(), &companions)
+                .await;
+            (placed, lingering, companions)
         };
-        let placed = tokio::select! {
+        let (mut placed, lingering, companions) = tokio::select! {
             biased;
-            Ok(()) = &mut cancelled => Err(JoinRefusal::Cancelled),
+            Ok(()) = &mut cancelled => (Err(JoinRefusal::Cancelled), None, Companions::default()),
             placed = placed => placed,
         };
-        let routed = match placed {
-            Ok((sim, admit)) => admit_join(&self.context, sim, &admit).await,
-            Err(refusal) => Err(refusal),
+        let routed = loop {
+            let found = match placed {
+                Ok(found) => found,
+                Err(refusal) => break Err(refusal),
+            };
+            match admit_join(&self.context, &found).await {
+                Err(JoinRefusal::Full)
+                    if Arc::make_mut(&mut assignment).leave_out(&found.sim.id) =>
+                {
+                    tracing::info!(%character, sim = %found.sim.id, "the sim filled up; the next closest layer");
+                    placed = self
+                        .place(&assignment, join, lingering.as_ref(), &companions)
+                        .await
+                        .map_err(|refusal| match refusal {
+                            JoinRefusal::NoOwner => JoinRefusal::Full,
+                            other => other,
+                        });
+                }
+                admitted => break admitted.map(|()| found),
+            }
         };
         match routed {
-            Ok((sim, entity, game_master)) => {
+            Ok(Placed { sim, admit, .. }) => {
+                let layer = admit.layer.home;
                 metrics::counter!(METRIC_JOINS, RESULT_LABEL => JOINED).increment(1);
-                tracing::info!(%character, sim = %sim.id, "joined");
+                tracing::info!(%character, sim = %sim.id, %layer, "joined");
                 // The loop may have stopped; then the count no longer matters.
                 let _ = self.admits.send(sim.id.clone()).await;
                 JoinReply::Joined {
                     sim: sim.id,
                     generation: sim.generation,
-                    entity,
-                    game_master,
+                    entity: admit.entity,
+                    game_master: admit.game_master,
+                    layer,
                 }
             }
             Err(refusal) => {
@@ -427,6 +507,17 @@ impl<Q: QueueStore> Loop<Q> {
         }
     }
 
+    /// Answers the login service: the layer that a character would get now.
+    fn layer_asked(&self, ask: Incoming<LayerAsk>) {
+        let (context, assignment) = (Arc::clone(&self.context), self.assignment.clone());
+        tokio::spawn(async move {
+            let answer = answer_layer(&context, assignment.as_deref(), &ask.message).await;
+            if let Err(error) = context.bus.reply(&ask, &answer).await {
+                tracing::warn!(%error, "layer answer failed");
+            }
+        });
+    }
+
     fn beat(&mut self, beat: &SimHeartbeat) {
         if self.sims.beat(beat, Instant::now()) {
             tracing::info!(sim = %beat.id, generation = beat.started_at_ms, "sim joined the world");
@@ -439,7 +530,7 @@ impl<Q: QueueStore> Loop<Q> {
     fn timer(&mut self) {
         let silent = self.sims.drop_silent(Instant::now());
         for sim in &silent {
-            tracing::warn!(%sim, "sim silent; its cells move");
+            tracing::warn!(%sim, "sim silent; its blocks move");
         }
         if !silent.is_empty() {
             self.reassign();
@@ -453,6 +544,12 @@ impl<Q: QueueStore> Loop<Q> {
             tracing::warn!("no sim heartbeat in the silence window; the table stays");
             return;
         }
+        if self.assignment.is_none() {
+            return;
+        }
+        self.move_hot_blocks();
+        // The players and the closed blocks of each layer change with every heartbeat.
+        self.refresh();
         let Some(assignment) = &self.assignment else {
             return;
         };
@@ -463,13 +560,16 @@ impl<Q: QueueStore> Loop<Q> {
         let free = if self.maintenance.is_some() {
             NO_FREE_SLOTS
         } else {
-            self.sims.free_slots()
+            self.sims.free_slots(&assignment.full_layers())
         };
-        let (world_id, ttl) = (self.settings.world_id, self.silence());
+        let layers = assignment.reports();
+        let (world_id, ttl_ms) = (self.settings.world_id, millis(self.silence()));
         tokio::spawn(async move {
-            let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
             if let Err(error) = store.set_free_slots(world_id, free, ttl_ms).await {
                 tracing::warn!(%error, "free slots not reported");
+            }
+            if let Err(error) = store.set_layers(world_id, &layers, ttl_ms).await {
+                tracing::warn!(%error, "live layers not reported");
             }
         });
     }
@@ -481,27 +581,109 @@ impl<Q: QueueStore> Loop<Q> {
         }
     }
 
+    /// Shares the blocks over the live sims and publishes the new table.
     fn reassign_now(&mut self) {
-        self.version += 1;
-        let assignment = Assignment::new(
-            self.version,
-            self.settings.grid,
-            self.sims.slots(&self.context.level),
-            self.sims.other_slots(&self.context.level),
-        );
-        for (sim, from_x, to_x) in assignment.x_ranges() {
-            tracing::info!(sim = %sim.id, from_x, to_x, version = self.version, "cells assigned");
-        }
-        metrics::counter!(METRIC_TABLE_CHANGES).increment(1);
-        self.publish(assignment.table());
-        self.assignment = Some(Arc::new(assignment));
+        self.owners
+            .share(&self.sims.block_sims(&self.context.level));
+        self.new_table();
     }
 
-    fn publish(&self, table: CellTable) {
+    /// Publishes the owners of the blocks as a new version of the table.
+    fn new_table(&mut self) {
+        self.version += 1;
+        self.refresh();
+        metrics::counter!(METRIC_TABLE_CHANGES).increment(1);
+        let Some(assignment) = &self.assignment else {
+            return;
+        };
+        for (layer, sim, blocks) in assignment.runs() {
+            tracing::info!(%layer, %sim, ?blocks, version = self.version, "blocks assigned");
+        }
+        self.publish(assignment.table());
+    }
+
+    /// Makes the assignment again from the owners of the blocks and what the sims reported last.
+    fn refresh(&mut self) {
+        self.assignment = Some(Arc::new(Assignment::new(
+            self.version,
+            &self.owners,
+            &self.sims.block_sims(&self.context.level),
+            self.sims.other_slots(&self.context.level),
+            self.context.switch_wait_ms,
+        )));
+    }
+
+    /// Moves one block of each layer from a hot sim to a cool one, when that helps and the last
+    /// move of the layer is long enough ago ([`crate::hot_blocks`]).
+    fn move_hot_blocks(&mut self) {
+        let Some(settings) = self.settings.block_moves else {
+            return;
+        };
+        let now = Instant::now();
+        let loads = self.sims.loads(&self.context.level, now);
+        let layers: Vec<LayerId> = self
+            .assignment
+            .iter()
+            .flat_map(|assignment| assignment.layers())
+            .collect();
+        for layer in layers {
+            let waits = self
+                .moved
+                .get(&layer)
+                .is_some_and(|moved| now.saturating_duration_since(*moved) < settings.pause);
+            if waits {
+                continue;
+            }
+            if let Some(step) = next_move(&loads, layer, &settings)
+                && self.owners.give(layer, step.block, &step.to)
+            {
+                tracing::info!(%layer, block = step.block, from = %step.from, to = %step.to, "a hot sim gives a block away");
+                self.moved.insert(layer, now);
+                self.new_table();
+            }
+        }
+    }
+
+    /// Moves block `block` of layer `layer` to the sim `to`, as staff asked.
+    fn move_block(&mut self, layer: LayerId, block: u16, to: &BusId) -> AdminReply {
+        let failed = |reason: &str| AdminReply::Failed {
+            reason: reason.to_owned(),
+        };
+        if self.assignment.is_none() {
+            return failed(STARTING);
+        }
+        let lives = self
+            .sims
+            .block_sims(&self.context.level)
+            .iter()
+            .any(|sim| sim.layer == layer && sim.slot.id == *to);
+        if !lives {
+            return failed(NO_SUCH_SIM);
+        }
+        let held = self
+            .sims
+            .loads(&self.context.level, Instant::now())
+            .iter()
+            .filter(|sim| sim.layer == layer)
+            .flat_map(|sim| &sim.blocks)
+            .any(|load| load.block == block && load.held);
+        if held {
+            return failed(HELD_BLOCK);
+        }
+        if !self.owners.give(layer, block, to) {
+            return failed(NO_SUCH_MOVE);
+        }
+        tracing::info!(%layer, block, %to, "staff moved a block");
+        self.moved.insert(layer, Instant::now());
+        self.new_table();
+        AdminReply::Done
+    }
+
+    fn publish(&self, table: &CellTable) {
         let subject = subject::director_table(self.settings.world_id);
         let table = CellTable {
             maintenance_left_ms: self.maintenance_left_ms(Instant::now()),
-            ..table
+            ..table.clone()
         };
         if !self.tables.send(subject, table) {
             tracing::warn!("table dropped; NATS is behind");
@@ -519,14 +701,15 @@ impl<Q: QueueStore> Loop<Q> {
     /// Milliseconds from `now` to the maintenance close (0 once it is due); `None` when no
     /// maintenance runs.
     fn maintenance_left_ms(&self, now: Instant) -> Option<u64> {
-        self.maintenance.map(|close_at| {
-            u64::try_from(close_at.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
-        })
+        self.maintenance
+            .map(|close_at| millis(close_at.saturating_duration_since(now)))
     }
 
-    /// A GM command for the whole world: the start and the cancel of the maintenance countdown.
+    /// A GM command for the whole world: the start and the cancel of the maintenance countdown,
+    /// and the move of a block.
     async fn admin(&mut self, command: Incoming<AdminCommand>) {
-        let reply = match command.message.action {
+        let reply = match command.message.action.clone() {
+            AdminAction::MoveBlock { layer, block, to } => self.move_block(layer, block, &to),
             AdminAction::StartMaintenance { countdown_s } => {
                 match Instant::now().checked_add(Duration::from_secs(countdown_s)) {
                     Some(close_at) => {
@@ -569,19 +752,21 @@ mod tests {
 
     use nw_bus::test_support::test_bus;
     use nw_bus::{
-        Admit, AdmitReply, BusId, CellTable, ConnectionRef, Join, JoinCancel, JoinReply, Release,
-        ReleaseReply, ResumeOf, SimHeartbeat, Subscription, subject,
+        Admit, AdmitReply, BusId, CellTable, ConnectionRef, Join, JoinCancel, JoinReply,
+        LayerAnswer, LayerWish, Release, ReleaseReply, ResumeOf, SimHeartbeat, Subscription,
+        subject,
     };
     use nw_common::time::unix_ms;
+    use nw_content::map_cut::MapBlock;
     use nw_db::test_db::with_test_schema;
     use nw_db::{
-        NewCharacter, PgPool, SavedPosition, WORLD_MIGRATOR, insert_character,
-        save_character_position,
+        NewCharacter, PgPool, SavedLayer, SavedPosition, WORLD_MIGRATOR, character_layer,
+        insert_character, save_character_position,
     };
     use nw_login::queue::{QueueAction, QueueSettings, QueueStatus, QueueStore, QueueTime};
     use nw_login::test_support::test_valkey_url;
     use nw_login::valkey::Valkey;
-    use nw_sim_core::{CellGrid, Position};
+    use nw_sim_core::CellGrid;
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
     use uuid::Uuid;
@@ -590,7 +775,11 @@ mod tests {
 
     const LEVEL: &str = "newworld_vitaeeterna";
     const LEVEL_M: f32 = 14_336.0;
-    const CELL_M: f32 = 2048.0;
+    /// The test map has a west half (block 0, the heavier one) and an east half (block 1).
+    const CELL_M: f32 = LEVEL_M / 2.0;
+    const WEST_WEIGHT: u64 = 2;
+    const EAST_WEIGHT: u64 = 1;
+    const SWITCH_WAIT: Duration = Duration::from_secs(600);
     const HEARTBEAT: Duration = Duration::from_millis(100);
     const MISSES: u32 = 2;
     const ADMIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -606,7 +795,7 @@ mod tests {
     const RESUMED_HANDOFFS: u64 = 1 << 32;
     const RESUMED_BUNDLES: u64 = 900;
     const CONNECTION: u64 = 7;
-    /// West of the border between two sims (column 3 starts at 6144 m).
+    /// In the west half of the map.
     const WEST: Position = Position {
         x: 1000.0,
         y: 7000.0,
@@ -618,12 +807,26 @@ mod tests {
     const NO_YAW: f32 = 0.0;
     /// The save time of a place saved long ago.
     const OLD_SAVE_MS: u64 = 1;
-    /// The next `mob_id_block` of a fake sim: each has its own, as the director gives cells only
-    /// to the first of two open-map sims with one block.
+    /// The next `mob_id_block` of a fake sim: each has its own, as the director gives a part of
+    /// the map only to the first of two open-map sims of a layer with one of them.
     static NEXT_MOB_ID_BLOCK: AtomicU16 = AtomicU16::new(1);
 
     fn id(prefix: &str) -> BusId {
         BusId::try_from(format!("{prefix}-{}", Uuid::new_v4().simple())).expect("id")
+    }
+
+    fn cut() -> MapCut {
+        let grid = CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid");
+        let block = |weight| MapBlock {
+            weight,
+            ..MapBlock::default()
+        };
+        let blocks = vec![block(WEST_WEIGHT), block(EAST_WEIGHT)];
+        MapCut::new(grid, vec![0, 1, 0, 1], blocks).expect("cut")
+    }
+
+    fn layer(number: u16) -> LayerId {
+        LayerId::try_from(number).expect("a layer")
     }
 
     fn settings(world_id: Uuid) -> DirectorSettings {
@@ -631,7 +834,9 @@ mod tests {
             world_id,
             level: LEVEL.to_owned(),
             starts: vec![WEST],
-            grid: CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid"),
+            cut: Arc::new(cut()),
+            switch_wait: SWITCH_WAIT,
+            block_moves: None,
             admit_timeout: ADMIT_TIMEOUT,
             takeover_timeout: TAKEOVER_TIMEOUT,
             chat_probation_hours: 0,
@@ -674,12 +879,36 @@ mod tests {
             Self::releasing(bus, world_id, name, started_at_ms, Releasing::NotHere).await
         }
 
+        /// A sim of layer `number` that takes players when `open`.
+        async fn on_layer(bus: &Bus, world_id: Uuid, name: &str, number: u16, open: bool) -> Self {
+            let place = (layer(number), open, AdmitReply::Admitted);
+            Self::with(bus, world_id, name, 1, Releasing::NotHere, place).await
+        }
+
+        /// A sim of layer `number` that filled up since its last heartbeat.
+        async fn just_full(bus: &Bus, world_id: Uuid, name: &str, number: u16) -> Self {
+            let place = (layer(number), true, AdmitReply::Full);
+            Self::with(bus, world_id, name, 1, Releasing::NotHere, place).await
+        }
+
         async fn releasing(
             bus: &Bus,
             world_id: Uuid,
             name: &str,
             started_at_ms: u64,
             releasing: Releasing,
+        ) -> Self {
+            let place = (LayerId::FIRST, true, AdmitReply::Admitted);
+            Self::with(bus, world_id, name, started_at_ms, releasing, place).await
+        }
+
+        async fn with(
+            bus: &Bus,
+            world_id: Uuid,
+            name: &str,
+            started_at_ms: u64,
+            releasing: Releasing,
+            (layer, takes_players, admit_reply): (LayerId, bool, AdmitReply),
         ) -> Self {
             let id = id(name);
             let admits = Arc::new(Mutex::new(Vec::new()));
@@ -720,10 +949,7 @@ mod tests {
             tokio::spawn(async move {
                 while let Some(Ok(admit)) = requests.next().await {
                     seen.lock().expect("lock").push(admit.message.clone());
-                    answerer
-                        .reply(&admit, &AdmitReply::Admitted)
-                        .await
-                        .expect("reply");
+                    answerer.reply(&admit, &admit_reply).await.expect("reply");
                 }
             });
             let beater = bus.clone();
@@ -736,6 +962,10 @@ mod tests {
                 instance: None,
                 mob_id_block: NEXT_MOB_ID_BLOCK.fetch_add(1, Ordering::Relaxed),
                 snapshot_interval_ms: 0,
+                layer: Some(layer),
+                blocks: Vec::new(),
+                takes_players,
+                late_permille: 0,
             };
             let beats = tokio::spawn(async move {
                 loop {
@@ -894,6 +1124,7 @@ mod tests {
             account,
             character,
             resume,
+            wish: LayerWish::default(),
         }
     }
 
@@ -1185,7 +1416,8 @@ mod tests {
             let first = FakeSim::start(&director.bus, director.world_id, "sim-a", 1).await;
             let second = FakeSim::start(&director.bus, director.world_id, "sim-b", 1).await;
             let table = director.table_with(&[&first.id, &second.id]).await;
-            assert_eq!(table.owners.len(), 49);
+            assert_eq!(table.layers.len(), 1);
+            assert_eq!(table.layers[0].owners, [Some(0), Some(1)]);
 
             let queue = QueueSettings {
                 world_id: director.world_id,
@@ -1289,6 +1521,186 @@ mod tests {
                 JoinReply::Joined { .. }
             ));
             director.free_slots_until(|free| free > 0).await;
+            director.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_gets_the_layer_it_asked_for_and_the_next_closest_when_that_is_full() {
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (bus, world_id) = (director.bus.clone(), director.world_id);
+            let first = FakeSim::on_layer(&bus, world_id, "sim-a", 1, true).await;
+            let second = FakeSim::on_layer(&bus, world_id, "sim-b", 2, true).await;
+            let full = FakeSim::on_layer(&bus, world_id, "sim-c", 3, false).await;
+            let table = director
+                .table_with(&[&first.id, &second.id, &full.id])
+                .await;
+            assert_eq!(table.switch_wait_ms, millis(SWITCH_WAIT));
+            let ping = |number, ping_ms| nw_bus::LayerPing {
+                layer: layer(number),
+                ping_ms,
+            };
+            let near_third = vec![ping(1, 80), ping(2, 40), ping(3, 10)];
+            let asks = |wanted: Option<u16>| LayerWish {
+                layer: wanted.map(layer),
+                pings: near_third.clone(),
+            };
+            let joined = async |login: &Join| match director.join(login).await {
+                JoinReply::Joined { layer, .. } => layer.number(),
+                refused => panic!("expected joined, got {refused:?}"),
+            };
+            let (account, character) = character(db, "Layera").await;
+            // The closest layer is full: the login service hears and the login gets the next one.
+            let ask = LayerAsk {
+                character,
+                wish: asks(None),
+            };
+            let answer: LayerAnswer = bus
+                .request(subject::director_layer(world_id), &ask, WAIT)
+                .await
+                .expect("layer answer");
+            assert_eq!(answer, LayerAnswer::Layer(layer(2)));
+            let login = |wish| Join {
+                wish,
+                ..join(account, character, None)
+            };
+            assert_eq!(joined(&login(asks(None))).await, 2);
+            let saved = async || character_layer(db, character).await.expect("layer");
+            let kept = SavedLayer {
+                layer: 2,
+                moved_ms: 0,
+            };
+            assert_eq!(saved().await, Some(kept));
+            // It asks for layer 1 by hand and goes there; the time of the move is written down.
+            assert_eq!(joined(&login(asks(Some(1)))).await, 1);
+            let moved = saved().await.expect("a layer");
+            assert_eq!(moved.layer, 1);
+            assert!(moved.moved_ms > 0);
+            // Back at once: the wait is not over, so only its ping counts.
+            let admit = first.admits().pop().expect("an admit");
+            assert_eq!(admit.layer.home, layer(1));
+            assert_eq!(admit.layer.nearest, [3, 2, 1].map(layer));
+            assert_eq!(joined(&login(asks(Some(1)))).await, 1, "it may stay");
+            assert_eq!(joined(&login(asks(Some(3)))).await, 2, "full, so the next");
+            assert!(full.admits().is_empty());
+            director.stop().await;
+        })
+        .await;
+    }
+
+    /// The closest layer filled up after its last heartbeat: the login goes to the next closest
+    /// one, and is refused when that was the only one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_that_just_filled_up_sends_the_login_to_the_next_closest() {
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (bus, world_id) = (director.bus.clone(), director.world_id);
+            let full = FakeSim::just_full(&bus, world_id, "sim-a", 1).await;
+            director.table_with(&[&full.id]).await;
+            let (account, character) = character(db, "Filla").await;
+            let login = join(account, character, None);
+            assert_eq!(
+                director.join(&login).await,
+                JoinReply::Refused {
+                    reason: JoinRefusal::Full.to_string()
+                }
+            );
+            let next = FakeSim::on_layer(&bus, world_id, "sim-b", 2, true).await;
+            director.table_with(&[&full.id, &next.id]).await;
+            let JoinReply::Joined { layer: got, .. } = director.join(&login).await else {
+                panic!("expected joined");
+            };
+            assert_eq!(got, layer(2));
+            assert_eq!(full.admits().len(), 2, "each login asked it first");
+            director.stop().await;
+        })
+        .await;
+    }
+
+    /// The players of a dead layer come back by a resume, on the next closest layer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_goes_to_its_own_layer_and_to_another_one_when_that_is_dead() {
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (bus, world_id) = (director.bus.clone(), director.world_id);
+            let first = FakeSim::on_layer(&bus, world_id, "sim-a", 1, true).await;
+            let second = FakeSim::on_layer(&bus, world_id, "sim-b", 2, true).await;
+            director.table_with(&[&first.id, &second.id]).await;
+            let (account, character) = character(db, "Backa").await;
+            let wish = LayerWish {
+                layer: Some(layer(2)),
+                pings: Vec::new(),
+            };
+            let login = Join {
+                wish: wish.clone(),
+                ..join(account, character, None)
+            };
+            assert!(matches!(
+                director.join(&login).await,
+                JoinReply::Joined { .. }
+            ));
+            assert_eq!(second.admits().len(), 1);
+            let resume = Join {
+                wish,
+                ..join(
+                    account,
+                    character,
+                    Some(ResumeOf {
+                        entity: RESUMED_ENTITY,
+                        handoffs: RESUMED_HANDOFFS,
+                        bundles_sent: RESUMED_BUNDLES,
+                    }),
+                )
+            };
+            assert!(matches!(
+                director.join(&resume).await,
+                JoinReply::Joined { .. }
+            ));
+            assert_eq!(second.admits().len(), 2, "back to its own layer");
+            second.beats.abort();
+            let table = director.table_with(&[&first.id]).await;
+            assert_eq!(table.layers.len(), 1, "the dead layer is gone");
+            assert!(matches!(
+                director.join(&resume).await,
+                JoinReply::Joined { .. }
+            ));
+            assert_eq!(first.admits().len(), 1);
+            director.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn staff_move_a_block_to_another_sim_of_its_layer() {
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (bus, world_id) = (director.bus.clone(), director.world_id);
+            let west = FakeSim::on_layer(&bus, world_id, "sim-a", 1, true).await;
+            let east = FakeSim::on_layer(&bus, world_id, "sim-b", 1, true).await;
+            let other = FakeSim::on_layer(&bus, world_id, "sim-c", 2, true).await;
+            director.table_with(&[&west.id, &east.id, &other.id]).await;
+            let to = |sim: &FakeSim| AdminAction::MoveBlock {
+                layer: LayerId::FIRST,
+                block: 0,
+                to: sim.id.clone(),
+            };
+            assert_eq!(director.admin(to(&east)).await, AdminReply::Done);
+            let table = director
+                .table_where(|table| table.layers[0].owners == [Some(1), Some(1)])
+                .await;
+            assert_eq!(table.layers[1].owners, [Some(2), Some(2)], "only its layer");
+            for refused in [to(&east), to(&other)] {
+                assert!(matches!(
+                    director.admin(refused).await,
+                    AdminReply::Failed { .. }
+                ));
+            }
             director.stop().await;
         })
         .await;

@@ -21,7 +21,7 @@ use super::extras::tell;
 use super::machine::{Arguments, Machine, Returned};
 use super::player::PlayerHost;
 use super::steps::StepAction;
-use super::value::{Address, DWORD, QWORD, Region, Value};
+use super::value::{Address, DWORD, QWORD, Value};
 use crate::character::MountNow;
 
 /// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
@@ -74,6 +74,10 @@ const AUTO_DASH: (i64, u64) = (0x170, 0x1_438e_9010);
 const SLOW_WALK: (i64, u64) = (0x178, 0x1_438e_d220);
 /// Slot `0x1b8`: the mount's stamina, a float (ctx `0x1640` `FUN_144894b30`).
 const STAMINA: (i64, u64) = (0x1b8, 0x1_406e_2590);
+/// Slot `0x208`: (interface, change, delay, counts); changes the stamina and starts the wait
+/// before it comes back (ctx `0x1648` `FUN_1448a0900`): the mount's jump pays with it
+/// (`FUN_1423fa630`).
+const PAY_STAMINA: (i64, u64) = (0x208, 0x1_438d_ff40);
 
 /// The slots of the interface the server answers.
 pub(super) const METHODS: &[(i64, u64)] = &[
@@ -96,6 +100,7 @@ pub(super) const METHODS: &[(i64, u64)] = &[
     AUTO_DASH,
     SLOW_WALK,
     STAMINA,
+    PAY_STAMINA,
 ];
 
 /// The argument of [`LEAVE`] with the reason.
@@ -131,13 +136,17 @@ const MOVEMENT_REST: i64 = 0x1ac;
 const SURFACE_BYTES: u32 = QWORD;
 const LEFT_SHIFT: u32 = u8::BITS;
 
-/// The mount of a player.
+/// The mount a player rides or summons, or the one it chose, on foot: the client's component keeps
+/// its id and type after a dismount (`FUN_1438e7920` clears neither), and the dismount
+/// (`FUN_1423f9720`) takes its sequence from the type's row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RiddenMount {
     /// Its id: the lowercase CRC-32 of its `MountId`.
     pub id: u32,
     /// The lowercase CRC-32 of its type (`MountType`).
     pub kind: u32,
+    /// The player summons it.
+    pub summoning: bool,
     /// How it moves; `None` before the rider sits on it.
     pub now: Option<MountNow>,
     /// The rider's walk key is on.
@@ -252,31 +261,6 @@ pub(super) fn set(host: &mut PlayerHost, mount: Option<&RiddenMount>) -> Result<
     Ok(())
 }
 
-/// The client's switch setting `javelin.mount-road-following-feature-enabled`, which a ride asks
-/// each update (`FUN_14489fb70`), and the function that reads a switch setting the first time it
-/// is asked. It has no default text, so it is off (no value of it is in the retail config;
-/// Inferred: retail had it off), and the object holds the off already.
-const ROAD_FOLLOWING: i64 = 0x1_49f2_5f68;
-const SETTING_IS_READ: u64 = 0x1_407c_f3b0;
-/// The function that reads a number setting the first time it is asked, and where a setting
-/// holds its value.
-const NUMBER_IS_READ: u64 = 0x1_40fa_4570;
-const SETTING_VALUE: i64 = 0xc;
-/// The client's number settings of a ride. The retail config names none of them; an unset one
-/// reads 0.
-/// - `javelin.mount-speed-max-speed-scale` caps the speed a mount keeps in a sharp turn
-///   (`FUN_14488f510`). Retail's value is **Unknown**: 0 would stop the mount in each sharp
-///   turn, so the server sets no cap;
-/// - `javelin.mount-override-max-speed` takes the place of a higher run speed when it is over 0
-///   (`FUN_144890640`);
-/// - `javelin.mount-force-walk-area-speed-bonus` adds to the walk speed in an area that makes a
-///   mount walk (`FUN_144890640`).
-const NUMBERS: [(i64, f32); 3] = [
-    (0x1_49f2_5bd0, f32::MAX),
-    (0x1_49f2_5b18, 0.0),
-    (0x1_49f2_5c88, 0.0),
-];
-
 const fn surface_offset(surface: MountSurface) -> i64 {
     MOVEMENT_SURFACES + surface as i64 * SURFACE_STRIDE
 }
@@ -319,26 +303,6 @@ pub(super) fn answer(
     function: u64,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
-    if function == SETTING_IS_READ {
-        let road = Address {
-            region: Region::Program,
-            offset: ROAD_FOLLOWING,
-        };
-        return (arguments.integers[0] == Value::Address(road)).then(|| Ok(flag(false)));
-    }
-    if function == NUMBER_IS_READ {
-        let Value::Address(setting) = arguments.integers[0] else {
-            return None;
-        };
-        let (_, number) = *NUMBERS
-            .iter()
-            .find(|(at, _)| setting.region == Region::Program && setting.offset == *at)?;
-        return Some(
-            machine
-                .write(setting.at(SETTING_VALUE), DWORD, Value::of_float(number))
-                .map(|()| Returned::integer(Value::Bits(0))),
-        );
-    }
     if !METHODS.iter().any(|(_, method)| *method == function) {
         return None;
     }
@@ -348,7 +312,9 @@ pub(super) fn answer(
     let answered = match function {
         _ if function == RIDING.1 => flag(riding),
         _ if function == SUMMON.1 => tell(machine, StepAction::SummonMount),
+        // the client empties the ride word in the call, so the dismount starts in this record
         _ if function == LEAVE.1 => {
+            machine.host.components.state.riding = false;
             return Some(
                 arguments.integers[LEAVE_REASON]
                     .bits()
@@ -371,6 +337,14 @@ pub(super) fn answer(
                 mount.map(|mount| mount.kind),
             ));
         }
+        _ if function == PAY_STAMINA.1 => {
+            let [_, change, delay_s, _] = arguments.floats;
+            let paid = change.float().and_then(|change| {
+                let delay_s = delay_s.float()?;
+                Ok(StepAction::MountStamina { change, delay_s })
+            });
+            return Some(paid.map(|paid| tell(machine, paid)));
+        }
         _ if function == DASHING.1 => flag(now.is_some_and(|now| now.dashing)),
         _ if function == SET_DASH.1 => Returned::integer(Value::Bits(0)),
         _ if function == WALKING.1 => flag(mount.is_some_and(|mount| mount.walking)),
@@ -392,7 +366,7 @@ pub(super) fn answer(
         _ if function == MOVEMENT_ROW.1 => {
             pointer(now.and(machine.host.components.mount_rows.movement))
         }
-        _ if function == SUMMONING.1 => flag(mount.is_some() && !riding),
+        _ if function == SUMMONING.1 => flag(mount.is_some_and(|mount| mount.summoning)),
         _ if function == SUMMON_OVER.1 => flag(mount.is_some_and(|mount| mount.summon_over)),
         _ if function == AUTO_DASH.1 => flag(mount.is_some_and(|mount| mount.auto_dash)),
         _ if function == SLOW_WALK.1 => flag(now.is_some_and(|now| now.slow_walk)),
@@ -500,6 +474,7 @@ mod local_data_tests {
     fn ridden() -> RiddenMount {
         let paces = paces();
         RiddenMount {
+            summoning: false,
             now: Some(MountNow {
                 paces,
                 pace: paces.on_road,
@@ -614,6 +589,14 @@ mod local_data_tests {
         let (mut machine, objects) = player();
         for (riding, ridden, asked) in [
             (false, None, StepAction::SummonMount),
+            (
+                false,
+                Some(RiddenMount {
+                    summoning: false,
+                    ..mount()
+                }),
+                StepAction::SummonMount,
+            ),
             (false, Some(mount()), StepAction::LeaveMount(INTERACT)),
             (true, Some(ridden()), StepAction::LeaveMount(INTERACT)),
         ] {
@@ -634,6 +617,7 @@ mod local_data_tests {
                 .map(|event| event.action)
                 .collect();
             assert_eq!(told, [asked]);
+            assert!(!machine.host.components.state.riding, "off at once");
         }
     }
 

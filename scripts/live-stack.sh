@@ -33,8 +33,8 @@ readonly SHIFT=$(((INSTANCE - 1) * PORTS_PER_INSTANCE))
 readonly FIRST_WORLD_ID="8d0f4c2e-0000-4000-8000-000000000001"
 WORLD_ID="$(printf '8d0f4c2e-0000-4000-8000-%012d' "$INSTANCE")"
 readonly WORLD_ID
-# The director splits the map into strips of equal width, west to east. With 5 or more sims the
-# westmost strip (x below 2,048 m) is sea with no start point, so that sim stays empty.
+# The director shares the blocks of the map cut between the sims. Without services/map-cut.json in
+# the content folder the whole map is one block, and only one sim gets it.
 readonly DEFAULT_SIMS=4
 readonly ROOT="${LIVE_STACK_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 readonly BIN="target/release"

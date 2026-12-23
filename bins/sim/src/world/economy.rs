@@ -757,6 +757,15 @@ fn transfer_check_orders(character: Uuid) -> CharacterOrders {
     }
 }
 
+impl Player {
+    /// Adds `coins` to its coins, at most to `cap`: what did not fit.
+    fn take_in(&mut self, coins: u64, cap: Option<u64>, reason: CoinReason) -> u64 {
+        let before = self.coins;
+        self.set_coins(with_coins(before, coins, cap), reason);
+        coins - (self.coins - before)
+    }
+}
+
 impl SimWorld {
     /// The economy work queued since the last call, for the loop.
     pub fn take_economy_jobs(&mut self) -> Vec<EconomyJob> {
@@ -1195,6 +1204,33 @@ impl SimWorld {
         }
     }
 
+    /// Pays `coins` to `character`: at once when it plays here and is not frozen for its handoff.
+    /// What it cannot take now waits as a delivery of the world database.
+    pub(super) fn pay_coins(&mut self, character: Uuid, coins: u64, reason: CoinReason) {
+        let wallet_cap = self.content.gameplay.wallet_cap;
+        let here = self.by_connection.values().copied().find(|entity| {
+            self.moves_goods_here(*entity)
+                && self
+                    .world
+                    .get::<Player>(*entity)
+                    .is_some_and(|player| player.character == character)
+        });
+        let left = here
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+            .map_or(coins, |mut player| {
+                player.take_in(coins, wallet_cap, reason)
+            });
+        if left > 0 {
+            let owed = Refund {
+                coins: left,
+                ..Refund::default()
+            };
+            self.economy.jobs.push(EconomyJob::Return {
+                deliveries: vec![owed.delivery(character)],
+            });
+        }
+    }
+
     /// Gives `delivery`'s coins (under the wallet cap) and items to player `entity`: the items
     /// into storage `storage` when it names one, else into the bag; what does not fit comes
     /// back. The items of a completion show [`SYNC_TRADING_POST_BOUGHT`]; those given back (a
@@ -1218,12 +1254,7 @@ impl SimWorld {
             ..delivery.clone()
         };
         if delivery.coins > 0 {
-            let before = player.coins;
-            player.set_coins(
-                with_coins(before, delivery.coins, wallet_cap),
-                CoinReason::TradingPost,
-            );
-            leftover.coins = delivery.coins - (player.coins - before).min(delivery.coins);
+            leftover.coins = player.take_in(delivery.coins, wallet_cap, CoinReason::TradingPost);
         }
         if let Some((item, quantity)) = delivery.item {
             let reason = if delivery.completed_count > 0 {

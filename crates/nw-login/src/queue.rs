@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::WorldConfig;
+use crate::layers::LayerStore;
 use crate::secrets::SigningKey;
 use crate::signature::{EntryClaims, sign_entry};
 use crate::store::StoreError;
@@ -118,8 +119,9 @@ pub enum QueueTime {
     At(u64),
 }
 
-/// The login queues (Valkey; an in-memory version for tests).
-pub trait QueueStore: Clone + Send + Sync + 'static {
+/// The login queues (Valkey; an in-memory version for tests), with the layers a player enters
+/// from there ([`LayerStore`]).
+pub trait QueueStore: LayerStore {
     /// Applies `action` for `account_id` at `time` and admits what fits. `None` means the ticket
     /// is unknown or belongs to another account.
     fn update(
@@ -153,12 +155,14 @@ pub trait QueueStore: Clone + Send + Sync + 'static {
 
 /// The reply body for a queue status. A waiting reply has no `Token`, so the client waits and
 /// refreshes after `RefreshInterval` (protocol note 1.3). An admitted reply carries the signed
-/// `Token` with the `RepAddress` of the world's own `rep-gateway`, and the account's Steam id
-/// `steam_id` as `SteamUserId` decimal text (retail: 6 of 6 unmasked tokens carried the
-/// player's own Steam id; none sends no `SteamUserId`).
+/// `Token` with the `RepAddress` of the player's `rep-gateway`, `rep_address`
+/// ([`crate::layers::gateway_address`]), and the account's Steam id `steam_id` as `SteamUserId`
+/// decimal text (retail: 6 of 6 unmasked tokens carried the player's own Steam id; none sends no
+/// `SteamUserId`).
 pub fn queue_reply(
     status: &QueueStatus,
     world: &WorldConfig,
+    rep_address: String,
     key: &SigningKey,
     steam_id: Option<u64>,
     now: i64,
@@ -191,7 +195,7 @@ pub fn queue_reply(
                 ticket_id: Some(record.ticket_id.clone()),
                 token: Some(LoginQueueToken {
                     signature: Some(sign_entry(key, &record.claims())),
-                    rep_address: Some(world.rep_address.clone()),
+                    rep_address: Some(rep_address),
                     ticket_id: Some(record.ticket_id.clone()),
                     world_id: Some(record.world_id.to_string()),
                     character_id: Some(record.character_id.to_string()),
@@ -250,6 +254,13 @@ mod tests {
         assert_eq!(QueueSettings::for_world(&world).stale_after_ms, u64::MAX);
     }
 
+    /// The gateway of the player's layer.
+    const GATEWAY: &str = "127.0.0.2:33435";
+
+    fn gateway() -> String {
+        GATEWAY.to_owned()
+    }
+
     #[test]
     fn waiting_reply_has_no_token() {
         let config = valid();
@@ -258,9 +269,10 @@ mod tests {
             ticket_id: "ticket-1".to_owned(),
             position: POSITION,
         };
-        let reply = queue_reply(&status, &config.worlds[0], &key, None, NOW);
+        let world = &config.worlds[0];
+        let reply = queue_reply(&status, world, gateway(), &key, None, NOW);
         let response = reply.login_queue_response;
-        let refresh = i64::try_from(config.worlds[0].refresh_interval_seconds).expect("small");
+        let refresh = i64::try_from(world.refresh_interval_seconds).expect("small");
         assert_eq!(
             response.position,
             Some(i64::try_from(POSITION).expect("small"))
@@ -275,12 +287,13 @@ mod tests {
         let config = valid();
         let key = SigningKey::from_hex(KEY_HEX).expect("key");
         let status = QueueStatus::Admitted(record());
-        let reply = queue_reply(&status, &config.worlds[0], &key, Some(STEAM_ID), NOW);
+        let world = &config.worlds[0];
+        let reply = queue_reply(&status, world, gateway(), &key, Some(STEAM_ID), NOW);
         let token = reply.login_queue_response.token.expect("token");
-        assert_eq!(token.rep_address.as_deref(), Some("127.0.0.1:33435"));
+        assert_eq!(token.rep_address.as_deref(), Some(GATEWAY));
         assert_eq!(token.persona_id, Some(Uuid::from_u128(1).to_string()));
         assert_eq!(token.steam_user_id.as_deref(), Some("4503603922337793"));
-        let no_steam = queue_reply(&status, &config.worlds[0], &key, None, NOW);
+        let no_steam = queue_reply(&status, world, gateway(), &key, None, NOW);
         let token_of_none = no_steam.login_queue_response.token.expect("token");
         assert_eq!(token_of_none.steam_user_id, None);
         assert_eq!(token.generate_time, Some(NOW as f64));

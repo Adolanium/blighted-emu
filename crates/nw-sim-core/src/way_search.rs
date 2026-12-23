@@ -724,10 +724,11 @@ const RESULT_FOUND: &str = "found";
 const RESULT_NONE: &str = "none";
 const RESULT_STALE: &str = "stale";
 
-/// The threads of a [`PathPool`] on a machine whose tick may use `cores` threads: all but
-/// [`SPARE_CORES`], at least one and at most [`MAX_POOL_THREADS`].
-pub fn pool_threads(cores: usize) -> usize {
-    cores.saturating_sub(SPARE_CORES).clamp(1, MAX_POOL_THREADS)
+/// The threads of the [`PathPool`] of each of `worlds` sim worlds on a machine whose ticks may use
+/// `cores` threads: all but [`SPARE_CORES`] and at most [`MAX_POOL_THREADS`], shared between the
+/// worlds, and at least one for each.
+pub fn pool_threads(cores: usize, worlds: usize) -> usize {
+    (cores.saturating_sub(SPARE_CORES).min(MAX_POOL_THREADS) / worlds.max(1)).max(1)
 }
 
 /// A way search a mob asked off the tick.
@@ -755,6 +756,31 @@ pub struct PathAnswer {
     pub plan: Option<PathPlan>,
 }
 
+/// What the threads of a [`PathPool`] did since it began. The caller that takes the answers puts
+/// it on its own metrics page.
+#[derive(Debug, Default)]
+struct PathCounts {
+    found: AtomicU64,
+    none: AtomicU64,
+    stale: AtomicU64,
+    micros: AtomicU64,
+}
+
+impl PathCounts {
+    fn publish(&self) {
+        for (result, count) in [
+            (RESULT_FOUND, &self.found),
+            (RESULT_NONE, &self.none),
+            (RESULT_STALE, &self.stale),
+        ] {
+            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => result)
+                .absolute(count.load(atomic::Ordering::Relaxed));
+        }
+        metrics::counter!(METRIC_PATH_SEARCH_MICROS)
+            .absolute(self.micros.load(atomic::Ordering::Relaxed));
+    }
+}
+
 /// Way searches off the tick, on threads of their own over the mobs' ground. A search that finds
 /// no way walks all its [`MAX_EXPANDED`] cells; on the tick, one such search held every mob of
 /// the sim up to 325 ms (open world, load run of 110 players, 2026-11-15). An ask older than the
@@ -764,6 +790,7 @@ pub struct PathPool {
     jobs: mpsc::Sender<PathJob>,
     answers: Mutex<mpsc::Receiver<PathAnswer>>,
     next_id: AtomicU64,
+    counts: Arc<PathCounts>,
 }
 
 impl PathPool {
@@ -795,16 +822,19 @@ impl PathPool {
         let (jobs, queue) = mpsc::channel();
         let (done, answers) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
+        let counts = Arc::new(PathCounts::default());
         for _ in 0..threads.max(1) {
             let (queue, done, ground) = (Arc::clone(&queue), done.clone(), Arc::clone(&ground));
+            let counts = Arc::clone(&counts);
             std::thread::Builder::new()
                 .name(PATH_THREAD_NAME.to_owned())
-                .spawn(move || search_jobs(&queue, &done, &*ground, life, options))?;
+                .spawn(move || search_jobs(&queue, (&done, &counts), &*ground, life, options))?;
         }
         Ok(Self {
             jobs,
             answers: Mutex::new(answers),
             next_id: AtomicU64::new(0),
+            counts,
         })
     }
 
@@ -847,6 +877,7 @@ impl PathPool {
     /// The answers that came in since the last call, waiting up to `wait` for the first when
     /// none came yet.
     pub fn answers_within(&self, wait: Duration) -> Vec<PathAnswer> {
+        self.counts.publish();
         self.answers
             .lock()
             .map(|answers| {
@@ -860,11 +891,11 @@ impl PathPool {
     }
 }
 
-/// A thread of a [`PathPool`]: it searches the asks of `queue` over `ground` with `options` and
-/// sends their answers to `done`, until the pool is gone.
+/// A thread of a [`PathPool`]: it searches the asks of `queue` over `ground` with `options`,
+/// counts them and sends their answers to `done`, until the pool is gone.
 fn search_jobs(
     queue: &Mutex<mpsc::Receiver<PathJob>>,
-    done: &mpsc::Sender<PathAnswer>,
+    (done, counts): (&mpsc::Sender<PathAnswer>, &PathCounts),
     ground: &dyn Ground,
     life: Duration,
     options: SearchOptions,
@@ -878,7 +909,7 @@ fn search_jobs(
             return;
         };
         if job.asked.elapsed() > life {
-            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_STALE).increment(1);
+            counts.stale.fetch_add(1, atomic::Ordering::Relaxed);
             continue;
         }
         let started = Instant::now();
@@ -892,13 +923,15 @@ fn search_jobs(
             options,
         );
         let result = if plan.as_ref().is_some_and(|plan| plan.complete) {
-            RESULT_FOUND
+            &counts.found
         } else {
-            RESULT_NONE
+            &counts.none
         };
-        metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => result).increment(1);
-        metrics::counter!(METRIC_PATH_SEARCH_MICROS)
-            .increment(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        result.fetch_add(1, atomic::Ordering::Relaxed);
+        counts.micros.fetch_add(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            atomic::Ordering::Relaxed,
+        );
         let answer = PathAnswer {
             mob: job.mob,
             id: job.id,
@@ -937,11 +970,21 @@ mod tests {
 
     #[test]
     fn a_pool_leaves_cores_to_the_tick_and_takes_few_threads() {
-        assert_eq!(pool_threads(1), 1, "at least one thread");
-        assert_eq!(pool_threads(SPARE_CORES), 1);
-        assert_eq!(pool_threads(SPARE_CORES + 3), 3);
-        assert_eq!(pool_threads(8), MAX_POOL_THREADS, "the game VM's 8 cores");
-        assert_eq!(pool_threads(64), MAX_POOL_THREADS);
+        assert_eq!(pool_threads(1, 1), 1, "at least one thread");
+        assert_eq!(pool_threads(SPARE_CORES, 1), 1);
+        assert_eq!(pool_threads(SPARE_CORES + 3, 1), 3);
+        assert_eq!(
+            pool_threads(8, 1),
+            MAX_POOL_THREADS,
+            "the game VM's 8 cores"
+        );
+        assert_eq!(pool_threads(64, 1), MAX_POOL_THREADS);
+        assert_eq!(
+            pool_threads(64, 2),
+            MAX_POOL_THREADS / 2,
+            "two layers share"
+        );
+        assert_eq!(pool_threads(64, 9), 1, "a layer always has one");
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.

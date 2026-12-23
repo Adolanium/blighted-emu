@@ -18,6 +18,7 @@ use crate::discord::DiscordHttp;
 use crate::game::GameState;
 use crate::host::{ServiceRouters, edge_router};
 use crate::launcher::LauncherState;
+use crate::layers::{LayersState, layers_router};
 use crate::password::PasswordHasher;
 use crate::pg::{PgAccounts, PgCharacters};
 use crate::secrets::SigningKey;
@@ -102,14 +103,22 @@ pub fn edge_app(
         limits: valkey.clone(),
         queue: valkey,
         signing_key: test_signing_key(),
+        bus: None,
         contact_keys: test_contact_keys(),
         ticket_key: crate::steam_ticket::TicketKey::valve(),
     };
+    let layers = layers_router(LayersState {
+        config: launcher.config.clone(),
+        accounts: launcher.accounts.clone(),
+        contact_keys: launcher.contact_keys.clone(),
+        layers: game.queue.clone(),
+    });
     edge_router(
         launcher,
         game,
         ServiceRouters::on_postgres(
             global,
+            layers,
             Arc::new(StoreTable::default()),
             Arc::new(ShopConfig::default()),
             crate::analytics::AnalyticsConfig::default(),

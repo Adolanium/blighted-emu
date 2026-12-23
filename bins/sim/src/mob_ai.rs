@@ -2393,7 +2393,7 @@ impl MindState {
             self.target_reason = Some(TargetReason::OutOfSight);
         }
         if !(self.locked && self.target.is_some()) {
-            while let Some(top) = self.threat.top() {
+            while let Some(top) = self.threat.top(around.now_ms) {
                 if near(top).is_some() {
                     if self.target != Some(top) {
                         self.target_reason = Some(TargetReason::Threat);
@@ -3499,7 +3499,7 @@ impl TreeMind {
     /// stamina (`m_useStaminaAsValue`) and a running engine action's `ActivateGrit` branch
     /// holds (the stagger lists' `ActivateGrit`: while it holds `AI_Enable_Stagger`, no
     /// `DisableStagger` marker is on and `r_Stagger` does not play).
-    fn grit_on(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
+    pub fn grit_on(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
         if !ai
             .arch(self.state.archetype)
             .is_some_and(|arch| arch.grit_uses_stamina)
@@ -3894,6 +3894,12 @@ impl TreeMind {
         self.state.yaw
     }
 
+    /// It turned to `yaw`.
+    pub const fn face(&mut self, yaw: f32) {
+        self.state.yaw = yaw;
+        self.state.turned = true;
+    }
+
     /// Whether its facing is its own: it turned or moved since its spawn (the spawn's facing is
     /// the prefab's, which the world file does not keep).
     pub const fn turned(&self) -> bool {
@@ -4022,6 +4028,12 @@ impl TreeMind {
         // A hit wakes a waiting tree at once.
         self.state.next_tick_ms = 0;
         true
+    }
+
+    /// `attacker` taunts the mob ([`Threat::taunt`]).
+    pub fn taunt(&mut self, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        self.state.threat.taunt(attacker, threat, until_ms);
+        self.state.next_tick_ms = 0;
     }
 
     /// The mob never takes the players `players` as targets, and drops its target and their

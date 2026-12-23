@@ -19,8 +19,8 @@ pub(super) struct Facing {
 
 impl Facing {
     /// The facing after a record with the camera at `view_yaw` and the body lunging along
-    /// `attack_yaw` ([`nw_sim_core::TrackedBody::attack_yaw`]): the lunge's way while an attack
-    /// moves the body, else the camera's.
+    /// `attack_yaw` (`PlayerScript::homing_yaw`): the lunge's way while an attack homes the body,
+    /// else the camera's.
     pub(super) fn after(view_yaw: Option<f32>, attack_yaw: Option<f32>) -> Self {
         Self {
             yaw: attack_yaw.or(view_yaw),

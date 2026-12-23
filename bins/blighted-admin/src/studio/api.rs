@@ -512,6 +512,10 @@ mod tests {
             max_players: 1,
             level: MAP.to_owned(),
             instance: None,
+            layer: Some(nw_bus::LayerId::FIRST),
+            blocks: Vec::new(),
+            takes_players: true,
+            late_permille: 0,
             mob_id_block: 1,
             snapshot_interval_ms: 0,
         }

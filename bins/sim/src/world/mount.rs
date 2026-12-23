@@ -23,6 +23,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, MountMotion, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
+use nw_content::passive_abilities::Trigger;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
@@ -40,6 +41,7 @@ use nw_sim_core::{MountPaces, MoveLimits};
 use super::attack::{Vitals, counter_is_newer};
 use super::gear::{Gear, unix_ns};
 use super::level_flow::AchievementRules;
+use super::passives::EventCause;
 use super::replica::PAPERDOLL_COMPONENT;
 use super::{MESSAGE_CHANNEL, Outgoing, Player, SimWorld, gather_answer};
 
@@ -79,9 +81,10 @@ const RENAME_TAKEN: u32 = 0;
 /// The 3743 status of an interaction the server takes.
 const INTERACTION_ACCEPTED: u8 = 1;
 /// The interaction kinds of the mount screens (the client's `InteractionUIActions`):
-/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`. Retail answered
-/// each with a 3743 accepted that names the object (3 shops in the race captures).
-const MOUNT_SCREEN_KINDS: [u8; 4] = [76, 85, 86, 87];
+/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`, and the camp's
+/// `OpenCampSkins`. Retail answered each with a 3743 accepted that names the object (3 shops in
+/// the race captures, 2 camps in the camping capture).
+const MOUNT_SCREEN_KINDS: [u8; 5] = [76, 79, 85, 86, 87];
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The share of the max health a fall takes that gets a rider off (cvar
@@ -124,10 +127,9 @@ enum Due {
 
 /// A rider's mount stamina and dash, by its keys alone: the dash key (the dodge key) holds or
 /// toggles the dash, the stamina drains while it dashes on the move and regenerates after its
-/// delay, and a jump sets the delay. The server runs it for each player ([`PlayerMount`]); the
-/// own-movement replay of retail captures (`content-tool`) runs the same.
+/// delay, and a jump sets the delay.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MountDash {
+struct MountDash {
     stamina: f32,
     stamina_max: f32,
     /// Seconds left before the stamina regenerates.
@@ -170,14 +172,9 @@ impl Default for MountDash {
 }
 
 impl MountDash {
-    /// Whether the mount dashes.
-    pub const fn dashing(&self) -> bool {
-        self.dashing
-    }
-
     /// The rider gets on a mount with the stamina `rules` of its movement row; the changed own
     /// children go into `change`.
-    pub fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
+    fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
         self.stamina_rules = Some(rules);
         let max = rules.max as f32;
         if max != self.stamina_max {
@@ -193,7 +190,7 @@ impl MountDash {
     }
 
     /// The rider gets off: the dash ends.
-    pub const fn get_off(&mut self) {
+    const fn get_off(&mut self) {
         self.dashing = false;
         self.auto_dash = false;
     }
@@ -201,7 +198,7 @@ impl MountDash {
     /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode,
     /// else the key holds it; a jump press of a rider (`riding`) sets the jump's regen delay
     /// (into `change`).
-    pub fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
+    fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
         let held = record.dodging();
         if self.dash_toggle && held && !self.dash_held {
             self.auto_dash = !self.auto_dash;
@@ -236,7 +233,7 @@ impl MountDash {
     /// `MountNav`'s fragments (`playeractions_mount.actionlist`, Observed); a retail rider's
     /// stamina went down again only on landing (Observed). Inferred: the dash comes back on the
     /// landing with the key still down, so the server keeps it over the jump.
-    pub fn tick(
+    fn tick(
         &mut self,
         dt_s: f32,
         moving: bool,
@@ -272,6 +269,15 @@ impl MountDash {
             change.stamina = Some(self.stamina);
         }
         self.dashing != was_dashing
+    }
+
+    /// The script changes the stamina by `points`, and it comes back after `delay_s`; both go
+    /// into `change` (`FUN_1438dff40`: the jump of a fast mount pays 15 points and 1 s).
+    fn script_pay(&mut self, points: f32, delay_s: f32, change: &mut MountState) {
+        self.stamina = (self.stamina + points).clamp(0.0, self.stamina_max);
+        self.regen_delay_s = delay_s;
+        change.stamina = Some(self.stamina);
+        change.regen_delay = Some(self.regen_delay_s);
     }
 
     /// The regen delay after the stamina ran out or a hit took some: the mount's
@@ -345,7 +351,7 @@ impl PlayerMount {
         matches!(self.phase, Phase::Mounted { .. })
     }
 
-    /// The mount the player rides or summons, for its script: the ridden one moves as `now`
+    /// The mount the player rides or summons, or the one it chose, for its script: the ridden one moves as `now`
     /// says at `now_ms`, and `walking` when its rider holds the walk key.
     pub(super) fn script_mount(
         &self,
@@ -355,12 +361,13 @@ impl PlayerMount {
         now_ms: u64,
     ) -> Option<RiddenMount> {
         let id = match self.phase {
-            Phase::Idle => return None,
+            Phase::Idle => self.selected?,
             Phase::Summoning { mount_id, .. } | Phase::Mounted { mount_id } => mount_id,
         };
         Some(RiddenMount {
             id,
             kind: lowercase_crc32(&rules.mount(id)?.mount_type),
+            summoning: matches!(self.phase, Phase::Summoning { .. }),
             now,
             walking,
             summon_over: matches!(
@@ -677,6 +684,11 @@ impl PlayerMount {
         let riding = self.riding().is_some();
         self.dash
             .tick(dt_s, moving, grounded, riding, &mut self.change)
+    }
+
+    /// The script changes the mount stamina ([`MountDash::script_pay`]).
+    pub(super) fn script_pay(&mut self, points: f32, delay_s: f32) {
+        self.dash.script_pay(points, delay_s, &mut self.change);
     }
 
     /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina
@@ -1412,6 +1424,12 @@ impl SimWorld {
             let connection = player.connection.clone();
             push_mount_message(&mut self.combat_messages, connection, &message);
         }
+        // The names of the enum are those of the column `DismountReasons`.
+        let cause = EventCause {
+            dismounted: Some(lowercase_crc32(&format!("{reason:?}"))),
+            ..EventCause::default()
+        };
+        self.run_own_passives(entity, (Trigger::Dismount, cause), now_ms);
     }
 
     /// The dismount cooldown of `mount_id`'s type, ms: voluntary or forced.
@@ -1562,9 +1580,11 @@ mod tests {
         mount
     }
 
-    /// The script reads the mount under the player, and none on foot.
+    /// The script reads the mount under the player, and still after the player gets off it. Live
+    /// 2026-12-13 05:30:28.571 UTC, record 62818: the client got off its horse and played the
+    /// horse's dismount (2887) until record 62839.
     #[test]
-    fn the_script_reads_the_ridden_mount_and_none_on_foot() {
+    fn the_script_reads_the_ridden_mount_and_the_chosen_one_on_foot() {
         const MOUNT: &str = "TestLion";
         const TYPE: &str = "Lion";
         let rules = MountRules::build(
@@ -1595,6 +1615,14 @@ mod tests {
         assert_eq!(ridden.kind, lowercase_crc32(TYPE));
         assert!(ridden.walking && ridden.auto_dash);
         assert_eq!(ridden.stamina, mount.dash.stamina);
+        mount.select(LION_BASIC);
+        mount.get_off(0, 0);
+        assert!(!mount.rides());
+        let left = mount
+            .script_mount(&rules, None, true, 0)
+            .expect("the mount it left");
+        assert_eq!((left.id, left.kind), (ridden.id, ridden.kind));
+        assert!(!left.summoning);
     }
 
     fn state_of(member: &BundleMember) -> MountState {

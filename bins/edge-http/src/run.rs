@@ -13,6 +13,7 @@ use axum::routing::get;
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use metrics_exporter_prometheus::PrometheusBuilder;
+use nw_bus::{Bus, BusError};
 use nw_common::logging::{LoggingError, init_logging};
 use nw_content::client_build::load_client_build;
 use nw_content::layout::{ContentLayout, STORE, content_dir};
@@ -31,6 +32,7 @@ use nw_login::game::GameState;
 use nw_login::host::{ServiceRouters, edge_router};
 use nw_login::install_crypto_provider;
 use nw_login::launcher::LauncherState;
+use nw_login::layers::{LayersState, layers_router};
 use nw_login::motd_pull::{MotdPull, motd_client};
 use nw_login::names::{NameError, normalize_username};
 use nw_login::password::{PasswordError, PasswordHasher};
@@ -88,6 +90,9 @@ pub enum RunError {
     /// Valkey could not be reached.
     #[error("Valkey connection failed")]
     Valkey(#[source] StoreError),
+    /// NATS could not be reached.
+    #[error(transparent)]
+    Bus(#[from] BusError),
     /// The password worker pool could not start.
     #[error(transparent)]
     Password(#[from] PasswordError),
@@ -427,8 +432,19 @@ async fn serve_async(
         aws_mirror_certificate_pem,
         contact_keys: contact_keys.clone(),
     };
+    let layers = layers_router(LayersState {
+        config: Arc::clone(&shared_config),
+        accounts: launcher.accounts.clone(),
+        contact_keys: contact_keys.clone(),
+        layers: valkey.clone(),
+    });
+    let bus = match &config.nats_url {
+        Some(url) => Some(Bus::connect(url).await?),
+        None => None,
+    };
     let services = ServiceRouters::on_postgres(
         &global,
+        layers,
         store,
         Arc::new(config.shop.clone()),
         config.analytics.clone(),
@@ -443,6 +459,7 @@ async fn serve_async(
         limits: valkey.clone(),
         queue: valkey,
         signing_key: secrets.signing_key,
+        bus,
         contact_keys,
         ticket_key: TicketKey::valve(),
     };

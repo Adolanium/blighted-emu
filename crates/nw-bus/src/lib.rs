@@ -9,6 +9,7 @@ pub mod client;
 pub mod ghost_parts;
 pub mod id;
 pub mod instance;
+pub mod layer;
 pub mod matchmaking;
 pub mod message;
 pub mod publisher;
@@ -30,12 +31,17 @@ pub use instance::{
     InstanceOpened, InstanceRefusal, InstanceReply, InstanceRequest, InstanceStay, PlayerArena,
     RunningInstance, WAR_GAME_MODE, WarInstance, WarInstanceNews,
 };
+pub use layer::{
+    BlockHandover, BlockLoad, Companions, CompanionsQuery, DeadMob, HandoverBag, HandoverMob,
+    HandoverNode, LayerAnswer, LayerAsk, LayerCount, LayerId, LayerIdError, LayerPing, LayerTable,
+    LayerWish, MAX_LAYERS, PlayerLayer,
+};
 pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{
     AccountBalances, Admit, AdmitReply, CarriedCommunityGoal, CarriedItem, CarriedLoot,
     CarriedLootRange, CarriedMount, CellTable, ConnectionRef, DYE_CHANNELS, EffectRepeat,
-    GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount, GhostName, GhostPosture,
-    GhostPresence, GhostPublicState, GhostPvpFlags, GhostRemoteEffect, GhostSlayer,
+    EntersFrom, GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount, GhostName,
+    GhostPosture, GhostPresence, GhostPublicState, GhostPvpFlags, GhostRemoteEffect, GhostSlayer,
     GhostSlotChange, GhostUpperSlots, Ghosts, HandoffMessage, HandoffMotion, HandoffOffer,
     HandoffReply, Heartbeat, Hit, HomeRecord, HousingItem, InputBatch, ItemLookState, ItemPlace,
     ItemState, Join, JoinCancel, JoinReply, KillCredit, ListVersions, LootLimitCount,

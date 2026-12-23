@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 use nw_bus::{
-    Bus, BusError, BusId, CoinReply, GroupAnswer, GroupQuery, Publisher, ReportProofAnswer,
-    ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries, heartbeat_silence, subject,
+    Bus, BusError, BusId, CoinReply, CompanionsQuery, GroupAnswer, GroupQuery, Incoming, Publisher,
+    ReportProofAnswer, ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries,
+    heartbeat_silence, subject,
 };
 use nw_common::logging::{LoggingError, init_logging};
 use nw_common::time::unix_ms;
@@ -28,6 +29,7 @@ use nw_social::{
     CompanyRules, Effect, Loaded, PendingReport, SocialRules, SocialWorld, StoreOp,
     TreasuryOutcome, VoiceService,
 };
+use serde::Serialize;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -399,6 +401,9 @@ async fn serve_loop(
     let mut group_queries = bus
         .subscribe::<GroupQuery>(subject::social_group(config.world_id))
         .await?;
+    let mut companion_queries = bus
+        .subscribe::<CompanionsQuery>(subject::social_companions(config.world_id))
+        .await?;
     bus.flush().await?;
     let (stores, store_jobs) = mpsc::channel(STORE_QUEUE);
     // Unbounded so that the store task never waits for the loop while the loop waits for it: an
@@ -446,14 +451,16 @@ async fn serve_loop(
             Some(query) = group_queries.next() => match query {
                 Ok(query) => {
                     let answer = group_answer(&state.world, &query.message);
-                    let bus = state.bus.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = bus.reply(&query, &answer).await {
-                            tracing::warn!(%error, "group query not answered");
-                        }
-                    });
+                    state.answer(query, answer);
                 }
                 Err(error) => tracing::warn!(%error, "bad group query"),
+            },
+            Some(query) = companion_queries.next() => match query {
+                Ok(query) => {
+                    let answer = state.world.companions_of(query.message.character);
+                    state.answer(query, answer);
+                }
+                Err(error) => tracing::warn!(%error, "bad companions query"),
             },
             Some(beat) = beats.next() => match beat {
                 Ok(beat) => {
@@ -541,6 +548,20 @@ fn group_answer(world: &SocialWorld, query: &GroupQuery) -> GroupAnswer {
 }
 
 impl Loop {
+    /// Answers the director's `query` without holding the loop.
+    fn answer<Q, A>(&self, query: Incoming<Q>, answer: A)
+    where
+        Q: Send + Sync + 'static,
+        A: Serialize + Send + Sync + 'static,
+    {
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            if let Err(error) = bus.reply(&query, &answer).await {
+                tracing::warn!(%error, "query not answered");
+            }
+        });
+    }
+
     async fn apply(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {

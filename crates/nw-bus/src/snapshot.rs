@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::BusId;
+use crate::layer::LayerId;
 
 /// Most players and mobs together in one part: a full part stays well below one bus message.
 pub const SNAPSHOT_PART_ENTITIES: usize = 15_000;
@@ -62,6 +63,8 @@ pub struct SnapMob {
 pub struct SimSnapshot {
     /// The sim.
     pub sim: BusId,
+    /// Its layer; `None` for a sim that all layers share.
+    pub layer: Option<LayerId>,
     /// Unix milliseconds of the snapshot; every part of one snapshot has the same.
     pub time_ms: u64,
     /// This part, from 0.
@@ -80,6 +83,7 @@ pub struct SimSnapshot {
 /// part; `counts` in part 0; at least one part.
 pub fn snapshot_parts(
     sim: BusId,
+    layer: Option<LayerId>,
     time_ms: u64,
     players: Vec<SnapPlayer>,
     mobs: Vec<SnapMob>,
@@ -97,6 +101,7 @@ pub fn snapshot_parts(
             let room = SNAPSHOT_PART_ENTITIES - part_players.len();
             SimSnapshot {
                 sim: sim.clone(),
+                layer,
                 time_ms,
                 part,
                 parts: part_count,
@@ -157,7 +162,7 @@ mod tests {
         let total_mobs = SNAPSHOT_PART_ENTITIES + SNAPSHOT_PART_ENTITIES / 2;
         let players = (0..total_players as u64).map(player).collect();
         let mobs = (0..total_mobs as u64).map(mob).collect();
-        let parts = snapshot_parts(sim(), TIME_MS, players, mobs, COUNTS);
+        let parts = snapshot_parts(sim(), Some(LayerId::FIRST), TIME_MS, players, mobs, COUNTS);
         assert_eq!(parts.len(), 3);
         assert!(
             parts
@@ -186,7 +191,14 @@ mod tests {
 
     #[test]
     fn an_empty_snapshot_is_one_part() {
-        let parts = snapshot_parts(sim(), TIME_MS, Vec::new(), Vec::new(), COUNTS);
+        let parts = snapshot_parts(
+            sim(),
+            Some(LayerId::FIRST),
+            TIME_MS,
+            Vec::new(),
+            Vec::new(),
+            COUNTS,
+        );
         assert_eq!(parts.len(), 1);
         assert_eq!((parts[0].part, parts[0].parts), (0, 1));
         assert_eq!(parts[0].mob_counts, Some(COUNTS));
@@ -195,18 +207,32 @@ mod tests {
     #[test]
     fn a_part_fits_one_bus_message() {
         let all_players = (0..SNAPSHOT_PART_ENTITIES as u64).map(player).collect();
-        let player_part = snapshot_parts(sim(), u64::MAX, all_players, Vec::new(), COUNTS);
+        let player_part = snapshot_parts(
+            sim(),
+            Some(LayerId::FIRST),
+            u64::MAX,
+            all_players,
+            Vec::new(),
+            COUNTS,
+        );
         assert!(
             encode(&player_part[0]).expect("encode").len() < MAX_BUS_MESSAGE_BYTES,
             "a part of players with the longest names"
         );
         let players = (0..SNAPSHOT_PART_ENTITIES as u64 / 2).map(player).collect();
         let mobs = (0..SNAPSHOT_PART_ENTITIES as u64 / 2).map(mob).collect();
-        let parts = snapshot_parts(sim(), u64::MAX, players, mobs, COUNTS);
+        let parts = snapshot_parts(sim(), Some(LayerId::FIRST), u64::MAX, players, mobs, COUNTS);
         assert_eq!(parts.len(), 1);
         assert!(encode(&parts[0]).expect("encode").len() < MAX_BUS_MESSAGE_BYTES);
         let all_mobs = (0..SNAPSHOT_PART_ENTITIES as u64).map(mob).collect();
-        let mob_part = snapshot_parts(sim(), u64::MAX, Vec::new(), all_mobs, COUNTS);
+        let mob_part = snapshot_parts(
+            sim(),
+            Some(LayerId::FIRST),
+            u64::MAX,
+            Vec::new(),
+            all_mobs,
+            COUNTS,
+        );
         assert!(encode(&mob_part[0]).expect("encode").len() < MAX_BUS_MESSAGE_BYTES);
     }
 }

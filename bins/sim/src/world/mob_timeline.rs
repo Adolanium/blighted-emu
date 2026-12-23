@@ -14,9 +14,9 @@
 //! A mob that runs its behavior tree shows the CAGE action its tree plays (the grid action's
 //! fragment and action numbers in its creature's files) and its tree's Mannequin tags; its hit
 //! reactions and its death come from the timeline as for every creature, and a reaction's start
-//! goes back to its tree ([`MobFrame::reaction_ms`]).
+//! goes back to its tree ([`MobTrack::take_reaction`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations, ReactionPace};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
@@ -1344,63 +1344,61 @@ fn distance(a: Position, b: Position) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
 }
 
-/// The timelines of the mobs a sim shows.
+/// The timeline of one mob, and what happened to the mob since its last frame.
 #[derive(Debug, Clone, Default)]
-pub(super) struct MobTimelines {
-    by_mob: HashMap<u64, MobTimeline>,
-    /// Mobs that swung since the last frame.
-    attacked: HashSet<u64>,
-    /// Mobs that a player hit since the last frame, where the player stood, the mob's limiter
-    /// count ([`limiter_chain_count`]) and the hit's stun in frames
-    /// ([`Animations::reaction_timing`]).
-    hurt: HashMap<u64, (Position, u8, u32)>,
-    /// Mobs that started a move since the last frame: its fragment and length.
-    played: HashMap<u64, (MoveFragment, u64)>,
-    /// When each mob last started a reaction (server ms).
-    reeled_ms: HashMap<u64, u64>,
-    /// The reactions that started in the last frames and their lengths, until taken.
-    reactions: HashMap<u64, u64>,
+pub(super) struct MobTrack {
+    /// `None` until its first frame.
+    timeline: Option<MobTimeline>,
+    /// It swung since the last frame.
+    attacked: bool,
+    /// A player hit it since the last frame: where the player stood, the mob's limiter count
+    /// ([`limiter_chain_count`]) and the hit's stun in frames ([`Animations::reaction_timing`]).
+    hurt: Option<(Position, u8, u32)>,
+    /// It started a move since the last frame: its fragment and length.
+    played: Option<(MoveFragment, u64)>,
+    /// When it last started a reaction (server ms).
+    reeled_ms: Option<u64>,
+    /// The length of the reaction that started in the last frame, until taken.
+    reaction: Option<u64>,
 }
 
-impl MobTimelines {
-    /// Mob `mob` swings at its target.
-    pub(super) fn attacked(&mut self, mob: u64) {
-        self.attacked.insert(mob);
+impl MobTrack {
+    /// The mob swings at its target.
+    pub(super) const fn attacked(&mut self) {
+        self.attacked = true;
     }
 
-    /// Mob `mob` plays the move fragment `fragment` for `length_ms`.
-    pub(super) fn play(&mut self, mob: u64, fragment: MoveFragment, length_ms: u64) {
-        self.played.insert(mob, (fragment, length_ms));
+    /// The mob plays the move fragment `fragment` for `length_ms`.
+    pub(super) fn play(&mut self, fragment: MoveFragment, length_ms: u64) {
+        self.played = Some((fragment, length_ms));
     }
 
-    /// A player at `from` hit mob `mob`, whose reaction limiter starts at `limiter_count`
+    /// A player at `from` hit the mob, whose reaction limiter starts at `limiter_count`
     /// ([`limiter_chain_count`]), with a hit that stuns a creature `hit_stun` frames
     /// ([`Animations::reaction_timing`]).
-    pub(super) fn hurt(&mut self, mob: u64, from: Position, limiter_count: u8, hit_stun: u32) {
-        self.hurt.insert(mob, (from, limiter_count, hit_stun));
+    pub(super) const fn hurt(&mut self, from: Position, limiter_count: u8, hit_stun: u32) {
+        self.hurt = Some((from, limiter_count, hit_stun));
     }
 
-    /// The frame of mob `mob` in `pose` at server time `now_ms` (ms since 2000-01-01); its first
+    /// The frame of the mob in `pose` at server time `now_ms` (ms since 2000-01-01); its first
     /// frame starts its timeline.
     pub(super) fn advance(
         &mut self,
-        mob: u64,
         now_ms: u64,
         pose: &MobPose,
         animations: Option<&Animations>,
     ) -> MobFrame {
         let timeline = self
-            .by_mob
-            .entry(mob)
-            .or_insert_with(|| MobTimeline::new(now_ms, pose.position));
-        if self.attacked.remove(&mob) {
+            .timeline
+            .get_or_insert_with(|| MobTimeline::new(now_ms, pose.position));
+        if std::mem::take(&mut self.attacked) {
             timeline.attack_until_ms = now_ms + ATTACK_MS;
         }
-        if let Some((fragment, length_ms)) = self.played.remove(&mob) {
+        if let Some((fragment, length_ms)) = self.played.take() {
             timeline.play = Some((fragment, now_ms + length_ms));
         }
         let facing = pose.tree.and_then(|tree| tree.facing).or(timeline.yaw);
-        if let Some((from, limiter_count, hit_stun)) = self.hurt.remove(&mob)
+        if let Some((from, limiter_count, hit_stun)) = self.hurt.take()
             && let Some(reeling) = animations.filter(|animations| animations.reactions.is_some())
             && !pose.dead
             && let Some(length_ms) = timeline.hurt(
@@ -1410,45 +1408,23 @@ impl MobTimelines {
                 limiter_count,
             )
         {
-            self.reeled_ms.insert(mob, now_ms);
-            self.reactions.insert(mob, length_ms);
+            self.reeled_ms = Some(now_ms);
+            self.reaction = Some(length_ms);
         }
         timeline.advance(now_ms, pose, animations)
     }
 
-    /// The length of the hit reaction mob `mob` started in its last frame, when one started (a
+    /// The length of the hit reaction the mob started in its last frame, when one started (a
     /// tree mob's tree learns of it).
-    pub(super) fn take_reaction(&mut self, mob: u64) -> Option<u64> {
-        self.reactions.remove(&mob)
+    pub(super) const fn take_reaction(&mut self) -> Option<u64> {
+        self.reaction.take()
     }
 
-    /// Whether mob `mob` started a reaction at or after `since_ms` (server ms): retail dropped a
+    /// Whether the mob started a reaction at or after `since_ms` (server ms): retail dropped a
     /// creature's swing when a player's hit made it reel before the swing landed (swing note,
     /// 205594, 207659, 296654, 305722).
-    pub(super) fn reeled_since(&self, mob: u64, since_ms: u64) -> bool {
-        self.reeled_ms
-            .get(&mob)
-            .is_some_and(|&reeled| reeled >= since_ms)
-    }
-
-    /// Forgets the mobs not in `shown`.
-    pub(super) fn keep_only(&mut self, shown: &HashSet<u64>) {
-        self.by_mob.retain(|mob, _| shown.contains(mob));
-        self.attacked.retain(|mob| shown.contains(mob));
-        self.hurt.retain(|mob, _| shown.contains(mob));
-        self.played.retain(|mob, _| shown.contains(mob));
-        self.reeled_ms.retain(|mob, _| shown.contains(mob));
-        self.reactions.retain(|mob, _| shown.contains(mob));
-    }
-
-    /// Forgets `mob`: its next state starts a new timeline, as a new spawn's does.
-    pub(super) fn forget(&mut self, mob: u64) {
-        self.by_mob.remove(&mob);
-        self.attacked.remove(&mob);
-        self.hurt.remove(&mob);
-        self.played.remove(&mob);
-        self.reeled_ms.remove(&mob);
-        self.reactions.remove(&mob);
+    pub(super) fn reeled_since(&self, since_ms: u64) -> bool {
+        self.reeled_ms.is_some_and(|reeled| reeled >= since_ms)
     }
 }
 
@@ -1458,7 +1434,6 @@ mod tests {
 
     use super::*;
 
-    const MOB: u64 = 1 << 34;
     /// A server time (ms since 2000-01-01).
     const START: u64 = 845_730_278_284;
     const TICK_MS: u64 = 33;
@@ -1727,16 +1702,16 @@ mod tests {
     fn a_dead_mob_of_unknown_death_length_keeps_its_ticks() {
         let plain = without_reactions();
         assert_eq!(plain.death_ticks, None, "the row has no lengths");
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let dead = MobPose {
             dead: true,
             ..pose(1.0, true)
         };
-        timelines.advance(MOB, START, &pose(1.0, true), Some(&plain));
-        timelines.advance(MOB, START + SPAWN_MS, &dead, Some(&plain));
+        track.advance(START, &pose(1.0, true), Some(&plain));
+        track.advance(START + SPAWN_MS, &dead, Some(&plain));
         let long_after = START + SPAWN_MS + 60 * DEAD_STATE_MS;
-        let step = timelines
-            .advance(MOB, long_after, &dead, Some(&plain))
+        let step = track
+            .advance(long_after, &dead, Some(&plain))
             .step
             .expect("due");
         assert!(matches!(step.scope, Some(StepScope::Ticks { .. })));
@@ -1760,26 +1735,21 @@ mod tests {
             boar.attack, boar.combat_idle,
             "its tree picks its attacks; no name rule does"
         );
-        let mut timelines = MobTimelines::default();
-        let card = timelines.advance(MOB, START, &pose(1.0, false), Some(&boar));
+        let mut track = MobTrack::default();
+        let card = track.advance(START, &pose(1.0, false), Some(&boar));
         assert!(
             card.fresh && card.animation.is_none(),
             "a fresh card shows no scope"
         );
-        let first = timelines
-            .advance(
-                MOB,
-                START + FIRST_STATE_DELAY_MS,
-                &pose(1.0, false),
-                Some(&boar),
-            )
+        let first = track
+            .advance(START + FIRST_STATE_DELAY_MS, &pose(1.0, false), Some(&boar))
             .step
             .expect("the first state");
         let spawn = animation_of(&first).expect("the spawn starts");
         assert_eq!((spawn.entry.fragment, spawn.entry.action), (34, 1));
         assert_eq!(spawn.tags, boar.calm_tags);
-        let wanders = timelines
-            .advance(MOB, START + SPAWN_MS, &pose(1.2, false), Some(&boar))
+        let wanders = track
+            .advance(START + SPAWN_MS, &pose(1.2, false), Some(&boar))
             .step
             .expect("moved");
         assert_eq!(
@@ -1808,41 +1778,41 @@ mod tests {
             tail: 0xa5,
         };
         const STAB_MS: u64 = 1_434;
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
-        timelines.advance(MOB, START, &fighting, Some(&thorpe));
-        let changed = |timelines: &mut MobTimelines, now, pose: &MobPose| {
-            let frame = timelines.advance(MOB, now, pose, Some(&thorpe));
+        track.advance(START, &fighting, Some(&thorpe));
+        let changed = |track: &mut MobTrack, now, pose: &MobPose| {
+            let frame = track.advance(now, pose, Some(&thorpe));
             frame
                 .step
                 .as_ref()
                 .and_then(animation_of)
                 .expect("a new fragment")
         };
-        timelines.play(MOB, STAB, STAB_MS);
+        track.play(STAB, STAB_MS);
         let mut now = START + SPAWN_MS;
-        let stab = changed(&mut timelines, now, &fighting);
+        let stab = changed(&mut track, now, &fighting);
         assert_eq!(stab.entry.fragment, STAB.fragment);
         assert_eq!(stab.tags, thorpe.calm_tags, "no reaction yet");
         now += STAB_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let reaction = changed(&mut timelines, now, &fighting);
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        let reaction = changed(&mut track, now, &fighting);
         assert_eq!(reaction.tags, thorpe.alert_tags);
         now += THORPE_REACTION_MS.0;
         let phase_two = MobPose {
             phase_two: true,
             ..fighting
         };
-        let after = changed(&mut timelines, now, &phase_two);
+        let after = changed(&mut track, now, &phase_two);
         assert_eq!(Some(after.tags), thorpe.phase_two_tags);
     }
 
     #[test]
     fn a_mob_alerts_once_then_fights_with_its_look_pose() {
         let legion = legionnaire();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         // Idle first, facing north after a step north.
-        timelines.advance(MOB, START, &pose(1.0, false), Some(&legion));
+        track.advance(START, &pose(1.0, false), Some(&legion));
         let north = MobPose {
             position: Position {
                 y: 847.0,
@@ -1850,7 +1820,7 @@ mod tests {
             },
             ..pose(1.0, false)
         };
-        timelines.advance(MOB, START + SPAWN_MS, &north, Some(&legion));
+        track.advance(START + SPAWN_MS, &north, Some(&legion));
         let seen = START + SPAWN_MS + MOVE_HOLD_MS;
         let fighting = MobPose {
             fighting: true,
@@ -1860,7 +1830,7 @@ mod tests {
             }),
             ..north
         };
-        let alert = timelines.advance(MOB, seen, &fighting, Some(&legion));
+        let alert = track.advance(seen, &fighting, Some(&legion));
         assert!(alert.alert_started, "the sim holds it for the alert");
         let step = alert.step.expect("a new fragment");
         let animation = animation_of(&step).expect("changed");
@@ -1872,10 +1842,10 @@ mod tests {
             animation.facing_gap.is_some_and(|gap| gap > 0.0),
             "it turns west"
         );
-        let later = timelines.advance(MOB, seen + TICK_MS, &fighting, Some(&legion));
+        let later = track.advance(seen + TICK_MS, &fighting, Some(&legion));
         assert!(!later.alert_started, "once only");
-        let after = timelines
-            .advance(MOB, seen + ALERT_MS, &fighting, Some(&legion))
+        let after = track
+            .advance(seen + ALERT_MS, &fighting, Some(&legion))
             .step
             .expect("the combat idle");
         let animation = animation_of(&after).expect("changed");
@@ -1890,13 +1860,8 @@ mod tests {
             Some(0.0),
             "retail: 0 at the next fragment"
         );
-        let ticking = timelines
-            .advance(
-                MOB,
-                seen + ALERT_MS + IDLE_STATE_MS,
-                &fighting,
-                Some(&legion),
-            )
+        let ticking = track
+            .advance(seen + ALERT_MS + IDLE_STATE_MS, &fighting, Some(&legion))
             .step
             .expect("a period");
         let Some(StepScope::Ticks {
@@ -1923,19 +1888,19 @@ mod tests {
         };
         let legion = legionnaire();
         let plain = tags(&[]);
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         // A mob of a tree that has a target in its first tick: its spawn fragment is alone.
         let fighting = tree_pose(Some(ALERT), plain, None);
-        timelines.advance(MOB, START, &fighting, Some(&legion));
-        let spawn = timelines
-            .advance(MOB, START + FIRST_STATE_DELAY_MS, &fighting, Some(&legion))
+        track.advance(START, &fighting, Some(&legion));
+        let spawn = track
+            .advance(START + FIRST_STATE_DELAY_MS, &fighting, Some(&legion))
             .step
             .expect("the first state");
         let animation = animation_of(&spawn).expect("changed");
         assert_eq!(animation.entry.fragment, legion.spawn.fragment);
         assert_eq!(animation.look_pose, None);
-        let alert = timelines
-            .advance(MOB, START + SPAWN_MS, &fighting, Some(&legion))
+        let alert = track
+            .advance(START + SPAWN_MS, &fighting, Some(&legion))
             .step
             .expect("the alert");
         assert!(animation_of(&alert).expect("changed").look_pose.is_some());
@@ -1945,8 +1910,8 @@ mod tests {
             fighting: false,
             ..tree_pose(Some(SLEEP), plain, None)
         };
-        let reset = timelines
-            .advance(MOB, START + SPAWN_MS + ALERT_MS, &at_task, Some(&legion))
+        let reset = track
+            .advance(START + SPAWN_MS + ALERT_MS, &at_task, Some(&legion))
             .step
             .expect("the place task");
         assert_eq!(animation_of(&reset).expect("changed").look_pose, None);
@@ -1955,8 +1920,8 @@ mod tests {
     #[test]
     fn thorpe_has_no_alert_and_no_look_pose() {
         let thorpe = thorpe();
-        let mut timelines = MobTimelines::default();
-        let frame = timelines.advance(MOB, START, &pose(1.0, true), Some(&thorpe));
+        let mut track = MobTrack::default();
+        let frame = track.advance(START, &pose(1.0, true), Some(&thorpe));
         assert!(!frame.alert_started);
         assert_eq!(
             frame.animation.and_then(|animation| animation.look_pose),
@@ -1967,21 +1932,21 @@ mod tests {
     #[test]
     fn the_card_is_fresh_and_the_first_state_starts_the_spawn_at_its_own_anchor() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
-        let card = timelines.advance(MOB, START, &pose(1.0, false), Some(&sailor));
+        let mut track = MobTrack::default();
+        let card = track.advance(START, &pose(1.0, false), Some(&sailor));
         assert!(
             card.fresh,
             "retail: the card of a fresh spawn carries no state"
         );
         assert_eq!(card.stamp.id, CARD_STATE_ID);
         assert_eq!((card.step, card.animation), (None, None));
-        let early = timelines.advance(MOB, START + TICK_MS, &pose(1.0, false), Some(&sailor));
+        let early = track.advance(START + TICK_MS, &pose(1.0, false), Some(&sailor));
         assert_eq!(
             early.step, None,
             "standing still, it waits for its first state"
         );
         let at = START + FIRST_STATE_DELAY_MS;
-        let frame = timelines.advance(MOB, at, &pose(1.0, false), Some(&sailor));
+        let frame = track.advance(at, &pose(1.0, false), Some(&sailor));
         assert!(!frame.fresh && frame.drawing);
         let step = frame.step.expect("the first state");
         assert_eq!(
@@ -2002,7 +1967,7 @@ mod tests {
         let frames: Vec<(bool, bool)> = (1..=DRAW_STATES + 1)
             .map(|tick| {
                 let now = at + u64::from(tick) * TICK_MS;
-                let frame = timelines.advance(MOB, now, &pose(1.0, false), Some(&sailor));
+                let frame = track.advance(now, &pose(1.0, false), Some(&sailor));
                 (frame.step.is_some(), frame.drawing)
             })
             .collect();
@@ -2011,7 +1976,7 @@ mod tests {
             [(true, true), (true, true), (false, false), (false, false)]
         );
         let later = at + IDLE_STATE_MS + 3 * TICK_MS;
-        let idle = timelines.advance(MOB, later, &pose(1.0, false), Some(&sailor));
+        let idle = track.advance(later, &pose(1.0, false), Some(&sailor));
         assert!(
             idle.step.is_some() && !idle.drawing,
             "then the idle period, no draw"
@@ -2021,13 +1986,13 @@ mod tests {
     #[test]
     fn an_idle_mob_sends_a_state_per_period_and_then_its_idle_fragment() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let idle = pose(1.0, false);
-        timelines.advance(MOB, START, &idle, Some(&sailor));
+        track.advance(START, &idle, Some(&sailor));
         let mut steps = Vec::new();
         for tick in 1..=60 {
             let now = START + tick * TICK_MS;
-            if let Some(step) = timelines.advance(MOB, now, &idle, Some(&sailor)).step {
+            if let Some(step) = track.advance(now, &idle, Some(&sailor)).step {
                 steps.push((now, step));
             }
         }
@@ -2067,21 +2032,21 @@ mod tests {
     #[test]
     fn a_moving_mob_sends_every_tick_with_its_position_and_walk() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         // Its alert plays first, while it stands.
-        timelines.advance(MOB, START, &pose(1.0, true), Some(&sailor));
+        track.advance(START, &pose(1.0, true), Some(&sailor));
         let start = START + ALERT_MS;
-        timelines.advance(MOB, start, &pose(1.0, true), Some(&sailor));
-        let first = timelines
-            .advance(MOB, start + TICK_MS, &pose(1.2, true), Some(&sailor))
+        track.advance(start, &pose(1.0, true), Some(&sailor));
+        let first = track
+            .advance(start + TICK_MS, &pose(1.2, true), Some(&sailor))
             .step
             .expect("moved");
         assert_eq!(
             scope_entry(&first).map(|entry| entry.fragment),
             Some(sailor.chase.fragment)
         );
-        let second = timelines
-            .advance(MOB, start + 2 * TICK_MS, &pose(1.4, true), Some(&sailor))
+        let second = track
+            .advance(start + 2 * TICK_MS, &pose(1.4, true), Some(&sailor))
             .step
             .expect("moved");
         assert_eq!(second.stamp.id, first.stamp.id + 1);
@@ -2101,14 +2066,14 @@ mod tests {
         /// Half a metre per state: retail's 2.1 m reach holds four of them.
         const STEP_M: f32 = 0.5;
         const STATES: u64 = 10;
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &pose(0.0, true), None);
+        let mut track = MobTrack::default();
+        track.advance(START, &pose(0.0, true), None);
         let places: Vec<StepPlace> = (1..=STATES)
             .filter_map(|n| {
                 #[allow(clippy::cast_precision_loss, reason = "a few states")]
                 let x = n as f32 * STEP_M;
-                timelines
-                    .advance(MOB, START + n * TICK_MS, &pose(x, true), None)
+                track
+                    .advance(START + n * TICK_MS, &pose(x, true), None)
                     .step?
                     .position
             })
@@ -2127,10 +2092,10 @@ mod tests {
     #[test]
     fn a_mob_faces_where_it_walks_then_turns_to_its_target_step_by_step() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &pose(1.0, true), Some(&sailor));
-        let east = timelines
-            .advance(MOB, START + TICK_MS, &pose(1.2, true), Some(&sailor))
+        let mut track = MobTrack::default();
+        track.advance(START, &pose(1.0, true), Some(&sailor));
+        let east = track
+            .advance(START + TICK_MS, &pose(1.2, true), Some(&sailor))
             .step
             .expect("moved");
         assert_eq!(east.facing, Some(-FRAC_PI_2), "walking east");
@@ -2147,31 +2112,31 @@ mod tests {
                 target: Some(north),
                 ..pose(1.2, true)
             };
-            let frame = timelines.advance(MOB, now, &standing, Some(&sailor));
+            let frame = track.advance(now, &standing, Some(&sailor));
             if let Some(next) = frame.step.and_then(|step| step.facing) {
                 assert!((next - facing).abs() <= TURN_PER_STATE_RAD + f32::EPSILON);
                 facing = next;
             }
         }
         assert!(facing.abs() < TURN_EPSILON_RAD, "it faces north: {facing}");
-        let frame = timelines.advance(MOB, now + TICK_MS, &pose(1.2, true), None);
+        let frame = track.advance(now + TICK_MS, &pose(1.2, true), None);
         assert_eq!(frame.facing, Some(facing), "the card faces the same way");
     }
 
     #[test]
     fn a_reaction_is_kept_for_the_swings_that_started_before_it() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
-        timelines.advance(MOB, START, &fighting, Some(&sailor));
+        track.advance(START, &fighting, Some(&sailor));
         let swing_started = START + SPAWN_MS;
-        assert!(!timelines.reeled_since(MOB, swing_started));
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        assert!(!track.reeled_since(swing_started));
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
         let reeled = swing_started + TICK_MS;
-        timelines.advance(MOB, reeled, &fighting, Some(&sailor));
-        assert!(timelines.reeled_since(MOB, swing_started));
+        track.advance(reeled, &fighting, Some(&sailor));
+        assert!(track.reeled_since(swing_started));
         assert!(
-            !timelines.reeled_since(MOB, reeled + 1),
+            !track.reeled_since(reeled + 1),
             "a later swing is not dropped"
         );
     }
@@ -2179,44 +2144,44 @@ mod tests {
     #[test]
     fn hits_play_a_light_then_a_heavy_reaction_then_the_limit_holds() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
-        timelines.advance(MOB, START, &fighting, Some(&sailor));
+        track.advance(START, &fighting, Some(&sailor));
         let fragment_of = |step: Option<MobStep>| match step.and_then(|step| step.scope) {
             Some(StepScope::Changed(animation)) => Some(animation.entry.fragment),
             _ => None,
         };
         let mut now = START + SPAWN_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let light = timelines.advance(MOB, now, &fighting, Some(&sailor)).step;
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        let light = track.advance(now, &fighting, Some(&sailor)).step;
         assert_eq!(
             fragment_of(light),
             Some(sailor.reactions.expect("known").0.front.fragment)
         );
         now += TICK_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let heavy = timelines.advance(MOB, now, &fighting, Some(&sailor)).step;
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        let heavy = track.advance(now, &fighting, Some(&sailor)).step;
         assert_eq!(
             fragment_of(heavy),
             Some(sailor.reactions.expect("known").1.front.fragment)
         );
         // While the limit runs, a hit does not start another reaction.
         now += CREATURE_REACTION_MS.1;
-        timelines.advance(MOB, now, &fighting, Some(&sailor));
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        track.advance(now, &fighting, Some(&sailor));
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
         now += TICK_MS;
-        let limited = timelines.advance(MOB, now, &fighting, Some(&sailor)).step;
+        let limited = track.advance(now, &fighting, Some(&sailor)).step;
         assert_ne!(
             fragment_of(limited),
             Some(sailor.reactions.expect("known").0.front.fragment)
         );
         // A creature without reactions does not reel.
         let plain = without_reactions();
-        let mut plains = MobTimelines::default();
-        plains.advance(MOB, START, &fighting, Some(&plain));
-        plains.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let step = plains
-            .advance(MOB, START + SPAWN_MS, &fighting, Some(&plain))
+        let mut plain_track = MobTrack::default();
+        plain_track.advance(START, &fighting, Some(&plain));
+        plain_track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        let step = plain_track
+            .advance(START + SPAWN_MS, &fighting, Some(&plain))
             .step;
         assert_eq!(fragment_of(step), Some(plain.combat_idle.fragment));
     }
@@ -2225,17 +2190,17 @@ mod tests {
     /// type `creature_type`, as true (it reeled) or false, per hit.
     fn reels(creature_type: Option<&str>, hits: usize, gap_ms: u64) -> Vec<bool> {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
-        timelines.advance(MOB, START, &fighting, Some(&sailor));
+        track.advance(START, &fighting, Some(&sailor));
         let limiter_count = limiter_chain_count(creature_type);
         let mut now = START + SPAWN_MS;
         (0..hits)
             .map(|_| {
-                timelines.hurt(MOB, at(0.0), limiter_count, NO_STUN);
-                timelines.advance(MOB, now, &fighting, Some(&sailor));
+                track.hurt(at(0.0), limiter_count, NO_STUN);
+                track.advance(now, &fighting, Some(&sailor));
                 now += gap_ms;
-                timelines.take_reaction(MOB).is_some()
+                track.take_reaction().is_some()
             })
             .collect()
     }
@@ -2264,20 +2229,20 @@ mod tests {
     #[test]
     fn a_swing_plays_the_attack_and_a_creature_without_fragments_sends_no_scope() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let fighting = pose(1.0, true);
-        timelines.advance(MOB, START, &fighting, None);
-        timelines.attacked(MOB);
-        let step = timelines
-            .advance(MOB, START + TICK_MS, &fighting, None)
+        track.advance(START, &fighting, None);
+        track.attacked();
+        let step = track
+            .advance(START + TICK_MS, &fighting, None)
             .step
             .expect("the attack starts");
         assert_eq!(step.scope, None);
-        let mut sailors = MobTimelines::default();
-        sailors.advance(MOB, START, &fighting, Some(&sailor));
-        sailors.attacked(MOB);
-        let step = sailors
-            .advance(MOB, START + TICK_MS, &fighting, Some(&sailor))
+        let mut sailor_track = MobTrack::default();
+        sailor_track.advance(START, &fighting, Some(&sailor));
+        sailor_track.attacked();
+        let step = sailor_track
+            .advance(START + TICK_MS, &fighting, Some(&sailor))
             .step
             .expect("the attack starts");
         let Some(StepScope::Changed(animation)) = step.scope else {
@@ -2290,28 +2255,28 @@ mod tests {
     #[test]
     fn the_anchor_moves_on_after_a_minute_and_a_dead_mob_plays_out_its_death() {
         let sailor = sailor();
-        let mut timelines = MobTimelines::default();
+        let mut track = MobTrack::default();
         let idle = pose(1.0, false);
-        timelines.advance(MOB, START, &idle, Some(&sailor));
+        track.advance(START, &idle, Some(&sailor));
         let later = START + ANCHOR_PERIOD_MS;
-        let step = timelines
-            .advance(MOB, later, &idle, Some(&sailor))
+        let step = track
+            .advance(later, &idle, Some(&sailor))
             .step
             .expect("due");
         assert!(step.anchored);
         assert_eq!(step.stamp.anchor_us, later * US_PER_MS);
         assert_eq!(step.stamp.offset_ms, 0);
         let dead = MobPose { dead: true, ..idle };
-        let death = timelines
-            .advance(MOB, later + TICK_MS, &dead, Some(&sailor))
+        let death = track
+            .advance(later + TICK_MS, &dead, Some(&sailor))
             .step
             .expect("death");
         assert_eq!(
             scope_entry(&death).map(|entry| entry.fragment),
             Some(sailor.death.fragment)
         );
-        let dying = timelines
-            .advance(MOB, later + TICK_MS + DEAD_STATE_MS, &dead, Some(&sailor))
+        let dying = track
+            .advance(later + TICK_MS + DEAD_STATE_MS, &dead, Some(&sailor))
             .step
             .expect("due");
         assert!(
@@ -2319,9 +2284,8 @@ mod tests {
             "the death fragment's ticks go on"
         );
         let death_ms = u64::from(SAILOR_DEATH_TICKS) * MS_PER_SECOND / TICKS_PER_SECOND;
-        let after = timelines
+        let after = track
             .advance(
-                MOB,
                 later + TICK_MS + death_ms + DEAD_STATE_MS,
                 &dead,
                 Some(&sailor),
@@ -2329,8 +2293,8 @@ mod tests {
             .step
             .expect("due");
         assert_eq!(after.scope, None, "then only the clock");
-        timelines.keep_only(&HashSet::new());
-        let again = timelines.advance(MOB, later, &idle, None);
+        track = MobTrack::default();
+        let again = track.advance(later, &idle, None);
         assert_eq!(
             (again.stamp.id, again.fresh),
             (CARD_STATE_ID, true),
@@ -2365,17 +2329,11 @@ mod tests {
         const FACING: f32 = 1.0;
         let boar = creature(&BOAR);
         let alerted = tags(&[0x22]);
-        let mut timelines = MobTimelines::default();
-        let card = timelines.advance(
-            MOB,
-            START,
-            &tree_pose(Some(GORE), alerted, None),
-            Some(&boar),
-        );
+        let mut track = MobTrack::default();
+        let card = track.advance(START, &tree_pose(Some(GORE), alerted, None), Some(&boar));
         assert!(card.fresh);
-        let first = timelines
+        let first = track
             .advance(
-                MOB,
                 START + FIRST_STATE_DELAY_MS,
                 &tree_pose(Some(GORE), alerted, None),
                 Some(&boar),
@@ -2388,8 +2346,7 @@ mod tests {
             "it spawns first"
         );
         let after_spawn = START + SPAWN_MS;
-        let frame = timelines.advance(
-            MOB,
+        let frame = track.advance(
             after_spawn,
             &tree_pose(Some(GORE), alerted, Some(FACING)),
             Some(&boar),
@@ -2407,8 +2364,7 @@ mod tests {
         );
         assert_eq!(step.facing, Some(FACING), "the tree's facing");
         assert!(!frame.alert_started, "a tree plays its own alert");
-        let again = timelines.advance(
-            MOB,
+        let again = track.advance(
             after_spawn + TICK_MS,
             &tree_pose(Some(TreeEntry { serial: 2, ..GORE }), alerted, Some(FACING)),
             Some(&boar),
@@ -2419,8 +2375,7 @@ mod tests {
             .and_then(scope_entry)
             .expect("a new start is a new entry");
         assert_eq!(entry.start_id, again.stamp.id);
-        let idle = timelines.advance(
-            MOB,
+        let idle = track.advance(
             after_spawn + 2 * TICK_MS,
             &tree_pose(None, alerted, Some(FACING)),
             Some(&boar),
@@ -2436,11 +2391,11 @@ mod tests {
     fn a_tree_mobs_reaction_and_death_come_from_the_timeline() {
         let risen = creature(&FTUE_RISEN);
         let calm = risen.calm_tags;
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &tree_pose(None, calm, None), Some(&risen));
+        let mut track = MobTrack::default();
+        track.advance(START, &tree_pose(None, calm, None), Some(&risen));
         let now = START + SPAWN_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
-        let frame = timelines.advance(MOB, now, &tree_pose(None, calm, None), Some(&risen));
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN);
+        let frame = track.advance(now, &tree_pose(None, calm, None), Some(&risen));
         let entry = frame
             .step
             .as_ref()
@@ -2451,16 +2406,16 @@ mod tests {
             risen.reactions.expect("reactions").0.front.fragment
         );
         assert_eq!(
-            timelines.take_reaction(MOB),
+            track.take_reaction(),
             Some(CREATURE_REACTION_MS.0),
             "its tree learns of the light reaction"
         );
-        assert_eq!(timelines.take_reaction(MOB), None, "once");
+        assert_eq!(track.take_reaction(), None, "once");
         let dead = MobPose {
             dead: true,
             ..tree_pose(None, calm, None)
         };
-        let frame = timelines.advance(MOB, now + TICK_MS, &dead, Some(&risen));
+        let frame = track.advance(now + TICK_MS, &dead, Some(&risen));
         let entry = frame
             .step
             .as_ref()
@@ -2474,18 +2429,18 @@ mod tests {
     fn boar_reaction(stun: u32) -> (Option<u64>, Vec<(u64, ScopeEntry)>) {
         let boar = creature(&BOAR);
         let fighting = pose(1.0, true);
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &fighting, Some(&boar));
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&boar));
         let hit = START + SPAWN_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, stun);
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, stun);
         let mut entries = Vec::new();
         let mut length_ms = None;
         for after in 0..=CREATURE_REACTION_MS.1 {
-            let frame = timelines.advance(MOB, hit + after, &fighting, Some(&boar));
+            let frame = track.advance(hit + after, &fighting, Some(&boar));
             if let Some(entry) = frame.step.as_ref().and_then(scope_entry) {
                 entries.push((after, entry));
             }
-            length_ms = length_ms.or_else(|| timelines.take_reaction(MOB));
+            length_ms = length_ms.or_else(|| track.take_reaction());
         }
         (length_ms, entries)
     }
@@ -2565,12 +2520,12 @@ mod tests {
         const SWITCH_MS: u64 = 187;
         let boar = creature(&BOAR);
         let fighting = pose(1.0, true);
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &fighting, Some(&boar));
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&boar));
         let hit = START + SPAWN_MS;
-        timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, SPEAR_STUN);
-        timelines.advance(MOB, hit, &fighting, Some(&boar));
-        let timeline = &timelines.by_mob[&MOB];
+        track.hurt(at(0.0), OTHER_LIMITER_CHAIN_COUNT, SPEAR_STUN);
+        track.advance(hit, &fighting, Some(&boar));
+        let timeline = &track.timeline.expect("its timeline");
         let later = hit + SWITCH_MS + AFTER_SWITCH_MS;
         assert_eq!(
             timeline.ticks_at(hit + SWITCH_MS),
@@ -2603,13 +2558,13 @@ mod tests {
     fn each_reaction_starts_a_new_entry() {
         let sailor = sailor();
         let fighting = pose(1.0, true);
-        let mut timelines = MobTimelines::default();
-        timelines.advance(MOB, START, &fighting, Some(&sailor));
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&sailor));
         let mut now = START + SPAWN_MS;
         let starts: Vec<Option<u16>> = (0..3)
             .map(|_| {
-                timelines.hurt(MOB, at(0.0), SOLO_LIMITER_CHAIN_COUNT, NO_STUN);
-                let frame = timelines.advance(MOB, now, &fighting, Some(&sailor));
+                track.hurt(at(0.0), SOLO_LIMITER_CHAIN_COUNT, NO_STUN);
+                let frame = track.advance(now, &fighting, Some(&sailor));
                 now += TICK_MS;
                 frame
                     .step

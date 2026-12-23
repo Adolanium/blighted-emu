@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
+use nw_bus::LayerId;
 use nw_common::config::{ConfigError, load_config};
 pub use nw_db::DatabaseConfig;
 use nw_protocol::aws_mirror::{
@@ -125,6 +126,10 @@ pub struct EdgeConfig {
     /// the day stays the `[cms]` file.
     #[serde(default)]
     pub website: Option<WebsiteConfig>,
+    /// NATS, internal only: the queue answer asks the world director for the layer of a character
+    /// there. Needed only for a world with `[[world.layers]]`.
+    #[serde(default)]
+    pub nats_url: Option<String>,
     /// Worlds, one `[[world]]` block each.
     #[serde(rename = "world")]
     pub worlds: Vec<WorldConfig>,
@@ -416,25 +421,61 @@ pub struct WorldConfig {
     pub refresh_interval_seconds: u64,
     /// Queue joins and refreshes allowed per account per minute.
     pub queue_requests_per_minute: u32,
+    /// The layers that run on machines of their own, one `[[world.layers]]` block each. A layer
+    /// that is not named here uses the world's gateway.
+    #[serde(default)]
+    pub layers: Vec<LayerConfig>,
+}
+
+/// A layer on a machine of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerConfig {
+    /// The layer's number.
+    pub number: LayerId,
+    /// `IPv4:port` of the `rep-gateway` on that machine: the players of the layer connect to it.
+    pub rep_address: String,
+    /// `IPv4:port` of the `ping_listen` of that `rep-gateway`: the launcher measures the way to
+    /// the layer there.
+    pub ping_address: String,
+}
+
+/// `text` as a socket address with a port, the value of config key `key`.
+fn socket_address(key: &'static str, text: &str) -> Result<SocketAddrV4, EdgeConfigError> {
+    let invalid = |reason: &str| EdgeConfigError::Invalid {
+        key,
+        reason: reason.to_owned(),
+    };
+    let address: SocketAddrV4 = text.parse().map_err(|_| invalid("must be IPv4:port"))?;
+    if address.port() == 0 {
+        return Err(invalid("port must not be 0"));
+    }
+    Ok(address)
 }
 
 impl WorldConfig {
     /// `rep_address` as a socket address.
     pub fn rep_socket_address(&self) -> Result<SocketAddrV4, EdgeConfigError> {
-        let address: SocketAddrV4 =
-            self.rep_address
-                .parse()
-                .map_err(|_| EdgeConfigError::Invalid {
-                    key: "world.rep_address",
-                    reason: "must be IPv4:port".to_owned(),
-                })?;
-        if address.port() == 0 {
-            return Err(EdgeConfigError::Invalid {
-                key: "world.rep_address",
-                reason: "port must not be 0".to_owned(),
-            });
+        socket_address("world.rep_address", &self.rep_address)
+    }
+
+    /// The machine of `layer`, when it has one of its own.
+    #[must_use]
+    pub fn layer(&self, layer: LayerId) -> Option<&LayerConfig> {
+        self.layers.iter().find(|of| of.number == layer)
+    }
+
+    /// Every gateway of the world: its own and those of its layers.
+    fn gateways(&self) -> Result<HashSet<SocketAddrV4>, EdgeConfigError> {
+        let mut gateways = HashSet::from([self.rep_socket_address()?]);
+        for layer in &self.layers {
+            socket_address("world.layers.ping_address", &layer.ping_address)?;
+            gateways.insert(socket_address(
+                "world.layers.rep_address",
+                &layer.rep_address,
+            )?);
         }
-        Ok(address)
+        Ok(gateways)
     }
 }
 
@@ -663,8 +704,20 @@ impl EdgeConfig {
                 return invalid("world.id", "world ids must be unique");
             }
             // One rep-gateway serves one world, so worlds cannot share its address.
-            if !rep_addresses.insert(world.rep_socket_address()?) {
-                return invalid("world.rep_address", "each world needs its own rep-gateway");
+            for gateway in world.gateways()? {
+                if !rep_addresses.insert(gateway) {
+                    return invalid("world.rep_address", "each world needs its own rep-gateway");
+                }
+            }
+            let mut layers = HashSet::new();
+            if !world.layers.iter().all(|layer| layers.insert(layer.number)) {
+                return invalid("world.layers.number", "layer numbers must be unique");
+            }
+            if !world.layers.is_empty() && self.nats_url.is_none() {
+                return invalid(
+                    "nats_url",
+                    "is required for [[world.layers]]: the world director names the layer there",
+                );
             }
             if world.capacity == 0 || world.refresh_interval_seconds == 0 {
                 return invalid(
@@ -792,6 +845,43 @@ max_connections = 5
             .replace(FIRST_WORLD_ID, SECOND_WORLD_ID)
             .replace(FIRST_REP_ADDRESS, SECOND_REP_ADDRESS);
         format!("{VALID}{second}")
+    }
+
+    /// [`VALID`] with a second layer on a machine of its own.
+    fn layered() -> String {
+        let nats = VALID.replace(
+            "log_filter = \"info\"\n",
+            "log_filter = \"info\"\nnats_url = \"nats://127.0.0.1:4222\"\n",
+        );
+        format!(
+            "{nats}\n[[world.layers]]\nnumber = 2\nrep_address = \"127.0.0.2:33435\"\n\
+             ping_address = \"127.0.0.2:80\"\n"
+        )
+    }
+
+    /// The world of [`layered`].
+    pub(crate) fn layered_world() -> WorldConfig {
+        load(&layered())
+            .expect("valid layered config")
+            .worlds
+            .remove(0)
+    }
+
+    #[test]
+    fn a_layer_on_its_own_machine_names_its_gateway() {
+        let world = layered_world();
+        let layer = |number: u16| world.layer(LayerId::try_from(number).expect("a layer"));
+        assert_eq!(layer(1), None, "the world's gateway serves it");
+        assert_eq!(layer(2).expect("named").rep_address, "127.0.0.2:33435");
+        refused(
+            &layered().replace("nats_url = \"nats://127.0.0.1:4222\"\n", ""),
+            "nats_url",
+        );
+        refused(
+            &layered().replace("127.0.0.2:80", "layer-2:80"),
+            "world.layers.ping_address",
+        );
+        assert!(load(&layered().replace("number = 2", "number = 0")).is_err());
     }
 
     /// The valid two-world configuration as a value.

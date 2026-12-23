@@ -21,6 +21,7 @@ use crate::game::{append_override_config, game_arguments, is_retail_prefix, open
 use crate::game::{checked_direct_launch, start_game};
 #[cfg(any(windows, test))]
 use crate::game::{checked_windows_launch, start_game_windows};
+use crate::layers::{self, Choices, WorldView};
 #[cfg(not(windows))]
 use crate::mirror::{NETWORK_DIR, write_network_files};
 use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
@@ -91,6 +92,10 @@ impl Status {
         )
     }
 
+    fn logged_in() -> Self {
+        Self::new(Tone::Ready, "logged in", "Press Play to start the game.")
+    }
+
     fn error(detail: impl Into<String>) -> Self {
         Self::new(Tone::Fault, "error", detail)
     }
@@ -153,8 +158,10 @@ pub fn auth_mode_name(mode: AuthMode) -> &'static str {
 
 /// Result of a [`Job`].
 pub enum Event {
-    /// Connected to the server typed as the string.
-    Connected(String, LauncherApi, LauncherInfo),
+    /// Connected to the server typed as the string, whose worlds have these layers.
+    Connected(String, LauncherApi, LauncherInfo, Vec<WorldView>),
+    /// The layers of the connected server's worlds, measured again.
+    Layers(Vec<WorldView>),
     /// Logged in with this launcher token.
     LoggedIn(String),
     /// The game process started.
@@ -193,8 +200,8 @@ fn failure(error: &ApiError) -> Event {
     }
 }
 
-/// The job that gets a game session key and starts the patched game directly on Windows (the
-/// loopback proxy is started first, by [`Session::play`]). Compiled on Linux too, so tests
+/// The job that tells the layer `choices`, gets a game session key and starts the patched game
+/// directly on Windows (the loopback proxy is started first, by [`Session::play`]). Compiled on Linux too, so tests
 /// type-check it, but used only on Windows.
 #[cfg(any(windows, test))]
 fn windows_play_job(
@@ -202,6 +209,7 @@ fn windows_play_job(
     info: LauncherInfo,
     token: String,
     options: LaunchOptions,
+    choices: Choices,
 ) -> impl FnOnce() -> Event + Send + 'static {
     move || {
         let launch = match checked_windows_launch(options.windows_launch()) {
@@ -215,8 +223,8 @@ fn windows_play_job(
             Ok(environment) => environment,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        let key = match api.play(&token) {
-            Ok(reply) => reply.game_session_key,
+        let key = match layers::session_key(&api, &info, &token, &choices) {
+            Ok(key) => key,
             Err(error) => return failure(&error),
         };
         match game_arguments(&info.launch_arguments, &key).and_then(|arguments| {
@@ -232,8 +240,8 @@ fn windows_play_job(
     }
 }
 
-/// The job that writes the private network files into `network_dir`, gets a game session key
-/// and starts the game under Proton inside `bwrap` (the loopback proxy is started first, by
+/// The job that writes the private network files into `network_dir`, tells the layer `choices`,
+/// gets a game session key and starts the game under Proton inside `bwrap` (the loopback proxy is started first, by
 /// [`Session::play`]). `settings_dir` holds the default prefix.
 #[cfg(not(windows))]
 fn linux_play_job(
@@ -241,6 +249,7 @@ fn linux_play_job(
     info: LauncherInfo,
     token: String,
     options: LaunchOptions,
+    choices: Choices,
     network_dir: PathBuf,
     settings_dir: PathBuf,
 ) -> impl FnOnce() -> Event + Send + 'static {
@@ -260,8 +269,8 @@ fn linux_play_job(
             Ok(files) => files,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        let key = match api.play(&token) {
-            Ok(reply) => reply.game_session_key,
+        let key = match layers::session_key(&api, &info, &token, &choices) {
+            Ok(key) => key,
             Err(error) => return failure(&error),
         };
         match game_arguments(&info.launch_arguments, &key).and_then(|arguments| {
@@ -412,6 +421,10 @@ pub struct View {
     pub code_needed: bool,
     /// The authenticator of the logged-in account, once read.
     pub authenticator: Option<AuthenticatorView>,
+    /// The connected server's worlds with more than one layer.
+    pub layers: Vec<WorldView>,
+    /// The layers the player chose by hand; the server chooses for the other worlds.
+    pub layer_choices: Choices,
     /// The launch options.
     pub options: LaunchOptions,
     /// The path options in page order, with their states.
@@ -458,6 +471,9 @@ pub struct Session {
     discord_code_state: Option<String>,
     /// The authenticator of the logged-in account, once read.
     authenticator: Option<AuthenticatorView>,
+    /// The connected server's worlds with more than one layer.
+    layers: Vec<WorldView>,
+    layer_choices: Choices,
 }
 
 impl Session {
@@ -481,6 +497,8 @@ impl Session {
             updating: false,
             discord_code_state: None,
             authenticator: None,
+            layers: Vec::new(),
+            layer_choices: Choices::new(),
         }
     }
 
@@ -543,17 +561,47 @@ impl Session {
                 return None;
             }
         };
-        self.connection = None;
-        self.discord_code_state = None;
-        self.authenticator = None;
+        self.leave();
         let server = self.server_input.clone();
         let status = Status::new(Tone::Busy, "connecting", format!("Connecting to {base}."));
         Some(self.begin(status, move || {
-            match LauncherApi::new(base).and_then(|api| api.info().map(|info| (api, info))) {
-                Ok((api, info)) => Event::Connected(server, api, info),
-                Err(error) => Event::Failed(error.to_string()),
-            }
+            let connected = LauncherApi::new(base).and_then(|api| {
+                let info = api.info()?;
+                let worlds = layers::read(&api, &info)?;
+                Ok(Event::Connected(server, api, info, worlds))
+            });
+            connected.unwrap_or_else(|error| Event::Failed(error.to_string()))
         }))
+    }
+
+    /// Forgets the connection and what it told.
+    fn leave(&mut self) {
+        self.connection = None;
+        self.discord_code_state = None;
+        self.authenticator = None;
+        self.layers.clear();
+        self.layer_choices.clear();
+    }
+
+    /// Reads the layers of the connected server again and measures the way to each.
+    pub fn read_layers(&mut self) -> Option<Job> {
+        if self.busy {
+            return None;
+        }
+        let (api, info, _) = self.logged_in_connection()?;
+        let status = Status::new(Tone::Busy, "layers", "Measuring the way to each layer.");
+        Some(self.begin(status, move || match layers::read(&api, &info) {
+            Ok(worlds) => Event::Layers(worlds),
+            Err(error) => failure(&error),
+        }))
+    }
+
+    /// The player plays `world_id` on `layer`, or on the layer the server chooses.
+    pub fn choose_layer(&mut self, world_id: String, layer: Option<u16>) {
+        match layer {
+            Some(layer) => self.layer_choices.insert(world_id, layer),
+            None => self.layer_choices.remove(&world_id),
+        };
     }
 
     /// Logs in, or makes the account first when `register` is set. `code` is the
@@ -721,6 +769,7 @@ impl Session {
             }
         }
         let options = self.settings.options.clone();
+        let choices = self.layer_choices.clone();
         let status = Status::new(
             Tone::Busy,
             "starting",
@@ -732,11 +781,12 @@ impl Session {
             info,
             token,
             options,
+            choices,
             self.settings_path.with_file_name(NETWORK_DIR),
             self.settings_dir(),
         );
         #[cfg(windows)]
-        let job = windows_play_job(api, info, token, options);
+        let job = windows_play_job(api, info, token, options, choices);
         Some(self.begin(status, job))
     }
 
@@ -771,9 +821,7 @@ impl Session {
             return;
         };
         self.settings.remove(&server);
-        self.connection = None;
-        self.discord_code_state = None;
-        self.authenticator = None;
+        self.leave();
         self.server_input.clear();
         self.status = Status::not_connected();
         self.save();
@@ -805,7 +853,7 @@ impl Session {
     pub fn apply(&mut self, event: Event) -> Option<Child> {
         self.busy = false;
         match event {
-            Event::Connected(server, api, info) => {
+            Event::Connected(server, api, info, worlds) => {
                 self.status = Status::new(
                     Tone::Ready,
                     "connected",
@@ -813,12 +861,23 @@ impl Session {
                 );
                 self.settings.connected(&server, &info.server_name);
                 self.connection = Some((api, info));
+                self.layers = worlds;
                 self.save();
                 None
             }
+            Event::Layers(worlds) => {
+                self.status = Status::logged_in();
+                self.layer_choices.retain(|world_id, chosen| {
+                    let world = worlds.iter().find(|world| world.world_id == *world_id);
+                    world.is_some_and(|world| {
+                        world.layers.iter().any(|layer| layer.layer == *chosen)
+                    })
+                });
+                self.layers = worlds;
+                None
+            }
             Event::LoggedIn(token) => {
-                self.status =
-                    Status::new(Tone::Ready, "logged in", "Press Play to start the game.");
+                self.status = Status::logged_in();
                 self.discord_code_state = None;
                 self.authenticator = None;
                 self.settings.set_token(Some(token));
@@ -842,8 +901,7 @@ impl Session {
                 None
             }
             Event::Authenticator(status) => {
-                self.status =
-                    Status::new(Tone::Ready, "logged in", "Press Play to start the game.");
+                self.status = Status::logged_in();
                 self.authenticator =
                     Some(status.map_or_else(AuthenticatorView::default, |status| {
                         AuthenticatorView {
@@ -1048,6 +1106,8 @@ impl Session {
                 .authenticator
                 .clone()
                 .filter(|_| self.settings.token().is_some()),
+            layers: self.layers.clone(),
+            layer_choices: self.layer_choices.clone(),
             options: self.settings.options.clone(),
             paths: self.path_views(),
             proton_builds: self
@@ -1079,9 +1139,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use nw_protocol::aws_mirror::{AwsMirror, CLIENT_PING_PORT};
-
     use super::*;
+    use crate::layers::LayerView;
+    use crate::layers::tests::info;
     use crate::patch_check::official_exe_for;
     use crate::patch_check::test_game::patched_game;
     use crate::settings::MemoryVault;
@@ -1104,18 +1164,9 @@ mod tests {
         LauncherApi::new("https://login.example.org".to_owned()).expect("api")
     }
 
-    fn info() -> LauncherInfo {
-        LauncherInfo {
-            server_name: "Test world".to_owned(),
-            auth_mode: AuthMode::Password,
-            allow_registration: true,
-            launch_arguments: Vec::new(),
-            aws_mirror: AwsMirror {
-                hosts: Vec::new(),
-                certificate_pem: String::new(),
-                ping_port: CLIENT_PING_PORT,
-            },
-        }
+    /// A connection to a server with one layer.
+    fn connected() -> Event {
+        Event::Connected("example.org".to_owned(), api(), info(), Vec::new())
     }
 
     /// A process that ends at once.
@@ -1134,7 +1185,13 @@ mod tests {
         // Building the job (without running it) type-checks the whole Windows start path on Linux;
         // a job must be `Send + 'static`.
         fn assert_send_static<T: Send + 'static>(_: &T) {}
-        let job = windows_play_job(api(), info(), "token".to_owned(), LaunchOptions::default());
+        let job = windows_play_job(
+            api(),
+            info(),
+            "token".to_owned(),
+            LaunchOptions::default(),
+            Choices::new(),
+        );
         assert_send_static(&job);
     }
 
@@ -1169,7 +1226,7 @@ mod tests {
     #[test]
     fn events_set_the_state_word_and_the_saved_settings() {
         let (_dir, mut session) = session();
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         assert_eq!(
             (session.status().tone, session.status().word),
             (Tone::Ready, "connected")
@@ -1200,7 +1257,7 @@ mod tests {
     #[test]
     fn a_saved_server_is_picked_renamed_and_removed() {
         let (_dir, mut session) = session();
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         session.rename(" ");
         assert_eq!(
             session.view().saved_name.as_deref(),
@@ -1259,7 +1316,7 @@ mod tests {
     fn play_and_log_out_need_a_login() {
         let (_dir, mut session) = session();
         assert!(session.play().is_none() && session.log_out().is_none());
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         assert!(session.play().is_none() && session.log_out().is_none());
         assert!(
             session
@@ -1268,11 +1325,58 @@ mod tests {
         );
     }
 
+    /// World `world` with `layers`.
+    fn world_of(layers: &[u16]) -> WorldView {
+        WorldView {
+            world_id: "world".to_owned(),
+            name: "World".to_owned(),
+            layers: layers
+                .iter()
+                .map(|&layer| LayerView {
+                    layer,
+                    players: 0,
+                    full: false,
+                    ping_ms: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_layer_choice_stays_while_the_layer_and_the_connection_live() {
+        let (_dir, mut session) = session();
+        session.apply(Event::Connected(
+            "example.org".to_owned(),
+            api(),
+            info(),
+            vec![world_of(&[1, 2])],
+        ));
+        session.apply(Event::LoggedIn("token".to_owned()));
+        let chosen = Choices::from([("world".to_owned(), 2)]);
+        session.choose_layer("world".to_owned(), Some(2));
+        assert_eq!(session.view().layer_choices, chosen);
+        assert!(session.read_layers().is_some());
+        session.apply(Event::Layers(vec![world_of(&[2, 3])]));
+        assert_eq!(session.view().layer_choices, chosen);
+        session.apply(Event::Layers(vec![world_of(&[1, 3])]));
+        assert!(session.view().layer_choices.is_empty(), "layer 2 is gone");
+        session.choose_layer("world".to_owned(), Some(3));
+        session.choose_layer("world".to_owned(), None);
+        assert!(
+            session.view().layer_choices.is_empty(),
+            "the server chooses"
+        );
+        session.choose_layer("world".to_owned(), Some(3));
+        assert!(session.connect("other.example.org").is_some());
+        let view = session.view();
+        assert!(view.layers.is_empty() && view.layer_choices.is_empty());
+    }
+
     #[test]
     fn a_discord_login_that_needs_a_code_waits_for_it() {
         let (_dir, mut session) = session();
         assert!(session.discord_code("123456").is_none(), "no login waits");
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         session.apply(Event::CodeNeeded("attempt".to_owned()));
         assert_eq!(session.status().word, "code needed");
         assert!(session.view().code_needed);
@@ -1296,7 +1400,7 @@ mod tests {
             session.authenticator_status().is_none(),
             "the authenticator needs a login"
         );
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         session.apply(Event::LoggedIn("token".to_owned()));
         assert_eq!(session.view().authenticator, None, "not read yet");
         assert!(session.authenticator_status().is_some());
@@ -1356,6 +1460,7 @@ mod tests {
             "serverInput",
             "protonSwitches",
             "codeNeeded",
+            "layerChoices",
         ] {
             assert!(json.get(key).is_some(), "{key}");
         }
@@ -1454,7 +1559,13 @@ mod tests {
             ..LaunchOptions::default()
         };
         let expected = require_current(&copy).expect_err("no copy").to_string();
-        let job = windows_play_job(api(), info(), "token".to_owned(), options.clone());
+        let job = windows_play_job(
+            api(),
+            info(),
+            "token".to_owned(),
+            options.clone(),
+            Choices::new(),
+        );
         assert_eq!(refusal(job()), expected);
         #[cfg(not(windows))]
         {
@@ -1465,6 +1576,7 @@ mod tests {
                 info(),
                 "token".to_owned(),
                 options,
+                Choices::new(),
                 network.clone(),
                 settings,
             );
@@ -1491,7 +1603,7 @@ mod tests {
         session.game_ended();
         assert!(session.connect("example.org").is_some());
         assert_eq!(session.begin_update(), Err(BUSY_REFUSAL));
-        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(connected());
         session.apply(Event::LoggedIn("token".to_owned()));
         assert_eq!(session.begin_update(), Ok(()));
         assert!(session.view().updating);

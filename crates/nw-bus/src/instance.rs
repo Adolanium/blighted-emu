@@ -9,7 +9,7 @@
 //!   [`crate::subject::social_group`], request/reply), then opens the instance on a free
 //!   instance sim of the level ([`InstanceCommand::Open`] on [`crate::subject::sim_instance`],
 //!   request/reply) or finds the group's open one, and answers [`InstanceReply`].
-//! - The players move with the handoff path (`HandoffOffer` with `enter_level`) to the instance
+//! - The players move with the handoff path (`HandoffOffer` with `enters_from`) to the instance
 //!   sim and back.
 //! - Each instance sim reports its instance in its heartbeat ([`InstanceBeat`]); the director
 //!   ends an instance that ran out of time or stayed empty ([`InstanceCommand::Close`]).
@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::layer::LayerId;
 use crate::message::{SimSlot, StoredPoint};
 
 /// Sim to director: open the instance of `game_mode` for the group of `requester`, or give back
@@ -192,6 +193,8 @@ pub enum EntranceRunNews {
         /// The starter's raid id; 0 when it is in no raid.
         #[serde(default)]
         raid: u64,
+        /// The layer of the entrance: only its players see the run there.
+        layer: Option<LayerId>,
     },
     /// A run ended.
     Ended {

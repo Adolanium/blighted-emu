@@ -30,13 +30,27 @@ const TRAVERSAL_NO_POINT: i64 = 0xc0;
 const TRAVERSAL_POINTS: i64 = 0x11c0;
 const TRAVERSAL_POINTS_END: i64 = 0x11c8;
 /// A point (ctx `0x13f0` `FUN_14489a430`): its kind ([`POINT_NONE`] or the index in
-/// [`PlayerState::points`](super::components::PlayerState)), its place, a vector of four floats
-/// whose last is not read, and the length of its top.
+/// [`PlayerState::points`](super::components::PlayerState)), its move, its place, a vector of
+/// four floats whose last is not read, the length of its top, the turn to its face and the height
+/// of its landing.
 const POINT_KIND: i64 = 0x0;
+const POINT_MOVE: i64 = 0x1;
 const POINT_PLACE: i64 = 0x10;
 const POINT_LENGTH: i64 = 0x20;
+const POINT_TURN: i64 = 0x24;
+const POINT_LANDING: i64 = 0x28;
 const POINT_BYTES: i64 = 0x30;
 const POINT_NONE: u128 = 3;
+/// The move of a point no climb took yet, one past the last of the script's
+/// (`FUN_144165c50`).
+const MOVE_NONE: u128 = 8;
+/// Where the input record holds the point of the climb that starts in it (on the wire
+/// `FUN_14416fc40`). On the server the script reads the move there (ctx `0x13f8`
+/// `FUN_14489a5b0`) and moves and turns the body by it (ctx `0xa38` `FUN_1448ac9b0`).
+const RECORD_CLIMB: i64 = 0x110;
+/// The ctx's entry `0xa30`: (ctx, kind, move) copies the point of the kind ahead, if there is
+/// one, to the input record with the move.
+const CHOOSE_CLIMB: u64 = 0x1_448a_8ef0;
 /// The kinds of traversal with a point: step up, vault and mantle, in the client's order.
 pub const TRAVERSAL_KINDS: usize = 3;
 
@@ -107,6 +121,11 @@ const CTX_EMOTES: i64 = 0xf0;
 /// the emote's own components and the network, so the server answers them.
 const EMOTE_STARTS: u64 = 0x1_448a_0550;
 const EMOTE_ENDS: u64 = 0x1_448a_0680;
+/// The ctx's entry `0x12f8` (`FUN_144891b90`): (ctx, name out, emote); the name of the emote's
+/// `FragmentName` (`FUN_1430396a0`: the row's text `+0x30`), which picks its sequence.
+const EMOTE_NAME: u64 = 0x1_4489_1b90;
+/// The emote of [`EMOTE_NAME`].
+const NAMED_EMOTE: usize = 2;
 /// The emote's argument.
 const EMOTE: usize = 1;
 
@@ -148,6 +167,11 @@ pub struct TraversalPoint {
     pub place: [f32; 3],
     /// How far its top runs along the way, m; 0 for a kind that has none.
     pub length_m: f32,
+    /// The turn from the body's front to the way into the face, rad, counter-clockwise seen
+    /// from above. The body makes it as the climb starts.
+    pub turn_rad: f32,
+    /// How high the landing past it lies over the feet, m; 0 for a kind that has none.
+    pub landing_m: f32,
 }
 
 /// The parts of the components the server writes to.
@@ -213,13 +237,14 @@ pub(super) fn connect(
     };
     let traversal = component(CACHE_TRAVERSAL)?;
     let music = component(CACHE_MUSIC)?;
+    let homing = component(components::CACHE_HOMING)?;
     let builder = component(CACHE_BUILDER)?;
     let entity = machine
         .read(builder.at(OWN_ENTITY_POINTER), QWORD)?
         .address()?;
     for field in (OWN_ENTITY..OWN_ENTITY + OWN_ENTITY_BYTES).step_by(QWORD as usize) {
         let value = machine.read(builder.at(field), QWORD)?;
-        for component in [alc, music] {
+        for component in [alc, music, homing] {
             machine.host.fill(component.at(field), QWORD, value)?;
         }
     }
@@ -243,15 +268,22 @@ pub(super) fn set(host: &mut PlayerHost, facets: FacetObjects) -> Result<(), Mac
     let (fast_travel, stealthed) = (state.fast_travel, state.stealthed);
     let mut at = facets.points;
     for (kind, point) in (0_u128..).zip(points) {
-        let Some(TraversalPoint { place, length_m }) = point else {
+        let Some(point) = point else {
             continue;
         };
         host.fill(at.at(POINT_KIND), BYTE, Value::Bits(kind))?;
-        for (axis, value) in (0_i64..).zip(place.into_iter().chain([0.0])) {
+        host.fill(at.at(POINT_MOVE), BYTE, Value::Bits(MOVE_NONE))?;
+        for (axis, value) in (0_i64..).zip(point.place.into_iter().chain([0.0])) {
             let axis = at.at(POINT_PLACE + axis * i64::from(DWORD));
             host.fill(axis, DWORD, Value::of_float(value))?;
         }
-        host.fill(at.at(POINT_LENGTH), DWORD, Value::of_float(length_m))?;
+        for (field, value) in [
+            (POINT_LENGTH, point.length_m),
+            (POINT_TURN, point.turn_rad),
+            (POINT_LANDING, point.landing_m),
+        ] {
+            host.fill(at.at(field), DWORD, Value::of_float(value))?;
+        }
         at = at.at(POINT_BYTES);
     }
     host.fill(
@@ -262,6 +294,32 @@ pub(super) fn set(host: &mut PlayerHost, facets: FacetObjects) -> Result<(), Mac
     components::write_flag(host, facets.housing.at(HOUSING_FAST_TRAVEL), fast_travel)?;
     let look = if stealthed { OWN_LOOK } else { 0 };
     host.fill(facets.stealth.at(STEALTH_LOOK), BYTE, Value::Bits(look))
+}
+
+/// Gives the climb of the input record of `objects` the server's own point of its kind, or no
+/// kind when the server has none: the client says which climb it starts and with which move, never
+/// where it is.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the record cannot be read or the client's code fails.
+pub(super) fn place_climb(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+) -> Result<(), MachineError> {
+    let climb = objects.record.at(RECORD_CLIMB);
+    let kind = machine.read(climb.at(POINT_KIND), BYTE)?.bits()?;
+    if kind == POINT_NONE {
+        return Ok(());
+    }
+    let chosen = machine.read(climb.at(POINT_MOVE), BYTE)?;
+    machine.write(climb.at(POINT_KIND), BYTE, Value::Bits(POINT_NONE))?;
+    machine.write(climb.at(POINT_MOVE), BYTE, Value::Bits(MOVE_NONE))?;
+    machine.run(
+        CHOOSE_CLIMB,
+        &Arguments::integers(&[Value::Address(objects.ctx), Value::Bits(kind), chosen]),
+    )?;
+    Ok(())
 }
 
 fn set_emote(
@@ -276,7 +334,7 @@ fn set_emote(
 /// Whether the server answers the client function `address` of this module: the table leaves it
 /// out.
 pub(super) const fn is_host_entry(address: u64) -> bool {
-    matches!(address, EMOTE_STARTS | EMOTE_ENDS)
+    matches!(address, EMOTE_STARTS | EMOTE_ENDS | EMOTE_NAME)
 }
 
 /// The answer to a call of this module; `None` for any other function.
@@ -303,6 +361,15 @@ pub(super) fn answer(
             );
         }
         EMOTE_ENDS => return Some(play_emote(machine, arguments, None)),
+        EMOTE_NAME => {
+            return Some(
+                low_dword(arguments.integers[NAMED_EMOTE]).and_then(|emote| {
+                    let fragments = &machine.host.components.tables.emote_fragments;
+                    let fragment = fragments.get(&emote).copied();
+                    super::extras::give_name(machine, arguments, fragment)
+                }),
+            );
+        }
         _ => return None,
     };
     Some(answered)
@@ -482,6 +549,7 @@ mod local_data_tests {
             points[ahead] = Some(TraversalPoint {
                 place: [1.0, 2.0, 3.0],
                 length_m: 0.5,
+                ..TraversalPoint::default()
             });
             let state = PlayerState {
                 points,
@@ -506,6 +574,71 @@ mod local_data_tests {
                     asked == ahead,
                     "kind {asked} with a point of kind {ahead}"
                 );
+            }
+        }
+    }
+
+    /// The climb of a record keeps the client's kind and move and takes the server's own place
+    /// for the one the client sends; a kind the server has no point for is no climb.
+    #[test]
+    fn a_climb_of_a_record_starts_at_the_servers_own_point() {
+        const MANTLE: usize = 2;
+        const MANTLE_LOW: u128 = 7;
+        const SENT: [f32; 2] = [900.0, 901.0];
+        const OWN: TraversalPoint = TraversalPoint {
+            place: [10.0, 20.0, 30.0],
+            length_m: 0.0,
+            turn_rad: 0.25,
+            landing_m: 0.0,
+        };
+        /// A height and an angle travel as 16 bits.
+        const WIRE_STEP: f32 = 0.02;
+        let (mut machine, objects) = connected();
+        let climb = objects.record.at(RECORD_CLIMB);
+        for own in [true, false] {
+            let mut points = [None; TRAVERSAL_KINDS];
+            points[MANTLE] = own.then_some(OWN);
+            let state = PlayerState {
+                points,
+                ..PlayerState::default()
+            };
+            give(&mut machine, &objects, state);
+            let sent = [(POINT_KIND, MANTLE as u128), (POINT_MOVE, MANTLE_LOW)];
+            for (field, value) in sent {
+                machine
+                    .write(climb.at(field), BYTE, Value::Bits(value))
+                    .unwrap();
+            }
+            for (axis, value) in (0_i64..).zip(SENT) {
+                let axis = climb.at(POINT_PLACE + axis * i64::from(DWORD));
+                machine.write(axis, DWORD, Value::of_float(value)).unwrap();
+            }
+            place_climb(&mut machine, &objects).unwrap();
+            let byte = |machine: &mut Machine<'_, PlayerHost>, field| {
+                machine.read(climb.at(field), BYTE).unwrap().bits().unwrap()
+            };
+            let took = [
+                byte(&mut machine, POINT_KIND),
+                byte(&mut machine, POINT_MOVE),
+            ];
+            if !own {
+                assert_eq!(took, [POINT_NONE, MOVE_NONE]);
+                continue;
+            }
+            assert_eq!(took, [MANTLE as u128, MANTLE_LOW]);
+            let [x, y, z] = OWN.place;
+            for (field, value) in [
+                (POINT_PLACE, x),
+                (POINT_PLACE + i64::from(DWORD), y),
+                (POINT_PLACE + 2 * i64::from(DWORD), z),
+                (POINT_TURN, OWN.turn_rad),
+            ] {
+                let read = machine
+                    .read(climb.at(field), DWORD)
+                    .unwrap()
+                    .float()
+                    .unwrap();
+                assert!((read - value).abs() < WIRE_STEP, "{field:#x}: {read}");
             }
         }
     }

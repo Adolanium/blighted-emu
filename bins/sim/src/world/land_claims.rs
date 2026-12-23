@@ -63,13 +63,13 @@
 
 use std::collections::BTreeMap;
 
-use nw_bus::ConnectionRef;
+use nw_bus::{ConnectionRef, LayerId};
 use nw_content::crafting::RecipeDetails;
 use nw_db::{
     ControlPoint, DbError, PgPool, TerritoryConflict, TerritoryOwner, TerritoryWar,
     UPKEEP_INTERVAL_MS, add_influence, add_project_points, clear_territory_owner, control_points,
-    set_territory_owner, store_control_point, territory_conflicts, territory_owners,
-    territory_wars,
+    running_captures, set_territory_owner, store_capture, store_control_point, territory_conflicts,
+    territory_owners, territory_wars,
 };
 use nw_messages::gde::AssetId;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -85,7 +85,7 @@ use nw_messages::{
 use uuid::Uuid;
 
 use super::SimWorld;
-use super::control_points::ControlPointStore;
+use super::control_points::{ControlChange, ControlPointStore};
 use super::crafting::CARD_COMPONENT;
 use super::town_projects::ProjectPoints;
 use super::wars::{WarAnswer, WarJob};
@@ -257,12 +257,13 @@ pub(crate) struct TerritoryJob {
     /// The darkness and the upgrades read with the wars ([`super::invasions`]).
     dominion: Option<super::invasions::Dominion>,
     /// The control point changes to store ([`super::control_points`]).
-    control_writes: Vec<ControlPoint>,
+    control_writes: Vec<ControlChange>,
 }
 
 impl TerritoryJob {
-    /// Runs the job against the world database.
-    pub(crate) async fn run(mut self, world: &PgPool) -> TerritoryDone {
+    /// Runs the job against the world database for a sim of `layer`; `None` for a sim that all
+    /// layers share, where no fort is taken.
+    pub(crate) async fn run(mut self, world: &PgPool, layer: Option<LayerId>) -> TerritoryDone {
         for gain in std::mem::take(&mut self.gains) {
             let InfluenceGain {
                 territory,
@@ -277,9 +278,16 @@ impl TerritoryJob {
                 tracing::error!(%error, territory, points, "influence gain not stored; lost");
             }
         }
-        for point in std::mem::take(&mut self.control_writes) {
-            if let Err(error) = store_control_point(world, &point).await {
-                tracing::error!(%error, entry = point.index, "control point not stored; lost");
+        for change in std::mem::take(&mut self.control_writes) {
+            let stored = match (change, layer) {
+                (ControlChange::Taken(point), _) => store_control_point(world, &point).await,
+                (ControlChange::Capture { entry, faction }, Some(layer)) => {
+                    store_capture(world, layer.number(), entry, faction).await
+                }
+                (ControlChange::Capture { .. }, None) => Ok(()),
+            };
+            if let Err(error) = stored {
+                tracing::error!(%error, ?change, "control point not stored; lost");
             }
         }
         for gain in std::mem::take(&mut self.points) {
@@ -315,7 +323,7 @@ impl TerritoryJob {
                 (
                     Some((answers, territory_wars(world, now_ms).await)),
                     Some(territory_conflicts(world, now_ms).await),
-                    Some(control_points(world).await),
+                    Some(read_control_points(world, layer).await),
                 )
             }
         };
@@ -339,6 +347,16 @@ impl TerritoryJob {
     }
 }
 
+/// The control points of the world and the captures that run on `layer`.
+async fn read_control_points(world: &PgPool, layer: Option<LayerId>) -> PointsRead {
+    let points = control_points(world).await?;
+    let captures = match layer {
+        Some(layer) => running_captures(world, layer.number()).await?,
+        None => BTreeMap::new(),
+    };
+    Ok((points, captures))
+}
+
 /// What a [`TerritoryJob`] found: whether its change was made (false: no such company, or no
 /// owner to clear) and every owner after it.
 #[derive(Debug)]
@@ -351,11 +369,14 @@ pub(crate) struct TerritoryDone {
     /// The races and conflicts, read with the wars.
     conflicts: Option<Result<Vec<TerritoryConflict>, DbError>>,
     /// The control points, read with the wars.
-    points: Option<Result<Vec<ControlPoint>, DbError>>,
+    points: Option<PointsRead>,
 }
 
 /// The answers of a job's war jobs and the wars read after them.
 type WarsDone = (Vec<WarAnswer>, Result<Vec<TerritoryWar>, DbError>);
+
+/// The control points and the faction of each running capture by point.
+type PointsRead = Result<(Vec<ControlPoint>, BTreeMap<u8, u8>), DbError>;
 
 /// The upkeep of an owned claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,7 +773,7 @@ impl Territories {
             None => {}
         }
         match done.points {
-            Some(Ok(read)) => self.control.read(read),
+            Some(Ok((points, captures))) => self.control.read(points, captures),
             Some(Err(error)) => tracing::warn!(%error, "control points not read"),
             None => {}
         }

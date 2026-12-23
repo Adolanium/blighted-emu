@@ -29,6 +29,7 @@
         </aside>
         <canvas id="map" class="map"></canvas>
         <div class="map-tools">
+          <label id="world-layer-box" hidden>World <select id="world-layer" aria-label="World layer"></select></label>
           <label><input type="checkbox" id="trails" checked> Trails</label>
           <details class="map-layers-menu">
             <summary>Layers</summary>
@@ -144,6 +145,15 @@
             <h2 class="drawer-title">Server details</h2>
           <section class="servers" id="pages" aria-label="Metrics pages"></section>
           <div class="facts minor" id="tiles-more"></div>
+          <div class="gm-panel">
+            <h2>Map blocks</h2>
+            <p class="hint">Gives a block of the map to another sim while the world runs. The players in it stay in the game. Right-click the map to pick a block.</p>
+            <form class="gm" id="gm-move-block">
+              <select id="gm-block" aria-label="map block"></select>
+              <select id="gm-block-to" aria-label="sim that takes the block"></select>
+              <button type="submit">Move the block</button>
+            </form>
+          </div>
           <div class="cpu-line">
             <p class="cpu-help">CPU use: how hard each program works. 100 % is one full CPU core. "Bots" is the fake players, not server work. Unknown: the program is not running.</p>
             <div class="facts minor" id="cpu"></div>

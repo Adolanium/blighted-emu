@@ -3,13 +3,15 @@
 //! makes the permission of each command that `capabilities/default.json` grants the page.
 
 /// The commands of `src/commands.rs`, in the order `main.rs` registers them.
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 18] = [
     "view",
     "connect",
     "rename_server",
     "remove_server",
     "log_in",
     "discord_log_in",
+    "read_layers",
+    "choose_layer",
     "play",
     "log_out",
     "set_options",

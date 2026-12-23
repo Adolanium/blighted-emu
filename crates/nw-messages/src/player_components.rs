@@ -64,7 +64,7 @@ use crate::social::states::{
     GROUPS_STATE_TYPE_INDEX, GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX, GroupsState,
     GuildsState, SocialState,
 };
-use crate::stat_multipliers::STAT_MULTIPLIER_TABLE_TYPE_INDEX;
+use crate::stat_multipliers::{PLAIN_STAT_MULTIPLIER, STAT_MULTIPLIER_TABLE_TYPE_INDEX};
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX;
 use crate::title_choice::{SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX, ShownSocial};
@@ -180,7 +180,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (28, COMBAT_STATUS_TYPE_INDEX),
     (29, 6234),
     (REACTION_TRACKING_COMPONENT, REACTION_TRACKING_TYPE_INDEX),
-    (32, 2895),
+    (MAGIC_COMPONENT, MAGIC_TYPE_INDEX),
     (crate::loot::LOOT_TRACKER_COMPONENT, LOOT_TRACKER_TYPE_INDEX),
     (34, 4913),
     (35, 3765),
@@ -297,10 +297,19 @@ const STEALTH_TYPE_INDEX: u64 = 6883;
 /// The player component of the stealth state (retail own and other players: 8).
 const STEALTH_COMPONENT: u64 = 8;
 
-/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState` (component 1).
+/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState`: slot 0 child 0 the
+/// points, child 1 the most, child 2 when they clear.
 const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
-/// Type index of `MB::MagicComponentReplicatedState` (component 32).
+/// The player component of the points state.
+const POINTS_ACCUMULATOR_COMPONENT: u64 = 1;
+const POINTS_CHILD: u8 = 1;
+const MOST_POINTS_CHILD: u8 = 1 << 1;
+const POINTS_CLEAR_CHILD: u8 = 1 << 2;
+/// Type index of `MB::MagicComponentReplicatedState`: slot 0 child 0 the raycast state of the
+/// spell's place, child 1 the channel's.
 const MAGIC_TYPE_INDEX: u64 = 2895;
+/// The player component of the magic state.
+const MAGIC_COMPONENT: u64 = 32;
 /// Type index of `Javelin::InstancedSlayerScriptReplicatedState` (component 29).
 const INSTANCED_SLAYER_SCRIPT_TYPE_INDEX: u64 = 6234;
 /// Type index of `MB::RewardTrackComponentReplicatedState` (component 34).
@@ -428,8 +437,6 @@ const RETAIL_FIRST_BODIES: [(u64, &[u8]); 5] = [
 
 /// The stats of the stat multiplier table (`StatMultiplierData` rows, keys 1 to 84).
 const STAT_MULTIPLIERS: u8 = 84;
-/// The multiplier of a stat that nothing changes: 1.0 in ten-thousandths.
-const PLAIN_STAT_MULTIPLIER: u32 = 10_000;
 /// The keys whose entry carries the flag 1 (Observed in both new-character cards; Inferred from
 /// the row order: the "Max" stats, `MaxHealth`, `MaxFood`, `MaxDrink`, `MaxStamina`, `MaxMana`,
 /// `PhysicalArmorMaxHealth`).
@@ -1248,6 +1255,65 @@ pub fn stealth_member(stealthed: bool) -> BundleMember {
     child_0_member(STEALTH_COMPONENT, STEALTH_TYPE_INDEX, u8::from(stealthed))
 }
 
+/// The magic state with the raycast state `state` of the spell's place, big-endian (retail own:
+/// `010100000001` at the aim, `010100000002` with the place, `0101ffffffff` for none).
+pub fn spell_place_member(state: i32) -> BundleMember {
+    let mut body = vec![crate::slots::SLOT_0, CHILD_0];
+    body.extend(state.to_be_bytes());
+    BundleMember {
+        component: MAGIC_COMPONENT,
+        state: MemberState::Recorded {
+            class: MAGIC_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
+/// What changed of a player's combo points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ComboPointsChange {
+    /// The points.
+    pub points: Option<f32>,
+    /// The most the drawn weapon gives, 0 for a weapon with none.
+    pub most: Option<u32>,
+    /// When they clear, server time in ns; 0 with no points.
+    pub clears_ns: Option<u64>,
+}
+
+/// The combo points state with `change`, big-endian (retail own, `WEAPON-CODEX` and a dagger
+/// capture: `010200000006` as the dagger comes out, `01053f800000…` at a hit, `0104…` at a hit
+/// with all 6, `0105` and zeros 10 s after the last).
+pub fn combo_points_member(change: ComboPointsChange) -> BundleMember {
+    let children = [
+        (
+            POINTS_CHILD,
+            change.points.map(|points| points.to_be_bytes().to_vec()),
+        ),
+        (
+            MOST_POINTS_CHILD,
+            change.most.map(|most| most.to_be_bytes().to_vec()),
+        ),
+        (
+            POINTS_CLEAR_CHILD,
+            change.clears_ns.map(|ns| ns.to_be_bytes().to_vec()),
+        ),
+    ];
+    let mut body = vec![crate::slots::SLOT_0, 0];
+    for (child, value) in children {
+        if let Some(value) = value {
+            body[1] |= child;
+            body.extend(value);
+        }
+    }
+    BundleMember {
+        component: POINTS_ACCUMULATOR_COMPONENT,
+        state: MemberState::Recorded {
+            class: POINTS_ACCUMULATOR_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
 /// The name tag state with `replicatedHideLevel` `hide_level` ([`NAME_TAG_IDLE`],
 /// [`NAME_TAG_GATHERING`]): slot 0, child 0, the big-endian value. Retail sends the own player
 /// and the other players near the same change (29 changes on 5 other players in 3 sessions,
@@ -1809,6 +1875,31 @@ mod tests {
         };
         let read = BundlePayload::decode(&payload.encode().expect("payload")).expect("read");
         assert_eq!(read.groups[0].members, members);
+    }
+
+    /// Retail bodies of `WEAPON-CODEX`.
+    #[test]
+    fn combo_points_are_written_as_retail() {
+        let body = |change| match combo_points_member(change).state {
+            MemberState::Recorded { body, .. } => hex::encode(body),
+            other => panic!("not recorded: {other:?}"),
+        };
+        let most = ComboPointsChange {
+            most: Some(6),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(most), "010200000006");
+        let hit = ComboPointsChange {
+            points: Some(1.0),
+            clears_ns: Some(842_860_677_457_992_457),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(hit), "01053f8000000bb271520b075b09");
+        let full = ComboPointsChange {
+            points: None,
+            ..hit
+        };
+        assert_eq!(body(full), "01040bb271520b075b09");
     }
 
     /// The first bodies of the new character of newchar-retail-2026-09-18 (open-world card,

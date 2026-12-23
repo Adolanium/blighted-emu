@@ -21,39 +21,34 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::{EffectRepeat, PlayerStatusEffect};
 use nw_content::item_rules::Consumable;
-use nw_content::passive_abilities::EffectMatch;
+use nw_content::passive_abilities::{EffectMatch, Trigger};
 use nw_content::perk_effects::PerkEffects;
-use nw_content::status_effects::{
-    Control, JumpModifier, RowKey, StatusEffectRule, StatusEffectRules,
-};
+use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
 use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
+use nw_messages::stat_multipliers::{
+    MOVE_SPEED_STAT, PLAIN_STAT_MULTIPLIER, SPRINT_SPEED_STAT, StatMultiplierTableState,
+};
 use nw_messages::{
     BundleMember, DamageDealtMsg, DamageItem, EffectMap, HIT_TAG, LocalEffect, MemberState,
     NEUTRAL_SCALE, OnDamageMsg, RemoteEffect, STATUS_EFFECTS_COMPONENT, ServerMessage,
     StatusEffectsState,
 };
 use nw_sim_core::EquipLoad;
+use nw_sim_core::slayer_script::components::StatMultipliers;
 
 use super::attack::Vitals;
 use super::gear::{server_ms_of, unix_ns};
 use super::governance::claim_of;
+use super::passives::EventCause;
+use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
-use super::{EQUIP_LOAD_SLOTS, Player, SimWorld, send_now};
+use super::{EQUIP_LOAD_SLOTS, MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::HeldEffects;
 use crate::objectives::Event;
 
-/// The sprint delay that a reload, a shot, an attack or a landing puts on (`NoSprint`, 0.85 s).
-/// The sprint lists test it by name (`Sprint_Start`, `Sprint`: `Not StatusEffect`), so it keeps
-/// a new sprint from starting; the engine test `IfCanSprint` does not read it. Observed (retail client traces 2026-12-16 a, b and d and
-/// 2026-12-17 a): after a dodge the musket reload started again and `Sprint_Start` waited the
-/// delay's 0.85 s (2 of 2), yet 2 of 2 `Nav_Stop` starts at 4.5 m/s or more with the delay on
-/// picked the `Sprint` row (2026-12-16 d record 6784, `Nav_Stop_2H_Ranged_Stand_Sprint`); ours
-/// read `IfCanSprint` false and played the `Run` row. Whether the other `NoSprint` effects stop
-/// `IfCanSprint`: Unknown.
-const SPRINT_DELAY_EFFECT: &str = "Sprint_Delay_Timer";
 /// The effect of a hurt player out of combat (`BaseDuration` 180, `Health` 40 a second; retail
 /// removed it at the first hit taken). It starts out of combat below the max health (retail
 /// `newchar-retail-2026-09-18`: 32 to 66 ms after the combat flag went to 0 at 766.472 s,
@@ -80,10 +75,13 @@ const NO_END_LEAD_TICKS: u64 = 30;
 const TICK_WRAP: u64 = 1 << 16;
 /// Milliseconds per second.
 const MS_PER_SECOND: u64 = 1_000;
+/// A PC that slept or a clock set forward skips hours of server time in one tick. Effects pay
+/// only the ticks of its newest part. Retail's own limit: Unknown.
+const LONGEST_PAID_STANDSTILL_MS: u64 = 10 * MS_PER_SECOND;
 /// The version of the state a player gets before the first change.
 const FIRST_VERSION: u64 = 1;
 /// The potency of an effect that nothing scales.
-const PLAIN_POTENCY: f64 = 1.0;
+pub(super) const PLAIN_POTENCY: f64 = 1.0;
 
 /// What added an effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +107,40 @@ pub(super) enum GainKind {
     Azoth,
 }
 
+/// The cast whose spell gave an effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct CastOf {
+    /// The damage row of the spell.
+    pub(super) row: Option<RowKey>,
+    /// When the spell opened or got to its target: the same for all it gives its effects to.
+    pub(super) at_ms: u64,
+}
+
+/// Who gives the effects of a spell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SpellGiver {
+    /// The entity number of the caster.
+    pub(super) source: u64,
+    /// The hit of the spell, for `HealthModifierDamageBased`.
+    pub(super) hit_amount: f64,
+    /// The cast; `None` for effects that no `OnHealed` row asks the spell of.
+    pub(super) cast: Option<CastOf>,
+}
+
+impl SpellGiver {
+    /// The caster `source` of a spell that hits for `hit_amount`.
+    pub(super) const fn plain(source: u64, hit_amount: f64) -> Self {
+        Self {
+            source,
+            hit_amount,
+            cast: None,
+        }
+    }
+}
+
+/// The category of the effects a friend's spell takes off (`Debuff`), lowercase.
+const DEBUFF_CATEGORY: &str = "debuff";
+
 /// One application of an effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Application {
@@ -122,20 +154,52 @@ pub(super) struct Application {
     pub(super) duration_ms: Option<u64>,
     /// The hit that applied it, for `HealthModifierDamageBased`.
     pub(super) hit_amount: f64,
+    /// The share the abilities of what applied it add to its time ([`super::standing`]).
+    pub(super) time_share: f64,
+    /// The cast that applied it.
+    pub(super) cast: Option<CastOf>,
+    /// The input record in which the holder's script put it on: its end is a record too.
+    pub(super) record: Option<OwnRecord>,
 }
 
 impl Application {
     /// An application by `source` of plain potency, without a hit.
-    const fn plain(source: u64) -> Self {
+    pub(super) const fn plain(source: u64) -> Self {
         Self {
             source,
             origin: Origin::World,
             potency: PLAIN_POTENCY,
             duration_ms: None,
             hit_amount: 0.0,
+            time_share: 0.0,
+            cast: None,
+            record: None,
         }
     }
 }
+
+/// An input record in which a player's script puts an effect on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnRecord {
+    /// Its number.
+    pub(super) counter: u16,
+    /// How many records the client makes in a second.
+    pub(super) per_second: u64,
+}
+
+impl OwnRecord {
+    /// The first record without an effect of `duration_ms`: the client counts its whole records,
+    /// rounded (`FUN_142a29f30`, half up). `None` for a time past the span a number can tell.
+    fn end_of(self, duration_ms: u64) -> Option<u16> {
+        let records = (duration_ms * self.per_second + MS_PER_SECOND / 2) / MS_PER_SECOND;
+        let records = u16::try_from(records).ok()?;
+        (records < RECORDS_AHEAD).then(|| self.counter.wrapping_add(records))
+    }
+}
+
+/// Half the span of the record numbers: a number is past another below this distance
+/// (`FUN_142a28a50`).
+const RECORDS_AHEAD: u16 = 0x7fff;
 
 /// One effect a holder has.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +219,10 @@ struct Held {
     /// When its next vitals change comes.
     next_tick_ms: Option<u64>,
     hit_amount: f64,
+    /// The cast that applied it last.
+    cast: Option<CastOf>,
+    /// The input record from which it is over ([`Application::record`]).
+    ends_record: Option<u16>,
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
@@ -175,6 +243,9 @@ struct Kept {
     runs_offline: bool,
 }
 
+/// An effect that another adds, by CRC-32, with what applied that one: its source and its cast.
+type FollowUp = (u32, u64, Option<CastOf>);
+
 /// One vitals change of a holder's effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct VitalsTick {
@@ -186,6 +257,19 @@ pub(super) struct VitalsTick {
     pub(super) stamina: f64,
     /// The `IntID` of its damage type.
     pub(super) damage_type: Option<u8>,
+    /// The cast that applied the effect.
+    pub(super) cast: Option<CastOf>,
+}
+
+/// One effect a standing source holds on a player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Standing {
+    /// The effect.
+    pub(super) crc: u32,
+    /// Its potency.
+    pub(super) potency: f64,
+    /// Who gives it.
+    pub(super) source: u64,
 }
 
 /// The clock of the owner's state.
@@ -205,6 +289,49 @@ impl EffectClock {
     }
 }
 
+/// What the held effects make of its holder's speeds, in ten-thousandths: the script and the
+/// client's table (1525) get the same values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpeedMultipliers {
+    move_speed: u32,
+    sprint_speed: u32,
+}
+
+impl Default for SpeedMultipliers {
+    fn default() -> Self {
+        Self {
+            move_speed: PLAIN_STAT_MULTIPLIER,
+            sprint_speed: PLAIN_STAT_MULTIPLIER,
+        }
+    }
+}
+
+impl SpeedMultipliers {
+    /// The stats the script asks for. No effect row changes a mana cost or a mount's dash.
+    pub(super) fn stats(self) -> StatMultipliers {
+        // A multiple of a few units, in ten-thousandths.
+        #[allow(clippy::cast_precision_loss)]
+        let scale = |value: u32| value as f32 / PLAIN_STAT_MULTIPLIER as f32;
+        StatMultipliers {
+            move_speed: scale(self.move_speed),
+            sprint_speed: scale(self.sprint_speed),
+            ..StatMultipliers::default()
+        }
+    }
+
+    /// The stats that are not as in `sent`.
+    fn changes_since(self, sent: Self) -> Vec<(u8, u32)> {
+        [
+            (MOVE_SPEED_STAT, sent.move_speed, self.move_speed),
+            (SPRINT_SPEED_STAT, sent.sprint_speed, self.sprint_speed),
+        ]
+        .into_iter()
+        .filter(|(_, sent, now)| sent != now)
+        .map(|(stat, _, now)| (stat, now))
+        .collect()
+    }
+}
+
 /// The status effects of one holder.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct StatusEffects {
@@ -215,13 +342,21 @@ pub(super) struct StatusEffects {
     dead: bool,
     /// The equip load whose effects it holds.
     equip_load: Option<EquipLoad>,
-    /// The effects its worn perks hold (effect, potency), by effect.
-    perk_effects: Vec<(u32, f64)>,
-    /// The effects the trophies of its houses hold (effect, potency), by effect.
-    trophy_effects: Vec<(u32, f64)>,
+    /// The effects its worn perks hold, by effect.
+    perk_effects: Vec<Standing>,
+    /// The effects the trophies of its houses hold, by effect.
+    trophy_effects: Vec<Standing>,
+    /// The effects its abilities and those of the players near it hold ([`super::standing`]).
+    ability_effects: Vec<Standing>,
+    /// The shares its own abilities add to the time of the effects it takes.
+    time_shares: Vec<(EffectMatch, f64)>,
+    /// The share its own abilities add to the heals of its consumables.
+    consumable_heal_share: f64,
     /// The newest state, and whether its client has not got it yet.
     state: Option<StatusEffectsState>,
     state_due: bool,
+    /// The speeds its client has.
+    sent_speeds: SpeedMultipliers,
     /// The running lifestyle buffs of the territory the holder is in (CRC-32 of the lowercase
     /// buff id, end in ns since 1970-01-01), by end; `None` outside every territory.
     territory_effects: Option<Vec<(u32, u64)>>,
@@ -230,6 +365,9 @@ pub(super) struct StatusEffects {
     lightweight_shown: bool,
     /// The effects applied since the last [`Self::take_applied`], by CRC-32, one per application.
     applied: Vec<u32>,
+    /// The debuffs taken off since the last [`Self::take_debuffs_removed`]: what took each off, and
+    /// its cast.
+    debuffs_removed: Vec<(u64, Option<CastOf>)>,
 }
 
 impl StatusEffects {
@@ -273,6 +411,17 @@ impl StatusEffects {
             .sum()
     }
 
+    /// How many of its effects `matched` names.
+    pub(super) fn count_of(&self, rules: &StatusEffectRules, matched: &EffectMatch) -> u32 {
+        let count = self
+            .held
+            .iter()
+            .filter(|held| matched.matches(rules, held.crc))
+            .count();
+        // A holder has a few dozen effects.
+        count as u32
+    }
+
     /// The equip load whose effects it holds.
     pub(super) const fn equip_load(&self) -> Option<EquipLoad> {
         self.equip_load
@@ -297,14 +446,21 @@ impl StatusEffects {
     }
 
     /// The duration `ms` of `rule` after the `EffectDurationMods` of the held effects for its
-    /// categories, at most its `DurationMax`.
-    fn scaled_duration(&self, rules: &StatusEffectRules, rule: &StatusEffectRule, ms: u64) -> u64 {
+    /// categories, the shares its holder's abilities add and the giver's `given`, at most its
+    /// `DurationMax`.
+    fn scaled_duration(
+        &self,
+        rules: &StatusEffectRules,
+        rule: &StatusEffectRule,
+        (ms, given): (u64, f64),
+    ) -> u64 {
         let factor: f64 = self
             .rules(rules)
             .flat_map(|held| &held.duration_mods)
             .filter(|(category, _)| rule.has_category(category))
             .map(|(_, value)| 1.0 + value)
             .product();
+        let factor = factor * (1.0 + share_of(rules, &self.time_shares, rule.crc)) * (1.0 + given);
         // A duration of hours at most.
         let scaled = (ms as f64 * factor.max(0.0)).round() as u64;
         rule.duration_max_ms.map_or(scaled, |max| scaled.min(max))
@@ -370,21 +526,30 @@ impl StatusEffects {
         if blocked {
             return false;
         }
+        let debuffs_removed = &mut self.debuffs_removed;
         self.held.retain(|held| {
-            held.crc == crc
-                || !rules.get(held.crc).is_some_and(|held_rule| {
-                    rule.remove_effects.contains(&held_rule.crc)
-                        || held_rule
-                            .categories
-                            .iter()
-                            .any(|category| rule.remove_categories.contains(category))
-                })
+            let Some(held_rule) = rules.get(held.crc).filter(|_| held.crc != crc) else {
+                return true;
+            };
+            let removed = rule.remove_effects.contains(&held_rule.crc)
+                || held_rule
+                    .categories
+                    .iter()
+                    .any(|category| rule.remove_categories.contains(category));
+            if removed && held_rule.has_category(DEBUFF_CATEGORY) {
+                debuffs_removed.push((application.source, application.cast));
+            }
+            !removed
         });
         let duration_ms = application
             .duration_ms
             .or(rule.duration_ms)
-            .map(|ms| self.scaled_duration(rules, rule, ms));
+            .map(|ms| self.scaled_duration(rules, rule, (ms, application.time_share)));
         let ends_ms = duration_ms.map(|ms| now_ms.saturating_add(ms));
+        let ends_record = |ends_ms: Option<u64>| {
+            let left_ms = ends_ms?.saturating_sub(now_ms);
+            application.record?.end_of(left_ms)
+        };
         let stacks_before = self.index(crc).map_or(0, |index| self.held[index].stacks);
         match self.index(crc) {
             Some(index) => {
@@ -403,6 +568,10 @@ impl StatusEffects {
                 held.source = application.source;
                 held.potency = application.potency;
                 held.hit_amount = application.hit_amount;
+                held.cast = application.cast;
+                if rule.stack_duration || rule.refresh_duration {
+                    held.ends_record = ends_record(held.ends_ms);
+                }
             }
             None => self.held.push(Held {
                 crc,
@@ -418,6 +587,8 @@ impl StatusEffects {
                     .tick_ms
                     .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
                 hit_amount: application.hit_amount,
+                cast: application.cast,
+                ends_record: ends_record(ends_ms),
                 hits_taken: 0,
                 kept: None,
             }),
@@ -429,12 +600,11 @@ impl StatusEffects {
             && on_stack.reached(u32::from(stacks_before), u32::from(stacks_after))
         {
             for follow in &on_stack.effects {
-                self.add(
-                    rules,
-                    *follow,
-                    Application::plain(application.source),
-                    now_ms,
-                );
+                let follow_up = Application {
+                    cast: application.cast,
+                    ..Application::plain(application.source)
+                };
+                self.add(rules, *follow, follow_up, now_ms);
             }
         }
         true
@@ -445,6 +615,12 @@ impl StatusEffects {
     /// ([`SimWorld::run_applied_effects`]).
     pub(super) fn take_applied(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.applied)
+    }
+
+    /// The debuffs taken off it since the last call: the entity number of what took each off, and
+    /// the cast it did so with (the `OnTargetStatusEffectRemoved` events of that player).
+    pub(super) fn take_debuffs_removed(&mut self) -> Vec<(u64, Option<CastOf>)> {
+        std::mem::take(&mut self.debuffs_removed)
     }
 
     /// The abilities its held effects equip (`EquipAbility`), one per held effect.
@@ -544,6 +720,8 @@ impl StatusEffects {
                 .tick_ms
                 .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
             hit_amount: 0.0,
+            cast: None,
+            ends_record: None,
             hits_taken: 0,
             kept: Some(Kept {
                 consumable_id: kept.consumable_id.clone(),
@@ -617,45 +795,9 @@ impl StatusEffects {
         self.add_named(rules, id, application, now_ms)
     }
 
-    /// Adds the effect named `id` of a spell of `source` at server time `now_ms`
-    /// ([`Self::add`]); `false` for an id the data does not have. `hit_amount` is the spell's
-    /// hit: an effect with `HealthModifierDamageBased` (the life staff heals) changes the
-    /// health by its share of it.
-    pub(super) fn add_spell_effect(
-        &mut self,
-        rules: &StatusEffectRules,
-        id: &str,
-        source: u64,
-        hit_amount: f64,
-        now_ms: u64,
-    ) -> bool {
-        let application = Application {
-            hit_amount,
-            ..Application::plain(source)
-        };
-        self.add_named(rules, id, application, now_ms)
-    }
-
-    /// Adds the effect named `id` of `source` that a hit of `hit_amount` set off at server time
-    /// `now_ms` ([`Self::add`]): an effect with `HealthModifierDamageBased` changes the health by
-    /// its share of that hit. `false` for an id the data does not have.
-    pub(super) fn add_by_hit(
-        &mut self,
-        rules: &StatusEffectRules,
-        id: &str,
-        (source, hit_amount): (u64, f64),
-        now_ms: u64,
-    ) -> bool {
-        let application = Application {
-            hit_amount,
-            ..Application::plain(source)
-        };
-        self.add_named(rules, id, application, now_ms)
-    }
-
     /// Adds the effect named `id` by `application` ([`Self::add`]); `false` for an id the data
     /// does not have.
-    fn add_named(
+    pub(super) fn add_named(
         &mut self,
         rules: &StatusEffectRules,
         id: &str,
@@ -680,17 +822,19 @@ impl StatusEffects {
         }
     }
 
-    /// Adds effect `crc` of a potency that the holder (its number) applies to itself, at server
-    /// time `now_ms` ([`Self::add`]); `false` for an id the data does not have.
+    /// Adds effect `crc` of a potency that the holder's script (its number) puts on in its input
+    /// record `record` of server time `now_ms` ([`Self::add`]); `false` for an id the data does
+    /// not have.
     pub(super) fn add_own(
         &mut self,
         rules: &StatusEffectRules,
         crc: u32,
         (potency, holder): (f64, u64),
-        now_ms: u64,
+        (record, now_ms): (OwnRecord, u64),
     ) -> bool {
         let application = Application {
             potency,
+            record: Some(record),
             ..Application::plain(holder)
         };
         rules.get(crc).is_some() && self.add(rules, crc, application, now_ms)
@@ -751,14 +895,50 @@ impl StatusEffects {
         self.changed |= self.held.len() != before;
     }
 
-    /// Adds `ms` to the end of each timed effect it holds that `matched` names, to at most its
-    /// `DurationMax` after `now_ms` as [`Self::add`] caps a new duration, never shorter (a passive's
-    /// [`nw_content::passive_abilities::Effect::LengthenOther`]).
+    /// Takes the first `count` of its effects of `category` off at `now_ms` for the holder `giver`
+    /// to give another: each with the application that holds it there, one for each stack, for the
+    /// time it had left ([`nw_content::passive_abilities::Effect::Transfer`]).
+    pub(super) fn give_away(
+        &mut self,
+        rules: &StatusEffectRules,
+        (category, count): (&str, u32),
+        giver: u64,
+        now_ms: u64,
+    ) -> Vec<(u32, Application)> {
+        let matched = EffectMatch::Categories(vec![category.to_owned()]);
+        let given: Vec<Held> = self
+            .held
+            .iter()
+            .filter(|held| matched.matches(rules, held.crc))
+            .take(count as usize)
+            .cloned()
+            .collect();
+        for held in &given {
+            self.remove(held.crc);
+        }
+        given
+            .iter()
+            .flat_map(|held| {
+                let application = Application {
+                    potency: held.potency,
+                    duration_ms: held.ends_ms.map(|ends_ms| ends_ms.saturating_sub(now_ms)),
+                    hit_amount: held.hit_amount,
+                    ..Application::plain(giver)
+                };
+                std::iter::repeat_n((held.crc, application), usize::from(held.stacks))
+            })
+            .collect()
+    }
+
+    /// Adds `ms` to the end of each timed effect it holds that `matched` names (a passive's
+    /// [`nw_content::passive_abilities::Effect::Lengthen`]): a longer one to at most its
+    /// `DurationMax` after `now_ms` as [`Self::add`] caps a new duration, a shorter one (`ms`
+    /// below 0) to `now_ms` at the least.
     pub(super) fn lengthen(
         &mut self,
         rules: &StatusEffectRules,
         matched: &EffectMatch,
-        ms: u64,
+        ms: i64,
         now_ms: u64,
     ) {
         for held in &mut self.held {
@@ -771,13 +951,117 @@ impl StatusEffects {
             if !matched.matches(rules, held.crc) {
                 continue;
             }
-            let lengthened = ends_ms.saturating_add(ms);
-            let capped = rule
-                .duration_max_ms
-                .map_or(lengthened, |max| lengthened.min(now_ms.saturating_add(max)));
-            held.ends_ms = Some(capped.max(ends_ms));
+            let changed = ends_ms.saturating_add_signed(ms);
+            held.ends_ms = Some(if changed < ends_ms {
+                changed.max(now_ms)
+            } else {
+                rule.duration_max_ms
+                    .map_or(changed, |max| changed.min(now_ms.saturating_add(max)))
+                    .max(ends_ms)
+            });
             self.changed = true;
         }
+    }
+
+    /// Changes the time left at `now_ms` of each timed effect it holds that `matched` names, of
+    /// those `source` applied when it names one, by `share` of it (Inferred), to at most its
+    /// `DurationMax` when that lengthens it.
+    pub(super) fn change_time(
+        &mut self,
+        rules: &StatusEffectRules,
+        (matched, source): (&EffectMatch, Option<u64>),
+        share: f64,
+        now_ms: u64,
+    ) {
+        for held in &mut self.held {
+            let (Some(rule), Some(ends_ms)) = (rules.get(held.crc), held.ends_ms) else {
+                continue;
+            };
+            if source.is_some_and(|source| held.source != source)
+                || !matched.matches(rules, held.crc)
+            {
+                continue;
+            }
+            let left_ms = ends_ms.saturating_sub(now_ms);
+            // A duration of hours at most.
+            let changed_ms = (left_ms as f64 * (1.0 + share).max(0.0)).round() as u64;
+            let most_ms = rule
+                .duration_max_ms
+                .map_or(changed_ms, |max| changed_ms.min(max.max(left_ms)));
+            held.ends_ms = Some(now_ms.saturating_add(most_ms));
+            self.changed = true;
+        }
+    }
+
+    /// Takes the effects it holds that `matched` names off at `now_ms`, the oldest first: at most
+    /// `effects` of them and `stacks` stacks of each (`None`: all), for `by`, whose debuffs
+    /// removed count ([`Self::take_debuffs_removed`]). Gives back the damage a holder of
+    /// `max_health` still had to take from what went.
+    pub(super) fn cleanse(
+        &mut self,
+        rules: &StatusEffectRules,
+        (matched, by): (&EffectMatch, u64),
+        (effects, stacks): (Option<u32>, Option<u32>),
+        (now_ms, max_health): (u64, f64),
+    ) -> Vec<VitalsTick> {
+        let named: Vec<u32> = self
+            .held
+            .iter()
+            .filter(|held| matched.matches(rules, held.crc))
+            .map(|held| held.crc)
+            .take(effects.map_or(usize::MAX, |most| most as usize))
+            .collect();
+        let mut left = Vec::new();
+        for crc in named {
+            let (Some(index), Some(rule)) = (self.index(crc), rules.get(crc)) else {
+                continue;
+            };
+            let held = &self.held[index];
+            let taken = stacks.map_or(held.stacks, |most| {
+                u8::try_from(most).map_or(held.stacks, |most| most.min(held.stacks))
+            });
+            let health = self.health_change(rules, held, rule, max_health);
+            if let (Some(every_ms), Some(next_ms), Some(ends_ms)) =
+                (rule.tick_ms, held.next_tick_ms, held.ends_ms)
+                && health < 0.0
+                && ends_ms > now_ms
+                && ends_ms >= next_ms
+            {
+                let ticks = 1 + (ends_ms - next_ms) / every_ms.max(1);
+                let share = f64::from(taken) / f64::from(held.stacks.max(1));
+                left.push(VitalsTick {
+                    source: held.source,
+                    // A few dozen ticks.
+                    health: health * ticks as f64 * share,
+                    stamina: 0.0,
+                    damage_type: rule.damage_type,
+                    cast: None,
+                });
+            }
+            if taken < held.stacks {
+                self.held[index].stacks -= taken;
+                self.changed = true;
+            } else {
+                self.remove(crc);
+                if rule.has_category(DEBUFF_CATEGORY) {
+                    self.debuffs_removed.push((by, None));
+                }
+            }
+        }
+        left
+    }
+
+    /// The health one change of `held` (of `rule`) gives a holder of `max_health`, before the
+    /// holder's heal mods.
+    fn health_change(
+        &self,
+        rules: &StatusEffectRules,
+        held: &Held,
+        rule: &StatusEffectRule,
+        max_health: f64,
+    ) -> f64 {
+        (rule.health + rule.health_share * max_health + rule.hit_share * held.hit_amount)
+            * self.potency(rules, held, rule)
     }
 
     /// Ends the held effects of any of `categories` (lowercase: a consumable's
@@ -856,7 +1140,7 @@ impl StatusEffects {
         max_health: f64,
     ) -> Vec<VitalsTick> {
         let mut changes = Vec::new();
-        let mut follow_ups: Vec<(u32, u64)> = Vec::new();
+        let mut follow_ups: Vec<FollowUp> = Vec::new();
         // A heal is scaled by the held `HealMod`s, the out-of-combat regen also by the
         // `HealthRate`s (and stops under `NoHealthRegen`).
         let heal_scale = self.heal_scale(rules, false);
@@ -871,13 +1155,14 @@ impl StatusEffects {
             };
             let potency = self.potency(rules, held, rule);
             let ends_ms = held.ends_ms;
-            let (source, origin, hit_amount) = (held.source, held.origin, held.hit_amount);
+            let (source, origin, cast) = (held.source, held.origin, held.cast);
+            let unpaid_ms = now_ms
+                .saturating_sub(LONGEST_PAID_STANDSTILL_MS)
+                .saturating_sub(next_ms);
+            next_ms += unpaid_ms.div_ceil(every_ms) * every_ms;
+            let health = self.health_change(rules, held, rule, max_health);
             while next_ms <= now_ms && ends_ms.is_none_or(|ends| next_ms <= ends) {
                 if origin == Origin::World && rule.changes_vitals() {
-                    let health = (rule.health
-                        + rule.health_share * max_health
-                        + rule.hit_share * hit_amount)
-                        * potency;
                     let scale = match (health > 0.0, rule.id == OUT_OF_COMBAT_REGEN) {
                         (false, _) => PLAIN_POTENCY,
                         (true, false) => heal_scale,
@@ -888,33 +1173,75 @@ impl StatusEffects {
                         health: health * scale,
                         stamina: rule.stamina * potency,
                         damage_type: rule.damage_type,
+                        cast,
                     });
                 }
-                follow_ups.extend(rule.on_tick.iter().map(|crc| (*crc, source)));
+                follow_ups.extend(rule.on_tick.iter().map(|crc| (*crc, source, cast)));
                 next_ms = next_ms.saturating_add(every_ms);
             }
             self.held[index].next_tick_ms = Some(next_ms);
         }
-        let mut ended = Vec::new();
+        // The records end what the script put on; without records it ends at the most their
+        // clock may lag.
+        follow_ups.extend(self.take_ended(rules, |held| {
+            let late_ms = if held.ends_record.is_some() {
+                MAX_INPUT_CLOCK_LAG_MS
+            } else {
+                0
+            };
+            held.ends_ms
+                .is_some_and(|ends| ends.saturating_add(late_ms) <= now_ms)
+        }));
+        self.add_follow_ups(rules, follow_ups, now_ms);
+        changes
+    }
+
+    /// Ends the effects the holder's script put on that are over at its input record `counter` of
+    /// server time `now_ms`. The client ends them by the number of the record too
+    /// (`FUN_142a28a50`), so the pace of the records changes nothing.
+    pub(super) fn end_by_record(&mut self, rules: &StatusEffectRules, counter: u16, now_ms: u64) {
+        let follow_ups = self.take_ended(rules, |held| {
+            held.ends_record
+                .is_some_and(|end| counter.wrapping_sub(end) < RECORDS_AHEAD)
+        });
+        self.add_follow_ups(rules, follow_ups, now_ms);
+    }
+
+    /// Takes off the effects that are `over`; what their ends add (`OnEndStatusEffect`) comes
+    /// back.
+    fn take_ended(
+        &mut self,
+        rules: &StatusEffectRules,
+        over: impl Fn(&Held) -> bool,
+    ) -> Vec<FollowUp> {
+        let mut follow_ups = Vec::new();
+        let count = self.held.len();
         self.held.retain(|held| {
-            let over = held.ends_ms.is_some_and(|ends| ends <= now_ms);
-            if over {
-                ended.push((held.crc, held.source));
+            let over = over(held);
+            if let Some(rule) = rules.get(held.crc).filter(|_| over) {
+                let (source, cast) = (held.source, held.cast);
+                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, source, cast)));
             }
             !over
         });
-        if !ended.is_empty() {
-            self.changed = true;
+        self.changed |= self.held.len() != count;
+        follow_ups
+    }
+
+    /// Adds the effects that the changes and the ends of others add, at server time `now_ms`.
+    fn add_follow_ups(
+        &mut self,
+        rules: &StatusEffectRules,
+        follow_ups: Vec<FollowUp>,
+        now_ms: u64,
+    ) {
+        for (crc, source, cast) in follow_ups {
+            let application = Application {
+                cast,
+                ..Application::plain(source)
+            };
+            self.add(rules, crc, application, now_ms);
         }
-        for (crc, source) in ended {
-            if let Some(rule) = rules.get(crc) {
-                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, source)));
-            }
-        }
-        for (crc, source) in follow_ups {
-            self.add(rules, crc, Application::plain(source), now_ms);
-        }
-        changes
     }
 
     /// The share of a hit of damage type `tag` the held effects let through: one less their
@@ -930,6 +1257,39 @@ impl StatusEffects {
     /// effects raise or lower.
     fn scale_of(&self, rules: &StatusEffectRules, value: impl Fn(&StatusEffectRule) -> f64) -> f64 {
         (PLAIN_POTENCY + self.sum_of(rules, value)).max(0.0)
+    }
+
+    /// The multiples of the holder's speeds: one plus the sum of `MoveSpeedMod` and one plus the
+    /// sum of `SprintSpeedMod`. The shares add (retail pairs 11000 and 9500, 12800 and 11300: an
+    /// exhausted player's sprint is 0.15 below its move speed).
+    pub(super) fn speed_multipliers(&self, rules: &StatusEffectRules) -> SpeedMultipliers {
+        // A multiple of a few units, at least 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ten_thousandths =
+            |scale: f64| (scale * f64::from(PLAIN_STAT_MULTIPLIER)).round() as u32;
+        SpeedMultipliers {
+            move_speed: ten_thousandths(self.scale_of(rules, |rule| rule.move_speed_mod)),
+            sprint_speed: ten_thousandths(self.scale_of(rules, |rule| rule.sprint_speed_mod)),
+        }
+    }
+
+    /// The change of the owner's stat multipliers for its next bundle, at `version`. The first
+    /// card holds each at 1.0, so a change goes after it.
+    pub(super) fn take_speed_member(
+        &mut self,
+        rules: &StatusEffectRules,
+        first: bool,
+        version: u64,
+    ) -> Option<BundleMember> {
+        let speeds = if first {
+            SpeedMultipliers::default()
+        } else {
+            self.speed_multipliers(rules)
+        };
+        let sent = std::mem::replace(&mut self.sent_speeds, speeds);
+        let changes = speeds.changes_since(sent);
+        (!first && !changes.is_empty())
+            .then(|| StatMultiplierTableState::own_changes(version, &changes).own_member())
     }
 
     /// The multiple of the holder's stamina regen (`StaminaRate`: the exhaust effects).
@@ -967,15 +1327,24 @@ impl StatusEffects {
     /// `ConsumableHealMod`, any other heal `NonConsumableHealMod`: retail `general-other-01`
     /// healed 356.69 a second in its own Sacred Ground while it held `Upgrade2`'s 0.5 and the
     /// staff passive's 0.1, see [`nw_content::attribute_damage::AttributeDamage::heal_scaling`]).
+    ///
+    /// The `ConsumableHealMod` of the holder's abilities adds to those of its effects (Inferred: the
+    /// amulet perk's 0.02 is the text's "2%", as an effect's cell is).
     pub(super) fn heal_scale(&self, rules: &StatusEffectRules, consumable: bool) -> f64 {
-        self.scale_of(rules, |rule| {
+        let mods = self.sum_of(rules, |rule| {
             rule.heal_mod
                 + if consumable {
                     rule.consumable_heal_mod
                 } else {
                     rule.non_consumable_heal_mod
                 }
-        })
+        });
+        let own = if consumable {
+            self.consumable_heal_share
+        } else {
+            0.0
+        };
+        (PLAIN_POTENCY + mods + own).max(0.0)
     }
 
     /// The multiple of the heals the holder gives whose effect scales with the healer
@@ -997,6 +1366,15 @@ impl StatusEffects {
                 rule.elemental_armor
             }
         })
+    }
+
+    /// The least health damage leaves the holder (`HealthMin`: the hatchet's last stand and the
+    /// amulet's, 50); 0 without one.
+    pub(super) fn health_floor(&self, rules: &StatusEffectRules) -> u32 {
+        self.rules(rules)
+            .map(|rule| rule.health_min)
+            .max()
+            .unwrap_or_default()
     }
 
     /// The multiple of the holder's health regen (`HealthRate`; 0 under `NoHealthRegen`).
@@ -1036,33 +1414,9 @@ impl StatusEffects {
 
     /// What the held effects keep the holder from doing.
     pub(super) fn control(&self, rules: &StatusEffectRules) -> Control {
-        self.control_where(rules, |_| true)
-    }
-
-    /// What the held effects keep the holder from doing as its script tests it: without the
-    /// sprint delay ([`SPRINT_DELAY_EFFECT`]).
-    pub(super) fn script_control(&self, rules: &StatusEffectRules) -> Control {
-        self.control_where(rules, |rule| rule.id != SPRINT_DELAY_EFFECT)
-    }
-
-    /// What the held effects that `counted` keeps keep the holder from doing.
-    fn control_where(
-        &self,
-        rules: &StatusEffectRules,
-        counted: impl Fn(&StatusEffectRule) -> bool,
-    ) -> Control {
-        self.rules(rules)
-            .filter(|rule| counted(rule))
-            .fold(Control::default(), |control, rule| {
-                control.with(rule.control)
-            })
-    }
-
-    /// The jump modifier of the held jump pad effect (`JumpModType`, `JumpModScalar`), if any.
-    /// The client takes one at a time ("The player should only gain a single jump type of status
-    /// effects at a time", `FUN_1448a71c0`); the first held one stands for it.
-    pub(super) fn jump_modifier(&self, rules: &StatusEffectRules) -> Option<JumpModifier> {
-        self.rules(rules).find_map(|rule| rule.jump)
+        self.rules(rules).fold(Control::default(), |control, rule| {
+            control.with(rule.control)
+        })
     }
 
     /// The holder went to death's door: the effects with `RemoveOnDeathsDoor` end.
@@ -1257,7 +1611,7 @@ impl StatusEffects {
         now_ms: u64,
     ) {
         let old = std::mem::take(&mut self.perk_effects);
-        self.perk_effects = self.keep_standing(rules, old, wanted, holder, now_ms);
+        self.perk_effects = self.keep_standing(rules, old, own_standing(wanted, holder), now_ms);
     }
 
     /// Keeps the held trophy effects those of `wanted` (effect, potency, by effect), added by
@@ -1270,36 +1624,52 @@ impl StatusEffects {
         now_ms: u64,
     ) {
         let old = std::mem::take(&mut self.trophy_effects);
-        self.trophy_effects = self.keep_standing(rules, old, wanted, holder, now_ms);
+        self.trophy_effects = self.keep_standing(rules, old, own_standing(wanted, holder), now_ms);
     }
 
-    /// Changes the held effects of a standing source from `old` to `wanted` (effect, potency, by
-    /// effect), added by `holder` at server time `now_ms`, and returns the source's new list.
+    /// Keeps the held effects of abilities those of `wanted`, by effect, at server time
+    /// `now_ms`, as [`Self::set_perk_effects`] does for the perks, and the shares the holder's
+    /// abilities add to the time of the effects it takes `time_shares` and to the heals of its
+    /// consumables `consumable_heal`.
+    pub(super) fn set_ability_effects(
+        &mut self,
+        rules: &StatusEffectRules,
+        wanted: Vec<Standing>,
+        (time_shares, consumable_heal): (Vec<(EffectMatch, f64)>, f64),
+        now_ms: u64,
+    ) {
+        self.time_shares = time_shares;
+        self.consumable_heal_share = consumable_heal;
+        let old = std::mem::take(&mut self.ability_effects);
+        self.ability_effects = self.keep_standing(rules, old, wanted, now_ms);
+    }
+
+    /// Changes the held effects of a standing source from `old` to `wanted`, by effect, at
+    /// server time `now_ms`, and returns the source's new list.
     fn keep_standing(
         &mut self,
         rules: &StatusEffectRules,
-        old: Vec<(u32, f64)>,
-        wanted: Vec<(u32, f64)>,
-        holder: u64,
+        old: Vec<Standing>,
+        wanted: Vec<Standing>,
         now_ms: u64,
-    ) -> Vec<(u32, f64)> {
-        if old == wanted && wanted.iter().all(|(crc, _)| self.holds(*crc)) {
+    ) -> Vec<Standing> {
+        if old == wanted && wanted.iter().all(|effect| self.holds(effect.crc)) {
             return old;
         }
         for held in old.iter().filter(|held| !wanted.contains(held)) {
-            self.remove(held.0);
+            self.remove(held.crc);
         }
-        let missing: Vec<(u32, f64)> = wanted
+        let missing: Vec<Standing> = wanted
             .iter()
-            .filter(|effect| !old.contains(effect) || !self.holds(effect.0))
+            .filter(|effect| !old.contains(effect) || !self.holds(effect.crc))
             .copied()
             .collect();
-        for (crc, potency) in missing {
+        for effect in missing {
             let application = Application {
-                potency,
-                ..Application::plain(holder)
+                potency: effect.potency,
+                ..Application::plain(effect.source)
             };
-            self.add(rules, crc, application, now_ms);
+            self.add(rules, effect.crc, application, now_ms);
         }
         wanted
     }
@@ -1460,11 +1830,10 @@ impl SimWorld {
         let mut fired = Vec::new();
         let level = content.progression.level_of(player.experience);
         let application = Application {
-            source: player.number,
             origin: Origin::Consumable,
             potency: consumable.potency,
             duration_ms: consumable.duration_override_ms,
-            hit_amount: 0.0,
+            ..Application::plain(player.number)
         };
         let number = player.number;
         player
@@ -1604,25 +1973,25 @@ impl SimWorld {
     }
 
     /// `attacker` (a mob or a PvP foe) hit player `entity` for `amount` with the attack row
-    /// `row`: the player holds the effects and the affliction the row puts on its target.
+    /// `row`: the player holds the effects and the affliction the row puts on its target, or the
+    /// effects `instead` of the row's.
     pub(super) fn player_hit_effects_taken(
         &mut self,
         entity: Entity,
         attacker: u64,
-        row: Option<RowKey>,
+        (row, instead): (Option<RowKey>, Option<&[String]>),
         amount: u32,
     ) {
         let now_ms = self.server_ms;
-        let rules = &self.content.status_effects;
+        let content = std::sync::Arc::clone(&self.content);
+        let effects = self.hit_effects(attacker, (row, instead), amount);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let application = Application {
-            hit_amount: f64::from(amount),
-            ..Application::plain(attacker)
-        };
-        for crc in row.map_or(&[][..], |row| rules.on_hit(row)) {
-            player.status_effects.add(rules, *crc, application, now_ms);
+        for (crc, application) in effects {
+            player
+                .status_effects
+                .add(&content.status_effects, crc, application, now_ms);
         }
         self.affliction_hit_by(entity, row);
     }
@@ -1637,19 +2006,66 @@ impl SimWorld {
         self.erosion_hit_taken(entity);
     }
 
-    /// Player `attacker` hit mob `mob` for `amount` with the attack row `row`: the mob took a
-    /// hit, and holds the effects the row puts on its target.
-    pub(super) fn player_hit_effects(&mut self, mob: u64, attacker: u64, row: RowKey, amount: u32) {
-        let now_ms = self.server_ms;
+    /// The effects a hit of `attacker` for `amount` puts on its target: those of the attack row
+    /// `row`, or `instead` of them.
+    fn hit_effects(
+        &self,
+        attacker: u64,
+        (row, instead): (Option<RowKey>, Option<&[String]>),
+        amount: u32,
+    ) -> Vec<(u32, Application)> {
         let rules = &self.content.status_effects;
+        let effects: Vec<u32> = match instead {
+            Some(instead) => instead.iter().map(|id| lowercase_crc32(id)).collect(),
+            None => row.map_or(&[][..], |row| rules.on_hit(row)).to_vec(),
+        };
+        effects
+            .into_iter()
+            .map(|crc| {
+                let application = Application {
+                    hit_amount: f64::from(amount),
+                    ..self.given_by(attacker, crc)
+                };
+                (crc, application)
+            })
+            .collect()
+    }
+
+    /// The application of effect `crc` by `giver`, a player or a mob, with what the giver's
+    /// abilities add to its time and its potency ([`super::standing`]).
+    pub(super) fn given_by(&self, giver: u64, crc: u32) -> Application {
+        let player = self
+            .player_entity(giver)
+            .and_then(|entity| self.world.get::<Player>(entity));
+        let share = |shares: fn(&StandingState) -> &[(EffectMatch, f64)]| {
+            player.as_ref().map_or(0.0, |player| {
+                share_of(&self.content.status_effects, shares(&player.standing), crc)
+            })
+        };
+        Application {
+            time_share: share(|standing| &standing.given_times),
+            potency: PLAIN_POTENCY + share(|standing| &standing.given_potencies),
+            ..Application::plain(giver)
+        }
+    }
+
+    /// Player `attacker` hit mob `mob` for `amount` with the attack row `row`: the mob took a
+    /// hit, and holds the effects the row puts on its target, or the effects `instead` of them.
+    pub(super) fn player_hit_effects(
+        &mut self,
+        mob: u64,
+        attacker: u64,
+        (row, instead): (RowKey, Option<&[String]>),
+        amount: u32,
+    ) {
+        let now_ms = self.server_ms;
+        let content = std::sync::Arc::clone(&self.content);
+        let rules = &content.status_effects;
+        let given = self.hit_effects(attacker, (Some(row), instead), amount);
         let effects = self.mob_effects.entry(mob).or_default();
         effects.hit_taken(rules);
-        let application = Application {
-            hit_amount: f64::from(amount),
-            ..Application::plain(attacker)
-        };
-        for crc in rules.on_hit(row) {
-            effects.add(rules, *crc, application, now_ms);
+        for (crc, application) in given {
+            effects.add(rules, crc, application, now_ms);
         }
     }
 
@@ -1780,6 +2196,7 @@ impl SimWorld {
     /// equip-load effects, the changes over time and the ends, then the owners' states.
     pub(super) fn tick_status_effects(&mut self, now_ms: u64) {
         self.add_mutation_effects();
+        self.tick_standing(now_ms);
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
@@ -1838,7 +2255,13 @@ impl SimWorld {
     /// and `newchar-retail-2026-09-18` got none for the out-of-combat heal at 807.435 s or the
     /// food heal at 1015.028 s); damage as an over-time 3601 (retail flags `08 00`), or as a hit
     /// when it kills, which runs the death.
-    fn player_vitals_tick(&mut self, entity: Entity, number: u64, tick: VitalsTick, now_ms: u64) {
+    pub(super) fn player_vitals_tick(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        tick: VitalsTick,
+        now_ms: u64,
+    ) {
         // The number shows at its source: a mob, or the player whose effect it is.
         let source_at = self
             .mobs
@@ -1856,6 +2279,7 @@ impl SimWorld {
         // Health values of a few thousand.
         let amount = tick.health.abs().round() as u32;
         let damage_proof = self.takes_no_damage(entity);
+        let floor = self.health_floor(entity);
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
             let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
@@ -1868,18 +2292,22 @@ impl SimWorld {
                 let before = vitals.health.current();
                 let healed = vitals.health.heal(amount).saturating_sub(before);
                 self.outpost_rush_healed(tick.source, number, healed);
-                self.healed_passives((tick.source, number), healed, now_ms);
+                self.healed_passives((tick.source, number), (healed, tick.cast), now_ms);
                 return;
             }
             // A player in god mode or in a shielding cutscene takes no damage over time.
             if damage_proof {
                 return;
             }
+            let amount = amount.min(vitals.health.current().saturating_sub(floor));
             (amount < vitals.health.current()).then(|| {
                 vitals.health.take(amount);
                 vitals.health.max()
             })
         };
+        if tick.source == number {
+            self.run_own_passives(entity, (Trigger::SelfDamage, EventCause::default()), now_ms);
+        }
         let Some(max_health) = survived else {
             self.apply_hit(number, tick.source, amount, 0, now_ms);
             return;
@@ -1926,47 +2354,70 @@ impl SimWorld {
             }
         }
         for (mob, tick) in due {
-            // Health values of a few thousand.
-            let amount = tick.health.abs().round() as u32;
-            if amount == 0 {
-                continue;
-            }
-            if tick.health > 0.0 {
-                if let Some(mob) = self.mobs.get_mut(mob) {
-                    mob.health.heal(amount);
-                }
-                continue;
-            }
-            let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
-            let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
-            let Some(attacker) = self.player_by_number(tick.source) else {
-                continue;
-            };
-            let Some(connection) = self
-                .world
-                .get::<Player>(attacker)
-                .map(|player| player.connection.clone())
-            else {
-                continue;
-            };
-            let item = DamageItem {
-                tag: tick.damage_type.unwrap_or(HIT_TAG),
-                // A hit of a few thousand points.
-                amount: amount as f32,
-                scale: NEUTRAL_SCALE,
-            };
-            send_now(
-                &mut self.combat_messages,
-                &connection,
-                &[ServerMessage::DamageDealt(DamageDealtMsg::over_time(
-                    tick.source,
-                    mob,
-                    item,
-                    killed,
-                ))],
-            );
+            self.mob_vitals_tick(mob, tick, now_ms);
         }
     }
+
+    /// Applies the change `tick` of an effect of mob `mob` at `now_ms`.
+    pub(super) fn mob_vitals_tick(&mut self, mob: u64, tick: VitalsTick, now_ms: u64) {
+        // Health values of a few thousand.
+        let amount = tick.health.abs().round() as u32;
+        if amount == 0 {
+            return;
+        }
+        if tick.health > 0.0 {
+            if let Some(mob) = self.mobs.get_mut(mob) {
+                mob.health.heal(amount);
+            }
+            return;
+        }
+        let outcome = self.apply_hit(mob, tick.source, amount, 0, now_ms);
+        let killed = matches!(outcome, Some(AttackOutcome::Killed { .. }));
+        let Some(connection) = self
+            .player_by_number(tick.source)
+            .and_then(|attacker| self.world.get::<Player>(attacker))
+            .map(|player| player.connection.clone())
+        else {
+            return;
+        };
+        let item = DamageItem {
+            tag: tick.damage_type.unwrap_or(HIT_TAG),
+            // A hit of a few thousand points.
+            amount: amount as f32,
+            scale: NEUTRAL_SCALE,
+        };
+        send_now(
+            &mut self.combat_messages,
+            &connection,
+            &[ServerMessage::DamageDealt(DamageDealtMsg::over_time(
+                tick.source,
+                mob,
+                item,
+                killed,
+            ))],
+        );
+    }
+}
+
+/// The effects `wanted` (effect, potency) that `holder` gives itself.
+fn own_standing(wanted: Vec<(u32, f64)>, holder: u64) -> Vec<Standing> {
+    wanted
+        .into_iter()
+        .map(|(crc, potency)| Standing {
+            crc,
+            potency,
+            source: holder,
+        })
+        .collect()
+}
+
+/// The share `shares` add for effect `crc`, of its time or its potency.
+pub(super) fn share_of(rules: &StatusEffectRules, shares: &[(EffectMatch, f64)], crc: u32) -> f64 {
+    shares
+        .iter()
+        .filter(|(matched, _)| matched.matches(rules, crc))
+        .map(|(_, share)| share)
+        .sum()
 }
 
 /// The effects of the worn `perks` (perk id, its item's gear score) under `perk_effects`, by
@@ -2009,6 +2460,8 @@ mod tests {
     const BUFF: &str = "Status_Passive_Lifestaff_Healing_HealingBuffonBasic";
     const SPRINT: &str = "Sprint_Delay_Timer";
     const LOAD: &str = "EquipLoad_CCDurReduction_Heavy";
+    const RESET: &str = "ResetAI";
+    const RESET_TICK_MS: u64 = 150;
     const MOB: u64 = (1 << 34) + 7;
     const PLAYER: u64 = 3;
     const START_MS: u64 = 1_000_000;
@@ -2107,6 +2560,107 @@ mod tests {
         }
     }
 
+    /// The retail `ResetAI` row (build 25810808): no end, a third of the health each 0.15 s. A
+    /// mob's tree puts it on while the mob walks home.
+    fn reset_rules() -> StatusEffectRules {
+        StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                base_duration_s: Some(-1.0),
+                tick_s: Some(0.15),
+                health_share: Some(0.33),
+                ..row(RESET)
+            }],
+            ..StatusEffectSource::default()
+        })
+    }
+
+    /// A mob that walks home in the first tick of a new sim got `ResetAI` at server time 0, and
+    /// the same tick paid it 5.6 billion ticks (34 GB).
+    #[test]
+    fn a_mob_that_walks_home_in_the_first_tick_owes_no_old_ticks() {
+        use crate::mob_ai::test_support::TEST_LEASH_M;
+        use crate::world::tests::{NOW, join, table, test_spawn, world_with_spawns};
+
+        const FIRST_SERVER_MS: u64 = 849_398_400_034;
+        const PAST_LEASH_M: f32 = TEST_LEASH_M + 5.0;
+        let mut world = world_with_spawns(vec![test_spawn(0.0)]);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        std::sync::Arc::make_mut(&mut world.content).status_effects = reset_rules();
+        join(&mut world, PLAYER, PAST_LEASH_M + 1.0);
+        let mob = crate::mobs::mob_entity(0);
+        world.mobs.get_mut(mob).expect("mob").position.x += PAST_LEASH_M;
+        world.tick(NOW, FIRST_SERVER_MS).expect("tick");
+        let held = &world.mob_effects.get(&mob).expect("effects").held[0];
+        assert_eq!(
+            (held.added_ms, held.next_tick_ms),
+            (FIRST_SERVER_MS, Some(FIRST_SERVER_MS + RESET_TICK_MS))
+        );
+    }
+
+    #[test]
+    fn a_night_of_sleep_pays_only_its_newest_ticks() {
+        const NIGHT_MS: u64 = 8 * 3_600 * MS_PER_SECOND;
+        let rules = reset_rules();
+        let mut mob = StatusEffects::default();
+        mob.add(
+            &rules,
+            crc(&rules, RESET),
+            Application::plain(MOB),
+            START_MS,
+        );
+        let paid = mob.tick(&rules, START_MS + NIGHT_MS, MAX_HEALTH).len() as u64;
+        assert_eq!(paid, LONGEST_PAID_STANDSTILL_MS.div_ceil(RESET_TICK_MS));
+        assert_eq!(
+            mob.held[0].next_tick_ms,
+            Some(START_MS + NIGHT_MS + RESET_TICK_MS),
+            "its beat goes on"
+        );
+    }
+
+    /// `AI_Bleed_9` (build 25810808): a tick at its start and each 2 s to its end at 10 s, each
+    /// 1.5 % of the health and 5 % of the hit. A cleanse at 5 s gives the 3 ticks it had left.
+    #[test]
+    fn a_cleanse_gives_the_damage_the_effect_had_left() {
+        const AFTER_THREE_TICKS_MS: u64 = START_MS + 5_000;
+        let rules = rules();
+        let mut held = StatusEffects::default();
+        held.add_named(&rules, BLEED, hit_by(MOB), START_MS);
+        let ticks = held.tick(&rules, AFTER_THREE_TICKS_MS, MAX_HEALTH);
+        assert_eq!(ticks.len(), 3);
+        let every = EffectMatch::Ids(vec![BLEED.to_lowercase()]);
+        let left = held.cleanse(
+            &rules,
+            (&every, PLAYER),
+            (None, None),
+            (AFTER_THREE_TICKS_MS, MAX_HEALTH),
+        );
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].source, MOB);
+        assert!((left[0].health + 3.0 * (0.015 * MAX_HEALTH + 0.05 * HIT)).abs() < 1e-6);
+        assert!(!held.holds(lowercase_crc32(BLEED)));
+    }
+
+    /// The bow's "damage over time effects last 20% longer" shape: the giver's share lengthens
+    /// the effect it gives, and a share of the time left changes a held one.
+    #[test]
+    fn a_share_changes_the_time_of_a_given_and_of_a_held_effect() {
+        let rules = rules();
+        let crc = lowercase_crc32(BLEED);
+        let mut held = StatusEffects::default();
+        let given = Application {
+            time_share: 0.2,
+            ..hit_by(MOB)
+        };
+        held.add(&rules, crc, given, START_MS);
+        let ends = |held: &StatusEffects| held.held.iter().find_map(|held| held.ends_ms);
+        assert_eq!(ends(&held), Some(START_MS + 12_000));
+        let every = EffectMatch::Ids(vec![BLEED.to_lowercase()]);
+        held.change_time(&rules, (&every, Some(PLAYER)), -0.5, START_MS);
+        assert_eq!(ends(&held), Some(START_MS + 12_000), "not of that source");
+        held.change_time(&rules, (&every, Some(MOB)), -0.5, START_MS);
+        assert_eq!(ends(&held), Some(START_MS + 6_000));
+    }
+
     /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
     /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
     #[test]
@@ -2132,6 +2686,7 @@ mod tests {
             health: BURN,
             stamina: 0.0,
             damage_type: None,
+            cast: None,
         };
         let full = health(&world);
         world.world.entity_mut(entity).insert(GodMode);
@@ -2231,6 +2786,7 @@ mod tests {
             health: BURN,
             stamina: 0.0,
             damage_type: None,
+            cast: None,
         };
         world.player_vitals_tick(entity, TARGET, burn, NOW);
         let sent = messages_to(&world.take_messages(), TARGET);
@@ -2296,6 +2852,56 @@ mod tests {
         assert_eq!(scripts(SEER), played);
     }
 
+    /// `Traversal_RoadSprintBoost_Haste` (`SprintSpeedMod` 0.15): retail sent stat `0x35` as
+    /// 11500 when it started and 10000 when it ended (`Playthrough_Part_14` ledger offsets
+    /// 7556578 and 7588071). With 0.1 on both speeds and `ExhaustedState` (-0.15) retail sent
+    /// 11000 and 9500 (`NH-MSQ-1` offset 2927833).
+    #[test]
+    fn the_client_gets_each_change_of_its_speeds() {
+        const ROAD: &str = "Traversal_RoadSprintBoost_Haste";
+        const EXHAUSTED: &str = "ExhaustedState";
+        const HASTE: &str = "Haste";
+        const VERSION: u64 = 4;
+        let speeds = |id: &str, move_speed_mod, sprint_speed_mod| EffectSourceRow {
+            move_speed_mod,
+            sprint_speed_mod,
+            ..row(id)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                speeds(ROAD, None, Some(0.15)),
+                speeds(EXHAUSTED, None, Some(-0.15)),
+                speeds(HASTE, Some(0.1), Some(0.1)),
+            ],
+            ..StatusEffectSource::default()
+        });
+        let sent = |changes: &[(u8, u32)]| {
+            Some(StatMultiplierTableState::own_changes(VERSION, changes).own_member())
+        };
+        let mut held = StatusEffects::default();
+        assert!(held.add_by_id(&rules, ROAD, PLAIN_POTENCY, PLAYER, START_MS));
+        assert_eq!(held.take_speed_member(&rules, true, VERSION), None);
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(SPRINT_SPEED_STAT, 11_500)])
+        );
+        assert_eq!(held.take_speed_member(&rules, false, VERSION), None);
+        held.end(&rules, crc(&rules, ROAD), PLAYER, START_MS);
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(SPRINT_SPEED_STAT, 10_000)])
+        );
+        for id in [HASTE, EXHAUSTED] {
+            assert!(held.add_by_id(&rules, id, PLAIN_POTENCY, PLAYER, START_MS));
+        }
+        assert_eq!(
+            held.take_speed_member(&rules, false, VERSION),
+            sent(&[(MOVE_SPEED_STAT, 11_000), (SPRINT_SPEED_STAT, 9_500)])
+        );
+        let stats = held.speed_multipliers(&rules).stats();
+        assert_eq!((stats.move_speed, stats.sprint_speed), (1.1, 0.95));
+    }
+
     #[test]
     fn the_sprint_delay_holds_for_its_time() {
         const DELAY_MS: u64 = 850;
@@ -2309,50 +2915,50 @@ mod tests {
         assert!(!held.holds(sprint), "gone at its end");
     }
 
-    /// Retail (`WEAPON-CODEX` own): `m_isStealthed` goes on with the first dagger stealth
-    /// effect and off when the last one goes; the players near get it with the own change.
+    /// The client traces of 2026-12-23: the script put `Sprint_Delay_Timer` (0.85 s) on in records
+    /// 1178 and 7384 of the first, 12367 and 15824 of the second, and the client was free in the
+    /// 26th record after each. The world's clock runs ahead of the records, and theirs is not
+    /// even. At 20 records a second the client counts 17 (`FUN_142a29f30`).
     #[test]
-    fn a_stealth_effect_sets_is_stealthed_and_the_last_ones_end_clears_it() {
-        const STEALTH_S: f64 = 10.0;
-        let rules = StatusEffectRules::build(StatusEffectSource {
-            effects: crate::world::STEALTH_EFFECTS
-                .iter()
-                .map(|id| EffectSourceRow {
-                    base_duration_s: Some(STEALTH_S),
-                    ..row(id)
-                })
-                .collect(),
-            ..StatusEffectSource::default()
-        });
-        let mut world = crate::world::tests::world();
-        crate::world::tests::join(&mut world, PLAYER, 0.0);
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let mut stealth_sent = |change: &dyn Fn(&mut StatusEffects)| {
-            change(&mut player.status_effects);
-            player.extra_members.clear();
-            SimWorld::step_stealth(&mut player);
-            std::mem::take(&mut player.extra_members)
+    fn the_script_s_sprint_delay_ends_by_its_records() {
+        const DELAY_MS: u64 = 850;
+        const RECORD_LAG_MS: u64 = 60;
+        const WRAPS: u16 = u16::MAX - 5;
+        let rules = rules();
+        let sprint = crc(&rules, SPRINT);
+        let put_on = |counter, per_second| {
+            let mut held = StatusEffects::default();
+            let record = OwnRecord {
+                counter,
+                per_second,
+            };
+            assert!(held.add_own(&rules, sprint, (PLAIN_POTENCY, PLAYER), (record, START_MS)));
+            held
         };
-        let [ooc, in_combat] = crate::world::STEALTH_EFFECTS;
-        let rules = &rules;
-        let add = |id: &'static str| {
-            move |held: &mut StatusEffects| {
-                assert!(held.add_by_id(rules, id, 1.0, PLAYER, START_MS));
+        for (counter, per_second, records) in [
+            (1178, 30, 26),
+            (7384, 30, 26),
+            (12367, 30, 26),
+            (15824, 30, 26),
+            (WRAPS, 30, 26),
+            (1178, 20, 17),
+        ] {
+            let mut held = put_on(counter, per_second);
+            for after in 1..records {
+                // the clock of the records passes the whole time one record early
+                let record_ms = START_MS + DELAY_MS * u64::from(after) / u64::from(records - 1);
+                held.end_by_record(&rules, counter.wrapping_add(after), record_ms);
+                held.tick(&rules, record_ms + RECORD_LAG_MS, MAX_HEALTH);
+                assert!(held.holds(sprint), "record {counter} + {after}");
             }
-        };
-        let remove = |id: &'static str| {
-            move |held: &mut StatusEffects| {
-                held.remove(nw_formats::objectstream::lowercase_crc32(id))
-            }
-        };
-        assert_eq!(stealth_sent(&add(ooc)), [nw_messages::stealth_member(true)]);
-        assert!(stealth_sent(&add(in_combat)).is_empty(), "on already");
-        assert!(stealth_sent(&remove(ooc)).is_empty(), "one is left");
-        assert_eq!(
-            stealth_sent(&remove(in_combat)),
-            [nw_messages::stealth_member(false)]
-        );
+            held.end_by_record(&rules, counter.wrapping_add(records), START_MS + DELAY_MS);
+            assert!(!held.holds(sprint), "free in record {counter} + {records}");
+        }
+
+        let mut held = put_on(1178, 30);
+        let latest_ms = START_MS + DELAY_MS + MAX_INPUT_CLOCK_LAG_MS;
+        held.tick(&rules, latest_ms, MAX_HEALTH);
+        assert!(!held.holds(sprint), "a client without records keeps none");
     }
 
     /// `Status_Ability_Lifestaff_LightsEmbrace` (build 25810808): `BaseDuration` 1,
@@ -2372,12 +2978,12 @@ mod tests {
             ..StatusEffectSource::default()
         });
         let mut held = StatusEffects::default();
-        assert!(held.add_spell_effect(&rules, EMBRACE, PLAYER, HIT, START_MS));
+        assert!(held.add_named(&rules, EMBRACE, hit_by(PLAYER), START_MS));
         let ticks = held.tick(&rules, START_MS, MAX_HEALTH);
         assert_eq!(ticks.len(), 1);
         assert!((ticks[0].health - SHARE * HIT).abs() < f64::EPSILON);
         assert_eq!(ticks[0].source, PLAYER);
-        assert!(!held.add_spell_effect(&rules, "Status_Unknown", PLAYER, HIT, START_MS));
+        assert!(!held.add_named(&rules, "Status_Unknown", hit_by(PLAYER), START_MS));
     }
 
     /// `Status_Ability_Lifestaff_SacredGround_Upgrade2` (`NonConsumableHealMod` 0.5): the
@@ -2583,15 +3189,21 @@ mod tests {
         }
         let other_end = mob.ends_ms(crc(&rules, OTHER));
         let burn = EffectMatch::Ids(vec![BURN.to_owned()]);
-        mob.lengthen(&rules, &burn, TRAUMA_MS, START_MS);
+        mob.lengthen(&rules, &burn, TRAUMA_MS.cast_signed(), START_MS);
         assert_eq!(
             mob.ends_ms(crc(&rules, BURN)),
             Some(START_MS + BURN_MS + TRAUMA_MS)
         );
         assert_eq!(mob.ends_ms(crc(&rules, OTHER)), other_end);
         let by_category = EffectMatch::Categories(vec!["Burn".to_owned()]);
-        mob.lengthen(&rules, &by_category, LONG_MS, START_MS);
+        mob.lengthen(&rules, &by_category, LONG_MS.cast_signed(), START_MS);
         assert_eq!(mob.ends_ms(crc(&rules, BURN)), Some(START_MS + MAX_MS));
+        mob.lengthen(&rules, &burn, -LONG_MS.cast_signed(), START_MS);
+        assert_eq!(
+            mob.ends_ms(crc(&rules, BURN)),
+            Some(START_MS),
+            "a shortening stops at now"
+        );
     }
 
     /// A mob's stagger: its tracker holds the regen (`StaminaRate` -100); taken off by the
@@ -3073,6 +3685,7 @@ mod tests {
                 health: expected,
                 stamina: 0.0,
                 damage_type: Some(1),
+                cast: None,
             }],
             "no DelayInitialTick: the first change at the application"
         );

@@ -22,6 +22,8 @@ function numbers(texts) {
 const MASTERY_SUFFIX = 'AbilityTable';
 /** The largest experience or rank amount the server takes (`u32`). */
 const MAX_AMOUNT = 4294967295;
+/** The largest map block number the server takes (`u16`). */
+const MAX_BLOCK = 65535;
 
 /** The whole number of `text` from `lowest` to `highest`, or null. */
 function wholeNumber(text, lowest, highest) {
@@ -79,6 +81,20 @@ export function maintenanceRequest(minutesText) {
 export function coinsRequest(entity, coinsText) {
   const coins = wholeNumber(coinsText, 0, Number.MAX_SAFE_INTEGER);
   return coins === null ? { error: 'The coins must be a whole number of 0 or more.' } : { request: { entity, coins } };
+}
+
+/** The request that moves a player to its own place on another layer. */
+export function layerMoveRequest(player, layer) {
+  return { entity: player.entity, x: player.x, y: player.y, z: player.z, layer };
+}
+
+/** The request that gives a map block of a layer to another sim, or an error text. */
+export function moveBlockRequest(layer, blockText, to) {
+  const block = wholeNumber(blockText, 0, MAX_BLOCK);
+  if (block === null) {
+    return { error: 'Pick a map block.' };
+  }
+  return to ? { request: { layer, block, to } } : { error: 'Pick the sim that takes the block.' };
 }
 
 /** The teleport request for a player and the x, y and z field texts, or an error text. */
@@ -166,8 +182,8 @@ export function questRequest(entity, objectiveText) {
   return objective === '' ? { error: 'Name an objective id.' } : { request: { entity, objective } };
 }
 
-/** The event start request for an event id and the point field texts, or an error text. */
-export function eventStartRequest(eventText, xText, yText, zText) {
+/** The event start request for an event id, the point field texts and a layer, or an error text. */
+export function eventStartRequest(eventText, xText, yText, zText, layer) {
   const event = String(eventText).trim();
   const values = numbers([xText, yText, zText]);
   if (event === '') {
@@ -177,7 +193,7 @@ export function eventStartRequest(eventText, xText, yText, zText) {
     return { error: 'Right-click the map, or type x, y and z, for the event point.' };
   }
   const [x, y, z] = values;
-  return { request: { event, x, y, z } };
+  return { request: { event, x, y, z, layer } };
 }
 
 /** The stop request of the picked event, or an error text. */
@@ -186,8 +202,8 @@ export function eventStopRequest(eventText) {
   return event === '' ? { error: 'Pick the event to stop.' } : { request: { event } };
 }
 
-/** The spawn request of the spawn form's field texts, or an error text. */
-export function spawnRequest({ vitals, level, count, x, y, z }) {
+/** The spawn request of the spawn form's field texts on a layer, or an error text. */
+export function spawnRequest({ vitals, level, count, x, y, z }, layer) {
   const id = String(vitals).trim();
   const values = numbers([level, count, x, y, z]);
   if (id === '' || !values) {
@@ -200,7 +216,7 @@ export function spawnRequest({ vitals, level, count, x, y, z }) {
   if (!Number.isInteger(countValue) || countValue < 1 || countValue > MAX_SPAWN) {
     return { error: `The count must be 1 to ${MAX_SPAWN}.` };
   }
-  return { request: { vitals: id, level: levelValue, count: countValue, x: xValue, y: yValue, z: zValue } };
+  return { request: { vitals: id, level: levelValue, count: countValue, x: xValue, y: yValue, z: zValue, layer } };
 }
 
 /** Sends a GM command to `/api/gm/<path>`; gives the answer text and whether it worked. */

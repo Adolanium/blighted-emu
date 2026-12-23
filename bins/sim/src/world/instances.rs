@@ -22,10 +22,11 @@ use bevy_ecs::query::Has;
 use std::collections::HashMap;
 
 use nw_bus::{
-    ArenaSeat, ConnectionRef, HandoffOffer, InstanceBeat, InstanceOpened, InstanceRefusal,
-    InstanceReply, InstanceRequest, InstanceStay, PlayerArena, Point, RunningInstance, SimSlot,
-    StoredPoint, WAR_GAME_MODE, WarInstance,
+    ArenaSeat, ConnectionRef, EntersFrom, HandoffOffer, InstanceBeat, InstanceOpened,
+    InstanceRefusal, InstanceReply, InstanceRequest, InstanceStay, LayerId, PlayerArena, Point,
+    RunningInstance, SimSlot, StoredPoint, WAR_GAME_MODE, WarInstance,
 };
+use nw_common::time::unix_ms;
 use nw_content::instances::{
     EntryCounter, InstanceCatalog, InstanceKind, InstanceMode, NO_INDEX, frame_holds,
 };
@@ -42,11 +43,12 @@ use super::catacombs::{CatacombRun, open_run};
 use super::dungeon_respawns::DungeonRespawns;
 use super::expedition_mode::ExpeditionMode;
 use super::gear::ItemReason;
+use super::layer::way_back;
 use super::mutations::{FIRST_RANK, InstanceMutation, difficulty_of_request};
 use super::war_fight::WarFight;
 use super::{
     Body, HandoffStart, PHASING_BEFORE_HANDOFF_MS, Player, SimWorld, Vitals, gather_answer,
-    handoff_offer, owner_in, quests_of, send_now, unix_ns,
+    handoff_offer, quests_of, send_now, unix_ns,
 };
 use crate::login::phase_id;
 
@@ -96,15 +98,27 @@ pub(super) struct Reservation {
     arena: Option<(ArenaSeat, Position)>,
 }
 
-/// A move of the player into or out of an instance.
+/// Where a [`Transfer`] goes.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Destination {
+    /// Into an instance on this sim.
+    Instance(SimSlot),
+    /// Back to the open world: the player's own layer, or the closest one that has the place
+    /// ([`super::layer::way_back`]).
+    OpenWorld,
+    /// To the same place of another layer ([`super::layer_switch`]).
+    Layer(LayerId),
+}
+
+/// A move of the player into or out of an instance, or to another layer.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Transfer {
-    /// The sim that takes the player; `None` when no sim owns the return spot yet.
-    target: Option<SimSlot>,
+    /// Where the player goes.
+    pub(super) to: Destination,
     /// Where the player appears.
-    position: Position,
+    pub(super) position: Position,
     /// When the empty phasing went out; the handoff waits [`PHASING_BEFORE_HANDOFF_MS`].
-    phasing_left_ms: Option<u64>,
+    pub(super) phasing_left_ms: Option<u64>,
 }
 
 /// How long an activation waits for the director before its client gets the 6776 `Success`
@@ -142,8 +156,8 @@ pub(super) struct ArenaPlayer {
     waiting: Option<DirectorWait>,
     /// The instance it may enter.
     reservation: Option<Reservation>,
-    /// The move into or out of an instance that waits for its handoff.
-    transfer: Option<Transfer>,
+    /// The move into or out of an instance, or to another layer, that waits for its handoff.
+    pub(super) transfer: Option<Transfer>,
     /// `isInArena` and `isQueuedForDungeon` were set in this session: the whole states send them.
     touched: bool,
     /// The player leaves its instance (926 or interaction 74): it is no longer in the arena.
@@ -151,6 +165,8 @@ pub(super) struct ArenaPlayer {
     /// The entrance capital whose menu it opened or that it entered at last
     /// ([`super::dungeon_entrances`]).
     entrance: Option<u64>,
+    /// It fights in a key arena of the open world.
+    fights: bool,
 }
 
 impl ArenaPlayer {
@@ -208,15 +224,28 @@ impl ArenaPlayer {
         self.record.clone()
     }
 
-    /// Its way to another sim has started (an instance's entry or exit, [`Transfer`]).
+    /// Its way to another sim has started (an instance's entry or exit, another layer,
+    /// [`Transfer`]).
     pub(super) const fn moving_on(&self) -> bool {
         self.transfer.is_some()
     }
 
     /// Its `isInArena` state: from the 946 on, cleared at the 926 before the level change
-    /// ([`Self::state`]).
+    /// ([`Self::state`]), and in a key arena's fight: the client's `escapemenu` then offers to
+    /// leave the arena.
     pub(super) const fn in_arena(&self) -> bool {
-        self.record.stay.is_some() && !self.exiting
+        self.record.stay.is_some() && !self.exiting || self.fights
+    }
+
+    /// Whether it fights in a key arena.
+    pub(super) const fn fights(&self) -> bool {
+        self.fights
+    }
+
+    /// It starts (`fights`) or ends a key arena's fight.
+    pub(super) const fn set_fights(&mut self, fights: bool) {
+        self.fights = fights;
+        self.touched = true;
     }
 
     /// The state its client should have; `mode` is the game mode of its reservation or stay.
@@ -594,7 +623,11 @@ impl SimWorld {
                 }
                 self.teleport_in(entity, now_ms);
             }
-            ArenaClientMsg::ForfeitArena { .. } => self.exit_instance(entity),
+            ArenaClientMsg::ForfeitArena { .. } => {
+                if !self.forfeit_key_arena(entity, now_ms) {
+                    self.exit_instance(entity);
+                }
+            }
         }
     }
 
@@ -1025,7 +1058,7 @@ impl SimWorld {
         };
         player.arena.record.stay = Some(stay);
         player.arena.transfer = Some(Transfer {
-            target: Some(target),
+            to: Destination::Instance(target),
             position,
             phasing_left_ms: None,
         });
@@ -1080,7 +1113,6 @@ impl SimWorld {
         if !self.instance_sim {
             return;
         }
-        let table = self.applied_table.clone();
         let Some(player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -1098,11 +1130,9 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let position = Position::from(stay.return_position.point());
-        let target = table.as_ref().and_then(|table| owner_in(table, position));
         player.arena.transfer = Some(Transfer {
-            target,
-            position,
+            to: Destination::OpenWorld,
+            position: Position::from(stay.return_position.point()),
             phasing_left_ms: None,
         });
         player.arena.exiting = true;
@@ -1110,6 +1140,16 @@ impl SimWorld {
         let connection = player.connection.clone();
         send_now(&mut self.combat_messages, &connection, &loading);
         self.push_arena_change(entity);
+    }
+
+    /// The handoff of the player of `connection` to another sim failed: one that was on its way
+    /// to another layer comes back to its own, whose sim may be this one.
+    pub(super) fn transfer_refused(player: &mut Player) {
+        if let Some(transfer) = player.arena.transfer.as_mut()
+            && matches!(transfer.to, Destination::Layer(_))
+        {
+            transfer.to = Destination::OpenWorld;
+        }
     }
 
     /// The handoffs of the players whose transfer waited long enough after its empty phasing
@@ -1144,28 +1184,45 @@ impl SimWorld {
                 continue;
             }
             // The open-world sim of the return spot, once a table names one.
-            let target = transfer.target.clone().or_else(|| {
-                table
+            let back = || way_back(table.as_deref(), &player.layer, transfer.position);
+            let other_layer = match &transfer.to {
+                Destination::Layer(layer) => table
                     .as_ref()
-                    .and_then(|table| owner_in(table, transfer.position))
-            });
+                    .and_then(|table| table.sim_at(*layer, Point::from(transfer.position)))
+                    .cloned(),
+                _ => None,
+            };
+            let changes_layer = other_layer.is_some();
+            let target = match &transfer.to {
+                Destination::Instance(sim) => Some(sim.clone()),
+                // A layer that is gone by now, or did not take the player: back to its own.
+                Destination::OpenWorld | Destination::Layer(_) => other_layer.or_else(back),
+            };
             let Some(target) = target else {
                 continue;
             };
+            let from_layer =
+                self.settings.layer.is_some() && !matches!(transfer.to, Destination::Instance(_));
+            let from = if from_layer {
+                EntersFrom::Layer
+            } else {
+                EntersFrom::Instance
+            };
             player.frozen = true;
             let carried = quests_of(quests, now_ms, &player);
-            starts.push(HandoffStart {
-                target,
-                offer: handoff_offer(
-                    &player,
-                    body,
-                    vitals,
-                    now_ms,
-                    Some(transfer.position),
-                    carried,
-                    god_mode,
-                ),
-            });
+            let mut offer = handoff_offer(
+                &player,
+                body,
+                vitals,
+                now_ms,
+                Some((transfer.position, from)),
+                carried,
+                god_mode,
+            );
+            if changes_layer {
+                offer.layer.moved_at_ms = unix_ms();
+            }
+            starts.push(HandoffStart { target, offer });
         }
         starts
     }
@@ -2089,7 +2146,7 @@ pub(super) mod tests {
         assert_eq!(later.handoffs.len(), 1);
         let start = later.handoffs[0].clone();
         assert_eq!(start.target, crate::world::tests::slot("inst-1"));
-        assert!(start.offer.enter_level);
+        assert_eq!(start.offer.enters_from, Some(EntersFrom::Instance));
         assert_eq!(
             start.offer.position,
             Point {

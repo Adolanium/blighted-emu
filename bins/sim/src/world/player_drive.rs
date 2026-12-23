@@ -15,7 +15,6 @@ use nw_content::kill_rewards::KillRewards;
 use nw_content::layout::repo_layout;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::alc::LookDir;
@@ -24,7 +23,6 @@ use nw_messages::paperdoll::slot;
 use nw_messages::{
     ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice, MOUNT_FACET,
 };
-use nw_sim_core::character::ROAD_SPRINT_SPEED_MOD;
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
 use nw_world::WorldFile;
@@ -32,9 +30,10 @@ use nw_world::WorldFile;
 use super::gathering::tests::{place_nodes, request};
 use super::level_flow::AchievementRules;
 use super::progression::Masteries;
+use super::status_effects::PLAIN_POTENCY;
 use super::tests::{
-    CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, camera_record, connection, join, settings, table,
-    test_spawn, world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
+    world_with_combat,
 };
 use super::{Body, Player, SimWorld, Vitals, gear};
 use crate::mobs::VitalsSpawn;
@@ -57,6 +56,9 @@ const VIEW: LookDir = LookDir {
 const FLOOR_M: f32 = 50.0;
 const FRAME_MS: u64 = 33;
 const FRAME_S: f32 = 0.033;
+/// How far the server clock (ms since 2000-01-01) is past the sim's, which starts with the sim: the
+/// first record of a retail cooldown (`nw_messages::cooldowns`).
+const SERVER_AHEAD_MS: u64 = 846_279_677_606;
 /// The records of a tap of a key, and of a hold that charges.
 const TAP: usize = 4;
 const HOLD: usize = 40;
@@ -114,9 +116,7 @@ fn installed() -> &'static Installed {
         let layout = repo_layout();
         let bundle = ContentBundle::load(&layout).expect("bundle");
         let abilities = PlayerAbilities::load(&layout).expect("abilities");
-        let sequences = PlayerSequences::load(&layout)
-            .expect("sequences")
-            .with_slayer(Arc::new(PlayerSlayer::load(&layout).expect("slayer")));
+        let slayer = Arc::new(PlayerSlayer::load(&layout).expect("slayer"));
         let scripts = Arc::new(PlayerScripts::new(ScriptSource {
             layout: layout.clone(),
             inputs: abilities.inputs.clone(),
@@ -128,7 +128,7 @@ fn installed() -> &'static Installed {
             .expect("combat")
             .with_player_attacks(PlayerAttacks::load(&layout).expect("attacks"))
             .with_player_abilities(abilities)
-            .with_player_sequences(sequences);
+            .with_player_slayer(slayer);
         let rewards = KillRewards::from_tables(&bundle.tables);
         let mut weapons: Vec<(String, String)> = Vec::new();
         for weapon in crate::combat::test_support::WEAPONS {
@@ -300,15 +300,16 @@ impl Drive {
             .client_input(&connection(PLAYER), &input, self.now_ms);
         self.now_ms += FRAME_MS;
         self.world
-            .tick(self.now_ms, SERVER_TIME + self.now_ms - NOW)
+            .tick(self.now_ms, SERVER_AHEAD_MS + self.now_ms)
             .expect("tick");
-        let slayer = self.world.combat.data.player_sequences().slayer_shared();
+        let data = Arc::clone(&self.world.combat.data);
+        let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
             let before = layers.iter().find(|before| before.layer == layer.layer);
             if before.is_none_or(|before| layer.starts_after(before)) {
                 let fragment = layer
                     .sequence
-                    .and_then(|sequence| slayer.as_ref()?.fragment_name(sequence))
+                    .and_then(|sequence| slayer.fragment_name(sequence))
                     .unwrap_or("-")
                     .to_owned();
                 self.started.push((layer.layer, fragment));
@@ -498,6 +499,54 @@ fn every_ability_plays_with_no_script_error() {
     assert_no_error(&errors);
 }
 
+/// An ability is refused while it cools and works again after: retail starts the spear's Cyclone
+/// again 3.4 s after its cooldown ended (ledger `Playthrough_Part_06`, 10617.785 s). Its cooldown
+/// starts at the time of its record's own state (8,383 of 8,492 starts in 46 retail ledgers).
+#[test]
+fn an_ability_works_again_after_its_cooldown() {
+    const ABILITY: u32 = 3_704_119_028;
+    const US_PER_MS: u64 = 1_000;
+    let is_ability = |point: &&PointRule| lowercase_crc32(&point.id) == ABILITY;
+    let (item, point) = installed()
+        .weapons
+        .iter()
+        .find_map(|(item, _)| Some((item, ability_points(item).into_iter().find(is_ability)?)))
+        .expect("the weapon of the ability");
+    let mut drive = Drive::new(&[item], false);
+    drive.learns(&[point]);
+    drive.tap(ClientKey::Weapon1, REST);
+    let cooldown = |drive: &Drive| {
+        let started = drive.player().abilities.carried_cooldowns();
+        let own = started.iter().find(|one| one.ability == ABILITY)?;
+        Some((own.start_us, own.end_us))
+    };
+    // presses the key and lets the ability end: the cooldown, checked at its start
+    let press = |drive: &mut Drive| {
+        for keys in std::iter::repeat_n(&[ClientKey::Ability1][..], TAP).chain([&[][..]; REST]) {
+            let before = cooldown(drive);
+            drive.hold(keys, 1);
+            let now = cooldown(drive);
+            if now != before {
+                let state = drive.player().state_number.expect("its state");
+                assert_eq!(
+                    now.map(|(start_us, _)| start_us),
+                    Some(state.since_ms * US_PER_MS)
+                );
+            }
+        }
+        cooldown(drive)
+    };
+    let first = press(&mut drive);
+    let (_, end_us) = first.expect("the first use");
+    assert_eq!(press(&mut drive), first, "it cools");
+    while (SERVER_AHEAD_MS + drive.now_ms) * US_PER_MS <= end_us {
+        drive.hold(&[], 1);
+    }
+    let (start_us, _) = press(&mut drive).expect("the second use");
+    assert!(start_us >= end_us, "no second use: {:?}", drive.started);
+    assert_no_error(&drive.errors);
+}
+
 /// A hit of each power level shakes the player with no script error, met by a block or not;
 /// one that no block meets plays a reaction of the full body from level 3 on
 /// ([`super::hit_reaction`]).
@@ -544,6 +593,9 @@ const TO_FULL_SPEED: usize = 200;
 /// A long sprint goes faster on a road, by the share of the road's effect.
 #[test]
 fn a_sprint_on_a_road_is_faster() {
+    /// `SprintSpeedMod` of `Traversal_RoadSprintBoost_Haste`
+    /// (`javelindata_statuseffects_common.datasheet`)
+    const ROAD_SPRINT_SPEED_MOD: f32 = 0.15;
     const SHARE_NEAR: f32 = 0.01;
     let sprint_m = |road_share: f32| {
         let mut drive = Drive::new(&[], false);
@@ -564,6 +616,56 @@ fn a_sprint_on_a_road_is_faster() {
         (faster - ROAD_SPRINT_SPEED_MOD).abs() < SHARE_NEAR,
         "{on} m on a road, {off} m off it"
     );
+}
+
+/// With the sprint delay on, a walk with a drawn weapon is slow: the client clears `IfCanSprint`
+/// for each `NoSprint` effect (`FUN_142a2e1a0`) and its walk (`FUN_1423fd8e0`) then goes at 3.25
+/// m/s (live client trace 2026-12-23, bow records 1199 to 1202, forward and left), else at 4.0
+/// (records 1137 to 1144, back: with no delay the way forward is a sprint).
+#[test]
+fn the_sprint_delay_slows_a_walk_with_a_drawn_weapon() {
+    const TO_WALK: usize = 10;
+    const WALKED: usize = 5;
+    const NEAR_MPS: f32 = 0.05;
+    /// whether the delay is on, the keys held and the client's speed, m/s
+    const CASES: [(bool, &[ClientKey], f32); 2] = [
+        (true, &[ClientKey::Forward, ClientKey::Left], 3.25),
+        (false, &[ClientKey::Back], 4.0),
+    ];
+    let bow = installed()
+        .weapons
+        .iter()
+        .find(|(_, class)| class.contains("Bow"))
+        .expect("a bow");
+    for (delayed, keys, client_mps) in CASES {
+        let mut drive = Drive::new(&[&bow.0], false);
+        drive.tap(ClientKey::Weapon1, REST);
+        drive.ends("draw");
+        if delayed {
+            let server_ms = SERVER_AHEAD_MS + drive.now_ms;
+            let rules = &installed().content.status_effects;
+            let on = drive.player_mut().status_effects.add_by_id(
+                rules,
+                "Sprint_Delay_Timer",
+                PLAIN_POTENCY,
+                PLAYER,
+                server_ms,
+            );
+            assert!(on, "the delay is on");
+        }
+        drive.hold(keys, TO_WALK);
+        let from = drive.at();
+        drive.hold(keys, WALKED);
+        drive.ends("walk");
+        assert_no_error(&drive.errors);
+        // A few records.
+        #[allow(clippy::cast_precision_loss)]
+        let mps = from.horizontal_distance(drive.at()) / (WALKED as f32 * FRAME_S);
+        assert!(
+            (mps - client_mps).abs() < NEAR_MPS,
+            "{mps} m/s, delayed {delayed}"
+        );
+    }
 }
 
 /// The stance and the movement accuracy of the guns and the bow follow what the script plays: the
@@ -900,5 +1002,40 @@ fn the_light_and_the_heavy_attack_of_each_weapon_hurt_a_mob() {
             *light > 0 && (heavy > light || ranged && heavy == light),
             "{class}: light {light} {tapped:?}, heavy {heavy} {held:?}"
         );
+    }
+}
+
+/// The flail's Defensive Strike puts its `OtherApplyStatusEffect` on the friend beside the player
+/// (`Ability_Flail_DefensiveStrike_Helper`, row `1H_Flail_Ability_DefensiveStrike_Ally`), and a
+/// player far away gets nothing.
+#[test]
+fn a_friend_hit_puts_its_effect_on_the_friend() {
+    const FLAIL: &str = "Flail";
+    const STRIKE: &str = "Ability_Flail_DefensiveStrike";
+    const FORTIFY: &str = "Status_Flail_DefensiveStrike_Reinforced";
+    const FRIENDS: [(u64, f32, bool); 2] = [(2, 1.0, true), (3, 20.0, false)];
+    let (item, _) = installed()
+        .weapons
+        .iter()
+        .find(|(_, class)| class.contains(FLAIL))
+        .expect("a flail");
+    let mut drive = Drive::new(&[item], false);
+    for (friend, away_m, _) in FRIENDS {
+        join(&mut drive.world, friend, PLAYER_X + away_m);
+    }
+    let strike: Vec<&PointRule> = ability_points(item)
+        .into_iter()
+        .filter(|point| point.id.eq_ignore_ascii_case(STRIKE))
+        .collect();
+    assert_eq!(strike.len(), 1);
+    drive.learns(&strike);
+    drive.tap(ClientKey::Weapon1, REST);
+    drive.tap(ClientKey::Ability1, REST);
+    assert_no_error(&drive.errors);
+    for (friend, _, gets) in FRIENDS {
+        let entity = drive.world.player_by_number(friend).expect("friend");
+        let player = drive.world.world.get::<Player>(entity).expect("friend");
+        let held = player.status_effects.holds(lowercase_crc32(FORTIFY));
+        assert_eq!(held, gets, "friend {friend}: {:?}", drive.started);
     }
 }

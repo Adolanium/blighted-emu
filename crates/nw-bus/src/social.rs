@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::id::BusId;
+use crate::layer::LayerId;
 
 /// Bytes of a player icon (`nw_messages::appearance::PlayerIconData`).
 pub const ICON_LEN: usize = 9;
@@ -86,6 +87,17 @@ pub struct SocialPlayer {
     /// lines, player data and invites show of it.
     #[serde(default)]
     pub steam_id: Option<u64>,
+    /// The layer the player belongs to; in an instance, the one it comes back to.
+    pub layer: LayerId,
+}
+
+impl SocialPlayer {
+    /// Whether this player and `other`, on the same ground, can meet: an instance has players of
+    /// every layer, the open world those of one.
+    #[must_use]
+    pub fn meets(&self, other: &Self) -> bool {
+        self.level_name == other.level_name && (self.instanced || self.layer == other.layer)
+    }
 }
 
 /// Why a player left a sim.
@@ -567,6 +579,7 @@ mod tests {
                     position: [10.0, 20.0],
                     instanced: true,
                     steam_id: Some(0x0010_0001_0000_0001),
+                    layer: LayerId::FIRST,
                 }),
                 SocialInput::Call {
                     character,

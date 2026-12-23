@@ -122,14 +122,19 @@ fn instance_spawns(
     Ok(spawns)
 }
 
+/// The slot of an offline world's sim ([`offline_world`]).
+pub(crate) fn offline_slot() -> Result<SimSlot, RunError> {
+    Ok(SimSlot {
+        id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
+        generation: START_MS,
+    })
+}
+
 /// A world of `level` under `config` that runs offline: a sim of its own, with no database and
 /// no bus (the quest walk's).
 pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
     let (settings, combat, spawn_ai) = world_parts(config, level)?;
-    let me = SimSlot {
-        id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
-        generation: START_MS,
-    };
+    let me = offline_slot()?;
     let mut world = SimWorld::new(
         settings,
         WorldIds::random(START_MS).map_err(RunError::WorldIds)?,

@@ -57,6 +57,8 @@ fn main() -> ExitCode {
             commands::authenticator_begin,
             commands::authenticator_confirm,
             commands::authenticator_off,
+            commands::read_layers,
+            commands::choose_layer,
             commands::play,
             commands::log_out,
             commands::set_options,

@@ -11,8 +11,9 @@
 //!
 //! The runs go between the sims as [`EntranceRunNews`]: the sim whose player's activation
 //! opened an instance sends `Started` with the entrance and the player's group, the director
-//! sends `Ended` when it ends the instance, and every sim (this one too) applies each news to
-//! its entrances, so a player of a neighbour sim near the entrance sees the same list.
+//! sends `Ended` when it ends the instance, and every sim of the layer (this one too) applies
+//! each news to its entrances, so a player of a neighbour sim near the entrance sees the same
+//! list. An entrance belongs to its layer, as a door does: the runs of another layer do not show.
 //!
 //! The entrance of a run is the one the player opened the menu of or entered at (interaction 71
 //! or 72), when it names the run's game mode; after a remote activation (5039 and 5037) it is
@@ -142,6 +143,7 @@ impl SimWorld {
             instance,
             group,
             raid,
+            layer: self.settings.layer,
         });
     }
 
@@ -160,7 +162,11 @@ impl SimWorld {
                 instance,
                 group,
                 raid,
+                layer,
             } => {
+                if layer != self.settings.layer {
+                    return;
+                }
                 if self.stations.number_of(&gde_ref_of(entrance)).is_none() {
                     return;
                 }
@@ -422,6 +428,7 @@ mod tests {
             instance: first,
             group: Some(Uuid::from_u128(GROUP)),
             raid: NO_RAID,
+            layer: Some(nw_bus::LayerId::FIRST),
         });
         let one = "010101000000000000000051a96db2d39147fb8160901f0e38c61f0024d0458d2867812abf03ebd452107fc3";
         assert_eq!(
@@ -445,12 +452,14 @@ mod tests {
             instance: first,
             group: None,
             raid: NO_RAID,
+            layer: Some(nw_bus::LayerId::FIRST),
         });
         world.entrance_news(EntranceRunNews::Started {
             entrance: CAPITAL + 8,
             instance: second,
             group: None,
             raid: NO_RAID,
+            layer: Some(nw_bus::LayerId::FIRST),
         });
         assert_eq!(
             entrance_body(&world, CAPITAL, true)
@@ -463,6 +472,7 @@ mod tests {
             instance: second,
             group: None,
             raid: NO_RAID,
+            layer: Some(nw_bus::LayerId::FIRST),
         });
         let body = entrance_body(&world, CAPITAL, true).expect("body");
         assert_eq!(body[2], 2, "two runs");
@@ -508,6 +518,7 @@ mod tests {
             instance: Uuid::from_u128(RUN),
             group: None,
             raid: NO_RAID,
+            layer: Some(nw_bus::LayerId::FIRST),
         });
         let later = NOW + TICKS * TICK_MS;
         let bodies = sent_entrance_bodies(&mut world, &[later]);
@@ -562,6 +573,7 @@ mod tests {
                 instance,
                 group: None,
                 raid: NO_RAID,
+                layer: Some(nw_bus::LayerId::FIRST),
             }],
             "the near entrance, not the far one"
         );
@@ -633,6 +645,7 @@ mod tests {
                 instance,
                 group: None,
                 raid: RAID,
+                layer: Some(nw_bus::LayerId::FIRST),
             }]
         );
         world.entrance_news(news[0]);
@@ -700,12 +713,14 @@ mod tests {
                     instance,
                     group: None,
                     raid: NO_RAID,
+                    layer: Some(nw_bus::LayerId::FIRST),
                 },
                 EntranceRunNews::Started {
                     entrance: CAPITAL,
                     instance,
                     group: None,
                     raid: NO_RAID,
+                    layer: Some(nw_bus::LayerId::FIRST),
                 },
             ],
             "the far entrance it used; no entrance of another game mode; the nearest when the \

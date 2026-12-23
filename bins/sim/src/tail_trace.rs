@@ -23,6 +23,7 @@ use std::time::Instant;
 #[cfg(unix)]
 use crate::loop_clock::schedstat;
 use crate::loop_clock::{LoopPart, LoopTally, Sched, THREAD_SCHEDSTAT};
+use crate::world_scope;
 
 /// Ticks kept to write before a late one (our choice: about 0.2 s of ticks).
 const RING: usize = 6;
@@ -395,13 +396,15 @@ impl BundleEntity {
 pub enum JoinSite {
     /// The mob trees.
     Think,
+    /// The cards of the players and mobs.
+    Cards,
     /// The bundles.
     Bundles,
 }
 
 impl JoinSite {
     /// Every site, in [`Self::index`] order.
-    pub const ALL: [Self; 2] = [Self::Think, Self::Bundles];
+    pub const ALL: [Self; 3] = [Self::Think, Self::Cards, Self::Bundles];
 
     /// The place of the site in [`Self::ALL`].
     #[must_use]
@@ -414,26 +417,31 @@ impl JoinSite {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Think => "think",
+            Self::Cards => "cards",
             Self::Bundles => "bundles",
         }
     }
 }
 
-static MOB_PARTS_NS: [AtomicU64; MobPart::ALL.len()] =
-    [const { AtomicU64::new(0) }; MobPart::ALL.len()];
-static PLAY_GROUPS_NS: [AtomicU64; PlayGroup::ALL.len()] =
-    [const { AtomicU64::new(0) }; PlayGroup::ALL.len()];
-static JOIN_SITES_NS: [AtomicU64; JoinSite::ALL.len()] =
-    [const { AtomicU64::new(0) }; JoinSite::ALL.len()];
-static INPUT_PARTS_NS: [AtomicU64; InputPart::ALL.len()] =
-    [const { AtomicU64::new(0) }; InputPart::ALL.len()];
-static BUNDLE_PARTS_NS: [AtomicU64; BundlePart::ALL.len()] =
-    [const { AtomicU64::new(0) }; BundlePart::ALL.len()];
-static BUNDLE_ENTITIES_NS: [AtomicU64; BundleEntity::ALL.len()] =
-    [const { AtomicU64::new(0) }; BundleEntity::ALL.len()];
-static PATHS_APPLIED: AtomicU64 = AtomicU64::new(0);
-static INPUT_RECORDS: AtomicU64 = AtomicU64::new(0);
-static AWAKE: AtomicU64 = AtomicU64::new(0);
+/// What the tick code of one sim world adds up between two [`take_inside`] calls: nanoseconds of
+/// each part, in the order of its `ALL`, and the counts.
+#[derive(Debug, Default)]
+pub struct TickCounters {
+    mob_ns: [AtomicU64; MobPart::ALL.len()],
+    play_ns: [AtomicU64; PlayGroup::ALL.len()],
+    join_ns: [AtomicU64; JoinSite::ALL.len()],
+    input_ns: [AtomicU64; InputPart::ALL.len()],
+    bundle_ns: [AtomicU64; BundlePart::ALL.len()],
+    entity_ns: [AtomicU64; BundleEntity::ALL.len()],
+    paths: AtomicU64,
+    records: AtomicU64,
+    awake: AtomicU64,
+}
+
+/// Adds `count` to the counter that `of` picks from those of the world of this thread.
+fn add(count: u64, of: impl FnOnce(&TickCounters) -> &AtomicU64) {
+    world_scope::counts(|counts| of(&counts.tick).fetch_add(count, Ordering::Relaxed));
+}
 
 /// Nanoseconds since `started`.
 fn nanos_since(started: Instant) -> u64 {
@@ -442,27 +450,28 @@ fn nanos_since(started: Instant) -> u64 {
 
 /// The loop thread waited for the tick threads of `site` since `started`.
 pub fn join_wait(site: JoinSite, started: Instant) {
-    JOIN_SITES_NS[site.index()].fetch_add(nanos_since(started), Ordering::Relaxed);
+    add(nanos_since(started), |tick| &tick.join_ns[site.index()]);
 }
 
 /// The input part `part` ran since `started`.
 pub fn input_part(part: InputPart, started: Instant) {
-    INPUT_PARTS_NS[part.index()].fetch_add(nanos_since(started), Ordering::Relaxed);
+    add(nanos_since(started), |tick| &tick.input_ns[part.index()]);
 }
 
 /// The body of a player stepped one more input record.
 pub fn input_record() {
-    INPUT_RECORDS.fetch_add(1, Ordering::Relaxed);
+    add(1, |tick| &tick.records);
 }
 
 /// `count` path search answers were given to the mobs.
 pub fn paths_applied(count: u64) {
-    PATHS_APPLIED.fetch_add(count, Ordering::Relaxed);
+    add(count, |tick| &tick.paths);
 }
 
 /// `count` mobs are awake at the mob tick.
 pub fn awake(count: usize) {
-    AWAKE.store(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    world_scope::counts(|counts| counts.tick.awake.store(count, Ordering::Relaxed));
 }
 
 /// Times parts that run one after another: each call ends the part since the last one.
@@ -485,25 +494,25 @@ impl PartClock {
     /// The mob step `part` ended now.
     pub fn mob(&mut self, part: MobPart) {
         let nanos = self.lap();
-        MOB_PARTS_NS[part.index()].fetch_add(nanos, Ordering::Relaxed);
+        add(nanos, |tick| &tick.mob_ns[part.index()]);
     }
 
     /// The gameplay group `group` ended now.
     pub fn play(&mut self, group: PlayGroup) {
         let nanos = self.lap();
-        PLAY_GROUPS_NS[group.index()].fetch_add(nanos, Ordering::Relaxed);
+        add(nanos, |tick| &tick.play_ns[group.index()]);
     }
 
     /// The input part `part` ended now.
     pub fn input(&mut self, part: InputPart) {
         let nanos = self.lap();
-        INPUT_PARTS_NS[part.index()].fetch_add(nanos, Ordering::Relaxed);
+        add(nanos, |tick| &tick.input_ns[part.index()]);
     }
 
     /// The bundle part `part` ended now.
     pub fn bundle(&mut self, part: BundlePart) {
         let nanos = self.lap();
-        BUNDLE_PARTS_NS[part.index()].fetch_add(nanos, Ordering::Relaxed);
+        add(nanos, |tick| &tick.bundle_ns[part.index()]);
     }
 }
 
@@ -538,7 +547,7 @@ impl EntityClock {
         if let Some(kind) = self.kind {
             let nanos =
                 u64::try_from(now.duration_since(self.since).as_nanos()).unwrap_or(u64::MAX);
-            BUNDLE_ENTITIES_NS[kind.index()].fetch_add(nanos, Ordering::Relaxed);
+            add(nanos, |tick| &tick.entity_ns[kind.index()]);
         }
         self.since = now;
     }
@@ -584,19 +593,23 @@ fn take_micros<const N: usize>(counters: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|index| counters[index].swap(0, Ordering::Relaxed) / NANOS_PER_MICRO)
 }
 
-/// The parts inside the tick since the last call; the counters start again from zero.
+/// The parts inside the tick of the world of this thread since the last call; the counters start
+/// again from zero.
 pub fn take_inside() -> InsideTick {
-    InsideTick {
-        mob_us: take_micros(&MOB_PARTS_NS),
-        play_us: take_micros(&PLAY_GROUPS_NS),
-        join_us: take_micros(&JOIN_SITES_NS),
-        input_us: take_micros(&INPUT_PARTS_NS),
-        bundle_us: take_micros(&BUNDLE_PARTS_NS),
-        entity_us: take_micros(&BUNDLE_ENTITIES_NS),
-        paths: PATHS_APPLIED.swap(0, Ordering::Relaxed),
-        records: INPUT_RECORDS.swap(0, Ordering::Relaxed),
-        awake: AWAKE.load(Ordering::Relaxed),
-    }
+    world_scope::counts(|counts| {
+        let tick = &counts.tick;
+        InsideTick {
+            mob_us: take_micros(&tick.mob_ns),
+            play_us: take_micros(&tick.play_ns),
+            join_us: take_micros(&tick.join_ns),
+            input_us: take_micros(&tick.input_ns),
+            bundle_us: take_micros(&tick.bundle_ns),
+            entity_us: take_micros(&tick.entity_ns),
+            paths: tick.paths.swap(0, Ordering::Relaxed),
+            records: tick.records.swap(0, Ordering::Relaxed),
+            awake: tick.awake.load(Ordering::Relaxed),
+        }
+    })
 }
 
 /// Reads the loop thread's `schedstat`, kept open.

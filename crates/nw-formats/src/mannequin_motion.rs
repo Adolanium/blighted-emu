@@ -722,6 +722,18 @@ impl Traversal {
             _ => None,
         }
     }
+
+    /// The type of the number `kind` (`FUN_14416fc40`); a number that names no climb is
+    /// `invalid`.
+    #[must_use]
+    pub const fn from_kind(kind: u8) -> Self {
+        match kind {
+            0 => Self::StepUp,
+            1 => Self::Vault,
+            2 => Self::Mantle,
+            _ => Self::Invalid,
+        }
+    }
 }
 
 /// One `TraversalFixUp` entry (reader `FUN_142bc8cf0`, constructor in `FUN_142bc2b50`).
@@ -1129,7 +1141,7 @@ mod tests {
     }
 
     /// The key motion activities are body motion: an action with one moves the body by its keys,
-    /// so its clip's root is not the body's only motion (`DrivenStep::root_only` of the sim).
+    /// so its clip's root is not the body's only motion.
     #[test]
     fn the_key_motion_activities_read_as_key_body_motion() {
         const NAV_SPEED_MPS: Vec3 = [4.0; 3];

@@ -13,6 +13,7 @@ axum-server.workspace = true
 clap.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+nw-bus.workspace = true
 nw-common.workspace = true
 # The content layout: the store table of the content folder.
 nw-content.workspace = true

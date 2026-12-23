@@ -9,8 +9,10 @@
 //! **Observed** (build 25810808) unless an item says otherwise.
 
 use super::MachineError;
+use super::components::consumable_left_s;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::{PlayerHost, STACK_HOLD, slot_argument};
+use super::steps::low_dword;
 use super::value::{Address, Code, DWORD, QWORD, Value};
 
 /// `FUN_142542600`: (out, hold); the hold's item as a `Weapon`
@@ -19,6 +21,16 @@ use super::value::{Address, Code, DWORD, QWORD, Value};
 pub(super) const WEAPON_OF_HOLD: u64 = 0x1_4254_2600;
 /// Where a hold has the holder of its count.
 const HOLD_HOLDER: i64 = QWORD as i64;
+/// The ctx's entry `0xbb0` (`FUN_14489ebd0`): (ctx, slot alias); whether the item in
+/// the alias's slot (the paperdoll's entry `0x118`) is a `Weapon`, the same class test.
+pub(super) const ALIAS_IS_WEAPON: u64 = 0x1_4489_ebd0;
+/// The ctx's entry `0x1368` (`FUN_144898560`): (ctx, slot alias); whether the player meets
+/// the needs of the weapon in the alias's slot (`Weapon` `m_isRequirementsMet`, which `FUN_1436815b0` sets from the
+/// player's attributes); false for a slot that is none of [`WEAPON_SLOTS`]. No weapon of the build
+/// needs any attribute (`WeaponItemDefinitions`), so each one's needs are met.
+pub(super) const WEAPON_NEEDS_MET: u64 = 0x1_4489_8560;
+/// The bits of the weapon slots (`FUN_145c6be70`).
+const WEAPON_SLOTS: u32 = 0x3f20_0200;
 /// `FUN_145c68500`: (item); whether the item may be in the hand: its item row's test, and not
 /// broken where the broken test is on (the ctx's entry `0x1430`, the same read as
 /// `ActionConditionIfItemInSlotEquippable`, `FUN_142c35dd0`).
@@ -40,6 +52,17 @@ const USABLE_FOR_LOOT_LIMIT: u64 = 0x1_4684_f600;
 /// (`FUN_14489f1d0`) asks it. The server's gear has no change of the client's own, so it is
 /// clear (Inferred).
 pub(super) const KEEPS_OLD_STATE: (i64, u64) = (0x150, 0x1_4684_e680);
+
+/// The ctx's entry `0x11d0` (`FUN_144896f40`): (ctx, slot, seconds by xmm2, how): how the
+/// cooldown the consumable in the slot has left compares with the seconds
+/// (`CooldownTimersComponent`, [`consumable_left_s`]); true for a slot with no
+/// consumable (the item's entry `0x3a0`), false for a slot that is none of [`QUICK_SLOTS`].
+pub(super) const CONSUMABLE_COOLDOWN: u64 = 0x1_4489_6f40;
+const QUICK_SLOTS: std::ops::RangeInclusive<u32> = 0xe..=0x13;
+const COOLDOWN_SECONDS: usize = 2;
+const COOLDOWN_COMPARE: usize = 3;
+/// The width of an equal cooldown, s (`0x147f41070`).
+const COOLDOWN_EQUAL_S: f32 = f32::EPSILON;
 
 /// `PaperdollComponent::FindFirstGatheringTool` (the paperdoll interface's entry `0x328`,
 /// `FUN_1467e9870`): (interface, address of a gathering type's name CRC); the slot of the first
@@ -139,6 +162,8 @@ pub struct ItemFacts {
     pub gathers: Vec<u32>,
     /// What it shoots.
     pub ammo: AmmoType,
+    /// The lowercase CRC-32 of its `ConsumableID`, for a consumable.
+    pub consumable: Option<u32>,
 }
 
 /// The answer to a call of a function above; `None` for any other call.
@@ -153,6 +178,8 @@ pub(super) fn answer(
     let test: fn(ItemUse) -> bool = match function {
         _ if function == KEEPS_OLD_STATE.1 => return Some(Ok(truth(false))),
         WEAPON_OF_HOLD => return Some(weapon_of_hold(machine, arguments)),
+        ALIAS_IS_WEAPON => return Some(alias_is_weapon(machine, arguments)),
+        WEAPON_NEEDS_MET => return Some(weapon_needs_met(machine, arguments)),
         ITEM_EQUIPPABLE => {
             let equippable = arguments.integers[0]
                 .address()
@@ -163,6 +190,7 @@ pub(super) fn answer(
         _ if function == TAGS.1 || function == OFF_HAND_TAGS.1 => {
             return Some(tag_list(machine, arguments, function == OFF_HAND_TAGS.1));
         }
+        CONSUMABLE_COOLDOWN => return Some(consumable_cooldown(machine, arguments)),
         FIRST_GATHERING_TOOL => return Some(first_gathering_tool(machine, arguments)),
         SLOT_STACK => {
             let hold = slot_argument(arguments).map(|slot| machine.host.hold_of(slot));
@@ -189,6 +217,33 @@ pub(super) fn answer(
     }))
 }
 
+/// Runs [`CONSUMABLE_COOLDOWN`].
+fn consumable_cooldown(
+    machine: &Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let slot = low_dword(arguments.integers[1])?;
+    if !QUICK_SLOTS.contains(&slot) {
+        return Ok(truth(false));
+    }
+    let host = &machine.host;
+    let Some(consumable) = host.item_facts.get(&slot).and_then(|item| item.consumable) else {
+        return Ok(truth(true));
+    };
+    let past_s =
+        consumable_left_s(host, consumable) - arguments.floats[COOLDOWN_SECONDS].float()?;
+    Ok(truth(
+        match low_dword(arguments.integers[COOLDOWN_COMPARE])? {
+            0 => past_s.abs() <= COOLDOWN_EQUAL_S,
+            1 => past_s < -COOLDOWN_EQUAL_S,
+            2 => past_s < COOLDOWN_EQUAL_S,
+            3 => past_s > COOLDOWN_EQUAL_S,
+            4 => past_s > -COOLDOWN_EQUAL_S,
+            _ => true,
+        },
+    ))
+}
+
 /// Runs [`WEAPON_OF_HOLD`].
 fn weapon_of_hold(
     machine: &mut Machine<'_, PlayerHost>,
@@ -198,11 +253,7 @@ fn weapon_of_hold(
     let (out, hold) = (out.memory()?, hold.address()?);
     let item = machine.read(hold, QWORD)?;
     let holder = machine.read(hold.at(HOLD_HOLDER), QWORD)?;
-    let weapon = match item {
-        Value::Address(at) => machine.host.facts_of(at)?.weapon,
-        _ => false,
-    };
-    let (item, holder) = if weapon {
+    let (item, holder) = if is_weapon(&machine.host, item)? {
         (item, holder)
     } else {
         (Value::Bits(0), Value::Bits(0))
@@ -210,6 +261,52 @@ fn weapon_of_hold(
     machine.write(out, QWORD, item)?;
     machine.write(out.at(HOLD_HOLDER), QWORD, holder)?;
     Ok(Returned::integer(Value::Address(out)))
+}
+
+/// Whether `item` (an address, or 0 for none) is a `Weapon`.
+fn is_weapon(host: &PlayerHost, item: Value) -> Result<bool, MachineError> {
+    match item {
+        Value::Address(at) => Ok(host.facts_of(at)?.weapon),
+        _ => Ok(false),
+    }
+}
+
+/// The slot of the slot alias that a ctx entry with `arguments` got: (ctx, alias). The entry
+/// hands it to the paperdoll as it came.
+fn asked_slot(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<i32, MachineError> {
+    let (paperdoll, alias) = super::hands::asked(machine, arguments)?;
+    let slot = super::hands::slot_of(machine, paperdoll, super::hands::SLOT_OF_ALIAS, alias)?;
+    Ok(slot.cast_signed())
+}
+
+/// Whether the item in `slot` is a `Weapon`.
+fn slot_has_weapon(machine: &mut Machine<'_, PlayerHost>, slot: i32) -> Result<bool, MachineError> {
+    let item = machine.read(machine.host.hold_of(slot), QWORD)?;
+    is_weapon(&machine.host, item)
+}
+
+/// Runs [`ALIAS_IS_WEAPON`].
+fn alias_is_weapon(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let slot = asked_slot(machine, arguments)?;
+    slot_has_weapon(machine, slot).map(truth)
+}
+
+/// Runs [`WEAPON_NEEDS_MET`].
+fn weapon_needs_met(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let slot = asked_slot(machine, arguments)?;
+    let in_weapon_slot = 1u32
+        .checked_shl(slot.cast_unsigned())
+        .is_some_and(|bit| WEAPON_SLOTS & bit != 0);
+    Ok(truth(in_weapon_slot && slot_has_weapon(machine, slot)?))
 }
 
 /// Runs [`TAGS`] or [`OFF_HAND_TAGS`]. The host keeps each list it made for the next call.

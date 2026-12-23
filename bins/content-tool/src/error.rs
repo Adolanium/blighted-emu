@@ -75,9 +75,13 @@ pub enum ToolError {
     /// The store table cannot be written.
     #[error(transparent)]
     StoreTable(#[from] StoreTableError),
-    /// A service table (the leaderboard table, the territory names) cannot be written.
+    /// A service table (the leaderboard table, the territory names, the map cut) cannot be
+    /// read or written.
     #[error(transparent)]
     ServiceTable(#[from] nw_content::service_table::ServiceTableError),
+    /// The map cannot be cut into blocks.
+    #[error(transparent)]
+    MapCut(#[from] crate::map_cut::CutError),
     /// A water file cannot be built, written or read back.
     #[error(transparent)]
     Water(#[from] WaterError),

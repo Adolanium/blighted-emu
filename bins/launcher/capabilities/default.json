@@ -13,6 +13,8 @@
     "allow-remove-server",
     "allow-log-in",
     "allow-discord-log-in",
+    "allow-read-layers",
+    "allow-choose-layer",
     "allow-play",
     "allow-log-out",
     "allow-set-options",

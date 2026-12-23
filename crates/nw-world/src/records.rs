@@ -244,6 +244,8 @@ pub struct GatherablePoint {
     pub is_encounter: bool,
     /// Territory ids that contain the point.
     pub territory_ids: Vec<u16>,
+    /// The gather radius of a plant's variant or slice, m; `None`: the point names none.
+    pub radius_m: Option<f32>,
 }
 
 /// A lore point (`loreData` section).

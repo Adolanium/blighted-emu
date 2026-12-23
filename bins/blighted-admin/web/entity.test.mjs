@@ -40,17 +40,20 @@ test('a dead player of an instance sim shows the sim with its game mode (owner r
   assert.equal(trial.at, 'inst-3 · QuestGawain');
   assert.equal(trial.state, 'dead');
   assert.deepEqual(selectionRows(trial)[3], ['Sim', 'inst-3 · QuestGawain']);
-  assert.equal(simLabel('sim-1', null), 'sim-1');
+  assert.equal(simLabel('sim-1', null, 1), 'sim-1');
+  assert.equal(simLabel('sim-5', null, 2), 'sim-5 · layer 2');
 });
 
-test('only sims of the map level are drawn on the map', () => {
+test('only sims of the map level and the shown layer are drawn on the map', () => {
   const sims = [
-    { id: 'sim-1', level: 'newworld_vitaeeterna' },
-    { id: 'inst-3', level: 'newworld_vitaeeterna' },
-    { id: 'inst-5', level: 'nw_dungeon_windsward_00' },
+    { id: 'sim-1', level: 'newworld_vitaeeterna', layer: 1 },
+    { id: 'sim-5', level: 'newworld_vitaeeterna', layer: 2 },
+    { id: 'inst-3', level: 'newworld_vitaeeterna', layer: null },
+    { id: 'inst-5', level: 'nw_dungeon_windsward_00', layer: null },
   ];
-  const onMap = onThisMap(sims, 'NewWorld_VitaeEterna');
-  assert.deepEqual(['sim-1', 'inst-3', 'inst-5', 'sim-9'].map(onMap), [true, true, false, true]);
+  const ids = ['sim-1', 'sim-5', 'inst-3', 'inst-5', 'sim-9'];
+  assert.deepEqual(ids.map(onThisMap(sims, 'NewWorld_VitaeEterna', 1)), [true, false, true, false, true]);
+  assert.deepEqual(ids.map(onThisMap(sims, 'NewWorld_VitaeEterna', 2)), [false, true, true, false, true]);
 });
 
 test('a mob shows its state name and health', () => {

@@ -564,7 +564,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.camp = Some(camp);
             player.travel.camp_blocked_due = true;
-            player.travel.builder_changed(placed_deployables(true));
+            player.travel.builder_changed(placed_deployables(ONE_CAMP));
         }
     }
 }
@@ -696,11 +696,16 @@ pub(super) fn completion_blocked(camp: &CampEntity) -> ServerMessage {
     })
 }
 
-/// The builder state (2270) that counts `placed` camps of a player.
-pub(super) const fn placed_deployables(placed: bool) -> BuilderState {
+/// How many deployables a player with its camp has.
+const ONE_CAMP: u8 = 1;
+/// How many one has with no camp.
+pub(super) const NO_DEPLOYABLES: u8 = 0;
+
+/// The builder state (2270) that counts the `placed` structures of a player.
+pub(super) const fn placed_deployables(placed: u8) -> BuilderState {
     BuilderState {
         builder: None,
-        placed: Some(if placed { 1 } else { 0 }),
+        placed: Some(placed),
     }
 }
 
@@ -732,7 +737,7 @@ impl SimWorld {
                 now_ms,
             ));
             player.travel.camp_blocked_due = true;
-            player.travel.builder_changed(placed_deployables(true));
+            player.travel.builder_changed(placed_deployables(ONE_CAMP));
         }
     }
 

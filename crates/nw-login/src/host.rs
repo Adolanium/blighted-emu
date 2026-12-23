@@ -56,6 +56,8 @@ struct HostRoutes {
 
 /// The routes of the services outside the login logic.
 pub struct ServiceRouters {
+    /// The layers of the worlds ([`crate::layers::layers_router`]), on `login.<domain>`.
+    pub layers: Router,
     /// The stats service ([`crate::stats::stats_router`]), on `game.<domain>`.
     pub stats: Router,
     /// The shop and entitlement services ([`crate::shop::shop_router`]), on `game.<domain>`.
@@ -77,12 +79,14 @@ pub struct ServiceRouters {
 }
 
 impl ServiceRouters {
-    /// The services over the migrated global database `global`, the store table `store` and the
-    /// store settings `settings`, the analytics limits `analytics`, the remote config route
+    /// The services over the migrated global database `global`: the layer routes `layers`
+    /// ([`crate::layers::layers_router`]), the store table `store` and the store settings `settings`, the analytics limits `analytics`, the remote config route
     /// ([`crate::remote_config::remote_config_router`]), the news routes and the voice prelogin
     /// of `voice`.
+    #[expect(clippy::too_many_arguments, reason = "one argument per service")]
     pub fn on_postgres(
         global: &PgPool,
+        layers: Router,
         store: Arc<StoreTable>,
         settings: Arc<ShopConfig>,
         analytics: AnalyticsConfig,
@@ -92,6 +96,7 @@ impl ServiceRouters {
     ) -> Self {
         let stats = PgStats::new(global.clone());
         Self {
+            layers,
             shop: shop_router(ShopState {
                 table: store,
                 settings,
@@ -190,6 +195,7 @@ where
         game_host: game.config.game_host().into(),
         login: launcher_router(launcher)
             .merge(channel_router(game.clone()))
+            .merge(services.layers)
             .fallback(unknown_route)
             .method_not_allowed_fallback(unknown_route),
         game: game_router(game)
@@ -234,6 +240,7 @@ mod tests {
         launcher.game_sessions = game.state.game_sessions.clone();
         let stats = MemoryStats::default();
         let services = ServiceRouters {
+            layers: Router::new(),
             shop: shop_router(ShopState {
                 table: Arc::new(StoreTable::default()),
                 settings: Arc::new(ShopConfig::default()),

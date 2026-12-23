@@ -102,11 +102,16 @@ mod tests {
             max_players: MAX_PLAYERS,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            layer: Some(nw_bus::LayerId::FIRST),
+            blocks: Vec::new(),
+            takes_players: true,
+            late_permille: 0,
             mob_id_block: 1,
             snapshot_interval_ms: 0,
         };
         let part = SimSnapshot {
             sim: sim.clone(),
+            layer: Some(nw_bus::LayerId::FIRST),
             time_ms: 1,
             part: 0,
             parts: 1,

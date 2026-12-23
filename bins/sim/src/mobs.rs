@@ -56,6 +56,7 @@ use crate::tail_trace::{JoinSite, MobPart, PartClock};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
+mod handover;
 mod live;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
@@ -1283,9 +1284,9 @@ impl Mobs {
         self.invulnerable.get(&spawn_index(entity)?).copied()
     }
 
-    /// The mobs' way searches run off the tick, on threads of their own over `ground` (the ground
-    /// of [`Mobs::tick`]; [`nw_sim_core::way_search::pool_threads`] of the tick's `threads`): a
-    /// mob asks, and walks the way from the tick its answer comes in.
+    /// The mobs' way searches run off the tick, on `threads` threads of their own over `ground`
+    /// (the ground of [`Mobs::tick`]): a mob asks, and walks the way from the tick its answer
+    /// comes in.
     ///
     /// # Errors
     ///
@@ -1295,7 +1296,6 @@ impl Mobs {
         ground: Arc<dyn Ground + Send + Sync>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let threads = nw_sim_core::way_search::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
         Ok(())
     }
@@ -2795,6 +2795,16 @@ impl Mobs {
         counts
     }
 
+    /// `attacker` taunts mob `entity` until `until_ms` ([`nw_sim_core::Threat::taunt`]).
+    pub fn taunt(&mut self, entity: u64, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.taunt(attacker, threat, until_ms),
+            Some(Mind::Chase(brain)) => brain.taunt(attacker, threat, until_ms),
+            Some(Mind::Still) | None => {}
+        }
+    }
+
     /// The dead world and GM mobs whose corpse is still shown, with when they died.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {
@@ -2901,6 +2911,16 @@ impl Mobs {
             return None;
         };
         mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
+    }
+
+    /// Whether the grit of mob `entity` is on at `now_ms` ([`TreeMind::grit_on`]).
+    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.grit_on(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
     }
 
     /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
@@ -6472,6 +6492,8 @@ mod retail_tests {
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
+        /// how fast the player walks round, m/s
+        const WALK_SPEED_MPS: f32 = 2.0;
         const CLOSE_PREFIX: &str = "Attack_Close_";
         const MIN_CLOSE_STRIKES: usize = 5;
         const MS_PER_S: f32 = 1_000.0;
@@ -6489,7 +6511,7 @@ mod retail_tests {
         let centre = at(&mobs, 0);
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
             #[allow(clippy::cast_precision_loss, reason = "ms of a two-minute fight")]
-            let angle = nw_sim_core::character::WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
+            let angle = WALK_SPEED_MPS / CIRCLE_M * now as f32 / MS_PER_S;
             let player = Seen {
                 entity: PLAYER,
                 position: Position {
@@ -7536,7 +7558,7 @@ mod retail_tests {
         // the live sim searches mob ways off the tick (`SimWorld::search_paths_off_tick`)
         mobs.search_paths_off_tick(
             Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
-            SWEEP_THREADS,
+            nw_sim_core::way_search::pool_threads(SWEEP_THREADS, 1),
         )
         .expect("the path pool");
         eprintln!(

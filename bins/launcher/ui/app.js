@@ -3,6 +3,7 @@
 // and the text being typed: Rust sends the whole View (session.rs) at each change, and every
 // button calls one command (commands.rs).
 
+import { layerPickers } from "./layers.js";
 import { forgetPictures, renderNews } from "./news.js";
 import { setGameRunning, setUpdate } from "./update.js";
 
@@ -82,10 +83,15 @@ function renderAccount() {
   element("discord-login").hidden = !connected || view.loggedIn || view.authMode !== "discord";
   element("make-account").hidden = !view.allowRegistration;
   element("discord-code-form").hidden = !view.codeNeeded;
-  for (const id of ["log-in", "make-account", "discord-log-in", "discord-code-send", "log-out"]) {
+  const calls = ["log-in", "make-account", "discord-log-in", "discord-code-send", "read-layers", "log-out"];
+  for (const id of calls) {
     element(id).disabled = view.busy;
   }
   element("play").disabled = view.busy || view.gameRunning || view.updating;
+  element("layers").hidden = view.layers.length === 0;
+  element("layer-worlds").replaceChildren(
+    ...layerPickers(view, document, (worldId, layer) => call("choose_layer", { worldId, layer })),
+  );
 }
 
 function renderSide() {
@@ -285,6 +291,7 @@ element("authenticator-code-form").addEventListener("submit", (event) => {
   call(command, { code: code.value });
   code.value = "";
 });
+element("read-layers").addEventListener("click", () => call("read_layers"));
 element("play").addEventListener("click", () => call("play"));
 element("log-out").addEventListener("click", () => call("log_out"));
 element("proton-pick").addEventListener("change", (event) => saveOptions({ proton: event.target.value }));

@@ -4,8 +4,8 @@
 //! `ApplyBlight`, `ApplyCurse`, `Env_SulfurPool_DoT` and `Fatigue` volumes of the level's chunks
 //! and the Fulgoris gas and spew pools, and the open world jump pads' `GM_JumpPad_*` volumes.
 //! Each gives its effects to the living players in its volume; the affliction runtime
-//! ([`super::afflictions`]) then ticks their meters, and a held jump pad effect scales the
-//! player's next jump ([`nw_sim_core::JumpScale`]).
+//! ([`super::afflictions`]) then ticks their meters, and the player's script scales a jump by a
+//! held jump pad effect ([`nw_sim_core::slayer_script::HeldStatusEffect`]).
 //!
 //! **Observed** (`CATACOMBS6`, the gas of `AI_Fulgoris_Blight_Self_Destruct_Catacombs`, initial
 //! and reapplication delays 0.5 s, `m_removeOnExit` off): the player's `AI_Fulgoris_Gas` came

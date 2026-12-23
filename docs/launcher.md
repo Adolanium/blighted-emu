@@ -177,7 +177,12 @@ changes nothing. Get the newest source code (see [Update](#update)) and try agai
    Proton build.
 3. Type the domain of the server and click **Connect**.
 4. Press **Log In** or **Make Account**. A server that uses Discord shows **Log In with Discord**.
-5. Press **PLAY**. The launcher checks the patched copy and starts it. If the copy is missing or
+5. If the server has more than one copy of the open world, the launcher shows a **Layer** list. Each
+   layer has its own players; your character, group and company are the same on all. The list shows
+   how fast your connection to each layer is and how many players it has. **Automatic** lets the
+   server pick: your group or friends first, then the fastest. In the game, type `!layer` in chat to
+   see the layers and `!layer 2` to move to layer 2.
+6. Press **PLAY**. The launcher checks the patched copy and starts it. If the copy is missing or
    old, the launcher does not start the game and tells you what to run.
 
 The launcher keeps its settings in `<user config folder>/blighted-launcher/settings.json`, outside

@@ -13,7 +13,7 @@
 //! that started its fragment, that record's own included ([`SequenceClock`] has the wire form).
 
 use nw_bus::RunnerMotion;
-use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
+use nw_content::player_slayer::CLIENT_SEQUENCE_OFFSET;
 use nw_formats::mannequin::AccuracyBonus;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
@@ -905,13 +905,14 @@ mod tests {
     const SWIM: u32 = 5;
     const SWIM_SEQUENCE: u32 = 1201;
 
-    fn play(layer: u8, state: u32, sequence: Option<u32>, run: u32) -> Layer {
+    fn play(layer: u8, state: u32, sequence: Option<u32>, started: u16) -> Layer {
         Layer {
             layer,
             state: Some(state),
             sequence,
             time_s: 0.0,
-            run,
+            run: started.into(),
+            started,
         }
     }
 
@@ -1134,7 +1135,7 @@ mod tests {
         const ATTACK_SEQUENCE: u32 = 580;
         assert_eq!(wire_state(Some(ATTACK)), body_state::ATTACK);
         let mut track = spawned();
-        let rest_at = |run: u32| play(1, UPPER_REST, None, run);
+        let rest_at = |started: u16| play(1, UPPER_REST, None, started);
         let stand = [play(0, STAND, Some(STAND_SEQUENCE), 0), rest_at(0)];
         let _ = tick(&mut track, &stand, FIRST);
         let _ = tick(&mut track, &stand, FIRST + 1);

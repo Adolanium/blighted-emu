@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
-use nw_bus::{CarriedLoot, CarriedLootRange, LootLimitCount, Point, StoredPoint};
+use nw_bus::{CarriedLoot, CarriedLootRange, HandoverBag, LootLimitCount, Point, StoredPoint};
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -438,25 +438,88 @@ impl LootBags {
     ) -> [u8; RAW_ID_LEN] {
         values.resize(items.len(), None);
         let id = self.next_id(sim);
-        let serial = self.next;
-        self.next += 1;
-        self.bags.insert(
-            BAG_ENTITY_BASE + serial,
-            LootBag {
-                id,
-                position,
-                owner,
-                form,
-                items,
-                values,
-                spawned_ms: now_ms,
-                stage: Stage::Lying,
-                stage_ms: now_ms,
-                faded_at_ms: None,
-                version: 0,
-            },
-        );
+        self.lay(LootBag {
+            id,
+            position,
+            owner,
+            form,
+            items,
+            values,
+            spawned_ms: now_ms,
+            stage: Stage::Lying,
+            stage_ms: now_ms,
+            faded_at_ms: None,
+            version: 0,
+        });
         id
+    }
+
+    /// The loot bags that wait for their owners at the places `inside`, at `now_ms`: they lie
+    /// on another sim from now on.
+    pub(super) fn hand_over(
+        &mut self,
+        inside: impl Fn(Position) -> bool,
+        now_ms: u64,
+    ) -> Vec<HandoverBag> {
+        self.bags
+            .extract_if(.., |_, bag| {
+                bag.stage == Stage::Lying
+                    && bag.form == BagForm::Loot
+                    && bag.owner.is_some()
+                    && inside(bag.position)
+            })
+            .filter_map(|(_, bag)| {
+                let values = bag.values.into_iter().chain(std::iter::repeat(None));
+                Some(HandoverBag {
+                    id: bag.id,
+                    position: Point::from(bag.position),
+                    owner: bag.owner?,
+                    items: bag
+                        .items
+                        .into_iter()
+                        .zip(values)
+                        .map(|((item, count), value)| (item, count, value))
+                        .collect(),
+                    lies_for_ms: now_ms.saturating_sub(bag.spawned_ms),
+                })
+            })
+            .collect()
+    }
+
+    /// Bag `bag` of another sim lies here from `now_ms` on.
+    pub(super) fn take_over(&mut self, bag: HandoverBag, now_ms: u64) {
+        let (items, values) = bag
+            .items
+            .into_iter()
+            .map(|(item, count, value)| ((item, count), value))
+            .unzip();
+        self.lay(LootBag {
+            id: bag.id,
+            position: Position::from(bag.position),
+            owner: Some(bag.owner),
+            form: BagForm::Loot,
+            items,
+            values,
+            spawned_ms: now_ms.saturating_sub(bag.lies_for_ms),
+            stage: Stage::Lying,
+            stage_ms: now_ms,
+            faded_at_ms: None,
+            version: 0,
+        });
+    }
+
+    /// Where the free-for-all drops lie.
+    pub(super) fn cursed_places(&self) -> impl Iterator<Item = Position> + '_ {
+        self.bags
+            .values()
+            .filter(|bag| matches!(bag.form, BagForm::Cursed(_)))
+            .map(|bag| bag.position)
+    }
+
+    /// Puts `bag` into the world.
+    fn lay(&mut self, bag: LootBag) {
+        self.bags.insert(BAG_ENTITY_BASE + self.next, bag);
+        self.next += 1;
     }
 
     /// The items of every bag that `player` may loot, bag by bag.
@@ -811,12 +874,20 @@ impl PlayerLoot {
             .collect()
     }
 
-    /// Its loot limit counts, for a save or a handoff.
     /// Its count on loot limit `id` at Unix nanosecond `now_ns` (0 once its reset passed).
     pub(super) fn limit_count(&self, id: &str, now_ns: u64) -> u64 {
         self.limits.count(id, now_ns)
     }
 
+    /// Whether its count on loot limit `id` (any case) is at the limit at Unix nanosecond
+    /// `now_ns`.
+    pub(super) fn limit_reached(&self, rules: &LootLimitRules, id: &str, now_ns: u64) -> bool {
+        self.limits
+            .reached(rules, now_ns)
+            .contains(&id.to_lowercase())
+    }
+
+    /// Its loot limit counts, for a save or a handoff.
     pub(super) fn limit_counts(&self) -> Vec<LootLimitCount> {
         self.limits
             .counts()

@@ -56,6 +56,21 @@ pub fn director_table(world: Uuid) -> String {
     format!("nw.{world}.director.table")
 }
 
+/// Login service to director, request/reply: the layer a character will get.
+pub fn director_layer(world: Uuid) -> String {
+    format!("nw.{world}.director.layer")
+}
+
+/// Director to the social service, request/reply: the layers of a character's companions.
+pub fn social_companions(world: Uuid) -> String {
+    format!("nw.{world}.social.companions")
+}
+
+/// Sim to sim: what a block that moved from the sender to the receiver holds.
+pub fn sim_block(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.block")
+}
+
 /// Director to sim, request/reply: take a player.
 pub fn sim_admit(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.admit")
@@ -75,6 +90,12 @@ pub fn director_instance(world: Uuid) -> String {
 /// Director to an instance sim: open, end or extend its instance (open is request/reply).
 pub fn sim_instance(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.instance")
+}
+
+/// One sim to every sim, request/reply: a GM command for a player of another sim; only the sim
+/// that has it answers.
+pub fn sims_admin(world: Uuid) -> String {
+    format!("nw.{world}.sims.admin")
 }
 
 /// Director to every sim: a territory war's instance opened ([`crate::instance::WarInstanceNews`]):

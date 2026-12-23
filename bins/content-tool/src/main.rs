@@ -11,7 +11,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use content_tool::ability_instances::build_ability_instances;
-use content_tool::ai_data::{AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, build_ai_data};
+use content_tool::ai_data::{
+    AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_BUILD_DATE, SERVER_PAK_ENV, SERVER_PAK_STEAM_APP,
+    SERVER_PAK_STEAM_DEPOT, SERVER_PAK_STEAM_MANIFEST, build_ai_data,
+};
 use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
@@ -43,6 +46,7 @@ use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
+use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
 use content_tool::mob_prefab_slices::{SliceReport, slice_entries};
 use content_tool::mob_prefabs::{
@@ -54,7 +58,10 @@ use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
-use content_tool::player_script::{PlayerScriptReport, build_player_script, write_listing};
+use content_tool::player_script::{
+    PlayerScriptError, PlayerScriptReport, build_player_script, run_script, write_listing,
+    write_run,
+};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -86,18 +93,22 @@ use nw_content::layout::{
     CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
-    QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
-    SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step,
-    StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
+    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
+    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
+    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER,
+    WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::write_stances;
 use nw_content::player_script::PlayerScript;
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
+use nw_sim_core::slayer_script::components::ComponentTables;
+use nw_sim_core::slayer_script::runner::calls::ScriptRun;
 use nw_world::WorldFile;
 use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
@@ -304,6 +315,12 @@ enum Command {
         /// The JSON file to write.
         out: PathBuf,
     },
+    /// Runs the player script table through and writes a list of what it asks of the server and
+    /// which states and sequences really come to each function; prints what has no answer.
+    PlayerScriptRun {
+        /// The list to write.
+        out: PathBuf,
+    },
     /// Makes the layouts of many runs of a generated game mode (the catacombs) and checks their
     /// tile slices against the paks; prints the counts and the first run's map.
     CatacombCheck {
@@ -406,6 +423,18 @@ enum Command {
     /// Writes the territory names (`services/territory-names.json`): the name key of every
     /// territory, from the merged content bundle, for the social service. Needs no game install.
     TerritoryNames,
+    /// Writes the cut of the open world into blocks (`services/map-cut.json`), for the world
+    /// director, from the open world's world, road, quest volume and territory area files, and
+    /// prints the borders, what each one passes and how near it comes to a settlement. Needs no
+    /// game install.
+    MapCut {
+        /// The number of blocks.
+        #[arg(long, default_value_t = DEFAULT_BLOCKS)]
+        blocks: usize,
+        /// Checks the cut that is there and prints its report; writes nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Writes the player build table (`combat/player-builds.json`): each weapon mastery's tree
     /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
     /// for the light client bot. Needs no game install.
@@ -619,6 +648,8 @@ struct StepContext<'a> {
     server_pak: &'a Path,
     /// The gameplay remote config.
     remote_gameplay: &'a Path,
+    /// The blocks of the map cut.
+    map_blocks: usize,
 }
 
 /// The registry entry of `step`.
@@ -800,7 +831,10 @@ fn run_step(
         }
         Step::PlayerScript => {
             let out = layout.file(PLAYER_SCRIPT);
-            let (table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let (mut table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            table.host_calls = run_installed_script(&table, layout)?
+                .answered()
+                .map_err(PlayerScriptError::from)?;
             table.write(layout.client_build(), &out)?;
             print_player_script(&report, &out);
             vec![FileRef::build(PLAYER_SCRIPT)]
@@ -973,6 +1007,10 @@ fn run_step(
             );
             vec![FileRef::build(TERRITORY_NAMES)]
         }
+        Step::MapCut => {
+            print_map_cut(&write_map_cut(layout, context.map_blocks)?);
+            vec![FileRef::build(MAP_CUT)]
+        }
         Step::PlayerBuilds => {
             let report = write_player_builds(layout, context.remote_gameplay)?;
             println!(
@@ -1085,12 +1123,17 @@ fn run(cli: Cli) -> Result<(), ToolError> {
     } else {
         ContentLayout::new(&cli.content_dir, &client_build)
     };
+    let map_blocks = match &cli.command {
+        Command::MapCut { blocks, .. } => *blocks,
+        _ => DEFAULT_BLOCKS,
+    };
     let context = StepContext {
         layout: &layout,
         game_dir: cli.game_dir.as_deref(),
         design_dir: &cli.design_dir,
         server_pak: &cli.server_pak,
         remote_gameplay: &cli.remote_gameplay,
+        map_blocks,
     };
     let at_levels = |step: Step, levels: &[String]| run_recorded(&context, step, levels);
     let with_build_levels = |step: Step| at_levels(step, &build_levels(spec_of(step)));
@@ -1140,6 +1183,11 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 out.display()
             );
         }
+        Command::PlayerScriptRun { out } => {
+            let run = run_installed_script(&PlayerScript::load(&layout)?, &layout)?;
+            write_run(&run, &out)?;
+            print_script_run(&run, &out);
+        }
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
@@ -1157,6 +1205,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Store => with_build_levels(Step::Store)?,
         Command::Leaderboards => with_build_levels(Step::Leaderboards)?,
         Command::TerritoryNames => with_build_levels(Step::TerritoryNames)?,
+        Command::MapCut { check: true, .. } => print_map_cut(&check_map_cut(&layout)?),
+        Command::MapCut { check: false, .. } => with_build_levels(Step::MapCut)?,
         Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
         Command::QuestGuide => with_build_levels(Step::QuestGuide)?,
         Command::CaptureCheck { ledgers, names } => {
@@ -1307,7 +1357,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
                 layout,
                 &options,
                 |spec| run_recorded(context, spec.step, &build_levels(spec)),
-                |line| print_build_line(line, layout, &options.server_pak),
+                |line| print_build_line(line, &options.server_pak),
             )?;
         }
         ContentAction::Status => {
@@ -1354,7 +1404,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
 }
 
 /// Prints what `content build` did with a step or found of a pack file.
-fn print_build_line(line: &BuildLine, layout: &ContentLayout, server_pak: &Path) {
+fn print_build_line(line: &BuildLine, server_pak: &Path) {
     let what = line.what;
     match &line.outcome {
         BuildOutcome::Built => println!("{what}: built"),
@@ -1365,8 +1415,7 @@ fn print_build_line(line: &BuildLine, layout: &ContentLayout, server_pak: &Path)
             println!("{what}: kept, it reads the game install and NW_GAME_DIR is not set")
         }
         BuildOutcome::NoServerPak => println!(
-            "{what}: skipped: Server.pak not found: get it with a depot download of build {} into {}, then build again",
-            layout.client_build(),
+            "{what}: skipped: Server.pak not found. The current game build does not hold it. Log in to Steam with the account that owns the game, download depot {SERVER_PAK_STEAM_DEPOT} of app {SERVER_PAK_STEAM_APP} at manifest {SERVER_PAK_STEAM_MANIFEST} (the build of {SERVER_PAK_BUILD_DATE}), copy its assets/Server.pak to {}, then build again",
             server_pak.display()
         ),
         BuildOutcome::NoPack(files) => println!(
@@ -1434,6 +1483,54 @@ fn print_quest_guide(report: &QuestGuideReport) {
     for (kind, guide_kinds) in &report.kinds_by_type {
         println!("  {kind}: {guide_kinds:?}");
     }
+}
+
+fn print_map_cut(report: &MapCutReport) {
+    println!("{}: {} blocks", report.path.display(), report.blocks.len());
+    for (number, (block, area)) in report.blocks.iter().zip(&report.areas_km2).enumerate() {
+        let kind = match block.settlement {
+            Some([x, y]) => format!("busy, settlement at {x:.0}, {y:.0}"),
+            None => "quiet".to_owned(),
+        };
+        println!(
+            "  block {number}: {area:.1} km2, weight {}, {kind}",
+            block.weight
+        );
+    }
+    for border in &report.borders {
+        println!(
+            "  border {}-{}: {:.0} m, {} roads, {} quest places, {} spawns, edge of the nearest settlement {:.0} m",
+            border.blocks.0,
+            border.blocks.1,
+            border.length_m,
+            border.roads,
+            border.places,
+            border.spawns,
+            border.town_edge_m
+        );
+    }
+    println!(
+        "  all borders: {:.0} m, {} roads, {} quest places",
+        report
+            .borders
+            .iter()
+            .map(|border| border.length_m)
+            .sum::<f32>(),
+        report
+            .borders
+            .iter()
+            .map(|border| border.roads)
+            .sum::<u64>(),
+        report
+            .borders
+            .iter()
+            .map(|border| border.places)
+            .sum::<u64>()
+    );
+    println!(
+        "  smallest distance from the edge of a settlement to a border: {:.0} m",
+        report.nearest_town_edge_m()
+    );
 }
 
 fn print_quest_volumes(report: &QuestVolumesReport) {
@@ -1667,16 +1764,45 @@ fn print_slayer_recipes(report: &SlayerRecipesReport, out: &Path) {
 
 fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
     println!(
-        "player-slayer: {} fragments, {} entries, {} sequences ({} named, {} with tags), {} \
-         locomotion fragments with tags -> {}",
+        "player-slayer: {} fragments, {} entries, {} sequences ({} named, {} with tags) \
+         -> {}",
         report.fragments,
         report.entries,
         report.sequences,
         report.named,
         report.tagged,
-        report.move_fragments,
         out.display()
     );
+}
+
+/// Runs the script of `table` through with the inputs and the rows of `layout`.
+fn run_installed_script(
+    table: &PlayerScript,
+    layout: &ContentLayout,
+) -> Result<ScriptRun, ToolError> {
+    let inputs = PlayerAbilities::load(layout)?.inputs;
+    let tables = ComponentTables::from_tables(&ContentBundle::load(layout)?.tables);
+    Ok(run_script(table, inputs, tables)?)
+}
+
+fn print_script_run(run: &ScriptRun, out: &Path) {
+    let really = run
+        .calls
+        .iter()
+        .filter(|call| run.came_to.contains_key(call));
+    println!(
+        "player-script-run: {} states, {} sequences, {} steps, {} calls of the server ({} on a real path), {} without an answer -> {}",
+        run.states,
+        run.sequences,
+        run.steps.len(),
+        run.calls.len(),
+        really.count(),
+        run.gaps.len(),
+        out.display()
+    );
+    for gap in &run.gaps {
+        println!("player-script-run: no answer: {gap}");
+    }
 }
 
 fn print_player_script(report: &PlayerScriptReport, out: &Path) {

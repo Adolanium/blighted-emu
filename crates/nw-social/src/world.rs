@@ -789,6 +789,8 @@ pub(crate) const fn kind_of(facet: SocialFacet) -> SocialFacetKind {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_bus::LayerId;
+
     use super::*;
     use nw_messages::social::chat::{CHAT_MUTE_SET_TYPE_INDEX, SEND_CHAT_MESSAGE_TYPE_INDEX};
 
@@ -820,6 +822,7 @@ pub(crate) mod tests {
             position: [100.0, 100.0],
             instanced: false,
             steam_id: None,
+            layer: LayerId::FIRST,
         }
     }
 
@@ -859,6 +862,25 @@ pub(crate) mod tests {
                 icons: HashMap::new(),
             },
         )
+    }
+
+    /// The layer with this number.
+    pub(crate) fn layer(number: u16) -> LayerId {
+        LayerId::try_from(number).expect("a layer number")
+    }
+
+    /// [`join`] on layer `on_layer`.
+    pub(crate) fn join_layer(
+        world: &mut SocialWorld,
+        (number, name): (u128, &str),
+        on: &str,
+        on_layer: LayerId,
+    ) {
+        let player = SocialPlayer {
+            layer: on_layer,
+            ..player(number, name, on)
+        };
+        world.input(&sim(on), SocialInput::Joined(player), NOW_MS);
     }
 
     pub(crate) fn join(world: &mut SocialWorld, number: u128, name: &str, on: &str) -> Vec<Effect> {

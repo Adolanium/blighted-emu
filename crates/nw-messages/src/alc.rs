@@ -1513,6 +1513,30 @@ pub fn rotation_bytes(yaw: f32) -> Vec<u8> {
     }
 }
 
+/// The yaw (radians, as [`rotation_bytes`] takes it) of a `rotation` in the client's smallest-three
+/// form: a tag with the index of the derived part in bits 5 and 6, its sign in bit 0 and a zero
+/// flag per part in bits 1 to 4, then one byte per other part that is not zero. `None` for bytes
+/// that end too early.
+pub fn rotation_yaw(bytes: &[u8]) -> Option<f32> {
+    let (&tag, mut rest) = bytes.split_first()?;
+    let derived = usize::from(tag >> QUAT_DERIVED_SHIFT) % QUAT_PARTS;
+    let mut parts = [0.0_f32; QUAT_PARTS];
+    for (index, part) in parts.iter_mut().enumerate() {
+        if index == derived || tag & (QUAT_BIT_1 << index) != 0 {
+            continue;
+        }
+        let (&byte, more) = rest.split_first()?;
+        *part = f32::from(byte) * QUAT_STEP - QUAT_OFFSET;
+        rest = more;
+    }
+    let others: f32 = parts.iter().map(|part| part * part).sum();
+    let size = (1.0 - others).max(0.0).sqrt();
+    let negative = tag & QUAT_TAG_NEGATIVE != 0;
+    parts[derived] = if negative { -size } else { size };
+    let [x, y, z, w] = parts;
+    Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
+}
+
 /// Child 37 with the weapon accuracy `accuracy`.
 fn accuracy_child(accuracy: f32) -> (usize, Vec<u8>) {
     (
@@ -3030,6 +3054,19 @@ mod tests {
         let mut reader = Reader::new(bytes);
         let state = AlcState::read(&mut reader)?;
         Ok((state, reader.remaining()))
+    }
+
+    #[test]
+    fn rotation_yaw_reads_every_rotation_the_server_writes() {
+        const TOLERANCE: f32 = 0.01;
+        const TURN_DEGREES: std::ops::Range<i16> = -179..181;
+        for degrees in TURN_DEGREES {
+            let yaw = f32::from(degrees).to_radians();
+            let found = rotation_yaw(&rotation_bytes(yaw)).expect("rotation");
+            let (sin, cos) = (found - yaw).sin_cos();
+            assert!(sin.abs() < TOLERANCE && cos > 0.0, "{degrees}: {found}");
+        }
+        assert_eq!(rotation_yaw(&[]), None);
     }
 
     #[test]

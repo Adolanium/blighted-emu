@@ -29,6 +29,17 @@ pub struct PlayerItem {
     pub gathers: Vec<u32>,
     /// The weapon row's `AmmoType`; `None` for a weapon that shoots nothing.
     pub ammo_type: Option<String>,
+    /// The weapon row's combo points; `None` for a weapon with none.
+    pub combo: Option<ComboRule>,
+}
+
+/// The combo points of a weapon (build 25810808: the daggers alone, 6 for 10 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComboRule {
+    /// The most points (`MaxNumComboPoints`).
+    pub most: u32,
+    /// How long they stay after the last one (`ComboPointsClearDuration`), ms.
+    pub clear_ms: u64,
 }
 
 /// The items by lowercase id.
@@ -63,6 +74,11 @@ impl PlayerItems {
         let off_hand_tags = by_weapon(&source.off_hand_tags);
         let gathers = by_weapon(&source.gathering_types);
         let ammo_types = by_weapon(&source.ammo_types);
+        let combos: HashMap<String, ComboRule> = source
+            .combo_rules
+            .iter()
+            .map(|(weapon, rule)| (weapon.to_lowercase(), *rule))
+            .collect();
         let mut items: BTreeMap<String, PlayerItem> = BTreeMap::new();
         for (id, classes) in &source.item_classes {
             items.entry(id.to_lowercase()).or_default().classes =
@@ -88,6 +104,7 @@ impl PlayerItems {
                 .map(|cell| names(cell).map(lowercase_crc32).collect())
                 .unwrap_or_default();
             item.ammo_type = ammo_types.get(&weapon).cloned();
+            item.combo = combos.get(&weapon).copied();
         }
         Self { items }
     }
@@ -115,6 +132,24 @@ mod tests {
             source_path: String::new(),
             unique_id: String::new(),
             rows,
+        }
+    }
+
+    /// No weapon of the build needs an attribute, so the server has no rule for them.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn no_weapon_needs_an_attribute() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables.weapon_item_definitions;
+        for row in tables.iter().flat_map(|table| &table.rows) {
+            let needs = [
+                row.required_strength,
+                row.required_dexterity,
+                row.required_intelligence,
+                row.required_focus,
+            ];
+            let needs = needs.into_iter().flatten().any(|need| need > 0);
+            assert!(!needs, "{}", row.weapon_id);
         }
     }
 
@@ -153,6 +188,7 @@ mod tests {
                 off_hand_tags: Vec::new(),
                 gathers: vec![lowercase_crc32("mining"), lowercase_crc32("cutting")],
                 ammo_type: Some("Thrown".to_owned()),
+                combo: None,
             })
         );
         let potion = items.get(POTION).expect("the potion");

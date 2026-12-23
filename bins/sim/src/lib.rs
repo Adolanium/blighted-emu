@@ -12,9 +12,11 @@ pub mod gameplay;
 pub mod gateways;
 pub mod instance_link;
 pub mod invite_rules;
+pub mod load_gate;
 #[cfg(test)]
 mod log_lines;
 pub mod login;
+pub mod loop_bench;
 pub mod loop_clock;
 pub mod maintenance;
 pub mod mob_ai;
@@ -40,3 +42,5 @@ pub mod trading_post;
 pub mod travel_rules;
 pub mod wire_counts;
 pub mod world;
+pub mod world_scope;
+pub mod worlds;

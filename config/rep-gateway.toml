@@ -8,7 +8,8 @@
 #
 # Any key here can also be set with an environment variable: NW_GATEWAY_ and the key in
 # capitals. Join the keys of a section with "__", for example
-# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required, except client_ledger_dir.
+# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required, except ping_listen and
+# client_ledger_dir.
 
 # The public UDP address and port. Players must reach it. The rep_address of this world's
 # [[world]] in config/edge.toml must point here, with the public IP address of this machine.
@@ -29,6 +30,11 @@ valkey_url = "redis://127.0.0.1:6379"
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9101"
+# The plain HTTP address that answers the launcher's ping. Set it only when this gateway runs on
+# a machine of its own for one layer of the world: the launcher then measures how far that
+# machine is. Players must reach it, and the ping_address of the layer's [[world.layers]] in
+# config/edge.toml must point here. Not set: the launcher measures the way to edge-http.
+# ping_listen = "0.0.0.0:80"
 # The largest encrypted packet, in bytes, from 576 to 1500. 1200 fits through almost every
 # network. Make it smaller only if players on a VPN or tunnel cannot connect.
 mtu = 1200

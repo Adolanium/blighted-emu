@@ -701,10 +701,7 @@ impl MemberState {
             Self::CategoricalProgression(state) => state.write(writer),
             Self::ProgressionPoints(state) => state.write(writer),
             Self::Attributes(state) => state.write(writer),
-            Self::Abilities(state) => {
-                state.write(writer);
-                Ok(())
-            }
+            Self::Abilities(state) => state.write(writer),
             Self::ObjectiveInteractor(state) => state.write(writer),
             Self::GameEvents(state) => state.write(writer),
             Self::StatMultiplierTable(state) => state.write(writer),

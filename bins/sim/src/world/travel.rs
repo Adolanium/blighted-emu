@@ -98,7 +98,8 @@ use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
 use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
-    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
+    APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, NO_DEPLOYABLES,
+    placed_deployables,
 };
 use super::dungeon_respawns::{DungeonPoint, ReachedPoint, dungeon_home_state};
 use super::gear::ItemReason;
@@ -194,8 +195,22 @@ const PLACEMENT_PLACED: u8 = 0;
 const PLACEMENT_REFUSED: u8 = 1;
 /// The second number of 441 (0 in all 5 retail answers).
 const PLACEMENT_VALUE: u32 = 0;
+
+/// The 441 to player `number`: its structure was `placed` or refused.
+fn placement_answer(number: u64, placed: bool) -> ServerMessage {
+    ServerMessage::Travel(TravelServerMsg::PlacementResults {
+        header: header(BUILDER_COMPONENT, number),
+        result: if placed {
+            PLACEMENT_PLACED
+        } else {
+            PLACEMENT_REFUSED
+        },
+        value: PLACEMENT_VALUE,
+    })
+}
+
 /// The status of a refused interaction (the crafting station's refusal).
-const INTERACTION_REFUSED: u8 = 2;
+pub(super) const INTERACTION_REFUSED: u8 = 2;
 /// How far above its breadcrumb's floor an unstuck puts the player, which then falls onto it.
 /// Observed (13 retail landings on the open world, `local-data/scratch-work/overnight-2026-11-29/
 /// unstuck/`): each landed on the player's own earlier place, 0.00 to 0.17 m above the level's
@@ -452,7 +467,7 @@ impl TravelState {
     pub(super) fn camp_lost(&mut self, unix_ms: u64) {
         self.camp_lost_ms = Some(unix_ms);
         self.due.camping = true;
-        self.builder_changed(placed_deployables(false));
+        self.builder_changed(placed_deployables(NO_DEPLOYABLES));
     }
 
     /// The builder state changes by `change`: its set slots go out with the next travel states.
@@ -513,7 +528,7 @@ impl TravelState {
         self.due.housing = true;
     }
 
-    fn home(&self, plot: &[u8; RAW_ID_LEN]) -> Option<&OwnedHome> {
+    pub(super) fn home(&self, plot: &[u8; RAW_ID_LEN]) -> Option<&OwnedHome> {
         self.saved.homes.iter().find(|home| &home.plot == plot)
     }
 
@@ -745,7 +760,13 @@ impl SimWorld {
                 self.remove_all_furniture(entity, number, now_ms);
             }
             TravelClientMsg::PlaceStructure { placement, .. } => {
-                self.place_camp(entity, number, &placement, now_ms);
+                match self.place_siege_weapon(entity, &placement, now_ms) {
+                    Some(placed) => {
+                        let answer = placement_answer(number, placed);
+                        self.send_travel(entity, &[answer]);
+                    }
+                    None => self.place_camp(entity, number, &placement, now_ms),
+                }
             }
             TravelClientMsg::InteractHousingItem { index, .. } => {
                 self.use_housing_item(entity, Some(index));
@@ -1358,6 +1379,20 @@ impl SimWorld {
         self.place_player(entity, to, channel.facing, Placement::Drop, now_ms);
     }
 
+    /// Adds `azoth` to the azoth balance of player `entity`, up to its cap.
+    pub(super) fn give_azoth(&mut self, entity: Entity, azoth: u32) {
+        let progression = &self.content.progression;
+        let Some(currency) = progression.categorical(AZOTH_PROGRESSION).cloned() else {
+            return;
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let balance = player.masteries.experience(&currency);
+            player
+                .masteries
+                .set(&currency, balance.saturating_add(azoth));
+        }
+    }
+
     /// Takes `azoth` from the azoth balance of `entity`: `false` (nothing taken) when it has
     /// less.
     fn spend_azoth(&mut self, entity: Entity, azoth: u32) -> bool {
@@ -1618,7 +1653,9 @@ impl SimWorld {
                     player.travel.due.camping = true;
                     player.travel.due.homes = true;
                     if had_camp {
-                        player.travel.builder_changed(placed_deployables(false));
+                        player
+                            .travel
+                            .builder_changed(placed_deployables(NO_DEPLOYABLES));
                     }
                 }
                 let demolish = ServerMessage::Travel(TravelServerMsg::DemolishCamp {
@@ -2053,7 +2090,7 @@ impl SimWorld {
     }
 
     /// The home of the house `entity` is in, when it owns it.
-    fn owned_home_inside(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
+    pub(super) fn owned_home_inside(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
         let player = self.world.get::<Player>(entity)?;
         let plot = player.travel.inside?;
         player.travel.home(&plot).map(|_| plot)
@@ -2324,15 +2361,7 @@ impl SimWorld {
                 self.start_camp_build(entity, &costs, now_ms);
             }
         }
-        answers.push(ServerMessage::Travel(TravelServerMsg::PlacementResults {
-            header: header(BUILDER_COMPONENT, number),
-            result: if placed.is_ok() {
-                PLACEMENT_PLACED
-            } else {
-                PLACEMENT_REFUSED
-            },
-            value: PLACEMENT_VALUE,
-        }));
+        answers.push(placement_answer(number, placed.is_ok()));
         self.send_travel(entity, &answers);
     }
 
@@ -2710,11 +2739,16 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::travel::LandmarkRef;
     use nw_messages::{InputPosition, InteractionValidatedMsg};
+    use nw_world::settlements::settlement_storage;
     use nw_world::travel_slices::{HousingPlot, Teleporter};
 
     use super::*;
     use crate::player_content::PlayerContent;
+    use crate::trading_post::{Settlement, Settlements};
     use crate::travel_rules::{Furniture, HouseType, TravelLandmark, TravelRules};
+    use crate::world::gear::Gear;
+    use crate::world::gear::tests::{BACKSTORY, CHARACTER, kits};
+    use crate::world::housing_states;
     use crate::world::level_flow::AchievementRules;
     use crate::world::tests::{NOW, connection, join, messages_to, tick, world_with_spawns};
     use nw_content::progression::{Mastery, Progression, ProgressionSource};
@@ -2763,6 +2797,9 @@ mod tests {
     const BED: &str = "House_HousingItem_Bed_Settler_Bed02_C";
     const BED_INDEX: u32 = 1;
     const BED_POINTS: f64 = 0.12;
+    /// A storage chest (`HousingTags` `OnFloor+IsStorage+LimiterStorage`) and its made-up index.
+    const CHEST: &str = "House_HousingItem_Storage_T1_ChestOldLog";
+    const CHEST_INDEX: u32 = 2;
     /// A teleporter capital (the MB watchtower GUID) and where it goes.
     const TELEPORTER_GUID: &str = "f6593b66-abc3-7460-7a4d-5afaeb8b2620";
     const TELEPORTER_ID: u64 = 0x8c14_619c_4048_5243;
@@ -2809,15 +2846,28 @@ mod tests {
                 position: HERE,
                 house_type: TIER_2.to_owned(),
             }],
-            HashMap::from([(
-                BED_INDEX,
-                Furniture {
-                    item_id: BED.to_owned(),
-                    ranking_points: BED_POINTS,
-                    duplicate_limit: None,
-                    trophy_effect: None,
-                },
-            )]),
+            HashMap::from([
+                (
+                    BED_INDEX,
+                    Furniture {
+                        item_id: BED.to_owned(),
+                        ranking_points: BED_POINTS,
+                        duplicate_limit: None,
+                        trophy_effect: None,
+                        storage: false,
+                    },
+                ),
+                (
+                    CHEST_INDEX,
+                    Furniture {
+                        item_id: CHEST.to_owned(),
+                        ranking_points: BED_POINTS,
+                        duplicate_limit: None,
+                        trophy_effect: None,
+                        storage: true,
+                    },
+                ),
+            ]),
         )
         .with_teleporters(&[Teleporter {
             capital: TELEPORTER_GUID.to_owned(),
@@ -3530,7 +3580,8 @@ mod tests {
         const FRAME_MS: u64 = 33;
         const WAIT_MS: u64 = 10_000;
         let mut world = runner_world();
-        join(&mut world, 1, 0.0);
+        // inside the level: at x 0 a step west leaves it
+        join(&mut world, 1, crate::world::tests::CELL_M / 2.0);
         let a = connection(1);
         let entity = world.by_connection[&a];
         let at = world
@@ -4108,6 +4159,75 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         assert!(player.travel.saved.homes[0].record.taxes_due_ms > overdue_ms);
         assert_eq!(player.coins, 0);
+    }
+
+    /// Retail `Hive_Container` 198.659 s: the 3730 of item 47, a chest, with an interaction of
+    /// kind 69, showed the town's storage and no 3743 came; the 2473 and the 695 ended it.
+    #[test]
+    fn a_house_chest_shows_the_town_storage_to_its_owner_inside() {
+        const TOWN: u64 = 0x6bbf_90ec_53d9_f35f;
+        const TOWN_OFFSET_M: f32 = 300.0;
+        const CHEST_AT: u16 = 47;
+        const BED_AT: u16 = 46;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        world.content = Arc::new(PlayerContent {
+            settlements: Settlements::of(vec![Settlement {
+                id: TOWN,
+                x: START_X + TOWN_OFFSET_M,
+                y: HERE[1],
+            }]),
+            ..(*world.content).clone()
+        });
+        let gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.gear = Some(gear);
+        for (index, item) in [(CHEST_AT, CHEST_INDEX), (BED_AT, BED_INDEX)] {
+            player.travel.homes_mut()[0].items.push(HousingItem {
+                index,
+                item,
+                position: StoredPoint::default(),
+                rotation: [0; 4],
+            });
+        }
+        let use_item = |world: &mut SimWorld, index| {
+            let header = header(component::PLAYER_HOUSING, PLAYER);
+            call(
+                world,
+                TravelClientMsg::InteractHousingItem { header, index },
+                NOW + 3,
+            );
+            let gear = world.world.get::<Player>(entity)?.gear.as_ref()?;
+            gear.open_storage_id()
+        };
+        assert_eq!(use_item(&mut world, CHEST_AT), None, "not in the house");
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_QUICK_ENTER, 0),
+            b"@ui_housing",
+            NOW + 2
+        ));
+        answers(&mut world, NOW + 2);
+        assert_eq!(use_item(&mut world, BED_AT), None, "no chest");
+        assert_eq!(use_item(&mut world, CHEST_AT + 1), None, "no such item");
+        world.interact(
+            &connection(PLAYER),
+            request(housing_states::HOUSING_ITEM_KIND, 0),
+            b" ",
+            NOW + 3,
+        );
+        assert_eq!(
+            use_item(&mut world, CHEST_AT),
+            Some(settlement_storage(TOWN))
+        );
+        assert!(validated(&answers(&mut world, NOW + 4)).is_empty());
+        world.close_container(entity);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.gear.as_ref().and_then(Gear::open_storage_id),
+            None,
+            "the 2473"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod commands;
 #[cfg(windows)]
 pub mod credential_vault;
 pub mod game;
+pub mod layers;
 pub mod mirror;
 pub mod news;
 pub mod news_html;

@@ -502,6 +502,60 @@
           ]
         },
         {
+          "name": "Layers and the map cut",
+          "proof": "tests",
+          "checks": [
+            {
+              "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border. On the real map (2026-12-22): 16 blocks, and no border nearer than 300 m to a settlement.",
+              "proof": "tests"
+            },
+            {
+              "check": "A world can have several layers: whole copies of the open world with their own players and mobs. One sim process can run one or all of them (`layers` in `config/sim.toml`), and a layer can also have its own sims or its own machine. Four setups ran with bots from login to play (2026-12-22): one sim for the whole map, two sims for one layer, two layers in one sim, and two layers with two sims each. Two players at the same place see each other on one layer and not on two.",
+              "proof": "tests"
+            },
+            {
+              "check": "The director picks the layer at login: the one the player asked for, then the group's, then the friends', then the best ping. A full layer gives the next closest one, also when it filled up since its last heartbeat.",
+              "proof": "tests"
+            },
+            {
+              "check": "A sim whose ticks run late takes no new players until it is on time again (`[load_gate]`).",
+              "proof": "tests"
+            },
+            {
+              "check": "Players change the layer with `!layer <number>`, with a wait between two moves and not in a fight, dead or in an instance. The player keeps its place, items and quests.",
+              "proof": "tests"
+            },
+            {
+              "check": "When all sims of a layer stop, its players go on in the next closest layer. The director moves a block from a slow sim to a free one while its players stay online.",
+              "proof": "tests"
+            },
+            {
+              "check": "Instances and wars are shared by all layers, and a fort has one owner on every layer.",
+              "proof": "tests"
+            },
+            {
+              "check": "Influence and territories have one record for all layers. No test shows it with two layers.",
+              "proof": "none"
+            },
+            {
+              "check": "The cards of mobs and players are made on the helper threads. A test proves that the mob cards are the same on one thread and on many.",
+              "proof": "tests"
+            },
+            {
+              "check": "The launcher shows the layers with their ping and lets the player choose one. Not tried yet.",
+              "proof": "none"
+            },
+            {
+              "check": "A running sim cannot get one more layer: it reads `layers` at its start. A second layer can start in a sim of its own while the first one runs.",
+              "proof": "none"
+            },
+            {
+              "check": "The game client shows no layer yet: it gets one phase id for the open world. What it already has for this is known (join a player's shard, shard invites, group members on another shard).",
+              "proof": "none"
+            }
+          ]
+        },
+        {
           "name": "Database saves",
           "proof": "tests",
           "checks": [
@@ -1723,11 +1777,11 @@
               "proof": "tests"
             },
             {
-              "check": "Open world jump pads: a player who stands on a pad (its detection sphere, 1.4 m or 2.25 m) holds the pad's effect, and a jump pressed there goes higher or farther by the pad's jump scale (the client's jump table times the effect's scalar), with keyboard and controller; a player beside the pad jumps as before. Capture the flag pads use the same rule.",
+              "check": "Open world jump pads: a player who stands on a pad (its detection sphere, 1.4 m or 2.25 m) holds the pad's effect, and a jump pressed there goes higher or farther, as the client's own jump script scales it by the effect the server holds, with keyboard and controller; a player beside the pad jumps as before. Capture the flag pads use the same rule.",
               "proof": "tests"
             },
             {
-              "check": "A pad jump still in the air when a plain jump would land falls at the pad's fall scale (speed along the ground and pull down), with keyboard and controller.",
+              "check": "A running jump on a high, super or long pad flies as retail's: each of its first 33 records lies within 0.05 m of the retail server's height (two retail captures). A client that only says it is on a pad jumps as usual.",
               "proof": "tests"
             },
             {

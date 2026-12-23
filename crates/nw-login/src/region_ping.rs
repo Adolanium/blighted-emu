@@ -11,14 +11,12 @@ use axum::http::header::{CONTENT_TYPE, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use nw_protocol::aws_mirror::is_dynamodb_host;
+use nw_protocol::aws_mirror::{PING_PATH, is_dynamodb_host};
 
 use crate::error::ApiError;
 use crate::host::request_host;
 use crate::voice::{VoiceConfig, voice_router};
 
-/// The path the client pings.
-pub const PING_PATH: &str = "/ping";
 /// Start of the reply body; the host and one space follow.
 const HEALTHY_PREFIX: &str = "healthy: ";
 /// Last byte of the reply body.
@@ -37,6 +35,16 @@ pub fn ping_body(host: &str) -> String {
 /// request `404`.
 pub fn region_ping_router() -> Router {
     Router::new().fallback(ping)
+}
+
+/// Serves the region ping alone on `listener` until it fails: a gateway on a machine of its own,
+/// so that a launcher can measure the way to it.
+///
+/// # Errors
+///
+/// Returns the listener's error.
+pub async fn serve_region_ping(listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    axum::serve(listener, region_ping_router()).await
 }
 
 /// The routes of the plain HTTP listener: the region ping, and the prelogin of `voice`

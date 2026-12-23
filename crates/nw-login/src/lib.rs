@@ -18,6 +18,7 @@ pub mod game;
 pub mod host;
 pub mod keys;
 pub mod launcher;
+pub mod layers;
 pub mod look;
 #[cfg(test)]
 mod memory;

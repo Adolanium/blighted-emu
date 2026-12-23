@@ -3,9 +3,10 @@
 // events) and the bot batch buttons.
 
 import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, spawnText } from './entity.js';
-import { eventStartRequest, eventStopRequest, sendGmAndSay, spawnRequest } from './gm.js';
+import { eventStartRequest, eventStopRequest, moveBlockRequest, sendGmAndSay, spawnRequest } from './gm.js';
 import { mountCharacters } from './characters.js';
 import { mountPlayerControls } from './gm-player.js';
+import { FIRST_LAYER, blockAt, blockRows, cellOwners, fillLayerSelect, layerNumbers, shownLayer, simsOfLayer } from './layers.js';
 import { LAYERS, WorldMap } from './map.js';
 import { SERIES, SIGNAL } from './palette.js';
 import { STATUS_GROUPS, isMarked, nextStatuses, statusText } from './status.js';
@@ -72,6 +73,8 @@ const selectionBox = document.getElementById('selection');
 const playersBody = document.getElementById('players');
 const trailsBox = document.getElementById('trails');
 const layerSelect = document.getElementById('layer');
+const worldLayerSelect = document.getElementById('world-layer');
+const worldLayerBox = document.getElementById('world-layer-box');
 const spawnKindBoxes = [...document.querySelectorAll('.spawn-kind')];
 
 const info = await (await fetch('/api/world/info')).json();
@@ -87,6 +90,8 @@ let statuses = null;
 const statusElements = new Map();
 let trails = new Map();
 let selectedKey = null;
+/** The layer the viewer picked. */
+let pickedLayer = FIRST_LAYER;
 /** The batch list as last drawn: it is drawn again only when it changes, so a click lands. */
 let shownBatches = '';
 let sortColumn = 'entity';
@@ -239,6 +244,11 @@ function showServers(nowMs) {
   pagesBox.replaceChildren(...(pages.length > 0 ? [groupElement('Metrics pages', pages)] : []));
 }
 
+/** The layer the map shows: the picked one while it is live. */
+function worldLayer() {
+  return shownLayer(view?.table, pickedLayer);
+}
+
 function showMap() {
   const table = view?.table;
   map.setCells(
@@ -247,14 +257,14 @@ function showMap() {
         size: table.cell_size_m,
         columns: table.columns,
         rows: table.rows,
-        owners: table.owners,
+        owners: cellOwners(table, worldLayer()),
         colors: SIM_COLOURS,
         names: table.sims.map((sim) => sim.id),
       }
       : null,
   );
   const points = [];
-  const onMap = onThisMap(view?.sims ?? [], info.level);
+  const onMap = onThisMap(view?.sims ?? [], info.level, worldLayer());
   for (const mob of view?.mobs ?? []) {
     if (!onMap(mob.sim)) continue;
     points.push({ key: `${MOB_KEY}${mob.entity}`, x: mob.x, y: mob.y, color: MOB_COLOURS[mob.state] ?? MOB_COLOURS[0] });
@@ -351,6 +361,7 @@ const playerControls = mountPlayerControls(document.getElementById('gm-player-co
     return entity && entity.kind !== KINDS.MOB ? entity : undefined;
   },
   players: () => [...entities().values()].filter((entity) => entity.kind !== KINDS.MOB),
+  layers: () => layerNumbers(view?.table),
   say: sayGm,
 });
 /** The other players table of the GM tools is drawn again at most this often (its buttons stay
@@ -386,6 +397,7 @@ document.getElementById('gm-spawn').addEventListener('submit', (event) => {
   event.preventDefault();
   const { request, error } = spawnRequest(
     Object.fromEntries(Object.entries(spawnFields).map(([name, field]) => [name, field.value])),
+    worldLayer(),
   );
   if (error) {
     gmStatus.textContent = error;
@@ -423,7 +435,7 @@ async function loadEvents() {
 
 document.getElementById('gm-events').addEventListener('submit', (event) => {
   event.preventDefault();
-  const { request, error } = eventStartRequest(eventSelect.value, spawnFields.x.value, spawnFields.y.value, spawnFields.z.value);
+  const { request, error } = eventStartRequest(eventSelect.value, spawnFields.x.value, spawnFields.y.value, spawnFields.z.value, worldLayer());
   if (error) {
     gmStatus.textContent = error;
   } else {
@@ -453,6 +465,59 @@ document.getElementById('map').addEventListener('contextmenu', (event) => {
   spawnFields.x.value = mapCursor.x.toFixed(1);
   spawnFields.y.value = mapCursor.y.toFixed(1);
   gmStatus.textContent = `Map point ${mapCursor.x.toFixed(1)}, ${mapCursor.y.toFixed(1)} set for a spawn.`;
+  const block = view?.table ? blockAt(view.table, mapCursor.x, mapCursor.y) : null;
+  if (block !== null) {
+    blockSelect.value = String(block);
+  }
+});
+
+const blockSelect = document.getElementById('gm-block');
+const blockToSelect = document.getElementById('gm-block-to');
+
+/** Fills `box` with `options` ([value, text] each) when they change, and keeps its choice. */
+function fillSelect(box, options) {
+  const drawn = JSON.stringify(options);
+  if (box.dataset.drawn === drawn) {
+    return;
+  }
+  box.dataset.drawn = drawn;
+  const kept = box.value;
+  box.replaceChildren(...options.map(([value, text]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    return option;
+  }));
+  if (options.some(([value]) => value === kept)) {
+    box.value = kept;
+  }
+}
+
+/** Shows the live layers and the blocks and sims of the shown one. */
+function showLayers() {
+  const table = view?.table;
+  const layer = worldLayer();
+  fillLayerSelect(worldLayerSelect, worldLayerBox, table, pickedLayer);
+  fillSelect(blockSelect, table
+    ? blockRows(table, layer).map(({ block, sim }) => [String(block), `Block ${block} · ${sim ?? 'no sim'}`])
+    : []);
+  fillSelect(blockToSelect, simsOfLayer(view?.sims ?? [], layer).map((sim) => [sim, sim]));
+}
+
+worldLayerSelect.addEventListener('change', () => {
+  pickedLayer = Number(worldLayerSelect.value);
+  showLayers();
+  showMap();
+});
+
+document.getElementById('gm-move-block').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const { request, error } = moveBlockRequest(worldLayer(), blockSelect.value, blockToSelect.value);
+  if (error) {
+    gmStatus.textContent = error;
+  } else {
+    gm('move-block', request);
+  }
 });
 
 /** A list item that says the list is empty. */
@@ -555,6 +620,7 @@ function showAll() {
   statuses = nextStatuses(statuses, view, nowMs);
   showServers(nowMs);
   showFigures();
+  showLayers();
   showMap();
   showSelection();
   showPlayers();

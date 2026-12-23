@@ -112,15 +112,15 @@ target/release/rep-gateway serve
 | 1 | `edge-http serve` | The login server and the game's web routes | Ports 443 and 80 listen |
 | 2 | `world-director` | Puts each player on a sim | Its log says `serving` |
 | 3 | `social` | Chat, friends, groups, companies | Its log says `serving`. It reads every character and the game files first, so this can take more than a minute |
-| 4 | `sim` (`sim-1`) | The open world | Its log says `serving`, and the director's log says `cells assigned` |
+| 4 | `sim` (`sim-1`) | The open world | Its log says `serving`, and the director's log says `blocks assigned` |
 | 5 | `sim` (`tut-1`, level `ftue_v2`) | The tutorial: the ship and the shipwreck | Its log says `serving` |
 | 6 | `rep-gateway serve` | The UDP entry point of the world | Its log says `serving UDP` (port 33435) |
 
-Start the gateway last, after the sims have their cells. Let players log in only after `social` serves: a login before that gets no chat and no friends.
+Start the gateway last, after the sims have their blocks. Let players log in only after `social` serves: a login before that gets no chat and no friends.
 
 The tutorial sim is a part of a normal server. While one runs, the director puts each new character there, and the character goes to the open world when the tutorial ends. Without one, a new character starts in the open world at the next of the director's `start_positions`. The tutorial sim needs the level files of `ftue_v2` in the content folder: `collision.bin`, `water.bin` and `entities.json`.
 
-Each more open-world sim needs its own `NW_SIM_SIM_ID` and `NW_SIM_METRICS_LISTEN` (see "World simulation"). Expeditions, raids and trials need instance sims: remove the `#` marks of `[instances.launch]` in `config/world-director.toml`, and the director starts and stops them itself. Voice chat needs `voice-server` and the `[voice]` section of `config/social.toml`; without them the game keeps its voice chat off.
+Each more open-world sim needs its own `NW_SIM_SIM_ID` and `NW_SIM_METRICS_LISTEN`, and the map cut `services/map-cut.json` in the content folder (see "World simulation" and "Layers"). Expeditions, raids and trials need instance sims: remove the `#` marks of `[instances.launch]` in `config/world-director.toml`, and the director starts and stops them itself. Voice chat needs `voice-server` and the `[voice]` section of `config/social.toml`; without them the game keeps its voice chat off.
 
 To stop a server, press Ctrl-C or send it SIGTERM. A sim saves its players before it ends.
 
@@ -197,12 +197,11 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
 | `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: it holds the input names of the player's script, and its hits, spells, cooldowns and weapon accuracy |
 | `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
-| `combat/player-sequences.json` | capture | No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
 | `combat/spell-slices.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
 | `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
-| `combat/player-slayer.json` | install | `content-tool player-slayer` | The server takes the player's animation numbers from the capture-made table only |
-| `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs; a table of another build is refused) | The player's Slayer script cannot run on the server |
+| `combat/player-slayer.json` | install | `content-tool player-slayer` | The sim does not start: its hits read the fragment and tags of each player sequence here |
+| `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs, and every call they make of the server; it runs the script through first and writes no table with a call the server does not answer; a table of another build is refused) | The player's Slayer script cannot run on the server |
 | `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim runs without it: only its tests read it |
 | `combat/shot-entities.json` | capture | No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
@@ -236,10 +235,20 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
 | `services/leaderboards.json` | derived | `content-tool leaderboards` (reads the merged bundle; for `status-reporter`) | `status-reporter` does not start |
 | `services/territory-names.json` | derived | `content-tool territory-names` (reads the merged bundle; for `social`) | `social` does not start |
+| `services/map-cut.json` | derived | `content-tool map-cut` (reads the open world's world, road, quest volume and territory area files; for `world-director`) | The whole map is one block: only one open-world sim of each layer gets a part of it |
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. The tools that read ledgers (`mob-prefabs`, `ftue-entities`) use a lot of memory. Run them under a limit, for example `ulimit -v 4000000`. `cargo run -p content-tool -- --help` lists every subcommand.
 
 An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
+
+### Server.pak (mob AI)
+
+The mob AI data (`mobs/ai-data.bin`) is made from one more game file, `Server.pak`. Without it, every mob stands at its spawn. This repository does not hold the file and nobody may share it: get your own copy.
+
+- The current game build does not hold `Server.pak`. The pinned client build does not hold it either. It is in the game build of 2024-02-13.
+- Get it with a Steam depot download: app `1063730`, depot `1063731`, manifest `3129454692625577733` ([the manifest on SteamDB](https://steamdb.info/depot/1063731/history/?changeid=M:3129454692625577733)).
+- You must own the game on Steam and log in with that account for the download.
+- The file is `assets/Server.pak` of the download. Copy it to `local-data/server-pak/Server.pak`, or set `NW_SERVER_PAK` to its path. Then run `just content` again.
 
 ### Where the content folder lives
 
@@ -445,15 +454,15 @@ The recipes read their messages from the retail captures in `captures_dir` at st
 
 ## World simulation
 
-The open map (`newworld_vitaeeterna`) runs on one or more `sim` processes at 30 ticks per second. `world-director` cuts the map into square cells of `cell_size_m` and gives each live `sim` a stripe of cell columns. Every second it publishes this cell table and writes the free player slots of the world to Valkey. The login queue admits players only while there are free slots.
+The open map (`newworld_vitaeeterna`) runs on one or more `sim` processes at 30 ticks per second. The file `services/map-cut.json` (`content-tool map-cut`) cuts the map into blocks: connected pieces with short borders in quiet land. `world-director` gives the blocks to the live `sim` processes, a busy block together with quiet ones. One `sim` alone gets the whole map. Every second the director publishes this cell table and writes the free player slots of the world to Valkey. The login queue admits players only while there are free slots.
 
 After the gateway checks a ticket, it asks the director to place the character. The director loads the saved position (or, the first time, the next of its `start_positions` in turn, on the ground of the world file), takes a new entity number, and asks the `sim` that owns that cell to take the player. The `sim` sends the login messages. Only then does the gateway send registration status 0.
 
 Every tick, each player gets its own state first, then the players, mobs and ghosts inside `interest_radius_m`. Ghosts are the players of other `sim` processes near a border. A player sees at most `max_visible_players` other players: those that fight it first, then the nearest. Players that are near or in a fight go every tick, and players farther away go less often.
 
-A client moves by sending its input (type 1589). The `sim` checks the position. It must be finite and inside the level. It must not be faster than `run_speed_mps` x (1 + `speed_margin`), which is 13 m/s in the committed config, over a budget of `burst_seconds`. For a rider, the limit grows with the top speed of its mount. It must not be under the ground or more than `max_height_above_ground_m` above it. A refused move keeps the last good position. When the moves of a player stay refused for 1 s, the `sim` moves the player back to its last good position, because the client does not see a refused move.
+A client moves by sending its input (type 1589). The `sim` checks the position. It must be finite and inside the level. It must not be faster than `run_speed_mps` x (1 + `speed_margin`), which is 13 m/s in the committed config, over a budget of `burst_seconds`. For a rider, the limit grows with the top speed of its mount. It must not be more than `ground_tolerance_m` under the floor (the terrain or a building's floor). A refused move keeps the last good position. When the moves of a player stay refused for 1 s, the `sim` moves the player back to its last good position, because the client does not see a refused move.
 
-A player who walks `handoff_margin_m` into a cell of another `sim` moves to that `sim` (handoff). The player keeps its entity number and does not notice. The gateway sends the player's input to the new `sim` from then on. When a `sim` stops, the director gives its cells to the others. Its players stay connected and continue on another `sim` at their last saved position. The gateway tells a `sim` to drop a player when that `sim` keeps sending for the connection for more than 2 s after the gateway routes it to another `sim`. Each `sim` saves every player every `save_interval_ms` and when the player leaves. Each save carries the time of the player's last accepted move, and the database keeps only the newest.
+A player who walks `handoff_margin_m` into a cell of another `sim` moves to that `sim` (handoff). The player keeps its entity number and does not notice. The gateway sends the player's input to the new `sim` from then on. When a `sim` stops, the director gives its blocks to the others of its layer. Its players stay connected and continue on another `sim` at their last saved position. The gateway tells a `sim` to drop a player when that `sim` keeps sending for the connection for more than 2 s after the gateway routes it to another `sim`. Each `sim` saves every player every `save_interval_ms` and when the player leaves. Each save carries the time of the player's last accepted move, and the database keeps only the newest.
 
 When no `sim` heartbeat reaches the director for a whole silence window, the director most likely lost its own NATS link. It keeps its table, and the players continue. So a world whose every `sim` stops at the same time waits until a `sim` comes back.
 
@@ -487,7 +496,7 @@ cargo run -p rep-gateway -- serve
 cargo run -p old-client-bot -- pair
 ```
 
-The director logs the x range of each `sim` (`cells assigned`). The same ids always give the same stripes.
+The director logs the blocks of each `sim` (`blocks assigned`). Without `services/map-cut.json` it logs an error with the command that makes the file, and only one open-world `sim` of each layer gets a part of the map.
 
 The tutorial (the ship and the shipwreck, level `ftue_v2`) runs on its own `sim`: "Start a server" has its command and what it needs.
 
@@ -512,6 +521,37 @@ For many players on one PC (M5 load spec), do these steps. Give the gateway one 
 The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`. It also counts the open connections per IP address when `limits.max_connections_per_ip` is above 0: keep it at 0 (no limit) or above the number of bots, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS_PER_IP=0`.
 
 The director serves Prometheus metrics on `metrics_listen` (`director_*`). Each `sim` serves them on its own `metrics_listen` (`sim_*`). Among them is `sim_bundle_members_total`, the members put in bundles. Keep those addresses internal. When `[admin] snapshot_interval_ms` is above 0, each `sim` publishes a snapshot of its players and awake mobs on `nw.<world id>.sim.<id>.snapshot` for the admin live panel, and times it in `sim_snapshot_seconds`. The value must be 0 or at least 100. The committed value is 0, which is off.
+
+### Layers
+
+A layer is a whole copy of the open world with its own players, mobs, gather nodes, chests and world events. Players of different layers do not see, hear in near chat, or hit each other. The characters, companies, groups, territories, wars and prices are one for all layers. One layer is the default, and then nothing here needs a setting.
+
+Which layers a world has is set in `config/sim.toml` alone:
+
+| Setup | What to set |
+|---|---|
+| One layer on one `sim` | Nothing |
+| One layer on several `sim` processes | A `sim_id` for each `sim` |
+| Several layers in one `sim` process | `layers = [1, 2]` (or `NW_SIM_LAYERS='[1, 2]'`). Each layer runs its own world on its own thread; they share the game data and the helper threads. Start more such processes to share the blocks of each layer |
+| Several layers, each on its own `sim` processes | One number for each `sim`: `layers = [1]` for some, `layers = [2]` for the others |
+
+The last setup also works with one machine for each layer. Each machine then runs its own `rep-gateway` with a `ping_listen`, and `config/edge.toml` names it in a `[[world.layers]]` section, so the launcher can measure the way to it. The machines share one director, one social service, one NATS and one database.
+
+Expeditions, raids, trials, arenas, wars and the tutorial run on `sim` processes that all layers share, so players of any layer meet there. Each player goes back to its own layer.
+
+The director picks the layer at login, in this order, and never at random:
+
+1. The layer that the player picked in the launcher.
+2. The layer of the player's group, then the layer with most of its online friends.
+3. The layer with the best measured ping, then the next closest. On a tie it is the layer the character was on last.
+
+The first of them that takes a player at the character's place is the one. A `sim` whose ticks run late takes no new players until it is on time again (`[load_gate]` of `config/sim.toml`); `max_players` stays the hard limit. Players who walk over a border or come back from an instance always get in. When every layer is full, the player waits in the login queue.
+
+A player changes the layer in the world with `!layer <number>`, on any chat channel; `!layer` alone lists the layers. The character stays at its place and keeps its group, chats and company. The move is refused in a fight, while dead, in an instance, and for `switch_wait_s` after the last one (`[layers]` of `config/world-director.toml`).
+
+When every `sim` of a layer stops, its players go to the next closest layer with their last save. With `move_blocks = true` the director also moves a block from a `sim` that is slow for `hot_for_s` to one of the same layer with time left. The players in the block stay online, and the dead mobs, empty gather nodes and loot bags of the block go along. A block where players fight in a world event or take a fort stays until that is over.
+
+To see how the map is cut, run `cargo run --release -p content-tool -- map-cut --check`. It prints each block, the length of each border and what the border passes. `--blocks <n>` with no `--check` makes another cut (16 is the default); start the director again after it. Every layer uses the same cut.
 
 ### Social service
 
@@ -546,7 +586,7 @@ Known gaps:
 
 ### M5 load test
 
-1. Start `edge-http serve`, `world-director` with `cell_size_m = 1024` and a list of `start_positions` on the `sim` borders, eight `sim` processes, and `rep-gateway serve` with several `workers`, all release builds.
+1. Start `edge-http serve`, `world-director` with a list of `start_positions` on the `sim` borders, eight `sim` processes, and `rep-gateway serve` with several `workers`, all release builds.
    The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`.
 2. Run `old-client-bot swarm --bots 1000`, then 2,500, 5,000 and 10,000, with `mpstat 5` beside it. A step passes when every check prints `pass`. A step that fails while the PC has less than 5 % idle CPU shows the limit of the PC.
 
@@ -723,7 +763,7 @@ An account with the `game_master` rank (or higher) gets the client's own GM mode
 
 #### GM chat commands
 
-The client has no menu or console command for its GM calls, so a game master types commands in chat instead. A line that starts with `!`, on any channel, from an account with the `game_master` rank (or higher) goes to the sim and never reaches the other players. The sim runs it as the admin action of the same name. It answers in the System channel, which only the sender sees. From an account without the rank, the line is ordinary chat. A command acts on the sender, or on the player named by one more word at the end. That player must be on the same sim. Levels and ranks are the ones that the game shows. Coins are the raw number, as on the live page. Mastery ids are `CategoricalProgressionData` ids such as `GreatSwordAbilityTable`.
+The client has no menu or console command for its GM calls, so a game master types commands in chat instead. A line that starts with `!`, on any channel, from an account with the `game_master` rank (or higher) goes to the sim and never reaches the other players. The sim runs it as the admin action of the same name. It answers in the System channel, which only the sender sees. From an account without the rank, the line is ordinary chat. A command acts on the sender, or on the player named by one more word at the end. That player can be on any sim and any layer. Levels and ranks are the ones that the game shows. Coins are the raw number, as on the live page. Mastery ids are `CategoricalProgressionData` ids such as `GreatSwordAbilityTable`.
 
 | Command | What it does |
 |---|---|
@@ -747,7 +787,7 @@ The client has no menu or console command for its GM calls, so a game master typ
 | `!queststate <objective id> [player]` | Says whether the quest runs (and each step it waits on), waits for its turn-in, is done, or was not taken (and why no NPC offers it) |
 | `!questplan <objective id> [player]` | Says what each waiting step of a running quest needs next, with its place (the plan the quest walk uses) |
 | `!state [player]` | Says the level, experience, coins, faction, PvP flag, bound inn, mount phase and quest counts |
-| `!tp <x> <y> <z> [player]` / `!tp <player>` | Teleports to a point, or the sender to a player |
+| `!tp <x> <y> <z> [player]` / `!tp <player>` | Teleports to a point, or the sender to a player, also on another layer |
 | `!spawn <vitals id> <level> <count>` | Spawns GM mobs around the sender (at most 50) |
 | `!despawn` | Removes every GM mob of the sim |
 | `!event <start\|stop> <event id>` / `!events` | Starts an event at the sender, stops one, or lists the running ones |
@@ -761,6 +801,8 @@ The client has no menu or console command for its GM calls, so a game master typ
 `!owner`, `!war`, `!invasion` and `!time` change the world, not a player, so they take no player name. `!company` acts on the sender only. `!company`, `!owner`, `!war` and a set `!time` answer once the world database or the social service has the change.
 
 When the server refuses a camp, the game client shows no reason (it only logs a code). A game master gets a System line with the reason instead, for example "Camp refused: camps are not allowed in this area."
+
+Every player may type `!layer` and `!layer <number>` (see "Layers"). A game master does not wait between two moves and may go to a full layer.
 
 Chat commands skip the admin site's audit log. The sim logs each line and its answer (`GM chat command`, `GM chat answer`).
 

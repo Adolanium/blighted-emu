@@ -884,6 +884,8 @@ mod tests {
             coefficient,
             can_crit: false,
             threat: 0,
+            threat_multiplier: 1.0,
+            taunt: None,
             damage_type: None,
             table: TEST_MOB_TABLE.to_owned(),
             block_stamina_mod: 0.0,

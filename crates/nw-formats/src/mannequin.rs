@@ -42,7 +42,6 @@ const TAG_DEFINITION: &str = "TagDefinition";
 const GROUP_ELEMENT: &str = "Group";
 const TAG_ELEMENT: &str = "Tag";
 const NAME_ATTRIBUTE: &str = "name";
-const PRIORITY_ATTRIBUTE: &str = "priority";
 const ACTION_ELEMENT: &str = "Action";
 const ACTION_NAME_ATTRIBUTE: &str = "ActionName";
 const ALIAS_ATTRIBUTE: &str = "Alias";
@@ -807,23 +806,11 @@ pub struct TagBits {
     pub value: u8,
 }
 
-/// A group of a Mannequin tag definition (`<Group name>`): its tags share the bits of one value
-/// in the tag state, so at most one of them is on at a time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TagGroup {
-    /// `name`.
-    pub name: String,
-    /// The names of its tags, in file order.
-    pub tags: Vec<String>,
-}
-
-/// A Mannequin tag definition: the bits of each tag, and its groups.
+/// A Mannequin tag definition: the bits of each tag. The tags of a group (`<Group name>`) share
+/// the bits of one value in the tag state, so at most one of them is on at a time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagDefinition {
     tags: HashMap<String, TagBits>,
-    groups: Vec<TagGroup>,
-    /// The `priority` of each tag that writes one.
-    priorities: HashMap<String, u32>,
     /// Every tag, in file order (a group's tags where the group stands).
     file_order: Vec<String>,
 }
@@ -845,15 +832,11 @@ impl TagDefinition {
         }
         let entries = &root.child(TAGS_ELEMENT)?.children;
         let name_of = |node: &Node| node.attribute(NAME_ATTRIBUTE).map(str::to_owned);
-        let named_groups: Vec<TagGroup> = entries
+        let groups: Vec<Vec<String>> = entries
             .iter()
             .filter(|node| node.name == GROUP_ELEMENT)
-            .map(|group| TagGroup {
-                name: name_of(group).unwrap_or_default(),
-                tags: group.children.iter().filter_map(name_of).collect(),
-            })
+            .map(|group| group.children.iter().filter_map(name_of).collect())
             .collect();
-        let groups: Vec<&Vec<String>> = named_groups.iter().map(|group| &group.tags).collect();
         let singles: Vec<String> = entries
             .iter()
             .filter(|node| node.name == TAG_ELEMENT)
@@ -865,17 +848,8 @@ impl TagDefinition {
             .filter(|node| node.name == TAG_ELEMENT)
             .filter_map(name_of)
             .collect();
-        let priorities: HashMap<String, u32> = entries
-            .iter()
-            .flat_map(|node| std::iter::once(node).chain(node.children.iter()))
-            .filter(|node| node.name == TAG_ELEMENT)
-            .filter_map(|tag| {
-                let priority = tag.attribute(PRIORITY_ATTRIBUTE)?.parse().ok()?;
-                Some((name_of(tag)?, priority))
-            })
-            .collect();
         let mut tags = HashMap::new();
-        let mut groups_left: Vec<&Vec<String>> = groups;
+        let mut groups_left = groups;
         let mut singles_left = singles.iter();
         let mut byte: u8 = 0;
         while !groups_left.is_empty() || singles_left.len() > 0 {
@@ -920,28 +894,12 @@ impl TagDefinition {
             }
             byte += 1;
         }
-        Ok(Self {
-            tags,
-            groups: named_groups,
-            priorities,
-            file_order,
-        })
+        Ok(Self { tags, file_order })
     }
 
     /// Every tag, in file order: a group's tags where the group stands.
     pub fn file_order(&self) -> &[String] {
         &self.file_order
-    }
-
-    /// The `priority` of each tag that writes one (player tags: `Crouch` 2, `Aim` 1): of the
-    /// entries of a fragment that fit a tag state, the one with the highest sum plays.
-    pub fn priorities(&self) -> &HashMap<String, u32> {
-        &self.priorities
-    }
-
-    /// Its groups, in file order.
-    pub fn groups(&self) -> &[TagGroup] {
-        &self.groups
     }
 
     /// Every tag with its bits.
@@ -969,8 +927,6 @@ impl FromIterator<(String, TagBits)> for TagDefinition {
     fn from_iter<T: IntoIterator<Item = (String, TagBits)>>(tags: T) -> Self {
         Self {
             tags: tags.into_iter().collect(),
-            groups: Vec::new(),
-            priorities: HashMap::new(),
             file_order: Vec::new(),
         }
     }
@@ -3044,9 +3000,8 @@ pub struct MoveClear {
     pub on_exit: bool,
 }
 
-/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group`
-/// ([`TagGroup`]) goes off as the action starts (`OnEnter="Clear"`) or as it stops
-/// (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
+/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group` goes off as
+/// the action starts (`OnEnter="Clear"`) or as it stops (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
 /// `Bow_Penetrating_Aim_SubState`, `Bow_Smoke_Aim_SubState` and `Bow_RainOfArrows_AimSubState`
 /// clear the `Aiming` group (`PenetratingAim`, `SmokeAim`, `HeavyAim`, `Aim`, ...) as they stop:
 /// an aim that another ability ends leaves no aim tag behind.
@@ -6095,7 +6050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_definition_names_its_groups_and_their_tags() {
+    fn a_tag_definition_keeps_the_file_order_of_its_tags() {
         // `playermaletags.xml`, build 25810808, trimmed.
         let text = r#"<TagDefinition version="2"><Tags>
  <Group name="Aiming"><Tag name="ChargedAim" priority="1"/><Tag name="Aim" priority="1"/>
@@ -6103,18 +6058,7 @@ mod tests {
  <Tag name="Idle"/>
 </Tags></TagDefinition>"#;
         let tags = TagDefinition::parse(text).expect("tags");
-        assert_eq!(
-            tags.groups(),
-            [TagGroup {
-                name: "Aiming".to_owned(),
-                tags: vec![
-                    "ChargedAim".to_owned(),
-                    "Aim".to_owned(),
-                    "PenetratingAim".to_owned()
-                ],
-            }]
-        );
-        assert!(tags.has("Idle"), "a single tag is in no group");
+        assert!(tags.has("Aim") && tags.has("Idle"));
         assert_eq!(
             tags.file_order(),
             ["ChargedAim", "Aim", "PenetratingAim", "Idle"],

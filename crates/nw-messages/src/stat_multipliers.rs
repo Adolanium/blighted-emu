@@ -9,12 +9,21 @@
 //! the stat key (one byte) and holds the multiplier in ten-thousandths (big-endian) and a flag;
 //! the other two maps are keyed by a big-endian `u32` and hold one (meanings Unknown).
 
-use crate::keyed_list::KeyedList;
+use crate::keyed_list::{KeyedList, MapChange};
+use crate::payload::{BundleMember, MemberState};
 use crate::slots::{children_mask, read_children, read_slot_byte, write_known_children};
 use crate::wire::{MessageError, Reader, Writer};
 
 /// Type index of `MB::StatMultiplierTableComponentReplicatedState` (component 43).
 pub const STAT_MULTIPLIER_TABLE_TYPE_INDEX: u64 = 1525;
+/// The player component that holds the table.
+pub const STAT_MULTIPLIER_TABLE_COMPONENT: u64 = 43;
+/// The multiplier of a stat that nothing changes: 1.0 in ten-thousandths.
+pub const PLAIN_STAT_MULTIPLIER: u32 = 10_000;
+/// The key of the speed of a walk (`MoveSpeedMod`, client enum `FUN_143ff1970`).
+pub const MOVE_SPEED_STAT: u8 = 0x34;
+/// The key of the speed of a sprint (`SprintSpeedMod`, client enum `FUN_143ff1970`).
+pub const SPRINT_SPEED_STAT: u8 = 0x35;
 
 const FIELD: &str = "stat multiplier table";
 const SLOTS: u8 = 4;
@@ -67,6 +76,31 @@ pub struct StatMultiplierTableState {
 }
 
 impl StatMultiplierTableState {
+    /// The own player's new multipliers `changes` (stat key, ten-thousandths), at `version`.
+    pub fn own_changes(version: u64, changes: &[(u8, u32)]) -> Self {
+        let changes = changes
+            .iter()
+            .enumerate()
+            .map(|(index, &(key, value))| MapChange {
+                key,
+                version: Some(if index == 0 { version } else { 0 }),
+                value: Some(StatMultiplier { value, flag: false }),
+            })
+            .collect();
+        Self {
+            multipliers: Some(KeyedList::Changes(changes)),
+            ..Self::default()
+        }
+    }
+
+    /// The own player's bundle member of this state.
+    pub const fn own_member(self) -> BundleMember {
+        BundleMember {
+            component: STAT_MULTIPLIER_TABLE_COMPONENT,
+            state: MemberState::StatMultiplierTable(self),
+        }
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
@@ -224,6 +258,37 @@ mod tests {
             }]))
         );
         assert_eq!(state.xp_increases, Some(KeyedList::full(3, vec![(7, 2)])));
+    }
+
+    /// Retail bodies: `Playthrough_Part_14` ledger offset 7556578 (a road boost starts) and
+    /// 7588071 (it ends), `NH-MSQ-1` offset 2927833 (both speeds change).
+    #[test]
+    fn a_change_of_speed_is_written_as_retail_writes_it() {
+        const BOOST_VERSION: u64 = 0x3875;
+        const END_VERSION: u64 = 0x38ab;
+        const BOTH_VERSION: u64 = 0x1f60;
+        let written = |version, changes: &[(u8, u32)]| {
+            let mut writer = Writer::new();
+            StatMultiplierTableState::own_changes(version, changes)
+                .write(&mut writer)
+                .expect("writes");
+            writer.finish()
+        };
+        assert_eq!(
+            written(BOOST_VERSION, &[(SPRINT_SPEED_STAT, 11_500)]),
+            bytes("020101013501b5e100002cec00")
+        );
+        assert_eq!(
+            written(END_VERSION, &[(SPRINT_SPEED_STAT, PLAIN_STAT_MULTIPLIER)]),
+            bytes("020101013501abe20000271000")
+        );
+        assert_eq!(
+            written(
+                BOTH_VERSION,
+                &[(MOVE_SPEED_STAT, 11_000), (SPRINT_SPEED_STAT, 9_500)]
+            ),
+            bytes("020102033401a07d00002af8003501000000251c00")
+        );
     }
 
     #[test]

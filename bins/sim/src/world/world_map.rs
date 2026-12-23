@@ -9,18 +9,22 @@
 //! apart). A breach point has its slice's map type (8001 to 8009) and its difficulty as its
 //! number. Here each sim runs the encounters of its own cells, so each sim stores its own points
 //! in the world database and reads every sim's every [`MAP_SYNC_MS`] ([`nw_db::world_map_points`]);
-//! a client gets the whole list again when the read list changed.
+//! a client gets the whole list again when the read list changed. Each layer has its own
+//! encounters: a client gets the list of the layer it belongs to, so a sim that all layers share
+//! keeps every layer's.
 //!
 //! **Inferred**: the key of a point is its encounter's index in the open world script (the same
 //! on every sim; the retail key rule is Unknown), the flag is set while players fight at it
 //! ([`super::dungeon_script::DungeonRun::map_point`]), and a point its sim did not store again in
 //! [`MAP_FRESH_MS`] is gone (its sim stopped).
 
+use std::collections::BTreeMap;
+
 use nw_db::{DbError, PgPool, WorldMapPoint, store_world_map_points, world_map_points};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{BundleMember, GlobalMapDataState, MapPoint, MessageError};
 
-use nw_bus::Point;
+use nw_bus::{LayerId, Point};
 
 use super::SimWorld;
 
@@ -33,8 +37,8 @@ pub(super) const MAP_FRESH_MS: u64 = 3 * MAP_SYNC_MS;
 /// The world map as last read, and the sync job state.
 #[derive(Debug, Default)]
 pub(super) struct WorldMap {
-    /// Every sim's points, by key.
-    points: Vec<WorldMapPoint>,
+    /// Every sim's points of each layer, by key.
+    points: BTreeMap<u16, Vec<WorldMapPoint>>,
     /// Rises with each change of `points`.
     version: u64,
     /// Whether a sync job runs.
@@ -53,38 +57,47 @@ pub(crate) struct MapJob {
 #[derive(Debug)]
 pub(crate) struct MapDone {
     stored: Result<(), DbError>,
-    read: Result<Vec<WorldMapPoint>, DbError>,
+    read: Result<BTreeMap<u16, Vec<WorldMapPoint>>, DbError>,
 }
 
 impl MapJob {
-    /// Runs the job against the world database for sim `sim`.
-    pub(crate) async fn run(self, world: &PgPool, sim: &str) -> MapDone {
-        MapDone {
-            stored: store_world_map_points(world, sim, &self.own).await,
-            read: world_map_points(world, MAP_FRESH_MS).await,
+    /// Runs the job against the world database for sim `sim` of `layer`; `None` for a sim that
+    /// all layers share, which has no points of its own.
+    pub(crate) async fn run(self, world: &PgPool, layer: Option<LayerId>, sim: &str) -> MapDone {
+        let own = layer.map(LayerId::number);
+        let stored = match own {
+            Some(layer) => store_world_map_points(world, (layer, sim), &self.own).await,
+            None => Ok(()),
+        };
+        let mut read = world_map_points(world, MAP_FRESH_MS).await;
+        if let (Ok(layers), Some(own)) = (&mut read, own) {
+            layers.retain(|layer, _| *layer == own);
         }
+        MapDone { stored, read }
     }
 }
 
 impl WorldMap {
-    /// The global map data member a client with list version `sent` needs (`None` while it has
-    /// not the world entity: the caller sends it first); sets `sent`.
+    /// The global map data member a client of `layer` with list version `sent` needs (`None`
+    /// while it has not the world entity: the caller sends it first); sets `sent`.
     ///
     /// # Errors
     ///
     /// Returns [`MessageError`] when the list cannot be encoded.
     pub(super) fn member_due(
         &self,
+        layer: LayerId,
         sent: &mut Option<u64>,
     ) -> Result<Option<BundleMember>, MessageError> {
         if *sent == Some(self.version) {
             return Ok(None);
         }
         *sent = Some(self.version);
+        let points = self.points.get(&layer.number());
         GlobalMapDataState {
             points: FullList {
                 version: Some(FIRST_VERSION.saturating_add(self.version)),
-                elements: self.points.iter().map(map_point).collect(),
+                elements: points.into_iter().flatten().map(map_point).collect(),
             },
         }
         .member()
@@ -183,6 +196,7 @@ mod tests {
     use nw_messages::MemberState;
 
     const NOW_MS: u64 = 1_000;
+    const LAYER: LayerId = LayerId::FIRST;
     /// The retail point of the module text (N0 1792695698348).
     const BREACH: WorldMapPoint = WorldMapPoint {
         key: 0x566e_9728_a86a_026c,
@@ -196,7 +210,7 @@ mod tests {
     fn read(points: Vec<WorldMapPoint>) -> MapDone {
         MapDone {
             stored: Ok(()),
-            read: Ok(points),
+            read: Ok(BTreeMap::from([(LAYER.number(), points)])),
         }
     }
 
@@ -211,12 +225,18 @@ mod tests {
     fn a_client_gets_the_list_once_and_again_after_a_change() {
         let mut map = WorldMap::default();
         let mut sent = None;
-        let first = map.member_due(&mut sent).expect("encode").expect("first");
+        let first = map
+            .member_due(LAYER, &mut sent)
+            .expect("encode")
+            .expect("first");
         assert_eq!(first.component, GLOBAL_MAP_DATA_COMPONENT);
         assert_eq!(body(&first), [1, 1, 0, 1, 3, 0], "the empty first list");
-        assert_eq!(map.member_due(&mut sent), Ok(None), "no change");
+        assert_eq!(map.member_due(LAYER, &mut sent), Ok(None), "no change");
         map.done(read(vec![BREACH]));
-        let changed = map.member_due(&mut sent).expect("encode").expect("changed");
+        let changed = map
+            .member_due(LAYER, &mut sent)
+            .expect("encode")
+            .expect("changed");
         assert_eq!(
             body(&changed),
             [
@@ -233,10 +253,25 @@ mod tests {
         );
         map.done(read(vec![BREACH]));
         assert_eq!(
-            map.member_due(&mut sent),
+            map.member_due(LAYER, &mut sent),
             Ok(None),
             "the same list read again"
         );
+    }
+
+    #[test]
+    fn a_client_gets_the_points_of_its_own_layer() {
+        let other = LayerId::try_from(2).expect("a layer");
+        let mut map = WorldMap::default();
+        map.done(read(vec![BREACH]));
+        let list = |layer| {
+            let mut sent = None;
+            map.member_due(layer, &mut sent)
+                .expect("encode")
+                .expect("list")
+        };
+        assert_eq!(body(&list(other)), [1, 1, 0, 1, 4, 0], "an empty list");
+        assert_ne!(body(&list(LAYER)), body(&list(other)));
     }
 
     #[test]
@@ -247,7 +282,7 @@ mod tests {
             stored: Ok(()),
             read: Err(DbError::OutOfRange { field: "test" }),
         });
-        assert_eq!(map.points, vec![BREACH]);
+        assert_eq!(map.points[&LAYER.number()], [BREACH]);
         assert_eq!(map.version, 1);
     }
 

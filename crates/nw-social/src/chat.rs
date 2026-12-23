@@ -284,8 +284,7 @@ impl SocialWorld {
         let listeners = match channel {
             ChatChannel::Area | ChatChannel::Emote => online()
                 .filter(|(_, other)| {
-                    other.level_name == here.level_name
-                        && other.territories.last() == here.territories.last()
+                    other.meets(here) && other.territories.last() == here.territories.last()
                 })
                 .map(|(character, _)| character)
                 .collect(),
@@ -347,7 +346,9 @@ mod tests {
 
     use super::*;
     use crate::throttle::MIN_GAP_MS;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, text, world};
+    use crate::world::tests::{
+        NOW_MS, call, character, join, join_layer, layer, pushes, text, world,
+    };
 
     fn line(channel: ChatChannel, body: &str, recipient: &str) -> Vec<u8> {
         let mut args = channel.wire().to_be_bytes().to_vec();
@@ -424,6 +425,48 @@ mod tests {
                     entity: sender.entity,
                 }
             )]
+        );
+    }
+
+    /// Two players at one place of two layers: the area line stays on its layer, the global line
+    /// reaches both.
+    #[test]
+    fn an_area_line_stays_on_its_layer_and_a_global_line_does_not() {
+        let mut world = world();
+        join_layer(&mut world, (1, "Ann"), "sim-a", layer(1));
+        join_layer(&mut world, (2, "Bob"), "sim-b", layer(2));
+        let mut heard = |channel: ChatChannel, answer: u64, at_ms: u64| -> Vec<Uuid> {
+            let mut heard: Vec<Uuid> = call(
+                &mut world,
+                1,
+                "sim-a",
+                SEND_CHAT_MESSAGE_TYPE_INDEX,
+                &line(channel, "hello", ""),
+                at_ms,
+            )
+            .iter()
+            .filter_map(|effect| match effect {
+                crate::Effect::Deliver { delivery, .. } if delivery.type_index == answer => {
+                    Some(delivery.recipients.clone())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+            heard.sort();
+            heard
+        };
+        assert_eq!(
+            heard(ChatChannel::Area, RECEIVE_CHAT_MESSAGE_TYPE_INDEX, NOW_MS),
+            [character(1)]
+        );
+        assert_eq!(
+            heard(
+                ChatChannel::Global,
+                RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
+                NOW_MS + MIN_GAP_MS,
+            ),
+            [character(1), character(2)]
         );
     }
 

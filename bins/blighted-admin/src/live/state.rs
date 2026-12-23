@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nw_bus::{
-    BusId, CellTable, MOB_STATES, RunningInstance, SimHeartbeat, SimSnapshot, SnapMob, SnapPlayer,
+    BlockLoad, BusId, CellTable, LayerId, MOB_STATES, Point, RunningInstance, SimHeartbeat,
+    SimSnapshot, SnapMob, SnapPlayer,
 };
 use nw_common::prometheus::Scrape;
 use nw_common::sim_metrics::{METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
@@ -73,6 +74,14 @@ pub struct SimView {
     pub max_players: u32,
     /// The level it runs (its world-file folder name).
     pub level: String,
+    /// The layer it runs; `None` for a sim that all layers share.
+    pub layer: Option<LayerId>,
+    /// The players in each block it runs.
+    pub blocks: Vec<BlockLoad>,
+    /// It takes new players: its ticks are on time.
+    pub takes_players: bool,
+    /// Its late ticks of the last seconds, in thousandths.
+    pub late_permille: u32,
     /// It has the instance role (an expedition, trial or other instance sim).
     pub instance_role: bool,
     /// The instance it runs, when it runs one.
@@ -108,6 +117,8 @@ pub struct PlayerView {
     pub bot: bool,
     /// Its sim.
     pub sim: String,
+    /// The layer it plays on; `None` on a sim that all layers share.
+    pub layer: Option<LayerId>,
     /// The game mode of the instance its sim runs (for example `QuestGawain`); `None` on an
     /// open-map or tutorial sim.
     pub game_mode: Option<String>,
@@ -189,6 +200,10 @@ struct SimEntry {
     max_players: u32,
     last_seen_ms: u64,
     level: String,
+    layer: Option<LayerId>,
+    blocks: Vec<BlockLoad>,
+    takes_players: bool,
+    late_permille: u32,
     instance_role: bool,
     running: Option<RunningInstance>,
 }
@@ -205,6 +220,7 @@ impl SimEntry {
 #[derive(Debug, Clone, Default)]
 struct Snapshots {
     shown_ms: Option<u64>,
+    layer: Option<LayerId>,
     players: Vec<SnapPlayer>,
     mobs: Vec<SnapMob>,
     counts: Option<[u32; MOB_STATES]>,
@@ -272,6 +288,10 @@ impl LiveState {
             max_players: beat.max_players,
             last_seen_ms: now_ms,
             level: beat.level,
+            layer: beat.layer,
+            blocks: beat.blocks,
+            takes_players: beat.takes_players,
+            late_permille: beat.late_permille,
             instance_role: beat.instance.is_some(),
             running: beat.instance.and_then(|instance| instance.running),
         };
@@ -336,29 +356,29 @@ impl LiveState {
             .map(|(sim, _)| sim.clone())
     }
 
-    /// Where the player `entity` is in its sim's newest snapshot.
-    pub fn player_position(&self, entity: u64) -> Option<[f32; 3]> {
-        self.snapshots
-            .values()
-            .flat_map(|snapshots| &snapshots.players)
-            .find(|player| player.entity == entity)
-            .map(|player| [player.x, player.y, player.z])
+    /// Where the player `entity` is in its sim's newest snapshot, and on which layer (`None` on a
+    /// sim that all layers share).
+    pub fn player_place(&self, entity: u64) -> Option<(Point, Option<LayerId>)> {
+        self.snapshots.values().find_map(|snapshots| {
+            let player = snapshots
+                .players
+                .iter()
+                .find(|player| player.entity == entity)?;
+            let at = Point {
+                x: player.x,
+                y: player.y,
+                z: player.z,
+            };
+            Some((at, snapshots.layer))
+        })
     }
 
-    /// The sim that owns the cell of (`x`, `y`) in the newest cell table.
-    pub fn sim_at(&self, x: f32, y: f32) -> Option<BusId> {
-        let table = self.table.as_ref()?;
-        if !(x >= 0.0 && y >= 0.0 && table.cell_size_m > 0.0) {
-            return None;
-        }
-        let column = (x / table.cell_size_m) as u32;
-        let row = (y / table.cell_size_m) as u32;
-        if column >= table.columns || row >= table.rows {
-            return None;
-        }
-        let index = row as usize * table.columns as usize + column as usize;
-        let slot = (*table.owners.get(index)?)?;
-        table.sims.get(usize::from(slot)).map(|sim| sim.id.clone())
+    /// The sim that runs `point` on `layer` in the newest cell table.
+    pub fn sim_at(&self, layer: LayerId, point: Point) -> Option<BusId> {
+        self.table
+            .as_ref()?
+            .sim_at(layer, point)
+            .map(|sim| sim.id.clone())
     }
 
     /// The director's cell table; a new version is an event.
@@ -394,6 +414,7 @@ impl LiveState {
             let parts: Vec<SimSnapshot> = entry.pending.drain(..).flatten().collect();
             entry.pending_ms = None;
             entry.shown_ms = Some(time_ms);
+            entry.layer = parts.first().and_then(|part| part.layer);
             entry.counts = parts.iter().find_map(|part| part.mob_counts);
             entry.players = parts.iter().flat_map(|part| part.players.clone()).collect();
             entry.mobs = parts.into_iter().flat_map(|part| part.awake_mobs).collect();
@@ -549,6 +570,10 @@ impl LiveState {
                     players: sim.players,
                     max_players: sim.max_players,
                     level: sim.level.clone(),
+                    layer: sim.layer,
+                    blocks: sim.blocks.clone(),
+                    takes_players: sim.takes_players,
+                    late_permille: sim.late_permille,
                     instance_role: sim.instance_role,
                     instance: sim.running.as_ref().map(|running| running.instance),
                     game_mode: sim.game_mode(),
@@ -586,6 +611,7 @@ impl LiveState {
                         name: player.name.clone(),
                         bot: self.is_bot(&player.name),
                         sim: sim.to_string(),
+                        layer: snapshots.layer,
                         game_mode: game_mode.clone(),
                         x: player.x,
                         y: player.y,
@@ -638,7 +664,7 @@ fn ticks(delta: &Scrape) -> (Option<f64>, Option<f64>) {
 
 #[cfg(test)]
 mod tests {
-    use nw_bus::{InstanceBeat, SimSlot};
+    use nw_bus::{InstanceBeat, LayerTable, SimSlot};
 
     use super::*;
 
@@ -660,6 +686,10 @@ mod tests {
             max_players: 1000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            layer: Some(LayerId::FIRST),
+            blocks: Vec::new(),
+            takes_players: true,
+            late_permille: 0,
             mob_id_block: 1,
             snapshot_interval_ms: 0,
         }
@@ -696,6 +726,7 @@ mod tests {
     fn part(time_ms: u64, part: u16, parts: u16, players: &[u64]) -> SimSnapshot {
         SimSnapshot {
             sim: sim("sim-a"),
+            layer: Some(LayerId::FIRST),
             time_ms,
             part,
             parts,
@@ -736,6 +767,7 @@ mod tests {
         state.heartbeat(beat("sim-a", 1, 1), NOW);
         state.heartbeat(
             SimHeartbeat {
+                layer: None,
                 instance: Some(InstanceBeat {
                     running: Some(RunningInstance {
                         instance: INSTANCE,
@@ -757,6 +789,7 @@ mod tests {
         );
         state.heartbeat(
             SimHeartbeat {
+                layer: None,
                 instance: Some(InstanceBeat { running: None }),
                 ..beat("inst-4", 1, 0)
             },
@@ -773,6 +806,7 @@ mod tests {
         assert_eq!(free.game_mode, None, "a free instance sim");
         state.snapshot_part(SimSnapshot {
             sim: sim("inst-3"),
+            layer: None,
             players: vec![SnapPlayer {
                 dead: true,
                 ..player(DEAD)
@@ -1054,27 +1088,36 @@ mod tests {
     #[test]
     fn the_sim_of_a_point_comes_from_the_cell_table() {
         let mut state = LiveState::default();
-        assert_eq!(state.sim_at(10.0, 10.0), None, "no table yet");
+        let second = LayerId::try_from(2).expect("layer");
+        let at = |state: &LiveState, layer, x| state.sim_at(layer, Point { x, y: 10.0, z: 0.0 });
+        assert_eq!(at(&state, LayerId::FIRST, 10.0), None, "no table yet");
         let slot = |name: &str| SimSlot {
             id: sim(name),
             generation: 1,
         };
+        let layer = |layer, owners| LayerTable {
+            layer,
+            owners,
+            closed: Vec::new(),
+            full: false,
+            players: 0,
+        };
         state.table(
             CellTable {
-                version: 1,
-                cell_size_m: 1024.0,
-                columns: 2,
-                rows: 1,
-                sims: vec![slot("sim-a"), slot("sim-b")],
-                owners: vec![Some(0), Some(1)],
-                maintenance_left_ms: None,
+                sims: vec![slot("sim-a"), slot("sim-b"), slot("sim-c")],
+                blocks: vec![0, 1],
+                layers: vec![
+                    layer(LayerId::FIRST, vec![Some(0), Some(1)]),
+                    layer(second, vec![Some(2), Some(2)]),
+                ],
+                ..CellTable::one_sim(slot("sim-a"), (2, 1), 1024.0)
             },
             NOW,
         );
-        assert_eq!(state.sim_at(10.0, 10.0), Some(sim("sim-a")));
-        assert_eq!(state.sim_at(1500.0, 10.0), Some(sim("sim-b")));
-        assert_eq!(state.sim_at(3000.0, 10.0), None, "off the grid");
-        assert_eq!(state.sim_at(-1.0, 10.0), None);
+        assert_eq!(at(&state, LayerId::FIRST, 10.0), Some(sim("sim-a")));
+        assert_eq!(at(&state, LayerId::FIRST, 1500.0), Some(sim("sim-b")));
+        assert_eq!(at(&state, second, 1500.0), Some(sim("sim-c")));
+        assert_eq!(at(&state, second, 3000.0), None, "off the grid");
     }
 
     #[test]
@@ -1083,21 +1126,25 @@ mod tests {
         state.snapshot_part(part(NOW, 0, 1, &[5]));
         assert_eq!(state.sim_of_mob(100), Some(sim("sim-a")));
         assert_eq!(state.sim_of_mob(9), None);
-        assert_eq!(state.player_position(5), Some([1.0, 2.0, 3.0]));
-        assert_eq!(state.player_position(6), None);
+        let at = Point {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        assert_eq!(state.player_place(5), Some((at, Some(LayerId::FIRST))));
+        assert_eq!(state.player_place(6), None);
     }
 
     #[test]
     fn a_table_change_is_an_event_and_is_shown() {
         let mut state = LiveState::default();
+        let slot = SimSlot {
+            id: sim("sim-a"),
+            generation: 1,
+        };
         let table = CellTable {
             version: 3,
-            cell_size_m: 1024.0,
-            columns: 2,
-            rows: 1,
-            sims: Vec::new(),
-            owners: vec![None, None],
-            maintenance_left_ms: None,
+            ..CellTable::one_sim(slot, (2, 1), 1024.0)
         };
         state.table(table.clone(), NOW);
         state.table(table, NOW);

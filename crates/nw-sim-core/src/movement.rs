@@ -9,9 +9,10 @@
 //!
 //! A climb spends the budget like a horizontal move; a fall is free.
 //!
-//! The height grid holds the terrain only, not buildings, stairs or bridges. So a position may be
-//! at most `ground_tolerance_m` below the ground and at most `max_height_above_ground_m` above it.
-//! Where the grid has no height, a fall in one move may be at most `max_height_above_ground_m`.
+//! A position may be at most `ground_tolerance_m` below the floor at its place
+//! ([`Ground::floor_at`]: a structure's floor or the terrain): a body that fell under the level
+//! goes back. No limit over it: the server's own step makes the place, and dungeons hang
+//! hundreds of metres over the terrain.
 //!
 //! Times are the server's own monotonic receive times in milliseconds, never a time that the
 //! client sends: a client time would let a client make its own budget.
@@ -33,6 +34,23 @@ impl Ground for NoGround {
     fn height_at(&self, _: f32, _: f32) -> Option<f32> {
         None
     }
+}
+
+/// how far over the feet the client's ray down to the floor under the middle starts, m
+/// (`FUN_141714b40`, `DAT_14804e2a0`)
+pub const FLOOR_RAY_ABOVE_M: f32 = 1.7;
+/// how long that ray is, m (`FUN_141714b40`, `DAT_14804e430`)
+pub const FLOOR_RAY_M: f32 = 10.0;
+/// how far to a side of the middle a ground that knows only heights reads its slope, m
+const SLOPE_SIDE_M: f32 = 0.05;
+
+/// the plane of the surface under a point
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorPlane {
+    /// its height there, m
+    pub height_m: f32,
+    /// its unit normal
+    pub normal: [f32; 3],
 }
 
 /// Ground height of a level.
@@ -61,6 +79,30 @@ pub trait Ground {
     /// [`Self::round_floor_at`] on the ground alone ([`Self::height_at`]).
     fn round_height_at(&self, x: f32, y: f32, _radius_m: f32) -> Option<f32> {
         self.height_at(x, y)
+    }
+
+    /// the plane the client's ray down through the middle of a body at `feet` meets
+    /// (`FUN_141714b40`), from [`FLOOR_RAY_ABOVE_M`] over the feet on. a ground that knows only
+    /// heights gives the flatter side of each axis: an edge beside the point is no slope
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        let height_m = self.floor_at(feet.x, feet.y, feet.z)?;
+        let slope = |way: [f32; 2]| {
+            [SLOPE_SIDE_M, -SLOPE_SIDE_M]
+                .into_iter()
+                .filter_map(|side_m| {
+                    let (x, y) = (feet.x + way[0] * side_m, feet.y + way[1] * side_m);
+                    let run_m = (x - feet.x) + (y - feet.y);
+                    Some((self.floor_at(x, y, feet.z)? - height_m) / run_m)
+                })
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or_default()
+        };
+        let [east, north] = [[1.0, 0.0], [0.0, 1.0]].map(slope);
+        let length = (east * east + north * north + 1.0).sqrt();
+        Some(FloorPlane {
+            height_m,
+            normal: [-east / length, -north / length, 1.0 / length],
+        })
     }
 
     /// Whether a solid stands on the straight line from `_from` to `_to`: a wall between them.
@@ -175,6 +217,10 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).round_height_at(x, y, radius_m)
     }
 
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        (**self).plane_under(feet)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         (**self).blocked(from, to)
     }
@@ -250,6 +296,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         (**self).round_height_at(x, y, radius_m)
+    }
+
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        (**self).plane_under(feet)
     }
 
     fn blocked(&self, from: Position, to: Position) -> bool {
@@ -393,8 +443,6 @@ pub struct MoveLimits {
     pub burst_seconds: f32,
     /// How far a position may be below the ground.
     pub ground_tolerance_m: f32,
-    /// How far a position may be above the ground.
-    pub max_height_above_ground_m: f32,
 }
 
 /// A movement limit that is not a usable number.
@@ -422,7 +470,6 @@ impl MoveLimits {
         speed_margin: f32,
         burst_seconds: f32,
         ground_tolerance_m: f32,
-        max_height_above_ground_m: f32,
     ) -> Result<Self, MoveLimitsError> {
         let positive = [
             ("run_speed_mps", run_speed_mps),
@@ -431,7 +478,6 @@ impl MoveLimits {
         let not_negative = [
             ("speed_margin", speed_margin),
             ("ground_tolerance_m", ground_tolerance_m),
-            ("max_height_above_ground_m", max_height_above_ground_m),
         ];
         let bad = positive
             .into_iter()
@@ -456,7 +502,6 @@ impl MoveLimits {
             max_speed_mps: run_speed_mps * (1.0 + speed_margin),
             burst_seconds,
             ground_tolerance_m,
-            max_height_above_ground_m,
         })
     }
 
@@ -465,17 +510,18 @@ impl MoveLimits {
         self.max_speed_mps * self.burst_seconds
     }
 
-    /// Whether the height `z` is at most `ground_tolerance_m` below the ground `height` and at
-    /// most `max_height_above_ground_m` above it. A height that is not finite is not.
-    fn near_ground(&self, height: f32, z: f32) -> bool {
-        (height - self.ground_tolerance_m..=height + self.max_height_above_ground_m).contains(&z)
+    /// Whether `at` is at most `ground_tolerance_m` below the floor of `ground` there, `None`
+    /// with no floor. A height that is not finite is not.
+    fn over_floor(&self, ground: &(impl Ground + ?Sized), at: Position) -> Option<bool> {
+        let floor = ground.floor_at(at.x, at.y, at.z)?;
+        Some(at.z >= floor - self.ground_tolerance_m)
     }
 
     /// `position` standing where an arriving player starts on `ground`, with the sea at
     /// `sea_level_m`: on the floor under it (the terrain, or a structure's floor), or at the
     /// swim height where water is over that floor; from the terrain when it is under the
-    /// terrain or too far above it. A place inside a solid (a saved spot in a wall that stood
-    /// again) gives the nearest place where the body stands
+    /// floor, or under the terrain with no floor near its feet. A place inside a solid (a saved
+    /// spot in a wall that stood again) gives the nearest place where the body stands
     /// ([`crate::character::out_of_solid`]). Unchanged where the level has no height data.
     ///
     /// Observed (2026-11-07): retail's first own position at a login is 0.00 to 0.08 m over the
@@ -492,11 +538,15 @@ impl MoveLimits {
         let Some(terrain) = ground.height_at(position.x, position.y) else {
             return position;
         };
-        let from = if self.near_ground(terrain, position.z) {
-            position.z
-        } else {
-            terrain
-        };
+        // under the terrain only a floor near the feet counts, as in a cave: a deep one is a fall
+        let reach = self.ground_tolerance_m;
+        let stands = ground
+            .floor_at(position.x, position.y, position.z)
+            .is_some_and(|floor| {
+                position.z >= floor - reach
+                    && (position.z >= terrain - reach || position.z <= floor + reach)
+            });
+        let from = if stands { position.z } else { terrain };
         let floor = ground
             .floor_at(position.x, position.y, from)
             .unwrap_or(terrain);
@@ -518,8 +568,7 @@ pub enum MoveRefusal {
     TimeWentBack,
     /// The move is longer than the distance budget.
     TooFast,
-    /// The position is under the ground or too far above it, or, without height data, falls too
-    /// far in one move.
+    /// The position is under the floor.
     OffGround,
 }
 
@@ -674,14 +723,9 @@ impl Motion {
         if cost > budget {
             return Err(MoveRefusal::TooFast);
         }
-        let check = match ground.height_at(next.x, next.y) {
-            Some(height) if !limits.near_ground(height, next.z) => {
-                return Err(MoveRefusal::OffGround);
-            }
-            Some(_) => GroundCheck::Checked,
-            None if self.position.z - next.z > limits.max_height_above_ground_m => {
-                return Err(MoveRefusal::OffGround);
-            }
+        let check = match limits.over_floor(ground, next) {
+            Some(false) => return Err(MoveRefusal::OffGround),
+            Some(true) => GroundCheck::Checked,
             None => GroundCheck::NoGround,
         };
         let velocity = if elapsed_ms == 0 {
@@ -749,7 +793,8 @@ mod tests {
     const MARGIN: f32 = 0.2;
     const BURST: f32 = 1.0;
     const BELOW: f32 = 2.0;
-    const ABOVE: f32 = 64.0;
+    /// Higher than any building.
+    const HIGH_M: f32 = 300.0;
     const GROUND_HEIGHT: f32 = 100.0;
     const CELL_SIZE: f32 = 2048.0;
     const STEP_MS: u64 = 1000;
@@ -766,7 +811,7 @@ mod tests {
     }
 
     fn limits() -> MoveLimits {
-        MoveLimits::new(RUN_SPEED, MARGIN, BURST, BELOW, ABOVE).expect("limits")
+        MoveLimits::new(RUN_SPEED, MARGIN, BURST, BELOW).expect("limits")
     }
 
     fn bounds() -> CellBounds {
@@ -924,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn under_the_ground_and_high_above_it_are_refused() {
+    fn under_the_ground_is_refused_and_high_above_it_is_not() {
         let time = START_MS + STEP_MS;
         let mut low = start();
         assert_eq!(
@@ -937,20 +982,10 @@ mod tests {
             ),
             Err(MoveRefusal::OffGround)
         );
-        let roof = GROUND_HEIGHT + ABOVE - 1.0;
-        let mut high = Motion::new(at(10.0, roof), START_MS, &limits());
+        let high_up = GROUND_HEIGHT + HIGH_M;
+        let mut high = Motion::new(at(10.0, high_up), START_MS, &limits());
         assert_eq!(
-            high.try_move(
-                &limits(),
-                &Flat,
-                &bounds(),
-                at(11.0, GROUND_HEIGHT + ABOVE + 0.5),
-                time
-            ),
-            Err(MoveRefusal::OffGround)
-        );
-        assert_eq!(
-            high.try_move(&limits(), &Flat, &bounds(), at(11.0, roof), time),
+            high.try_move(&limits(), &Flat, &bounds(), at(11.0, high_up), time),
             Ok(GroundCheck::Checked)
         );
     }
@@ -982,6 +1017,50 @@ mod tests {
         fn water_surface(&self, x: f32, _y: f32, sea_level_m: f32) -> Option<f32> {
             (x >= SEA_FROM_X).then_some(sea_level_m)
         }
+    }
+
+    /// A room under the terrain: its floor holds moves and arrivals, the rock beside it none.
+    #[test]
+    fn a_floor_under_the_terrain_holds_moves_and_arrivals() {
+        struct Cave;
+        /// The cave's floor under [`GROUND_HEIGHT`], and where it ends.
+        const CAVE_M: f32 = 30.0;
+        const CAVE_TO_X: f32 = 20.0;
+        impl Ground for Cave {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                Flat.height_at(x, y)
+            }
+
+            fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+                if x < CAVE_TO_X && z < GROUND_HEIGHT - BELOW {
+                    Some(GROUND_HEIGHT - CAVE_M)
+                } else {
+                    self.height_at(x, y)
+                }
+            }
+        }
+        let floor = GROUND_HEIGHT - CAVE_M;
+        let time = START_MS + STEP_MS;
+        let stands = at(CAVE_TO_X - 1.0, floor);
+        let start = Motion::new(stands, START_MS, &limits());
+        let move_to = |next| {
+            let mut motion = start;
+            motion.try_move(&limits(), &Cave, &bounds(), next, time)
+        };
+        assert_eq!(
+            move_to(at(CAVE_TO_X - 2.0, floor)),
+            Ok(GroundCheck::Checked)
+        );
+        assert_eq!(
+            move_to(at(CAVE_TO_X + 1.0, floor)),
+            Err(MoveRefusal::OffGround),
+            "no floor beside the cave"
+        );
+        assert_eq!(
+            limits().onto_ground(&Cave, stands, GROUND_HEIGHT - CAVE_M * 2.0),
+            stands,
+            "a login stays in it"
+        );
     }
 
     #[test]
@@ -1024,7 +1103,7 @@ mod tests {
             limits.onto_ground(&Roofed, fallen, sea),
             at(10.0, GROUND_HEIGHT)
         );
-        let far_up = at(10.0, GROUND_HEIGHT + ABOVE + 0.5);
+        let far_up = at(10.0, GROUND_HEIGHT + HIGH_M);
         assert_eq!(
             limits.onto_ground(&Roofed, far_up, sea),
             at(10.0, GROUND_HEIGHT)
@@ -1052,7 +1131,7 @@ mod tests {
             at(SEA_FROM_X + 1.0, crate::character::swim_floor(sea)),
             "in the sea it floats"
         );
-        let no_data = at(1000.0, GROUND_HEIGHT + ABOVE * 2.0);
+        let no_data = at(1000.0, GROUND_HEIGHT + HIGH_M);
         assert_eq!(limits.onto_ground(&Roofed, no_data, sea), no_data);
     }
 
@@ -1068,6 +1147,17 @@ mod tests {
                 START_MS + STEP_MS
             ),
             Ok(GroundCheck::NoGround)
+        );
+        assert_eq!(
+            motion.try_move(
+                &limits(),
+                &Flat,
+                &bounds(),
+                at(1001.0, HIGH_M * 2.0),
+                START_MS + STEP_MS
+            ),
+            Err(MoveRefusal::TooFast),
+            "a climb still spends the budget"
         );
     }
 
@@ -1101,24 +1191,6 @@ mod tests {
         assert!(fall.cost_m.abs() < TOLERANCE, "a fall is free");
         assert_eq!(fall.elapsed_ms, 0, "a time before the last good move");
         assert!((limits().max_budget_m() - RUN_SPEED * (1.0 + MARGIN) * BURST).abs() < TOLERANCE);
-    }
-
-    #[test]
-    fn without_height_data_heights_stay_near_the_last_good_one() {
-        let time = START_MS + STEP_MS;
-        let mut motion = Motion::new(at(1000.0, 0.0), START_MS, &limits());
-        assert_eq!(
-            motion.try_move(&limits(), &Flat, &bounds(), at(1000.0, 500.0), time),
-            Err(MoveRefusal::TooFast)
-        );
-        assert_eq!(
-            motion.try_move(&limits(), &Flat, &bounds(), at(1000.0, -ABOVE - 1.0), time),
-            Err(MoveRefusal::OffGround)
-        );
-        assert_eq!(
-            motion.try_move(&limits(), &Flat, &bounds(), at(1000.0, -ABOVE + 1.0), time),
-            Ok(GroundCheck::NoGround)
-        );
     }
 
     #[test]
@@ -1162,12 +1234,12 @@ mod tests {
     #[test]
     fn limits_must_be_finite_and_in_range() {
         for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
-            assert!(MoveLimits::new(bad, MARGIN, BURST, BELOW, ABOVE).is_err());
-            assert!(MoveLimits::new(RUN_SPEED, MARGIN, bad, BELOW, ABOVE).is_err());
+            assert!(MoveLimits::new(bad, MARGIN, BURST, BELOW).is_err());
+            assert!(MoveLimits::new(RUN_SPEED, MARGIN, bad, BELOW).is_err());
         }
-        assert!(MoveLimits::new(RUN_SPEED, f32::NAN, BURST, BELOW, ABOVE).is_err());
-        assert!(MoveLimits::new(RUN_SPEED, MARGIN, BURST, -1.0, ABOVE).is_err());
-        assert!(MoveLimits::new(RUN_SPEED, 0.0, BURST, 0.0, 0.0).is_ok());
+        assert!(MoveLimits::new(RUN_SPEED, f32::NAN, BURST, BELOW).is_err());
+        assert!(MoveLimits::new(RUN_SPEED, MARGIN, BURST, -1.0).is_err());
+        assert!(MoveLimits::new(RUN_SPEED, 0.0, BURST, 0.0).is_ok());
     }
 
     #[test]

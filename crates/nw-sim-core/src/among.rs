@@ -8,7 +8,7 @@
 //! goes no deeper in. A body above or under the player's capsule is not met.
 
 use crate::character::PLAYER_RADIUS_M;
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
 
 /// One character's body: its upright capsule, from its feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -292,6 +292,10 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         self.ground.round_height_at(x, y, radius_m)
+    }
+
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        self.ground.plane_under(feet)
     }
 
     fn blocked(&self, from: Position, to: Position) -> bool {

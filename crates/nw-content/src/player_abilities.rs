@@ -104,6 +104,42 @@ pub struct SpellRow {
     /// ([`SpellBlast`]), in slice order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blasts: Vec<SpellBlast>,
+    /// The box its area is, when it stands ahead of its caster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead_box: Option<AheadBox>,
+}
+
+/// The area of a `Box` spell with a `CharRelPosOffsetY` and no `CastDistance`
+/// (`Blunderbuss_LingeringFlow`): a box around its place, turned as the caster looked. Observed
+/// (retail, 6 casts of the own player in 3 captures): the spell stood 2.99 to 3.01 m from the
+/// caster along its look, turned the same way, for an offset of 3. The caster stood still 3 m
+/// behind that place and got the effect; it lost it on its way out about 5 m along the box and
+/// about 3 m to the side, for `Length` 5 and `Radius` 3. Its height is not read: Unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AheadBox {
+    /// How far ahead of the caster its middle is, m (`CharRelPosOffsetY`).
+    pub ahead_m: f32,
+    /// How far it goes to each side of its middle, m (`Radius`).
+    pub half_width_m: f32,
+    /// How far it goes ahead of and behind its middle, m (`Length`).
+    pub half_length_m: f32,
+}
+
+impl AheadBox {
+    /// The box of the `SpellData` row `row`.
+    fn of(row: &SpellData) -> Option<Self> {
+        let is_ahead = row.shape_types.as_deref() == Some(BOX_SHAPE) && row.cast_distance.is_none();
+        let ahead = row.char_rel_pos_offset_y.filter(|ahead| *ahead > 0.0);
+        // Lengths of metres.
+        let of = |ahead: f64, radius: f64, length: f64| Self {
+            ahead_m: ahead as f32,
+            half_width_m: radius as f32,
+            half_length_m: length as f32,
+        };
+        ahead
+            .filter(|_| is_ahead)
+            .and_then(|ahead| Some(of(ahead, row.radius?, row.length?)))
+    }
 }
 
 /// A damage volume of a spell's slice: from `after_ms` after its area opens until `until_ms`, it
@@ -130,6 +166,8 @@ pub struct SpellBlast {
 const SPELL_EFFECT_SEPARATOR: char = ',';
 /// A text cell that is on (`ClearOnExit`).
 const CELL_TRUE: &str = "1";
+/// The `ShapeTypes` of a box.
+const BOX_SHAPE: &str = "Box";
 
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
@@ -169,6 +207,7 @@ impl SpellRow {
             slice_lasting_ms,
             attach_to_owner: row.attach_to_owner == Some(true),
             blasts,
+            ahead_box: AheadBox::of(row),
         }
     }
 
@@ -254,7 +293,7 @@ pub struct PlayerAbilities {
     pub inputs: Vec<String>,
     /// The hits and shots of the ability fragments.
     pub hits: Vec<FragmentHit>,
-    /// The spells the abilities cast, each once.
+    /// The spells of the game data, each once; a flying one only with its flight.
     pub spells: Vec<SpellRow>,
     /// The cooldowns of the weapons.
     pub cooldowns: Vec<WeaponCooldowns>,
@@ -393,6 +432,34 @@ mod tests {
             spell_row(serde_json::json!({ "spell_id": "Once", "duration": -1 })).lasting_ms(),
             None
         );
+    }
+
+    /// Build 25810808 `Blunderbuss_LingeringFlow`. An Ice Shower wall has an offset and a cast
+    /// distance, and a sphere no box.
+    #[test]
+    fn a_box_with_only_an_offset_stands_ahead_of_its_caster() {
+        let of = |shape: &str, cast_distance: Option<f64>| {
+            spell_row(serde_json::json!({
+                "spell_id": "Blunderbuss_LingeringFlow",
+                "shape_types": shape,
+                "radius": 3.0,
+                "length": 5.0,
+                "height": 2.0,
+                "cast_distance": cast_distance,
+                "char_rel_pos_offset_y": 3.0,
+            }))
+            .ahead_box
+        };
+        assert_eq!(
+            of("Box", None),
+            Some(AheadBox {
+                ahead_m: 3.0,
+                half_width_m: 3.0,
+                half_length_m: 5.0,
+            })
+        );
+        assert_eq!(of("Box", Some(2.8)), None);
+        assert_eq!(of("Sphere", None), None);
     }
 
     /// Oblivion's rows (client data): its area has a sphere of 5 m and its secondary and

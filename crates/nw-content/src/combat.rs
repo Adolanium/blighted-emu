@@ -8,6 +8,7 @@
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use thiserror::Error;
@@ -18,8 +19,8 @@ use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{DamageData, SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
-use crate::player_items::PlayerItems;
-use crate::player_sequences::PlayerSequences;
+use crate::player_items::{ComboRule, PlayerItems};
+use crate::player_slayer::PlayerSlayer;
 use crate::script_hits::ScriptHits;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
@@ -616,8 +617,18 @@ pub enum DamageCategory {
 }
 
 impl DamageCategory {
+    /// The category of each damage type of `tables`, by its `TypeID`.
+    pub(crate) fn by_type(tables: &Tables) -> HashMap<&str, Self> {
+        tables
+            .damage_type_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.type_id.as_str(), Self::of(&row.category)))
+            .collect()
+    }
+
     /// The category of a `Category` cell.
-    fn of(cell: &str) -> Self {
+    pub(crate) fn of(cell: &str) -> Self {
         match cell {
             "True" => Self::True,
             "Elemental" => Self::Elemental,
@@ -691,6 +702,39 @@ pub struct AttackRow {
     pub forced: bool,
     /// How its hit moves its target ([`ImpactRow`]).
     pub impact: ImpactRow,
+    /// `ThreatMultiplier`: multiplies the threat of its hit; 1 for an empty cell.
+    pub threat_multiplier: f64,
+    /// How its hit taunts a mob, for a taunt (`IsTaunt`: 76 rows).
+    pub taunt: Option<TauntRow>,
+}
+
+/// How a hit of a taunt row of `DamageData` taunts a mob, for a player whose taunts are active
+/// (`EnableTaunt`; the tip: "Socket a Carnelian Gem into a weapon to unlock Taunts on some
+/// abilities").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TauntRow {
+    /// How long the mob is taunted (`TauntDuration`).
+    pub duration_ms: u64,
+    /// The threat the attacker has at least after it (`TauntMinimumThreatValue`).
+    pub least_threat: u64,
+    /// The share by which that threat is above the highest of the others
+    /// (`TauntThreatBoostPercentage`; Inferred from the name).
+    pub boost: f64,
+}
+
+impl TauntRow {
+    fn of(row: &DamageData) -> Option<Self> {
+        (row.is_taunt == Some(true)).then(|| Self {
+            // A few seconds.
+            duration_ms: (row.taunt_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND).round()
+                as u64,
+            least_threat: row
+                .taunt_minimum_threat_value
+                .and_then(|threat| u64::try_from(threat).ok())
+                .unwrap_or_default(),
+            boost: row.taunt_threat_boost_percentage.unwrap_or_default(),
+        })
+    }
 }
 
 /// How a hit of a `DamageData` row moves and stuns the player it hits, by the hit's outcome, and
@@ -921,6 +965,8 @@ pub struct CombatSource {
     pub gathering_types: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `AmmoType`) of the weapons that shoot.
     pub ammo_types: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
+    pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
@@ -961,12 +1007,7 @@ impl CombatSource {
             .flat_map(|table| &table.rows)
             .filter_map(|row| Some((row.type_id.as_str(), u8::try_from(row.int_id).ok()?)))
             .collect();
-        let categories: HashMap<&str, DamageCategory> = tables
-            .damage_type_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .map(|row| (row.type_id.as_str(), DamageCategory::of(&row.category)))
-            .collect();
+        let categories = DamageCategory::by_type(tables);
         let affixes: HashMap<&str, AffixDamage> = tables
             .affix_stat_data
             .iter()
@@ -1131,6 +1172,17 @@ impl CombatSource {
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ammo_type.clone()?)))
                 .collect(),
+            combo_rules: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let most = u32::try_from(row.max_num_combo_points?).ok()?;
+                    let clear_s = u32::try_from(row.combo_points_clear_duration?).ok()?;
+                    let clear_ms = (f64::from(clear_s) * MS_PER_SECOND) as u64;
+                    (most > 0).then(|| (row.weapon_id.clone(), ComboRule { most, clear_ms }))
+                })
+                .collect(),
             consumables: tables
                 .consumable_item_definitions
                 .iter()
@@ -1265,6 +1317,8 @@ impl CombatSource {
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
                     impact: ImpactRow::of_row(index, row),
+                    threat_multiplier: row.threat_multiplier.unwrap_or(PLAIN_MOD),
+                    taunt: TauntRow::of(row),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -1412,7 +1466,7 @@ pub struct CombatData {
     /// What the players' script asks of each item.
     player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
-    player_sequences: PlayerSequences,
+    player_slayer: Arc<PlayerSlayer>,
     vision_offsets: HashMap<String, f32>,
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
@@ -1671,7 +1725,7 @@ impl CombatData {
             player_abilities: PlayerAbilities::default(),
             item_weapon_classes,
             player_items,
-            player_sequences: PlayerSequences::default(),
+            player_slayer: Arc::default(),
             vision_offsets: source.vision_offsets.into_iter().collect(),
             player_base_health,
             power_level_shifts: source.power_level_shifts,
@@ -1766,15 +1820,11 @@ impl CombatData {
         self.player_rows.get(&row).map(String::as_str)
     }
 
-    /// The spell a player's script casts, by the CRC-32 of its lower-case id: the one of the
-    /// player's own tables, else its `SpellData` row. `None` for an unknown id, and for a spell
-    /// that flies and whose flight no table has.
+    /// The spell a player's script casts, by the CRC-32 of its lower-case id. `None` for an
+    /// unknown id, and for a spell that flies and has no flight in the data.
     #[must_use]
     pub fn script_spell(&self, id: u32) -> Option<&SpellRow> {
-        self.script_hits.spell(id).or_else(|| {
-            let spell = self.mob_spells.get(self.spell_names.get(&id)?)?;
-            (!spell.flies).then_some(&spell.row)
-        })
+        self.script_hits.spell(id)
     }
 
     /// The time, seconds, over which the spell `id` of a player's script (CRC-32 of its
@@ -1916,18 +1966,18 @@ impl CombatData {
         self.mob_spells.get(&name.to_lowercase())
     }
 
-    /// The same data with the player sequence table `sequences`.
+    /// The same data with the player's Slayer sequences `slayer`.
     #[must_use]
-    pub fn with_player_sequences(self, sequences: PlayerSequences) -> Self {
+    pub fn with_player_slayer(self, slayer: Arc<PlayerSlayer>) -> Self {
         Self {
-            player_sequences: sequences,
+            player_slayer: slayer,
             ..self
         }
     }
 
-    /// The player sequence table.
-    pub const fn player_sequences(&self) -> &PlayerSequences {
-        &self.player_sequences
+    /// The player's Slayer sequences.
+    pub fn player_slayer(&self) -> &PlayerSlayer {
+        &self.player_slayer
     }
 
     /// The stance of key `key` ([`WeaponRow::stance`]).
@@ -2621,6 +2671,7 @@ mod tests {
             weapon_tags: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_GAUNTLET_TAGS.to_owned())],
             gathering_types: Vec::new(),
             ammo_types: Vec::new(),
+            combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,
@@ -2660,6 +2711,8 @@ mod tests {
                     coefficient,
                     can_crit: true,
                     threat,
+                    threat_multiplier: 1.0,
+                    taunt: None,
                     damage_type: None,
                     table: PLAYER_TABLE.to_owned(),
                     block_stamina_mod: 0.0,
@@ -2848,15 +2901,8 @@ mod tests {
         let stance = Stance {
             tags: "1H_Melee,Sword".to_owned(),
             light: None,
-            light_from_ms: 0,
-            heavy_from_ms: None,
             heavy: None,
-            charged_at_ms: None,
             charged: None,
-            charge_motion: None,
-            light_when_not_held: false,
-            sheathe_ms: None,
-            uses: Vec::new(),
             combo: Vec::new(),
             variants: Vec::new(),
             aimed: None,

@@ -182,6 +182,8 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    use nw_bus::LayerWish;
+    use nw_login::layers::{LayerReport, LayerStore};
     use nw_login::queue::{QueueAction, QueueSettings, QueueStatus, QueueTime};
     use nw_login::signature::sign_entry;
     use nw_login::store::StoreError;
@@ -205,6 +207,29 @@ pub(crate) mod tests {
     pub(crate) struct Records {
         pub(crate) records: Arc<Mutex<HashMap<String, EntryRecord>>>,
         pub(crate) down: bool,
+    }
+
+    /// No layers and no wishes.
+    impl LayerStore for Records {
+        async fn set_layers(&self, _: Uuid, _: &[LayerReport], _: u64) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn layers(&self, _: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn set_wish(&self, _: Uuid, _: Uuid, _: &LayerWish) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn wish(&self, _: Uuid, _: Uuid) -> Result<LayerWish, StoreError> {
+            Ok(LayerWish::default())
+        }
+
+        async fn take_wish(&self, _: Uuid, _: Uuid) -> Result<LayerWish, StoreError> {
+            Ok(LayerWish::default())
+        }
     }
 
     impl QueueStore for Records {

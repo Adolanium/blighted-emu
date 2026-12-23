@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nw_bus::LayerWish;
 use nw_db::{
     Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
     BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
@@ -15,6 +16,7 @@ use nw_db::{
 use nw_protocol::launcher_api::LauncherSession;
 use uuid::Uuid;
 
+use crate::layers::{LayerReport, LayerStore};
 use crate::queue::{
     ENTRY_TICKET_SECONDS, EntryRecord, QueueAction, QueueSettings, QueueStatus, QueueStore,
     QueueTime,
@@ -659,6 +661,10 @@ struct WorldQueue {
     accounts: HashMap<Uuid, String>,
     /// Free player slots and their end, Unix ms of the real clock (like the Valkey key expiry).
     free_slots: Option<(u32, u64)>,
+    /// The live layers and the end of the report, like [`Self::free_slots`].
+    layers: Option<(Vec<LayerReport>, u64)>,
+    /// The layer wishes by account.
+    wishes: HashMap<Uuid, LayerWish>,
 }
 
 /// Login queues in memory, with the rules of the Valkey script.
@@ -683,6 +689,61 @@ impl WorldQueue {
             .into_iter()
             .map(|(ticket, _)| ticket.clone())
             .collect()
+    }
+}
+
+impl LayerStore for MemoryQueue {
+    async fn set_layers(
+        &self,
+        world: Uuid,
+        layers: &[LayerReport],
+        ttl_ms: u64,
+    ) -> Result<(), StoreError> {
+        lock(&self.0).entry(world).or_default().layers =
+            Some((layers.to_vec(), unix_ms().saturating_add(ttl_ms)));
+        Ok(())
+    }
+
+    async fn layers(&self, world: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+        Ok(lock(&self.0)
+            .get(&world)
+            .and_then(|queue| queue.layers.as_ref())
+            .filter(|(_, ends_ms)| *ends_ms > unix_ms())
+            .map(|(layers, _)| layers.clone())
+            .unwrap_or_default())
+    }
+
+    async fn set_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        wish: &LayerWish,
+    ) -> Result<(), StoreError> {
+        lock(&self.0)
+            .entry(world)
+            .or_default()
+            .wishes
+            .insert(account, wish.clone());
+        Ok(())
+    }
+
+    async fn wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        Ok(lock(&self.0)
+            .get(&world)
+            .and_then(|queue| queue.wishes.get(&account))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn take_wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        let wish = self.wish(world, account).await?;
+        if let Some(kept) = lock(&self.0)
+            .get_mut(&world)
+            .and_then(|queue| queue.wishes.get_mut(&account))
+        {
+            kept.layer = None;
+        }
+        Ok(wish)
     }
 }
 
@@ -1055,6 +1116,8 @@ impl PrivacyStore for MemoryPrivacy {
 
 /// Contract checks shared by the in-memory and the real stores.
 pub(crate) mod contract {
+    use nw_bus::{LayerId, LayerPing};
+
     use super::*;
 
     const HASH: &str = "$argon2id$stored";
@@ -1471,6 +1534,46 @@ pub(crate) mod contract {
         );
     }
 
+    /// Checks that a [`LayerStore`] gives the layers and the wish of a world back, and that the
+    /// layer asked for by hand counts for one login.
+    pub(crate) async fn layers(store: impl LayerStore) {
+        const PING_MS: u32 = 40;
+        let (world, account) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(store.layers(world).await.expect("no report"), []);
+        let reports = [LayerReport {
+            layer: LayerId::FIRST,
+            players: ONE_SLOT,
+            full: false,
+        }];
+        store
+            .set_layers(world, &reports, SLOTS_TTL_MS)
+            .await
+            .expect("report");
+        assert_eq!(store.layers(world).await.expect("layers"), reports);
+        let empty = LayerWish::default();
+        assert_eq!(store.wish(world, account).await.expect("no wish"), empty);
+        let wish = LayerWish {
+            layer: Some(LayerId::FIRST),
+            pings: vec![LayerPing {
+                layer: LayerId::FIRST,
+                ping_ms: PING_MS,
+            }],
+        };
+        store.set_wish(world, account, &wish).await.expect("wish");
+        assert_eq!(store.wish(world, account).await.expect("read"), wish);
+        assert_eq!(store.take_wish(world, account).await.expect("taken"), wish);
+        let times = LayerWish {
+            layer: None,
+            ..wish.clone()
+        };
+        assert_eq!(store.take_wish(world, account).await.expect("again"), times);
+        store.set_wish(world, account, &wish).await.expect("wish");
+        store.set_wish(world, account, &empty).await.expect("none");
+        assert_eq!(store.wish(world, account).await.expect("cleared"), empty);
+        let other = store.wish(Uuid::new_v4(), account).await;
+        assert_eq!(other.expect("another world"), empty);
+    }
+
     /// Start time of the queue checks, ms.
     pub(crate) const START_MS: u64 = 1_760_400_000_000;
     /// Stale limit of the queue checks.
@@ -1779,6 +1882,7 @@ mod tests {
         contract::queue_store_clock(MemoryQueue::default()).await;
         contract::take_entry(MemoryQueue::default()).await;
         contract::free_slots(MemoryQueue::default()).await;
+        contract::layers(MemoryQueue::default()).await;
     }
 
     const ALREADY_EXPIRED: u64 = 0;

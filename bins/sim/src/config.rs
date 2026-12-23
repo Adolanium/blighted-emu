@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use nw_bus::BusId;
+use nw_bus::{BusId, BusIdError, LayerId};
 use nw_common::config::{ConfigError, SECRET_ENV_PREFIX, load_config};
 use nw_db::DatabaseConfig;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::combat::CombatSettings;
+use crate::load_gate::LoadGateConfig;
 use crate::mob_ai::{AiRates, MobAi};
 use crate::mobs::VitalsSpawn;
 use crate::player_scripts::PlayerScripts;
@@ -238,6 +239,14 @@ pub struct SimConfig {
     pub resets: ResetClock,
     /// The open map level; the same as the director's.
     pub level: String,
+    /// The layers of the open world this process runs, each as a world of its own with its own
+    /// players and mobs ([`Self::worlds`]). An instance sim and a tutorial sim have none: players
+    /// of every layer meet there. Left out: the first layer.
+    #[serde(default = "default_layers")]
+    pub layers: Vec<LayerId>,
+    /// When this sim takes no new players because its ticks run late ([`crate::load_gate`]).
+    #[serde(default)]
+    pub load_gate: LoadGateConfig,
     /// Most players in this sim.
     pub max_players: u32,
     /// Players see each other inside this radius, in metres.
@@ -247,8 +256,6 @@ pub struct SimConfig {
     pub max_visible_players: usize,
     /// How far a position may be below the ground, in metres.
     pub ground_tolerance_m: f32,
-    /// How far a position may be above the ground, in metres.
-    pub max_height_above_ground_m: f32,
     /// The run speed of the datasheets (`ServerValidatedCanRun`), in metres per second.
     pub run_speed_mps: f32,
     /// How much faster than `run_speed_mps` a move may be, as a share (1.2 is 120 % more).
@@ -469,6 +476,10 @@ const fn default_mob_walk_map() -> bool {
 /// [`crate::maintenance`]): half an hour, then closer marks as the close comes near.
 pub const DEFAULT_MAINTENANCE_MARKS_S: [u64; 8] = [1800, 900, 600, 300, 120, 60, 30, 10];
 
+fn default_layers() -> Vec<LayerId> {
+    vec![LayerId::FIRST]
+}
+
 fn default_maintenance_marks_s() -> Vec<u64> {
     DEFAULT_MAINTENANCE_MARKS_S.to_vec()
 }
@@ -563,6 +574,21 @@ impl SimConfig {
         if self.level.is_empty() {
             return invalid("level", "must not be empty");
         }
+        if self.layers.is_empty() {
+            return invalid("layers", "must name at least one layer");
+        }
+        if (1..self.layers.len()).any(|index| self.layers[..index].contains(&self.layers[index])) {
+            return invalid("layers", "must name each layer once");
+        }
+        if self.worlds().is_err() {
+            return invalid("sim_id", "is too long for the ids of its layers");
+        }
+        if !self.load_gate.is_valid() {
+            return invalid(
+                "load_gate",
+                "window_s must be above 0, close_permille at most 1000 and above open_permille",
+            );
+        }
         if self.mob_id_block >= crate::mobs::MOB_ID_BLOCKS {
             return invalid("mob_id_block", "must be below 4080");
         }
@@ -615,12 +641,11 @@ impl SimConfig {
         if !(self.interest_radius_m.is_finite() && self.interest_radius_m > 0.0) {
             return invalid("interest_radius_m", "must be a finite number above 0");
         }
-        let band = [self.ground_tolerance_m, self.max_height_above_ground_m];
-        if band
-            .iter()
-            .any(|value| !(value.is_finite() && *value >= 0.0))
-        {
-            return invalid("ground", "tolerances must be finite numbers of at least 0");
+        if !(self.ground_tolerance_m.is_finite() && self.ground_tolerance_m >= 0.0) {
+            return invalid(
+                "ground_tolerance_m",
+                "must be a finite number of at least 0",
+            );
         }
         if self.save_interval_ms == 0 || self.heartbeat_interval_ms == 0 {
             return invalid("intervals", "must be above 0");
@@ -640,6 +665,48 @@ impl SimConfig {
                 reason: error.rule,
             })?;
         Ok(())
+    }
+
+    /// The layer of a sim with this configuration, the first of [`Self::layers`]; `None` for one
+    /// that all layers share: an instance sim, or a level that is not the open world (the
+    /// tutorial).
+    #[must_use]
+    pub fn layer(&self) -> Option<LayerId> {
+        let shared = self.role == SimRole::Instance
+            || self.level != nw_world::dungeon_scripts::OPEN_WORLD_LEVEL;
+        if shared {
+            None
+        } else {
+            self.layers.first().copied()
+        }
+    }
+
+    /// The configuration of each world this process runs: one for each layer, with an id of its
+    /// own on the bus (`sim-1-l2`) and a trace file of its own when there is more than one. A sim
+    /// that all layers share is one world.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BusIdError`] when the id with its layer is too long.
+    pub fn worlds(&self) -> Result<Vec<Self>, BusIdError> {
+        if self.layer().is_none() || self.layers.len() == 1 {
+            return Ok(vec![self.clone()]);
+        }
+        self.layers
+            .iter()
+            .map(|layer| {
+                Ok(Self {
+                    sim_id: BusId::try_from(format!("{}-l{layer}", self.sim_id))?,
+                    layers: vec![*layer],
+                    tail_trace: self.tail_trace.as_deref().map(|file| {
+                        let mut file = file.as_os_str().to_owned();
+                        file.push(format!(".l{layer}"));
+                        file.into()
+                    }),
+                    ..self.clone()
+                })
+            })
+            .collect()
     }
 
     /// The leaderboard rotation calendar of `[leaderboards]`: the rotation keys the config
@@ -678,6 +745,7 @@ impl SimConfig {
                 reason: error.rule,
             })?;
         Ok(WorldSettings {
+            layer: self.layer(),
             interest_radius_m: self.interest_radius_m,
             max_visible_players: self.max_visible_players,
             max_players: self.max_players,
@@ -781,12 +849,18 @@ impl SimConfig {
             reach_margin_m: combat.reach_margin_m,
             min_attack_interval_ms: combat.min_attack_interval_ms,
             min_respawn_ms: combat.min_respawn_ms,
-            seed: combat.seed.unwrap_or_else(random_seed),
+            seed: self.dice_seed(),
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
             loot_rarity_scales: combat.rarity_scales(),
             mob_id_block: self.mob_id_block,
         }
+    }
+
+    /// The dice seed of a world with this configuration: `[combat] seed`, or a new one each time.
+    #[must_use]
+    pub fn dice_seed(&self) -> u64 {
+        self.combat.seed.unwrap_or_else(random_seed)
     }
 
     /// Threads of the kept tick pool (mob trees and bundles): `tick_threads`, or every core when it
@@ -810,7 +884,6 @@ impl SimConfig {
             self.speed_margin,
             self.burst_seconds,
             self.ground_tolerance_m,
-            self.max_height_above_ground_m,
         )
     }
 }
@@ -834,8 +907,6 @@ pub(crate) mod tests {
     const BOOSTED_SPRINT_MPS: f32 = 6.325;
     /// The longest gap between two captured movement messages (movement numbers note, section 3).
     const LONGEST_HONEST_GAP_S: f32 = 2.5;
-    /// The largest captured fall (movement numbers note, Check section).
-    const LARGEST_CAPTURED_FALL_M: f32 = 128.6;
     /// The committed view: more players than retail's 45-vs-45 war showed one client (180).
     const COMMITTED_VISIBLE_PLAYERS: usize = 200;
 
@@ -850,6 +921,35 @@ pub(crate) mod tests {
 
     /// The fixed dice seed of the tests.
     const TEST_SEED: u64 = 1;
+
+    /// A process has a world for each of its layers; with one layer the world is the config
+    /// itself, so a setup of before the layers keeps its id.
+    #[test]
+    fn a_config_gives_a_world_for_each_of_its_layers() {
+        let one = committed();
+        let worlds = one.worlds().expect("worlds");
+        assert_eq!(worlds.len(), 1);
+        assert_eq!(worlds[0].sim_id, one.sim_id);
+        let layers = [1, 2].map(|number| LayerId::try_from(number).expect("a layer number"));
+        let two = SimConfig {
+            layers: layers.to_vec(),
+            tail_trace: Some("trace.jsonl".into()),
+            ..one
+        };
+        let worlds = two.worlds().expect("worlds");
+        assert_eq!(worlds.len(), layers.len());
+        for (world, layer) in worlds.iter().zip(layers) {
+            assert_eq!(world.layer(), Some(layer));
+            assert_eq!(
+                world.sim_id.as_str(),
+                format!("{}-l{layer}", two.sim_id.as_str())
+            );
+            assert_eq!(
+                world.tail_trace.as_deref(),
+                Some(Path::new(&format!("trace.jsonl.l{layer}")))
+            );
+        }
+    }
 
     /// The play log is on in the committed config, in the stack's log folder.
     #[test]
@@ -1079,7 +1179,6 @@ pub(crate) mod tests {
         let config = committed();
         assert_eq!(config.level, "newworld_vitaeeterna");
         assert_eq!(config.max_visible_players, COMMITTED_VISIBLE_PLAYERS);
-        assert!(config.max_height_above_ground_m > LARGEST_CAPTURED_FALL_M);
     }
 
     #[test]

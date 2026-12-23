@@ -60,6 +60,7 @@ impl SimWorld {
             instanced: self.settings.instance_role
                 || self.settings.level.folder == nw_sim_core::TUTORIAL_FOLDER,
             steam_id: player.steam_id,
+            layer: player.layer.home,
         })
     }
 

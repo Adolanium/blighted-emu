@@ -14,6 +14,9 @@ pub const REGISTER_PATH: &str = "/launcher/register";
 pub const LOGIN_PATH: &str = "/launcher/login";
 /// `POST` new game session key.
 pub const PLAY_PATH: &str = "/launcher/play";
+/// `GET` the live layers of each world ([`LayersReply`]); `POST` the player's wish for them
+/// before the game starts ([`LayerWishes`]). Old servers answer `404`: then there is no choice.
+pub const LAYERS_PATH: &str = "/launcher/layers";
 /// `POST` end the launcher session.
 pub const LOGOUT_PATH: &str = "/launcher/logout";
 /// `GET` where the launcher reads the server's news ([`NewsSource`]). Old servers answer `404`:
@@ -117,6 +120,72 @@ pub struct LauncherSession {
     pub launcher_token: String,
     /// Expiry, Unix seconds.
     pub expires_at: i64,
+}
+
+/// Reply of `GET /launcher/layers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayersReply {
+    /// The worlds, in the server's order.
+    pub worlds: Vec<WorldLayers>,
+}
+
+/// The live layers of one world: copies of the same open world, each with its own players.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldLayers {
+    /// The world.
+    pub world_id: String,
+    /// Its name.
+    pub name: String,
+    /// Its layers, by number.
+    pub layers: Vec<LayerInfo>,
+}
+
+/// One live layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerInfo {
+    /// Its number, from 1.
+    pub layer: u16,
+    /// Its players.
+    pub players: u32,
+    /// Whether it takes no new players now.
+    pub full: bool,
+    /// `IPv4:port` to measure the way to it; none for a layer on the server's own machine.
+    pub ping_address: Option<String>,
+}
+
+/// Body of `POST /launcher/layers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerWishes {
+    /// The player's wish for each world.
+    pub worlds: Vec<WorldWish>,
+}
+
+/// What a player's launcher says about the layers of one world.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldWish {
+    /// The world.
+    pub world_id: String,
+    /// The layer the player chose by hand; none leaves the choice to the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u16>,
+    /// The measured time to each layer.
+    #[serde(default)]
+    pub pings: Vec<LayerTime>,
+}
+
+/// The measured time to a layer and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerTime {
+    /// The layer.
+    pub layer: u16,
+    /// Milliseconds there and back.
+    pub ping_ms: u32,
 }
 
 /// Reply of `POST /launcher/play`.

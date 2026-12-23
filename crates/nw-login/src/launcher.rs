@@ -439,7 +439,7 @@ where
 /// The account of the request's launcher session. Like a ban or a login ban of the request's
 /// address `ip`, a Discord user off the allow list (`discord.allow_list`) is refused here,
 /// though its session was made before; its server roles are those of its last login.
-async fn session_account<A: AccountStore>(
+pub(crate) async fn session_account<A: AccountStore>(
     accounts: &A,
     config: &EdgeConfig,
     keys: &ContactKeys,
@@ -922,11 +922,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn app(state: TestState) -> Router {
+    pub(crate) fn app(state: TestState) -> Router {
         launcher_router(state).layer(MockConnectInfo(SocketAddr::from(PEER)))
     }
 
-    async fn send(
+    pub(crate) async fn send(
         app: &Router,
         method: &str,
         uri: &str,
@@ -954,7 +954,7 @@ pub(crate) mod tests {
         .expect("json")
     }
 
-    async fn register_ok(app: &Router) -> LauncherSession {
+    pub(crate) async fn register_ok(app: &Router) -> LauncherSession {
         let (status, body) = send(
             app,
             "POST",

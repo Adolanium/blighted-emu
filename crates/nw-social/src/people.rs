@@ -416,7 +416,7 @@ impl SocialWorld {
                 else {
                     return;
                 };
-                let layer = channel_layer(online.instanced, online.sim.as_str());
+                let layer = channel_layer(online);
                 VoicePush::WorldChannels {
                     channels: service
                         .positional_channels(online.position, &layer)
@@ -475,10 +475,7 @@ impl SocialWorld {
         let near = voice == Audience::Everyone
             && person.online.as_ref().is_some_and(|online| {
                 service
-                    .positional_channels_near(
-                        online.position,
-                        &channel_layer(online.instanced, online.sim.as_str()),
-                    )
+                    .positional_channels_near(online.position, &channel_layer(online))
                     .iter()
                     .any(|channel| service.positional_uri(channel) == uri)
             });

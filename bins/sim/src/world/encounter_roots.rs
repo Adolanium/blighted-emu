@@ -38,7 +38,9 @@ use std::collections::HashMap;
 
 use nw_content::dungeon_gates::EntityComponent;
 use nw_content::mob_prefabs::PrefabPlace;
-use nw_content::town_props::TownProps;
+use nw_content::town_props::{TownProp, TownProps};
+use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
+use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
@@ -50,7 +52,7 @@ use nw_messages::{
     Writer,
 };
 use nw_sim_core::Position;
-use nw_world::dungeon_scripts::{Encounter, EncounterTasks};
+use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks};
 
 use crate::player_content::MobLook;
 
@@ -178,6 +180,8 @@ struct Root {
     /// Its objective member (3857), when the encounter has tasks and its slice an objectives
     /// component.
     objective: Option<RootObjective>,
+    /// Its key arena, for the root of one.
+    arena: Option<RootArena>,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -478,6 +482,97 @@ enum DueChange {
     DelayDone { component: u64 },
 }
 
+/// The key arena part of a root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RootArena {
+    /// The component of its state.
+    component: u64,
+    /// The component of its interact.
+    interact: u64,
+    state: KeyArenaState,
+    /// It waits for a key: its interact is on (Inferred: `m_useItemInteractAvailableEntity`).
+    waits: bool,
+}
+
+impl RootArena {
+    fn members(&self) -> [BundleMember; 2] {
+        [
+            recorded(
+                self.component,
+                KEY_ARENA_STATE_TYPE_INDEX,
+                self.state.encode(),
+            ),
+            BundleMember {
+                component: self.interact,
+                state: MemberState::Interact(InteractState {
+                    enabled: Some(self.waits),
+                    has_interactors: None,
+                }),
+            },
+        ]
+    }
+}
+
+/// What the client knows of an encounter's root.
+struct RootLayout {
+    /// Its card, its place and its other states that do not follow the encounter.
+    members: Vec<BundleMember>,
+    manager: u64,
+    /// The component of each stage, in stage order.
+    stages: Vec<u64>,
+}
+
+/// The layout of a key arena's root: a capital of the level, so its card names the capital and no
+/// slice, and the client has its place (Observed: the level's droppers and expedition entrances).
+fn arena_layout(arena: &Arena) -> RootLayout {
+    RootLayout {
+        members: vec![BundleMember {
+            component: CARD_COMPONENT,
+            state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                asset: None,
+                gde_ref: Some(gde_ref_of(arena.capital)),
+            }),
+        }],
+        manager: arena.manager,
+        stages: arena.stages.clone(),
+    }
+}
+
+/// The layout of the root of the encounter `index` that stands at `at`, turned by `half_yaw`
+/// (radians), from its slice's retail group `row`; `None` when the group shows no manager.
+fn mined_layout(row: &TownProp, index: usize, at: [f32; 3], half_yaw: f32) -> Option<RootLayout> {
+    let states = row_members(&row.members)?;
+    let class_of = |member: &BundleMember| member.state.type_index();
+    let manager = states
+        .iter()
+        .find(|member| class_of(member) == MANAGER_CLASS)?
+        .component;
+    let mut stages: Vec<u64> = states
+        .iter()
+        .filter(|member| class_of(member) == STAGE_CLASS)
+        .map(|member| member.component)
+        .collect();
+    stages.sort_unstable();
+    let members = std::iter::once(card(row.asset, dynamic_ref(ROOT_NAMESPACE, index)))
+        .chain(
+            states
+                .into_iter()
+                .filter_map(|member| match class_of(&member) {
+                    // A mined objectives member is a frozen retail body (another instance, accept
+                    // time and tasks): the root's live objective replaces it.
+                    MANAGER_CLASS | STAGE_CLASS | OBJECTIVES_TYPE_INDEX => None,
+                    POSITION_CLASS => Some(place_member(member.component, at, half_yaw)),
+                    _ => Some(member),
+                }),
+        )
+        .collect();
+    Some(RootLayout {
+        members,
+        manager,
+        stages,
+    })
+}
+
 impl Root {
     /// The highest version of its timeline states (one counter per entity, Inferred).
     fn timeline_version(&self) -> u64 {
@@ -524,7 +619,7 @@ impl Root {
         )
     }
 
-    /// The manager, the stages and the objective (once made) of the root.
+    /// The manager, the stages, the objective (once made) and the key arena of the root.
     fn state_members(&self) -> impl Iterator<Item = BundleMember> + '_ {
         std::iter::once(self.manager_member())
             .chain(
@@ -534,6 +629,7 @@ impl Root {
                     .map(|(component, history)| recorded(*component, STAGE_CLASS, history.body())),
             )
             .chain(self.objective.as_ref().and_then(RootObjective::member))
+            .chain(self.arena.iter().flat_map(RootArena::members))
     }
 }
 
@@ -636,48 +732,23 @@ impl EncounterRoots {
             .collect();
         let mut roots = Self::default();
         for (index, encounter) in encounters.iter().enumerate() {
-            let Some(row) = by_slice.get(encounter.slice.as_str()) else {
-                continue;
+            let half_yaw = encounter.yaw_deg.to_radians() / 2.0;
+            let layout = match &encounter.arena {
+                Some(arena) => Some(arena_layout(arena)),
+                None => by_slice
+                    .get(encounter.slice.as_str())
+                    .and_then(|row| mined_layout(row, index, encounter.position, half_yaw)),
             };
-            let Some(states) = row_members(&row.members) else {
-                continue;
-            };
-            let class_of = |member: &BundleMember| member.state.type_index();
-            let Some(manager_component) = states
-                .iter()
-                .find(|member| class_of(member) == MANAGER_CLASS)
-                .map(|member| member.component)
+            let Some(RootLayout {
+                members,
+                manager: manager_component,
+                stages: stage_components,
+            }) = layout.filter(|layout| layout.stages.len() == encounter.stages.len())
             else {
                 continue;
             };
-            let mut stage_components: Vec<u64> = states
-                .iter()
-                .filter(|member| class_of(member) == STAGE_CLASS)
-                .map(|member| member.component)
-                .collect();
-            stage_components.sort_unstable();
-            if stage_components.len() != encounter.stages.len() {
-                continue;
-            }
             let [x, y, z] = encounter.position;
             let position = Position { x, y, z };
-            let half_yaw = encounter.yaw_deg.to_radians() / 2.0;
-            let members = std::iter::once(card(row.asset, dynamic_ref(ROOT_NAMESPACE, index)))
-                .chain(
-                    states
-                        .into_iter()
-                        .filter_map(|member| match class_of(&member) {
-                            // A mined objectives member is a frozen retail body (another
-                            // instance, accept time and tasks): the root's live objective
-                            // replaces it.
-                            MANAGER_CLASS | STAGE_CLASS | OBJECTIVES_TYPE_INDEX => None,
-                            POSITION_CLASS => {
-                                Some(place_member(member.component, encounter.position, half_yaw))
-                            }
-                            _ => Some(member),
-                        }),
-                )
-                .collect();
             let number =
                 ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(roots.roots.len()).unwrap_or_default();
             let objective = encounter
@@ -699,6 +770,12 @@ impl EncounterRoots {
                 version: 0,
                 changes: Vec::new(),
                 objective,
+                arena: encounter.arena.as_ref().map(|arena| RootArena {
+                    component: arena.component,
+                    interact: arena.interact_component,
+                    state: KeyArenaState::default(),
+                    waits: false,
+                }),
             });
         }
         roots
@@ -726,6 +803,25 @@ impl EncounterRoots {
             changed |= history.set(*status);
         }
         if changed {
+            root.version += 1;
+        }
+    }
+
+    /// The key arena of encounter `encounter` has state `state` and waits for a key (`waits`); a
+    /// change goes to the players who see its root. A stage keeps the start it had first.
+    pub(super) fn set_arena(&mut self, encounter: usize, state: KeyArenaState, waits: bool) {
+        let Some(root) = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index))
+        else {
+            return;
+        };
+        if let Some(arena) = &mut root.arena
+            && (arena.state.active, arena.state.stage, arena.waits)
+                != (state.active, state.stage, waits)
+        {
+            (arena.state, arena.waits) = (state, waits);
             root.version += 1;
         }
     }
@@ -1975,6 +2071,11 @@ impl EncounterObjects {
                     && object.position.horizontal_distance(position) <= reach_m
             })
             .map(|(number, _)| *number)
+    }
+
+    /// Where start object `number` stands.
+    pub(super) fn place_of(&self, number: u64) -> Option<Position> {
+        self.objects.get(&number).map(|object| object.position)
     }
 
     /// The numbers of the start objects within `radius_m` of `position`.

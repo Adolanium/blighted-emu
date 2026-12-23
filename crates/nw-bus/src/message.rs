@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::client::BusError;
 use crate::id::BusId;
+use crate::layer::{BlockLoad, LayerId, LayerTable, LayerWish, PlayerLayer};
 
 /// One player connection: the gateway and the gateway's connection id. Ids of two gateways never
 /// meet.
@@ -38,6 +39,9 @@ pub struct Join {
     pub character: Uuid,
     /// A resumed player; `None` for a new login.
     pub resume: Option<ResumeOf>,
+    /// What the player's launcher says about the layers of the world.
+    #[serde(default)]
+    pub wish: LayerWish,
 }
 
 /// What a resumed player keeps (M5 spec section 3.6).
@@ -66,6 +70,8 @@ pub enum JoinReply {
         /// Whether the account has the game master rank: its client gets the GM flag of the
         /// registration response.
         game_master: bool,
+        /// The layer the player plays in.
+        layer: LayerId,
     },
     /// The character cannot join; the gateway sends registration status 1.
     Refused {
@@ -120,6 +126,14 @@ pub enum SimInput {
         connection: ConnectionRef,
         /// The envelope bytes.
         envelope: Vec<u8>,
+    },
+    /// The round trip of a connection, on the gateway's own clock: one for each echoed ping, so
+    /// a sim that takes a player over has it soon.
+    RoundTrip {
+        /// The connection.
+        connection: ConnectionRef,
+        /// Milliseconds.
+        ms: u64,
     },
     /// The connection is gone.
     Left {
@@ -267,6 +281,9 @@ pub struct Admit {
     /// The chat mute and the jail that staff put on the account.
     #[serde(default)]
     pub holds: StaffHolds,
+    /// The player's layer.
+    #[serde(default)]
+    pub layer: PlayerLayer,
 }
 
 /// The holds that staff put on an account for a time (the admin site's staff actions, global
@@ -317,6 +334,8 @@ pub enum AdmitReply {
         /// Why, for the log.
         reason: String,
     },
+    /// The sim has its `max_players`: a sim of another layer may take the player.
+    Full,
 }
 
 /// A live sim in the cell table. `generation` is its `started_at_ms`; a restart is a new one.
@@ -328,7 +347,8 @@ pub struct SimSlot {
     pub generation: u64,
 }
 
-/// The director's cell table (M5 spec section 4).
+/// The director's table: the blocks of the map and, for each layer, the sims that run them (M5
+/// spec section 4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellTable {
     /// Rises with every change of one director run.
@@ -341,12 +361,108 @@ pub struct CellTable {
     pub rows: u32,
     /// The live sims.
     pub sims: Vec<SimSlot>,
-    /// The owner of every cell, row by row, as an index into `sims`.
-    pub owners: Vec<Option<u16>>,
+    /// The block of every cell, row by row: the same on every layer.
+    pub blocks: Vec<u16>,
+    /// The live layers, by number.
+    pub layers: Vec<LayerTable>,
+    /// How long a player waits between two moves to another layer by hand, in milliseconds.
+    pub switch_wait_ms: u64,
     /// Milliseconds to the close of a running maintenance countdown, measured when the director
     /// sent the table (0 once the close is due); `None` when no maintenance runs.
     #[serde(default)]
     pub maintenance_left_ms: Option<u64>,
+}
+
+impl CellTable {
+    /// The table of one layer whose map is one block, run by `sim`; the map has `columns` by
+    /// `rows` cells of `cell_size_m`.
+    #[must_use]
+    pub fn one_sim(sim: SimSlot, (columns, rows): (u32, u32), cell_size_m: f32) -> Self {
+        Self {
+            version: 1,
+            cell_size_m,
+            columns,
+            rows,
+            sims: vec![sim],
+            blocks: vec![0; columns as usize * rows as usize],
+            layers: vec![LayerTable {
+                layer: LayerId::FIRST,
+                owners: vec![Some(0)],
+                closed: Vec::new(),
+                full: false,
+                players: 0,
+            }],
+            switch_wait_ms: 0,
+            maintenance_left_ms: None,
+        }
+    }
+
+    /// The table of layer `layer`; `None` when it is not live.
+    #[must_use]
+    pub fn layer(&self, layer: LayerId) -> Option<&LayerTable> {
+        self.layers.iter().find(|table| table.layer == layer)
+    }
+
+    /// The place of `position` in the list of cells; `None` outside the level.
+    fn cell_at(&self, position: Point) -> Option<usize> {
+        let line = |value: f32, lines: u32| {
+            let end = lines as f32 * self.cell_size_m;
+            // `value` is at least 0 here, so the cast floors it; the far edge is the last line.
+            (0.0..=end)
+                .contains(&value)
+                .then(|| ((value / self.cell_size_m) as u32).min(lines.saturating_sub(1)))
+        };
+        let (column, row) = (
+            line(position.x, self.columns)?,
+            line(position.y, self.rows)?,
+        );
+        Some(row as usize * self.columns as usize + column as usize)
+    }
+
+    /// The block at `position`; `None` outside the level.
+    #[must_use]
+    pub fn block_at(&self, position: Point) -> Option<u16> {
+        self.blocks.get(self.cell_at(position)?).copied()
+    }
+
+    /// The sim that runs `position` on layer `layer`; `None` when no live sim does.
+    #[must_use]
+    pub fn sim_at(&self, layer: LayerId, position: Point) -> Option<&SimSlot> {
+        let block = self.block_at(position)?;
+        let owner = (*self.layer(layer)?.owners.get(usize::from(block))?)?;
+        self.sims.get(usize::from(owner))
+    }
+
+    /// Whether layer `layer` takes a new player at `position`: a live sim runs the place, it
+    /// takes players, and the layer is not full.
+    #[must_use]
+    pub fn is_open_at(&self, layer: LayerId, position: Point) -> bool {
+        self.sim_at(layer, position).is_some()
+            && self.block_at(position).is_some_and(|block| {
+                self.layer(layer)
+                    .is_some_and(|table| !table.full && table.closed.binary_search(&block).is_err())
+            })
+    }
+
+    /// Where a player of `player` comes back to the open world at `position`: its own layer
+    /// while a sim runs the place there, else the closest layer that takes it, else the closest
+    /// one with a sim at all. `None` when no layer has one.
+    #[must_use]
+    pub fn way_back(&self, player: &PlayerLayer, position: Point) -> Option<(LayerId, &SimSlot)> {
+        let live = |layer: &LayerId| self.sim_at(*layer, position).is_some();
+        let known: Vec<LayerId> = player.wanted().collect();
+        let others = self
+            .layers
+            .iter()
+            .map(|table| table.layer)
+            .filter(|layer| !known.contains(layer));
+        let order: Vec<LayerId> = known.iter().copied().chain(others).filter(live).collect();
+        let layer = order
+            .iter()
+            .find(|layer| **layer == player.home || self.is_open_at(**layer, position))
+            .or_else(|| order.first())?;
+        Some((*layer, self.sim_at(*layer, position)?))
+    }
 }
 
 /// Where a carried item is.
@@ -494,10 +610,10 @@ pub struct HandoffOffer {
     pub phasing_sequence: u8,
     /// The client-context id of the player's current level; every bundle carries it.
     pub client_context: u8,
-    /// Whether the player enters the taker's level from another level (the end of the
-    /// tutorial): the taker sends the level change and a new spawn state, with the next
-    /// client-context id.
-    pub enter_level: bool,
+    /// Where the player comes from when it enters the taker's level anew: the taker sends the
+    /// level change and a new spawn state, with the next client-context id. `None` for a player
+    /// that walked over a border.
+    pub enters_from: Option<EntersFrom>,
     /// The items the player carries; `None` when the sender kept none, so the taker gives the
     /// login kit of the backstory.
     pub items: Option<Vec<CarriedItem>>,
@@ -582,6 +698,20 @@ pub struct HandoffOffer {
     /// `MountMountUp` (wire 2374) again from the giver's records and held the mount still.
     #[serde(default)]
     pub motion: Option<HandoffMotion>,
+    /// The player's layer.
+    #[serde(default)]
+    pub layer: PlayerLayer,
+}
+
+/// Where a player comes from that enters a level anew ([`HandoffOffer::enters_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntersFrom {
+    /// The tutorial: it starts its life in the open world.
+    Tutorial,
+    /// The open world into an instance, or an instance back to the open world.
+    Instance,
+    /// Another layer of the open world, at the same place.
+    Layer,
 }
 
 /// How a player moves at a handoff ([`HandoffOffer::motion`]).
@@ -2096,6 +2226,15 @@ pub struct SimHeartbeat {
     /// sims with the interval of the open-map sims, so the admin site sees their players too.
     #[serde(default)]
     pub snapshot_interval_ms: u64,
+    /// Its layer of the open world; `None` for a sim that all layers share (the instance role,
+    /// the tutorial).
+    pub layer: Option<LayerId>,
+    /// The blocks it runs, with their players; empty before its first cell table.
+    pub blocks: Vec<BlockLoad>,
+    /// Whether it takes new players: its ticks run on time and it is below `max_players`.
+    pub takes_players: bool,
+    /// How many of each thousand of its last ticks ran late.
+    pub late_permille: u32,
 }
 
 /// Largest batch, in envelope bytes: well below [`MAX_BUS_MESSAGE_BYTES`] (M5 load spec
@@ -2139,7 +2278,7 @@ impl SimInput {
     pub fn size_bytes(&self) -> usize {
         let envelope = match self {
             Self::ClientMessage { envelope, .. } => envelope.len(),
-            Self::Left { .. } => 0,
+            Self::RoundTrip { .. } | Self::Left { .. } => 0,
         };
         envelope + ITEM_OVERHEAD_BYTES
     }
@@ -2264,12 +2403,20 @@ mod tests {
                 handoffs: 1 << 32,
                 bundles_sent: 7,
             }),
+            wish: LayerWish {
+                layer: Some(LayerId::FIRST),
+                pings: vec![crate::layer::LayerPing {
+                    layer: LayerId::FIRST,
+                    ping_ms: 40,
+                }],
+            },
         });
         round_trip(JoinReply::Joined {
             sim: connection().gateway,
             generation: STARTED_AT_MS,
             entity: CONNECTION,
             game_master: true,
+            layer: LayerId::FIRST,
         });
         round_trip(JoinReply::Refused {
             reason: "no position".to_owned(),
@@ -2287,6 +2434,10 @@ mod tests {
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
+        });
+        round_trip(SimInput::RoundTrip {
+            connection: connection(),
+            ms: 40,
         });
         round_trip(SimInput::Left {
             connection: connection(),
@@ -2565,6 +2716,75 @@ mod tests {
         assert_eq!(StoredPoint::of(POINT).point(), POINT);
     }
 
+    /// Two layers of two blocks: sim 0 has all of layer 1, sim 1 the west of layer 2.
+    fn two_layers() -> CellTable {
+        let slot = |name: &str| SimSlot {
+            id: BusId::try_from(name.to_owned()).expect("id"),
+            generation: STARTED_AT_MS,
+        };
+        let layer = |number: u16, owners: Vec<Option<u16>>| LayerTable {
+            layer: LayerId::try_from(number).expect("a layer"),
+            owners,
+            closed: Vec::new(),
+            full: false,
+            players: 0,
+        };
+        CellTable {
+            version: 1,
+            cell_size_m: 100.0,
+            columns: 2,
+            rows: 1,
+            sims: vec![slot("one"), slot("two")],
+            blocks: vec![0, 1],
+            layers: vec![
+                layer(1, vec![Some(0), Some(0)]),
+                layer(2, vec![Some(1), None]),
+            ],
+            switch_wait_ms: 0,
+            maintenance_left_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_place_has_a_sim_in_each_layer_that_runs_it() {
+        let table = two_layers();
+        let second = LayerId::try_from(2).expect("a layer");
+        let at = |x: f32| Point { x, y: 50.0, z: 0.0 };
+        let sim = |layer, x| {
+            table
+                .sim_at(layer, at(x))
+                .map(|slot| slot.id.as_str().to_owned())
+        };
+        assert_eq!(sim(LayerId::FIRST, 150.0).as_deref(), Some("one"));
+        assert_eq!(sim(second, 50.0).as_deref(), Some("two"));
+        assert_eq!(sim(second, 150.0), None, "a block without a sim");
+        assert_eq!(sim(LayerId::FIRST, 201.0), None, "off the map");
+        assert_eq!(table.block_at(at(200.0)), Some(1), "the far edge");
+    }
+
+    #[test]
+    fn the_way_back_is_the_own_layer_then_the_closest_open_one() {
+        let mut table = two_layers();
+        let second = LayerId::try_from(2).expect("a layer");
+        let at = |x: f32| Point { x, y: 50.0, z: 0.0 };
+        let player = PlayerLayer {
+            home: second,
+            nearest: vec![second, LayerId::FIRST],
+            moved_at_ms: 0,
+        };
+        let way = |table: &CellTable, x| table.way_back(&player, at(x)).map(|(layer, _)| layer);
+        assert_eq!(way(&table, 50.0), Some(second));
+        // Its own layer takes it back also when it takes no new players.
+        table.layers[1].closed = vec![0];
+        table.layers[1].full = true;
+        assert!(!table.is_open_at(second, at(50.0)));
+        assert_eq!(way(&table, 50.0), Some(second));
+        // No sim runs the place there: the closest other layer.
+        assert_eq!(way(&table, 150.0), Some(LayerId::FIRST));
+        table.layers.clear();
+        assert_eq!(way(&table, 50.0), None);
+    }
+
     #[test]
     fn every_m5_message_round_trips() {
         round_trip(Admit {
@@ -2628,8 +2848,10 @@ mod tests {
                 chat_muted_until_ms: Some(1_800_000_000_000),
                 jailed_until_ms: None,
             },
+            layer: PlayerLayer::default(),
         });
         round_trip(AdmitReply::Admitted);
+        round_trip(AdmitReply::Full);
         round_trip(AdmitReply::Refused {
             reason: "full".to_owned(),
         });
@@ -2642,7 +2864,15 @@ mod tests {
                 id: sim(),
                 generation: STARTED_AT_MS,
             }],
-            owners: vec![Some(0), None],
+            blocks: vec![0, 1],
+            layers: vec![LayerTable {
+                layer: LayerId::FIRST,
+                owners: vec![Some(0), None],
+                closed: vec![0],
+                full: false,
+                players: 3,
+            }],
+            switch_wait_ms: 600_000,
             maintenance_left_ms: Some(300_000),
         });
         let offer = HandoffOffer {
@@ -2665,7 +2895,8 @@ mod tests {
             backstory: None,
             phasing_sequence: 2,
             client_context: 1,
-            enter_level: false,
+            enters_from: Some(EntersFrom::Layer),
+            layer: PlayerLayer::default(),
             progression: progression(),
             mastery_versions: (12, 7),
             attribute_version: 9,
@@ -2828,6 +3059,14 @@ mod tests {
             instance: None,
             mob_id_block: 1,
             snapshot_interval_ms: 0,
+            layer: Some(LayerId::FIRST),
+            blocks: vec![BlockLoad {
+                block: 3,
+                players: 10,
+                held: false,
+            }],
+            takes_players: true,
+            late_permille: 2,
         });
         round_trip(SimHeartbeat {
             id: sim(),
@@ -2852,6 +3091,10 @@ mod tests {
             }),
             mob_id_block: 2,
             snapshot_interval_ms: 250,
+            layer: None,
+            blocks: Vec::new(),
+            takes_players: false,
+            late_permille: 0,
         });
     }
 

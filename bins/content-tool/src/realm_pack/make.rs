@@ -16,7 +16,6 @@ use nw_content::invasion_forts::InvasionForts;
 use nw_content::layout::{ContentLayout, FileRef, pack_files};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::outpost_structures::OutpostStructures;
-use nw_content::player_sequences::PlayerSequences;
 use nw_content::shot_entities::ShotEntities;
 use nw_content::spell_slices::SpellSlices;
 use nw_content::town_props::TownProps;
@@ -67,7 +66,6 @@ pub fn parse_pack_table(table: &str, text: &str) -> Result<(), PackError> {
         "mob-prefabs" => loaded(table, MobPrefabs::parse(text)),
         "ftue-entities" => loaded(table, FtueEntities::parse(text)),
         "breach-tiers" => loaded(table, BreachTiers::parse(text)),
-        "player-sequences" => loaded(table, PlayerSequences::parse(text)),
         "fragment-states" => loaded(
             table,
             nw_content::fragment_states::FragmentStates::parse(text),
@@ -255,7 +253,6 @@ pub(crate) mod tests {
                 json!({"level": "ftue_v2", "entities": [], "asset_entities": [], "mobs": []}),
             ),
             ("breach-tiers", json!([])),
-            ("player-sequences", json!({"stances": [], "follow_ups": []})),
             (
                 "town-props",
                 json!({"props": [{"asset": ASSET, "members": [owner_member_hex(owned_state())]}]}),

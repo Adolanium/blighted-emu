@@ -350,6 +350,8 @@ pub struct StatusEffectRule {
     /// while it holds the effect (`AI_Isabella_MinHealth_80` 0.8: "Sets Isabella's minimum
     /// health to 80%"); `None` for an effect without a floor.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`: the least health damage leaves its holder; 0 for an effect without one.
+    pub health_min: u32,
     /// `HealthModifierDamageBased`: the share of the applying hit per change.
     pub hit_share: f64,
     /// `Stamina`: stamina per change.
@@ -466,6 +468,9 @@ pub struct StatusEffectRule {
     /// `MoveSpeedMod`: the share added to its holder's move speed (`Musket_Sticky_Slow` -0.15,
     /// `Musket_Pass_HasteOnDodge` 0.07).
     pub move_speed_mod: f64,
+    /// `SprintSpeedMod`: the share added to its holder's sprint speed
+    /// (`Traversal_RoadSprintBoost_Haste` 0.15, `ExhaustedState` -0.15).
+    pub sprint_speed_mod: f64,
     /// `AddOnStackSize`, `AddOnStackSizeComparison` and `OnStackStatusEffect`: the effects an
     /// application adds when its stacks reach a count.
     pub on_stack: Option<OnStack>,
@@ -514,11 +519,17 @@ pub enum JumpKind {
 impl JumpKind {
     /// The kind of the cell `name` (any case), if it names one.
     pub fn of(name: &str) -> Option<Self> {
-        match name.trim().to_lowercase().as_str() {
-            "long" => Some(Self::Long),
-            "high" => Some(Self::High),
-            "super" => Some(Self::Super),
-            _ => None,
+        [Self::Long, Self::High, Self::Super]
+            .into_iter()
+            .find(|kind| kind.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The kind's name, lowercase.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::High => "high",
+            Self::Super => "super",
         }
     }
 }
@@ -644,6 +655,8 @@ pub struct EffectSourceRow {
     pub health_share: Option<f64>,
     /// `HealthMinPercent`.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`.
+    pub health_min: Option<i64>,
     /// `HealthModifierDamageBased`.
     pub hit_share: Option<f64>,
     /// `Stamina`.
@@ -738,6 +751,8 @@ pub struct EffectSourceRow {
     pub rewards: RewardMods,
     /// `MoveSpeedMod`.
     pub move_speed_mod: Option<f64>,
+    /// `SprintSpeedMod`.
+    pub sprint_speed_mod: Option<f64>,
     /// `AddOnStackSize`.
     pub add_on_stack_size: Option<i64>,
     /// `AddOnStackSizeComparison`.
@@ -822,6 +837,7 @@ impl EffectSourceRow {
             health: row.health.map(|health| health as f64),
             health_share: row.health_modifier_percent,
             health_min_share: row.health_min_percent,
+            health_min: row.health_min,
             hit_share: row.health_modifier_damage_based,
             stamina: row.stamina,
             damage_type: row.damage_type.clone(),
@@ -919,6 +935,7 @@ impl EffectSourceRow {
             jump_mod_scalar: row.jump_mod_scalar,
             rewards: RewardMods::of(row),
             move_speed_mod: row.move_speed_mod,
+            sprint_speed_mod: row.sprint_speed_mod,
             add_on_stack_size: row.add_on_stack_size,
             add_on_stack_comparison: row.add_on_stack_size_comparison.clone(),
             on_stack: row.on_stack_status_effect.clone(),
@@ -1099,6 +1116,11 @@ impl StatusEffectRules {
             .filter(move |rule| rule.has_category(category))
     }
 
+    /// The effects the client puts on itself (`IsClientPredicted`), in no set order.
+    pub fn client_predicted(&self) -> impl Iterator<Item = &StatusEffectRule> {
+        self.by_crc.values().filter(|rule| rule.client_predicted)
+    }
+
     /// The number of effects.
     pub fn len(&self) -> usize {
         self.by_crc.len()
@@ -1135,7 +1157,8 @@ fn rule(
             .base_duration_s
             .is_none_or(|seconds| seconds.abs() < f64::EPSILON),
         duration_max_ms: positive_ms(row.duration_max_s),
-        tick_ms: positive_ms(row.tick_s),
+        // a rate that rounds to 0 ms would tick forever
+        tick_ms: positive_ms(row.tick_s).filter(|ms| *ms > 0),
         first_tick_ms: positive_ms(row.delay_s).unwrap_or(0),
         stack_max: row
             .stack_max
@@ -1152,6 +1175,10 @@ fn rule(
         health: row.health.unwrap_or(0.0),
         health_share: row.health_share.unwrap_or(0.0),
         health_min_share: row.health_min_share.filter(|share| *share > 0.0),
+        health_min: row
+            .health_min
+            .and_then(|health| u32::try_from(health).ok())
+            .unwrap_or_default(),
         hit_share: row.hit_share.unwrap_or(0.0),
         stamina: row.stamina.unwrap_or(0.0),
         damage_type: row.damage_type.as_deref().and_then(type_of),
@@ -1212,6 +1239,7 @@ fn rule(
             }),
         rewards: row.rewards.clone(),
         move_speed_mod: row.move_speed_mod.unwrap_or(0.0),
+        sprint_speed_mod: row.sprint_speed_mod.unwrap_or(0.0),
         on_stack: on_stack(row),
     }
 }
@@ -1527,6 +1555,24 @@ mod tests {
             Some(DEFAULT_STACK_MAX),
             "the first row of a repeated id"
         );
+    }
+
+    #[test]
+    fn a_tick_of_no_time_is_no_tick() {
+        let tick_ms = |seconds: f64| {
+            let row = EffectSourceRow {
+                tick_s: Some(seconds),
+                ..row("AI_Bleed_9")
+            };
+            rule(&row, 0, 0, &HashMap::new()).tick_ms
+        };
+        // `Blunderbuss_ClawShot_In_Air_Timer`, the smallest rate of the retail tables
+        assert_eq!(tick_ms(0.011), Some(11));
+        // `Blunderbuss_ChargeCooldown`
+        assert_eq!(tick_ms(-1.0), None);
+        assert_eq!(tick_ms(0.0), None);
+        // no retail row is this small, but it would stop the sim
+        assert_eq!(tick_ms(0.000_4), None);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The live world map points of the whole server (world migration 0055): each sim stores the
-//! points of its own cells ([`store_world_map_points`]) and reads every fresh point
-//! ([`world_map_points`]), so the clients of every sim get one list, as retail sends one list for
-//! the whole server (player state study 2026-11-11: 808 of 811 retail ledger pairs less than 10
-//! minutes apart share the keys with equal values).
+//! The live world map points of the whole server (world migration 0055), for each layer (0092):
+//! each sim stores the points of its own cells ([`store_world_map_points`]) and reads every fresh
+//! point ([`world_map_points`]), so the clients of a layer get one list on every sim, as retail
+//! sends one list for the whole server (player state study 2026-11-11: 808 of 811 retail ledger
+//! pairs less than 10 minutes apart share the keys with equal values).
+
+use std::collections::BTreeMap;
 
 use sqlx::PgPool;
 
@@ -12,6 +14,7 @@ use crate::progression::{from_column, to_column};
 
 const KIND_FIELD: &str = "world map point kind";
 const NUMBER_FIELD: &str = "world map point number";
+const LAYER_FIELD: &str = "world map point layer";
 const FRESH_FIELD: &str = "world map point freshness";
 /// Milliseconds in a second, for the freshness interval.
 const MS_PER_SECOND: f64 = 1_000.0;
@@ -33,34 +36,35 @@ pub struct WorldMapPoint {
     pub engaged: bool,
 }
 
-type PointRow = (i64, f32, f32, i32, i64, bool);
+type PointRow = (i32, i64, f32, f32, i32, i64, bool);
 
 /// A key as its column: the same 64 bits.
 const fn key_column(key: u64) -> i64 {
     i64::from_be_bytes(key.to_be_bytes())
 }
 
-fn point_of(row: PointRow) -> Result<WorldMapPoint, DbError> {
-    let (key, x, y, kind, number, engaged) = row;
-    Ok(WorldMapPoint {
+fn point_of(row: PointRow) -> Result<(u16, WorldMapPoint), DbError> {
+    let (layer, key, x, y, kind, number, engaged) = row;
+    let point = WorldMapPoint {
         key: u64::from_be_bytes(key.to_be_bytes()),
         x,
         y,
         kind: from_column(i64::from(kind), KIND_FIELD)?,
         number: from_column(number, NUMBER_FIELD)?,
         engaged,
-    })
+    };
+    Ok((from_column(i64::from(layer), LAYER_FIELD)?, point))
 }
 
-/// Stores `points` as every point of sim `sim` now: its other points go, a point another sim
-/// stored under the same key becomes this sim's.
+/// Stores `points` as every point of sim `sim` of layer `layer` now: its other points go, a
+/// point another sim of the layer stored under the same key becomes this sim's.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the query fails.
 pub async fn store_world_map_points(
     world: &PgPool,
-    sim: &str,
+    (layer, sim): (u16, &str),
     points: &[WorldMapPoint],
 ) -> Result<(), DbError> {
     let mut transaction = world.begin().await?;
@@ -70,9 +74,9 @@ pub async fn store_world_map_points(
         .await?;
     for point in points {
         sqlx::query(
-            "INSERT INTO world_map_point (point_key, sim, x, y, kind, number, engaged) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (point_key) DO UPDATE SET sim = excluded.sim, x = excluded.x, \
+            "INSERT INTO world_map_point (point_key, sim, x, y, kind, number, engaged, layer) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (layer, point_key) DO UPDATE SET sim = excluded.sim, x = excluded.x, \
              y = excluded.y, kind = excluded.kind, number = excluded.number, \
              engaged = excluded.engaged, written = now()",
         )
@@ -83,6 +87,7 @@ pub async fn store_world_map_points(
         .bind(i32::from(point.kind))
         .bind(i64::from(point.number))
         .bind(point.engaged)
+        .bind(i32::from(layer))
         .execute(&mut *transaction)
         .await?;
     }
@@ -90,7 +95,8 @@ pub async fn store_world_map_points(
     Ok(())
 }
 
-/// Every point some sim stored in the last `fresh_ms` milliseconds, by key.
+/// Every point some sim stored in the last `fresh_ms` milliseconds: the list of each layer that
+/// has one, by key.
 ///
 /// # Errors
 ///
@@ -99,7 +105,7 @@ pub async fn store_world_map_points(
 pub async fn world_map_points(
     world: &PgPool,
     fresh_ms: u64,
-) -> Result<Vec<WorldMapPoint>, DbError> {
+) -> Result<BTreeMap<u16, Vec<WorldMapPoint>>, DbError> {
     let fresh_ms = to_column(fresh_ms, FRESH_FIELD)?;
     #[expect(
         clippy::cast_precision_loss,
@@ -107,18 +113,21 @@ pub async fn world_map_points(
     )]
     let fresh_s = fresh_ms as f64 / MS_PER_SECOND;
     let rows: Vec<PointRow> = sqlx::query_as(
-        "SELECT point_key, x, y, kind, number, engaged FROM world_map_point \
+        "SELECT layer, point_key, x, y, kind, number, engaged FROM world_map_point \
          WHERE written > now() - make_interval(secs => $1)",
     )
     .bind(fresh_s)
     .fetch_all(world)
     .await?;
-    let mut points = rows
-        .into_iter()
-        .map(point_of)
-        .collect::<Result<Vec<_>, _>>()?;
-    points.sort_by_key(|point| point.key);
-    Ok(points)
+    let mut layers: BTreeMap<u16, Vec<WorldMapPoint>> = BTreeMap::new();
+    for row in rows {
+        let (layer, point) = point_of(row)?;
+        layers.entry(layer).or_default().push(point);
+    }
+    for points in layers.values_mut() {
+        points.sort_by_key(|point| point.key);
+    }
+    Ok(layers)
 }
 
 #[cfg(test)]
@@ -130,6 +139,7 @@ mod tests {
     /// Two made-up sims and points (a key with its top bit set checks the 64 bits).
     const SIM_A: &str = "sim-a";
     const SIM_B: &str = "sim-b";
+    const LAYER: u16 = 1;
     const FRESH_MS: u64 = 60_000;
     const HIGH_KEY: u64 = 0x866e_9728_a86a_026c;
     const BREACH: WorldMapPoint = WorldMapPoint {
@@ -159,41 +169,50 @@ mod tests {
                     .expect("read")
                     .is_empty()
             );
-            store_world_map_points(pool, SIM_A, &[BREACH])
+            store_world_map_points(pool, (LAYER, SIM_A), &[BREACH])
                 .await
                 .expect("store a");
-            store_world_map_points(pool, SIM_B, &[OTHER])
+            store_world_map_points(pool, (LAYER, SIM_B), &[OTHER])
                 .await
                 .expect("store b");
             assert_eq!(
                 world_map_points(pool, FRESH_MS).await.expect("read"),
-                vec![OTHER, BREACH],
+                BTreeMap::from([(LAYER, vec![OTHER, BREACH])]),
                 "by key: 7, then the high key"
             );
             let engaged = WorldMapPoint {
                 engaged: true,
                 ..BREACH
             };
-            store_world_map_points(pool, SIM_A, &[engaged])
+            store_world_map_points(pool, (LAYER, SIM_A), &[engaged])
                 .await
                 .expect("store a again");
-            store_world_map_points(pool, SIM_B, &[])
+            store_world_map_points(pool, (LAYER, SIM_B), &[])
                 .await
                 .expect("b's point goes");
             assert_eq!(
                 world_map_points(pool, FRESH_MS).await.expect("read"),
-                vec![engaged]
+                BTreeMap::from([(LAYER, vec![engaged])])
             );
-            store_world_map_points(pool, SIM_B, &[engaged])
+            store_world_map_points(pool, (LAYER, SIM_B), &[engaged])
                 .await
                 .expect("b takes the key");
-            store_world_map_points(pool, SIM_A, &[])
+            store_world_map_points(pool, (LAYER, SIM_A), &[])
                 .await
                 .expect("a has none");
             assert_eq!(
                 world_map_points(pool, FRESH_MS).await.expect("read"),
-                vec![engaged],
+                BTreeMap::from([(LAYER, vec![engaged])]),
                 "a sim's store takes away only its own points"
+            );
+            // The same point runs on another layer at the same time.
+            const SIM_C: &str = "sim-c";
+            store_world_map_points(pool, (LAYER + 1, SIM_C), &[BREACH])
+                .await
+                .expect("store on layer 2");
+            assert_eq!(
+                world_map_points(pool, FRESH_MS).await.expect("read"),
+                BTreeMap::from([(LAYER, vec![engaged]), (LAYER + 1, vec![BREACH])])
             );
             assert!(
                 world_map_points(pool, 0).await.expect("read").is_empty(),

@@ -34,13 +34,12 @@ pub mod interaction_animations;
 pub mod item_icons;
 pub mod leaderboards;
 pub mod level_doors;
+pub mod map_cut;
 pub mod map_tiles;
 pub mod melee_shapes;
 pub mod mob_prefab_slices;
 pub mod mob_prefabs;
 pub mod music_charts;
-#[cfg(all(test, feature = "own-replay"))]
-mod own_replay;
 pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;

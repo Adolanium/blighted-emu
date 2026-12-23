@@ -3,12 +3,15 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nw_common::config::{ConfigError, SECRET_ENV_PREFIX, load_config};
 use nw_db::{DatabaseConfig, GlobalDatabase};
 use nw_sim_core::{Ground, Position};
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::hot_blocks::BlockMoveSettings;
 
 /// Environment prefix of `world-director` overrides.
 pub const DIRECTOR_ENV_PREFIX: &str = "NW_DIRECTOR_";
@@ -42,8 +45,14 @@ pub struct DirectorConfig {
     pub level: String,
     /// Where characters that were never in the world appear, in turn.
     pub start_positions: Vec<StartPosition>,
-    /// Edge length of a cell, in metres.
-    pub cell_size_m: f32,
+    /// The edge length of a map cell of old files, in metres. The map is cut by the file of
+    /// `content-tool map-cut` now, so the value does nothing; it stays readable so that an old
+    /// file still starts the director, which says so in its log.
+    #[serde(default)]
+    pub cell_size_m: Option<f32>,
+    /// The layers of the world: whole copies of the open world.
+    #[serde(default)]
+    pub layers: LayersConfig,
     /// Longest wait for a sim to take a player.
     pub admit_timeout_ms: u64,
     /// Longest wait of a login for the sims to end and save the character's old session (a
@@ -52,7 +61,7 @@ pub struct DirectorConfig {
     pub takeover_timeout_ms: u64,
     /// Time between table publications and free-slot reports; sims beat at the same interval.
     pub heartbeat_interval_ms: u64,
-    /// Missed sim heartbeats before its cells go to the other sims.
+    /// Missed sim heartbeats before its blocks go to the other sims.
     pub heartbeat_misses: u32,
     /// Internal Prometheus listener.
     pub metrics_listen: SocketAddr,
@@ -61,6 +70,62 @@ pub struct DirectorConfig {
     /// The instances (expeditions, raids, trials); without this section the world opens none.
     #[serde(default)]
     pub instances: Option<InstancesConfig>,
+}
+
+/// How long a player waits by default between two moves to another layer by hand. An operator
+/// choice: long enough that nobody hops the layers for their mobs and chests.
+pub const DEFAULT_SWITCH_WAIT_S: u64 = 600;
+/// How long a sim takes no new players by default before it gives a block away: a short burst
+/// moves nothing.
+pub const DEFAULT_HOT_FOR_S: u64 = 30;
+/// The most late ticks of each thousand, by default, of a sim that takes a block.
+pub const DEFAULT_COOL_LATE_PERMILLE: u32 = 10;
+/// The wait by default after a block moved before the next one of the layer moves: the sims show
+/// what the move did.
+pub const DEFAULT_MOVE_PAUSE_S: u64 = 120;
+/// All ticks, in thousandths.
+const PERMILLE: u32 = 1_000;
+
+/// The `[layers]` section. How many layers the world has is not here: each open-world sim names
+/// its layers in `config/sim.toml`, and the director runs the layers that have a live sim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LayersConfig {
+    /// How long a player waits between two moves to another layer by hand; 0 is no wait.
+    pub switch_wait_s: u64,
+    /// Whether the director moves a block from a hot sim to a cool one of its layer by itself.
+    pub move_blocks: bool,
+    /// How long a sim takes no new players (its ticks run late, or it is full) before it gives a
+    /// block away.
+    pub hot_for_s: u64,
+    /// The most late ticks of each thousand of a sim that takes a block.
+    pub cool_late_permille: u32,
+    /// The wait after a move before the next one of the same layer.
+    pub move_pause_s: u64,
+}
+
+impl Default for LayersConfig {
+    fn default() -> Self {
+        Self {
+            switch_wait_s: DEFAULT_SWITCH_WAIT_S,
+            move_blocks: true,
+            hot_for_s: DEFAULT_HOT_FOR_S,
+            cool_late_permille: DEFAULT_COOL_LATE_PERMILLE,
+            move_pause_s: DEFAULT_MOVE_PAUSE_S,
+        }
+    }
+}
+
+impl LayersConfig {
+    /// When the director moves blocks by itself; `None` when it never does.
+    #[must_use]
+    pub fn block_moves(&self) -> Option<BlockMoveSettings> {
+        self.move_blocks.then(|| BlockMoveSettings {
+            hot_for: Duration::from_secs(self.hot_for_s),
+            cool_late_permille: self.cool_late_permille,
+            pause: Duration::from_secs(self.move_pause_s),
+        })
+    }
 }
 
 /// The `[instances]` section: how the director runs the instance sims. These are operator
@@ -299,8 +364,12 @@ impl DirectorConfig {
         if self.start_positions.is_empty() || !self.start_positions.iter().all(finite) {
             return invalid("start_positions", "must hold at least one finite position");
         }
-        if !(self.cell_size_m.is_finite() && self.cell_size_m > 0.0) {
-            return invalid("cell_size_m", "must be a finite number above 0");
+        if self.layers.cool_late_permille >= PERMILLE {
+            return invalid("layers.cool_late_permille", "must be below 1000");
+        }
+        if self.layers.move_blocks && (self.layers.hot_for_s == 0 || self.layers.move_pause_s == 0)
+        {
+            return invalid("layers", "hot_for_s and move_pause_s must be above 0");
         }
         if self.admit_timeout_ms == 0
             || self.takeover_timeout_ms == 0
@@ -431,6 +500,21 @@ mod tests {
         );
     }
 
+    /// A file from before the layers has the cell size and no `[layers]` section.
+    #[test]
+    fn an_old_file_still_loads_and_the_committed_section_holds_the_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let text = std::fs::read_to_string(path).expect("committed config");
+        let mut table: toml::Table = text.parse().expect("toml");
+        table.remove("layers").expect("the section");
+        table.insert("cell_size_m".to_owned(), toml::Value::Float(2048.0));
+        let old: DirectorConfig = table.try_into().expect("an old file");
+        assert!(old.validate().is_ok());
+        assert_eq!(old.cell_size_m, Some(2048.0));
+        assert_eq!(old.layers, committed().layers);
+        assert_eq!(committed().cell_size_m, None);
+    }
+
     #[test]
     fn bad_values_are_refused() {
         let mut config = committed();
@@ -443,8 +527,13 @@ mod tests {
         config.start_positions.clear();
         assert!(config.validate().is_err());
         let mut config = committed();
-        config.cell_size_m = 0.0;
+        config.layers.cool_late_permille = PERMILLE;
         assert!(config.validate().is_err());
+        let mut config = committed();
+        config.layers.hot_for_s = 0;
+        assert!(config.validate().is_err());
+        config.layers.move_blocks = false;
+        assert!(config.validate().is_ok(), "the time counts only with moves");
         let mut config = committed();
         config.heartbeat_misses = 0;
         assert!(config.validate().is_err());
