@@ -168,15 +168,6 @@ just content-status
 
 `just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. The capture-made files are never built: when one is missing, the build names it and skips the steps that read it. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time. A capture-made file that a capture tool writes again (for example `slayer-states/` of the private tools repository) is `old` until `content-tool content record <name>` records it as it is now.
 
-### Server.pak (mob AI)
-
-The mob AI data (`mobs/ai-data.bin`) is made from one more game file, `Server.pak`. Without it, every mob stands at its spawn. This repository does not hold the file and nobody may share it: get your own copy.
-
-- The current game build does not hold `Server.pak`. The pinned client build does not hold it either. It is in the game build of 2024-02-13.
-- Get it with a Steam depot download: app `1063730`, depot `1063731`, manifest `3129454692625577733` ([the manifest on SteamDB](https://steamdb.info/depot/1063731/history/?changeid=M:3129454692625577733)).
-- You must own the game on Steam and log in with that account for the download.
-- The file is `assets/Server.pak` of the download. Copy it to `local-data/server-pak/Server.pak`, or set `NW_SERVER_PAK` to its path. Then run `just content` again.
-
 The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the capture-made files. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
 
 `just bundle` (`content-tool build`) writes the retail bundle `retail/bundle.bin`, then reloads it and checks every table and row.
@@ -249,6 +240,15 @@ A sim needs only the bundle, the world file and the collision file of its level.
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. The tools that read ledgers (`mob-prefabs`, `ftue-entities`) use a lot of memory. Run them under a limit, for example `ulimit -v 4000000`. `cargo run -p content-tool -- --help` lists every subcommand.
 
 An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
+
+### Server.pak (mob AI)
+
+The mob AI data (`mobs/ai-data.bin`) is made from one more game file, `Server.pak`. Without it, every mob stands at its spawn. This repository does not hold the file and nobody may share it: get your own copy.
+
+- The current game build does not hold `Server.pak`. The pinned client build does not hold it either. It is in the game build of 2024-02-13.
+- Get it with a Steam depot download: app `1063730`, depot `1063731`, manifest `3129454692625577733` ([the manifest on SteamDB](https://steamdb.info/depot/1063731/history/?changeid=M:3129454692625577733)).
+- You must own the game on Steam and log in with that account for the download.
+- The file is `assets/Server.pak` of the download. Copy it to `local-data/server-pak/Server.pak`, or set `NW_SERVER_PAK` to its path. Then run `just content` again.
 
 ### Where the content folder lives
 
