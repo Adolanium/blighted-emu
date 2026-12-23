@@ -65,7 +65,7 @@ use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
 use super::status_effects::Application;
-use super::turrets::point_on;
+use super::turrets::{HeldHit, point_on};
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
@@ -3652,6 +3652,10 @@ impl SimWorld {
                     self.mob_hit_on_object(&intent, move_hit, now_ms);
                     return None;
                 }
+                if let Some(held) = self.war_structure(intent.target) {
+                    self.mob_hit_on_structure(&intent, move_hit, held);
+                    return None;
+                }
                 let defender = self.player_by_number(intent.target);
                 let (amount, style, at) = self.mob_intent_hit(&intent, move_hit, defender)?;
                 if waits_since_ms.is_none() {
@@ -3831,6 +3835,29 @@ impl SimWorld {
                 "mob hit a defended object"
             );
         }
+    }
+
+    /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
+    /// [`super::invasions`]): its row's hit with no armor, as a player's weapon hit on it. It
+    /// lands as a hit on a defended object does ([`Self::mob_hit_on_object`]).
+    fn mob_hit_on_structure(
+        &mut self,
+        intent: &MobAttackIntent,
+        move_hit: Option<MoveHit>,
+        held: HeldHit,
+    ) {
+        let style = self.mob_hit_style(intent, move_hit, None);
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, NO_ARMOR_SHARE) else {
+            return;
+        };
+        self.hurt_held(held, amount, intent.mob);
+        tracing::debug!(
+            mob = intent.mob,
+            structure = intent.target,
+            amount,
+            health = self.structure_health(intent.target),
+            "mob hit a fort structure"
+        );
     }
 
     /// Lands a mob's hit of `amount` in `style` on the player `target`: on a player of this sim

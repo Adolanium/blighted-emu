@@ -1153,6 +1153,23 @@ impl SimWorld {
         }
     }
 
+    /// The turret or structure of slot key `number` of this sim's war fight.
+    pub(super) fn war_structure(&self, number: u64) -> Option<HeldHit> {
+        let fight = self.war_fight()?;
+        fight
+            .turrets
+            .iter()
+            .position(|run| run.body.number == number)
+            .map(HeldHit::Turret)
+            .or_else(|| {
+                fight
+                    .structures
+                    .iter()
+                    .any(|run| run.body.number == number)
+                    .then_some(HeldHit::Structure(number))
+            })
+    }
+
     /// An Outpost Rush structure of slot key `target` takes `amount` from a turret shot of
     /// player `shooter` as a hit of the shooter ([`Self::hit_outpost_rush_structure`]); the hit
     /// counts as the shooter's `DamageWithSiegeWeapons` on the war board.
@@ -2339,6 +2356,16 @@ pub(crate) mod tests {
         side: u8,
         content: impl FnOnce(PlayerContent) -> PlayerContent,
     ) -> (SimWorld, Entity) {
+        war_world_against(Uuid::from_u128(0xa1), forts, side, content)
+    }
+
+    /// [`war_world_with`] whose attacker is the company `attacker` (none: an invasion).
+    pub(crate) fn war_world_against(
+        attacker: Uuid,
+        forts: WarForts,
+        side: u8,
+        content: impl FnOnce(PlayerContent) -> PlayerContent,
+    ) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.instance_sim = true;
         world.war_levels = war_levels(&forts);
@@ -2355,7 +2382,7 @@ pub(crate) mod tests {
         let war = TerritoryWar {
             war: Uuid::from_u128(0x77),
             territory: 11,
-            attacker: (Uuid::from_u128(0xa1), 2),
+            attacker: (attacker, 2),
             defender: (Uuid::from_u128(0xd1), 1),
             number: 4714,
             starts_ms: u64::MAX / 2,

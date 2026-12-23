@@ -5181,7 +5181,7 @@ mod retail_tests {
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
-    use crate::mob_ai::{AiRates, LookAssets};
+    use crate::mob_ai::{AiRates, LookAssets, ObjectivePlace};
 
     /// The slice assets of the beach boar, the tutorial's swarmer and the risen (their
     /// creature animation rows).
@@ -5455,7 +5455,7 @@ mod retail_tests {
         };
         mobs.tree_mut(mob_entity(0))
             .expect("a tree")
-            .set_attack_objective(Some((OBJECTIVE, objective)));
+            .set_attack_objective(Some((OBJECTIVE, ObjectivePlace::at(objective))));
         let watcher = player_at(SPAWN_X - WATCHER_M);
         let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
         for now in (0..RUN_MS).step_by(TICK_MS as usize) {
@@ -5484,6 +5484,53 @@ mod retail_tests {
             fragments.iter().any(|fragment| fragment == STRUCTURE_ROW),
             "{fragments:?}"
         );
+    }
+
+    /// Each kind of invasion mob crosses the way from a wave's place to a fort structure with no
+    /// player near and strikes it (the wave places of the fort slices are up to 130 m from the
+    /// claim).
+    #[test]
+    fn the_retail_invasion_mobs_cross_their_lane_and_strike_the_structure() {
+        const MOBS: [(&str, &str); 4] = [
+            ("Invasion_Grunt", GRUNT),
+            ("Invasion_Sniper", SNIPER),
+            ("Invasion_Brute", BRUTE),
+            ("Invasion_Bomber", BOMBER),
+        ];
+        const GRUNT: &str = "1d607a8e69625e18a309ad9500e85138";
+        const SNIPER: &str = "936368471f2d589baf1fd1183bb716a9";
+        const BRUTE: &str = "865b3626b83c54c49a78767ddd7f94b7";
+        const BOMBER: &str = "5f24f91f8a5b5d1e84bde2f404d2bc33";
+        const STRUCTURE: u64 = 1 << 44;
+        const LANE_M: f32 = 130.0;
+        const RUN_MS: u64 = 120_000;
+        for (id, slice) in MOBS {
+            let mut mobs = retail_mobs(Vec::new(), &[(id, asset(slice))]);
+            let mob = mobs
+                .spawn_gm(
+                    spawn_at(SPAWN_X, id, TEST_LEVEL),
+                    Some(SpawnAi::default()),
+                    Some(asset(slice)),
+                )
+                .expect("a mob");
+            let (spawn, _) = mobs.places(mob).expect("its place");
+            let place = Position {
+                x: spawn.x + LANE_M,
+                ..spawn
+            };
+            mobs.tree_mut(mob)
+                .expect("a tree")
+                .set_attack_objective(Some((STRUCTURE, ObjectivePlace::at(place))));
+            let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+            for now in (0..RUN_MS).step_by(TICK_MS as usize) {
+                strikes.extend(mobs.tick(&[], now, &Flat, 1));
+                played(&mobs, mob, &mut serial, &mut fragments);
+            }
+            let first = strikes.first().unwrap_or_else(|| {
+                panic!("{id}: no strike at {:?}: {fragments:?}", mobs.places(mob))
+            });
+            assert_eq!(first.target, STRUCTURE, "{id}");
+        }
     }
 
     #[test]

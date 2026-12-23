@@ -32,6 +32,7 @@ pub mod extra_members;
 pub mod ftue_entities;
 pub mod install_build;
 pub mod interaction_animations;
+pub mod invasion_forts;
 pub mod item_icons;
 pub mod judge;
 pub mod leaderboards;

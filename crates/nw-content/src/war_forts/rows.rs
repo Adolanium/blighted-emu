@@ -65,6 +65,8 @@ pub struct StructureRow {
     pub levels: Vec<String>,
     #[serde(default)]
     pub condition: u32,
+    #[serde(default)]
+    pub lanes: u8,
 }
 
 /// [`super::StructureKind`], without its role and tier (its slice names them).

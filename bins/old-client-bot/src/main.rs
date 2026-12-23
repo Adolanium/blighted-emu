@@ -46,7 +46,7 @@ use nw_world::collision_index::CollisionIndex;
 use nw_world::door_frames::DoorFrames;
 use nw_world::quick_courses::QuickCoursePaths;
 use old_client_bot::activity::{
-    Activity, ActivityData, ActivityKind, CourseRoutes, INVASION_FIGHT_TERRITORY, mount_reward_box,
+    Activity, ActivityData, ActivityKind, CourseRoutes, mount_reward_box,
 };
 use old_client_bot::arena::{
     ArenaBoard, ArenaSeat, BotRun, DUELISTS, duel_mode, duel_steps, run_markdown,
@@ -1395,20 +1395,7 @@ async fn systems(
         .into());
     }
     let content = PlayContent::load(config)?;
-    let wave_vitals = InvasionForts::load(&content.layout)?
-        .fort(INVASION_FIGHT_TERRITORY)
-        .map(|fort| {
-            let mut vitals: Vec<u32> = fort
-                .waves
-                .iter()
-                .flat_map(|wave| &wave.spawns)
-                .map(|spawn| spawn.vitals)
-                .collect();
-            vitals.sort_unstable();
-            vitals.dedup();
-            vitals
-        })
-        .unwrap_or_default();
+    let wave_vitals = InvasionForts::load(&content.layout)?.mob_vitals();
     let activity = ActivityData {
         world: &content.world,
         tables: &content.tables,

@@ -224,7 +224,12 @@ pub struct FortStructure {
     pub major: Option<u32>,
     /// When it stands, and as which slice.
     pub rule: SpawnRule,
+    /// The invasion lanes it is an objective of (`Lanes` of its spawner), bit 0 for lane A.
+    pub lanes: u8,
 }
+
+/// The lanes of a structure that no invasion lane has.
+pub const NO_LANES: u8 = 0;
 
 /// When a structure of a fort stands and as which slice: its row in the fort's `m_fortSpawns`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -265,6 +270,45 @@ impl SpawnRule {
 }
 
 impl FortStructure {
+    /// The structure of `row` of the fort of `territory` (0 for a template).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WarFortsError`] when a hex field does not read.
+    pub fn of_row(territory: u16, row: StructureRow) -> Result<Self, WarFortsError> {
+        Ok(Self {
+            asset: id_of(territory, &row.asset)?,
+            gde_ref: gde_ref_of(territory, row.gde_ref.as_deref())?,
+            place: row.place,
+            yaw: row.yaw,
+            side: row.side.unwrap_or(SIDE_DEFENDER),
+            card_component: row.card_component,
+            turret_component: row.turret_component,
+            interact_component: row.interact_component,
+            spawner_component: row.spawner_component,
+            ownership_component: row.ownership_component,
+            generator_component: row.generator_component,
+            container_component: row.container_component,
+            members: row
+                .members
+                .iter()
+                .map(|member| bytes_of(territory, member))
+                .collect::<Result<Vec<_>, _>>()?,
+            major: row.major,
+            rule: SpawnRule {
+                upgrade: row.upgrade,
+                required_level: row.required_level,
+                levels: row
+                    .levels
+                    .iter()
+                    .map(|asset| id_of(territory, asset))
+                    .collect::<Result<Vec<_>, _>>()?,
+                condition: row.condition,
+            },
+            lanes: row.lanes,
+        })
+    }
+
     /// Its facet entity: the first eight bytes of its `GdeRef` read as a little-endian `u64`
     /// (Observed: the 2720 and 327 headers of the four turrets the captures used).
     pub fn facet_entity(&self) -> u64 {
@@ -1074,7 +1118,7 @@ impl WarForts {
             .level_droppers
             .into_iter()
             .filter_map(|row| {
-                let structure = match structure_of(NO_TERRITORY, row.structure) {
+                let structure = match FortStructure::of_row(NO_TERRITORY, row.structure) {
                     Ok(structure) => structure,
                     Err(error) => return Some(Err(error)),
                 };
@@ -1090,7 +1134,7 @@ impl WarForts {
         let encounter_turrets = file
             .encounter_turrets
             .into_iter()
-            .map(|row| structure_of(NO_TERRITORY, row))
+            .map(|row| FortStructure::of_row(NO_TERRITORY, row))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             forts,
@@ -1346,7 +1390,7 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
     let structures = row
         .structures
         .into_iter()
-        .map(|structure| structure_of(territory, structure))
+        .map(|structure| FortStructure::of_row(territory, structure))
         .collect::<Result<Vec<_>, WarFortsError>>()?;
     let mut points = row
         .points
@@ -1393,40 +1437,6 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
     })
 }
 
-/// The structure of `row` of the fort of `territory` ([`NO_TERRITORY`] for a template).
-fn structure_of(territory: u16, row: StructureRow) -> Result<FortStructure, WarFortsError> {
-    Ok(FortStructure {
-        asset: id_of(territory, &row.asset)?,
-        gde_ref: gde_ref_of(territory, row.gde_ref.as_deref())?,
-        place: row.place,
-        yaw: row.yaw,
-        side: row.side.unwrap_or(SIDE_DEFENDER),
-        card_component: row.card_component,
-        turret_component: row.turret_component,
-        interact_component: row.interact_component,
-        spawner_component: row.spawner_component,
-        ownership_component: row.ownership_component,
-        generator_component: row.generator_component,
-        container_component: row.container_component,
-        members: row
-            .members
-            .iter()
-            .map(|member| bytes_of(territory, member))
-            .collect::<Result<Vec<_>, _>>()?,
-        major: row.major,
-        rule: SpawnRule {
-            upgrade: row.upgrade,
-            required_level: row.required_level,
-            levels: row
-                .levels
-                .iter()
-                .map(|asset| id_of(territory, asset))
-                .collect::<Result<Vec<_>, _>>()?,
-            condition: row.condition,
-        },
-    })
-}
-
 fn structure_kind_of(row: StructureKindRow) -> Result<Option<StructureKind>, WarFortsError> {
     let Some((role, tier)) = StructureRole::of_slice(&row.slice) else {
         return Ok(None);
@@ -1438,7 +1448,7 @@ fn structure_kind_of(row: StructureKindRow) -> Result<Option<StructureKind>, War
         tier,
         template: row
             .template
-            .map(|template| structure_of(NO_TERRITORY, template))
+            .map(|template| FortStructure::of_row(NO_TERRITORY, template))
             .transpose()?,
         trigger: row.trigger.as_ref().map(rule_of).transpose()?,
         use_timers: row

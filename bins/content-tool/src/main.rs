@@ -43,6 +43,7 @@ use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
+use content_tool::invasion_forts::build_invasion_forts;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::judge::judge;
 use content_tool::leaderboards::write_leaderboard_table;
@@ -94,13 +95,13 @@ use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
-    INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT,
-    MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS,
-    PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
-    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
-    SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES,
-    Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS,
-    WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
+    INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
+    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
+    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
+    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS,
+    STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES,
+    TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -406,6 +407,9 @@ enum Command {
     /// and arrivals, and what each siege slice does, from the game paks and the merged content
     /// bundle.
     WarForts,
+    /// Makes the invasion fort table: the encounter, the waves, the claim and the objectives of
+    /// each fort, from the game paks and the content bundle.
+    InvasionForts,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -1002,6 +1006,19 @@ fn run_step(
             );
             vec![FileRef::build(WAR_FORTS)]
         }
+        Step::InvasionForts => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_invasion_forts(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} forts, {} spawns, {} wave groups, {} objective slices",
+                report.path.display(),
+                report.territories.len(),
+                report.spawns,
+                report.groups,
+                report.objectives
+            );
+            vec![FileRef::build(INVASION_FORTS)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -1235,6 +1252,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
         Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
         Command::WarForts => with_build_levels(Step::WarForts)?,
+        Command::InvasionForts => with_build_levels(Step::InvasionForts)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,

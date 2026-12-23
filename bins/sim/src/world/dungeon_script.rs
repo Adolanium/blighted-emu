@@ -106,7 +106,7 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
-use crate::mob_ai::script_mob_ai;
+use crate::mob_ai::{ObjectivePlace, script_mob_ai};
 use crate::objectives::Event;
 
 /// What the name of an encounter's intro stage holds, in lower case (`Intro 1 - Play`,
@@ -3803,7 +3803,7 @@ impl ScriptHost for SimHost<'_> {
         let nearest = objectives
             .iter()
             .min_by(|(_, a), (_, b)| a.distance(at).total_cmp(&b.distance(at)))
-            .copied();
+            .map(|(entity, place)| (*entity, ObjectivePlace::at(*place)));
         if let Some(mind) = self.world.mobs.tree_mut(mob) {
             mind.set_attack_objective(nearest);
         }

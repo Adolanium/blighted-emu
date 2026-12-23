@@ -197,7 +197,8 @@ impl SimWorld {
     /// ([`SimWorld::expedition_mob_killed`]), each credited player of this sim gains the kill's
     /// character and weapon mastery experience and its game event, the sim of each credited
     /// player of another sim gets a [`KillCredit`] (module text), and the killer's meta
-    /// achievements count the kill.
+    /// achievements count the kill. A wave mob of an invasion gives its points
+    /// ([`super::invasions`]).
     pub(super) fn reward_kill(&mut self, mob: u64, killer: u64) {
         self.outpost_rush_mob_killed(mob, killer);
         self.expedition_mob_killed(mob);
@@ -241,6 +242,8 @@ impl SimWorld {
                 )),
             }
         }
+        let takers: Vec<Entity> = here.iter().map(|(taker, _)| *taker).collect();
+        self.invasion_mob_killed(mob, &takers);
         for (taker, _) in &here {
             self.give_kill_experience(*taker, vitals, mob_level, tutorial_mob, credit);
             self.run_own_passives(

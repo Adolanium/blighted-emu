@@ -46,7 +46,7 @@ use nw_messages::{
 };
 use nw_world::camps::{POSITION, VITALS};
 use nw_world::capitals::{capital_asset, capital_id};
-use nw_world::level_script::{SliceScript, Transform, asset, slice_script};
+use nw_world::level_script::{AssetRef, SliceScript, Transform, asset, slice_script};
 use nw_world::prefab_slices::{DELAYED_EVENT, PROJECTILE_SPAWNER};
 use nw_world::records::WorldFile;
 use nw_world::slice_components::{
@@ -85,7 +85,7 @@ const ENCOUNTER_TURRETS: [(&str, &str); 1] = [(
 )];
 /// What the file names of the capitals start with: a fort, a war camp, and a fire dropper that
 /// stands in the level.
-const FORT_PREFIX: &str = "siege_fort_";
+pub(crate) const FORT_PREFIX: &str = "siege_fort_";
 const WAR_CAMP_PREFIX: &str = "siege_warcamp_";
 const LEVEL_DROPPER_PREFIX: &str = "dropper_fire_poi_";
 /// The names of the capture point slices.
@@ -238,7 +238,7 @@ pub fn build_war_forts(
 }
 
 /// The name of the slice at `path`: its file name with no extension.
-fn file_of(path: &str) -> &str {
+pub(crate) fn file_of(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.strip_suffix(DYNAMIC_SLICE).unwrap_or(file)
 }
@@ -257,10 +257,10 @@ fn frame_of(x: f32, y: f32) -> [f32; 4] {
 }
 
 /// A slice's root with what the maker looks up in it.
-struct Slice {
-    path: String,
-    root: Element,
-    script: SliceScript,
+pub(crate) struct Slice {
+    pub(crate) path: String,
+    pub(crate) root: Element,
+    pub(crate) script: SliceScript,
 }
 
 impl Slice {
@@ -277,7 +277,7 @@ impl Slice {
         })
     }
 
-    fn entry(index: &PakIndex, path: &str) -> Result<Self, ToolError> {
+    pub(crate) fn entry(index: &PakIndex, path: &str) -> Result<Self, ToolError> {
         index
             .read_each(&[path.to_owned()], Self::read)
             .pop()
@@ -286,16 +286,20 @@ impl Slice {
             .map_err(ToolError::from)
     }
 
-    fn lacks(&self, part: &'static str) -> ToolError {
+    pub(crate) fn lacks(&self, part: &'static str) -> ToolError {
         lacks(&self.path, part)
     }
 
-    fn parts(&self) -> Vec<SlicePart<'_>> {
+    pub(crate) fn parts(&self) -> Vec<SlicePart<'_>> {
         slice_parts(&self.root)
     }
 
     /// The component that has the field `field`, which `part` names in an error.
-    fn part_with(&self, field: &str, part: &'static str) -> Result<SlicePart<'_>, ToolError> {
+    pub(crate) fn part_with(
+        &self,
+        field: &str,
+        part: &'static str,
+    ) -> Result<SlicePart<'_>, ToolError> {
         self.parts()
             .into_iter()
             .find(|component| component.field(field).is_some())
@@ -351,8 +355,21 @@ impl Slice {
         }))
     }
 
+    /// The invasion lanes of entity `id`, bit 0 for lane A; none without a lane component.
+    pub(crate) fn lanes(&self, id: u64) -> u8 {
+        self.parts()
+            .iter()
+            .filter(|part| part.entity_id == id)
+            .find_map(|part| part.field("Lanes"))
+            .into_iter()
+            .flat_map(|lanes| &lanes.children)
+            .enumerate()
+            .filter(|(_, lane)| lane.as_bool() == Ok(true))
+            .fold(0, |mask, (lane, _)| mask | 1 << lane)
+    }
+
     /// Whether entity `id` or one it hangs on is in `entities`.
-    fn hangs_on(&self, id: u64, entities: &HashSet<u64>) -> bool {
+    pub(crate) fn hangs_on(&self, id: u64, entities: &HashSet<u64>) -> bool {
         let mut next = Some(id);
         for _ in 0..=self.script.entities.len() {
             let Some(entity) = next else {
@@ -418,9 +435,9 @@ struct Blueprint {
 }
 
 /// Every siege slice, and what their rows name in the tables.
-struct SiegeSlices {
+pub(crate) struct SiegeSlices {
     /// By pak path.
-    slices: BTreeMap<String, Slice>,
+    pub(crate) slices: BTreeMap<String, Slice>,
     /// The asset of each slice of the catalog, by pak path.
     assets: HashMap<String, String>,
     /// The pak path of each asset.
@@ -434,7 +451,7 @@ struct SiegeSlices {
 }
 
 impl SiegeSlices {
-    fn read(index: &PakIndex, tables: &Tables) -> Result<Self, ToolError> {
+    pub(crate) fn read(index: &PakIndex, tables: &Tables) -> Result<Self, ToolError> {
         let assets: HashMap<String, String> = index
             .slice_assets(nw_formats::asset_catalog::SLICES_FOLDER)?
             .into_iter()
@@ -501,17 +518,25 @@ impl SiegeSlices {
         })
     }
 
-    fn slice(&self, path: &str) -> Result<&Slice, ToolError> {
+    pub(crate) fn slice(&self, path: &str) -> Result<&Slice, ToolError> {
         self.slices
             .get(path)
             .ok_or_else(|| ToolError::MissingEntry(path.to_owned()))
     }
 
-    fn asset(&self, path: &str) -> Result<String, ToolError> {
+    pub(crate) fn asset(&self, path: &str) -> Result<String, ToolError> {
         self.assets
             .get(path)
             .cloned()
             .ok_or_else(|| ToolError::MissingEntry(path.to_owned()))
+    }
+
+    /// The pak path of the slice `named`: the catalog's path of its id, else the one it names.
+    pub(crate) fn path_of(&self, named: &AssetRef) -> String {
+        self.paths
+            .get(&hex::encode(named.guid))
+            .unwrap_or(&named.path)
+            .clone()
     }
 
     /// The slice that the spawner entity `entity` of `holder` spawns, and its place in the level
@@ -527,12 +552,10 @@ impl SiegeSlices {
             .entity(entity)
             .and_then(|entity| entity.spawner.as_ref()?.slice.as_ref())
             .ok_or_else(|| holder.lacks("spawner of a spawn"))?;
-        let path = self
-            .paths
-            .get(&hex::encode(named.guid))
-            .cloned()
-            .unwrap_or_else(|| named.path.clone());
-        Ok((path, place.then(&holder.script.placement_of(entity))))
+        Ok((
+            self.path_of(named),
+            place.then(&holder.script.placement_of(entity)),
+        ))
     }
 
     /// The spawns that the list `list` of `holder`, at `place`, names: each row with its spawner's
@@ -565,6 +588,7 @@ impl SiegeSlices {
                     path,
                     at,
                     number: numbers.get(&entity).copied().unwrap_or(NO_SPAWN_NUMBER),
+                    lanes: holder.lanes(entity),
                 })
             })
             .collect()
@@ -721,12 +745,13 @@ impl SiegeSlices {
             )?,
             levels: spawn.levels(holder, "m_settlementProgressionLevelSliceOverrides")?,
             condition: number("m_activeCondition").ok_or_else(|| holder.lacks("condition"))?,
+            lanes: spawn.lanes,
             ..self.structure(&spawn.path, &spawn.at)?
         })
     }
 
     /// The structure that the slice at `path` makes at `at`: whole, at rest.
-    fn structure(&self, path: &str, at: &Transform) -> Result<StructureRow, ToolError> {
+    pub(crate) fn structure(&self, path: &str, at: &Transform) -> Result<StructureRow, ToolError> {
         self.structure_of(self.slice(path)?, &self.asset(path)?, at)
     }
 
@@ -1052,6 +1077,8 @@ struct Spawn<'a> {
     at: Transform,
     /// Its `m_fortSpawnId`.
     number: u32,
+    /// The lanes of its spawner.
+    lanes: u8,
 }
 
 impl Spawn<'_> {
@@ -1081,7 +1108,7 @@ fn level_ref(id: u64) -> [u8; 16] {
 
 /// The facing of `at`, radians.
 #[allow(clippy::cast_possible_truncation, reason = "an angle")]
-fn yaw_of(at: &Transform) -> f32 {
+pub(crate) fn yaw_of(at: &Transform) -> f32 {
     at.yaw_degrees().to_radians() as f32
 }
 

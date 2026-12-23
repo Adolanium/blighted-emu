@@ -74,7 +74,7 @@ use bevy_ecs::entity::Entity;
 use nw_content::outpost_structures::{
     OUTPOSTS, StructureRole, StructureSlice, StructureSpawner, Template,
 };
-use nw_content::war_forts::{FortStructure, SpawnRule};
+use nw_content::war_forts::{FortStructure, NO_LANES, SpawnRule};
 use nw_messages::buildables::GUILD_ID_LEN;
 use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::entity_ids::facet_of_raw_id;
@@ -525,6 +525,7 @@ impl OutpostStructure {
             members,
             major: None,
             rule: SpawnRule::default(),
+            lanes: NO_LANES,
         })
     }
 

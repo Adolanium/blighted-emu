@@ -97,8 +97,8 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, WarInstance};
 use nw_content::war_forts::{
-    FortStructure, SIDE_ATTACKER, SIDE_DEFENDER, SIEGE_SUPPLY, SiegeTimer, SiegeWeaponRule,
-    StructureKind, StructureRole, UNNAMED, WarFort,
+    FortStructure, NO_LANES, SIDE_ATTACKER, SIDE_DEFENDER, SIEGE_SUPPLY, SiegeTimer,
+    SiegeWeaponRule, StructureKind, StructureRole, UNNAMED, WarFort,
 };
 use nw_db::TerritoryWar;
 use nw_messages::buildables::{CommittedResources, GUILD_ID_LEN, GuildCrest, ResourceItem};
@@ -829,6 +829,8 @@ pub(super) struct Spot {
     place: [f32; 3],
     yaw: f32,
     side: u8,
+    /// The invasion lanes it is an objective of.
+    lanes: u8,
     /// Its place state.
     state: PositionInTheWorldReplicatedState,
 }
@@ -840,6 +842,7 @@ impl Spot {
             place: old.place,
             yaw: old.yaw,
             side: old.side,
+            lanes: old.lanes,
             state: first_members(old)
                 .find_map(|member| match member.state {
                     MemberState::Position(state) => Some(state),
@@ -857,6 +860,7 @@ impl Spot {
             place,
             yaw: 2.0 * turn_z.atan2(turn_w),
             side,
+            lanes: NO_LANES,
             state: PositionInTheWorldReplicatedState {
                 position: WorldPosition::from_metres(x, y, z),
                 rotation: Some(Rotation::of_quaternion(rotation)),
@@ -914,6 +918,7 @@ pub(super) fn built_structure(
         place: spot.place,
         yaw: spot.yaw,
         side: spot.side,
+        lanes: spot.lanes,
         members,
         ..template.clone()
     }
@@ -1423,8 +1428,8 @@ impl SimWorld {
 
     /// `fort` as `war` opens it (its instance's fort): every entity the table leaves
     /// [`UNNAMED`] with a `GdeRef` this server makes, each structure as the slice of its territory upgrade's tier
-    /// ([`nw_content::war_forts::SpawnRule`]), and the capture points in a war alone (an
-    /// invasion takes none).
+    /// ([`nw_content::war_forts::SpawnRule`]), and the capture points in a war alone; an
+    /// invasion has its claim structure in their place ([`super::invasions`]).
     pub(super) fn opened_fort(&self, fort: &WarFort, war: WarInstance) -> WarFort {
         let (war_high, _) = war.war.as_u64_pair();
         let namespace = FORT_NAMESPACE ^ self.me.generation ^ war_high;
@@ -1437,11 +1442,15 @@ impl SimWorld {
             }
         };
         let mut opened = fort.clone();
-        if self
+        let invasion = self
             .wars
             .war(war.war)
-            .is_some_and(TerritoryWar::is_invasion)
-        {
+            .is_some_and(TerritoryWar::is_invasion);
+        let claim = invasion
+            .then(|| self.content.invasion_forts.fort(fort.territory))
+            .flatten()
+            .and_then(|fort| fort.claim_structure().ok());
+        if invasion {
             opened.points.clear();
         }
         name(&mut opened.siege.gde_ref);
@@ -1452,6 +1461,7 @@ impl SimWorld {
         opened.structures = fort
             .structures
             .iter()
+            .chain(&claim)
             .filter_map(|structure| {
                 let mut standing = self.structure_at_tier(structure, |upgrade| {
                     dominion.tier(fort.territory, upgrade)
@@ -2224,7 +2234,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn start_war(world: &mut SimWorld) -> nw_db::TerritoryWar {
+    pub(crate) fn start_war(world: &mut SimWorld) -> nw_db::TerritoryWar {
         let mut war = world
             .wars
             .war(Uuid::from_u128(0x77))

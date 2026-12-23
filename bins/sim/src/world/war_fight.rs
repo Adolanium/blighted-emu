@@ -215,6 +215,7 @@ impl WarFight {
     }
 
     /// The slot key of its siege data entity, once it spawned.
+    #[cfg(test)]
     pub(super) const fn siege_entity(&self) -> Option<u64> {
         self.siege
     }
