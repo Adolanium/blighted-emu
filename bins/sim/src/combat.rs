@@ -227,19 +227,10 @@ pub mod test_support {
     /// 25810808).
     pub const TEST_PLAYER_ATTACKS: &str =
         include_str!("world/testdata/player-attacks-25810808.json");
-    /// The slayer sequence table mined from the same build's ledgers.
-    pub const TEST_PLAYER_SEQUENCES: &str =
-        include_str!("world/testdata/player-sequences-25810808.json");
 
     /// The retail player attack table.
     pub fn test_player_attacks() -> PlayerAttacks {
         PlayerAttacks::parse(TEST_PLAYER_ATTACKS).expect("player attack table")
-    }
-
-    /// The retail slayer sequence table.
-    pub fn test_player_sequences() -> nw_content::player_sequences::PlayerSequences {
-        nw_content::player_sequences::PlayerSequences::parse(TEST_PLAYER_SEQUENCES)
-            .expect("player sequence table")
     }
 
     /// The installed tables of the player's script, read once for all tests.
@@ -285,15 +276,11 @@ pub mod test_support {
     }
 
     /// `data` with the installed runner tables ([`runner_tables`]): its players play the game's
-    /// script, as in the sim. Its sequence table keeps its rows.
+    /// script, as in the sim.
     pub fn with_runner_tables(data: CombatData) -> CombatData {
         let tables = runner_tables();
-        let sequences = data
-            .player_sequences()
-            .clone()
-            .with_slayer(Arc::clone(&tables.slayer));
         data.with_player_abilities(tables.abilities.clone())
-            .with_player_sequences(sequences)
+            .with_player_slayer(Arc::clone(&tables.slayer))
     }
 
     /// Rows with the default config ids: one plain mob type, one level, the sword, the player,
@@ -673,16 +660,18 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{tags} {kind:?}"))
     }
 
-    fn window(tags: &str, kind: AttackKind) -> [u64; 2] {
-        match attack(tags, kind).hit {
-            AttackHit::Melee { window_ms, .. } => window_ms,
-            hit => panic!("{tags} {kind:?}: {hit:?}"),
-        }
-    }
-
     #[test]
     fn the_retail_table_has_the_damage_windows_of_the_attach_databases() {
         // `playermaleanims_{1h,2h}_meleeattach.adb`, `CAGE-Damage` clips (combat audit).
+        let window = |tags: &str, kind| match attack(tags, kind).hit {
+            AttackHit::Melee { shapes } => {
+                let windows = || shapes.iter().map(|shape| shape.window_ms);
+                let opens = windows().map(|[opens, _]| opens).min();
+                let closes = windows().map(|[_, closes]| closes).max();
+                [opens, closes].map(|at| at.expect("a shape"))
+            }
+            hit => panic!("{tags} {kind:?}: {hit:?}"),
+        };
         assert_eq!(window("1H_Melee,Sword", AttackKind::Light), [333, 433]);
         assert_eq!(window("1H_Melee,Flail", AttackKind::Light), [167, 233]);
         assert_eq!(window("2H_Melee,GreatAxe", AttackKind::Heavy), [433, 567]);
@@ -697,35 +686,6 @@ pub(crate) mod tests {
             attack("1H_Melee,Sword", AttackKind::Charged).damage_row,
             "1H_Sword_Attack2_Charged"
         );
-        // The homing of the greatsword's light attack (`player_greatsword.adb`).
-        let AttackHit::Melee {
-            homing: Some(homing),
-            ..
-        } = attack("2H_Melee,GreatSword", AttackKind::Light).hit
-        else {
-            panic!("a homing melee attack");
-        };
-        assert_eq!(
-            (homing.radius_m, homing.max_angle_deg, homing.height_m),
-            (4.5, 60.0, 5.0)
-        );
-    }
-
-    #[test]
-    fn the_retail_table_has_the_holds_dodges_and_uses_of_the_player_databases() {
-        // `Attack_Start_Charge` of `player_<weapon>.adb`: heavy from 333 ms, charged at 667 ms;
-        // the flail charges at 500 ms.
-        let sword = stance("1H_Melee,Sword");
-        assert_eq!(
-            (sword.heavy_from_ms, sword.charged_at_ms),
-            (Some(333), Some(667))
-        );
-        assert_eq!(stance("1H_Melee,Flail").charged_at_ms, Some(500));
-        // `Use` `UsePaperdollItem`: a potion at 333 ms, a drink, food and a bandage at 1000 ms.
-        assert_eq!(sword.use_effect_ms("Potion"), Some(333));
-        for tag in ["Drink", "Eat", "Bandage"] {
-            assert_eq!(sword.use_effect_ms(tag), Some(1_000), "{tag}");
-        }
     }
 
     #[test]

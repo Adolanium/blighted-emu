@@ -14,7 +14,6 @@ use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
-use nw_sim_core::Posture;
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::character::{ScriptedStep, yaw_axes};
 use nw_sim_core::movement::{Ground, Position};
@@ -29,8 +28,9 @@ use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
 use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
 use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps, HeldStatusEffect};
-use nw_sim_core::tracking::{TrackInput, Tracked};
+use nw_sim_core::tracking::Tracked;
 use nw_sim_core::traversal::TraversalFacts;
+use nw_sim_core::{CharacterInput, Posture};
 
 use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
@@ -962,9 +962,9 @@ pub(super) struct BodyRun {
 }
 
 /// The way the keys or the stick of `input` ask for, rad; `None` with none.
-fn input_way(input: TrackInput) -> Option<f32> {
-    let intent = input.character.intent;
-    let (forward, right) = yaw_axes(input.character.yaw);
+fn input_way(input: CharacterInput) -> Option<f32> {
+    let intent = input.intent;
+    let (forward, right) = yaw_axes(input.yaw);
     let (ahead, aside) = (f32::from(intent.forward), f32::from(intent.right));
     let along = [0, 1].map(|axis| forward[axis] * ahead + right[axis] * aside);
     (along != [0.0; 2]).then(|| (-along[0]).atan2(along[1]))
@@ -1008,9 +1008,7 @@ fn kneels_for_travel(player: &Player) -> bool {
 /// Picks the weapon accuracy of `player` by the layers its script played in the record of
 /// `now_ms`, with the cooldowns `cooldowns` that ran as the record started.
 fn note_accuracy(data: &CombatData, player: &mut Player, cooldowns: &[(u32, u64)], now_ms: u64) {
-    let Some(names) = data.player_sequences().slayer_shared() else {
-        return;
-    };
+    let names = data.player_slayer();
     let name = |layer: &Layer| names.fragment_name(layer.sequence?);
     let layers = player.slayer.newest_first();
     let body = layers.iter().find(|(layer, _)| layer.layer == 0);
@@ -1049,7 +1047,7 @@ pub(super) fn run_body(
     (entity, player): (Entity, &mut Player),
     ground: &AmongCharacters<'_, dyn Ground + '_>,
     facts: RecordFacts<'_>,
-    (mut input, targets): (TrackInput, &[Target]),
+    (mut input, targets): (CharacterInput, &[Target]),
 ) -> BodyRun {
     let cooldowns = player.abilities.running_cooldowns();
     let ran = if player.script.may_run(facts.at_ms.0) {
@@ -1076,10 +1074,10 @@ pub(super) fn run_body(
     let run = match ran {
         Some(run) => run,
         None => {
-            input.character.intent = input.character.intent.without_moves();
+            input.intent = input.intent.without_moves();
             let still = ScriptedStep {
                 move_m: [0.0; 2],
-                yaw: player.tracked.body_yaw().unwrap_or(input.character.yaw),
+                yaw: player.tracked.body_yaw().unwrap_or(input.yaw),
                 lift_m: 0.0,
                 gravity: 1.0,
             };
@@ -1103,15 +1101,15 @@ pub(super) fn run_body(
         .slayer
         .took(&run.layers, run.tags, (facts.counter, frame_s));
     note_accuracy(data, player, &cooldowns, facts.at_ms.0);
-    let slayer = data.player_sequences().slayer_shared();
+    let slayer = data.player_slayer();
     let fragment = body
-        .and_then(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .and_then(|layer| slayer.fragment_name(layer.sequence?))
         .unwrap_or_default();
     let dodged = started
         && DODGE_FRAGMENTS
             .iter()
             .any(|dodge| fragment.eq_ignore_ascii_case(dodge));
-    let intent = &mut input.character.intent;
+    let intent = &mut input.intent;
     *intent = intent.toward_posture(player.tracked.posture(), run.tags.desired_posture());
     intent.jump = JUMP_FRAGMENTS
         .iter()
@@ -1185,7 +1183,7 @@ pub(super) fn run_body(
     let playing = run
         .layers
         .iter()
-        .filter_map(|layer| slayer.as_ref()?.fragment_name(layer.sequence?))
+        .filter_map(|layer| slayer.fragment_name(layer.sequence?))
         .map(lowercase_crc32)
         .collect();
     let batch = (!events.is_empty()).then_some(ScriptBatch {

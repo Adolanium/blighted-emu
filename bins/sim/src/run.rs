@@ -23,7 +23,6 @@ use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
-use nw_content::player_sequences::PlayerSequences;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
@@ -291,23 +290,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         spells = player_abilities.spells.len(),
         "player ability table"
     );
-    let player_sequences = match PlayerSequences::load(&layout) {
-        Ok(table) => {
-            tracing::info!(stances = table.len(), "player sequence table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no player sequence table: a bow or gun key starts attacks, not the shots of its \
-                 script, and no retail follow-up names a chained charge"
-            );
-            PlayerSequences::default()
-        }
-    };
-    let player_sequences = player_sequences.with_slayer(Arc::new(
-        PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?,
-    ));
+    let player_slayer =
+        Arc::new(PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?);
     let scripts = Arc::new(PlayerScripts::new(ScriptSource {
         layout: layout.clone(),
         inputs: player_abilities.inputs.clone(),
@@ -322,7 +306,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         CombatData::from_tables(&bundle.tables, &config.combat.rows())?
             .with_player_attacks(player_attacks)
             .with_player_abilities(player_abilities)
-            .with_player_sequences(player_sequences),
+            .with_player_slayer(player_slayer),
     );
     let creature_animations = match CreatureAnimations::load(&layout) {
         Ok(table) => {

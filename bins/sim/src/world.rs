@@ -266,7 +266,6 @@ use statics::{
 pub use attack::{Blow, INPUT_RECORD_MS};
 pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{GmChat, answer_lines};
-pub use mount::MountDash;
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
 use attack::{PendingMobSwing, Vitals};
@@ -2977,26 +2976,23 @@ impl SimWorld {
             // frame of the input, and a record whose frame is past the server time that passed
             // is written down. The record still moves the body: the movement comes first, and
             // the checks that act on this line follow it (the project owner's order).
-            input.character.dt_s = input.character.dt_s.clamp(0.0, MAX_INPUT_FRAME_S);
+            input.dt_s = input.dt_s.clamp(0.0, MAX_INPUT_FRAME_S);
             if !player
                 .input_time
-                .spend(input.character.dt_s, now_ms, INPUT_TIME_KEPT_S)
+                .spend(input.dt_s, now_ms, INPUT_TIME_KEPT_S)
             {
                 tracing::info!(
                     player = player.number,
                     counter,
-                    frame_s = input.character.dt_s,
+                    frame_s = input.dt_s,
                     "input record past the server's time"
                 );
                 if !first_input {
-                    clock_ahead = Some((counter, input.character.dt_s));
+                    clock_ahead = Some((counter, input.dt_s));
                 }
             }
-            player.input_clock_ms = Some(input_clock_after(
-                player.input_clock_ms,
-                input.character.dt_s,
-                now_ms,
-            ));
+            player.input_clock_ms =
+                Some(input_clock_after(player.input_clock_ms, input.dt_s, now_ms));
             read_any = true;
             // The player's script reads the record and moves the body, the inventory open or not.
             // Observed (local live 2026-12-10 15:26:29.159 to 15:26:31.199 UTC, client trace
@@ -3019,7 +3015,7 @@ impl SimWorld {
                 RecordFacts {
                     record,
                     counter: own_state_counter(self.settings.own_state_lead, counter),
-                    frame_s: input.character.dt_s,
+                    frame_s: input.dt_s,
                     clock_ms: (clock_ms, record_server_ms),
                     at_ms: (now_ms, self.server_ms),
                     vitals: &vitals,
@@ -3078,7 +3074,7 @@ impl SimWorld {
                 };
                 player.aim = Some((at, now_ms));
             }
-            let intent = input.character.intent;
+            let intent = input.intent;
             // One line per record: the client's keys and actions against the server's body
             // (live 2026-11-17: other players saw each other at the wrong place and with the
             // wrong animations), the record's camera and view (the aim's ray), and the
@@ -3099,7 +3095,7 @@ impl SimWorld {
             tracing::debug!(
                 player = player.number,
                 counter,
-                frame_s = input.character.dt_s,
+                frame_s = input.dt_s,
                 weapon_item = player
                     .gear
                     .as_ref()
@@ -3111,7 +3107,7 @@ impl SimWorld {
                 right = intent.right,
                 stick = ?intent.stick,
                 jump = intent.jump,
-                dodge = intent.dodge,
+                dodge = record.dodging(),
                 block = intent.block,
                 attack = ?record.attack_key(),
                 action = ?record.slayer_input(),
@@ -7007,7 +7003,7 @@ fn facet_number(target: &[u8; nw_messages::wire::RAW_ID_LEN]) -> u64 {
 /// (sequence 3832; Observed: live 2026-12-19 04:02:37.770 UTC, the `LootLargeT1` gather of
 /// a large chest started 3832 and its `Handcrafting` entry 3810 only 19 records later; a tree
 /// chop played the crouch before the chop). Retail plays the gatherable's own entry from the
-/// start (`player-sequences.json` `gathers`: `LootContainer` 3810, `Chopping` 3825, `Mining`
+/// start (mined from the captures: `LootContainer` 3810, `Chopping` 3825, `Mining`
 /// 2161; only a gather of action `None`, `Cutting` or `Dressing` crouches).
 const fn opens_before_its_records(kind: u8) -> bool {
     matches!(kind, GATHER_KIND | WATER_GATHER_KIND)
@@ -13387,7 +13383,8 @@ mod tests {
             for counter in 1..=LAST_RECORD {
                 let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
                 let jumps = counter == JUMP_RECORD;
-                client.step(
+                nw_sim_core::test_support::sprint(
+                    &mut client,
                     CharacterInput {
                         intent: Intent {
                             jump: jumps,
@@ -13512,7 +13509,8 @@ mod tests {
                 let input_at =
                     card_ms + u64::from(counter + 1) * u64::from(attack::INPUT_RECORD_MS);
                 let jumps = counter == JUMP_RECORD;
-                client.step(
+                nw_sim_core::test_support::sprint(
+                    &mut client,
                     CharacterInput {
                         intent: Intent {
                             jump: jumps,
@@ -13766,7 +13764,8 @@ mod tests {
             let mut before = ClientControls::new(moving.device);
             for counter in 1..=LAST_RECORD {
                 let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
-                client.step(
+                nw_sim_core::test_support::sprint(
+                    &mut client,
                     CharacterInput {
                         intent,
                         yaw: VIEW.yaw,
@@ -14038,7 +14037,8 @@ mod tests {
             let mut client = nw_sim_core::Character::new(start);
             let mut before = ClientControls::new(moving.device);
             let mut send = |world: &mut SimWorld, counter: u16, input_at: u64| {
-                client.step(
+                nw_sim_core::test_support::sprint(
+                    &mut client,
                     CharacterInput {
                         intent,
                         yaw: VIEW.yaw,
@@ -14979,8 +14979,7 @@ mod tests {
     }
 
     /// The gather and crafting station sequences the runner plays from the game data, against
-    /// the retail sequences mined from the captures (`player-sequences.json` `gathers` and
-    /// `stations`, wire numbers): a tool gather of a `Mining` vein with the pick in the gather
+    /// the retail sequences mined from the captures (wire numbers): a tool gather of a `Mining` vein with the pick in the gather
     /// hand plays `2161` (`Gather` entry `2H_Melee,Pick,Mining`), a gather by hand of a
     /// `Handcrafting` gatherable or of a chest or crate (`LootContainer`) `3810`, one of gathering action `None` (tag `Handpicking`)
     /// `3832`, one whose gatherable names the fragment `Emote_Pondering` `2739`, and a smelter
@@ -15002,7 +15001,7 @@ mod tests {
     fn the_runner_plays_the_retail_gather_and_station_sequences_from_the_game_data() {
         use nw_messages::ClientActivity;
         use nw_messages::client_input::{CRAFTING_STATION_KIND, GATHER_KIND};
-        /// The retail sequences (`player-sequences.json`).
+        /// The retail sequences.
         const MINING_SEQUENCE: u64 = 2161;
         const HANDCRAFTING_SEQUENCE: u64 = 3810;
         const HANDPICKING_SEQUENCE: u64 = 3832;
@@ -18584,7 +18583,8 @@ mod tests {
         let mut camera_north_m = 0.0;
         let mut last = start;
         for counter in 1..=RECORDS {
-            client.step(
+            nw_sim_core::test_support::sprint(
+                &mut client,
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(true, false, false, false),
                     yaw: EAST.yaw,
@@ -18713,7 +18713,8 @@ mod tests {
             (standing(), running())
         };
         for counter in 1..=records {
-            client.step(
+            nw_sim_core::test_support::sprint(
+                &mut client,
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(true, false, false, false),
                     yaw: WEST.yaw,
@@ -18878,7 +18879,8 @@ mod tests {
         let mut before = standing();
         for counter in 1..=RUN_STATES + STILL_STATES {
             let run = counter <= RUN_STATES;
-            client.step(
+            nw_sim_core::test_support::sprint(
+                &mut client,
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(run, false, false, false),
                     yaw: NORTH.yaw,
@@ -18902,8 +18904,8 @@ mod tests {
             let outgoing = tick(&mut world, now);
             placed.push(has_place(&states_of(&world, &outgoing.messages, &a, 1)));
         }
-        // The body stands still in the record of the press (the start lag of
-        // `nw_sim_core::Character`, retail 0.02 m): its run's places start one state later.
+        // The body stands still in the record of the press (retail 0.02 m): its run's places start
+        // one state later.
         const FIRST_MOVED_STATE: usize = 1;
         assert!(
             placed[FIRST_MOVED_STATE..usize::from(RUN_STATES)]
@@ -19043,7 +19045,8 @@ mod tests {
         let ground = ship_ground();
         let mut client = nw_sim_core::Character::new(body);
         for counter in VIDEO_RECORDS + 1..=VIDEO_RECORDS + RUN_RECORDS {
-            client.step(
+            nw_sim_core::test_support::sprint(
+                &mut client,
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(true, false, false, false),
                     yaw: TUTORIAL_VIEW.yaw,
@@ -19391,7 +19394,8 @@ mod tests {
         let mut client = nw_sim_core::Character::new(start);
         let mut last = start;
         for counter in 1..=RECORDS {
-            client.step(
+            nw_sim_core::test_support::sprint(
+                &mut client,
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(true, false, false, false),
                     yaw: EAST.yaw,

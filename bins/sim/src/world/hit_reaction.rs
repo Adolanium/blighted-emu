@@ -593,8 +593,7 @@ pub(super) mod test_support {
             .expect("the great sword stance")
     }
 
-    /// `data` with the great sword's reaction rows in every stance of the retail attack table,
-    /// and the test sequence table.
+    /// `data` with the great sword's reaction rows in every stance of the retail attack table.
     pub(crate) fn with_reactions(data: CombatData) -> CombatData {
         let rows = greatsword().reactions;
         let stances = retail_stances()
@@ -605,8 +604,7 @@ pub(super) mod test_support {
             })
             .collect();
         crate::combat::test_support::with_runner_tables(
-            data.with_player_attacks(PlayerAttacks::of_stances(stances))
-                .with_player_sequences(crate::combat::test_support::test_player_sequences()),
+            data.with_player_attacks(PlayerAttacks::of_stances(stances)),
         )
     }
 }

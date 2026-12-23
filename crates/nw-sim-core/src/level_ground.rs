@@ -622,6 +622,7 @@ mod tests {
     #[test]
     fn a_strafe_at_a_table_edge_stops_with_the_client_and_keeps_the_standing_fit() {
         use crate::character::{CapsuleShape, Intent, capsule_fits};
+        use crate::test_support::sprint;
         use crate::{Character, CharacterInput};
         /// The records' frame, s.
         const FRAME_S: f32 = 1.0 / 30.0;
@@ -666,7 +667,8 @@ mod tests {
             crate::test_support::installed_player_ground(nw_content::layout::OPEN_WORLD_LEVEL);
         let mut character = Character::new(START);
         for (record, (right, yaw)) in RECORDS.into_iter().enumerate() {
-            character.step(
+            sprint(
+                &mut character,
                 CharacterInput {
                     intent: Intent {
                         right,

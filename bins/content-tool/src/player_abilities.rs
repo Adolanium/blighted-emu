@@ -873,8 +873,6 @@ mod tests {
             action_paths: Vec::new(),
             grid: Vec::new(),
             controller: nw_formats::mannequin::ControllerDef::default(),
-            tags: nw_formats::mannequin::TagDefinition::default(),
-            sheathe: None,
             reactions: Vec::new(),
             ranged: HashMap::from([
                 (

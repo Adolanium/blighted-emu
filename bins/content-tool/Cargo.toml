@@ -47,15 +47,11 @@ tempfile.workspace = true
 
 [features]
 # Tests that read the user's own New World install (set NW_GAME_DIR).
-local-data = ["nw-formats/local-data", "nw-oodle/local-data", "ai-replay", "own-replay"]
+local-data = ["nw-formats/local-data", "nw-oodle/local-data", "ai-replay"]
 # Replays of the retail capture through the AI runtime: they read
 # local-data/captures/own/newchar-retail-2026-09-18/ledger.bin and the built
 # local-data/content/<build>/mobs/ai-data.bin (run `content-tool ai-data` first).
 ai-replay = []
-# Replays of the retail tutorial captures' client input through the sim's own movement,
-# against retail's own places: they read local-data/captures/own/newchar-*/ledger.bin and the
-# built ftue_v2 world and collision files (run `just world` and `just collision` first).
-own-replay = []
 
 [lints]
 workspace = true

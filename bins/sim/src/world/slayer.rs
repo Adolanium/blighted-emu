@@ -13,7 +13,7 @@
 //! that started its fragment, that record's own included ([`SequenceClock`] has the wire form).
 
 use nw_bus::RunnerMotion;
-use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
+use nw_content::player_slayer::CLIENT_SEQUENCE_OFFSET;
 use nw_formats::mannequin::AccuracyBonus;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,

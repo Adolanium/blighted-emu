@@ -126,10 +126,9 @@ enum Due {
 
 /// A rider's mount stamina and dash, by its keys alone: the dash key (the dodge key) holds or
 /// toggles the dash, the stamina drains while it dashes on the move and regenerates after its
-/// delay, and a jump sets the delay. The server runs it for each player ([`PlayerMount`]); the
-/// own-movement replay of retail captures (`content-tool`) runs the same.
+/// delay, and a jump sets the delay.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MountDash {
+struct MountDash {
     stamina: f32,
     stamina_max: f32,
     /// Seconds left before the stamina regenerates.
@@ -173,13 +172,13 @@ impl Default for MountDash {
 
 impl MountDash {
     /// Whether the mount dashes.
-    pub const fn dashing(&self) -> bool {
+    const fn dashing(&self) -> bool {
         self.dashing
     }
 
     /// The rider gets on a mount with the stamina `rules` of its movement row; the changed own
     /// children go into `change`.
-    pub fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
+    fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
         self.stamina_rules = Some(rules);
         let max = rules.max as f32;
         if max != self.stamina_max {
@@ -195,7 +194,7 @@ impl MountDash {
     }
 
     /// The rider gets off: the dash ends.
-    pub const fn get_off(&mut self) {
+    const fn get_off(&mut self) {
         self.dashing = false;
         self.auto_dash = false;
     }
@@ -203,7 +202,7 @@ impl MountDash {
     /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode,
     /// else the key holds it; a jump press of a rider (`riding`) sets the jump's regen delay
     /// (into `change`).
-    pub fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
+    fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
         let held = record.dodging();
         if self.dash_toggle && held && !self.dash_held {
             self.auto_dash = !self.auto_dash;
@@ -238,7 +237,7 @@ impl MountDash {
     /// `MountNav`'s fragments (`playeractions_mount.actionlist`, Observed); a retail rider's
     /// stamina went down again only on landing (Observed). Inferred: the dash comes back on the
     /// landing with the key still down, so the server keeps it over the jump.
-    pub fn tick(
+    fn tick(
         &mut self,
         dt_s: f32,
         moving: bool,

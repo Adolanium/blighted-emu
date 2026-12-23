@@ -235,9 +235,7 @@ impl SimWorld {
             return Vec::new();
         };
         let data = Arc::clone(&self.combat.data);
-        let Some(slayer) = data.player_sequences().slayer_shared() else {
-            return Vec::new();
-        };
+        let slayer = data.player_slayer();
         let mut results = Vec::new();
         for event in &batch.events {
             // The dead hit nothing.
@@ -255,13 +253,13 @@ impl SimWorld {
                     new_pulse,
                 } => results.extend(self.script_hit(
                     (batch, &connection),
-                    (&data, &slayer),
+                    (&data, slayer),
                     (damage, *mark, *new_pulse),
                     now_ms,
                 )),
                 StepAction::Shoot(shot) => results.extend(self.script_shot(
                     (batch, &connection),
-                    (&data, &slayer),
+                    (&data, slayer),
                     shot,
                     now_ms,
                 )),
@@ -284,7 +282,7 @@ impl SimWorld {
                     let action = batch
                         .layers
                         .iter()
-                        .find_map(|layer| played(&slayer, layer))
+                        .find_map(|layer| played(slayer, layer))
                         .map_or("", |sequence| sequence.fragment);
                     results.extend(self.cast_ability_spell(
                         entity,

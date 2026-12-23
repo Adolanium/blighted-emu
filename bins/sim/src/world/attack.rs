@@ -13,13 +13,11 @@
 //! (live-tutorial note, section 7). They wait in the world until
 //! [`SimWorld::take_messages`] or the tick takes them.
 //!
-//! [`SimWorld::attack_input`] turns the attack bits of a client's input records into the basic
-//! attacks of the weapon's stance ([`nw_content::player_attacks`]): a press during an attack's
-//! combo link starts the link's step, else the stance's first; the hold picks the step's light,
-//! heavy or charged attack. A melee attack sweeps its `CAGE-Damage` shapes through their windows
-//! against every target ([`SimWorld::sweep`]); a projectile or a hit scan fires
-//! ([`SimWorld::player_swings_due`]). A stance effect the player holds gives the stance's variant
-//! ([`nw_content::player_attacks::Stance::with_effects`]).
+//! A player's attacks are its script's ([`super::script_step`]): the script picks the sequence
+//! and says when it hits, shoots or casts, and [`SimWorld::player_swings_due`] lands that with the
+//! damage row, the shapes and the shot of the weapon tables
+//! ([`nw_content::script_hits`]). [`SimWorld::attack_input`] only notes the target lock and the
+//! guard of a player.
 
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
@@ -2247,9 +2245,8 @@ impl SimWorld {
         }
     }
 
-    /// Lands the player attacks due at `now_ms` ([`SimWorld::land`]), then the projectiles that
-    /// got to their mob ([`SimWorld::projectile_flights_due`]). A melee attack waits through its
-    /// damage window for a target.
+    /// Lands what the players' scripts did up to `now_ms`, then the projectiles that got to their
+    /// mob ([`SimWorld::projectile_flights_due`]).
     pub(super) fn player_swings_due(
         &mut self,
         now_ms: u64,
@@ -2807,12 +2804,10 @@ impl SimWorld {
         } else if damage == Damage::Killed {
             vitals.dead_since_ms = Some(now_ms);
         }
-        // A hit is combat: it ends the road boost on the frame of the hit
-        // (`Traversal_Road_Sprint_Speed_Boost_CombatRemoval` `IfDamaged`). Death's door ends the
-        // effects with `RemoveOnDeathsDoor` (1,573 rows: burns, slows, stuns).
+        // Death's door ends the effects with `RemoveOnDeathsDoor` (1,573 rows: burns, slows,
+        // stuns).
         let rules = &self.content.status_effects;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.tracked.enter_combat();
             player.combat.hit_taken(now_ms);
             if downs {
                 player.status_effects.deaths_door(rules);
@@ -7311,44 +7306,6 @@ pub(super) mod tests {
             "the attacker's facet entity"
         );
         assert_eq!(damage.raw_2, [0x02, 0x00], "a direct hit");
-    }
-
-    #[test]
-    fn a_hit_ends_the_player_s_road_boost() {
-        /// Records of 1/30 s past the road boost's sprint delay (3 s).
-        const SPRINT_RECORDS: usize = 95;
-        const FRAME_S: f32 = 1.0 / 30.0;
-        const SEA_M: f32 = -100.0;
-        let mut body = nw_sim_core::TrackedBody::new(Position {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        });
-        let sprint = nw_sim_core::TrackInput {
-            character: nw_sim_core::CharacterInput {
-                intent: nw_sim_core::Intent {
-                    forward: 1,
-                    ..nw_sim_core::Intent::default()
-                },
-                yaw: 0.0,
-                dt_s: FRAME_S,
-            },
-            action_started: false,
-        };
-        for _ in 0..SPRINT_RECORDS {
-            body.record(sprint, &nw_sim_core::test_support::FlatRoad(0.0), SEA_M);
-        }
-        assert!(body.has_road_boost());
-        let mut world = border();
-        let entity = world.player_by_number(1).expect("player 1");
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .tracked = body;
-        assert!(world.apply_hit(1, mob(), SWORD_HIT, 0, NOW).is_some());
-        let player = world.world.get::<Player>(entity).expect("player");
-        assert!(!player.tracked.has_road_boost());
     }
 
     #[test]

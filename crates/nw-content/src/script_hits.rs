@@ -143,7 +143,7 @@ impl ScriptHits {
         [from_ms, to_ms]: [u64; 2],
     ) -> Vec<MeleeShape> {
         self.fitting(played, |attack| {
-            let AttackHit::Melee { shapes, .. } = &attack.hit else {
+            let AttackHit::Melee { shapes } = &attack.hit else {
                 return None;
             };
             let open: Vec<MeleeShape> = shapes
@@ -217,7 +217,6 @@ mod tests {
             step_ms: 0.0,
             poses: vec![Rigid::IDENTITY],
             damage_row: None,
-            condition: None,
             damage_key: KEY.to_owned(),
         }
     }
@@ -229,13 +228,7 @@ mod tests {
             damage_row: ROW.to_owned(),
             hit,
             length_ms: 0,
-            links: Vec::new(),
             can_transition_ms: None,
-            dodge_cancel_ms: None,
-            block_disabled_ms: Vec::new(),
-            force_walk_ms: Vec::new(),
-            motion: None,
-            grit: Vec::new(),
             hit_cases: Vec::new(),
             ranged_attack: None,
             spell: None,
@@ -244,8 +237,6 @@ mod tests {
 
     fn melee(radius_m: f32) -> BasicAttack {
         attack(AttackHit::Melee {
-            window_ms: WINDOW_MS,
-            homing: None,
             shapes: vec![shape(radius_m)],
         })
     }
