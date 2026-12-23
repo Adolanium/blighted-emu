@@ -368,13 +368,26 @@ pub(super) fn mapped_abilities(
 /// The body's last two steps, for the velocities the script reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct LastStep {
-    /// The velocity the last step moved the body by, m/s ([`along_ground`] on a floor).
+    /// The velocity the last step moved the body by, m/s ([`output_velocity`]).
     pub(super) output_mps: [f32; 3],
     /// How far the body went in it, over its time, m/s.
     pub(super) went_mps: [f32; 3],
     /// The velocity of the body's own motion in it, without the road's share, m/s
     /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
     pub(super) own_mps: [f32; 3],
+}
+
+/// the velocity a step of `asked_mps` moves the body by, m/s: along the floor of `normal` while
+/// it stands there and gravity pulls it, else level with its own rise (`FUN_142a2ac20`)
+pub(super) fn output_velocity(
+    asked_mps: [f32; 2],
+    (normal, gravity): (Option<[f32; 3]>, f32),
+    rise_mps: f32,
+) -> [f32; 3] {
+    match normal.filter(|_| gravity > 0.0) {
+        Some(normal) => along_ground(asked_mps, normal),
+        None => [asked_mps[0], asked_mps[1], rise_mps],
+    }
 }
 
 /// The state a record's body is in: its number, and its time on the client's clock, µs.
@@ -409,7 +422,7 @@ pub(super) fn ground_normal(ground: &dyn Ground, feet: Position) -> [f32; 3] {
 
 /// The velocity (`x`, `y`) turned along a floor of the unit normal `normal`: as fast, the same way
 /// (`FUN_142a2ac20`).
-pub(super) fn along_ground([x, y]: [f32; 2], normal: [f32; 3]) -> [f32; 3] {
+fn along_ground([x, y]: [f32; 2], normal: [f32; 3]) -> [f32; 3] {
     let rise_mps = -(normal[0] * x + normal[1] * y) / normal[2];
     let speed = x.hypot(y);
     let along = speed.hypot(rise_mps);
@@ -642,6 +655,27 @@ mod tests {
         assert_eq!(vault.place, [place.x, place.y, place.z]);
         assert_eq!((vault.length_m, vault.landing_m), (LENGTH_M, LANDING_M));
         assert!((vault.turn_rad - TURN_RAD).abs() < TOLERANCE_RAD);
+    }
+
+    /// the client's own trace of 2026-12-23, records 2240 to 2246: it runs down a hill
+    /// (0.1407 m on the ground, 0.118 m down) and jumps, and keeps that speed in the jump
+    /// (0.1411 m). ours cut it by the hill's slope once more
+    #[test]
+    fn a_jump_down_a_hill_keeps_its_speed() {
+        const RECORD_S: f32 = 1.0 / 30.0;
+        const RUN_DOWN_M: [f32; 3] = [-0.1400, -0.0142, -0.118];
+        const JUMP_M: f32 = 0.1411;
+        const NO_GRAVITY: f32 = 0.0;
+        const CLOSE_MPS: f32 = 0.05;
+        let [x, y, z] = RUN_DOWN_M;
+        let flat = x.hypot(y);
+        let steep = z / flat;
+        let up = 1.0 / steep.hypot(1.0);
+        let normal = [-steep * x / flat * up, -steep * y / flat * up, up];
+        let asked = [x, y].map(|part| part / RECORD_S);
+        let [jump_x, jump_y, rise] = output_velocity(asked, (Some(normal), NO_GRAVITY), 0.0);
+        assert!((jump_x.hypot(jump_y) - JUMP_M / RECORD_S).abs() < CLOSE_MPS);
+        assert!(rise.abs() < CLOSE_MPS);
     }
 
     /// Live 2026-12-13 05:32:06.076 UTC, record 207: the client sprinted down a slope, from

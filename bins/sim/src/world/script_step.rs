@@ -47,8 +47,8 @@ use super::ice_pylons::PYLON_INSTANCE_TYPE;
 use super::music::ScriptPerformance;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
-    BodyClock, LastStep, Surroundings, UseFacts, along_ground, control_byte, ground_normal,
-    held_status_effects, mapped_abilities, road_under, script_abilities, script_body, script_gear,
+    BodyClock, LastStep, Surroundings, UseFacts, control_byte, ground_normal, held_status_effects,
+    mapped_abilities, output_velocity, road_under, script_abilities, script_body, script_gear,
     script_state,
 };
 use super::{Player, SimWorld, duel, unix_ns};
@@ -1154,9 +1154,7 @@ pub(super) fn run_body(
         (tracked.position.z - from.z) * per_s,
     ];
     player.script.last = LastStep {
-        output_mps: normal.map_or([asked_mps[0], asked_mps[1], went_mps[2]], |normal| {
-            along_ground(asked_mps, normal)
-        }),
+        output_mps: output_velocity(asked_mps, (normal, step.gravity), went_mps[2]),
         went_mps,
         own_mps: [
             own_mps[0] / (1.0 + road_boost),

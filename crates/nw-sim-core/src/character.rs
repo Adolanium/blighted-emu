@@ -4115,12 +4115,21 @@ impl Character {
         let lifts = step.lift_m > 0.0 && (jumps || step.gravity <= 0.0);
         let leaves_rim =
             on_floor && !lifts && step.gravity > 0.0 && !self.script_floor_holds(ground);
+        // with gravity off the body goes level and not down a slope (`FUN_142a2ac20`, which
+        // `FUN_142a29f70` calls)
+        let keeps_height = on_floor
+            && !lifts
+            && step.gravity <= 0.0
+            && !self.swimming
+            && ground
+                .floor_at(next.x, next.y, next.z)
+                .is_some_and(|floor| floor < next.z);
         self.script_fall_mps = if (on_floor && !leaves_rim) || step.gravity <= 0.0 {
             0.0
         } else {
             self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
         };
-        if on_floor && !lifts && !leaves_rim {
+        if on_floor && !lifts && !leaves_rim && !keeps_height {
             let distance = start.horizontal_distance(*next);
             self.walk(next, distance, ground, swim_climbs);
             return;
@@ -4133,7 +4142,7 @@ impl Character {
             self.script_fall_mps = 0.0;
         }
         let stands = landed
-            || (leaves_rim
+            || ((leaves_rim || keeps_height)
                 && ground
                     .floor_at(next.x, next.y, next.z)
                     .is_some_and(|rest| next.z - rest <= RIM_STAND_M));
@@ -4382,6 +4391,48 @@ mod tests {
         let fall_m = FALL_GRAVITY_MPS2 * DT * DT;
         assert!((height_after(step(0.0, 1.0)) - (LIFT_M - fall_m)).abs() < CLOSE);
         assert!((height_after(step(0.0, 1.0)) - (LIFT_M - 3.0 * fall_m)).abs() < CLOSE);
+    }
+
+    /// the client's own trace of 2026-12-23, records 2241 to 2244: a jump pressed down a hill
+    /// goes level at full speed until it lifts. ours went down the hill, 0.107 m a record
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_jump_down_a_hill_goes_level_until_it_lifts() {
+        /// the client's place in record 2240
+        const START: Position = Position {
+            x: 7306.845,
+            y: 3744.036,
+            z: 123.678,
+        };
+        const CLIENT_STEP: [f32; 2] = [-0.1396, -0.0141];
+        const WIND_UP_RECORDS: usize = 4;
+        /// the trace's places are rounded to 1 mm
+        const TRACE_CLOSE_M: f32 = 0.002;
+        let (ground, sea) = open_world();
+        let mut character = Character::new(START);
+        let mut jump = input(0, 0);
+        jump.intent.jump = true;
+        let step = ScriptedStep {
+            move_m: CLIENT_STEP,
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 0.0,
+        };
+        for record in 0..WIND_UP_RECORDS {
+            let before = character.position();
+            character.step_scripted(jump, step, &ground, sea);
+            let after = character.position();
+            let went_m = before.horizontal_distance(after);
+            let client_m = CLIENT_STEP[0].hypot(CLIENT_STEP[1]);
+            assert!(
+                (went_m - client_m).abs() < TRACE_CLOSE_M,
+                "record {record}: went {went_m}, the client {client_m}"
+            );
+            assert!(
+                (after.z - before.z).abs() < TRACE_CLOSE_M,
+                "record {record}: {before:?} to {after:?}"
+            );
+        }
     }
 
     /// the client's own trace of 2026-12-23, records 9760 to 9762: it runs off a ledge 1.96 m
