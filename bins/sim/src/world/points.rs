@@ -22,6 +22,7 @@ use super::attack::Vitals;
 use super::progression::{TerritoryRefusal, territory_pool_of_standing};
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, send_now};
+use crate::player_content::PlayerContent;
 
 /// The `m_chosenMagnifyBehavior` retail sends (5 for the new character of newchar 2026-09-18
 /// and the level 66 character of NH-MSQ-2.1; the client sets it with 6397, which this server
@@ -220,6 +221,19 @@ impl Attributes {
     }
 }
 
+impl Player {
+    /// The value of each attribute, by its number, with the points its held effects add (food).
+    pub(super) fn attribute_values(&self, content: &PlayerContent) -> [u32; ATTRIBUTE_COUNT] {
+        let effects = &self.status_effects;
+        std::array::from_fn(|index| {
+            let id = u32::try_from(index).unwrap_or(u32::MAX);
+            self.attributes
+                .value(&content.progression.points, id)
+                .saturating_add(effects.attribute_bonus(&content.status_effects, index))
+        })
+    }
+}
+
 /// The max health of a player of `experience` with `attributes`, `bonus` more Constitution
 /// (from its held effects: food) and the base health `base`.
 fn max_health(
@@ -254,7 +268,7 @@ impl SimWorld {
 
     /// Moves each player's max health to its level and Constitution: after a level up, a spend,
     /// a refund and a food that adds Constitution (`MODConstitution`; the vitals change goes with
-    /// the next bundle).
+    /// the next bundle), and by the health its armor adds ([`super::standing`]).
     pub(super) fn tick_max_health(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let base = self.combat.data.player_base_health();
@@ -268,7 +282,8 @@ impl SimWorld {
                 player
                     .status_effects
                     .attribute_bonus(&content.status_effects, CONSTITUTION as usize),
-            );
+            )
+            .saturating_add(player.standing.armor_health);
             if vitals.health.max() != max {
                 vitals.health.set_max(max);
             }
@@ -682,7 +697,8 @@ mod tests {
                             persistent: Some(_),
                             ..
                         }) | MemberState::Abilities(AbilityState {
-                            persistent: Some(_)
+                            persistent: Some(_),
+                            ..
                         })
                     )
                 })
@@ -701,6 +717,7 @@ mod tests {
         fn first_slot(state: &MemberState) -> Option<u32> {
             let MemberState::Abilities(AbilityState {
                 persistent: Some(abilities),
+                ..
             }) = state
             else {
                 return None;

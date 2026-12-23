@@ -324,10 +324,11 @@ impl SimWorld {
                         None => tracing::warn!(player = number, "script item use without a slot"),
                     }
                 }
-                StepAction::ActionChanges(_) => {
+                StepAction::ActionChanges(fragment) => {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                         let book = &self.content.passive_abilities;
-                        player.plays.changed(book, &batch.playing, now_ms);
+                        let change = (*fragment, batch.playing.as_slice());
+                        player.plays.changed(book, change, now_ms);
                     }
                 }
                 StepAction::ActionGoesOn(_) => {
@@ -368,7 +369,9 @@ impl SimWorld {
                 | StepAction::LoadAmmo(_)
                 | StepAction::PayMana { .. }
                 | StepAction::PayStamina { .. }
+                | StepAction::MountStamina { .. }
                 | StepAction::AddCharge(_)
+                | StepAction::GainCharge(_)
                 | StepAction::ChargeOverTime { .. }
                 | StepAction::AddComboPoints { .. }
                 | StepAction::StaminaRegen(_)
@@ -583,7 +586,11 @@ impl SimWorld {
             .held_weapon(entity)
             .is_some_and(|(weapon, _)| weapon.spread_shot);
         if spread && self.expect_spread_shot(entity, &attack) {
-            return Vec::new();
+            return self
+                .spread_shot_fired(entity, now_ms)
+                .map_or_else(Vec::new, |early| {
+                    self.spreadshot(connection, &early, now_ms)
+                });
         }
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Vec::new();
@@ -706,6 +713,7 @@ mod tests {
             sequence: Some(sequence),
             time_s: 1.0,
             run,
+            started: 1,
         };
         let (old, new) = (layer(10, 1), layer(11, 2));
         let moved = Layer {

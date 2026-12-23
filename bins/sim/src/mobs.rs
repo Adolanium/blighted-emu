@@ -2903,6 +2903,16 @@ impl Mobs {
         mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
     }
 
+    /// Whether the grit of mob `entity` is on at `now_ms` ([`TreeMind::grit_on`]).
+    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.grit_on(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
+    }
+
     /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
     pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
         let ai = Arc::clone(&self.ai);

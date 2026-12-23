@@ -393,6 +393,7 @@ fn plant_gatherables(
     Ok(PlantGatherables::build(
         slices,
         variation_gatherables(tables),
+        nw_content::gathering::GatherRadii::from_tables(tables),
     ))
 }
 

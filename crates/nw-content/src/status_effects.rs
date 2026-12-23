@@ -350,6 +350,8 @@ pub struct StatusEffectRule {
     /// while it holds the effect (`AI_Isabella_MinHealth_80` 0.8: "Sets Isabella's minimum
     /// health to 80%"); `None` for an effect without a floor.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`: the least health damage leaves its holder; 0 for an effect without one.
+    pub health_min: u32,
     /// `HealthModifierDamageBased`: the share of the applying hit per change.
     pub hit_share: f64,
     /// `Stamina`: stamina per change.
@@ -644,6 +646,8 @@ pub struct EffectSourceRow {
     pub health_share: Option<f64>,
     /// `HealthMinPercent`.
     pub health_min_share: Option<f64>,
+    /// `HealthMin`.
+    pub health_min: Option<i64>,
     /// `HealthModifierDamageBased`.
     pub hit_share: Option<f64>,
     /// `Stamina`.
@@ -822,6 +826,7 @@ impl EffectSourceRow {
             health: row.health.map(|health| health as f64),
             health_share: row.health_modifier_percent,
             health_min_share: row.health_min_percent,
+            health_min: row.health_min,
             hit_share: row.health_modifier_damage_based,
             stamina: row.stamina,
             damage_type: row.damage_type.clone(),
@@ -1157,6 +1162,10 @@ fn rule(
         health: row.health.unwrap_or(0.0),
         health_share: row.health_share.unwrap_or(0.0),
         health_min_share: row.health_min_share.filter(|share| *share > 0.0),
+        health_min: row
+            .health_min
+            .and_then(|health| u32::try_from(health).ok())
+            .unwrap_or_default(),
         hit_share: row.hit_share.unwrap_or(0.0),
         stamina: row.stamina.unwrap_or(0.0),
         damage_type: row.damage_type.as_deref().and_then(type_of),

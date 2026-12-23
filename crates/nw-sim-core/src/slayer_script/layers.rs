@@ -14,7 +14,7 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
-use super::value::{Address, DWORD, QWORD, Value, signed};
+use super::value::{Address, DWORD, QWORD, Value, WORD, signed};
 
 /// The instance's layer vector: its first and its end pointer.
 const LAYERS_START: i64 = 0x190;
@@ -37,6 +37,11 @@ const LAYER_TIME: i64 = 0x188;
 /// The number of the layer's run of a sequence: the start of any sequence (`FUN_14608c600`)
 /// adds one, and nothing else writes it (`0x1460887f0` reads it for the ctx's slot `0x1a8`).
 const LAYER_RUN: i64 = 0x2a0;
+/// The number of the actor state (the ctx's slot `0xb0`) in which the layer's state started:
+/// `FUN_146090040`, the instance's entry `0x148`, writes it at each start of a state
+/// (`FUN_14608c230`), of the same state too. A sequence that starts inside a state leaves it, and
+/// the client takes a layer of the server as started again by this number (`FUN_1460841f0`).
+const LAYER_STARTED: i64 = 0x220;
 /// The animations a layer plays: the first and the end pointer of a vector of its own, whose
 /// parts hold the animation's item (its first field gives the record with the animation's index),
 /// and the animation's time before the last update and after it, seconds (`FUN_14608d970`).
@@ -62,16 +67,19 @@ pub struct Layer {
     /// The number of its run of a sequence: another number is another start, of the same
     /// sequence too. A loop goes on in its run.
     pub run: u32,
+    /// The number of the actor state in which its state started.
+    pub started: u16,
 }
 
 impl Layer {
-    /// Whether the layer starts anew against `before`: another state, a sequence that started
-    /// again, or a sequence against the rest. The rest has no start of its own.
+    /// Whether the layer starts anew against `before`: another state, a state that started
+    /// again, or a sequence against the rest. The rest has no start of its own, and another
+    /// sequence inside the state is no start.
     #[must_use]
     pub fn starts_after(&self, before: &Self) -> bool {
         self.state != before.state
             || self.sequence.is_some() != before.sequence.is_some()
-            || (self.sequence.is_some() && self.run != before.run)
+            || (self.sequence.is_some() && self.started != before.started)
     }
 }
 
@@ -145,6 +153,12 @@ pub fn layers<H: Host>(
                 sequence,
                 time_s,
                 run: number_at(machine, start.at(layer * LAYER_BYTES + LAYER_RUN))?,
+                started: u16::try_from(
+                    machine
+                        .read(start.at(layer * LAYER_BYTES + LAYER_STARTED), WORD)?
+                        .bits()?,
+                )
+                .map_err(|_| MachineError::Size(WORD))?,
             })
         })
         .collect()
@@ -209,30 +223,13 @@ pub(super) mod local_data_tests {
 
     use super::*;
     use crate::slayer_script::{
-        PlayerBody, PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
+        PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
     };
 
     /// A player's entity id.
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
     /// A body at rest on flat ground.
-    pub(in crate::slayer_script) const BODY: PlayerBody = PlayerBody {
-        state_number: 1,
-        time_anchor_us: 1_000_000,
-        time_offset_ms: 0,
-        place: [0.0, 0.0, 0.0],
-        data_bits: 0,
-        more_data_bits: 0,
-        extra_network_data: 0,
-        water_depth: 0,
-        ground_distance_m: 0.0,
-        ground_normal: [0.0, 0.0, 1.0],
-        on_character: false,
-        velocity: [0.0, 0.0, 0.0],
-        output_velocity: [0.0, 0.0, 0.0],
-        moved_velocity: [0.0, 0.0, 0.0],
-        water_height_m: Some(0.0),
-        yaw: 0.0,
-    };
+    pub(in crate::slayer_script) use crate::slayer_script::runner::calls::STANDING as BODY;
 
     /// The layers of the player script's template (Observed: the instance's set-up
     /// `FUN_146089100` makes one per layer of the template, and the template the client's code
@@ -284,6 +281,7 @@ pub(super) mod local_data_tests {
                     sequence: None,
                     time_s: 0.0,
                     run: 0,
+                    started: 0,
                 }
             );
         }

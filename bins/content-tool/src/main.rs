@@ -54,7 +54,10 @@ use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
-use content_tool::player_script::{PlayerScriptReport, build_player_script, write_listing};
+use content_tool::player_script::{
+    PlayerScriptError, PlayerScriptReport, build_player_script, run_script, write_listing,
+    write_run,
+};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -94,10 +97,13 @@ use nw_content::layout::{
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::write_stances;
 use nw_content::player_script::PlayerScript;
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
+use nw_sim_core::slayer_script::components::ComponentTables;
+use nw_sim_core::slayer_script::runner::calls::ScriptRun;
 use nw_world::WorldFile;
 use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
@@ -302,6 +308,12 @@ enum Command {
     /// Writes the player script table as JSON lists, every value in full.
     PlayerScriptListing {
         /// The JSON file to write.
+        out: PathBuf,
+    },
+    /// Runs the player script table through and writes a list of what it asks of the server and
+    /// which states and sequences really come to each function; prints what has no answer.
+    PlayerScriptRun {
+        /// The list to write.
         out: PathBuf,
     },
     /// Makes the layouts of many runs of a generated game mode (the catacombs) and checks their
@@ -800,7 +812,10 @@ fn run_step(
         }
         Step::PlayerScript => {
             let out = layout.file(PLAYER_SCRIPT);
-            let (table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let (mut table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            table.host_calls = run_installed_script(&table, layout)?
+                .answered()
+                .map_err(PlayerScriptError::from)?;
             table.write(layout.client_build(), &out)?;
             print_player_script(&report, &out);
             vec![FileRef::build(PLAYER_SCRIPT)]
@@ -1139,6 +1154,11 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 table.functions.len(),
                 out.display()
             );
+        }
+        Command::PlayerScriptRun { out } => {
+            let run = run_installed_script(&PlayerScript::load(&layout)?, &layout)?;
+            write_run(&run, &out)?;
+            print_script_run(&run, &out);
         }
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
@@ -1677,6 +1697,36 @@ fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
         report.move_fragments,
         out.display()
     );
+}
+
+/// Runs the script of `table` through with the inputs and the rows of `layout`.
+fn run_installed_script(
+    table: &PlayerScript,
+    layout: &ContentLayout,
+) -> Result<ScriptRun, ToolError> {
+    let inputs = PlayerAbilities::load(layout)?.inputs;
+    let tables = ComponentTables::from_tables(&ContentBundle::load(layout)?.tables);
+    Ok(run_script(table, inputs, tables)?)
+}
+
+fn print_script_run(run: &ScriptRun, out: &Path) {
+    let really = run
+        .calls
+        .iter()
+        .filter(|call| run.came_to.contains_key(call));
+    println!(
+        "player-script-run: {} states, {} sequences, {} steps, {} calls of the server ({} on a real path), {} without an answer -> {}",
+        run.states,
+        run.sequences,
+        run.steps.len(),
+        run.calls.len(),
+        really.count(),
+        run.gaps.len(),
+        out.display()
+    );
+    for gap in &run.gaps {
+        println!("player-script-run: no answer: {gap}");
+    }
 }
 
 fn print_player_script(report: &PlayerScriptReport, out: &Path) {

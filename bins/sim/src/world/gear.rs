@@ -944,25 +944,37 @@ impl Gear {
     /// The worn entries as the paperdoll shows them, in their order: the tool in the gather hand
     /// ([`Gear::hold_tool`]) in [`slot::GATHERABLE_HAND`], its own slot empty in its place.
     fn shown_worn(&self) -> Vec<EquippedItem> {
+        self.shown_stacks()
+            .map(|(slot_id, stack)| EquippedItem {
+                slot: slot_id,
+                key: stack.and_then(|stack| stack.key).unwrap_or_default(),
+                item: stack.map(|stack| stack.item),
+            })
+            .collect()
+    }
+
+    /// The worn slots with their stacks as the paperdoll shows them ([`Self::shown_worn`]).
+    fn shown_stacks(&self) -> impl Iterator<Item = (u32, Option<&Stack>)> {
         let tool = self.tool_in_hand.and_then(|tool_slot| {
             self.worn_stacks()
                 .find(|(slot_id, _)| *slot_id == tool_slot)
                 .map(|(_, stack)| stack)
         });
-        self.worn
-            .iter()
-            .map(|(slot_id, stack)| {
-                let stack = match *slot_id {
-                    tool_slot if Some(tool_slot) == self.tool_in_hand => None,
-                    slot::GATHERABLE_HAND => tool,
-                    _ => stack.as_ref(),
-                };
-                EquippedItem {
-                    slot: *slot_id,
-                    key: stack.and_then(|stack| stack.key).unwrap_or_default(),
-                    item: stack.map(|stack| stack.item),
-                }
-            })
+        self.worn.iter().map(move |(slot_id, stack)| {
+            let stack = match *slot_id {
+                tool_slot if Some(tool_slot) == self.tool_in_hand => None,
+                slot::GATHERABLE_HAND => tool,
+                _ => stack.as_ref(),
+            };
+            (*slot_id, stack)
+        })
+    }
+
+    /// The worn items by the paperdoll slot that shows them, without the empty slots: the tool of
+    /// a gather is in the gather hand ([`Self::hold_tool`]).
+    pub(super) fn shown_items(&self) -> Vec<(u32, String)> {
+        self.shown_stacks()
+            .filter_map(|(slot_id, stack)| Some((slot_id, stack?.item_id.clone())))
             .collect()
     }
 

@@ -206,6 +206,7 @@ mod soul_trials;
 mod spell_areas;
 mod staff;
 mod stamina;
+mod standing;
 mod stated_solids;
 mod statics;
 mod status_effects;
@@ -562,6 +563,15 @@ const PHASING_BEFORE_HANDOFF_MS: u64 = 73;
 /// later moves miss the distance check too, and area tasks never see the player (live run of
 /// 2026-09-14). The honest case — one unlucky refused move — resynchronises on the next input.
 const REFUSED_RESYNC_MS: u64 = 1_000;
+/// The farthest a client's camera may be from the server's body, m (Inferred: the longest boom, 8 m
+/// ([`nw_sim_core::camera_check::ZOOM_BOOMS_M`]), and the way a fast body makes in a few records).
+const CAMERA_FARTHEST_M: f32 = 15.0;
+/// Whether the camera of a player whose body the server has at `body` may stand at `camera`. It
+/// only turns an aim, and it is the client's word.
+fn may_hold_camera(body: Position, camera: Position) -> bool {
+    camera.distance(body) <= CAMERA_FARTHEST_M
+}
+
 /// How long the client camera still glides back after the inventory closes, while its view is
 /// not yet the player's look (retail 2026-09-18: 663 ms, 870114 to 870777).
 const LOADOUT_CAMERA_SETTLE_MS: u64 = 700;
@@ -1273,6 +1283,8 @@ struct Player {
     course: quick_course::PlayerCourse,
     /// The last open-world interaction its client asked for ([`LastInteraction`]).
     last_interaction: Option<LastInteraction>,
+    /// The gear set its last interaction request names ([`item_calls::EQUIP_GEAR_SET_KIND`]).
+    asked_gear_set: Option<u8>,
     /// The open-world interaction it runs and the interact tags of its object, from its start
     /// to the client's end of it (`TaskInteract`).
     open_interaction: Option<(u64, Vec<String>)>,
@@ -1315,6 +1327,10 @@ struct Player {
     passives: passives::PassiveReady,
     /// Since when it plays the fragments its passive abilities wait for.
     plays: passives::PlayWindows,
+    /// The spread shots its script fired and its client asked for ([`attack::SpreadShots`]).
+    spread: attack::SpreadShots,
+    /// What its abilities that stand by themselves give it ([`standing`]).
+    standing: standing::StandingState,
     /// Its combo points.
     combo: abilities::ComboPoints,
     /// The fall its body is in ([`fall_damage`]).
@@ -1767,6 +1783,8 @@ pub struct SimWorld {
     effect_flights: Vec<abilities::EffectFlight>,
     /// The spell areas of player abilities, open or still to open.
     spell_areas: Vec<spell_areas::SpellArea>,
+    /// When the standing abilities were last tested ([`standing`]).
+    standing_ms: u64,
     /// The players in the status effect areas of the level and of the open spell areas.
     effect_area_runs: effect_areas::EffectAreaRuns,
     /// The hits of the mobs' spell areas on players this tick.
@@ -2048,6 +2066,7 @@ impl SimWorld {
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),
+            standing_ms: 0,
             effect_area_runs: effect_areas::EffectAreaRuns::default(),
             spell_area_mob_hits: Vec::new(),
             spell_entities: Vec::new(),
@@ -2765,8 +2784,7 @@ impl SimWorld {
             other => (None, other),
         };
         if let Some(gather) = gather {
-            self.note_summoning_choice(connection, input.interaction_action());
-            self.interact(connection, gather, &input.interaction_name(), now_ms);
+            self.interact_from_input(connection, gather, input, now_ms);
         }
         parts.input(InputPart::Interaction);
         self.travel_input(connection, records);
@@ -2777,8 +2795,7 @@ impl SimWorld {
         parts.input(InputPart::Move);
         match request {
             Some(request) => {
-                self.note_summoning_choice(connection, input.interaction_action());
-                self.interact(connection, request, &input.interaction_name(), now_ms);
+                self.interact_from_input(connection, request, input, now_ms);
             }
             None if ended => self.interaction_over(connection, now_ms),
             None => {}
@@ -3023,7 +3040,9 @@ impl SimWorld {
                     seen.view.map(|view| view.yaw),
                     player.script.homing_yaw(),
                 );
-                player.camera = seen.camera;
+                player.camera = seen
+                    .camera
+                    .filter(|camera| may_hold_camera(player.tracked.position(), *camera));
             }
             if let Some(aim) = record.row_3_position {
                 let at = Position {
@@ -5144,6 +5163,20 @@ impl SimWorld {
         self.settings.level == TUTORIAL_LEVEL
     }
 
+    /// [`Self::interact`] for interaction `request` of `input`, with the choices the input holds
+    /// beside it: the summoning stone and the gear set.
+    fn interact_from_input(
+        &mut self,
+        connection: &ConnectionRef,
+        request: InteractionRequest,
+        input: &ClientInputMsg,
+        now_ms: u64,
+    ) {
+        self.note_summoning_choice(connection, input.interaction_action());
+        self.note_gear_set(connection, input.interaction_gear_set());
+        self.interact(connection, request, &input.interaction_name(), now_ms);
+    }
+
     /// The client of `connection` starts interaction `request` with the object it names `name`
     /// at `now_ms` (the use of a static entity, from its input): its tutorial answers a use of
     /// the chest; in the open world it is a talk to an NPC, the use of a crafting station, the
@@ -5235,6 +5268,12 @@ impl SimWorld {
             economy::TRADING_POST_KIND => {
                 self.open_trading_post(entity, number, request, name);
             }
+            item_calls::EQUIP_GEAR_SET_KIND => {
+                self.equip_gear_set(entity, number, request, name);
+            }
+            // The 3730 beside it opens the chest ([`Self::use_housing_item`]); retail sends this
+            // request no 3743 (`3v3_arena_group` 25.071 s, `Hive_Container` 198.659 s).
+            housing_states::HOUSING_ITEM_KIND => {}
             // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
             // once (3743 status 1); its interact tags count at the client's end after the
             // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
@@ -6683,6 +6722,7 @@ impl SimWorld {
                             }),
                     ),
                     last_interaction: None,
+                    asked_gear_set: None,
                     open_interaction: None,
                     open_board: None,
                     board_version: arrival.list_versions.board,
@@ -6722,6 +6762,8 @@ impl SimWorld {
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
                     plays: passives::PlayWindows::default(),
+                    spread: attack::SpreadShots::default(),
+                    standing: standing::StandingState::default(),
                     combo: abilities::ComboPoints::default(),
                     fall: fall_damage::FallTrack::default(),
                     health_sent: None,
@@ -7500,6 +7542,7 @@ impl Neighbourhood<'_> {
                 // The attribute points and the mapped abilities (progression note, section 6):
                 // whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
+                let mapped = player.masteries.take_abilities(self.progression, first);
                 let point_members = [
                     player
                         .attributes
@@ -7509,8 +7552,8 @@ impl Neighbourhood<'_> {
                             state: MemberState::Attributes(state),
                         }),
                     player
-                        .masteries
-                        .take_abilities(self.progression, first)
+                        .plays
+                        .with_hit_change(mapped, first)
                         .map(|state| BundleMember {
                             component: ABILITY_COMPONENT,
                             state: MemberState::Abilities(state),
@@ -14959,6 +15002,7 @@ mod tests {
         const NODE_TARGET: u8 = 0x5b;
         /// The records at the station before its craft starts.
         const STATION_RECORDS: u16 = 5;
+        const OPENED_WITH: u64 = 5;
         let layout = nw_content::layout::repo_layout();
         let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
         let rows = crate::config::tests::committed().combat.rows();
@@ -15014,12 +15058,11 @@ mod tests {
             &|gatherable| gatherable.by_hand() && gatherable.fragment.as_deref() == Some(PONDERING),
             &format!("by hand of gathering fragment {PONDERING}"),
         );
-        // Each case runs in a new world: the player asks for `kind`, `open` starts its use, and
-        // its records hold the inputs of the activity `activity` gives for their place from the
-        // first. A gather's records ask for it themselves (`asked`), and its input opens it.
+        // Each case runs in a new world: `open` starts the use, each record carries the request
+        // `asked` and holds the inputs of the activity `activity` gives for its place from the
+        // first. A gather's input opens it.
         // The first slot's sequences and starts it sends in `records` records.
-        let sequences = |kind: u8,
-                         asked: Option<InteractionRequest>,
+        let sequences = |asked: InteractionRequest,
                          open: &dyn Fn(&mut SimWorld, Entity),
                          activity: &dyn Fn(u16) -> ClientActivity,
                          records: u16|
@@ -15030,9 +15073,6 @@ mod tests {
                 gatherables.clone(),
                 &[&vein, &by_hand, &chest, &handpicked, &pondered],
             );
-            if asked.is_none() {
-                let _ = world.ask_interaction(&a, Some(kind));
-            }
             open(&mut world, entity);
             let at = world
                 .world
@@ -15055,31 +15095,25 @@ mod tests {
                 let controls = standing().with_activity(activity(counter - FIRST));
                 let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
                 before = controls;
-                match asked {
-                    Some(request) => {
-                        let input = ClientInputMsg {
-                            records: vec![record],
-                            ..ClientInputMsg::default()
-                        }
-                        .interacting(
-                            nw_messages::client_input::Bit8::of_interaction(request, &[])
-                                .expect("request body"),
-                        );
-                        let _ = world.client_input(&a, &input, now);
-                        assert!(
-                            gathering::script_gather(
-                                &world.open_gathers,
-                                &world.content.gatherables,
-                                1
-                            )
-                            .is_some(),
-                            "the gather runs from its first record: record {counter}"
-                        );
-                    }
-                    None => {
-                        let _ = world.move_from_input(&a, &[record], now);
-                    }
+                let input = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
                 }
+                .interacting(
+                    nw_messages::client_input::Bit8::of_interaction(asked, &[])
+                        .expect("request body"),
+                );
+                let _ = world.client_input(&a, &input, now);
+                assert!(
+                    asked.kind != GATHER_KIND
+                        || gathering::script_gather(
+                            &world.open_gathers,
+                            &world.content.gatherables,
+                            1
+                        )
+                        .is_some(),
+                    "the gather runs from its first record: record {counter}"
+                );
                 now += FRAME_MS;
                 let out = tick(&mut world, now);
                 for (child, value) in alc_children(&states_of(&world, &out.messages, &a, 1)) {
@@ -15109,13 +15143,7 @@ mod tests {
             }
         };
         let gathered = |gatherable: &str, records: u16| {
-            sequences(
-                GATHER_KIND,
-                Some(gather_request(gatherable)),
-                &|_, _| {},
-                &gathering,
-                records,
-            )
+            sequences(gather_request(gatherable), &|_, _| {}, &gathering, records)
         };
         for (gatherable, retail) in [
             (&vein, MINING_SEQUENCE),
@@ -15144,15 +15172,19 @@ mod tests {
             (&[HANDCRAFTING_SEQUENCE][..], 1),
             "{chest}: one loot, one start, as retail: {loot:?} {loot_starts:?}"
         );
+        // Retail's records carry the station's request for as long as it is open
+        // (`Playthrough_Part_17` 1970.1 s: 545 requests in 27.2 s).
         let (smelting, _) = sequences(
-            CRAFTING_STATION_KIND,
-            None,
+            InteractionRequest {
+                interaction: OPENED_WITH,
+                kind: CRAFTING_STATION_KIND,
+                gatherable: None,
+                ..gather_request(&vein)
+            },
             &|world, entity| {
-                world
-                    .world
-                    .get_mut::<Player>(entity)
-                    .expect("player")
-                    .station = Some(SMELTER.to_owned());
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.station = Some(SMELTER.to_owned());
+                player.station_interaction = Some(OPENED_WITH);
             },
             &|place| {
                 if place < STATION_RECORDS {
@@ -18466,6 +18498,33 @@ mod tests {
                 .all(|(ours, client)| (ours - client).abs() <= limit_m),
             "ours {ours:.3?}, the client {CLIENT_M:.3?}"
         );
+    }
+
+    /// A camera on its longest boom counts; one that a client puts far off or high up does not.
+    #[test]
+    fn a_camera_far_from_the_body_turns_no_aim() {
+        use nw_sim_core::camera_check::{CAMERA_RISE_M, ZOOM_BOOMS_M};
+        let body = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let longest_m = ZOOM_BOOMS_M.iter().copied().fold(0.0, f32::max);
+        let behind = Position {
+            y: body.y - longest_m,
+            z: body.z + CAMERA_RISE_M,
+            ..body
+        };
+        assert!(may_hold_camera(body, behind));
+        let far = Position {
+            y: body.y + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        let high = Position {
+            z: body.z + 2.0 * CAMERA_FARTHEST_M,
+            ..body
+        };
+        assert!(!may_hold_camera(body, far) && !may_hold_camera(body, high));
     }
 
     /// The camera is the client's data: a client that moves its camera to the side does not

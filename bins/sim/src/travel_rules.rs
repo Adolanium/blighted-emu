@@ -159,6 +159,11 @@ pub struct TeleporterRule {
     pub delay_ms: u64,
 }
 
+/// The `HousingTags` tag of a storage chest (build 25810808: 14 of 1,084 housing items).
+const STORAGE_TAG: &str = "IsStorage";
+/// What parts the tags of `HousingTags` (`OnFloor+IsStorage+LimiterStorage`).
+const HOUSING_TAG_SEPARATOR: char = '+';
+
 /// A piece of furniture: its `HouseItemID`, `RankingPoints`, `RankingPointsDuplicateLimit` and
 /// its trophy effect.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +179,8 @@ pub struct Furniture {
     /// (Observed: every trophy of 800 retail housing states is such an item), and its owner
     /// holds the effect ([`crate::world::housing_states`]).
     pub trophy_effect: Option<String>,
+    /// Whether it is a storage chest ([`STORAGE_TAG`]): its use opens the town's storage.
+    pub storage: bool,
 }
 
 /// The housing rules.
@@ -845,6 +852,10 @@ fn furniture(tables: &Tables, kits: &StarterKits) -> HashMap<u32, Furniture> {
                         .map(str::trim)
                         .filter(|effect| !effect.is_empty())
                         .map(str::to_owned),
+                    storage: row.housing_tags.as_deref().is_some_and(|tags| {
+                        tags.split(HOUSING_TAG_SEPARATOR)
+                            .any(|tag| tag.trim() == STORAGE_TAG)
+                    }),
                 },
             ))
         })

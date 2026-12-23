@@ -507,6 +507,7 @@ impl Masteries {
         self.mapping_sent = Some(mapping.clone());
         Some(AbilityState {
             persistent: Some(mapping),
+            ..AbilityState::default()
         })
     }
 

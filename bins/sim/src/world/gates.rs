@@ -489,6 +489,14 @@ impl LevelGates {
             .and_then(|live| live.number)
     }
 
+    /// Where the switch of slot key `number` stands.
+    pub(super) fn switch_place(&self, number: u64) -> Option<Position> {
+        self.gates
+            .iter()
+            .find(|live| live.number == Some(number))
+            .map(|live| live.position())
+    }
+
     /// A player used the gate of slot key `number` (its gather ended).
     pub(super) fn switch_used(&mut self, number: u64) {
         if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
@@ -773,6 +781,11 @@ impl SimWorld {
         self.dungeon_gates
             .as_ref()
             .and_then(|gates| gates.switch_at(gde_ref, position, reach_m))
+    }
+
+    /// Where the switch of slot key `number` stands.
+    pub(super) fn gate_switch_place(&self, number: u64) -> Option<Position> {
+        self.dungeon_gates.as_ref()?.switch_place(number)
     }
 
     /// A player's gather of the gate of slot key `number` ended.

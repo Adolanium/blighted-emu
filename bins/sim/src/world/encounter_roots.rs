@@ -1977,6 +1977,11 @@ impl EncounterObjects {
             .map(|(number, _)| *number)
     }
 
+    /// Where start object `number` stands.
+    pub(super) fn place_of(&self, number: u64) -> Option<Position> {
+        self.objects.get(&number).map(|object| object.position)
+    }
+
     /// The numbers of the start objects within `radius_m` of `position`.
     pub(super) fn numbers_near(
         &self,

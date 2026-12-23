@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::generated::Tables;
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::objectstream::lowercase_crc32;
@@ -26,7 +27,7 @@ use super::machine::{Arguments, Machine, Returned, Target};
 use super::mounts::{self, MountRows, RiddenMount, RiderSequences};
 use super::player::PlayerHost;
 use super::steps::{StepAction, StepEvent};
-use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
+use super::value::{Address, BYTE, Code, DWORD, QWORD, Value, WORD};
 
 /// The bytes of a pointer.
 const POINTER_BYTES: i64 = 8;
@@ -214,13 +215,13 @@ const CHARGE_ADDED: usize = 1;
 /// `FUN_144891070`).
 const CHARGE_OVER_TIME: (i64, u64) = (0x120, 0x1_467d_aa30);
 const CHARGE_SHARE_PER_S: usize = 1;
-const CHARGE_SHARE: usize = 2;
+const CHARGE_REGAINED_SHARE: usize = 2;
 /// Slot `0x128` of that table: whether that change still runs (ctx `0x10d0` `0x14489c590`).
 const CHARGE_RUNS: (i64, u64) = (0x128, 0x1_4684_bcb0);
 
 /// The cache field of the `HomingComponent`, and slot `0x110` of its own table `0x148548860`:
 /// its byte `m_isHoming` (ctx `0x14e0` `FUN_1448987f0`).
-const CACHE_HOMING: i64 = 0x120;
+pub(super) const CACHE_HOMING: i64 = 0x120;
 const HOMING_RUNS: (i64, u64) = (0x110, 0x1_406c_2810);
 
 /// The cache field of the `PointsAccumulatorComponent` (the ctx's `+0x178`), and its interface
@@ -291,11 +292,34 @@ const BUILDER_STOPS_PLACING: (i64, u64) = (0x108, 0x1_447c_8460);
 /// `ActionConditionIsItemValidForGathering`).
 pub(super) const CACHE_GATHERING: i64 = 0x88;
 const GATHERING_ITEM_VALID: i64 = 0x98;
-/// Its name of the gathering type of the thing it gathers, a string (ctx `0x16c0`
-/// `FUN_144893a40` gives the name's CRC, 0 for none), and the type's CRC where it has no
+/// The animation tag of the action of the thing it gathers, a string (ctx `0x16c0`
+/// `FUN_144893a40` gives the tag's CRC, 0 for none), and the type's CRC where it has no
 /// gatherable (`FUN_1448ff1d0`; ctx `0xe50` `FUN_14489c650` looks the tool up by it).
-const GATHERING_TYPE_NAME: i64 = 0x190;
+const GATHERING_ACTION_TAG: i64 = 0x190;
 const GATHERING_TYPE: i64 = 0xd4;
+/// Its `Restriction` where it has no gatherable (`FUN_1448ff050`): the ctx's entry `0x1448`
+/// (`FUN_14489e900`) asks by it whether the gather may go on.
+const GATHERING_RESTRICTION: i64 = 0xe9;
+/// The item it asks for where it has no gatherable, an item descriptor that `FUN_142519610`
+/// copies: its numbers, two lists and a third, each with its end in the object, and a text. No
+/// item, as the component's constructor leaves it (`FUN_1448f8c20`).
+const GATHERING_ITEM: i64 = 0xf0;
+const DESCRIPTOR_BYTES: std::ops::Range<i64> = 0x8..0xe;
+const DESCRIPTOR_WORD: i64 = 0xe;
+const DESCRIPTOR_NUMBERS: [(i64, u32); 4] = [(0x10, 0), (0x14, 1), (0x50, u32::MAX), (0x54, 0x33)];
+/// Each list's first entry and the field of its end.
+const DESCRIPTOR_LISTS: [(i64, i64); 3] = [(0x18, 0x30), (0x38, 0x48), (0x80, 0x98)];
+const DESCRIPTOR_TEXT: i64 = 0x58;
+/// The text's allocator, a name for the client's memory reports: the server gives none.
+const DESCRIPTOR_ALLOCATOR: i64 = 0x78;
+
+/// The cache field of the `ContainerComponent`, its interface (table `0x1483947b8`) and the
+/// entry that says whether the bag has the item of a descriptor (`0x1448d7520`, which counts the
+/// stacks with `FUN_1448d7340`). The script asks it only for a gather that needs a tool, and
+/// such a gather asks for no item ([`GATHERING_ITEM`]), so no stack is it.
+const CACHE_CONTAINER: i64 = 0xa8;
+const CONTAINER_INTERFACE: i64 = 0x98;
+const CONTAINER_HAS_ITEM: (i64, u64) = (0x68, 0x1_448d_7520);
 
 /// The ALC interface's entry `0x58` (`FUN_14483d550`): the actor state the server sent, which
 /// the ALC's client facet holds at `+0x430`, of the class of its own actor state at `+0xae0`
@@ -488,8 +512,12 @@ pub struct PlayerState {
     pub grit_active: bool,
     /// The heart rune charge.
     pub charge: Gauge,
-    /// The heart rune's charge changes over time ([`StepAction::ChargeOverTime`]).
+    /// The heart rune's charge drains ([`StepAction::ChargeOverTime`]).
     pub charge_over_time: bool,
+    /// The value of each attribute, by its number.
+    pub attributes: [u32; ATTRIBUTE_COUNT],
+    /// It is in a group.
+    pub in_group: bool,
     /// It rides a mount.
     pub riding: bool,
     /// The mount it rides or summons.
@@ -504,6 +532,10 @@ pub struct PlayerState {
     pub fast_travel: bool,
     /// The stage of the performance it plays in (`MusicalPerformanceState`), 0 for none.
     pub performance_stage: u8,
+    /// The lowercase CRC-32 of the grade of that performance's score, once it has one.
+    pub performance_grade: Option<u32>,
+    /// The paperdoll slot of the instrument it plays there.
+    pub performance_instrument: Option<u32>,
     /// The emote it asks for and may play: the CRC of its id.
     pub emote_allowed: Option<u32>,
     /// It is stealthed.
@@ -547,6 +579,8 @@ impl Default for PlayerState {
             grit_active: false,
             charge: Gauge::default(),
             charge_over_time: false,
+            attributes: [0; ATTRIBUTE_COUNT],
+            in_group: false,
             riding: false,
             mount: None,
             points: [None; TRAVERSAL_KINDS],
@@ -554,6 +588,8 @@ impl Default for PlayerState {
             in_combat: false,
             fast_travel: false,
             performance_stage: 0,
+            performance_grade: None,
+            performance_instrument: None,
             emote_allowed: None,
             stealthed: false,
             in_tutorial: false,
@@ -657,6 +693,16 @@ pub struct ComponentTables {
     pub modes_without_mounts: BTreeSet<String>,
     /// The rider's sequences of each mount type.
     pub rider_sequences: RiderSequences,
+    /// The CRC-32 of each emote's `FragmentName`, by the lowercase CRC-32 of its id.
+    pub emote_fragments: BTreeMap<u32, u32>,
+    /// The CRC-32 of each interaction animation's `PlayerMannequinFragmentStartInteraction`, by
+    /// the lowercase CRC-32 of its id.
+    pub interaction_fragments: BTreeMap<u32, u32>,
+    /// The `CastDistance` of each spell in metres, by the lowercase CRC-32 of its id. A spell
+    /// that scales with its caster has none here: the script asks for none of them.
+    pub cast_distances_m: BTreeMap<u32, f32>,
+    /// The abilities whose row has `SupportsSmartcast`, by the lowercase CRC-32 of their id.
+    pub smartcast_abilities: BTreeSet<u32>,
     /// The status effects the client puts on and ends itself (`IsClientPredicted`), by the
     /// lowercase CRC-32 of their id.
     pub predicted_effects: BTreeMap<u32, PredictedEffect>,
@@ -707,6 +753,44 @@ impl ComponentTables {
             rider_sequences: RiderSequences::from_rows(
                 tables.mount_type_data.iter().flat_map(|table| &table.rows),
             ),
+            emote_fragments: tables
+                .emote_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (&row.unique_tag_id, &row.fragment_name))
+                .map(|(id, fragment)| (lowercase_crc32(id), lowercase_crc32(fragment)))
+                .collect(),
+            interaction_fragments: tables
+                .interaction_animation_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| {
+                    let fragment = &row.player_mannequin_fragment_start_interaction;
+                    (&row.interaction_animation_id, fragment)
+                })
+                .filter(|(_, fragment)| !fragment.is_empty())
+                .map(|(id, fragment)| (lowercase_crc32(id), lowercase_crc32(fragment)))
+                .collect(),
+            cast_distances_m: tables
+                .spell_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    row.scale_with_dynamic_scale != Some(true)
+                        && row.scale_with_character_bounding_box != Some(true)
+                })
+                .map(|row| {
+                    let distance_m = row.cast_distance.unwrap_or_default() as f32;
+                    (lowercase_crc32(&row.spell_id), distance_m)
+                })
+                .collect(),
+            smartcast_abilities: tables
+                .ability_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| row.supports_smartcast == Some(true))
+                .map(|row| lowercase_crc32(&row.ability_id))
+                .collect(),
             predicted_effects: StatusEffectRules::from_tables(tables)
                 .client_predicted()
                 .map(|rule| {
@@ -729,6 +813,8 @@ pub struct Components {
     pub(super) state: PlayerState,
     /// The raycast state of the newest spell ([`super::spells`]).
     pub(super) spell_place: SpellPlace,
+    /// How the ray of the shown spell went, as the script set it.
+    pub(super) shown_ray: u32,
     /// The rows of its mount.
     pub(super) mount_rows: MountRows,
     /// The cooldowns ([`set_cooldowns`]).
@@ -789,6 +875,7 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
     (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
     (CACHE_HOMING, 0, &[HOMING_RUNS]),
     (CACHE_POINTS, POINTS_INTERFACE, &[POINTS_ADD, POINTS_NOW]),
+    (CACHE_CONTAINER, CONTAINER_INTERFACE, &[CONTAINER_HAS_ITEM]),
     (CACHE_MAGIC, 0, super::spells::METHODS),
     (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
     (facets::CACHE_BUILDER, 0, &[BUILDER_STOPS_PLACING]),
@@ -857,9 +944,26 @@ pub(super) fn make(
     // reads it back): free at the start (Inferred).
     write_flag(host, component(CACHE_INTERACTOR)?.at(INTERACTOR_FREE), true)?;
     set_hit(host, &objects, Some(&PlayerHit::default()))?;
-    set_gathering_type(host, &objects, "")?;
+    set_gathering(host, &objects, GatheringWork::default())?;
+    make_no_item(host, objects.gathering.at(GATHERING_ITEM))?;
     set_state(host, &objects, PlayerState::default())?;
     Ok(objects)
+}
+
+/// Fills the item descriptor at `at` with no item.
+fn make_no_item(host: &mut PlayerHost, at: Address) -> Result<(), MachineError> {
+    for byte in DESCRIPTOR_BYTES {
+        host.fill(at.at(byte), BYTE, Value::Bits(0))?;
+    }
+    host.fill(at.at(DESCRIPTOR_WORD), WORD, Value::Bits(0))?;
+    for (field, number) in DESCRIPTOR_NUMBERS {
+        host.fill(at.at(field), DWORD, Value::Bits(u128::from(number)))?;
+    }
+    for (first, end) in DESCRIPTOR_LISTS {
+        host.fill(at.at(end), QWORD, Value::Address(at.at(first)))?;
+    }
+    host.fill(at.at(DESCRIPTOR_ALLOCATOR), QWORD, Value::Bits(0))?;
+    super::items::fill_string(host, at.at(DESCRIPTOR_TEXT), "")
 }
 
 /// Gives the interface at `at` a table of the methods `methods`.
@@ -992,19 +1096,43 @@ pub fn set_state(
     facets::set(host, objects.facets)
 }
 
-/// Sets the gathering type (`GatheringTypes`) of the thing the player gathers, `""` for none.
+/// The work of the thing the player gathers; the default is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatheringWork {
+    /// The animation tag of its `GatheringAction`
+    /// ([`nw_content::gathering::Gatherable::action_tag`]).
+    pub action_tag: &'static str,
+    /// The CRC-32 of its lowercase `GatheringType`, 0 for none.
+    pub kind: u32,
+    /// Its `Restriction` ([`nw_content::gathering::Gatherables::restriction`]).
+    pub restriction: u8,
+}
+
+/// Sets the work of the thing the player gathers. Observed: the client's start of a gathering
+/// (`FUN_144901500`) writes the tag of the row's action (`FUN_14336eda0`) and the row's type
+/// (`FUN_14336ee90`).
 ///
 /// # Errors
 ///
 /// Returns [`MachineError`] when the component cannot be written.
-pub fn set_gathering_type(
+pub fn set_gathering(
     host: &mut PlayerHost,
     objects: &ComponentObjects,
-    name: &str,
+    work: GatheringWork,
 ) -> Result<(), MachineError> {
-    super::items::fill_string(host, objects.gathering.at(GATHERING_TYPE_NAME), name)?;
-    let id = Value::Bits(u128::from(lowercase_crc32(name)));
-    host.fill(objects.gathering.at(GATHERING_TYPE), DWORD, id)
+    super::items::fill_string(
+        host,
+        objects.gathering.at(GATHERING_ACTION_TAG),
+        work.action_tag,
+    )?;
+    let id = Value::Bits(u128::from(work.kind));
+    host.fill(objects.gathering.at(GATHERING_TYPE), DWORD, id)?;
+    let restriction = Value::Bits(u128::from(work.restriction));
+    host.fill(
+        objects.gathering.at(GATHERING_RESTRICTION),
+        BYTE,
+        restriction,
+    )
 }
 
 /// Sets the hit the player takes in the next update; `None` for none. The client puts a hit
@@ -1124,6 +1252,7 @@ pub(super) fn answer(
         _ if method == CHARGE_NOW.1 => float(state.charge.now),
         _ if method == CHARGE_MOST.1 => float(state.charge.most),
         _ if method == HOMING_RUNS.1 => flag(state.homing),
+        _ if method == CONTAINER_HAS_ITEM.1 => flag(false),
         _ if method == CHARGE_ADD.1 => {
             return Some(
                 arguments.floats[CHARGE_ADDED]
@@ -1198,7 +1327,7 @@ fn charge_over_time(
 ) -> Result<Returned, MachineError> {
     let action = StepAction::ChargeOverTime {
         share_per_s: arguments.floats[CHARGE_SHARE_PER_S].float()?,
-        share: arguments.floats[CHARGE_SHARE].float()?,
+        regained_share: arguments.floats[CHARGE_REGAINED_SHARE].float()?,
     };
     Ok(super::extras::tell(machine, action))
 }
@@ -1312,13 +1441,19 @@ fn consumable_left(
     machine: &Machine<'_, PlayerHost>,
     arguments: &Arguments,
 ) -> Result<Returned, MachineError> {
-    let cooldowns = &machine.host.components.cooldowns;
-    let end_us = cooldowns.consumables.get(&crc(arguments.integers[1])?);
+    let consumable = crc(arguments.integers[1])?;
+    Ok(float(consumable_left_s(&machine.host, consumable)))
+}
+
+/// The seconds the cooldown of the consumable of the CRC has left.
+pub(super) fn consumable_left_s(host: &PlayerHost, consumable: u32) -> f32 {
+    let cooldowns = &host.components.cooldowns;
+    let end_us = cooldowns.consumables.get(&consumable);
     let left_us = end_us.map_or(0, |end_us| end_us.saturating_sub(cooldowns.now_us));
     // A cooldown of some minutes.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     let left_s = (left_us as f64 / US_PER_S) as f32;
-    Ok(float(left_s))
+    left_s
 }
 
 /// The CRC in the low 32 bits of `value`.
@@ -1526,6 +1661,25 @@ pub(super) mod local_data_tests {
         PlayerState {
             vitals,
             ..PlayerState::default()
+        }
+    }
+
+    /// The spells whose cast distance the script asks for with a locked camera (`FUN_142153f20`,
+    /// `FUN_142177580`, `FUN_14216f2f0` and `FUN_142170c60` name them) all have one.
+    #[test]
+    fn the_spells_of_a_locked_camera_have_a_cast_distance() {
+        const SPELLS: [&str; 4] = [
+            "IceMagic_Spell_IceStorm",
+            "FireStaff_PillarOfFire",
+            "Spell_Bow_Spell_RainOfArrows",
+            "Spell_Ability_FireStaff_Storm",
+        ];
+        let layout = nw_content::layout::repo_layout();
+        let bundle = nw_content::ContentBundle::load(&layout).unwrap();
+        let distances = ComponentTables::from_tables(&bundle.tables).cast_distances_m;
+        for spell in SPELLS {
+            let distance = distances.get(&lowercase_crc32(spell));
+            assert!(distance.is_some_and(|m| *m > 0.0), "{spell}: {distance:?}");
         }
     }
 
@@ -1976,7 +2130,7 @@ pub(super) mod local_data_tests {
                 StepAction::AddCharge(5.0),
                 StepAction::ChargeOverTime {
                     share_per_s: 0.25,
-                    share: 0.5
+                    regained_share: 0.5
                 }
             ]
         );

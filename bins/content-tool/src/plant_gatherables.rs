@@ -18,6 +18,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use nw_content::Tables;
+use nw_content::gathering::GatherRadii;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::WorldFile;
 use nw_world::level_script::{
@@ -29,13 +30,19 @@ use crate::collision::types::VARIATION_DATA;
 use crate::distribution::{Distribution, region_origin};
 use crate::slice_meta::slice_key;
 
+/// The field of a gatherable controller that holds its gather radius (reflection
+/// `FUN_143379560`), m.
+const GATHER_RADIUS_FIELD: &str = "m_gatherableRadius";
+
 /// What a plant slice gives: its own gatherable and its variation table.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlantSlice {
     /// `m_gatherableEntryId` of its gatherable controller.
     pub gatherable: Option<String>,
     /// The variation table its `VariationDataComponent` names.
     pub table: Option<String>,
+    /// `m_gatherableRadius` of its gatherable controller, m.
+    pub radius_m: Option<f32>,
 }
 
 impl PlantSlice {
@@ -53,6 +60,9 @@ impl PlantSlice {
             };
             if element.type_id == GATHERABLE_CONTROLLER_TYPE && slice.gatherable.is_none() {
                 slice.gatherable = text(GATHERABLE_ENTRY_NAME);
+                slice.radius_m = element
+                    .child(lowercase_crc32(GATHER_RADIUS_FIELD))
+                    .and_then(|radius| radius.as_f32().ok());
             }
             if element.type_id == VARIATION_DATA && slice.table.is_none() {
                 slice.table = text(VARIATION_TABLE_NAME);
@@ -64,12 +74,14 @@ impl PlantSlice {
 }
 
 /// The gatherables of the plant slices and of their variants.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlantGatherables {
     /// The plant slices, by slice key ([`slice_key`]).
     slices: HashMap<String, PlantSlice>,
     /// The `GatherableEntryID` of each variation row, by lowercase table id and variant id.
     variants: HashMap<(String, String), String>,
+    /// The gather radii of the variants.
+    radii: GatherRadii,
 }
 
 /// The variation rows of `tables` that name a gatherable: table id, variant id and
@@ -89,10 +101,11 @@ pub fn variation_gatherables(tables: &Tables) -> impl Iterator<Item = (&str, &st
 
 impl PlantGatherables {
     /// The plant `slices` (by slice key) with the variation `rows` (table id, variant id,
-    /// gatherable; [`variation_gatherables`]).
+    /// gatherable; [`variation_gatherables`]) and the gather `radii` of the variants.
     pub fn build<'a>(
         slices: HashMap<String, PlantSlice>,
         rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+        radii: GatherRadii,
     ) -> Self {
         let variants = rows
             .into_iter()
@@ -103,7 +116,19 @@ impl PlantGatherables {
                 )
             })
             .collect();
-        Self { slices, variants }
+        Self {
+            slices,
+            variants,
+            radii,
+        }
+    }
+
+    /// The gather radius of a plant of slice `slice` and variant `variant`, m: its variant's, or
+    /// else its slice's.
+    pub fn radius_m(&self, slice: &str, variant: &str) -> Option<f32> {
+        self.radii
+            .of_variant(variant)
+            .or_else(|| self.slices.get(&slice_key(slice))?.radius_m)
     }
 
     /// The gatherable of a plant of slice `slice` and variant `variant` (empty: none).
@@ -143,21 +168,25 @@ pub fn plant_points(
     let Some(origin) = region_origin(region) else {
         return Vec::new();
     };
-    let kinds: Vec<Option<u32>> = distribution
+    let kinds: Vec<Option<(u32, Option<f32>)>> = distribution
         .slices
         .iter()
         .zip(&distribution.variants)
-        .map(|(slice, variant)| plants.gatherable(slice, variant).map(lowercase_crc32))
+        .map(|(slice, variant)| {
+            let kind = lowercase_crc32(plants.gatherable(slice, variant)?);
+            Some((kind, plants.radius_m(slice, variant)))
+        })
         .collect();
     distribution
         .rows
         .iter()
         .filter_map(|row| {
-            let gatherable_id = kinds.get(usize::from(row.slice)).copied().flatten()?;
+            let (gatherable_id, radius_m) = kinds.get(usize::from(row.slice)).copied().flatten()?;
             let [x, y] = [origin[0] + row.at[0], origin[1] + row.at[1]];
             Some(GatherablePoint {
                 gatherable_id,
                 position: [x, y, world.height_at(x, y)?],
+                radius_m,
                 ..GatherablePoint::default()
             })
         })
@@ -177,6 +206,8 @@ mod tests {
     const BUSH_TABLE: &str = "Gatherable_Bushes";
     /// `Gatherable_Bushes` `Bush_SupPawPaw_b` (content bundle 25810808).
     const PAWPAW: (&str, &str, &str) = (BUSH_TABLE, "Bush_SupPawPaw_b", "BushMedium");
+    const PAWPAW_RADIUS_M: f32 = 0.5;
+    const SLICE_RADIUS_M: f32 = 0.25;
     const REGION_SIDE: u32 = 2048;
     /// A flat height grid's raw sample.
     const FLAT_SAMPLE: u16 = 4_000;
@@ -188,6 +219,7 @@ mod tests {
                 PlantSlice {
                     gatherable: Some("BushLarge".to_owned()),
                     table: Some(BUSH_TABLE.to_owned()),
+                    radius_m: None,
                 },
             ),
             (
@@ -195,10 +227,12 @@ mod tests {
                 PlantSlice {
                     gatherable: Some("TreeHardwoodMedium".to_owned()),
                     table: None,
+                    radius_m: Some(SLICE_RADIUS_M),
                 },
             ),
         ]);
-        PlantGatherables::build(slices, [PAWPAW])
+        let radii = GatherRadii::build([(PAWPAW.1, PAWPAW.2, PAWPAW_RADIUS_M)]);
+        PlantGatherables::build(slices, [PAWPAW], radii)
     }
 
     #[test]
@@ -252,6 +286,7 @@ mod tests {
             PlantSlice {
                 gatherable: Some("BushLarge".to_owned()),
                 table: Some(BUSH_TABLE.to_owned()),
+                radius_m: None,
             }
         );
         assert_eq!(PlantSlice::of(&Element::default()), PlantSlice::default());
@@ -305,6 +340,14 @@ mod tests {
                 ),
             ],
             "the rock is no gatherable"
+        );
+        assert_eq!(
+            points
+                .iter()
+                .map(|point| point.radius_m)
+                .collect::<Vec<_>>(),
+            [Some(PAWPAW_RADIUS_M), Some(SLICE_RADIUS_M)],
+            "the variant's radius, else the slice's"
         );
         assert!(
             plant_points("r_+05_+05", &distribution, &world, &plants()).is_empty(),

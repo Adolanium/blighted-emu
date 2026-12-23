@@ -498,14 +498,16 @@ pub enum StepAction {
     },
     /// The heart rune's charge changes by this.
     AddCharge(f32),
-    /// The heart rune's charge goes to a share of its most over some time. Inferred: the beast
-    /// form asks for (10 %, 0) or, with its upgrade, (5 %, 50 %) (`FUN_141b26120`), 10 seconds
-    /// each as shares of a second; the client itself reads only the second.
+    /// The heart rune's charge gains this, as from a hit.
+    GainCharge(f32),
+    /// The heart rune's charge drains to none over some time. The beast form asks for (10 %, 0)
+    /// or, with its upgrade, (5 %, 50 %) (`FUN_141b26120`). Inferred: the first is a share of a
+    /// second, because the client itself reads only the second (`FUN_1467daa30`).
     ChargeOverTime {
         /// The share of its most that goes each second.
         share_per_s: f32,
-        /// The share it ends at.
-        share: f32,
+        /// The share of its most that may come back while it drains (`FUN_146836050`).
+        regained_share: f32,
     },
     /// The combo points of the weapon change by this, and stay between none and the most.
     AddComboPoints {
@@ -513,6 +515,13 @@ pub enum StepAction {
         points: f32,
         /// The time they clear after starts again (Inferred).
         restarts: bool,
+    },
+    /// The mount's stamina changes by this, and comes back after the delay.
+    MountStamina {
+        /// The change.
+        change: f32,
+        /// The seconds.
+        delay_s: f32,
     },
     /// The loadout window opens (true) or closes.
     ShowLoadout(bool),

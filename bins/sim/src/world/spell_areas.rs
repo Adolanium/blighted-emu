@@ -342,6 +342,11 @@ impl SpellArea {
 }
 
 impl SpellArea {
+    /// How far it goes around its centre.
+    pub(super) fn radius_m(&self) -> f32 {
+        self.spell.radius_m.unwrap_or(POINT_RADIUS_M)
+    }
+
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
     /// areas of its slice ([`super::effect_areas`]); `None` before its start and from its end.
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {
