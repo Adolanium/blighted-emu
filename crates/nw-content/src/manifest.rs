@@ -477,7 +477,9 @@ mod tests {
         assert!(collision.made_at.ends_with('Z'), "{}", collision.made_at);
         assert!(collision.made_at_time().is_some());
         let readme = std::fs::read_to_string(layout.build_dir().join(README_FILE)).unwrap();
-        assert!(readme.contains("`mobs/mob-prefabs.json`: pack (capture-made"));
+        assert!(
+            readme.contains("`mobs/mob-prefabs.json`: capture (made from recorded retail play")
+        );
     }
 
     #[test]

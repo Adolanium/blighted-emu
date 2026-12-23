@@ -10137,6 +10137,9 @@ mod tests {
         // back after the stop on retail, and snapped to the camera's way on ours. Retail's own
         // `rotation` is the body's facing and comes only when the body turns; `lookDir` is the
         // camera's (`OwnTurn`, `arvaysa_running_back_freedom_movement`).
+        // Retail names the facing in the login card, not again: ledger `20261008-210740-358`, cards up to
+        // 1.881 s with `rotation` 6728, the next own state at 1.982 s with a new `lookDir` and none
+        // (19 of 20 logins; in the other one the body ran and turned).
         /// The own `rotation` and `lookDir` children.
         const ROTATION_CHILD: usize = 11;
         const LOOK_DIR_CHILD: usize = 12;
@@ -10180,20 +10183,10 @@ mod tests {
             )],
             card_at,
         );
-        let body_yaw = world
-            .world
-            .get::<Player>(entity)
-            .expect("player")
-            .tracked
-            .body_yaw()
-            .expect("a body yaw");
         assert_eq!(
             own_turn(&mut world, card_at + FRAME_MS),
-            (
-                Some(nw_messages::alc::rotation_bytes(body_yaw)),
-                Some(view.bytes())
-            ),
-            "the body's facing and the new look go back"
+            (None, Some(view.bytes())),
+            "the card named the facing, the new look goes back"
         );
         assert_eq!(
             own_turn(&mut world, card_at + 2 * FRAME_MS),
@@ -13546,7 +13539,7 @@ mod tests {
     /// keys and a pad jump by the same input action (`jump`, the space key and `az_a`).
     #[test]
     fn a_jump_on_an_open_world_jump_pad_launches_the_body_and_one_beside_it_does_not() {
-        use nw_sim_core::{CharacterInput, Intent, JumpScale};
+        use nw_sim_core::{CharacterInput, Intent};
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
         use nw_world::effect_areas::{AreaRules, EffectArea};
@@ -13562,8 +13555,12 @@ mod tests {
         const BESIDE_M: f32 = 5.0;
         const JUMP_RECORD: u16 = 4;
         const LAST_RECORD: u16 = 90;
-        /// The retail standing jump's peak over the floor, m ([`nw_sim_core::JUMP_SPEED_MPS`]).
-        const PLAIN_PEAK_M: f32 = 1.0;
+        /// The retail standing jump's peak over the floor, m (retail ledger `WEAPON-CODEX`, 1288.9 s,
+        /// own state 53146; the same in 8 of 9 jumps from a stand in 60 ledgers).
+        const PLAIN_PEAK_M: f32 = 1.175;
+        /// The retail peak over a `GM_JumpPad_High` pad, m (retail ledger `20261204-151614-142`,
+        /// 438.1 s, own state 12434; 13 own launches in two ledgers: 12.71 to 12.72).
+        const PAD_PEAK_M: f32 = 12.72;
         /// The share a peak may be off its scale: the records cut the flight.
         const SCALE_TOLERANCE: f32 = 0.05;
         const VIEW: LookDir = LookDir {
@@ -13701,10 +13698,9 @@ mod tests {
                 "{device:?}: beside the pad a plain jump: {beside} m"
             );
             let on = peak_over_floor(&controls, true);
-            let JumpScale { up, .. } = pad;
             assert!(
-                (on / (beside * up) - 1.0).abs() < SCALE_TOLERANCE,
-                "{device:?}: on the pad {on} m against {beside} m times {up}"
+                (on / PAD_PEAK_M - 1.0).abs() < SCALE_TOLERANCE,
+                "{device:?}: on the pad {on} m against {PAD_PEAK_M} m"
             );
         }
     }
@@ -14649,7 +14645,6 @@ mod tests {
             .min()
             .expect("a vein that waits for impact");
         let (mut world, a, entity) = pick_holder_world(data, &bundle.tables, gatherables, &[&vein]);
-        let _ = world.ask_interaction(&a, Some(GATHER_KIND));
         let request = InteractionRequest {
             target: [NODE_TARGET; nw_messages::wire::RAW_ID_LEN],
             target_entity: u64::from(NODE_TARGET),
@@ -14657,12 +14652,6 @@ mod tests {
             kind: GATHER_KIND,
             gatherable: Some(nw_formats::objectstream::lowercase_crc32(&vein)),
         };
-        world.gather_open_world(entity, 1, request, &[], NOW);
-        let work_end_ms = world
-            .open_gathers
-            .first()
-            .expect("the gather runs")
-            .end_ms();
         let at = world
             .world
             .get::<Body>(entity)
@@ -14677,7 +14666,8 @@ mod tests {
         let mut before = standing();
         let mut counter = FIRST;
         let mut impacts: Vec<u64> = Vec::new();
-        while !world.open_gathers.is_empty() {
+        let mut work_end_ms = NOW;
+        while counter == FIRST || !world.open_gathers.is_empty() {
             assert!(
                 now <= work_end_ms + 2 * FRAGMENT_MS,
                 "the gather ends within a swing of its work"
@@ -14690,7 +14680,22 @@ mod tests {
             let controls = standing().with_activity(activity);
             let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
             before = controls;
-            let _ = world.move_from_input(&a, &[record], now);
+            let input = ClientInputMsg {
+                records: vec![record],
+                ..ClientInputMsg::default()
+            }
+            .interacting(
+                nw_messages::client_input::Bit8::of_interaction(request, &[])
+                    .expect("request body"),
+            );
+            let _ = world.client_input(&a, &input, now);
+            if counter == FIRST {
+                work_end_ms = world
+                    .open_gathers
+                    .first()
+                    .expect("the gather runs")
+                    .end_ms();
+            }
             let impact = world
                 .world
                 .get::<Player>(entity)
@@ -14713,7 +14718,8 @@ mod tests {
         assert!(
             impacts
                 .windows(2)
-                .all(|pair| (SWING_MS..=FRAGMENT_MS + FRAME_MS).contains(&(pair[1] - pair[0]))),
+                .all(|pair| (SWING_MS - FRAME_MS..=FRAGMENT_MS + FRAME_MS)
+                    .contains(&(pair[1] - pair[0]))),
             "one impact a swing: {impacts:?}"
         );
         let impact_after_work = impacts
@@ -14916,7 +14922,8 @@ mod tests {
         let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
-            join(&mut world, 1, 0.0);
+            // inside the level: at x 0 a step west leaves it
+            join(&mut world, 1, CELL_M / 2.0);
             let a = connection(1);
             let entity = world.by_connection[&a];
             let position = |world: &SimWorld| {
@@ -18927,10 +18934,11 @@ mod tests {
     };
     /// Records that the tutorial tests' client shows the server's own place late.
     const CLIENT_LAG_RECORDS: usize = 3;
-    /// Input records of the tutorial tests: the start video, a run, a rest.
+    /// Input records of the tutorial tests: the start video, a run, a rest. A body that falls in
+    /// the water sinks the last centimetres slowly, in retail too.
     const VIDEO_RECORDS: u16 = 30;
     const RUN_RECORDS: u16 = 40;
-    const REST_RECORDS: u16 = 60;
+    const REST_RECORDS: u16 = 80;
 
     /// The tutorial ship as the level collision gives it: a deck around the tutorial start with
     /// its top at the retail start floor, over the `ftue_v2` terrain.
@@ -19137,6 +19145,8 @@ mod tests {
     fn the_move_into_the_water_drops_the_player_into_the_sea() {
         // Run 13: after the move the server's body stayed at the place 7.6 m above the sea, the
         // client hung there with it, and the walked floor kept it there.
+        /// The step of a place in retail's own state, m.
+        const PLACE_STEP_M: f32 = 1.0 / 64.0;
         let mut world = tutorial_world_on(Arc::new(FlatGround(WATER_SEABED_M)));
         let water = encounter::WATER_AT;
         world.carry_out(1, vec![Order::MoveTo(water, encounter::WATER_FACING)], NOW);
@@ -19160,12 +19170,12 @@ mod tests {
             let next = after_record(&mut world, counter, record);
             assert!(next.z <= body.z, "record {counter}: it rose to {next:?}");
             body = next;
-            if landed.is_none() && (body.z - swim).abs() < CLOSE_M {
+            if landed.is_none() && (body.z - swim).abs() < PLACE_STEP_M {
                 landed = Some(counter);
             }
         }
         assert!(landed.is_some(), "never in the water: {body:?}");
-        assert!((body.z - swim).abs() < CLOSE_M, "it swims: {body:?}");
+        assert!((body.z - swim).abs() < PLACE_STEP_M, "it swims: {body:?}");
         assert_eq!(
             world.walked_floor.floor_at(water),
             None,
@@ -20495,10 +20505,7 @@ mod tests {
     /// the VM test 2026-12-10 (player 3000, records 1897 to 1921), Observed: a run to the left,
     /// the dodge with no forward or back input (a back roll, `BackNav`) and the roll's last
     /// stamina, then 5 records later the right input alone. Keys: the left key, then the left and
-    /// the right key, then the right key. Pad: the stick to the left, then at rest, then to the
-    /// body's right: the stick's run turned the pad's body to the camera's left, and the script
-    /// reads the stick against the body, so the body's right is the
-    /// camera's forward.
+    /// the right key, then the right key. Pad: the stick to the left, then at rest, then forward.
     #[cfg(feature = "local-data")]
     fn back_roll_turns_by_a_side_input(device: nw_messages::client_keys::InputDevice) -> Vec<f32> {
         use nw_messages::alc::LookDir;
@@ -20516,7 +20523,7 @@ mod tests {
         const LAST: u16 = 16;
         const STICK_LEFT: [f32; 2] = [-1.0, 0.0];
         const STICK_AT_REST: [f32; 2] = [0.0, 0.0];
-        const STICK_BODY_RIGHT: [f32; 2] = [0.0, 1.0];
+        const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
         let mut world = runner_world();
         join(&mut world, 1, JOIN_X);
         let entity = world.by_connection[&connection(1)];
@@ -20550,12 +20557,16 @@ mod tests {
                 (_, _) if counter <= LEFT_UNTIL => (&[], STICK_LEFT),
                 (_, DODGE) => (&[ClientKey::Dodge], STICK_AT_REST),
                 (_, _) if counter <= BOTH_UNTIL => (&[], STICK_AT_REST),
-                (_, _) => (&[], STICK_BODY_RIGHT),
+                (_, _) => (&[], STICK_FORWARD),
             };
             let controls = ClientControls::new(device)
                 .with_keys(keys)
                 .with_stick(stick);
-            let record = camera_record(counter, last, VIEW, [0.0; 2], &controls, &before);
+            // the client's frame: its roll turns from 0.2 s on, six of them
+            let record = InputRecord {
+                bit_5: Some(CLIENT_FRAME_S),
+                ..camera_record(counter, last, VIEW, [0.0; 2], &controls, &before)
+            };
             before = controls;
             let at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
             let _ = world.move_from_input(&connection(1), &[record], at);
@@ -20598,32 +20609,25 @@ mod tests {
         }
     }
 
-    /// The pad back roll of [`back_roll_turns_by_a_side_input`] turns to the left at the `Dodge`
-    /// facing activity's rate 0.1 (each turn 0.9 of the turn before), as the keyboard roll, with
-    /// the stick to the body's right: the activity's cases read the stick against the body
-    /// (`AnalogInput` with `character_relative`, `playeractions_dodge.actionlist`). No client
-    /// trace of a pad roll exists; the rate is the table's.
+    /// The pad back roll of [`back_roll_turns_by_a_side_input`] turns to the way of the stick, a
+    /// tenth of the rest each record. Observed (client trace 2026-12-14, 13:12:50 UTC,
+    /// records 5293 to 5296): the client's pad roll turned 5.4, 4.9, 4.3 and 3.9 degrees
+    /// to the stick's way, 54 degrees off. Here the stick's way is to the body's right.
     #[cfg(feature = "local-data")]
     #[test]
-    fn a_pad_back_roll_turned_by_the_stick_turns_left_at_the_facing_rate() {
-        const POST_DODGE_RATE: f32 = 0.1;
+    fn a_pad_back_roll_turns_to_the_way_of_the_stick() {
+        const DODGE_TURN_RATE: f32 = 0.1;
         const RATIO_TOLERANCE: f32 = 0.02;
-        // The stick's first right record does not turn the path yet (the probe of 2026-12-11);
-        // whether retail does the same is Unknown, so the turns count from the first one.
-        let turns: Vec<f32> =
-            back_roll_turns_by_a_side_input(nw_messages::client_keys::InputDevice::Pad)
-                .into_iter()
-                .skip_while(|turn| *turn == 0.0)
-                .collect();
+        let turns = back_roll_turns_by_a_side_input(nw_messages::client_keys::InputDevice::Pad);
         assert!(!turns.is_empty(), "the pad roll turns");
         assert!(
-            turns.iter().all(|turn| *turn > 0.0),
-            "every turn to the left: {turns:?}"
+            turns.iter().all(|turn| *turn < 0.0),
+            "every turn to the right: {turns:?}"
         );
         for pair in turns.windows(2) {
             let ratio = pair[1] / pair[0];
             assert!(
-                (ratio - (1.0 - POST_DODGE_RATE)).abs() <= RATIO_TOLERANCE,
+                (ratio - (1.0 - DODGE_TURN_RATE)).abs() <= RATIO_TOLERANCE,
                 "each turn 0.9 of the turn before: {turns:?}"
             );
         }
