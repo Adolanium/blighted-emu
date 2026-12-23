@@ -52,7 +52,8 @@ use super::script_facts::{
     script_state,
 };
 use super::spell_place::ToldSpellPlace;
-use super::{Player, SimWorld, duel, unix_ns};
+use super::status_effects::OwnRecord;
+use super::{MAX_INPUT_FRAME_S, Player, SimWorld, duel, unix_ns};
 
 /// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
 /// Observed): the ability's aim view (`AimDownSightsAbility`), the strafe (`ForceStrafeNav`), the
@@ -483,6 +484,24 @@ pub(super) struct RecordFacts<'a> {
     pub(super) sea_level_m: f32,
 }
 
+/// The input records a client makes in a second, and with its input throttled.
+const RECORDS_PER_S: u64 = 30;
+const THROTTLED_RECORDS_PER_S: u64 = 20;
+
+impl RecordFacts<'_> {
+    /// The record as an effect of the script counts from it.
+    const fn own_record(&self) -> OwnRecord {
+        OwnRecord {
+            counter: self.counter,
+            per_second: if self.frame_s < MAX_INPUT_FRAME_S {
+                RECORDS_PER_S
+            } else {
+                THROTTLED_RECORDS_PER_S
+            },
+        }
+    }
+}
+
 /// What the run of one record left for the body and the world.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RecordRun {
@@ -678,8 +697,11 @@ pub(super) fn run_record(
 ) -> Result<RecordRun, MachineError> {
     let (now_ms, server_ms) = facts.at_ms;
     let (_, record_server_ms) = facts.clock_ms;
+    let own_record = facts.own_record();
     let rules = &content.status_effects;
-    player.status_effects.end_by_record(rules, record_server_ms);
+    player
+        .status_effects
+        .end_by_record(rules, own_record.counter, record_server_ms);
     let abilities_on = abilities_on(
         (data, content),
         (
@@ -892,9 +914,12 @@ pub(super) fn run_record(
     );
     let events = spend_costs(player, events, (data, tables), facts.at_ms);
     for id in status_effects {
-        player
-            .status_effects
-            .add_own(rules, id, (OWN_EFFECT_POTENCY, number), record_server_ms);
+        player.status_effects.add_own(
+            rules,
+            id,
+            (OWN_EFFECT_POTENCY, number),
+            (own_record, record_server_ms),
+        );
     }
     for end in status_effect_ends {
         player
