@@ -1783,7 +1783,8 @@ impl SimWorld {
     /// hit a living mob or a PvP foe lands as one hit. The client only names the targets: the
     /// script of the player on this server must fire the shot too ([`SpreadShots`]; a request
     /// that comes first waits for it), and each target must be where the shot can go from the
-    /// player's own body and look ([`SpreadReach`]). The
+    /// player's own body and look ([`SpreadReach`]). The script's own step takes the shell
+    /// (`ConsumeLoadedAmmo`), the request takes none. The
     /// answer names the radb shot of the clip the client fired ([`BasicAttack::ranged_attack`]):
     /// an Azoth Shrapnel Blast's while its strike plays, as its strike picked it by the upgrades
     /// the player holds ([`Vitals::shrapnel_blast`]); else the primary shot clip's whose
@@ -1879,10 +1880,6 @@ impl SimWorld {
         };
         if !player.spread.take(request, now_ms) {
             return Vec::new();
-        }
-        let fired = player.gear.as_mut().is_some_and(|gear| gear.fire(now_ms));
-        if !fired {
-            return refused(AttackRefusal::NoAmmo);
         }
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             // The blast fired its one shot; the next primary shot counts from a primary shot.
@@ -4840,6 +4837,33 @@ pub(super) mod tests {
                 .spread_shot_fired(entity, NOW + SPREAD_WAIT_MS)
                 .is_none()
         );
+    }
+
+    /// A shot takes one shell, by the script's step alone, and the last one still lands. Observed
+    /// (retail, [`shot_records`]): two shots, then a reload. The request took one more, so the
+    /// owner's gun was empty after each shot (client trace 2026-12-23, records 6859 and 6882).
+    #[test]
+    fn a_shot_request_takes_no_shell_of_its_own() {
+        const ONE_SHELL: Option<u32> = Some(1);
+        let mut world = shooter_at(NEAR_MOB_X);
+        let entity = world.by_connection[&connection(1)];
+        for (left, frame) in (0..BLUNDERBUSS_SHOTS)
+            .rev()
+            .zip((FIRST_SHOT_FRAME..).step_by(usize::from(SHOT_RECORDS)))
+        {
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                gear.take_loaded(ONE_SHELL, NOW);
+            }
+            let results = fire_spread(&mut world, &shot_at_frame(ONE_HIT_PELLETS, frame), NOW);
+            assert!(
+                matches!(results.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
+                "{results:?}"
+            );
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.gear.as_ref().and_then(Gear::held_loaded), Some(left));
+        }
     }
 
     /// The hand follows the client's own weapon keys only: a shot request while the blade is in

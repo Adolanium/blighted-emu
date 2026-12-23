@@ -864,27 +864,10 @@ impl Gear {
             .map(|index| self.ammo[index].loaded)
     }
 
-    /// Fires one shot of the drawn option at `now_ms`; whether one was loaded. The last shot
-    /// starts the reload (retail: loaded again 1.0 to 5 s after the second shot).
-    pub(super) fn fire(&mut self, now_ms: u64) -> bool {
-        let Some(index) = self.held_option().and_then(ammo_index) else {
-            return false;
-        };
-        let ammo = &mut self.ammo[index];
-        if ammo.loaded == 0 {
-            return false;
-        }
-        ammo.loaded -= 1;
-        if ammo.loaded == 0 {
-            ammo.reload_at_ms = Some(now_ms.saturating_add(ammo.reload_ms));
-        }
-        true
-    }
-
     /// Loads the weapon in the hand with `load` at `now_ms`, as an action's `SetLoadedAmmo`
     /// says ([`AmmoLoad`]): a full load, or a count, which may pass what the weapon holds (the
     /// Mortar Shot loads 3 shots into a blunderbuss of 2). A loaded weapon waits for no reload;
-    /// an emptied one is loaded again as after its last shot ([`Gear::fire`]). Whether the hand
+    /// an emptied one is loaded again after its reload. Whether the hand
     /// holds a weapon with loaded shots.
     pub(super) fn load_held(&mut self, load: AmmoLoad, now_ms: u64) -> bool {
         let Some(index) = self.held_option().and_then(ammo_index) else {
@@ -903,7 +886,8 @@ impl Gear {
     }
 
     /// Takes `count` shots, or every shot, out of the weapon in the hand at `now_ms`, as a step
-    /// of the script asks (`ConsumeLoadedAmmo`).
+    /// of the script asks (`ConsumeLoadedAmmo`). The last one starts the reload (retail: loaded
+    /// again 1.0 to 5 s after the second shot).
     pub(super) fn take_loaded(&mut self, count: Option<u32>, now_ms: u64) {
         let Some(loaded) = self.held_loaded().filter(|loaded| *loaded > 0) else {
             return;
@@ -2718,16 +2702,15 @@ pub(crate) mod tests {
         assert!(!gear.hands().attached);
         gear.tick_hands(NOW + ATTACH_MS, 0);
         assert!(gear.hands().attached, "in the hand after the attach time");
-        assert!(gear.fire(NOW));
-        assert!(gear.fire(NOW));
-        assert!(!gear.fire(NOW), "empty after two shots");
+        gear.take_loaded(ONE_SHOT, NOW);
+        gear.take_loaded(ONE_SHOT, NOW);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(0));
         gear.tick_hands(NOW + RELOAD_MS - 1, 0);
-        assert!(!gear.fire(NOW + RELOAD_MS - 1));
+        assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(0));
         gear.tick_hands(NOW + RELOAD_MS, 0);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS));
         // The same weapon again keeps its shots; arming checks only changed slots.
-        assert!(gear.fire(NOW + RELOAD_MS));
+        gear.take_loaded(ONE_SHOT, NOW + RELOAD_MS);
         gear.arm(|_| Some((SHOTS, RELOAD_MS)), TIME_NS);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS - 1));
     }
@@ -2767,7 +2750,7 @@ pub(crate) mod tests {
         gear.draw(0, NOW, TIME_NS);
         assert!(gear.load_held(AmmoLoad::Count(MORTAR_SHOTS), NOW));
         assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS));
-        assert!(gear.fire(NOW));
+        gear.take_loaded(ONE_SHOT, NOW);
         assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS - 1));
         assert!(gear.load_held(AmmoLoad::Count(0), NOW));
         gear.tick_hands(NOW + RELOAD_MS - 1, 0);
@@ -2778,12 +2761,14 @@ pub(crate) mod tests {
             Some(SHOTS),
             "loaded again after its reload"
         );
-        assert!(gear.fire(NOW + RELOAD_MS));
-        assert!(gear.fire(NOW + RELOAD_MS));
+        gear.take_loaded(None, NOW + RELOAD_MS);
         assert!(gear.load_held(AmmoLoad::Full, NOW + RELOAD_MS));
         gear.tick_hands(NOW + 2 * RELOAD_MS, 0);
         assert_eq!(gear.held_loaded(), Some(SHOTS), "full, no reload left");
     }
+
+    /// One shot out of the loaded ones.
+    const ONE_SHOT: Option<u32> = Some(1);
 
     /// The kit gear with its sword a gun of `shots` shots and a reload of `reload_ms`, armed at
     /// `time_ns`.

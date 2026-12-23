@@ -43,9 +43,6 @@ pub enum AttackRefusal {
     /// The shot has no aim: the client sent no view and holds no lock-on.
     #[error("no aim")]
     NoAim,
-    /// The weapon has no shot loaded.
-    #[error("no shot loaded")]
-    NoAmmo,
     /// The target fights on the attacker's side: an Outpost Rush summon of the attacker's team
     /// ([`crate::mob_ai::TreeMind::spares`]).
     #[error("the target is on the attacker's side")]
@@ -66,7 +63,6 @@ impl AttackRefusal {
             Self::OutOfReach => "out_of_reach",
             Self::TooFast => "too_fast",
             Self::NoAim => "no_aim",
-            Self::NoAmmo => "no_ammo",
             Self::OwnSide => "own_side",
         }
     }

@@ -562,7 +562,7 @@ impl SimWorld {
     }
 
     /// Fires one shot event along the player's aim. The hit scan of a weapon with a spread shot
-    /// lands by its client's own shot request ([`SimWorld::spreadshot`]), which takes its ammo.
+    /// lands by its client's own shot request ([`SimWorld::spreadshot`]).
     fn script_shot(
         &mut self,
         (batch, connection): (&ScriptBatch, &ConnectionRef),
