@@ -38,7 +38,7 @@ use nw_content::shop::ShopCatalog;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
     MODIFY_STATUS_EFFECT_KIND, OPEN_MAP_KIND, PLAY_CINEMATIC_VIDEO_KIND,
-    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
+    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TIP_PERFORMERS_KIND,
     TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
@@ -5282,6 +5282,7 @@ impl SimWorld {
             // The 3730 beside it opens the chest ([`Self::use_housing_item`]); retail sends this
             // request no 3743 (`3v3_arena_group` 25.071 s, `Hive_Container` 198.659 s).
             housing_states::HOUSING_ITEM_KIND => {}
+            TIP_PERFORMERS_KIND => self.tip_performers(entity, number, request, name),
             // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
             // once (3743 status 1); its interact tags count at the client's end after the
             // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's

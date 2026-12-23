@@ -258,6 +258,9 @@ pub enum Bit8 {
     Body(Vec<u8>),
 }
 
+/// The interaction kind of a tip for the performers of a performance (`InteractionUIActions` value
+/// 83, `TipPerformers`). No capture holds a request of it.
+pub const TIP_PERFORMERS_KIND: u8 = 83;
 /// The interaction kind that takes down a structure its player placed (`InteractionUIActions` value
 /// 2, `PickupBuildable`; Observed: `RS_offensive_war` 881.487 s, a placed platform cannon).
 pub const PICKUP_BUILDABLE_KIND: u8 = 2;

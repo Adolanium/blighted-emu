@@ -38,6 +38,8 @@ pub(super) enum CoinReason {
     Respec,
     /// A house purchase or its tax.
     Housing,
+    /// A tip for a performer: given, paid out or given back ([`super::music`]).
+    Tip,
     /// The company treasury (social service).
     Treasury,
     /// A staff take (a rollback).
@@ -63,6 +65,7 @@ impl CoinReason {
             Self::Repair => "repair",
             Self::Respec => "respec",
             Self::Housing => "housing",
+            Self::Tip => "tip",
             Self::Treasury => "treasury",
             Self::StaffTake => "staff_take",
             Self::GmSet => "gm_set",
