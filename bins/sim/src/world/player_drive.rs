@@ -32,6 +32,7 @@ use nw_world::WorldFile;
 use super::gathering::tests::{place_nodes, request};
 use super::level_flow::AchievementRules;
 use super::progression::Masteries;
+use super::status_effects::PLAIN_POTENCY;
 use super::tests::{
     CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
     world_with_combat,
@@ -615,6 +616,50 @@ fn a_sprint_on_a_road_is_faster() {
         (faster - ROAD_SPRINT_SPEED_MOD).abs() < SHARE_NEAR,
         "{on} m on a road, {off} m off it"
     );
+}
+
+/// With the sprint delay on, a walk with a drawn weapon is slow: the client clears `IfCanSprint`
+/// for each `NoSprint` effect (`FUN_142a2e1a0`) and its walk (`FUN_1423fd8e0`) then goes at 3.25
+/// m/s (live client trace 2026-12-23, bow records 1199 to 1203), else at 4.0 (records 1137 to 1144).
+#[test]
+fn the_sprint_delay_slows_a_walk_with_a_drawn_weapon() {
+    const TO_WALK: usize = 10;
+    const WALKED: usize = 5;
+    const NEAR_MPS: f32 = 0.05;
+    let bow = installed()
+        .weapons
+        .iter()
+        .find(|(_, class)| class.contains("Bow"))
+        .expect("a bow");
+    for (delayed, client_mps) in [(true, 3.25), (false, 4.0)] {
+        let mut drive = Drive::new(&[&bow.0], false);
+        drive.tap(ClientKey::Weapon1, REST);
+        drive.ends("draw");
+        if delayed {
+            let server_ms = SERVER_AHEAD_MS + drive.now_ms;
+            let rules = &installed().content.status_effects;
+            let on = drive.player_mut().status_effects.add_by_id(
+                rules,
+                "Sprint_Delay_Timer",
+                PLAIN_POTENCY,
+                PLAYER,
+                server_ms,
+            );
+            assert!(on, "the delay is on");
+        }
+        drive.hold(&[ClientKey::Forward], TO_WALK);
+        let from = drive.at();
+        drive.hold(&[ClientKey::Forward], WALKED);
+        drive.ends("walk");
+        assert_no_error(&drive.errors);
+        // A few records.
+        #[allow(clippy::cast_precision_loss)]
+        let mps = from.horizontal_distance(drive.at()) / (WALKED as f32 * FRAME_S);
+        assert!(
+            (mps - client_mps).abs() < NEAR_MPS,
+            "{mps} m/s, delayed {delayed}"
+        );
+    }
 }
 
 /// The stance and the movement accuracy of the guns and the bow follow what the script plays: the

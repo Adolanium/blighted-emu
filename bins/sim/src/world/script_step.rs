@@ -824,7 +824,7 @@ pub(super) fn run_record(
         facts.record,
         facts.frame_s,
         RunnerFacts {
-            control: control_byte(player.status_effects.script_control(rules)),
+            control: control_byte(player.status_effects.control(rules)),
             body,
             gear: &gear,
             state,
