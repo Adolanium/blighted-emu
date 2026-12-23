@@ -167,14 +167,39 @@ pub enum GameplayConfigError {
 /// with its default (the table's entry `0x60`: the name, the default); it gives these 1 and every
 /// other switch the player script asks for 0 (`javelin.jumppad-auto-enabled`,
 /// `javelin.enable-mount-speed-test`).
-pub const CLIENT_SWITCHES_ON: [&str; 7] = [
+pub const CLIENT_SWITCHES_ON: [&str; 12] = [
     "javelin.enable-ammoless-weapons",
+    "javelin.enable-camera-lock-break-angle-camera-facing",
+    "javelin.enable-camera-lock-break-angle-enabled-all-states",
+    "javelin.enable-camera-lock-break-angle-enabled-pve",
+    "javelin.enable-camera-lock-break-angle-enabled-pvp",
     "javelin.enable-hold-conditions-for-abilities",
     "javelin.enable-inventory-while-running",
     "javelin.enable-running-on-roads",
     "javelin.enable-santorini",
+    "javelin.fishing.enable-fishing",
     "javelin.musical-performances.enabled",
     "javelin.player-enable-air-control",
+];
+
+/// The numbers the player script asks for, with the client's own value when no layer sets them
+/// (`FUN_14616d7b0`, the table's entry `0x50`: the name, the default).
+pub const CLIENT_NUMBERS: [(&str, f32); 12] = [
+    ("javelin.camera-lock-target-facing-speed-scale-pve", 1.0),
+    ("javelin.camera-lock-target-facing-speed-scale-pvp", 0.5),
+    ("javelin.enable-camera-lock-break-angle-deg-pve", 90.0),
+    ("javelin.enable-camera-lock-break-angle-deg-pvp", 90.0),
+    (
+        "javelin.enable-camera-lock-break-angle-grace-time-in-seconds",
+        1.0,
+    ),
+    ("javelin.enable-camera-lock-break-angle-offset", 1.5),
+    ("javelin.jumppad-scalar-override", 0.0),
+    ("javelin.mount-force-walk-area-speed-bonus", 2.0),
+    ("javelin.mount-lerp-to-offroad-from-onroad-seconds", 1.0),
+    ("javelin.mount-override-max-speed", 0.0),
+    ("javelin.mount-remain-onroad-when-offroad-seconds", 1.0),
+    ("javelin.mount-speed-max-speed-scale", 2.0),
 ];
 
 /// The layers merged into one key stack: every leaf by its dotted key.
@@ -203,6 +228,19 @@ impl KeyStack {
     pub fn client_switch(&self, key: &str) -> Option<bool> {
         self.get(key)
             .map_or_else(|| Some(CLIENT_SWITCHES_ON.contains(&key)), Value::as_bool)
+    }
+
+    /// The number `key` as the client has it: the layers' value, else the client's own
+    /// ([`CLIENT_NUMBERS`]). `None` when a layer's value is not a number, or the client's is not
+    /// known.
+    // The client keeps it as an f32.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn client_number(&self, key: &str) -> Option<f32> {
+        if let Some(value) = self.get(key) {
+            return value.as_f64().map(|number| number as f32);
+        }
+        let own = CLIENT_NUMBERS.iter().find(|(name, _)| *name == key);
+        own.map(|(_, number)| *number)
     }
 
     fn bool(&self, key: &'static str) -> Result<Option<bool>, GameplayConfigError> {

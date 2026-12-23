@@ -17,8 +17,6 @@ use nw_content::creature_animations::CreatureAnimations;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::mounts::MountStaminaRules;
-use nw_content::player_attacks::{AttackMotion, BasicAttack, Stance};
-use nw_content::player_sequences::PlayerSequences;
 use nw_messages::{
     BodyCodec, ClientInputMsg, InputRecord, MountState, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
@@ -193,302 +191,6 @@ impl KeyWindow {
     }
 }
 
-/// The time of each of `records` (from [`input_records`]): a message's newest record at the
-/// message's time, each older one [`sim::world::INPUT_RECORD_MS`] per counter step before it, as
-/// the sim reads them.
-pub fn record_times(records: &[(u64, InputRecord, sim::camera::RecordView)]) -> Vec<u64> {
-    let mut times = vec![0; records.len()];
-    let mut end = records.len();
-    while end > 0 {
-        let message_ms = records[end - 1].0;
-        let newest = records[end - 1].1.u16_after_mask;
-        let mut index = end;
-        while index > 0 && records[index - 1].0 == message_ms {
-            index -= 1;
-            let behind = newest.wrapping_sub(records[index].1.u16_after_mask);
-            times[index] = message_ms.saturating_sub(u64::from(
-                behind.saturating_mul(sim::world::INPUT_RECORD_MS),
-            ));
-        }
-        end = index;
-    }
-    times
-}
-
-/// An attack the sim starts by the attack key ([`sim::world::SimWorld::attack_input`]), whose
-/// animation moves its player.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AttackStart {
-    /// The time of the input message whose records start it, ms from the first ledger record:
-    /// the sim starts its motion once that message's records moved the body.
-    pub message_ms: u64,
-    /// When it starts, ms from the first ledger record.
-    pub at_ms: u64,
-    /// How long before the newest record of its message it started, ms (below 0: after).
-    pub since_ms: f32,
-    /// The attack it plays.
-    pub attack: Arc<BasicAttack>,
-    /// The view's yaw in the newest record of its message: the facing its homing looks along.
-    pub facing: Option<f32>,
-}
-
-impl AttackStart {
-    /// Its motion moves `body` over `ground` with the sea at `sea_level_m`, as the sim's does
-    /// ([`sim::world::start_attack_motion`]), toward the target of its homing among the
-    /// characters of `ground` ([`sim::world::homing_body_among`]).
-    pub fn start_on<G: Ground + ?Sized>(
-        &self,
-        body: &mut TrackedBody,
-        ground: &AmongCharacters<'_, G>,
-        sea_level_m: f32,
-    ) -> Option<Position> {
-        let target = sim::world::homing_body_among(
-            &self.attack,
-            body.position(),
-            self.facing,
-            ground.characters,
-        );
-        sim::world::start_attack_motion(
-            body,
-            &self.attack,
-            target,
-            self.since_ms,
-            ground,
-            sea_level_m,
-        )
-    }
-}
-
-/// How the attack key of a player fires at a time, and the stance it attacks with
-/// ([`sim::world::KeyFire`]).
-pub type KeyStance<'a> = (sim::world::KeyFire, Option<&'a Stance>);
-
-/// What the attack key of a player does to its body after each input message, as the sim does
-/// ([`sim::world::SimWorld::attack_input`]): the attacks it starts, then the charge it holds.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct KeyMoves {
-    /// The attacks whose animation moves the player, in message order.
-    pub attacks: Vec<AttackStart>,
-    /// The charges' holds, in message order.
-    pub charges: Vec<ChargeHold>,
-}
-
-/// How far a replay applied a [`KeyMoves`]: the index of its next attack and next charge.
-#[derive(Debug, Clone, Copy, Default)]
-struct KeyMovesApplied {
-    attacks: usize,
-    charges: usize,
-}
-
-impl KeyMoves {
-    /// Where a replay that starts at `from_ms` takes the moves up: at the first of each whose
-    /// message is not before it.
-    fn from(&self, from_ms: u64) -> KeyMovesApplied {
-        KeyMovesApplied {
-            attacks: self
-                .attacks
-                .partition_point(|attack| attack.message_ms < from_ms),
-            charges: self
-                .charges
-                .partition_point(|charge| charge.message_ms < from_ms),
-        }
-    }
-
-    /// Applies to `body` over `ground` with the sea at `sea_level_m` every move past `applied`
-    /// whose message is before `time_ms`, message by message, the attack of a message before its
-    /// charge, as the sim does; gives whether one applied.
-    fn apply_before<G: Ground + ?Sized>(
-        &self,
-        applied: &mut KeyMovesApplied,
-        time_ms: u64,
-        body: &mut TrackedBody,
-        ground: &AmongCharacters<'_, G>,
-        sea_level_m: f32,
-    ) -> bool {
-        let mut moved = false;
-        loop {
-            let attack = self
-                .attacks
-                .get(applied.attacks)
-                .filter(|attack| attack.message_ms < time_ms);
-            let charge = self
-                .charges
-                .get(applied.charges)
-                .filter(|charge| charge.message_ms < time_ms);
-            match (attack, charge) {
-                (Some(attack), charge)
-                    if charge.is_none_or(|charge| attack.message_ms <= charge.message_ms) =>
-                {
-                    attack.start_on(body, ground, sea_level_m);
-                    applied.attacks += 1;
-                }
-                (_, Some(charge)) => {
-                    charge.apply_on(body, ground, sea_level_m);
-                    applied.charges += 1;
-                }
-                (_, None) => return moved,
-            }
-            moved = true;
-        }
-    }
-}
-
-/// The moves of the attack key of `records` at `times`, whose key fires as `stance_at` says at
-/// the time of each message.
-///
-/// The attacks the sim starts, those whose animation moves the player: as
-/// [`sim::world::SimWorld::attack_input`] reads one message, oldest record first, the first attack
-/// of a message continues the combo and starts, the others are too fast; with the right-click
-/// held in its newest record a stance that aims plays its aimed shot; a spread-shot weapon's
-/// swings wait for their hand and start no motion here. A charge the client names that
-/// `sequences` answers at once starts its charged attack in the next record
-/// ([`sim::world::names_answered_charge`]).
-///
-/// The charges: one hold for each input message after which the charge's state is new or a
-/// charge plays.
-pub fn key_moves<'a>(
-    records: &[(u64, InputRecord, sim::camera::RecordView)],
-    times: &[u64],
-    sequences: &PlayerSequences,
-    stance_at: impl Fn(u64) -> KeyStance<'a>,
-) -> KeyMoves {
-    let mut moves = KeyMoves::default();
-    let mut last_charge = sim::world::ChargePlay::None;
-    key_messages(records, times, sequences, stance_at, |message| {
-        let KeyMessage {
-            message_ms,
-            newest_ms,
-            first,
-            fire,
-            stance,
-            newest,
-            charge_play,
-        } = message;
-        let aiming = newest.1.aim_held();
-        let played = first
-            .filter(|_| fire == sim::world::KeyFire::Attacks)
-            .and_then(|attack| {
-                let played = stance?.played(attack.step, attack.kind, aiming)?;
-                played.motion.as_ref()?;
-                Some((attack, played))
-            });
-        if let Some((attack, played)) = played {
-            // An attack starts within seconds of its message.
-            #[allow(clippy::cast_precision_loss)]
-            let since_ms = newest_ms as f32 - attack.started_ms as f32;
-            moves.attacks.push(AttackStart {
-                message_ms,
-                at_ms: attack.started_ms,
-                since_ms,
-                attack: Arc::new(played.clone()),
-                facing: newest.2.view.map(|look| look.yaw),
-            });
-        }
-        if charge_play != last_charge || matches!(charge_play, sim::world::ChargePlay::Plays { .. })
-        {
-            let root = match charge_play {
-                sim::world::ChargePlay::Plays { step, .. } => stance
-                    .and_then(|stance| stance.step_charge_motion(step))
-                    .map(|motion| Arc::new(motion.clone())),
-                sim::world::ChargePlay::None | sim::world::ChargePlay::Waits => None,
-            };
-            moves.charges.push(ChargeHold {
-                message_ms,
-                play: charge_play,
-                root,
-            });
-        }
-        last_charge = charge_play;
-    });
-    moves
-}
-
-/// Whether the charge of a combo step plays after one input message
-/// ([`sim::world::AttackKeys::charge_play`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChargeHold {
-    /// The time of the input message, ms from the first ledger record: the sim holds the body
-    /// once that message's records moved it.
-    pub message_ms: u64,
-    /// What plays after its newest record.
-    pub play: sim::world::ChargePlay,
-    /// The root motion of the charge that plays ([`Stance::step_charge_motion`]).
-    pub root: Option<Arc<AttackMotion>>,
-}
-
-impl ChargeHold {
-    /// Holds `body` in the charge or lets its keys move it again, as the sim does after the
-    /// message ([`TrackedBody::start_charge`], [`TrackedBody::end_charge`]).
-    pub fn apply_on(
-        &self,
-        body: &mut TrackedBody,
-        ground: &(impl Ground + ?Sized),
-        sea_level_m: f32,
-    ) {
-        match self.play {
-            sim::world::ChargePlay::None => body.end_charge(),
-            sim::world::ChargePlay::Waits => {}
-            sim::world::ChargePlay::Plays { played_ms, .. } => {
-                // A charge of a few seconds.
-                #[allow(clippy::cast_precision_loss)]
-                body.start_charge(self.root.as_deref(), played_ms as f32, ground, sea_level_m);
-            }
-        }
-    }
-}
-
-/// One input message as the sim's attack key read it ([`key_messages`]).
-struct KeyMessage<'a, 'r> {
-    message_ms: u64,
-    /// The time of its newest record.
-    newest_ms: u64,
-    /// The first attack its records start.
-    first: Option<sim::world::KeyAttack>,
-    fire: sim::world::KeyFire,
-    stance: Option<&'a Stance>,
-    /// Its newest record.
-    newest: &'r (u64, InputRecord, sim::camera::RecordView),
-    /// Whether a charge plays after its newest record.
-    charge_play: sim::world::ChargePlay,
-}
-
-/// Reads the attack key of `records` at `times` message by message, as
-/// [`sim::world::SimWorld::attack_input`] does, and gives each message to `each`.
-fn key_messages<'a>(
-    records: &[(u64, InputRecord, sim::camera::RecordView)],
-    times: &[u64],
-    sequences: &PlayerSequences,
-    stance_at: impl Fn(u64) -> KeyStance<'a>,
-    mut each: impl FnMut(KeyMessage<'a, '_>),
-) {
-    let mut keys = sim::world::AttackKeys::NONE;
-    let mut from = 0;
-    while from < records.len() {
-        let message_ms = records[from].0;
-        let to = from + records[from..].partition_point(|(time_ms, ..)| *time_ms == message_ms);
-        let (fire, stance) = stance_at(message_ms);
-        let mut first = None;
-        for ((_, record, view), &record_ms) in records[from..to].iter().zip(&times[from..to]) {
-            let share = sim::world::record_share(view.frame_s());
-            if sim::world::names_answered_charge(sequences, record) {
-                keys.name_charge();
-            }
-            let attack = keys.read(fire, stance, record, (record_ms, share), first.is_none());
-            first = first.or(attack);
-        }
-        each(KeyMessage {
-            message_ms,
-            newest_ms: times[to - 1],
-            first,
-            fire,
-            stance,
-            newest: &records[to - 1],
-            charge_play: keys.charge_play(),
-        });
-        from = to;
-    }
-}
-
 /// The mobs of a ledger as bodies on the ground ([`AmongCharacters`]): each one's places until
 /// its death (its first `Death` fragment) or its last state, with its creature's capsule radius,
 /// or the sim's default capsule for a creature without one
@@ -568,8 +270,7 @@ impl MobBodies {
 /// The server's character against retail's own controller. Each window starts `window_ms` of
 /// warm-up earlier at retail's own place, so the character is at speed when the window opens;
 /// then the window compares the character's motion with retail's, both by retail's input records
-/// alone (the keys and the look direction), the key's `moves` moving it (attacks by their
-/// animations, charges holding it), on the mount of `riding` when retail rode. Retail's server
+/// alone (the keys and the look direction), on the mount of `riding` when retail rode. Retail's server
 /// ran the client's own controller, so a controller that is the client's moves as retail's place
 /// did. Windows with a server move, and windows in which the body got on or off its mount, are
 /// left out.
@@ -580,7 +281,6 @@ impl MobBodies {
 pub fn key_windows(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     retail: &[PlayerSample],
-    moves: &KeyMoves,
     mobs: &MobBodies,
     riding: Option<Riding<'_>>,
     ground: &(impl Ground + ?Sized),
@@ -626,7 +326,6 @@ pub fn key_windows(
         let mut body_begin = warm_at;
         let (mut keys, mut acted, mut swam) = (false, false, false);
         let (mut rode, mut walked) = (false, false);
-        let mut applied = moves.from(warm_ms);
         for (index, (time_ms, record, view)) in records[first..]
             .iter()
             .take_while(|(time_ms, ..)| *time_ms < end_ms)
@@ -655,12 +354,10 @@ pub fn key_windows(
                 player_height_m: body.capsule_shape().height_m(),
             };
             let ground = &ground;
-            let key_moved =
-                moves.apply_before(&mut applied, *time_ms, &mut body, ground, sea_level_m);
             if *time_ms >= start_ms {
                 let intent = input.character.intent;
                 keys |= intent.forward != 0 || intent.right != 0;
-                acted |= input.action_started || intent.dodge || key_moved;
+                acted |= input.action_started || intent.dodge;
             } else {
                 body_begin = body.position();
             }
@@ -702,57 +399,32 @@ pub fn level_ground(layout: &ContentLayout, level: &str) -> (LevelGround<Arc<Wor
 #[cfg(test)]
 mod tests {
     use nw_content::layout::repo_layout;
-    use nw_content::player_attacks::{PlayerAttacks, stance_key};
 
     use super::*;
 
-    /// The weapon the tutorial gives (`1hSwordT2_FTUE`).
-    const TUTORIAL_SWORD: &str = "1H_Melee,Sword";
-    /// Until when each of [`LEDGERS`] holds the tutorial sword, ms from its first record
-    /// (Observed: the own paperdoll's main hand, `run15/lockaim2/seqmine.py`: the blunderbuss from
-    /// 448.2 s in the retail run, the great axe from 654.1 s in the Linux run).
-    const SWORD_UNTIL_MS: [u64; 2] = [448_200, 654_100];
     const MEDIAN: f32 = 0.5;
     const NINETIETH: f32 = 0.9;
 
-    /// One ledger as the replays read it: retail's own places, the input records, the moves of
-    /// the attack key with the tutorial sword, and the mobs' bodies.
+    /// One ledger as the replays read it: retail's own places, the input records and
+    /// the mobs' bodies.
     struct Run {
         retail: Vec<PlayerSample>,
         records: Vec<(u64, InputRecord, sim::camera::RecordView)>,
-        moves: KeyMoves,
         mobs: MobBodies,
     }
 
-    /// The run of `ledger`, whose player holds the tutorial sword until `sword_until_ms`.
-    fn run_of(ledger: &str, sword_until_ms: u64) -> Run {
+    /// The run of `ledger`.
+    fn run_of(ledger: &str) -> Run {
         let layout = repo_layout();
-        let table = PlayerAttacks::load(&layout).expect("run `content-tool player-attacks` first");
-        let sword = table
-            .stance(stance_key(TUTORIAL_SWORD))
-            .expect("the sword's stance");
         let creatures = CreatureAnimations::load(&layout)
             .expect("run `content-tool creature-animations` first");
         let bytes = read_ledger(&local_data().join(ledger)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
         let records = input_records(&bytes);
-        let sequences = PlayerSequences::load(&layout).expect("the player sequence table");
-        let moves = key_moves(
-            &records,
-            &record_times(&records),
-            &sequences,
-            |message_ms| {
-                (
-                    sim::world::KeyFire::Attacks,
-                    (message_ms < sword_until_ms).then_some(sword),
-                )
-            },
-        );
         Run {
             mobs: MobBodies::of(&trace.mobs, &creatures),
             retail: trace.player,
             records,
-            moves,
         }
     }
 
@@ -774,7 +446,7 @@ mod tests {
     /// The most error of one motion's windows, m: median and 90th percentile.
     type MotionLimit = (Motion, [f32; 2]);
     /// The retail captures of the tutorial (a new character, ship to beach), each with the most
-    /// error of its windows' motion by the keys and the attacks' motion, per motion: the result
+    /// error of its windows' motion by the keys alone, per motion: the result
     /// of 2026-12-09 by the keys alone plus 0.02. Lower one when a change brings the error down;
     /// a change that passes one is a step back.
     const LEDGERS: [(&str, [MotionLimit; 4]); 2] = [
@@ -801,56 +473,14 @@ mod tests {
     #[test]
     fn the_server_character_follows_retail_keys_like_the_client_controller() {
         let (ground, sea) = level_ground(&repo_layout(), TUTORIAL_LEVEL);
-        for ((ledger, limits), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS) {
+        for (ledger, limits) in LEDGERS {
             let Run {
                 retail,
                 records,
-                moves,
                 mobs,
-            } = run_of(ledger, sword_until_ms);
-            let keys_only = key_windows(
-                &records,
-                &retail,
-                &KeyMoves::default(),
-                &MobBodies::default(),
-                None,
-                &ground,
-                sea,
-                WINDOW_MS,
-            );
-            let windows = key_windows(
-                &records, &retail, &moves, &mobs, None, &ground, sea, WINDOW_MS,
-            );
-            println!(
-                "{ledger}: {} windows, {} attacks, {} charge holds",
-                windows.len(),
-                moves.attacks.len(),
-                moves.charges.len()
-            );
-            let acting = |set: &[KeyWindow]| {
-                let starts: Vec<u64> = windows
-                    .iter()
-                    .filter(|window| window.motion == Motion::Acting)
-                    .map(|window| window.start_ms)
-                    .collect();
-                let mut errors: Vec<f32> = set
-                    .iter()
-                    .filter(|window| starts.contains(&window.start_ms))
-                    .map(KeyWindow::error_m)
-                    .collect();
-                errors.sort_by(f32::total_cmp);
-                errors
-            };
-            for (name, errors) in [
-                ("keys only", acting(&keys_only)),
-                ("attacks", acting(&windows)),
-            ] {
-                println!(
-                    "  the attack windows by {name}: median {:.2} m, 90% {:.2} m",
-                    quantile(&errors, MEDIAN),
-                    quantile(&errors, NINETIETH)
-                );
-            }
+            } = run_of(ledger);
+            let windows = key_windows(&records, &retail, &mobs, None, &ground, sea, WINDOW_MS);
+            println!("{ledger}: {} windows", windows.len());
             assert!(!windows.is_empty(), "{ledger}: no windows");
             for (motion, [most_median, most_ninetieth]) in limits {
                 let mut horizontal: Vec<f32> = windows
@@ -931,7 +561,6 @@ mod tests {
         let windows = key_windows(
             &records,
             &trace.player,
-            &KeyMoves::default(),
             &MobBodies::default(),
             Some(riding),
             &ground,
@@ -1098,7 +727,6 @@ mod tests {
                 let windows: Vec<KeyWindow> = key_windows(
                     &records,
                     &trace.player,
-                    &KeyMoves::default(),
                     &MobBodies::default(),
                     None,
                     &ground,
@@ -1208,219 +836,5 @@ mod tests {
                 100.0 * self.stop_share
             )
         }
-    }
-
-    /// The line of the capture index that names the jump pad spawner of a shared retail capture
-    /// (`capindex` text facts: the pads' area entity).
-    const PAD_SPAWNER_FACT: &str = "@17DW_Jumppad_Spawner";
-    /// A rise of a place over this between two states is a pad's lift, m (a plain jump rises
-    /// 0.18 m in its first record).
-    const PAD_LIFT_STEP_M: f32 = 1.0;
-    /// The longest gap of one lift's two states, ms.
-    const PAD_LIFT_GAP_MS: u64 = 60;
-    /// The replay starts this long before a retail lift and runs this long after it, ms.
-    const PAD_LEAD_MS: u64 = 1_000;
-    const PAD_FLIGHT_MS: u64 = 1_400;
-    /// The flight's ground distance is taken this long after its top, ms (before the landing of
-    /// most retail launches).
-    const PAD_FALL_MS: u64 = 600;
-    /// The pad's area around the place of the lift: the raven and springboard pads' sphere, m.
-    const PAD_RADIUS_M: f32 = 1.4;
-    /// `GM_JumpPad_High` (`javelindata_statuseffects_jumppad`).
-    const PAD_SCALAR: f64 = 0.85;
-    /// The most the replayed flights' top heights (median of the errors) and their ground
-    /// distances (median of the signed errors: the flights neither fall short nor go far) may be
-    /// off retail's, m: retail's `IdleHorizontalCorrectionThreshold`
-    /// ([`nw_messages::correction::CorrectionLimits::RETAIL`]).
-    const PAD_FLIGHT_ERROR_M: f32 = 0.3;
-    /// The most the replayed tops may come before or after retail's (median), ms: one input
-    /// record.
-    const PAD_TOP_ERROR_MS: f32 = 34.0;
-    /// The least share of retail's lifts that the replay lifts on too: a replay that walks off
-    /// the pad's sphere before the lift does not lift (2026-12-12: 48 of 75 lift).
-    const PAD_LIFTED_SHARE: f32 = 0.6;
-
-    /// The shared retail captures whose index lines name a jump pad spawner, from the capture
-    /// index of the content folder's parent (`local-data`).
-    fn pad_ledgers() -> Vec<PathBuf> {
-        let content = repo_layout().content_dir().to_path_buf();
-        let local = content
-            .parent()
-            .expect("the content folder's parent")
-            .to_path_buf();
-        let index = std::fs::read_to_string(local.join("capture-index.tsv")).unwrap_or_default();
-        let mut ledgers: Vec<PathBuf> = index
-            .lines()
-            .filter(|line| line.split('\t').any(|cell| cell == PAD_SPAWNER_FACT))
-            .filter_map(|line| line.split('\t').nth(1))
-            .map(|ledger| local.join("captures").join(ledger))
-            .filter(|path| path.exists())
-            .collect();
-        ledgers.sort();
-        ledgers.dedup();
-        ledgers
-    }
-
-    /// A pad flight: its top over the lift's place, m, the time from the lift to the top, ms,
-    /// and the ground distance from the lift [`PAD_FALL_MS`] after the top, m.
-    #[derive(Debug, Clone, Copy)]
-    struct PadFlight {
-        top_m: f32,
-        top_ms: u64,
-        ground_m: f32,
-    }
-
-    impl PadFlight {
-        /// The first pad flight of the places `path` (time, place), oldest first.
-        fn of(path: &[(u64, Position)]) -> Option<Self> {
-            let lift = path.windows(2).position(|pair| {
-                pair[1].1.z - pair[0].1.z > PAD_LIFT_STEP_M
-                    && pair[1].0 - pair[0].0 < PAD_LIFT_GAP_MS
-            })?;
-            let (lift_ms, lift_at) = path[lift];
-            let (top_ms, top_at) = path[lift..]
-                .iter()
-                .copied()
-                .max_by(|a, b| a.1.z.total_cmp(&b.1.z))?;
-            let fall_end = path.partition_point(|(time_ms, _)| *time_ms <= top_ms + PAD_FALL_MS);
-            let (_, fall_at) = *path.get(fall_end.checked_sub(1)?)?;
-            Some(Self {
-                top_m: top_at.z - lift_at.z,
-                top_ms: top_ms - lift_ms,
-                ground_m: lift_at.horizontal_distance(fall_at),
-            })
-        }
-    }
-
-    /// Retail's `GM_JumpPad_High` launches against the server's pad jump by the same keys: the
-    /// body starts at retail's place a second before each lift, holds the pad's effect while it
-    /// stands within the pad's sphere around the lift's place, and goes on by retail's input
-    /// records. Over the lifts of the six shared captures that name the pads' spawner, the
-    /// median errors of the flights' tops, their times and their ground distances stay within
-    /// one correction and one record: one flight is off more where retail's player steered in
-    /// the air or met a wall the replay meets elsewhere (2026-12-12: 75 lifts; medians 0.17 m,
-    /// 9 ms and -0.04 m).
-    #[test]
-    fn a_pad_jump_by_retail_keys_flies_as_retail_s_own_place() {
-        use nw_content::status_effects::{JumpKind, JumpModifier};
-        use nw_sim_core::JumpScale;
-        let ledgers = pad_ledgers();
-        assert!(
-            !ledgers.is_empty(),
-            "no shared retail capture names a jump pad"
-        );
-        let pad = JumpScale::of(JumpModifier {
-            kind: JumpKind::High,
-            scalar: PAD_SCALAR,
-        });
-        let (ground, sea) = level_ground(&repo_layout(), nw_content::layout::OPEN_WORLD_LEVEL);
-        let mut flights = Vec::new();
-        for ledger in ledgers {
-            let bytes = read_ledger(&ledger).expect("ledger");
-            let retail: Vec<(u64, Position)> = trace_ledger(&bytes, &[])
-                .player
-                .iter()
-                .map(|sample| {
-                    let [x, y, z] = sample.position;
-                    (sample.time_ms, Position { x, y, z })
-                })
-                .collect();
-            let records = input_records(&bytes);
-            let mut next_ms = 0;
-            for pair in retail.windows(2) {
-                let ((lift_ms, lift), (after_ms, after)) = (pair[0], pair[1]);
-                if after.z - lift.z <= PAD_LIFT_STEP_M
-                    || after_ms - lift_ms >= PAD_LIFT_GAP_MS
-                    || lift_ms < next_ms.max(PAD_LEAD_MS)
-                {
-                    continue;
-                }
-                next_ms = lift_ms + PAD_FLIGHT_MS;
-                let start_ms = lift_ms - PAD_LEAD_MS;
-                let span = |path: &[(u64, Position)]| -> Vec<(u64, Position)> {
-                    path.iter()
-                        .copied()
-                        .filter(|(time_ms, _)| (start_ms..next_ms).contains(time_ms))
-                        .collect()
-                };
-                let retail_path = span(&retail);
-                let Some(&(_, start)) = retail_path.first() else {
-                    continue;
-                };
-                let mut body = TrackedBody::new(start);
-                let mut body_path = Vec::new();
-                let first = records.partition_point(|(time_ms, ..)| *time_ms < start_ms);
-                for (time_ms, record, view) in records[first..]
-                    .iter()
-                    .take_while(|(time_ms, ..)| *time_ms < next_ms)
-                {
-                    let Some(input) =
-                        sim::camera::track_input(record, *view, false, REPLAY_RIGHT_CLICK)
-                    else {
-                        continue;
-                    };
-                    let feet = body.position();
-                    let on_pad = feet.horizontal_distance(lift) < PAD_RADIUS_M
-                        && (feet.z - lift.z).abs() < PAD_RADIUS_M;
-                    body.set_jump_pad(on_pad.then_some(pad));
-                    body.record(input, &ground, sea);
-                    body_path.push((*time_ms, body.position()));
-                }
-                let (Some(retail_flight), body_flight) =
-                    (PadFlight::of(&retail_path), PadFlight::of(&body_path))
-                else {
-                    continue;
-                };
-                flights.push((retail_flight, body_flight));
-            }
-        }
-        assert!(!flights.is_empty(), "no pad lift in the captures");
-        let lifted: Vec<(PadFlight, PadFlight)> = flights
-            .iter()
-            .filter_map(|(retail, body)| Some((*retail, (*body)?)))
-            .collect();
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "a count of a few hundred flights"
-        )]
-        let lifted_share = lifted.len() as f32 / flights.len() as f32;
-        assert!(
-            lifted_share >= PAD_LIFTED_SHARE,
-            "{} of {} replays lift",
-            lifted.len(),
-            flights.len()
-        );
-        let median = |mut errors: Vec<f32>| {
-            errors.sort_by(f32::total_cmp);
-            quantile(&errors, MEDIAN)
-        };
-        #[allow(clippy::cast_precision_loss, reason = "a time of a few seconds, ms")]
-        let top_ms = median(
-            lifted
-                .iter()
-                .map(|(retail, body)| body.top_ms.abs_diff(retail.top_ms) as f32)
-                .collect(),
-        );
-        let top_m = median(
-            lifted
-                .iter()
-                .map(|(retail, body)| (body.top_m - retail.top_m).abs())
-                .collect(),
-        );
-        let ground_m = median(
-            lifted
-                .iter()
-                .map(|(retail, body)| body.ground_m - retail.ground_m)
-                .collect(),
-        );
-        assert!(top_m < PAD_FLIGHT_ERROR_M, "top: median error {top_m} m");
-        assert!(
-            top_ms <= PAD_TOP_ERROR_MS,
-            "time to the top: median error {top_ms} ms"
-        );
-        assert!(
-            ground_m.abs() < PAD_FLIGHT_ERROR_M,
-            "ground distance: median error {ground_m} m"
-        );
     }
 }

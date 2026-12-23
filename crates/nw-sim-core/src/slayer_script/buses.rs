@@ -51,7 +51,7 @@ const ABILITY_HITS_IN_A_ROW: (i64, u64) = (0x1b0, 0x1_4682_5da0);
 /// `FUN_1448ab7c0`): for each ability that names it in its list at the row's `+0x3e8`, the
 /// handler keeps the time the seconds at `+0x408` are over while a layer plays the action, and
 /// drops it when none does. The action goes on (`0xfa8`, `FUN_1448909f0`, each record): each such
-/// ability whose time came activates, once. The columns are `InAction` and `InActionTime`
+/// ability whose time came activates, once. The columns are `InSequence` and `InSequenceTime`
 /// (Inferred from the seconds and the columns' order).
 const ABILITY_ACTION_CHANGES: (i64, u64) = (0x110, 0x1_4693_5600);
 const ABILITY_ACTION_GOES_ON: (i64, u64) = (0x138, 0x1_4688_0e60);
@@ -65,6 +65,14 @@ const NO_ACTION: u32 = u32::MAX;
 /// hold (the client's input action list).
 const RUNE_ABILITY: &str = "rune_ability";
 const RUNE_ABILITY_HOLD: &str = "rune_ability_hold";
+/// (handler, ability); the input of the let-go of the ability's key, or
+/// [`NO_KEY`]: the inputs of these names.
+const ABILITY_RELEASE_KEY: (i64, u64) = (0x18, 0x1_4680_2dd0);
+const ABILITY_RELEASES: [&str; MAX_MAPPED_SLOTS] =
+    ["ability1_release", "ability2_release", "ability3_release"];
+const RUNE_ABILITY_RELEASE: &str = "rune_ability_release";
+/// (handler, ability); whether the ability's row has `SupportsSmartcast`.
+const ABILITY_SMARTCAST: (i64, u64) = (0x2e0, 0x1_467d_e380);
 /// `FUN_145c662e0`: (ability); whether the ability is in the client's list of turned off
 /// abilities, which the ctx's ability entries ask first. The server turns off none (Inferred:
 /// the list's source is Unknown).
@@ -128,6 +136,18 @@ const CTX_CONTROLLER: i64 = 0x150;
 /// each contact with a character's body (`FUN_1410f56f0`), which sets the flag for a contact it
 /// keeps.
 const CONTROLLER_TOUCHES_CHARACTER: (i64, u64) = (0xa8, 0x1_4168_7600);
+/// Whether the body touches a structure: a thing with the tag `Structure`, which the contact
+/// handler `0x14172f020` looks for (ctx `0x13c0` `0x144896c90`). The server's bodies have no
+/// tags, so it never does.
+const CONTROLLER_TOUCHES_STRUCTURE: (i64, u64) = (0xb0, 0x1_4168_7620);
+
+/// The ctx's handler of the player's look (bus `FUN_141028c70`; the constructor `FUN_1466f5ed0`
+/// stores the table `0x148536498` at `+0x48`).
+const CTX_LOOK: i64 = 0x190;
+/// The gender: 1 is female (`playerGender` of the retail looks). The ctx's entry `0xea8`
+/// (`FUN_14489c8b0`) asks for 1, and a condition of the upper body's sequences asks the entry
+/// (`FUN_141833690`).
+const LOOK_GENDER: (i64, u64) = (0x8, 0x1_406c_88c0);
 
 /// The argument that holds what a handler is asked for, after the handler.
 const ASKED: usize = 1;
@@ -137,6 +157,10 @@ const ASKED: usize = 1;
 const CTX_INTERACTOR: i64 = 0x110;
 /// The address of the replicated state (`0x144912c00`: the handler's `+0x68` for the client).
 const INTERACTOR_STATE: (i64, u64) = (0x8, 0x1_4491_2c00);
+/// Whether the server let the interaction start, and it goes on: the handler's byte `+0x4b9`,
+/// which `FUN_144918440` sets from the server's answer (message 3743) (ctx `0xe58`
+/// `0x14489c640`).
+const INTERACTOR_ACCEPTED: (i64, u64) = (0x68, 0x1_4491_4300);
 /// The state in the handler, and in it the reference to the entity the player interacts with, a
 /// `RemoteServerGDERef`: its id (`+0x10`), all zeros for none (`FUN_141721060`), and its name.
 const INTERACTOR_STATE_AT: i64 = 0x68;
@@ -273,6 +297,8 @@ pub struct PlayerBuses {
     pub interaction: Interaction,
     /// Its body touches another character that its collision does not ignore.
     pub touches_character: bool,
+    /// It is female.
+    pub female: bool,
 }
 
 /// Gives the ctx at `ctx` the handlers, and the `OwnershipMessageComponent` `messages` its
@@ -286,12 +312,14 @@ pub(super) fn make(
     ctx: Address,
     messages: Address,
 ) -> Result<(), MachineError> {
-    let handlers: [(i64, &[(i64, u64)]); 7] = [
+    let handlers: [(i64, &[(i64, u64)]); 8] = [
         (
             CTX_ABILITIES,
             &[
                 ABILITY_KEY,
                 ABILITY_HOLD_KEY,
+                ABILITY_RELEASE_KEY,
+                ABILITY_SMARTCAST,
                 ABILITY_HELD_RANK,
                 ABILITY_RANK,
                 ABILITY_ON,
@@ -313,8 +341,12 @@ pub(super) fn make(
                 GAME_MODE_ANY,
             ],
         ),
-        (CTX_CONTROLLER, &[CONTROLLER_TOUCHES_CHARACTER]),
-        (CTX_INTERACTOR, &[INTERACTOR_STATE]),
+        (
+            CTX_CONTROLLER,
+            &[CONTROLLER_TOUCHES_CHARACTER, CONTROLLER_TOUCHES_STRUCTURE],
+        ),
+        (CTX_INTERACTOR, &[INTERACTOR_STATE, INTERACTOR_ACCEPTED]),
+        (CTX_LOOK, &[LOOK_GENDER]),
     ];
     for (field, methods) in handlers {
         let handler = host.object();
@@ -395,18 +427,31 @@ pub(super) fn answer(
     let abilities = &buses.abilities;
     let asked = || Ok((arguments.integers[ASKED].bits()? & u128::from(u32::MAX)) as u32);
     let flag = |holds: bool| Ok(u32::from(holds));
+    let input = |name: &str| {
+        host.input_number(name_crc(name.as_bytes()))
+            .unwrap_or(NO_KEY)
+    };
     let value = match method {
-        ABILITY_DISABLED => flag(false),
         MOUNT_ALLOWED => flag(!buses.mount_barred),
         _ if method == ABILITY_KEY.1 => asked().map(|id| abilities.key(id, ABILITY_KEYS)),
         _ if method == ABILITY_HOLD_KEY.1 => asked().map(|id| {
             if id == name_crc(RUNE_ABILITY.as_bytes()) {
-                host.input_number(name_crc(RUNE_ABILITY_HOLD.as_bytes()))
-                    .unwrap_or(NO_KEY)
+                input(RUNE_ABILITY_HOLD)
             } else {
                 abilities.key(id, ABILITY_HOLD_KEYS)
             }
         }),
+        _ if method == ABILITY_RELEASE_KEY.1 => asked().map(|id| {
+            if id == name_crc(RUNE_ABILITY.as_bytes()) {
+                input(RUNE_ABILITY_RELEASE)
+            } else {
+                abilities.key(id, ABILITY_RELEASES.map(input))
+            }
+        }),
+        _ if method == ABILITY_SMARTCAST.1 => {
+            let smartcast = &host.components.tables.smartcast_abilities;
+            asked().and_then(|id| flag(smartcast.contains(&id)))
+        }
         _ if method == ABILITY_HELD_RANK.1 => {
             asked().and_then(|id| flag(abilities.held.contains(&id)))
         }
@@ -442,6 +487,9 @@ pub(super) fn answer(
             flag(!modes.modes.is_empty() || (counts_warfare && modes.warfare.is_some()))
         }),
         _ if method == CONTROLLER_TOUCHES_CHARACTER.1 => flag(buses.touches_character),
+        _ if method == CONTROLLER_TOUCHES_STRUCTURE.1 => flag(false),
+        _ if method == LOOK_GENDER.1 => flag(buses.female),
+        _ if method == INTERACTOR_ACCEPTED.1 => flag(buses.interaction != Interaction::None),
         _ => return None,
     };
     Some(value.map(|value| Returned::integer(Value::Bits(u128::from(value)))))

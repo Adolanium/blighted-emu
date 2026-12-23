@@ -109,6 +109,10 @@ pub trait World: Clone + Send + Sync + 'static {
     /// client sent it reliably (the world must not lose it).
     fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool);
 
+    /// Tells the world the round trip of a connection, as this gateway measured it, without
+    /// waiting.
+    fn round_trip(&self, connection: u64, ms: u64);
+
     /// Tells the world that a connection is gone, without waiting.
     fn left(&self, connection: u64);
 
@@ -142,7 +146,7 @@ type PendingInputs = BTreeMap<BusId, (Vec<SimInput>, usize)>;
 /// How an input is treated when its sim's backlog is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backlog {
-    /// An unreliable client message: dropped.
+    /// An unreliable client message or a round trip: dropped.
     Droppable,
     /// A reliable client message: its connection closes.
     Reliable,
@@ -617,6 +621,17 @@ impl World for BusWorld {
         }
     }
 
+    fn round_trip(&self, connection: u64, ms: u64) {
+        let sim = self.routes().target(connection).cloned();
+        if let Some(sim) = sim {
+            let input = SimInput::RoundTrip {
+                connection: self.connection(connection),
+                ms,
+            };
+            self.input(&sim, connection, input, Backlog::Droppable);
+        }
+    }
+
     fn left(&self, connection: u64) {
         let sim = self.routes().left(connection);
         if let Some(sim) = sim {
@@ -683,6 +698,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Sent {
         ClientMessage(u64, Vec<u8>),
+        RoundTrip(u64, u64),
         Left(u64),
         JoinCancelled(u64),
     }
@@ -768,6 +784,13 @@ pub(crate) mod tests {
                 .push(Sent::ClientMessage(connection, envelope));
         }
 
+        fn round_trip(&self, connection: u64, ms: u64) {
+            self.sent
+                .lock()
+                .expect("lock")
+                .push(Sent::RoundTrip(connection, ms));
+        }
+
         fn left(&self, connection: u64) {
             self.sent.lock().expect("lock").push(Sent::Left(connection));
         }
@@ -832,6 +855,7 @@ mod bus_tests {
     const GENERATION: u64 = 1_800_000_000_000;
     const ENTITY: u64 = 12;
     const ENVELOPE: [u8; 2] = [4, 5];
+    const ROUND_TRIP_MS: u64 = 40;
 
     fn id(prefix: &str) -> BusId {
         BusId::try_from(format!("{prefix}-{}", Uuid::new_v4().simple())).expect("id")
@@ -1160,6 +1184,7 @@ mod bus_tests {
             .await
             .expect("join");
         world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
+        world.round_trip(CONNECTION, ROUND_TRIP_MS);
         world.left(CONNECTION);
         world.unknown(UNKNOWN_CONNECTION, &sim);
         let connection = |number| ConnectionRef {
@@ -1171,6 +1196,13 @@ mod bus_tests {
             SimInput::ClientMessage {
                 connection: connection(CONNECTION),
                 envelope: ENVELOPE.to_vec(),
+            }
+        );
+        assert_eq!(
+            next_input(&mut inputs).await,
+            SimInput::RoundTrip {
+                connection: connection(CONNECTION),
+                ms: ROUND_TRIP_MS,
             }
         );
         assert_eq!(

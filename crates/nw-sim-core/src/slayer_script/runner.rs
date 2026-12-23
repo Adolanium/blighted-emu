@@ -5,7 +5,11 @@
 //! player go in ([`RunnerFacts`]); what the layers play and what the script asked of the server
 //! come out ([`RunnerStep`]).
 
+pub mod calls;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PlayerScript;
@@ -17,20 +21,22 @@ use super::abilities;
 use super::animations::clip_step;
 use super::buses::PlayerBuses;
 use super::components::{
-    ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace, set_cooldowns,
-    set_gathering_type, set_hit, set_state, set_tables,
+    ComponentTables, GatheringWork, PlayerCooldowns, PlayerHit, PlayerState, SpellPlace,
+    set_cooldowns, set_gathering, set_hit, set_state, set_tables,
 };
+use super::facets;
 use super::layers::{Layer, layers, update};
 use super::machine::Machine;
 use super::motion::{self, ClipStep, ScriptMotion, take_motion};
 use super::player::{
     CollisionIgnores, HandMaps, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost,
-    PlayerObjects, StatusEffectEnd, collision_ignores, hand_maps, make_player, marker, set_body,
-    set_builder, set_gear, set_input, tag,
+    PlayerObjects, StatusEffectEnd, collision_ignores, condition, hand_maps, make_player, marker,
+    set_body, set_builder, set_gear, set_input, tag,
 };
 use super::spells::set_spell_place;
 use super::steps::{StepEvent, take_steps};
 use super::template::{build_template, make_sequence_times};
+use super::value::Address;
 use crate::character::CapsuleShape;
 
 /// The number of an input's newest record.
@@ -90,7 +96,12 @@ impl RunnerTemplate {
         let objects = make_player(&mut machine, body, gear)?;
         motion::make(&mut machine.host, &objects)?;
         abilities::make(&mut machine, &objects)?;
-        Ok(PlayerRunner { machine, objects })
+        let condition_name = machine.host.object();
+        Ok(PlayerRunner {
+            machine,
+            objects,
+            condition_name,
+        })
     }
 }
 
@@ -108,8 +119,8 @@ pub struct RunnerFacts<'a> {
     /// The answer to the raycast the script asked for since the last record
     /// ([`super::steps::StepAction::AimSpell`], [`super::steps::StepAction::PlaceSpell`]).
     pub spell_place: Option<SpellPlace>,
-    /// The gathering type of the thing it gathers, `""` for none.
-    pub gathering_type: &'a str,
+    /// The work of the thing it gathers.
+    pub gathering: GatheringWork,
     /// Its cooldowns.
     pub cooldowns: PlayerCooldowns,
     /// Its abilities, modes and options.
@@ -120,6 +131,8 @@ pub struct RunnerFacts<'a> {
     pub hit: Option<&'a PlayerHit>,
     /// Its camp builder state (`playerBuilderState`).
     pub builder: u8,
+    /// The round trip of its network ([`nw_messages::InputHead::round_trip`]).
+    pub round_trip: Duration,
 }
 
 /// What one input record left.
@@ -150,6 +163,8 @@ pub struct RunnerStep {
 pub struct PlayerRunner {
     machine: Machine<'static, PlayerHost>,
     objects: PlayerObjects,
+    /// The name object its conditions are asked with.
+    condition_name: Address,
 }
 
 impl PlayerRunner {
@@ -165,13 +180,15 @@ impl PlayerRunner {
         frame_s: f32,
         facts: RunnerFacts<'_>,
     ) -> Result<RunnerStep, MachineError> {
-        let Self { machine, objects } = self;
+        let Self {
+            machine, objects, ..
+        } = self;
         set_body(&mut machine.host, objects, &facts.body)?;
         motion::reset(&mut machine.host, objects, facts.body.yaw)?;
         set_gear(machine, objects, facts.gear)?;
         set_builder(&mut machine.host, objects, facts.builder)?;
         set_state(&mut machine.host, &objects.components, facts.state)?;
-        set_gathering_type(&mut machine.host, &objects.components, facts.gathering_type)?;
+        set_gathering(&mut machine.host, &objects.components, facts.gathering)?;
         if let Some(place) = facts.spell_place {
             set_spell_place(&mut machine.host, place);
         }
@@ -179,8 +196,10 @@ impl PlayerRunner {
         set_cooldowns(&mut machine.host, facts.cooldowns);
         machine.host.set_buses(facts.buses)?;
         machine.host.set_status_effects(facts.status_effects);
+        machine.host.round_trip = facts.round_trip;
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
+        facets::place_climb(machine, objects)?;
         update(machine, objects.instance, frame_s)?;
         let motion = take_motion(machine, objects, frame_s)?;
         let clip_step = match motion.clip {
@@ -217,39 +236,72 @@ impl PlayerRunner {
     pub fn marker(&mut self, bit: u32) -> Result<bool, MachineError> {
         marker(&mut self.machine, &self.objects, bit)
     }
+
+    /// The conditions of `names` (CRC-32 of the lowercase names) that hold for the player while it
+    /// holds the status effects `held`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the client's code fails.
+    pub fn conditions(
+        &mut self,
+        names: &BTreeSet<u32>,
+        held: Vec<HeldStatusEffect>,
+    ) -> Result<BTreeSet<u32>, MachineError> {
+        self.machine.host.set_status_effects(held);
+        let mut holding = BTreeSet::new();
+        for name in names {
+            if condition(
+                &mut self.machine,
+                &self.objects,
+                (self.condition_name, *name),
+            )? {
+                holding.insert(*name);
+            }
+        }
+        Ok(holding)
+    }
 }
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use std::collections::BTreeSet;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use nw_content::ContentBundle;
     use nw_content::combat::CombatSource;
+    use nw_content::gathering::Gatherables;
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_items::PlayerItems;
-    use nw_content::status_effects::StatusEffectRules;
+    use nw_content::status_effects::{
+        JUMP_PADS_CATEGORY, JumpKind, JumpModifier, StatusEffectRules,
+    };
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_formats::player_builds::PlayerBuilds;
+    use nw_formats::player_builds::{PlayerBuilds, WeaponMastery};
+    use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
-    use nw_messages::client_input::InputPosition;
-    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+    use nw_messages::client_input::{Bit8, GATHER_KIND, InputPosition, InteractionRequest};
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice, JUMP_PAD_FLAG_BIT};
     use nw_messages::paperdoll::SlotBits;
+    use nw_messages::wire::RAW_ID_LEN;
 
     use super::super::CONTROL_FREE;
-    use super::super::buses::PlayerAbilities as AbilitiesOfPlayer;
-    use super::super::components::{ComponentTables, Gauge, PlayerVitals};
+    use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
+    use super::super::components::{
+        ComponentTables, Gauge, PlayerVitals, PredictedEffect, StatMultipliers,
+    };
     use super::super::hands::local_data_tests::has;
     use super::super::items::{AmmoType, ItemFacts, ItemUse};
     use super::super::layers::local_data_tests::{BODY, script};
-    use super::super::machine::Arguments;
     use super::super::motion::BodyStep;
-    use super::super::player::WornItem;
     use super::super::player::local_data_tests::{MAIN_HAND_1, MAIN_HAND_2, OFF_HAND_1, gear};
+    use super::super::player::{PAPERDOLL_SWAPS_BARRED, WornItem};
     use super::super::steps::StepAction;
-    use super::super::value::{Address, QWORD, Value};
+    use super::super::value::{BYTE, DWORD, QWORD, Value};
+    use super::calls::{self, Start};
     use super::*;
     use crate::character::{FALL_GRAVITY_MPS2, SPRINT_SPEED_MPS};
 
@@ -257,13 +309,19 @@ mod local_data_tests {
     const RECORDS_PER_S: u64 = 30;
     const MS_PER_S: u64 = 1_000;
     const FRAME_S: f32 = 1.0 / RECORDS_PER_S as f32;
+    /// The effect a roll puts on its player at its end (`FUN_1423ed7d0`).
+    const DODGE_END_EFFECT: u32 = 0xc372_dd6a;
 
     static TEMPLATE: OnceLock<RunnerTemplate> = OnceLock::new();
 
     fn template() -> &'static RunnerTemplate {
         TEMPLATE.get_or_init(|| {
             let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::default()).unwrap()
+            let tables = ComponentTables {
+                predicted_effects: [(DODGE_END_EFFECT, PredictedEffect::default())].into(),
+                ..ComponentTables::default()
+            };
+            RunnerTemplate::new(script(), inputs, KeyStack::default(), Arc::new(tables)).unwrap()
         })
     }
 
@@ -279,15 +337,12 @@ mod local_data_tests {
             [body.velocity[0], body.velocity[1]],
             FRAME_S,
         );
-        let lift_m = motion
-            .clip
-            .map_or(0.0, |clip| step.clip_step.local_m[2] * clip.scale[2]);
-        let fall_mps = if motion.gravity > 0.0 && body.place[2] > 0.0 {
-            fall_mps + motion.gravity * FALL_GRAVITY_MPS2 * FRAME_S
+        let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
+            fall_mps + along.gravity * FALL_GRAVITY_MPS2 * FRAME_S
         } else {
             0.0
         };
-        let height = (body.place[2] + lift_m + (motion.added_mps[2] - fall_mps) * FRAME_S).max(0.0);
+        let height = (body.place[2] + along.lift_m - fall_mps * FRAME_S).max(0.0);
         let went = [
             along.move_m[0] / FRAME_S,
             along.move_m[1] / FRAME_S,
@@ -301,7 +356,7 @@ mod local_data_tests {
             ],
             data_bits: with_floor_bit(DATA_BITS_ACTIVE, height == 0.0),
             ground_distance_m: height,
-            velocity: [own_mps[0], own_mps[1], went[2]],
+            velocity: own_mps,
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
@@ -326,14 +381,27 @@ mod local_data_tests {
         hit: Option<(u16, PlayerHit)>,
         /// What the client's own code starts on the base layer, and before which record.
         start: Option<(u16, Start)>,
+        /// Its records say that it holds a jump pad's effect.
+        says_jump_pad: bool,
+        /// The effects it holds from its first record.
+        holds: Vec<HeldStatusEffect>,
         /// The effects the server puts on it when the script asks.
         effects: Option<&'static StatusEffectRules>,
         /// What a spell it casts tells it in the next record.
         spell_says: Option<u32>,
+        /// The work of the thing it gathers from its first record.
+        gathering: Option<GatheringWork>,
+        /// The kind of the interaction it has from its first record.
+        interacts: Option<u8>,
+        /// The record in which it presses an input besides its keys, and the input's number.
+        presses: Option<(u16, u32)>,
+        /// The place its camera is locked on.
+        locked_on: Option<InputPosition>,
+        /// The round trip of its network.
+        round_trip: Duration,
     }
 
     /// The effects a player of a scene holds, with the record each ends before.
-    #[derive(Default)]
     struct HeldEffects(Vec<(HeldStatusEffect, Option<u64>)>);
 
     impl HeldEffects {
@@ -364,6 +432,7 @@ mod local_data_tests {
                             id: rule.crc,
                             categories: categories.map(|name| lowercase_crc32(name)).collect(),
                             stacks: 1,
+                            jump: rule.jump,
                         };
                         self.0.push((effect, ends));
                     }
@@ -403,69 +472,21 @@ mod local_data_tests {
                 },
                 hit: None,
                 start: None,
+                gathering: None,
+                interacts: None,
+                presses: None,
+                locked_on: None,
+                says_jump_pad: false,
+                holds: Vec::new(),
                 effects: None,
                 spell_says: None,
+                round_trip: Duration::ZERO,
             }
         }
     }
 
-    /// A state or a sequence of the script, by its number.
-    #[derive(Debug, Clone, Copy)]
-    enum Start {
-        State(u32),
-        Sequence(u32),
-    }
-
-    impl Start {
-        /// Starts it on the base layer of `runner` with the functions the client's own code
-        /// starts them with: `FUN_14608c480` (instance, layer, state, again) and
-        /// `FUN_14608d770` (instance, layer, sequence, blend, first frame).
-        fn on(self, runner: &mut PlayerRunner) -> Result<(), MachineError> {
-            const START_STATE: u64 = 0x1_4608_c480;
-            const START_SEQUENCE: u64 = 0x1_4608_d770;
-            const BASE_LAYER: Value = Value::Bits(0);
-            const AGAIN: Value = Value::Bits(1);
-            /// The sequence's own blend.
-            const OWN_BLEND: f32 = -1.0;
-            const BLEND_ARGUMENT: usize = 3;
-            let instance = Value::Address(runner.objects.instance);
-            let number = |number: u32| Value::Bits(u128::from(number));
-            let (function, arguments) = match self {
-                Self::State(state) => (
-                    START_STATE,
-                    Arguments::integers(&[instance, BASE_LAYER, number(state), AGAIN]),
-                ),
-                Self::Sequence(sequence) => {
-                    let mut arguments =
-                        Arguments::integers(&[instance, BASE_LAYER, number(sequence)]);
-                    arguments.floats[BLEND_ARGUMENT] = Value::of_float(OWN_BLEND);
-                    arguments.stack = vec![Value::of_float(0.0)];
-                    (START_SEQUENCE, arguments)
-                }
-            };
-            runner.machine.run(function, &arguments).map(drop)
-        }
-    }
-
-    /// How many states and sequences the script of `template` has: the lists `+0xd0` and
-    /// `+0x180` of its template.
-    fn counts(template: &'static RunnerTemplate) -> [u32; 2] {
-        const TEMPLATE: i64 = 0x8;
-        const LISTS: [i64; 2] = [0xd0, 0x180];
-        let mut runner = template
-            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
-            .unwrap();
-        let mut at = |place: Address| {
-            let value = runner.machine.read(place, QWORD).unwrap();
-            value.address().unwrap()
-        };
-        let instance = runner.objects.instance;
-        let list = at(instance.at(TEMPLATE));
-        LISTS.map(|field| {
-            let (start, end) = (at(list.at(field)), at(list.at(field + i64::from(QWORD))));
-            u32::try_from((end.offset - start.offset) / i64::from(QWORD)).unwrap()
-        })
-    }
+    /// Each byte of the id of the thing a player of a scene gathers.
+    const GATHERED: u8 = 0x5b;
 
     /// A living player with full gauges and `gear` that holds each of `keys` for its records,
     /// record after record: what each record left.
@@ -492,7 +513,8 @@ mod local_data_tests {
         let mut fall_mps = 0.0;
         let mut before = ClientControls::new(InputDevice::Keys);
         let mut asks_for_ray = false;
-        let mut effects = HeldEffects::default();
+        let holds = scene.holds.iter().cloned();
+        let mut effects = HeldEffects(holds.map(|effect| (effect, None)).collect());
         let mut messages = Vec::new();
         let records = keys
             .iter()
@@ -500,22 +522,57 @@ mod local_data_tests {
         (1..)
             .zip(records)
             .map(|(counter, held)| {
-                let controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                let mut controls = ClientControls::new(InputDevice::Keys).with_keys(held);
+                if scene.gathering.is_some() {
+                    controls = controls.with_activity(if counter == 1 {
+                        ClientActivity::Interaction
+                    } else {
+                        ClientActivity::Gathering
+                    });
+                }
                 let camera = InputPosition::from_metres(0.0, 0.0, 0.0).unwrap();
-                let record =
+                let mut record =
                     InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
+                if let Some(kind) = scene.interacts {
+                    let request = InteractionRequest {
+                        target: [GATHERED; RAW_ID_LEN],
+                        target_entity: u64::from(GATHERED),
+                        interaction: u64::from(GATHERED),
+                        kind,
+                        gatherable: None,
+                    };
+                    record.bit_8 = Some(Bit8::of_interaction(request, &[]).unwrap());
+                }
+                if let Some((_, input)) = scene.presses.filter(|(from, _)| *from == counter) {
+                    record.slots.set_input(input);
+                }
+                if scene.says_jump_pad {
+                    record.bit_0 = record.bit_0.map(|flags| flags | 1 << JUMP_PAD_FLAG_BIT);
+                }
+                if let Some(target) = scene.locked_on {
+                    record.bit_0 = record.bit_0.map(|flags| flags | CAMERA_LOCKED);
+                    record.row_3_position = Some(target);
+                }
                 before = controls;
                 let facts = RunnerFacts {
                     control: CONTROL_FREE,
-                    body,
+                    body: PlayerBody {
+                        state_number: counter,
+                        ..body
+                    },
                     gear: &gear,
                     state: scene.state,
                     spell_place: asks_for_ray.then_some(SpellPlace::Passed),
-                    gathering_type: "",
+                    gathering: scene.gathering.unwrap_or_default(),
                     cooldowns: PlayerCooldowns::default(),
                     buses: PlayerBuses {
                         abilities: scene.abilities.clone(),
                         ownership_messages: std::mem::take(&mut messages),
+                        interaction: if scene.interacts.is_some() {
+                            Interaction::Entity
+                        } else {
+                            Interaction::None
+                        },
                         ..PlayerBuses::default()
                     },
                     status_effects: effects.at(counter),
@@ -525,12 +582,13 @@ mod local_data_tests {
                         .filter(|(from, _)| counter >= *from)
                         .map(|(_, hit)| hit),
                     builder: nw_messages::BUILDER_IDLE,
+                    round_trip: scene.round_trip,
                 };
                 if let Some((from, start)) = scene.start
                     && counter == from
                 {
                     start
-                        .on(&mut runner)
+                        .on(&mut runner, 0.0)
                         .map_err(|error| format!("record {counter} (start): {error}"))?;
                 }
                 let step = runner
@@ -566,6 +624,19 @@ mod local_data_tests {
             .collect::<Vec<_>>();
         played.dedup();
         played
+    }
+
+    /// The base layer's sequence at each of its starts, as the server sends them.
+    fn starts(records: &[Record]) -> Vec<u32> {
+        let layers: Vec<Layer> = records.iter().map(|record| record.step.layers[0]).collect();
+        let first = layers.first().and_then(|layer| layer.sequence);
+        let again = layers
+            .windows(2)
+            .filter(|pair| pair[1].starts_after(&pair[0]));
+        first
+            .into_iter()
+            .chain(again.filter_map(|pair| pair[1].sequence))
+            .collect()
     }
 
     /// The base layer's sequences, each once in the order they came.
@@ -609,10 +680,199 @@ mod local_data_tests {
         }
     }
 
+    /// The 17 names of build 25810808 `AbilityData` `SlayerScriptCondition` and
+    /// `PostHitSlayerScriptCondition`: the client's own code answers each. `BaseStacks`
+    /// (`FUN_14182cdb0`) holds with the ability it asks for on, `WeaponHeldTenSeconds`
+    /// (`FUN_141827f50`) not at a player's first record.
+    #[test]
+    fn the_script_answers_every_condition_of_the_perks() {
+        const BASE_STACKS_ABILITY: &str = "AbilityTable_SetBonus_Enrage_Perk1_DmgBonus";
+        const BASE_STACKS: &str = "SetBonus_Enrage1_BaseStacks";
+        const HELD_LONG: &str = "WeaponHeldTenSeconds";
+        const NAMES: [&str; 17] = [
+            "ActiveWeapon_Blunderbuss",
+            "ActiveWeapon_Not_Blunderbuss",
+            "Dagger_FullComboFalse",
+            "Dagger_FullComboTrue",
+            "Dagger_NotHaveFinalAmbushUpgrade",
+            "Hatchet_Berserk_ExtendDuration",
+            "Healing_Cast",
+            "MagicWeaponUnsheathed",
+            "NonMagicWeaponUnsheathed",
+            BASE_STACKS,
+            "SetBonus_Enrage1_StacksTracker_FullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks",
+            "SetBonus_Enrage1_StacksTracker_NotFullStacks_SlowWeapon",
+            "SetBonus_Enrage2_IncreasedStacks",
+            "SetBonus_Enrage3_IncreasedStacks_Duration",
+            "SetBonus_ProtectorsBlessing_FullStacks",
+            HELD_LONG,
+        ];
+        let mut runner = template()
+            .player(PLAYER_ENTITY, &BODY, &gear(MAIN_HAND_1))
+            .unwrap();
+        let names: BTreeSet<u32> = NAMES.map(lowercase_crc32).into();
+        let mut holding = |on: Vec<u32>| {
+            let abilities = AbilitiesOfPlayer {
+                on,
+                ..AbilitiesOfPlayer::default()
+            };
+            let buses = PlayerBuses {
+                abilities,
+                ..PlayerBuses::default()
+            };
+            runner.machine.host.set_buses(buses).unwrap();
+            runner
+                .conditions(&names, Vec::new())
+                .unwrap_or_else(|error| panic!("{error}"))
+        };
+        let plain = holding(Vec::new());
+        let stacked = holding(vec![lowercase_crc32(BASE_STACKS_ABILITY)]);
+        assert!(!plain.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(stacked.contains(&lowercase_crc32(BASE_STACKS)));
+        assert!(!plain.contains(&lowercase_crc32(HELD_LONG)));
+    }
+
     const IDLE: u32 = 1080;
     const SPRINT_START: u32 = 2793;
     /// The records before a key goes down.
     const REST: (u16, &[ClientKey]) = (5, &[]);
+
+    /// The record flag of a camera that is locked on a target (the ctx's entry `0x1150`,
+    /// `FUN_144896610`), whose place row 3 of the record then has.
+    const CAMERA_LOCKED: u64 = 1 << 8;
+
+    /// A player with a locked camera plays on, also once the target is behind it for longer than
+    /// the lock keeps one (`FUN_1424889f0`: past 90 degrees for 1 s).
+    #[test]
+    fn a_player_with_a_locked_camera_plays_on() {
+        const TARGETS_M: [[f32; 2]; 2] = [[0.0, 5.0], [0.0, -5.0]];
+        const RECORDS: u16 = 60;
+        for [x, y] in TARGETS_M {
+            let scene = Scene {
+                locked_on: InputPosition::from_metres(x, y, 0.0),
+                ..Scene::default()
+            };
+            assert!(scene.locked_on.is_some());
+            let keys: [(u16, &[ClientKey]); 2] = [
+                (RECORDS, &[ClientKey::Forward]),
+                (RECORDS, &[ClientKey::Attack]),
+            ];
+            play_scene(template(), &scene, &keys).unwrap();
+        }
+    }
+
+    /// Each gatherable of the game plays the sequence of `Gather` that has the tag of its action,
+    /// with the tool of its type in the gather hand, and one with no such sequence plays the bare
+    /// one (`FUN_1423f19f0`).
+    #[test]
+    fn each_gather_plays_the_animation_of_its_action() {
+        const RECORDS: u16 = 90;
+        const GATHER_HAND: u32 = 9;
+        const TOOL: &str = "EquippableTool";
+        const BY_HAND: &str = "None";
+        const BARE: u32 = 3832;
+        /// The animations that ask for the tool's class in the hand (`FUN_1423f19f0`).
+        const WITH_A_TOOL: [(&str, u32); 6] = [
+            ("Mining", 2161),
+            ("Mining_Gleamite", 2886),
+            ("Chopping", 3825),
+            ("Chopping_Vertical", 3824),
+            ("Cutting", 3812),
+            ("Dressing", 3811),
+        ];
+        /// What such an action plays with no tool, where it is not [`BARE`].
+        const NO_TOOL: [(&str, u32); 1] = [("Chopping_Vertical", 3829)];
+        const WITH_ANY: [(&str, u32); 8] = [
+            ("AzothStaff_Low", 3636),
+            ("AzothStaff_High", 1732),
+            ("AzothStaffCreate", 3285),
+            ("Handcrafting", 3810),
+            ("Welling", 3103),
+            ("Etching", 1021),
+            ("Kicking", 3807),
+            ("MSQTheRitual", 3107),
+        ];
+        let bundle = ContentBundle::load(&repo_layout()).unwrap();
+        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
+        let gatherables = Gatherables::from_tables(&bundle.tables);
+        let works: BTreeSet<(&str, u32, u8)> = gatherables
+            .iter()
+            .map(|row| {
+                let kind = row.gathering_type.as_deref().unwrap_or_default();
+                let restriction = gatherables.restriction(row);
+                (row.action_tag(), lowercase_crc32(kind), restriction)
+            })
+            .collect();
+        let mut wrong = Vec::new();
+        for (action_tag, kind, restriction) in works {
+            let tool = items.iter().map(|(_, item)| item).find(|item| {
+                kind != lowercase_crc32(BY_HAND)
+                    && item.gathers.contains(&kind)
+                    && item.classes.iter().any(|class| class == TOOL)
+            });
+            let in_hand = SlotBits::of(tool.map(|_| GATHER_HAND));
+            let gear = PlayerGear {
+                active: in_hand,
+                attached: in_hand,
+                worn: tool
+                    .map(|tool| WornItem {
+                        slot: GATHER_HAND,
+                        classes: tool.classes.clone(),
+                        facts: ItemFacts {
+                            weapon: tool.weapon,
+                            equippable: true,
+                            tags: tool.tags.clone(),
+                            gathers: tool.gathers.clone(),
+                            ..ItemFacts::default()
+                        },
+                        loaded_ammo: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PlayerGear::default()
+            };
+            let scene = Scene {
+                gear,
+                gathering: Some(GatheringWork {
+                    action_tag,
+                    kind,
+                    restriction,
+                }),
+                interacts: Some(GATHER_KIND),
+                state: PlayerState {
+                    gathering_item_valid: true,
+                    ..Scene::default().state
+                },
+                ..Scene::default()
+            };
+            let played: Result<Vec<u32>, String> =
+                play_scene(template(), &scene, &[(RECORDS, &[])]).map(|records| {
+                    starts(&records)
+                        .iter()
+                        .map(|sequence| sequence + 1)
+                        .collect()
+                });
+            let sequence_of = |actions: &[(&str, u32)]| {
+                actions
+                    .iter()
+                    .find(|(tag, _)| *tag == action_tag)
+                    .map(|(_, sequence)| *sequence)
+            };
+            let by_tool = sequence_of(&WITH_A_TOOL);
+            let retail = match tool {
+                Some(_) => by_tool,
+                None if by_tool.is_some() => sequence_of(&NO_TOOL),
+                None => None,
+            }
+            .or_else(|| sequence_of(&WITH_ANY))
+            .unwrap_or(BARE);
+            if played != Ok(vec![retail]) {
+                wrong.push((action_tag, kind, restriction, retail, played));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// A held move key runs the player up to the retail sprint speed, and the stop after it
     /// brakes to a stand.
@@ -630,6 +890,29 @@ mod local_data_tests {
         let last_run = usize::from(REST.0) + RUN - 1;
         assert!((speed(last_run) - SPRINT_SPEED_MPS).abs() < LEVEL_MPS);
         assert!(speed(records.len() - 1).abs() < LEVEL_MPS);
+    }
+
+    /// A sprint is as much faster as the player's `SprintSpeedMod`: the road boost's 1.15 gives the
+    /// 6.32 m/s of the retail capture `walk_running_crouch_prone` on a road (5.50 before it).
+    #[test]
+    fn a_sprint_goes_by_the_sprint_speed_stat() {
+        const ROAD_BOOST: f32 = 1.15;
+        const RETAIL_ROAD_MPS: f32 = 6.32;
+        const LEVEL_MPS: f32 = 0.01;
+        const RUN: &[(u16, &[ClientKey])] = &[REST, (40, &[ClientKey::Forward])];
+        let scene = Scene {
+            state: PlayerState {
+                multipliers: StatMultipliers {
+                    sprint_speed: ROAD_BOOST,
+                    ..StatMultipliers::default()
+                },
+                ..Scene::default().state
+            },
+            ..Scene::default()
+        };
+        let records = play_scene(template(), &scene, RUN).unwrap();
+        let speed = records.last().unwrap().body.velocity[1];
+        assert!((speed - RETAIL_ROAD_MPS).abs() < LEVEL_MPS, "{speed} m/s");
     }
 
     /// A running jump rises as the retail server's own places did (the newchar capture, record
@@ -666,6 +949,85 @@ mod local_data_tests {
         }
         let top = heights.iter().copied().fold(0.0, f32::max);
         assert!((top - RETAIL_TOP_M).abs() < LEVEL_M, "top {top} m");
+    }
+
+    /// A running jump of a player that holds a jump pad's effect flies as the retail server's own
+    /// places did, from the first record of its jump to well past its top: the height over the
+    /// record before, for each kind of pad. High: ledger `20261204-151614-142`, own states from
+    /// 12434. Super and Long: ledger `nightaven`, own states from 23706 and 7498.
+    #[test]
+    fn a_running_jump_on_a_pad_flies_as_in_retail() {
+        const JUMP: u32 = 1207;
+        const RETAIL_RECORDS: usize = 33;
+        const HIGH_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 2.18, 4.18, 5.96, 7.54, 8.93, 10.10, 11.06, 11.82, 12.35,
+            12.66, 12.71, 12.67, 12.62, 12.57, 12.50, 12.42, 12.35, 12.25, 12.14, 12.02, 11.88,
+            11.75, 11.58, 11.43, 11.26, 11.06, 10.86, 10.66, 10.44,
+        ];
+        const SUPER_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 0.91, 1.73, 2.47, 3.11, 3.68, 4.16, 4.55, 4.87, 5.09, 5.20,
+            5.20, 5.19, 5.14, 5.09, 5.02, 4.95, 4.85, 4.75, 4.65, 4.53, 4.40, 4.26, 4.10, 3.94,
+            3.78, 3.59, 3.39, 3.17, 2.97,
+        ];
+        const LONG_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 0.44, 0.82, 1.19, 1.51, 1.78, 2.01, 2.22, 2.37, 2.47, 2.53,
+            2.52, 2.48, 2.45, 2.40, 2.33, 2.27, 2.17, 2.08, 1.95, 1.83, 1.70, 1.56, 1.39, 1.24,
+            1.07, 0.89, 0.70, 0.49, 0.27,
+        ];
+        /// How far the retail launches of one pad lie from each other in one record.
+        const LEVEL_M: f32 = 0.05;
+        const FORWARD_JUMP: &[ClientKey] = &[ClientKey::Forward, ClientKey::Jump];
+        for (kind, scalar, retail) in [
+            (JumpKind::High, 0.85, HIGH_M),
+            (JumpKind::Super, 0.7, SUPER_M),
+            (JumpKind::Long, 0.85, LONG_M),
+        ] {
+            let category = lowercase_crc32(JUMP_PADS_CATEGORY);
+            let scene = Scene {
+                says_jump_pad: true,
+                holds: vec![HeldStatusEffect {
+                    id: category,
+                    categories: vec![category],
+                    stacks: 1,
+                    jump: Some(JumpModifier { kind, scalar }),
+                }],
+                ..Scene::default()
+            };
+            let keys = [
+                REST,
+                (24, &[ClientKey::Forward]),
+                (6, FORWARD_JUMP),
+                (40, &[ClientKey::Forward]),
+            ];
+            let records = play_scene(template(), &scene, &keys).unwrap();
+            let start = records
+                .iter()
+                .position(|record| record.step.layers[0].sequence == Some(JUMP))
+                .unwrap();
+            let flight = records[start..].iter().map(|record| record.body.place[2]);
+            for (number, (ours, retail)) in (1..).zip(flight.zip(retail)) {
+                assert!(
+                    (ours - retail).abs() < LEVEL_M,
+                    "{kind:?}, record {number}: {ours} m, retail {retail} m"
+                );
+            }
+        }
+    }
+
+    /// A run goes on at full speed after a roll: the roll gives the player a predicted effect at
+    /// its end, and the sprint's start clip is left out while it is held (`FUN_1423ed7d0`,
+    /// `FUN_142402bb0`). The own client traces have it in 203 of 203 rolls straight on.
+    #[test]
+    fn a_run_after_a_roll_has_no_start() {
+        const ROLL: u32 = 4840;
+        const SPRINT: u32 = 3049;
+        const DODGE: &[ClientKey] = &[ClientKey::Forward, ClientKey::Dodge];
+        const RUN: &[ClientKey] = &[ClientKey::Forward];
+        let records = play(
+            &PlayerGear::default(),
+            &[REST, (24, RUN), (2, DODGE), (24, RUN)],
+        );
+        assert_eq!(base(&records), [IDLE, SPRINT_START, ROLL, SPRINT]);
     }
 
     /// A standing jump leaves the floor, comes back to it and ends in the idle.
@@ -747,6 +1109,51 @@ mod local_data_tests {
         assert_eq!(hit_rows(&records), [LIGHT_ROW, HEAVY_ROW]);
     }
 
+    /// The second swing of the sword and shield, until the third, as long as the retail server's
+    /// own (ledger of `Playthrough_Part_02`: records 11582 to 11595 at a round trip of 39 ms, and
+    /// 10162 to 10176 at 53 ms).
+    #[test]
+    fn a_swing_lasts_as_long_as_retail_at_its_round_trip() {
+        const SECOND_SWING: u32 = 3225;
+        const CLICKS: usize = 10;
+        let mut held = gear(MAIN_HAND_1);
+        let sword = &held.worn[0];
+        let names = |names: [&str; 2]| names.map(str::to_owned).to_vec();
+        held.worn.push(WornItem {
+            slot: OFF_HAND_1,
+            classes: names(["EquippableOffHand", "Shield"]),
+            facts: ItemFacts {
+                tags: names(["Offhand", "Shield_OH"]),
+                ..sword.facts.clone()
+            },
+            loaded_ammo: 0,
+        });
+        held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+        held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+        let click: [(u16, &[ClientKey]); 2] = [(3, &[ClientKey::Attack]), (4, &[])];
+        let keys: Vec<_> = [REST].into_iter().chain([click; CLICKS].concat()).collect();
+        for (round_trip_ms, records) in [(39, 13), (53, 14)] {
+            let scene = Scene {
+                gear: held.clone(),
+                round_trip: Duration::from_millis(round_trip_ms),
+                ..Scene::default()
+            };
+            let played: Vec<_> = play_scene(template(), &scene, &keys)
+                .unwrap()
+                .iter()
+                .filter_map(|record| record.step.layers[0].sequence)
+                .collect();
+            let swing = played
+                .chunk_by(|a, b| a == b)
+                .find(|run| run[0] == SECOND_SWING);
+            assert_eq!(
+                swing.map(<[u32]>::len),
+                Some(records),
+                "{round_trip_ms} ms: {played:?}"
+            );
+        }
+    }
+
     /// A held block raises the guard, holds it and lowers it with the key.
     #[test]
     fn a_held_block_guards_until_the_key_goes_up() {
@@ -822,6 +1229,68 @@ mod local_data_tests {
         })
     }
 
+    /// The live record that stopped a player who came into a fight (2026-12-22, base layer in
+    /// state 25): the script bars loadout swaps while the fight goes on.
+    #[test]
+    fn a_fight_bars_loadout_swaps() {
+        const STATE: u32 = 25;
+        const LIVE_FRAME_S: f32 = 0.034;
+        const FIGHTS: [bool; 5] = [false, false, true, true, false];
+        let gear = gear(MAIN_HAND_1);
+        let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+        Start::State(STATE).on(&mut runner, 0.0).unwrap();
+        let mut record = InputRecord {
+            mask: 2273,
+            u16_after_mask: 36,
+            bit_0: Some(33_555_696),
+            bit_5: Some(LIVE_FRAME_S),
+            bit_6: Some([0.0, 0.3]),
+            bit_7: Some(InputPosition {
+                x: 3270.5466,
+                y: 5733.8965,
+                z_raw: 26705,
+            }),
+            row_14: Some(1),
+            ..InputRecord::default()
+        };
+        record.slots.count = 19;
+        record.slots.values = vec![
+            8_796_093_038_592,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4_294_967_296,
+            288_793_326_239_350_784,
+            144_115_189_149_597_696,
+            0,
+        ];
+        let barred = FIGHTS.map(|in_combat| {
+            let facts = RunnerFacts {
+                control: CONTROL_FREE,
+                body: BODY,
+                gear: &gear,
+                state: PlayerState {
+                    in_combat,
+                    ..Scene::default().state
+                },
+                spell_place: None,
+                gathering: GatheringWork::default(),
+                cooldowns: PlayerCooldowns::default(),
+                buses: PlayerBuses::default(),
+                status_effects: Vec::new(),
+                hit: None,
+                builder: nw_messages::BUILDER_IDLE,
+                round_trip: Duration::ZERO,
+            };
+            runner.step(&record, LIVE_FRAME_S, facts).unwrap();
+            let barred = runner.objects.paperdoll.at(PAPERDOLL_SWAPS_BARRED);
+            runner.machine.read(barred, BYTE).unwrap() == Value::Bits(1)
+        });
+        assert_eq!(barred, FIGHTS);
+    }
+
     /// Every state and every sequence of the script runs from its start to its end, and the
     /// player goes on after it, on the base layer of a player with a sword.
     #[test]
@@ -835,11 +1304,10 @@ mod local_data_tests {
             (20, &[]),
         ];
         let template = template();
-        let [states, sequences] = counts(template);
-        let starts: Vec<Start> = (0..states)
-            .map(Start::State)
-            .chain((0..sequences).map(Start::Sequence))
-            .collect();
+        let mut player = template
+            .player(PLAYER_ENTITY, &BODY, &PlayerGear::default())
+            .unwrap();
+        let starts = Start::all(&mut player).unwrap();
         let wrong = errors_of(&starts, |start| {
             let scene = Scene {
                 gear: gear(MAIN_HAND_1),
@@ -861,6 +1329,279 @@ mod local_data_tests {
         );
     }
 
+    /// The server has an answer to every call the table says the script can make.
+    #[test]
+    fn the_server_answers_every_call_of_the_script() {
+        let calls = &script().host_calls;
+        assert!(!calls.is_empty());
+        calls::check(template(), calls).unwrap();
+    }
+
+    /// The inputs the script asks for by name in the object of its template
+    /// (`FUN_14238ae70`, in its first step): the place of each name, whose number stands before it.
+    const INPUT_NAMES: [std::ops::RangeInclusive<i64>; 2] =
+        [0x2_4e38..=0x2_4e38, 0x2_4e58..=0x2_6458];
+    const INPUT_NAME_BYTES: usize = 0x20;
+    const FIRST_INPUT_NUMBER: i64 = 0x2_4e34;
+    const NUMBER_BEFORE_NAME: i64 = 0x8;
+
+    /// The numbers of the inputs the script asks for.
+    fn script_inputs(runner: &mut PlayerRunner) -> Vec<(u32, u32)> {
+        const TEMPLATE: i64 = 0x8;
+        const CRC: i64 = 0x8;
+        let instance = runner.objects.instance;
+        let template = runner.machine.read(instance.at(TEMPLATE), QWORD).unwrap();
+        let template = template.address().unwrap();
+        let mut at = |place: i64| {
+            let value = runner.machine.read(template.at(place), DWORD).unwrap();
+            u32::try_from(value.bits().unwrap()).unwrap()
+        };
+        let [first, rest] = INPUT_NAMES;
+        let first = first.map(|name| (name, FIRST_INPUT_NUMBER));
+        let rest = rest
+            .step_by(INPUT_NAME_BYTES)
+            .map(|name| (name, name - NUMBER_BEFORE_NAME));
+        first
+            .chain(rest)
+            .map(|(name, number)| (at(name + CRC), at(number)))
+            .collect()
+    }
+
+    /// Every input the script asks for is one of the client's, and each plays with no error. The
+    /// inventory's key opens the inventory in its own record: layer 1 of the client went from
+    /// state 38 to 34 in the record that held it (the owner's client trace of 2026-12-22, record
+    /// 3558).
+    #[test]
+    fn every_input_of_the_script_is_the_client_s() {
+        const PRESSED: u16 = 5;
+        const AFTER: u16 = 20;
+        const SCREEN_LAYER: usize = 1;
+        const INVENTORY_STATE: u32 = 34;
+        const INVENTORY: &str = "toggleInventoryWindow";
+        let names = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+        let gear = PlayerGear::default();
+        let mut runner = template().player(PLAYER_ENTITY, &BODY, &gear).unwrap();
+        runner
+            .step(&calls::record(false), FRAME_S, calls::facts(&gear, false))
+            .unwrap();
+        let mut wrong = Vec::new();
+        for (name, number) in script_inputs(&mut runner) {
+            let Some(input) = names.get(number as usize) else {
+                wrong.push(format!("no input has the name {name:#010x}"));
+                continue;
+            };
+            let scene = Scene {
+                presses: Some((PRESSED, number)),
+                ..Scene::default()
+            };
+            let records = match play_scene(template(), &scene, &[(PRESSED + AFTER, &[])]) {
+                Ok(records) => records,
+                Err(error) => {
+                    wrong.push(format!("{input}: {error}"));
+                    continue;
+                }
+            };
+            let layers = 0..records[0].step.layers.len();
+            let changed: Vec<String> = layers
+                .map(|layer| (layer, sequences(&records, layer)))
+                .filter(|(_, played)| played.len() > 1)
+                .map(|(layer, played)| format!("layer {layer} {played:?}"))
+                .collect();
+            println!("{number} {input}: {}", changed.join("; "));
+            let pressed = &records[usize::from(PRESSED) - 1].step;
+            if input == INVENTORY && pressed.layers[SCREEN_LAYER].state != Some(INVENTORY_STATE) {
+                wrong.push(format!("{input}: {:?}", pressed.layers[SCREEN_LAYER]));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The script plays with every kind of interaction, the values of `InteractionUIActions`
+    /// (registered by `FUN_1435eaa20`).
+    #[test]
+    fn every_interaction_kind_plays() {
+        const KINDS: std::ops::RangeInclusive<u8> = 1..=87;
+        const RECORDS: u16 = 60;
+        let mut wrong = Vec::new();
+        for kind in KINDS {
+            let scene = Scene {
+                interacts: Some(kind),
+                ..Scene::default()
+            };
+            match play_scene(template(), &scene, &[(RECORDS, &[])]) {
+                Err(error) => wrong.push(format!("{kind}: {error}")),
+                Ok(records) => println!("{kind}: {:?}", sequences(&records, 0)),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whether an ability sent `step` to the world: a hit, a shot, a spell, an effect or a move.
+    fn reaches_the_world(step: &RunnerStep) -> bool {
+        !step.status_effects.is_empty()
+            || step.events.iter().any(|event| {
+                matches!(
+                    event.action,
+                    StepAction::Hit { .. }
+                        | StepAction::Shoot(_)
+                        | StepAction::Cast { .. }
+                        | StepAction::Spawn(_)
+                        | StepAction::Homing(_)
+                )
+            })
+    }
+
+    /// The weapons of the mastery trees with what the server knows of them, read once for every
+    /// test.
+    struct Arsenal {
+        items: PlayerItems,
+        builds: PlayerBuilds,
+        effects: StatusEffectRules,
+        template: RunnerTemplate,
+    }
+
+    fn arsenal() -> &'static Arsenal {
+        static ARSENAL: OnceLock<Arsenal> = OnceLock::new();
+        ARSENAL.get_or_init(|| {
+            let bundle = ContentBundle::load(&repo_layout()).unwrap();
+            let builds = std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap();
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
+            Arsenal {
+                items: PlayerItems::of(&CombatSource::from_tables(&bundle.tables)),
+                builds: serde_json::from_slice(&builds).unwrap(),
+                effects: StatusEffectRules::from_tables(&bundle.tables),
+                template: RunnerTemplate::new(script(), inputs, KeyStack::default(), tables)
+                    .unwrap(),
+            }
+        })
+    }
+
+    impl Arsenal {
+        /// The gear of a player with `weapon` in its hand, and a shield when it takes one.
+        fn gear(&self, weapon: &WeaponMastery) -> PlayerGear {
+            let mut held = gear(MAIN_HAND_1);
+            let sword = held.worn[0].facts.clone();
+            let worn = |slot, id: &str| {
+                let item = self.items.get(id).unwrap();
+                let ammo = item.ammo_type.as_deref();
+                WornItem {
+                    slot,
+                    classes: item.classes.clone(),
+                    facts: ItemFacts {
+                        tags: item.tags.clone(),
+                        off_hand_tags: item.off_hand_tags.clone(),
+                        ammo: ammo.map_or(AmmoType::None, |name| {
+                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
+                        }),
+                        usable: ItemUse {
+                            now: true,
+                            ..sword.usable
+                        },
+                        ..sword.clone()
+                    },
+                    loaded_ammo: 1,
+                }
+            };
+            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
+            if weapon.takes_shield {
+                held.worn.push(worn(OFF_HAND_1, &self.builds.shields[0]));
+                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
+                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
+            }
+            held
+        }
+
+        /// How far the body goes in each of `records` records from the first of `sequence`, m,
+        /// when a player who learned the whole tree holds the key of `ability` for `held` records.
+        fn cast_moves(
+            &'static self,
+            (ability, held): (&str, u16),
+            sequence: u32,
+            records: usize,
+        ) -> Vec<f32> {
+            const CAST: u16 = 60;
+            let holds =
+                |weapon: &&WeaponMastery| weapon.nodes.iter().any(|node| node.id == ability);
+            let weapon = self.builds.weapons.iter().find(holds).unwrap();
+            let nodes = weapon.nodes.iter();
+            let learned = nodes.map(|node| lowercase_crc32(&node.id)).collect();
+            let scene = Scene {
+                gear: self.gear(weapon),
+                effects: Some(&self.effects),
+                abilities: on_the_first_key(lowercase_crc32(ability), learned),
+                ..Scene::default()
+            };
+            let keys: [(u16, &[ClientKey]); 3] =
+                [REST, (held, &[ClientKey::Ability1]), (CAST, &[])];
+            let played = play_scene(&self.template, &scene, &keys).unwrap();
+            let first = played
+                .iter()
+                .position(|record| record.step.layers[0].sequence == Some(sequence))
+                .unwrap();
+            played[first - 1..]
+                .windows(2)
+                .take(records)
+                .map(|pair| {
+                    let ([from_x, from_y, _], [to_x, to_y, _]) =
+                        (pair[0].body.place, pair[1].body.place);
+                    (to_x - from_x).hypot(to_y - from_y)
+                })
+                .collect()
+        }
+    }
+
+    /// The abilities of a player who `learned` these and has `ability` on its first ability key.
+    fn on_the_first_key(ability: u32, learned: Vec<u32>) -> AbilitiesOfPlayer {
+        let mut mapped = [None; MAX_MAPPED_SLOTS];
+        mapped[0] = Some(ability);
+        AbilitiesOfPlayer {
+            held: learned.clone(),
+            learned,
+            mapped,
+            ..AbilitiesOfPlayer::default()
+        }
+    }
+
+    /// The room for the two decimals of the corrections taken out of a client's step, m.
+    const TRACE_CLOSE_M: f32 = 0.006;
+
+    /// Asserts that a body `went` as the client's did, m a record.
+    fn assert_went_as_the_client(went: &[f32], client_m: &[f32]) {
+        let close = |(went, client): (&f32, &f32)| (went - client).abs() < TRACE_CLOSE_M;
+        assert_eq!(went.len(), client_m.len());
+        assert!(
+            went.iter().zip(client_m).all(close),
+            "{went:?} against the client's {client_m:?}"
+        );
+    }
+
+    /// The rapier's lunge goes as the client's own body did in the owner's client trace of
+    /// 2026-12-23, records 5403 and 5412 to 5414: a clip faster than 1 begins with one record of
+    /// clip time, also in the loop and in the stop after it.
+    #[test]
+    fn a_lunge_s_clips_start_as_the_client_s() {
+        const LUNGE: (&str, u16) = ("Ability_Rapier_Aerial_Lunge_Intro", 10);
+        const LOOP: u32 = 25;
+        const STOP: u32 = 946;
+        let arsenal = arsenal();
+        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, LOOP, 1), &[0.299]);
+        assert_went_as_the_client(&arsenal.cast_moves(LUNGE, STOP, 3), &[0.309, 0.250, 0.197]);
+    }
+
+    /// The blunderbuss's net shot jumps back as the client's own body did in the owner's client
+    /// trace of 2026-12-23, records 7416 to 7422: the second clip of the sequence starts at its
+    /// own beginning, and the time of the first clip does not move it.
+    #[test]
+    fn a_net_shot_s_second_clip_starts_as_the_client_s() {
+        const NET_SHOT: (&str, u16) = ("Ability_Blunderbuss_NetShot", 6);
+        const SHOT: u32 = 4465;
+        assert_went_as_the_client(
+            &arsenal().cast_moves(NET_SHOT, SHOT, 7),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.077, 0.012],
+        );
+    }
+
     /// A name, and the keys held one after another with their count of records.
     type NamedKeys<'a> = (&'a str, &'a [(u16, &'a [ClientKey])]);
 
@@ -875,18 +1616,7 @@ mod local_data_tests {
         // the pylon tells its owner that it stands, and the ability starts then
         const PYLON: &str = "IceMagic_IcePylon";
         const PYLON_STANDS: &str = "Pylon_Spawn";
-        let bundle = ContentBundle::load(&repo_layout()).unwrap();
-        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
-        let builds: PlayerBuilds =
-            serde_json::from_slice(&std::fs::read(repo_layout().file(PLAYER_BUILDS)).unwrap())
-                .unwrap();
-        let effects: &'static StatusEffectRules =
-            Box::leak(Box::new(StatusEffectRules::from_tables(&bundle.tables)));
-        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-        let tables = Arc::new(ComponentTables::from_tables(&bundle.tables));
-        let template: &'static RunnerTemplate = Box::leak(Box::new(
-            RunnerTemplate::new(script(), inputs, KeyStack::default(), tables).unwrap(),
-        ));
+        let arsenal = arsenal();
         let moves: [NamedKeys; 14] = [
             ("light chain", &[REST, (100, &[Attack]), (LONG, &[])]),
             (
@@ -1035,45 +1765,15 @@ mod local_data_tests {
                 ],
             ),
         ];
-        let shield = &builds.shields[0];
-        let wrong = errors_of(&builds.weapons, |weapon| {
-            let mut held = gear(MAIN_HAND_1);
-            let sword = held.worn[0].facts.clone();
-            let worn = |slot, id: &str| {
-                let item = items.get(id).unwrap();
-                let ammo = item.ammo_type.as_deref();
-                WornItem {
-                    slot,
-                    classes: item.classes.clone(),
-                    facts: ItemFacts {
-                        tags: item.tags.clone(),
-                        off_hand_tags: item.off_hand_tags.clone(),
-                        ammo: ammo.map_or(AmmoType::None, |name| {
-                            AmmoType::of(name).unwrap_or_else(|| panic!("{name}"))
-                        }),
-                        usable: ItemUse {
-                            now: true,
-                            ..sword.usable
-                        },
-                        ..sword.clone()
-                    },
-                    loaded_ammo: 1,
-                }
-            };
-            held.worn[0] = worn(MAIN_HAND_1, &weapon.items[0]);
-            if weapon.takes_shield {
-                held.worn.push(worn(OFF_HAND_1, shield));
-                held.attached = SlotBits::of([MAIN_HAND_1, OFF_HAND_1]);
-                held.sheathed = SlotBits::of(MAIN_HAND_1 + 1..OFF_HAND_1);
-            }
+        let wrong = errors_of(&arsenal.builds.weapons, |weapon| {
             let mut wrong = Vec::new();
             let scene = Scene {
-                gear: held,
-                effects: Some(effects),
+                gear: arsenal.gear(weapon),
+                effects: Some(&arsenal.effects),
                 ..Scene::default()
             };
             for (name, keys) in &moves {
-                if let Err(error) = play_scene(template, &scene, keys) {
+                if let Err(error) = play_scene(&arsenal.template, &scene, keys) {
                     wrong.push(format!("{} {name}: {error}", weapon.pool));
                 }
             }
@@ -1082,25 +1782,26 @@ mod local_data_tests {
                 .iter()
                 .map(|node| lowercase_crc32(&node.id))
                 .collect();
-            for node in weapon.nodes.iter().filter(|node| node.active) {
-                let mut mapped = [None; MAX_MAPPED_SLOTS];
-                mapped[0] = Some(lowercase_crc32(&node.id));
+            let active = weapon.nodes.iter().filter(|node| node.active);
+            let with_upgrades = active.flat_map(|node| {
+                let alone = vec![lowercase_crc32(&node.id)];
+                [
+                    (node, "all upgrades", learned.clone()),
+                    (node, "no upgrade", alone),
+                ]
+            });
+            for (node, upgrades, learned) in with_upgrades {
                 let scene = Scene {
-                    abilities: AbilitiesOfPlayer {
-                        held: learned.clone(),
-                        learned: learned.clone(),
-                        mapped,
-                        ..AbilitiesOfPlayer::default()
-                    },
+                    abilities: on_the_first_key(lowercase_crc32(&node.id), learned),
                     spell_says: (node.id == PYLON).then(|| lowercase_crc32(PYLON_STANDS)),
                     ..scene.clone()
                 };
-                let mut starts = false;
+                let (mut starts, mut reaches) = (false, false);
                 let mut played = Vec::new();
                 for (name, keys) in &casts {
-                    match play_scene(template, &scene, keys) {
+                    match play_scene(&arsenal.template, &scene, keys) {
                         Err(error) => {
-                            wrong.push(format!("{} {name}: {error}", node.id));
+                            wrong.push(format!("{} {upgrades} {name}: {error}", node.id));
                         }
                         Ok(records) => {
                             starts |= asked(&records, |action| match action {
@@ -1108,12 +1809,16 @@ mod local_data_tests {
                                 _ => None,
                             })
                             .contains(&lowercase_crc32(&node.id));
+                            reaches |= records.iter().any(|record| reaches_the_world(&record.step));
                             played.push(base(&records));
                         }
                     }
                 }
                 if !starts {
-                    wrong.push(format!("{} does not start, plays {played:?}", node.id));
+                    let id = &node.id;
+                    wrong.push(format!("{id} {upgrades} does not start, plays {played:?}"));
+                } else if !reaches {
+                    wrong.push(format!("{} {upgrades} sends nothing", node.id));
                 }
             }
             wrong

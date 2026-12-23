@@ -92,6 +92,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ArenaSeat;
 use nw_content::instances::{InstanceKind, InstanceMap};
 use nw_content::outpost_structures::StructureRole;
+use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 use nw_messages::game_mode_state::{GameModeState, Keyed};
 use nw_messages::list_delta::{ListChange, ReplicatedList};
@@ -1151,7 +1152,7 @@ impl SimWorld {
         }
         if !matches!(
             request.kind,
-            APPLY_ALL_RESOURCES_KIND | UPGRADE_BUILDABLE_KIND
+            APPLY_ALL_RESOURCES_KIND | REPAIR_BUILDABLE_KIND | UPGRADE_BUILDABLE_KIND
         ) {
             return false;
         }
@@ -1235,6 +1236,12 @@ impl SimWorld {
             .outpost_rush
             .as_ref()
             .is_some_and(|running| running.structures.holds(number))
+    }
+
+    /// The health of the structure of slot key `number` of the match as a share of its max.
+    pub(super) fn outpost_rush_structure_health(&self, number: u64) -> Option<f64> {
+        let running = self.arena_matches.outpost_rush.as_ref()?;
+        running.structures.health_of(number)
     }
 
     /// A hit of `amount` by player `entity` on the structure of slot key `target`: `None` when

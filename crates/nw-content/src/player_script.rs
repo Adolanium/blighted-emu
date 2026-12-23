@@ -13,6 +13,7 @@
 //! The file is a content container ([`crate::container`]): it names its client build, and
 //! [`PlayerScript::load`] refuses a file of another build.
 
+use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use crate::player_attacks::sampled_at;
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 9,
+    schema_hash: 10,
 };
 
 /// A node of a function's node list.
@@ -658,6 +659,27 @@ pub struct PlayerScript {
     pub animations: Vec<ScriptAnimation>,
     /// The classes of the timed steps, by the address of their type id's function.
     pub step_classes: Vec<StepClass>,
+    /// Every call the script can make of the server, in order: the table's maker runs the
+    /// script through and finds them, and the server checks at its start that it answers them.
+    pub host_calls: Vec<HostCall>,
+}
+
+/// A call the script makes of the server.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HostCall {
+    /// Of a function of the program, by address.
+    Function(u64),
+    /// Of an imported function (`dll!function`).
+    Import(String),
+}
+
+impl fmt::Display for HostCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Function(address) => write!(formatter, "{address:#x}"),
+            Self::Import(name) => formatter.write_str(name),
+        }
+    }
 }
 
 /// A class of the timed steps of the sequences.
@@ -877,6 +899,10 @@ mod tests {
                 type_id: 0x1_4239_51b0,
                 maker: 0x1_445e_ac40,
             }],
+            host_calls: vec![
+                HostCall::Function(0x1_4489_13b0),
+                HostCall::Import("USER32.dll!GetFocus".to_owned()),
+            ],
             animations: vec![ScriptAnimation {
                 name: 0x7e6e_1d18,
                 length_s: 1.5,

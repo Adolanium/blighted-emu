@@ -2795,6 +2795,16 @@ impl Mobs {
         counts
     }
 
+    /// `attacker` taunts mob `entity` until `until_ms` ([`nw_sim_core::Threat::taunt`]).
+    pub fn taunt(&mut self, entity: u64, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index));
+        match mob.map(|mob| &mut mob.mind) {
+            Some(Mind::Tree(mind)) => mind.taunt(attacker, threat, until_ms),
+            Some(Mind::Chase(brain)) => brain.taunt(attacker, threat, until_ms),
+            Some(Mind::Still) | None => {}
+        }
+    }
+
     /// The dead world and GM mobs whose corpse is still shown, with when they died.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.live.iter().filter_map(|(index, mob)| {
@@ -2901,6 +2911,16 @@ impl Mobs {
             return None;
         };
         mind.grit_hit(&ai, (mob.position, from), now_ms, stagger, held)
+    }
+
+    /// Whether the grit of mob `entity` is on at `now_ms` ([`TreeMind::grit_on`]).
+    pub fn grit_on(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.grit_on(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
     }
 
     /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.

@@ -1777,11 +1777,11 @@
               "proof": "tests"
             },
             {
-              "check": "Open world jump pads: a player who stands on a pad (its detection sphere, 1.4 m or 2.25 m) holds the pad's effect, and a jump pressed there goes higher or farther by the pad's jump scale (the client's jump table times the effect's scalar), with keyboard and controller; a player beside the pad jumps as before. Capture the flag pads use the same rule.",
+              "check": "Open world jump pads: a player who stands on a pad (its detection sphere, 1.4 m or 2.25 m) holds the pad's effect, and a jump pressed there goes higher or farther, as the client's own jump script scales it by the effect the server holds, with keyboard and controller; a player beside the pad jumps as before. Capture the flag pads use the same rule.",
               "proof": "tests"
             },
             {
-              "check": "A pad jump still in the air when a plain jump would land falls at the pad's fall scale (speed along the ground and pull down), with keyboard and controller.",
+              "check": "A running jump on a high, super or long pad flies as retail's: each of its first 33 records lies within 0.05 m of the retail server's height (two retail captures). A client that only says it is on a pad jumps as usual.",
               "proof": "tests"
             },
             {

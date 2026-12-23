@@ -17,6 +17,16 @@
 //! performer's lockout (`lockoutDuration` 40, cleared 10 s later; persisted as
 //! `MusicalPerformancePlayerPersistence.m_nextPerformanceStartTime`).
 //!
+//! **Tips** (Observed, 516 states of 38 captures): the post show opens the performance's tipping
+//! pool (component 4: the performers, a cost of 10.00, the zone radius and the time the post show
+//! ends on its own); the done performance closes it. A later pool of the performance sends its new
+//! performers, time and open flag alone. No capture holds a tip: the client's own code asks with
+//! kind 83 while the pool is open and the player is no performer, and shows `Tip Donated` on the
+//! 3743 with status 1 (`FUN_14409f800`, `FUN_1440a3110`). Inferred: the tip leaves the giver's
+//! coins at once, and the performer gets the pool when it closes (the client's currency reason
+//! `TippingPoolReward`; its pool tax's default is 0). A performer that is gone gets none: the
+//! givers have their coins back, one that is away at its next join.
+//!
 //! Every player within the zone radius watches the performance (`observingPerformanceId`) and
 //! counts in `performanceZonePlayerCount`. A viewer outside the zone gets slot 0 of the state, a
 //! viewer in the zone slots 0 and 1, the performer every slot (Observed).
@@ -26,15 +36,18 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerMusic};
-use nw_content::music::{MUSIC_TRADESKILL, Song};
+use nw_content::music::{MUSIC_TRADESKILL, MusicRules, Song};
 use nw_content::music_charts::ChartNote;
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::client_input::InteractionRequest;
 use nw_messages::gde::AssetId;
 use nw_messages::items::FullList;
 use nw_messages::list_delta::{ListChange, ReplicatedList};
 use nw_messages::music::{
     MAX_PERFORMERS, MUSIC_CHILD, MUSIC_FACET, MusicClientMsg, MusicServerMsg,
     MusicalPerformanceState, NO_PERFORMANCE, PERFORMANCE_COMPONENT, PERFORMANCE_PLAYER_COMPONENT,
-    PerformanceError, PerformancePlayerState, PerformanceStage,
+    PerformanceError, PerformancePlayerState, PerformanceStage, TIPPING_POOL_COMPONENT,
+    TIPPING_POOL_TYPE_INDEX, TippingPoolState,
 };
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::wire::RAW_ID_LEN;
@@ -47,7 +60,9 @@ use uuid::Uuid;
 
 use super::slots::Slot;
 use super::tradeskill::{gain_progression, progression_gain};
-use super::{Body, Player, SimWorld, send_now};
+use super::turrets::{USE_ACCEPTED, USE_REFUSED};
+use super::wallet::CoinReason;
+use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
 
 /// First slot key of a performance: its serial is added. Keys are never sent; they stay above
@@ -114,6 +129,8 @@ const RESULTS_AFTER_SONG_MS: u64 = 1_065;
 const POST_SHOW_AFTER_RESULTS_MS: u64 = 3_050;
 /// When the performance is done without a 5233 (retail 15.0 s after the post show).
 const DONE_AFTER_POST_SHOW_MS: u64 = 15_000;
+/// One tip, hundredths of a coin (Observed: the cost of every retail pool).
+const TIP_COINS: u64 = 1_000;
 /// When the pre show follows a done performance (retail about 34 ms).
 const PRE_SHOW_AFTER_DONE_MS: u64 = 34;
 /// When an ended performance's group goes (retail 5.03 s after `Ending`).
@@ -178,6 +195,63 @@ enum Next {
     Gone { at_ms: u64 },
 }
 
+/// The tipping pool of a performance.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct TipPool {
+    /// Its state; empty until the first post show.
+    state: TippingPoolState,
+    /// The character of each tip not paid out yet.
+    givers: Vec<Uuid>,
+    /// The change not yet published, and the last published one.
+    pending: TippingPoolState,
+    published: TippingPoolState,
+}
+
+impl TipPool {
+    fn is_open(&self) -> bool {
+        self.state.open == Some(true)
+    }
+
+    /// Opens for `performers` until `closes_ns`.
+    fn open(&mut self, performers: FullList<u64>, closes_ns: u64) {
+        let first = self.state.cost.is_none();
+        let change = TippingPoolState {
+            performers: Some(performers),
+            closes_ns: Some(closes_ns),
+            open: Some(true),
+            cost: first.then_some(TIP_COINS),
+            radius: first.then_some(ZONE_RADIUS_M),
+        };
+        self.state = TippingPoolState {
+            cost: Some(TIP_COINS),
+            radius: Some(ZONE_RADIUS_M),
+            ..change.clone()
+        };
+        self.pending = change;
+    }
+
+    fn close(&mut self) {
+        if self.is_open() {
+            self.state.open = Some(false);
+            self.pending.open = Some(false);
+        }
+    }
+}
+
+/// The member of the pool state `state`; `None` for an empty one.
+fn pool_member(state: &TippingPoolState) -> Option<BundleMember> {
+    if state.is_empty() {
+        return None;
+    }
+    Some(BundleMember {
+        component: TIPPING_POOL_COMPONENT,
+        state: MemberState::Recorded {
+            class: TIPPING_POOL_TYPE_INDEX,
+            body: state.encode().ok()?,
+        },
+    })
+}
+
 /// One performance.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Performance {
@@ -210,6 +284,7 @@ pub(super) struct Performance {
     pages: Vec<u16>,
     /// The performer's `Musician` rank.
     rank: u16,
+    pool: TipPool,
     /// The version of the lists it sends.
     list_version: u64,
     /// The changes not yet published, and the last published change and its version.
@@ -288,6 +363,28 @@ impl Performance {
         self.stage = stage;
         self.pending.stage = Some(stage as u8);
         self.pending.error_sync = Some(self.sync());
+        if stage != PerformanceStage::PostShow {
+            self.pool.close();
+        }
+    }
+
+    /// The performance ends at sim ms `now_ms`.
+    fn end(&mut self, now_ms: u64) {
+        self.stage = PerformanceStage::Ending;
+        self.pending.stage = Some(PerformanceStage::Ending as u8);
+        self.next = Next::Gone {
+            at_ms: now_ms.saturating_add(GONE_AFTER_ENDING_MS),
+        };
+        self.pool.close();
+    }
+
+    /// The post show opens the tipping pool until `closes_ns`.
+    fn open_pool(&mut self, closes_ns: u64) {
+        let performers = FullList {
+            version: Some(self.next_list_version()),
+            elements: vec![self.performer_entity],
+        };
+        self.pool.open(performers, closes_ns);
     }
 
     /// The performer's score list entry changes.
@@ -302,7 +399,7 @@ impl Performance {
 
     /// The members of the spawn group for a viewer in role `role`.
     fn spawn_members(&self, role: Role) -> Vec<BundleMember> {
-        vec![
+        let mut members = vec![
             BundleMember {
                 component: CARD_COMPONENT,
                 state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
@@ -322,7 +419,9 @@ impl Performance {
                     ..PositionInTheWorldReplicatedState::default()
                 }),
             },
-        ]
+        ];
+        members.extend(pool_member(&self.pool.state));
+        members
     }
 
     fn state_member(&self, state: MusicalPerformanceState) -> BundleMember {
@@ -393,7 +492,12 @@ impl Performances {
             known.role == role && known.version.wrapping_add(1) == performance.version
         }) {
             let change = role.filter(performance.published.clone());
-            if change.is_empty() {
+            let state = (!change.is_empty()).then(|| performance.state_member(change));
+            let members: Vec<BundleMember> = state
+                .into_iter()
+                .chain(pool_member(&performance.pool.published))
+                .collect();
+            if members.is_empty() {
                 seen.insert(
                     number,
                     Seen {
@@ -403,9 +507,11 @@ impl Performances {
                 );
                 return None;
             }
-            vec![performance.state_member(change)]
+            members
         } else {
-            vec![performance.state_member(role.filter(performance.whole()))]
+            std::iter::once(performance.state_member(role.filter(performance.whole())))
+                .chain(pool_member(&performance.pool.state))
+                .collect()
         };
         seen.insert(
             number,
@@ -420,12 +526,27 @@ impl Performances {
         })
     }
 
-    /// The stage of the performance `performer` plays in; `Unknown` (0) for none.
-    pub(super) fn stage_of(&self, performer: u64) -> PerformanceStage {
-        self.by_number
+    /// What the script reads of the performance `performer` plays in, with the songs of `music`.
+    pub(super) fn script_performance(
+        &self,
+        performer: u64,
+        music: &MusicRules,
+    ) -> ScriptPerformance {
+        let own = self
+            .by_number
             .values()
-            .find(|performance| performance.played_by(performer))
-            .map_or(PerformanceStage::Unknown, |performance| performance.stage)
+            .find(|performance| performance.played_by(performer));
+        own.map_or_else(ScriptPerformance::default, |performance| {
+            let scored = performance.score.0 > 0;
+            let score = f64::from(performance.performance_score());
+            let grade = scored.then(|| music.grade(score)).flatten();
+            let sheet = performance.sheet.and_then(|sheet| music.sheet(sheet));
+            ScriptPerformance {
+                stage: performance.stage,
+                grade: grade.map(|(_, grade)| lowercase_crc32(&grade.name)),
+                instrument: sheet.and_then(|sheet| music.instrument_slot(&sheet.instrument)),
+            }
+        })
     }
 
     /// The performance of performer `performer`.
@@ -434,6 +555,28 @@ impl Performances {
             .iter_mut()
             .find(|(_, performance)| performance.played_by(performer))
             .map(|(number, performance)| (*number, performance))
+    }
+}
+
+/// What a player's script reads of the performance the player plays in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScriptPerformance {
+    /// The stage; `Unknown` (0) for none.
+    pub(super) stage: PerformanceStage,
+    /// The lowercase CRC-32 of the grade of its score, once it has one.
+    pub(super) grade: Option<u32>,
+    /// The paperdoll slot of the picked sheet's instrument.
+    pub(super) instrument: Option<u32>,
+}
+
+impl Default for ScriptPerformance {
+    /// A player's that plays in none.
+    fn default() -> Self {
+        Self {
+            stage: PerformanceStage::Unknown,
+            grade: None,
+            instrument: None,
+        }
     }
 }
 
@@ -806,6 +949,7 @@ impl SimWorld {
             zone_players: 0,
             pages,
             rank,
+            pool: TipPool::default(),
             list_version: nw_messages::items::FIRST_VERSION,
             pending: MusicalPerformanceState::default(),
             published: MusicalPerformanceState::default(),
@@ -853,11 +997,7 @@ impl SimWorld {
         performance.sheet = None;
         performance.sheet_column = None;
         performance.pending.sheet_indices = Some(0);
-        performance.stage = PerformanceStage::Ending;
-        performance.pending.stage = Some(PerformanceStage::Ending as u8);
-        performance.next = Next::Gone {
-            at_ms: now_ms.saturating_add(GONE_AFTER_ENDING_MS),
-        };
+        performance.end(now_ms);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             let music = &mut player.music;
             music.performing = None;
@@ -876,6 +1016,7 @@ impl SimWorld {
         for number in numbers {
             self.performance_due(number, now_ms);
         }
+        self.settle_tips();
         self.music_zones();
         let server_ms = self.server_ms;
         let entities: Vec<Entity> = self.by_connection.values().copied().collect();
@@ -885,11 +1026,74 @@ impl SimWorld {
             }
         }
         for performance in self.performances.by_number.values_mut() {
-            if !performance.pending.is_empty() {
+            if !performance.pending.is_empty() || !performance.pool.pending.is_empty() {
                 performance.published = std::mem::take(&mut performance.pending);
+                performance.pool.published = std::mem::take(&mut performance.pool.pending);
                 performance.version = performance.version.wrapping_add(1);
             }
         }
+    }
+
+    /// The tips of each closed pool go to its performer, or back to their givers when it is gone
+    /// (module doc).
+    fn settle_tips(&mut self) {
+        let settled: Vec<(u64, Vec<Uuid>)> = self
+            .performances
+            .by_number
+            .values_mut()
+            .filter(|performance| !performance.pool.is_open())
+            .filter(|performance| !performance.pool.givers.is_empty())
+            .map(|performance| {
+                let givers = std::mem::take(&mut performance.pool.givers);
+                (performance.performer, givers)
+            })
+            .collect();
+        for (performer, givers) in settled {
+            let here = self
+                .player_by_number(performer)
+                .and_then(|entity| self.world.get::<Player>(entity))
+                .map(|player| player.character);
+            tracing::info!(
+                performer,
+                tips = givers.len(),
+                here = here.is_some(),
+                "tips settled"
+            );
+            for giver in givers {
+                self.pay_coins(here.unwrap_or(giver), TIP_COINS, CoinReason::Tip);
+            }
+        }
+    }
+
+    /// The tip `request` (kind 83) of player `entity` (`number`): its 3743, and the tip goes into
+    /// the open pool of the performance it names (module doc).
+    pub(super) fn tip_performers(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) {
+        let feet = self.living_feet(entity);
+        let pool = self
+            .performances
+            .by_number
+            .values_mut()
+            .find(|performance| performance.id == request.target)
+            .filter(|performance| performance.performer != number && performance.pool.is_open())
+            .filter(|performance| {
+                feet.is_some_and(|feet| feet.distance(performance.position) <= ZONE_RADIUS_M)
+            });
+        let paid = pool.is_some_and(|performance| {
+            let giver = self.world.get_mut::<Player>(entity).and_then(|mut player| {
+                player.change_coins(-(TIP_COINS as i64), CoinReason::Tip)?;
+                Some(player.character)
+            });
+            performance.pool.givers.extend(giver);
+            giver.is_some()
+        });
+        let status = if paid { USE_ACCEPTED } else { USE_REFUSED };
+        self.send_to(entity, &[gather_answer(number, request, status, name)]);
     }
 
     /// The timed stage of performance `number` that is due at `now_ms`; a performance whose
@@ -908,13 +1112,10 @@ impl SimWorld {
             let Some(performance) = self.performances.by_number.get_mut(&number) else {
                 return;
             };
-            performance.stage = PerformanceStage::Ending;
-            performance.pending.stage = Some(PerformanceStage::Ending as u8);
-            performance.next = Next::Gone {
-                at_ms: now_ms.saturating_add(GONE_AFTER_ENDING_MS),
-            };
+            performance.end(now_ms);
             return;
         }
+        let server_ms = self.server_ms;
         match next {
             Next::Wait => {}
             Next::Gone { at_ms } if now_ms >= at_ms => {
@@ -947,11 +1148,17 @@ impl SimWorld {
                             at_ms: now_ms.saturating_add(DONE_AFTER_POST_SHOW_MS),
                         };
                         if let Some(entity) = performer_entity {
+                            let content = Arc::clone(&self.content);
+                            let closes_ms = server_ms.saturating_add(DONE_AFTER_POST_SHOW_MS);
+                            let closes_ns = closes_ms.saturating_mul(NS_PER_MS);
                             let (rank, _) = self.tradeskill_perks(entity, MUSIC_TRADESKILL);
                             if let Some(performance) = self.performances.by_number.get_mut(&number)
                             {
                                 performance.rank = rank;
                                 performance.pending.rank = Some(rank);
+                                if takes_tips(performance, &content.music) {
+                                    performance.open_pool(closes_ns);
+                                }
                             }
                         }
                     }
@@ -1125,6 +1332,14 @@ impl SimWorld {
     }
 }
 
+/// Whether the post show of `performance` takes tips.
+fn takes_tips(performance: &Performance, music: &MusicRules) -> bool {
+    performance
+        .song
+        .and_then(|song| music.song(song))
+        .is_some_and(|song| song.takes_tips)
+}
+
 /// The whole list of `elements` at `version`.
 fn full_list<T>(version: u64, elements: Vec<T>) -> Option<ReplicatedList<T>> {
     Some(ReplicatedList::Full(FullList {
@@ -1181,6 +1396,7 @@ mod tests {
             zone_players: 0,
             pages: vec![4514, 4661],
             rank: 219,
+            pool: TipPool::default(),
             list_version: nw_messages::items::FIRST_VERSION,
             pending: MusicalPerformanceState::default(),
             published: MusicalPerformanceState::default(),
@@ -1345,6 +1561,146 @@ mod tests {
             state_of(&whole).performers.is_some(),
             "a missed change sends the whole"
         );
+    }
+
+    /// `CAP-0069` 1206.989 and 1208.990 s: component 4 opens with every field, closes with its
+    /// flag alone; `20261010-113829-464` 226.272 s: its next pool leaves the cost and radius out.
+    #[test]
+    fn the_post_show_opens_a_tipping_pool_that_the_done_performance_closes() {
+        const CLOSES_NS: u64 = 0x0bc8_debf_0d25_18c7;
+        const OPENED: &str = "00000000000003e80bc8debf0d2518c70141a00000";
+        const CLOSED: &str = "010800";
+        /// The children of a first and of a later pool.
+        const FIRST: &str = "011f";
+        const LATER: &str = "010d";
+        let body = |state: &TippingPoolState| match pool_member(state).expect("member").state {
+            MemberState::Recorded { class, body } => {
+                assert_eq!(class, 5027, "retail's class");
+                hex::encode(body)
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut performance = performance();
+        assert_eq!(
+            performance.spawn_members(Role::Zone).len(),
+            3,
+            "no pool yet"
+        );
+        performance.enter(PerformanceStage::PostShow);
+        performance.open_pool(CLOSES_NS);
+        let opened = body(&std::mem::take(&mut performance.pool.pending));
+        assert!(
+            opened.starts_with(FIRST) && opened.ends_with(OPENED),
+            "{opened}"
+        );
+        let spawn = performance.spawn_members(Role::Outside);
+        assert_eq!(spawn.last().map(|member| member.component), Some(4));
+        performance.enter(PerformanceStage::Done);
+        assert_eq!(body(&std::mem::take(&mut performance.pool.pending)), CLOSED);
+        performance.enter(PerformanceStage::PostShow);
+        performance.open_pool(CLOSES_NS);
+        let again = body(&performance.pool.pending);
+        assert!(
+            again.starts_with(LATER) && again.ends_with("0bc8debf0d2518c701"),
+            "{again}"
+        );
+    }
+
+    /// The client's own rule of who may tip (`FUN_14409f800`) and the retail cost, 10.00.
+    #[test]
+    fn a_tip_goes_into_the_open_pool_and_to_the_performer_at_its_close() {
+        use crate::world::economy::EconomyJob;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, world_with_spawns};
+        const COINS: u64 = 2_500;
+        const TIP: u64 = 1_000;
+        const AWAY_M: f32 = 40.0;
+        const AWAY: Uuid = Uuid::from_u128(0xaa);
+        let mut world = world_with_spawns(Vec::new());
+        for (number, x) in [(PERFORMER, 0.0), (OTHER, 1.0)] {
+            world
+                .admit(&admit_at(number, x, true), NOW, SERVER_TIME)
+                .expect("admit");
+        }
+        let performer = world.player_by_number(PERFORMER).expect("performer");
+        let other = world.player_by_number(OTHER).expect("other");
+        let coins =
+            |world: &SimWorld, entity| world.world.get::<Player>(entity).expect("player").coins;
+        for entity in [performer, other] {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.set_coins(COINS, CoinReason::GmSet);
+        }
+        let place = world.living_feet(performer).expect("the performer's place");
+        let giver = world.world.get::<Player>(other).expect("player").character;
+        world.performances = performances();
+        let change = |world: &mut SimWorld, change: &dyn Fn(&mut Performance)| {
+            change(
+                world
+                    .performances
+                    .by_number
+                    .get_mut(&PERFORMANCE_ENTITY_BASE)
+                    .expect("performance"),
+            );
+        };
+        let tip = |world: &mut SimWorld, number| {
+            let request = InteractionRequest {
+                target: [2; RAW_ID_LEN],
+                target_entity: 0,
+                interaction: 1,
+                kind: nw_messages::client_input::TIP_PERFORMERS_KIND,
+                gatherable: None,
+            };
+            world.take_messages();
+            let entity = world.player_by_number(number).expect("player");
+            world.tip_performers(entity, number, request, &[]);
+            messages_to(&world.take_messages(), number)
+                .iter()
+                .find_map(|message| match message {
+                    ServerMessage::InteractionValidated(answer) => Some(answer.status),
+                    _ => None,
+                })
+        };
+        let open = |performance: &mut Performance| {
+            performance.enter(PerformanceStage::PostShow);
+            performance.open_pool(1);
+        };
+        change(&mut world, &|performance| performance.position = place);
+        assert_eq!(tip(&mut world, OTHER), Some(USE_REFUSED), "closed");
+        change(&mut world, &open);
+        assert_eq!(tip(&mut world, PERFORMER), Some(USE_REFUSED), "its own");
+        change(&mut world, &|performance| performance.position.x += AWAY_M);
+        assert_eq!(tip(&mut world, OTHER), Some(USE_REFUSED), "too far");
+        change(&mut world, &|performance| performance.position = place);
+        assert_eq!(tip(&mut world, OTHER), Some(USE_ACCEPTED));
+        assert_eq!(tip(&mut world, OTHER), Some(USE_ACCEPTED));
+        assert_eq!(tip(&mut world, OTHER), Some(USE_REFUSED), "5.00 left");
+        world.settle_tips();
+        assert_eq!(coins(&world, other), COINS - 2 * TIP);
+        assert_eq!(coins(&world, performer), COINS, "the pool is open");
+        change(&mut world, &|performance| {
+            performance.enter(PerformanceStage::Done)
+        });
+        world.settle_tips();
+        world.settle_tips();
+        assert_eq!(coins(&world, performer), COINS + 2 * TIP, "once");
+        // The performer is gone at the close: the giver has its coins back, one that is away too
+        // has them owed.
+        change(&mut world, &|performance| {
+            open(performance);
+            performance.pool.givers.extend([giver, AWAY]);
+            performance.performer = 0;
+            performance.end(0);
+        });
+        world.settle_tips();
+        assert_eq!(coins(&world, other), COINS - TIP);
+        let jobs = world.take_economy_jobs();
+        let [EconomyJob::Return { deliveries }] = jobs.as_slice() else {
+            panic!("one owed tip: {jobs:?}");
+        };
+        let owed: Vec<(Uuid, u64)> = deliveries
+            .iter()
+            .map(|delivery| (delivery.character, delivery.coins))
+            .collect();
+        assert_eq!(owed, [(AWAY, TIP)]);
     }
 
     #[test]

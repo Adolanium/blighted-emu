@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use nw_capture::{ConnectionId, LedgerWriter};
+use nw_messages::alc::rotation_yaw;
 use nw_rep_client::udp::TICK;
 use nw_sim_core::Position;
 use retail_bot::judge::Window;
@@ -98,11 +99,13 @@ fn play(args: &Args) -> Result<(), OfflineRunError> {
     let wall = Instant::now();
     let retail = RetailConnection::open(&args.retail_ledger, args.connection)?;
     let script = retail.script(args.window, args.slots.read()?.as_ref())?;
-    let place = script
-        .retail_start
-        .own()
+    let own = script.retail_start.own();
+    let place = own
         .and_then(|own| own.place)
         .ok_or(OfflineRunError::NoStartPlace)?;
+    let facing = own
+        .and_then(|own| own.rotation.as_deref())
+        .and_then(rotation_yaw);
     let start_ms = args.window.from_ms;
     let allowance = u64::try_from(LOGIN_ALLOWANCE.as_millis()).unwrap_or(u64::MAX);
     let end_ms = start_ms
@@ -115,6 +118,7 @@ fn play(args: &Args) -> Result<(), OfflineRunError> {
             y: place.y,
             z: place.z(),
         },
+        facing,
         args.level,
     )?;
     std::fs::create_dir_all(&args.out).map_err(|source| RunFileError::File {

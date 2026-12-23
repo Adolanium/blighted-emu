@@ -31,6 +31,8 @@
 //! in every record whose prefix holds them. The slots and the tag after the position are
 //! written in every record.
 
+use std::time::Duration;
+
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::{ClientControls, ClientKey};
 use crate::position::{height_from_raw, height_to_raw};
@@ -168,7 +170,7 @@ pub struct HeadStep9 {
 pub struct InputHead {
     /// Steps 1 to 4.
     pub bytes_1_to_4: [u8; 4],
-    /// Step 5, a wide prefix-coded integer.
+    /// Step 5, a wide prefix-coded integer: the round trip ([`InputHead::round_trip`]).
     pub step_5: u64,
     /// Steps 6 and 7.
     pub steps_6_7: [u64; 2],
@@ -188,6 +190,16 @@ pub struct InputHead {
     pub step_15_tail: [u64; 2],
     /// Steps 16 and 17.
     pub steps_16_17: [u64; 2],
+}
+
+impl InputHead {
+    /// The round trip of the player's network, as the client measures it (step 5, ms; its own
+    /// debug line is "RTT: %.3f ms", `FUN_14487c430`). Observed (45 retail ledgers): 35 to 87 ms
+    /// at the median, and the retail server's own swings last one record more for each 33 of it.
+    #[must_use]
+    pub const fn round_trip(&self) -> Duration {
+        Duration::from_millis(self.step_5)
+    }
 }
 
 /// The slots after mask bit 4 (`FUN_142a2ea20`): a count, the packed values, four scaled bytes.
@@ -258,6 +270,15 @@ pub enum Bit8 {
     Body(Vec<u8>),
 }
 
+/// The interaction kind of a tip for the performers of a performance (`InteractionUIActions` value
+/// 83, `TipPerformers`). No capture holds a request of it.
+pub const TIP_PERFORMERS_KIND: u8 = 83;
+/// The interaction kind that takes down a structure its player placed (`InteractionUIActions` value
+/// 2, `PickupBuildable`; Observed: `RS_offensive_war` 881.487 s, a placed platform cannon).
+pub const PICKUP_BUILDABLE_KIND: u8 = 2;
+/// The interaction kind of a repair of a siege structure with its resources
+/// (`InteractionUIActions` value 3, `RepairBuildable`).
+pub const REPAIR_BUILDABLE_KIND: u8 = 3;
 /// The interaction kind of a gather.
 pub const GATHER_KIND: u8 = 14;
 /// The interaction kind of a camp build (`InteractionUIActions` `ApplyAllResources`).
@@ -301,6 +322,21 @@ pub const PLAY_CINEMATIC_VIDEO_KIND: u8 = 81;
 /// 15.14 s, answered with 3743 kind 64 status 1 at 15.73 s; `20261008-195114-465`: a pig's at
 /// 2801.36 s).
 pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
+/// The interaction kind of a fast travel point's map option (`InteractionUIActions` value 77,
+/// `OpenMap`). The client's `unifiedinteractcard` opens the map itself (`OnInteractExecute`), and
+/// no message of the client carries a map to open, so the server only takes the request. No retail
+/// capture has one (Inferred: the same 3743 as the other kinds the client carries out itself).
+pub const OPEN_MAP_KIND: u8 = 77;
+/// The interaction kind of a key arena's menu (`InteractionUIActions` value 66,
+/// `OpenArenaMenu`). The client opens its `arenaentermenu` once the request is taken.
+pub const OPEN_ARENA_MENU_KIND: u8 = 66;
+/// The interaction kind of the key a player puts in a key arena (`InteractionUIActions` value 68,
+/// `UseArenaItem`): the button of the `arenaentermenu`.
+pub const USE_ARENA_ITEM_KIND: u8 = 68;
+/// The interaction kind of a rest at a camp (`InteractionUIActions` value 48,
+/// `ModifyStatusEffect`; its one option in the client's list is `RestAtCamp`). Observed:
+/// `everfall_war` 80.766 s and 209.711 s, `@TentT2_MasterName`.
+pub const MODIFY_STATUS_EFFECT_KIND: u8 = 48;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;
@@ -626,19 +662,35 @@ impl Bit8 {
         let Self::Body(body) = self else {
             return None;
         };
-        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
-        for _ in 0..LONG_STRINGS_11_TO_14 {
-            let length = usize::try_from(reader.wide_prefixed().ok()?).ok()?;
-            reader.bytes(length).ok()?;
-        }
-        reader.f32().ok()?;
-        reader.u8().ok()?;
-        reader.u8().ok()?;
+        let mut reader = Self::at_counters(body)?;
         Some(InteractionAction {
             item: reader.u32().ok()?,
             count: reader.u8().ok()?,
             action: reader.u32().ok()?,
         })
+    }
+
+    /// The gear set a body names (step 31, its `u8`); `None` for an empty body or one too short.
+    ///
+    /// Observed (interaction kind 84 `EquipGearSet`): 9 in `CTF04` 61.022 s, 7 in `CTF03`
+    /// 34.350 s, 4 in `FFA_BallLightningDeath` 63.135 s, each the loadout of the 5497 that
+    /// answers it.
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        let Self::Body(body) = self else {
+            return None;
+        };
+        let mut reader = Self::at_counters(body)?;
+        reader.bytes(LONG_COUNTERS_LEN).ok()?;
+        skip_long_strings_26_to_29(&mut reader).ok()?;
+        reader.u32().ok()?;
+        reader.u8().ok()
+    }
+
+    /// The long body `body` from its step 19 on.
+    fn at_counters(body: &[u8]) -> Option<Reader<'_>> {
+        let mut reader = Reader::new(body.get(NAME_LENGTH_AT..)?);
+        skip_long_name_to_flags(&mut reader).ok()?;
+        Some(reader)
     }
 }
 
@@ -678,8 +730,10 @@ pub struct InputRecord {
     pub bit_6: Option<[f32; 2]>,
     /// Bit 7: the position.
     pub bit_7: Option<InputPosition>,
-    /// The group after the position (`FUN_14416eb00`): `None` for the end tag 3, else the tag and
-    /// its 17 bytes.
+    /// The climb that starts in the record (`FUN_14416eb00`, reader `FUN_14416fc40`): `None` for
+    /// the end tag 3, else its kind (0 step up, 1 vault, 2 mantle) and 17 bytes: its move, the
+    /// place the client found (x and y as `f32`, the height as `u16`), and as `u16` the length of
+    /// the top, the turn to the face and the height of the landing.
     pub after_position: Option<(u8, [u8; AFTER_POSITION_LEN])>,
     /// Bit 8.
     pub bit_8: Option<Bit8>,
@@ -1592,6 +1646,16 @@ impl ClientInputMsg {
             bit_8.interaction_action()
         })
     }
+
+    /// The gear set of the interaction of [`ClientInputMsg::interaction`]
+    /// ([`Bit8::interaction_gear_set`]).
+    pub fn interaction_gear_set(&self) -> Option<u8> {
+        self.records.iter().find_map(|record| {
+            let bit_8 = record.bit_8.as_ref()?;
+            bit_8.interaction()?;
+            bit_8.interaction_gear_set()
+        })
+    }
 }
 
 impl BodyCodec for ClientInputMsg {
@@ -2059,19 +2123,9 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     skip_string(reader)?;
     reader.bytes(LONG_AFTER_NAME_LEN)?;
     reader.boolean()?;
-    for _ in 0..LONG_STRINGS_11_TO_14 {
-        skip_string(reader)?;
-    }
-    reader.f32()?;
-    if reader.boolean()? {
-        reader.bytes(LONG_VECTORS_LEN)?;
-    }
-    reader.boolean()?;
+    skip_long_name_to_flags(reader)?;
     reader.bytes(LONG_COUNTERS_LEN)?;
-    reader.prefixed()?;
-    reader.u32()?;
-    reader.prefixed()?;
-    skip_string(reader)?;
+    skip_long_strings_26_to_29(reader)?;
     reader.bytes(LONG_STEPS_30_31_LEN)?;
     reader.boolean()?;
     reader.u32()?;
@@ -2080,6 +2134,27 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     reader.boolean()?;
     let used = before - reader.remaining();
     Ok(&start[..used])
+}
+
+/// Steps 11 to 18 of a long body: four strings, an `f32`, the flagged vectors and a flag.
+fn skip_long_name_to_flags(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    for _ in 0..LONG_STRINGS_11_TO_14 {
+        skip_string(reader)?;
+    }
+    reader.f32()?;
+    if reader.boolean()? {
+        reader.bytes(LONG_VECTORS_LEN)?;
+    }
+    reader.boolean()?;
+    Ok(())
+}
+
+/// Steps 26 to 29 of a long body: an integer, a `u32`, an integer and a string.
+fn skip_long_strings_26_to_29(reader: &mut Reader<'_>) -> Result<(), MessageError> {
+    reader.prefixed()?;
+    reader.u32()?;
+    reader.prefixed()?;
+    skip_string(reader)
 }
 
 /// A retail input of three records, for tests: one input of a shared retail capture of an
@@ -3066,6 +3141,35 @@ mod tests {
         };
         let cut = Bit8::Body(body[..NAME_LENGTH_AT].to_vec());
         assert_eq!(cut.interaction_action(), None, "too short for the action");
+        assert_eq!(
+            cut.interaction_gear_set(),
+            None,
+            "too short for the gear set"
+        );
+    }
+
+    #[test]
+    fn a_gear_set_interaction_names_its_loadout() {
+        // Retail kind 84: `CTF04` 61.022 s (answered with 5497 loadout 9) and
+        // `FFA_BallLightningDeath` 63.135 s (loadout 4), all 130 bytes of each.
+        const HEAD: &str = concat!(
+            "32f1c7bf51d631e161795362a28827bfe131d651bfc7f13277094d741332f9d35400d2a12281bce481bf",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000",
+        );
+        const TAIL: &str = "0000000000000000000000000000000000000000000000";
+        const EQUIP_GEAR_SET: u8 = 84;
+        for (steps_30_31, gear_set) in [("0000000009", 9), ("790f02d504", 4)] {
+            let bytes = hex::decode(format!("{HEAD}{steps_30_31}{TAIL}")).expect("hex");
+            let bit_8 = Bit8::Body(bytes.clone());
+            assert_eq!(
+                bit_8.interaction().map(|request| request.kind),
+                Some(EQUIP_GEAR_SET)
+            );
+            assert_eq!(bit_8.interaction_gear_set(), Some(gear_set));
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(read_long_body(&mut reader).expect("a body"), bytes);
+        }
     }
 
     #[test]

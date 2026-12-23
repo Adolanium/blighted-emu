@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
@@ -21,10 +22,13 @@ use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
-use nw_content::status_effects::StatusEffectRules;
+use nw_content::player_items::ComboRule;
+use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
-use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
+use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, ComboPointsChange};
+use nw_messages::time_synch::NS_PER_MS;
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::slayer_script::components::{
     AbilityEnd, ComponentTables, MappedAbility, PlayerCooldowns,
@@ -42,7 +46,7 @@ use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
 use super::spell_areas::{AreaHolder, SpellArea};
-use super::status_effects::StatusEffects;
+use super::status_effects::{Application, CastOf, SpellGiver, StatusEffects};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -132,15 +136,19 @@ pub(super) struct AbilityRecord {
     pub(super) stats: AbilityStats,
     /// Its own state number ([`super::members::own_state_counter`]).
     pub(super) counter: u16,
-    /// The sim time, ms.
+    /// The sim time it came at, ms.
     pub(super) now_ms: u64,
-    /// The same time on the server clock, ms since 2000-01-01.
-    pub(super) server_ms: u64,
+    /// Its time on the client's clock, ms: as sim time and as server time (ms since 2000-01-01).
+    pub(super) clock_ms: (u64, u64),
 }
 
 /// The most heart rune charge, in points: a point is a percent of the client's `chrgPcnt` (the
 /// rune list tests `IfChargeAmount Equal 100`, a full charge).
 pub(super) const MAX_CHARGE: f32 = 100.0;
+
+/// The most charge of one gain: `javelin.heartgem-max-charge-per-gain`, the client's own value
+/// (`FUN_14616d7b0`), which no config layer of ours sets.
+const MOST_CHARGE_PER_GAIN: f32 = 6.0;
 
 /// A player's heart rune charge (`MB::ChargeComponentReplicatedState`, own component 48): the
 /// damage rows' `AttackRuneCharge` and `HitRuneCharge` points fill it (Observed: player attack
@@ -151,16 +159,65 @@ pub(super) struct RuneCharge {
     points: f32,
     /// The whole percent the client has; `None` before the first send.
     sent: Option<u8>,
+    /// The drain that runs.
+    drain: Option<ChargeDrain>,
+}
+
+/// A drain of the charge: the beast form's, which starts with the form (`FUN_141b26120`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChargeDrain {
+    /// Points it takes in a second.
+    per_s: f32,
+    /// Points that may still come back while it runs.
+    regains: f32,
+    /// When it last took some.
+    drained_ms: u64,
 }
 
 impl RuneCharge {
+    /// Starts to drain the share `share_per_s` of the most a second from `now_ms` on, and lets
+    /// the share `regained_share` come back until it ends. A drain that runs goes on
+    /// (`FUN_1467daa30`).
+    pub(super) fn start_drain(&mut self, share_per_s: f32, regained_share: f32, now_ms: u64) {
+        self.drain.get_or_insert(ChargeDrain {
+            per_s: share_per_s * MAX_CHARGE,
+            regains: regained_share * MAX_CHARGE,
+            drained_ms: now_ms,
+        });
+    }
+
+    /// Whether a drain runs.
+    pub(super) const fn drains(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    /// Drains up to `now_ms`; the drain ends with the charge (`FUN_1468970f0`).
+    pub(super) fn step(&mut self, now_ms: u64) {
+        let Some(drain) = &mut self.drain else {
+            return;
+        };
+        let gone = Duration::from_millis(now_ms.saturating_sub(drain.drained_ms));
+        drain.drained_ms = now_ms;
+        let lost = drain.per_s * gone.as_secs_f32();
+        self.add(-lost);
+        if self.points <= 0.0 {
+            self.drain = None;
+        }
+    }
+
     /// The charge now, points.
     pub(super) const fn points(&self) -> f32 {
         self.points
     }
 
-    /// Adds `points` (a hit's rune charge), up to the most.
+    /// Adds `points` (a hit's rune charge), up to the most of one gain and of the charge; while
+    /// a drain runs, no more than it lets come back (`FUN_146836050`).
     pub(super) fn gain(&mut self, points: f32) {
+        let mut points = points.min(MOST_CHARGE_PER_GAIN);
+        if let Some(drain) = &mut self.drain {
+            points = points.min(drain.regains).min(MAX_CHARGE - self.points);
+            drain.regains -= points.max(0.0);
+        }
         if points > 0.0 {
             self.add(points);
         }
@@ -195,6 +252,78 @@ pub(super) fn charge_member(percent: u8) -> BundleMember {
             class: CHARGE_TYPE_INDEX,
             body: vec![CHARGE_SLOT, CHARGE_CHILD, percent],
         },
+    }
+}
+
+/// The combo points of a player: the script gives them at the hits of the drawn weapon, and
+/// they clear a time after the last one ([`ComboRule`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ComboPoints {
+    now: ComboState,
+    /// What the client has. The card has none of each.
+    sent: ComboState,
+    /// How long the points of the drawn weapon stay, ms.
+    clear_ms: u64,
+}
+
+/// The points, the most, and the server time they clear.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ComboState {
+    points: f32,
+    most: u32,
+    clears_ms: Option<u64>,
+}
+
+impl ComboPoints {
+    /// The whole points.
+    pub(super) fn whole(&self) -> u32 {
+        // A few points, never below 0.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = self.now.points as u32;
+        whole
+    }
+
+    /// Adds `points` at server time `server_ms`, between none and the most; `restarts` starts
+    /// the time they stay again (`FUN_143bb9ee0`).
+    pub(super) fn add(&mut self, points: f32, restarts: bool, server_ms: u64) {
+        // A few points.
+        #[allow(clippy::cast_precision_loss)]
+        let most = self.now.most as f32;
+        self.now.points = (self.now.points + points).clamp(0.0, most);
+        if self.now.points == 0.0 {
+            self.now.clears_ms = None;
+        } else if restarts {
+            self.now.clears_ms = Some(server_ms + self.clear_ms);
+        }
+    }
+
+    /// The drawn weapon gives the points of `rule`, and those whose time is over at `server_ms`
+    /// clear. Gives what the client does not have yet. Observed (`WEAPON-CODEX` and a dagger
+    /// capture): the most goes out as the daggers come out, and 0 as they go away.
+    pub(super) fn step(
+        &mut self,
+        rule: Option<ComboRule>,
+        server_ms: u64,
+    ) -> Option<ComboPointsChange> {
+        let rule = rule.unwrap_or(ComboRule {
+            most: 0,
+            clear_ms: 0,
+        });
+        self.clear_ms = rule.clear_ms;
+        if rule.most != self.now.most || self.now.clears_ms.is_some_and(|at| at <= server_ms) {
+            self.now = ComboState {
+                most: rule.most,
+                ..ComboState::default()
+            };
+        }
+        let (now, sent) = (self.now, self.sent);
+        self.sent = now;
+        (now != sent).then(|| ComboPointsChange {
+            points: (now.points != sent.points).then_some(now.points),
+            most: (now.most != sent.most).then_some(now.most),
+            clears_ns: (now.clears_ms != sent.clears_ms)
+                .then(|| now.clears_ms.unwrap_or_default() * NS_PER_MS),
+        })
     }
 }
 
@@ -306,9 +435,16 @@ impl Mana {
     }
 }
 
+/// An ability a player holds (its `AbilityID`), with the potency of that copy of it: the numbers
+/// of the ability are of it ([`nw_content::perk_effects`]).
+pub(super) type HeldAbility<'a> = (&'a str, f64);
+
+/// The potency of an ability no perk gives.
+pub(super) const PLAIN_ABILITY: f64 = 1.0;
+
 /// The abilities player `player` holds now: the points it spent in its weapon masteries (each an
-/// `AbilityID`), the `EquipAbility` of its worn perks and the threshold abilities of its
-/// attributes (food adds its points).
+/// `AbilityID`), the abilities of its worn perks and the threshold abilities of its attributes
+/// (food adds its points).
 /// The parts are the player's fields, so a caller may hold others of them.
 pub(super) fn held_abilities<'a>(
     (masteries, gear, attributes, effects): (
@@ -318,21 +454,31 @@ pub(super) fn held_abilities<'a>(
         &StatusEffects,
     ),
     content: &'a PlayerContent,
-) -> Vec<&'a str> {
+) -> Vec<HeldAbility<'a>> {
     let rules = &content.status_effects;
-    let mut abilities: Vec<&str> = masteries.spent_points().collect();
-    abilities.extend(gear.into_iter().flat_map(|gear| {
-        gear.worn_perks()
-            .into_iter()
-            .filter_map(|(perk, _)| content.perk_effects.ability_of(perk))
-    }));
     // An attribute id is its place in `ATTRIBUTE_NAMES`.
-    abilities.extend(content.attribute_bonuses.abilities(|attribute| {
+    let of_attributes = content.attribute_bonuses.abilities(|attribute| {
         attributes
             .value(&content.progression.points, attribute)
             .saturating_add(effects.attribute_bonus(rules, attribute as usize))
-    }));
-    abilities
+    });
+    let perks = &content.perk_effects;
+    let of_perks = gear
+        .into_iter()
+        .flat_map(Gear::worn_perks)
+        .flat_map(|(perk, gear_score)| {
+            let potency = perks.ability_potency(perk, gear_score);
+            perks
+                .abilities_of(perk)
+                .iter()
+                .map(move |ability| (ability.as_str(), potency))
+        });
+    masteries
+        .spent_points()
+        .chain(of_attributes)
+        .map(|ability| (ability, PLAIN_ABILITY))
+        .chain(of_perks)
+        .collect()
 }
 
 /// The markers of a player's running fragments that hold its body's moves, after one record
@@ -367,6 +513,9 @@ pub(super) struct AbilityRun {
     newest_record: Option<(u16, u64)>,
     /// The mana.
     pub mana: Mana,
+    /// The shares its passives add to its mana costs, each with the costs it is for (CRC-32 of
+    /// the lowercase id; none: all; [`super::standing`]).
+    mana_shares: Vec<(Vec<u32>, f64)>,
     /// The heart rune charge.
     pub charge: RuneCharge,
     /// The placed ability instances that are in the world ([`AbilityInstances`]).
@@ -385,6 +534,23 @@ impl AbilityRun {
             .iter()
             .map(|cooldown| (cooldown.ability, cooldown.end_ms))
             .collect()
+    }
+
+    /// Its mana costs change by `shares` from now on.
+    pub(super) fn set_mana_shares(&mut self, shares: Vec<(Vec<u32>, f64)>) {
+        self.mana_shares = shares;
+    }
+
+    /// The multiple of mana cost `cost` (CRC-32 of the lowercase id).
+    fn mana_scale(&self, cost: u32) -> f32 {
+        let share: f64 = self
+            .mana_shares
+            .iter()
+            .filter(|(costs, _)| costs.is_empty() || costs.contains(&cost))
+            .map(|(_, share)| share)
+            .sum();
+        // A share of a few tenths.
+        (1.0 + share).max(0.0) as f32
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -438,15 +604,18 @@ impl AbilityRun {
         for event in events {
             match event.action {
                 StepAction::PayMana { cost, .. } => {
-                    if let Some(cost) = tables.mana_costs.get(&cost) {
-                        self.mana.add(-cost);
+                    if let Some(points) = tables.mana_costs.get(&cost) {
+                        self.mana.add(-points * self.mana_scale(cost));
                     }
                 }
                 StepAction::ManaRegen(runs) => self.mana.script_regen(runs),
                 StepAction::Cooldown { ability, endless } => {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
-                StepAction::CooldownReady(ability) => self.ready(ability, record),
+                StepAction::CooldownReady(ready) => {
+                    self.ready_where(|ability| ability == ready, record.clock_ms);
+                }
+                StepAction::GainCharge(points) => self.charge.gain(points),
                 StepAction::TakeFreeUse(ability) => {
                     *self.free_uses_taken.entry(ability).or_default() += 1;
                 }
@@ -502,23 +671,27 @@ impl AbilityRun {
             time_ms,
             "ability used"
         );
-        self.begin_cooldown((ability, key), time_ms, (record.now_ms, record.server_ms));
+        self.begin_cooldown((ability, key), time_ms, record.clock_ms);
     }
 
-    /// Ends the running cooldown of `ability` at the times of `record`.
-    fn ready(&mut self, ability: u32, record: &AbilityRecord) {
-        let end_us = record.server_ms.saturating_mul(US_PER_MS);
+    /// Ends the running cooldowns of the abilities `ends` names at `now_ms` and `server_ms`.
+    pub(super) fn ready_where(
+        &mut self,
+        ends: impl Fn(u32) -> bool,
+        (now_ms, server_ms): (u64, u64),
+    ) {
+        let end_us = server_ms.saturating_mul(US_PER_MS);
         let running = self
             .cooldowns
             .iter_mut()
-            .filter(|cooldown| cooldown.ability == ability && cooldown.end_ms > record.now_ms);
+            .filter(|cooldown| ends(cooldown.ability) && cooldown.end_ms > now_ms);
         for cooldown in running {
-            cooldown.end_ms = record.now_ms;
+            cooldown.end_ms = now_ms;
             cooldown.end_us = end_us;
             self.cooldown_changes.push((
                 cooldown.key,
                 AbilityCooldown {
-                    ability,
+                    ability: cooldown.ability,
                     end_us,
                     start_us: cooldown.start_us,
                 },
@@ -714,11 +887,12 @@ pub(super) fn abilities_on<'a>(
         &Attributes,
         &StatusEffects,
     ),
-) -> Vec<&'a str> {
+) -> Vec<HeldAbility<'a>> {
     let mut abilities = held_abilities((masteries, gear, attributes, effects), content);
     abilities.extend(
         gear.and_then(|gear| gear.worn_item(slot::HEART_GEM))
-            .and_then(|rune| data.equip_ability_of_item(rune)),
+            .and_then(|rune| data.equip_ability_of_item(rune))
+            .map(|ability| (ability, PLAIN_ABILITY)),
     );
     abilities
 }
@@ -774,6 +948,9 @@ impl Caster {
 pub(super) struct EffectFlight {
     target: Entity,
     effects: Vec<String>,
+    /// The damage row of the spell, which the caster's passives read
+    /// ([`Trigger::ProjectilePassed`]).
+    row: Option<String>,
     /// The number of the caster.
     source: u64,
     /// The hit of their spell ([`SimWorld::spell_heal_base`]).
@@ -798,7 +975,7 @@ impl SimWorld {
                 ),
             )
             .iter()
-            .any(|own| own.eq_ignore_ascii_case(ability))
+            .any(|(own, _)| own.eq_ignore_ascii_case(ability))
         })
     }
 
@@ -1037,6 +1214,7 @@ impl SimWorld {
             self.effect_flights.push(EffectFlight {
                 target: Entity::from_bits(met),
                 effects: spell.status_effects.clone(),
+                row: spell.damage_row.clone(),
                 source: caster.number,
                 hit_amount: self.spell_heal_base(caster.entity),
                 splash_m,
@@ -1074,7 +1252,7 @@ impl SimWorld {
 
     /// The living players but `caster` and its PvP foes ([`SimWorld::pvp_foes`]), with their
     /// bodies, as a shot meets them (by entity bits).
-    fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
+    pub(super) fn friend_places(&mut self, caster: Entity) -> Vec<(u64, Position, Capsule)> {
         let mut query = self.world.query::<(Entity, &super::Body, &super::Vitals)>();
         let living: Vec<(Entity, Position)> = query
             .iter(&self.world)
@@ -1136,7 +1314,8 @@ impl SimWorld {
         })
     }
 
-    /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`])
+    /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`]), or
+    /// as far ahead of its feet as its box says ([`nw_content::player_abilities::AheadBox`])
     /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
     /// within its own area ([`SpellRow::inner_spells`]). Observed in
     /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
@@ -1161,7 +1340,9 @@ impl SimWorld {
         let single_friend_heal = spell.target_types.as_deref() == Some("Friend")
             && spell.radius_m.is_some_and(|radius| radius <= 1.0)
             && reach_m > 0.0;
-        let at = if self_cast {
+        let at = if let Some(shape) = spell.ahead_box {
+            ahead_of(caster.from, caster.yaw(), shape.ahead_m)
+        } else if self_cast {
             caster.from
         } else if single_friend_heal {
             let aimed = aimed_point(&*self.ground, caster, reach_m, now_ms);
@@ -1259,39 +1440,74 @@ impl SimWorld {
         }
     }
 
-    /// Puts the spell `effects` of player `source`, whose spell hits for `hit_amount`, on player
-    /// `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
-    /// its healer (`UseHealScalingValue`) takes `hit_amount` times the healer's scaling
+    /// The cast of the spell of damage row `row` that opened or got to its target at `at_ms`.
+    pub(super) fn cast_of(&self, row: Option<&str>, at_ms: u64) -> CastOf {
+        CastOf {
+            row: row
+                .and_then(|row| self.combat.data.attack(row))
+                .map(|row| RowKey::of(&row.table, &row.damage_id)),
+            at_ms,
+        }
+    }
+
+    /// Puts the spell `effects` of player `giver.source`, whose spell hits for
+    /// `giver.hit_amount`, on player `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
+    /// its healer (`UseHealScalingValue`) takes `giver.hit_amount` times the healer's scaling
     /// ([`SimWorld::healer_scaling`]).
     pub(super) fn spell_effects_on_player(
         &mut self,
         entity: Entity,
         effects: &[String],
-        (source, hit_amount): (u64, f64),
+        SpellGiver {
+            source,
+            hit_amount,
+            cast,
+        }: SpellGiver,
         keep_held: bool,
     ) {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let scaled_amount = hit_amount * self.healer_scaling(source);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            for effect in effects {
-                if keep_held && holds_effect(&player.status_effects, rules, effect) {
-                    continue;
-                }
-                let amount = if rules
-                    .by_id(effect)
-                    .is_some_and(|rule| rule.scales_with_healer)
-                {
-                    scaled_amount
-                } else {
-                    hit_amount
-                };
+        let Some(target) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return;
+        };
+        for effect in effects {
+            let application = Application {
+                hit_amount: self.effect_heal(effect, (source, hit_amount), target),
+                cast,
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                && !(keep_held && holds_effect(&player.status_effects, rules, effect))
+            {
                 player
                     .status_effects
-                    .add_spell_effect(rules, effect, source, amount, server_ms);
+                    .add_named(rules, effect, application, server_ms);
             }
         }
+    }
+
+    /// The hit that `effect` of player `source`, whose spell hits for `hit_amount`, has on player
+    /// `target`: one that scales with its healer (`UseHealScalingValue`) takes it times the
+    /// healer's scaling ([`SimWorld::healer_scaling`]) and what its abilities add for that target.
+    pub(super) fn effect_heal(
+        &mut self,
+        effect: &str,
+        (source, hit_amount): (u64, f64),
+        target: u64,
+    ) -> f64 {
+        let scales = self
+            .content
+            .status_effects
+            .by_id(effect)
+            .is_some_and(|rule| rule.scales_with_healer);
+        if !scales {
+            return hit_amount;
+        }
+        let share = self
+            .player_by_number(source)
+            .map_or(0.0, |healer| self.heal_share(healer, target));
+        hit_amount * self.healer_scaling(source) * (1.0 + share)
     }
 
     /// The multiple of the heals of player `healer` whose effect scales with the healer
@@ -1341,12 +1557,16 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
-        let held = self.mob_effects.entry(mob).or_default();
         for effect in effects {
+            let application = Application {
+                hit_amount,
+                ..self.given_by(source, lowercase_crc32(effect))
+            };
+            let held = self.mob_effects.entry(mob).or_default();
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
-            held.add_spell_effect(rules, effect, source, hit_amount, server_ms);
+            held.add_named(rules, effect, application, server_ms);
         }
     }
 
@@ -1392,11 +1612,22 @@ impl SimWorld {
             if !takers.contains(&flight.target) {
                 takers.push(flight.target);
             }
+            let caster = self.player_by_number(flight.source);
+            let cast = self.cast_of(flight.row.as_deref(), flight.land_ms);
             for taker in takers {
+                let taker_number = self.world.get::<Player>(taker).map(|player| player.number);
+                if let Some((caster, taker)) = caster.zip(taker_number) {
+                    let passed = [Trigger::ProjectilePassed];
+                    self.run_passives((caster, taker), &passed, (cast.row, 0), now_ms);
+                }
                 self.spell_effects_on_player(
                     taker,
                     &flight.effects,
-                    (flight.source, flight.hit_amount),
+                    SpellGiver {
+                        source: flight.source,
+                        hit_amount: flight.hit_amount,
+                        cast: Some(cast),
+                    },
                     false,
                 );
             }
@@ -1438,7 +1669,11 @@ fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) 
     let within_reach = |at: Position| {
         let distance_m = at.horizontal_distance(caster.from);
         if distance_m <= reach_m || distance_m <= f32::EPSILON {
-            return at;
+            // The aim point is the client's word: its height stays within the reach too.
+            return Position {
+                z: at.z.clamp(caster.from.z - reach_m, caster.from.z + reach_m),
+                ..at
+            };
         }
         let share = reach_m / distance_m;
         let (x, y) = (
@@ -1532,13 +1767,50 @@ fn effect_crcs(rules: &StatusEffectRules, effects: &[String]) -> Vec<u32> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use nw_content::player_abilities::AheadBox;
     use nw_content::player_attacks::Flight;
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
+    use nw_sim_core::Motion;
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
     use crate::mobs::mob_entity;
+    use crate::world::Body;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
+
+    /// One gain gives 6 points at most. While the charge drains, half of the most may come back,
+    /// a second drain changes nothing, and the drain ends with the charge (`FUN_146836050`,
+    /// `FUN_1467daa30`, `FUN_1468970f0`; the numbers are the upgraded beast form's of
+    /// `FUN_141b26120` and the client's own value of `FUN_14616d7b0`).
+    #[test]
+    fn the_rune_charge_drains_and_half_of_it_may_come_back() {
+        const BIG_HIT: f32 = 50.0;
+        const ONE_GAIN: f32 = 6.0;
+        const SHARE_PER_S: f32 = 0.05;
+        const HALF: f32 = 0.5;
+        const FULL_DRAIN_MS: u64 = 20_000;
+        const HITS: u8 = 20;
+        let near = |charge: &RuneCharge, points: f32| (charge.points() - points).abs() < 0.001;
+        let mut charge = RuneCharge::default();
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+        charge.add(MAX_CHARGE);
+        charge.start_drain(SHARE_PER_S, HALF, 0);
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, MAX_CHARGE), "a full charge gains nothing");
+        charge.step(FULL_DRAIN_MS * 3 / 4);
+        assert!(near(&charge, MAX_CHARGE / 4.0));
+        charge.start_drain(1.0, 1.0, FULL_DRAIN_MS * 3 / 4);
+        for _ in 0..HITS {
+            charge.gain(BIG_HIT);
+        }
+        assert!(near(&charge, MAX_CHARGE * 3.0 / 4.0));
+        assert!(charge.drains());
+        charge.step(FULL_DRAIN_MS * 3 / 2);
+        assert!(near(&charge, 0.0) && !charge.drains());
+        charge.gain(BIG_HIT);
+        assert!(near(&charge, ONE_GAIN));
+    }
 
     /// The script's asks change the player's own state in order, and what the world must do
     /// comes back. A free use counts until the script gives the uses back.
@@ -1572,7 +1844,7 @@ mod tests {
             },
             counter: 5,
             now_ms: NOW,
-            server_ms: SERVER_MS,
+            clock_ms: (NOW, SERVER_MS),
         };
         let mut run = AbilityRun::default();
         let ask = |run: &mut AbilityRun, actions: Vec<StepAction>| {
@@ -1743,6 +2015,7 @@ mod tests {
             slice_lasting_ms: None,
             attach_to_owner: false,
             blasts: Vec::new(),
+            ahead_box: None,
         }
     }
 
@@ -2140,6 +2413,61 @@ mod tests {
         )
     }
 
+    /// Retail (`FFA_KillNamedThenDie` 194 to 598 s, `Open World - file-sharing - GREATSWORD -
+    /// BLUNDERBUSS cap` 219 s, `CTF_QueueAndJoin_PickUpSpeedHealthAndFlagThenDied` 274 s): the own
+    /// player's place along and beside its Lingering Flow, and whether it held the effect then.
+    #[test]
+    fn a_box_ahead_of_its_caster_holds_the_players_retail_s_holds() {
+        const AHEAD_M: f32 = 3.0;
+        const PLACES: [([f32; 2], bool); 9] = [
+            ([-3.0, 0.0], true),
+            ([-0.82, -0.08], true),
+            ([2.67, 2.21], true),
+            ([-0.44, 1.60], true),
+            ([5.35, 3.41], false),
+            ([3.16, 4.46], false),
+            ([-1.95, -4.31], false),
+            ([7.06, 0.14], false),
+            ([-6.54, 1.24], false),
+        ];
+        for ([along_m, beside_m], held) in PLACES {
+            let (mut world, caster) = spell_fight(&[]);
+            with_ground_effect(&mut world);
+            let flow = SpellRow {
+                shape: Some("Box".to_owned()),
+                cast_distance_m: None,
+                duration_ms: Some(GROUND_MS),
+                status_effects: vec![GROUND.to_owned()],
+                target_types: Some("Friend".to_owned()),
+                ahead_box: Some(AheadBox {
+                    ahead_m: AHEAD_M,
+                    half_width_m: 3.0,
+                    half_length_m: 5.0,
+                }),
+                ..spell()
+            };
+            world.cast_ability_spell(caster, "Test", &flow, CastKind::Plain, NOW);
+            {
+                let limits = world.settings.limits;
+                let mut body = world.world.get_mut::<Body>(caster).expect("body");
+                let from = body.motion.position();
+                // Facing west, right is north.
+                let at = Position {
+                    x: from.x - AHEAD_M - along_m,
+                    y: from.y + beside_m,
+                    ..from
+                };
+                body.motion = Motion::new(at, NOW, &limits);
+            }
+            world.tick_spell_areas(NOW);
+            assert_eq!(
+                holds_ground(&mut world, 1),
+                held,
+                "{along_m} m along, {beside_m} m beside"
+            );
+        }
+    }
+
     #[test]
     fn a_lasting_area_holds_its_effects_on_the_players_in_it_until_they_leave_or_it_ends() {
         let (mut world, caster) = spell_fight(&[]);
@@ -2503,7 +2831,12 @@ mod tests {
             vitals.health.current()
         };
         world.server_ms = HEAL_START_MS;
-        world.spell_effects_on_player(entity, &[effect.to_owned()], (HEALER, heal_base), false);
+        world.spell_effects_on_player(
+            entity,
+            &[effect.to_owned()],
+            SpellGiver::plain(HEALER, heal_base),
+            false,
+        );
         let health = |world: &mut SimWorld, at_ms: u64| {
             world.server_ms = at_ms;
             world.tick_status_effects(NOW);
@@ -2616,6 +2949,18 @@ mod tests {
         };
         let clamped = aimed_point(&*world.ground, &far, REACH_M, NOW);
         assert!((clamped.horizontal_distance(from) - REACH_M).abs() < 0.01);
+        let high = Caster {
+            aim: Some((
+                Position {
+                    z: from.z + 2.0 * REACH_M,
+                    ..aim
+                },
+                NOW,
+            )),
+            ..world.caster(entity).expect("caster")
+        };
+        let lowered = aimed_point(&*world.ground, &high, REACH_M, NOW);
+        assert!((lowered.z - (from.z + REACH_M)).abs() < 0.01);
     }
 
     /// Ground that rises northward from the caster: `RISE` metres per metre.
@@ -2972,6 +3317,119 @@ mod tests {
         assert_eq!(position.0, 2);
         assert_eq!(position.1.position, spell_state.start, "the spell's start");
         assert_eq!(position.1.rotation, spell_state.start_rotation);
+    }
+
+    /// the sticky bomb's blast shows with the health state of a retail one (Outpost Rush
+    /// capture `OPR---Tower-2-6273ac4012ef348f`), born now
+    #[test]
+    fn the_sticky_bomb_s_blast_spawns_with_its_retail_health() {
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 2055668591,
+            "asset": "e9c6f4bf430f560685da813db306cfdb",
+            "spell_component": 2,
+            "ownership_component": 3,
+            "position_component": null,
+            "members": ["058331010341cd00"],
+            "unfilled": ["1:15"],
+            "cards": 90
+        }]}"#;
+        /// the retail state before and after the time of its birth
+        const RETAIL: [&str; 2] = [
+            "010f01ff418000000000000000",
+            "0000000000000000ff004180000000003f8000004b0000be8f7f33000000010010",
+        ];
+        const SERVER_MS: u64 = 843_000_000_000;
+        const VITALS_COMPONENT: u64 = 1;
+        let (mut world, caster) = spell_fight(&[]);
+        world.server_ms = SERVER_MS;
+        let blast = SpellRow {
+            cast_distance_m: Some(0.0),
+            ..spell()
+        };
+        Arc::make_mut(&mut world.content).spell_slices =
+            nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+        world.cast_ability_spell(caster, "Test", &blast, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        let (number, _) = *world.spell_entities.first().expect("the blast");
+        let vitals = world
+            .stations
+            .members(number)
+            .expect("its states")
+            .iter()
+            .find(|member| member.component == VITALS_COMPONENT)
+            .expect("its health")
+            .encode()
+            .expect("bytes");
+        let born = hex::encode((SERVER_MS * NS_PER_MS).to_be_bytes());
+        assert_eq!(hex::encode(vitals), RETAIL.join(born.as_str()));
+    }
+
+    /// the ice of Entomb stands with half of its caster's most health, as the retail one
+    /// (`Playthrough_Part_12` 219.129, but for its health), and goes as the script leaves it
+    #[test]
+    fn the_ice_of_entomb_has_half_its_caster_s_health_until_the_script_ends_it() {
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 1535840369,
+            "asset": "936323a80c2d52a4b3676921668fd72b",
+            "spell_component": 4,
+            "ownership_component": 5,
+            "position_component": null,
+            "members": ["0983310103493c00"],
+            "unfilled": ["1:15"],
+            "cards": 723
+        }]}"#;
+        /// 7042.5 health, 7043 shown
+        const CASTER_HEALTH: u32 = 14_085;
+        const HEALTH: &str = "45dc1400";
+        const SERVER_MS: u64 = 843_000_000_000;
+        const VITALS_COMPONENT: u64 = 1;
+        const LASTING_MS: u64 = 10_467;
+        const LEFT_MS: u64 = NOW + 2_000;
+        const OTHER_MESSAGE: &str = "Pylon_Dodge";
+        for ends in ["Cancel_Entomb", "Burst_Entomb"] {
+            let (mut world, caster) = spell_fight(&[]);
+            world.server_ms = SERVER_MS;
+            world
+                .world
+                .get_mut::<crate::world::Vitals>(caster)
+                .expect("caster")
+                .health = nw_sim_core::Health::at(CASTER_HEALTH, CASTER_HEALTH);
+            let entomb = SpellRow {
+                id: "IceMagic_Spell_Entomb".to_owned(),
+                cast_distance_m: Some(0.0),
+                duration_ms: Some(-1),
+                slice_lasting_ms: Some(LASTING_MS),
+                ..spell()
+            };
+            Arc::make_mut(&mut world.content).spell_slices =
+                nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+            world.cast_ability_spell(caster, "Test", &entomb, CastKind::Plain, NOW);
+            world.tick_spell_areas(NOW);
+            let (number, _) = *world.spell_entities.first().expect("the ice");
+            let vitals = world
+                .stations
+                .members(number)
+                .expect("its states")
+                .iter()
+                .find(|member| member.component == VITALS_COMPONENT)
+                .expect("its health")
+                .encode()
+                .expect("bytes");
+            let born = hex::encode((SERVER_MS * NS_PER_MS).to_be_bytes());
+            let retail = format!(
+                "010f01ff{HEALTH}0000000000{born}0000000000000000ff00{HEALTH}00003f800000\
+                 4b0000b267e85f0000003c1b83"
+            );
+            assert_eq!(hex::encode(vitals), retail);
+
+            world.tell_tomb(caster, lowercase_crc32(OTHER_MESSAGE), LEFT_MS);
+            world.tick_spell_areas(LEFT_MS);
+            assert!(world.has_spell_entity(number), "not its message");
+            world.tell_tomb(caster, lowercase_crc32(ends), LEFT_MS);
+            world.tick_spell_areas(LEFT_MS);
+            assert!(!world.has_spell_entity(number), "{ends}");
+            assert!(world.stations.members(number).is_none(), "{ends}");
+        }
     }
 
     /// A slice with a state the captures give no bytes for (a vitals state) spawns no entity.

@@ -17,20 +17,24 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_common::logging::PLAY_TARGET;
 use nw_content::combat::CombatData;
+use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind};
 use nw_content::player_slayer::PlayerSlayer;
 use nw_content::script_hits::PlayedSequence;
+use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::CastKind;
-use nw_formats::rigid::{Rigid, quat_from_euler_deg};
+use nw_formats::rigid::{Rigid, quat_from_euler_deg, rotate};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::steps::{DamageStep, HitShape, RangedStep, StepAction, StepEvent};
 use nw_sim_core::tick::nearest_ms;
 
 use crate::combat::{AttackOutcome, AttackRefusal};
+use crate::mobs::Capsule;
 
 use super::abilities::fresh_aim;
 use super::attack::{Aim, Pace, PlayerSwing, Vitals};
 use super::hit_shape::{MetVolume, PLAYER_CAPSULE, SweptShape, bodies_overlap, body_frame};
+use super::passives::EventCause;
 use super::{Player, Position, SimWorld};
 
 /// The hits a player's script keeps to know which targets each met: more than the hits of the
@@ -52,6 +56,8 @@ pub(super) struct ScriptBatch {
     pub(super) frame_s: f32,
     /// What its layers played, the sequences of the record first, then those it ended.
     pub(super) layers: Vec<Layer>,
+    /// The fragments its layers play after the record, by the CRC-32 of the lowercase name.
+    pub(super) playing: Vec<u32>,
     /// The events, in order.
     pub(super) events: Vec<StepEvent>,
 }
@@ -145,6 +151,32 @@ fn own_shape(step: &DamageStep) -> Option<ShapeKind> {
             half_extents_m: step.box_m.map(|size| size * HALF),
         }),
     }
+}
+
+/// Where the client casts the shape of the hit `step` on its joint, with the camera `pitch_rad`
+/// down (Observed, `FUN_1446050d0`): the look's pitch turns the offset about the joint's x and
+/// goes on after the step's own turn; the shape's end as its middle comes last.
+fn cast_place(step: &DamageStep, pitch_rad: f32) -> Rigid {
+    let tilt = quat_from_euler_deg([-pitch_rad.to_degrees(), 0.0, 0.0]);
+    let half_length_m = match own_shape(step) {
+        Some(ShapeKind::Capsule { half_height_m, .. }) if step.end_as_center => half_height_m,
+        Some(ShapeKind::Box { half_extents_m }) if step.end_as_center => half_extents_m[2],
+        _ => 0.0,
+    };
+    Rigid::translation(rotate(tilt, step.offset_m))
+        .then_local(&Rigid::rotation(quat_from_euler_deg(step.rotation_deg)))
+        .then_local(&Rigid::rotation(tilt))
+        .then_local(&Rigid::translation([0.0, 0.0, half_length_m]))
+}
+
+/// The change from a hit's place with a level look, as the tables hold it, to its place with the
+/// camera `pitch_rad` down; `None` for a step that does not use the pitch.
+fn pitch_change(step: &DamageStep, pitch_rad: f32) -> Option<Rigid> {
+    step.camera_pitch.then(|| {
+        cast_place(step, 0.0)
+            .inverse()
+            .then_local(&cast_place(step, pitch_rad))
+    })
 }
 
 /// The shapes of a hit from the start of its span to its end, in the space of the body.
@@ -279,7 +311,10 @@ impl SimWorld {
                 }
                 StepAction::LeaveCrafting => self.close_station(entity),
                 StepAction::LeaveInteraction => self.leave_interaction(entity, now_ms),
-                StepAction::TellSpells(message) => self.tell_pylons(entity, *message, now_ms),
+                StepAction::TellSpells(message) => {
+                    self.tell_pylons(entity, *message, now_ms);
+                    self.tell_tomb(entity, *message, now_ms);
+                }
                 StepAction::SummonMount => self.summon(entity, now_ms),
                 StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
                 StepAction::UseItem => {
@@ -292,17 +327,74 @@ impl SimWorld {
                         None => tracing::warn!(player = number, "script item use without a slot"),
                     }
                 }
-                StepAction::AddCharge(points) => {
+                StepAction::ActionChanges(fragment) => {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                        player.abilities.charge.add(*points);
+                        let book = &self.content.passive_abilities;
+                        let change = (*fragment, batch.playing.as_slice());
+                        player.plays.changed(book, change, now_ms);
                     }
+                }
+                StepAction::ActionGoesOn(_) => {
+                    let waits = self
+                        .world
+                        .get::<Player>(entity)
+                        .is_some_and(|player| player.plays.any());
+                    if waits {
+                        let cause = EventCause::default();
+                        self.run_own_passives(entity, (Trigger::PlayedLongEnough, cause), now_ms);
+                    }
+                }
+                StepAction::AfterAction(fragment) => {
+                    self.play_ended_passives(entity, *fragment, now_ms);
                 }
                 // The gather moves the tool ([`super::gathering`]), and the client tells of its
                 // loadout window itself.
                 StepAction::ToolOut | StepAction::ToolAway | StepAction::ShowLoadout(_) => {}
-                other => {
-                    tracing::warn!(player = number, step = ?event.step, action = ?other, "script event with no effect on the world");
-                }
+                // The client's own hands, music and emotes: its messages tell the server of a
+                // performance ([`super::music`]) and of an emote (`FUN_144895450`,
+                // `FUN_143947c90`, `FUN_14395b5d0`, `FUN_143943880`, `FUN_14304e590`).
+                StepAction::InstrumentOut
+                | StepAction::InstrumentAway
+                | StepAction::MusicEvent
+                | StepAction::Emote(_) => {}
+                // Observed: none of the 11 hits that 60 retail captures have on a player in an
+                // open window was critical, and the client only keeps the flag.
+                StepAction::CritWindow(_) => {}
+                StepAction::Spawn(slice) => self.spawn_script_slice(batch, slice, now_ms),
+                StepAction::Despawn => self.despawn_script_slice(entity, now_ms),
+                // The player's own state, taken with the record ([`super::script_step`]).
+                StepAction::AimSpell(_)
+                | StepAction::AimEnds
+                | StepAction::PlaceSpell(_)
+                | StepAction::ManaRegen(_)
+                | StepAction::HitsForgotten(_)
+                | StepAction::TakeItem { .. }
+                | StepAction::LoadAmmo(_)
+                | StepAction::PayMana { .. }
+                | StepAction::PayStamina { .. }
+                | StepAction::MountStamina { .. }
+                | StepAction::AddCharge(_)
+                | StepAction::GainCharge(_)
+                | StepAction::ChargeOverTime { .. }
+                | StepAction::AddComboPoints { .. }
+                | StepAction::StaminaRegen(_)
+                | StepAction::BlockRegenRate(_)
+                | StepAction::StaminaDelay(_)
+                | StepAction::Guard(_)
+                | StepAction::Grit(..)
+                | StepAction::NoReaction(_)
+                | StepAction::ConsumeAmmo(_)
+                | StepAction::Immune(..)
+                | StepAction::Homing(_)
+                | StepAction::HomingEnds
+                | StepAction::HaltArc(_)
+                | StepAction::AbilityStarts(_)
+                | StepAction::AbilityEnds(_)
+                | StepAction::Cooldown { .. }
+                | StepAction::CooldownReady(_)
+                | StepAction::Stealth(_)
+                | StepAction::TakeFreeUse(_)
+                | StepAction::FreeUsesBack(_) => {}
             }
         }
         results
@@ -328,8 +420,9 @@ impl SimWorld {
             tracing::warn!(attacker = ?connection, row = damage.row, "script hit of an unknown row");
             return Vec::new();
         };
-        if damage.allies_only {
-            tracing::warn!(attacker = ?connection, row, "script hit on allies has no effect");
+        // Only `Sacrifice_DeathsDoor` hits its own player: the client asks for that death itself
+        // ([`SimWorld::give_up_deaths_door`]).
+        if damage.hits_self {
             return Vec::new();
         }
         let frame_ms = nearest_ms(f64::from(batch.frame_s));
@@ -355,6 +448,7 @@ impl SimWorld {
             .hits_made
             .go_on((mark, damage.key), new_pulse, first);
         let met = hit.met.clone();
+        let pitch_rad = player.view.map_or(0.0, |view| view.pitch);
         let mut swept = swept_in_body(&shapes, span);
         if !known {
             tracing::debug!(
@@ -377,12 +471,22 @@ impl SimWorld {
                 to: place,
             }));
         }
+        if let Some(change) = pitch_change(damage, pitch_rad) {
+            for shape in &mut swept {
+                shape.from = shape.from.then_local(&change);
+                shape.to = shape.to.then_local(&change);
+            }
+        }
         let frame = body_frame(batch.at, batch.yaw);
         for shape in &mut swept {
             shape.from = frame.then_local(&shape.from);
             shape.to = frame.then_local(&shape.to);
         }
-        let places = self.attack_places(entity);
+        let places = if damage.allies_only {
+            self.friends_by_number(entity)
+        } else {
+            self.attack_places(entity)
+        };
         let mut touched: Vec<(u64, Option<MetVolume>)> = Vec::new();
         for (target, at, body) in &places {
             if met.contains(target) || touched.iter().any(|(other, _)| other == target) {
@@ -420,6 +524,17 @@ impl SimWorld {
                 .go_on((mark, damage.key), false, span);
             hit.met.extend(touched.iter().map(|(target, _)| *target));
         }
+        if damage.allies_only {
+            // The rows of these hits deal no damage: their abilities put their effects on the
+            // friend (`1H_Flail_Ability_Blast_Ally`: `Status_Flail_AuraBlast_Haste_Ally`).
+            let row = data
+                .attack(row)
+                .map(|row| RowKey::of(&row.table, &row.damage_id));
+            for (friend, _) in touched {
+                self.run_passives((entity, friend), &[Trigger::Hit], (row, 0), now_ms);
+            }
+            return Vec::new();
+        }
         touched
             .into_iter()
             .map(|(target, volume)| {
@@ -435,8 +550,19 @@ impl SimWorld {
             .collect()
     }
 
+    /// The friends of `entity` ([`SimWorld::friend_places`]) by their player numbers.
+    fn friends_by_number(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
+        self.friend_places(entity)
+            .into_iter()
+            .filter_map(|(friend, at, body)| {
+                let friend = self.world.get::<Player>(Entity::from_bits(friend))?;
+                Some((friend.number, at, body))
+            })
+            .collect()
+    }
+
     /// Fires one shot event along the player's aim. The hit scan of a weapon with a spread shot
-    /// lands by its client's own shot request ([`SimWorld::spreadshot`]), which takes its ammo.
+    /// lands by its client's own shot request ([`SimWorld::spreadshot`]).
     fn script_shot(
         &mut self,
         (batch, connection): (&ScriptBatch, &ConnectionRef),
@@ -463,7 +589,11 @@ impl SimWorld {
             .held_weapon(entity)
             .is_some_and(|(weapon, _)| weapon.spread_shot);
         if spread && self.expect_spread_shot(entity, &attack) {
-            return Vec::new();
+            return self
+                .spread_shot_fired(entity, now_ms)
+                .map_or_else(Vec::new, |early| {
+                    self.spreadshot(connection, &early, now_ms)
+                });
         }
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Vec::new();
@@ -526,6 +656,44 @@ mod tests {
         assert!(made.go_on((MARK + 1, KEY), false, [0, 33]).0.met.is_empty());
     }
 
+    /// The client turns the offset of a pitched hit, not only the shape (`FUN_1446050d0`): with
+    /// the look straight up, a shape ahead of the joint is over it, and its length points back.
+    #[test]
+    fn a_look_up_lifts_a_pitched_hit() {
+        const AHEAD_M: f32 = 2.0;
+        const HALF_LENGTH_M: f32 = 0.75;
+        const TOLERANCE_M: f32 = 1.0e-5;
+        let step = |camera_pitch| DamageStep {
+            key: KEY,
+            row: 0,
+            hits_self: false,
+            scale: [1.0; 3],
+            offset_m: [0.0, AHEAD_M, 0.0],
+            rotation_deg: [0.0; 3],
+            shape: HitShape::Capsule,
+            radius_m: 1.0,
+            half_height_m: HALF_LENGTH_M,
+            box_m: [0.0; 3],
+            attached: 0,
+            joint: 0,
+            weapon_slot: 0,
+            ammo_slot: 0,
+            through_walls: false,
+            end_as_center: true,
+            camera_pitch,
+            takes_durability: true,
+            allies_only: false,
+        };
+        let look_up = -std::f32::consts::FRAC_PI_2;
+        assert!(pitch_change(&step(false), look_up).is_none());
+        let level = cast_place(&step(true), 0.0);
+        let place = level.then_local(&pitch_change(&step(true), look_up).unwrap());
+        let expected = [0.0, -HALF_LENGTH_M, AHEAD_M];
+        for (got, want) in place.apply([0.0; 3]).into_iter().zip(expected) {
+            assert!((got - want).abs() < TOLERANCE_M, "{place:?}");
+        }
+    }
+
     /// The hits kept stay bounded.
     #[test]
     fn old_hits_are_forgotten() {
@@ -548,6 +716,7 @@ mod tests {
             sequence: Some(sequence),
             time_s: 1.0,
             run,
+            started: 1,
         };
         let (old, new) = (layer(10, 1), layer(11, 2));
         let moved = Layer {
@@ -598,6 +767,7 @@ mod tests {
                 yaw: 0.0,
                 frame_s: 0.0,
                 layers: Vec::new(),
+                playing: Vec::new(),
                 events: vec![StepEvent { step: None, action }],
             };
             world.land_script_batch(&batch, NOW);
@@ -613,5 +783,64 @@ mod tests {
         };
         assert_eq!(land(StepAction::LeaveCrafting), (false, true, false));
         assert_eq!(land(StepAction::LeaveInteraction), (false, false, true));
+    }
+
+    /// Retail (`WEAPON-CODEX` own and an Outpost Rush, 64 cards of these slices): the slice is an
+    /// entity of its own with a place and, but for the 5 m one, an unfinished timer; it goes when
+    /// its step ends. A name with no retail card spawns nothing.
+    #[test]
+    fn a_script_slice_stands_until_its_step_ends() {
+        use nw_messages::MemberState;
+
+        use super::super::tests::{NOW, connection, join, world_with_spawns};
+
+        const NUMBER: u64 = 1;
+        const STEP_MS: u64 = 115;
+        /// Each name with its members, and its timer, s.
+        const CARDS: [(&str, usize, Option<f32>); 3] = [
+            ("VFX_Veg_Bend_2m.dynamicslice", 3, Some(1.0)),
+            ("VFX_Veg_Bend_5m.dynamicslice", 2, None),
+            ("Warhammer_AOE_01.dynamicslice", 0, None),
+        ];
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, NUMBER, 0.0);
+        let entity = world.by_connection[&connection(NUMBER)];
+        for (name, members, timer_s) in CARDS {
+            let mut land = |action, now_ms| {
+                let batch = ScriptBatch {
+                    entity,
+                    at: Position {
+                        x: 1.0,
+                        y: 2.0,
+                        z: 3.0,
+                    },
+                    yaw: 0.0,
+                    frame_s: 0.0,
+                    layers: Vec::new(),
+                    playing: Vec::new(),
+                    events: vec![StepEvent { step: None, action }],
+                };
+                world.land_script_batch(&batch, now_ms);
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .script
+                    .slice
+            };
+            let slice = land(StepAction::Spawn(name.to_owned()), NOW);
+            assert_eq!(land(StepAction::Despawn, NOW + STEP_MS), None);
+            assert_eq!(slice.is_some(), members > 0, "{name}");
+            let Some(slice) = slice else { continue };
+            let card = world.stations.members(slice).expect("the card");
+            assert_eq!(card.len(), members, "{name}");
+            let timer = card.iter().find_map(|member| match &member.state {
+                MemberState::DelayedEvent(timer) => Some(timer),
+                _ => None,
+            });
+            assert_eq!(timer.and_then(|timer| timer.total_delay_s), timer_s);
+            assert!(timer.is_none_or(|timer| timer.completed == Some(false)));
+            assert!(world.spell_entities.contains(&(slice, NOW + STEP_MS)));
+        }
     }
 }

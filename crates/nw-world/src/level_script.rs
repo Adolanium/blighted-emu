@@ -253,6 +253,11 @@ pub const INTERACT_TYPE: [u8; UUID_SIZE] = [
 pub const OBJECTIVES_TYPE: [u8; UUID_SIZE] = [
     0xa4, 0x2a, 0x47, 0xdb, 0x4f, 0x14, 0x41, 0xc6, 0x81, 0xd1, 0x19, 0xa9, 0x5b, 0xa9, 0x9f, 0x84,
 ];
+/// `{56BD2504-DF0D-4200-A86D-DC2797736747}` `ArenaComponent`: the key arena part of an encounter
+/// root (its replica is an `ArenaReplicatedState`, class 1296).
+pub const ARENA_TYPE: [u8; UUID_SIZE] = [
+    0x56, 0xbd, 0x25, 0x04, 0xdf, 0x0d, 0x42, 0x00, 0xa8, 0x6d, 0xdc, 0x27, 0x97, 0x73, 0x67, 0x47,
+];
 /// The name CRC of a component's replica index, `m_replicationIndex` (a big-endian `u32` in its
 /// base class; Observed: the lower-case CRC-32 of that client string in `NewWorld.exe`).
 pub const REPLICA_INDEX_NAME: u32 = 0x81e5_98c5;
@@ -399,6 +404,13 @@ pub mod objective_type {
         0x3f, 0xb4, 0xf4, 0xaf, 0x58, 0x40, 0x4f, 0xb0, 0xae, 0x8a, 0xbd, 0x72, 0xa3, 0xf0, 0x3a,
         0xc7,
     ];
+    /// `{8824FFB0-6DB2-461D-BD91-EF7C318C34D1}` (type id `FUN_1426d15b0`; its class name is
+    /// Unknown). Observed in the stage `01_TeamWipe` of the spriggan arena: the failure condition
+    /// beside a `WaitForParentObjective`, with a `m_contributionTrackerId`.
+    pub const TEAM_WIPE: [u8; UUID_SIZE] = [
+        0x88, 0x24, 0xff, 0xb0, 0x6d, 0xb2, 0x46, 0x1d, 0xbd, 0x91, 0xef, 0x7c, 0x31, 0x8c, 0x34,
+        0xd1,
+    ];
 }
 /// Action classes (`m_startActions`, `m_endActions` entries).
 pub mod action_type {
@@ -417,6 +429,12 @@ pub mod action_type {
     pub const KILL_SPAWNS: [u8; UUID_SIZE] = [
         0xba, 0x56, 0x88, 0xe3, 0x08, 0x02, 0x42, 0x8a, 0xb9, 0x4c, 0xd7, 0x26, 0xb8, 0x56, 0x4a,
         0xdd,
+    ];
+    /// `{E2AE1B42-7DEC-4AE8-B3E0-B263C2602E78}`: the contributors go to a place of the slice.
+    /// Observed in `Wave_01 - Prepare to Fight` of the spriggan arena, to its `TeleportEnter`.
+    pub const TELEPORT: [u8; UUID_SIZE] = [
+        0xe2, 0xae, 0x1b, 0x42, 0x7d, 0xec, 0x4a, 0xe8, 0xb3, 0xe0, 0xb2, 0x63, 0xc2, 0x60, 0x2e,
+        0x78,
     ];
 }
 
@@ -613,6 +631,8 @@ pub enum ObjectiveKind {
     WaitForParent,
     /// `InvasionWaveObjective`.
     InvasionWave,
+    /// [`objective_type::TEAM_WIPE`]: every contributor is dead.
+    TeamWipe,
     /// `SliceSpawnedObjective`: `required` slices spawned by the spawners of the tracked slice
     /// or alias.
     SliceSpawned {
@@ -661,6 +681,28 @@ pub enum Action {
     },
     /// `KillSpawnsAction`: every spawn of the stage dies.
     KillSpawns,
+    /// [`action_type::TELEPORT`]: the contributors go to an entity's place.
+    Teleport {
+        /// `m_teleportEntityId`.
+        to: u64,
+    },
+}
+
+/// The entities the arena part of an encounter root names ([`ARENA_TYPE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArenaParts {
+    /// The component's id.
+    pub component_id: u64,
+    /// `m_interactEntityId`: the entity a player uses to open the arena menu.
+    pub interact: u64,
+    /// `m_useItemInteractAvailableEntity`: on while the arena waits for a key.
+    pub key_wait: u64,
+    /// `m_boundsDetectionVolumeEntityId`: the volume the fight is in.
+    pub bounds: u64,
+    /// `m_activationBoundsShapeEntityId`: the volume the whole group must be in to start.
+    pub activation: u64,
+    /// `m_exitTeleportEntityId`: where the players leave to.
+    pub exit: u64,
 }
 
 /// One stage of an encounter (`EncounterComponent`).
@@ -755,6 +797,12 @@ pub enum ReplicatedKind {
     PlacementObstruction,
     /// An interact component ([`INTERACT_TYPE`]).
     Interact,
+    /// An encounter manager ([`ENCOUNTER_MANAGER_TYPE`]).
+    Manager,
+    /// An encounter stage ([`ENCOUNTER_STAGE_TYPE`]).
+    Stage,
+    /// The key arena part of an encounter root ([`ARENA_TYPE`]).
+    Arena,
 }
 
 /// One replicated component of an entity: its kind and its replica index (its component number
@@ -790,6 +838,8 @@ pub struct ScriptEntity {
     pub manager: Option<EncounterManager>,
     /// Its stage.
     pub stage: Option<EncounterStage>,
+    /// Its key arena part.
+    pub arena: Option<ArenaParts>,
     /// The radius of its detection volume's sphere, metres.
     pub detection_radius_m: Option<f32>,
     /// Its detection volume's first query shape (`m_shape`) and that volume's offset.
@@ -935,6 +985,16 @@ impl ScriptEntity {
 pub struct SliceScript {
     /// Its entities.
     pub entities: Vec<ScriptEntity>,
+}
+
+impl ScriptEntity {
+    /// The component number of its replicated component of kind `kind`.
+    pub fn component_of(&self, kind: &ReplicatedKind) -> Option<u64> {
+        self.replicated
+            .iter()
+            .find(|component| component.kind == *kind)
+            .map(|component| u64::from(component.index))
+    }
 }
 
 impl SliceScript {
@@ -1223,6 +1283,12 @@ struct Names {
     event_type: u32,
     recursive: u32,
     local_player_only: u32,
+    teleport_entity: u32,
+    interact_entity: u32,
+    key_wait_entity: u32,
+    bounds_entity: u32,
+    activation_entity: u32,
+    exit_entity: u32,
     shape: u32,
     detection_offset: u32,
     radius: u32,
@@ -1304,6 +1370,12 @@ impl Names {
             event_type: lowercase_crc32("m_type"),
             recursive: lowercase_crc32("m_applyRecursively"),
             local_player_only: lowercase_crc32("m_localPlayerOnly"),
+            teleport_entity: lowercase_crc32("m_teleportEntityId"),
+            interact_entity: lowercase_crc32("m_interactEntityId"),
+            key_wait_entity: lowercase_crc32("m_useItemInteractAvailableEntity"),
+            bounds_entity: lowercase_crc32("m_boundsDetectionVolumeEntityId"),
+            activation_entity: lowercase_crc32("m_activationBoundsShapeEntityId"),
+            exit_entity: lowercase_crc32("m_exitTeleportEntityId"),
             shape: lowercase_crc32("m_shape"),
             detection_offset: DETECTION_OFFSET_NAME,
             radius: lowercase_crc32("m_radius"),
@@ -1673,6 +1745,7 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
         },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
+        objective_type::TEAM_WIPE => ObjectiveKind::TeamWipe,
         objective_type::SLICE_SPAWNED => ObjectiveKind::SliceSpawned {
             slice: asset(class.child(names.tracked_slice))?,
             alias: asset(class.child(names.tracked_alias))?,
@@ -1686,6 +1759,64 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
         succeed_on_timeout: flag(base, names.succeed_on_timeout)?,
         failure: flag(base, names.failure)?,
         kind,
+    }))
+}
+
+/// The entity that field `field` of `component` names.
+fn named_entity(
+    component: &Element,
+    field: u32,
+    names: &Names,
+) -> Result<Option<u64>, LevelScriptError> {
+    find(component, field, FIELD_DEPTH)
+        .map(|holder| reference(holder, names))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// The id of `component`, in its deepest base class.
+fn component_id(component: &Element, names: &Names) -> Result<Option<u64>, LevelScriptError> {
+    let mut class = component;
+    while let Some(base) = class.child(names.base_class) {
+        class = base;
+    }
+    class
+        .child(names.id)
+        .map(Element::as_u64)
+        .transpose()
+        .map_err(LevelScriptError::from)
+}
+
+/// The arena part `component`; `None` when it names not all of its entities (the client's own
+/// check refuses such an arena: "ArenaComponent validation failed").
+fn arena_parts(component: &Element, names: &Names) -> Result<Option<ArenaParts>, LevelScriptError> {
+    let named = |field| named_entity(component, field, names);
+    let parts = (
+        component_id(component, names)?,
+        named(names.interact_entity)?,
+        named(names.key_wait_entity)?,
+        named(names.bounds_entity)?,
+        named(names.activation_entity)?,
+        named(names.exit_entity)?,
+    );
+    let (
+        Some(component_id),
+        Some(interact),
+        Some(key_wait),
+        Some(bounds),
+        Some(activation),
+        Some(exit),
+    ) = parts
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ArenaParts {
+        component_id,
+        interact,
+        key_wait,
+        bounds,
+        activation,
+        exit,
     }))
 }
 
@@ -1718,6 +1849,12 @@ fn action(class: &Element, names: &Names) -> Result<Option<Action>, LevelScriptE
             alias: asset(class.child(names.alias_asset))?,
         },
         action_type::KILL_SPAWNS => Action::KillSpawns,
+        action_type::TELEPORT => {
+            let Some(to) = named_entity(class, names.teleport_entity, names)? else {
+                return Ok(None);
+            };
+            Action::Teleport { to }
+        }
         _ => return Ok(None),
     }))
 }
@@ -1848,6 +1985,9 @@ fn replicated(
         },
         PLACEMENT_OBSTRUCTION_TYPE => ReplicatedKind::PlacementObstruction,
         INTERACT_TYPE => ReplicatedKind::Interact,
+        ENCOUNTER_MANAGER_TYPE => ReplicatedKind::Manager,
+        ENCOUNTER_STAGE_TYPE => ReplicatedKind::Stage,
+        ARENA_TYPE => ReplicatedKind::Arena,
         _ => return Ok(None),
     };
     let index = find(component, REPLICA_INDEX_NAME, FIELD_DEPTH).map_or(Ok(0), Element::as_u32)?;
@@ -2027,6 +2167,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                 });
             }
             ENCOUNTER_STAGE_TYPE => read.stage = Some(stage(component, names)?),
+            ARENA_TYPE => read.arena = arena_parts(component, names)?,
             OBJECTIVES_TYPE => {
                 read.objectives_component = Some(
                     find(component, REPLICA_INDEX_NAME, FIELD_DEPTH)
@@ -2696,6 +2837,91 @@ pub(crate) mod tests {
             ),
             entity(LOCATION, "Location", vec![transform(ENCOUNTER, OFFSET)]),
         ])
+    }
+
+    /// The spriggan arena (`enc_arena_angryearth_spriggan_00_c`): the ids, the arena part of its
+    /// root and the teleport and team wipe classes of its stages, as the slice holds them.
+    #[test]
+    fn a_key_arena_reads_its_parts_its_teleport_and_its_team_wipe() {
+        const ROOT: u64 = 0xbf39_3936_282a_28bc;
+        const COMPONENT: u64 = 0xef94_20f1_646e_92c5;
+        const ARENA_INDEX: u32 = 4;
+        const PARTS: ArenaParts = ArenaParts {
+            component_id: COMPONENT,
+            interact: 0xbf39_3945_282a_28bc,
+            key_wait: 0xbf39_393d_282a_28bc,
+            bounds: 0xbf39_658e_71d7_8242,
+            activation: 0xbf39_663c_81f2_2775,
+            exit: 0xbf39_3933_282a_28bc,
+        };
+        const TELEPORT_ENTER: u64 = 0xbf39_3947_282a_28bc;
+        let component = |server: Vec<Element>| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        named(
+                            "BaseClass1",
+                            vec![
+                                named("BaseClass1", vec![value("Id", &COMPONENT.to_be_bytes())]),
+                                named(
+                                    "m_clientFacetPtr",
+                                    vec![id_holder("m_interactEntityId", PARTS.interact)],
+                                ),
+                                named("m_serverFacetPtr", server),
+                                value("m_replicationIndex", &ARENA_INDEX.to_be_bytes()),
+                            ],
+                        ),
+                        id_holder("m_activationBoundsShapeEntityId", PARTS.activation),
+                    ],
+                ),
+                ARENA_TYPE,
+            )
+        };
+        let whole = component(vec![
+            id_holder("m_useItemInteractAvailableEntity", PARTS.key_wait),
+            id_holder("m_boundsDetectionVolumeEntityId", PARTS.bounds),
+            id_holder("m_exitTeleportEntityId", PARTS.exit),
+        ]);
+        let script = slice_script(&slice(vec![
+            entity(ROOT, "Enc_Arena", vec![whole]),
+            entity(1, "No bounds", vec![component(Vec::new())]),
+        ]))
+        .expect("script");
+        assert_eq!(script.entities[0].arena, Some(PARTS));
+        assert_eq!(
+            script.entities[0].component_of(&ReplicatedKind::Arena),
+            Some(u64::from(ARENA_INDEX))
+        );
+        assert_eq!(script.entities[1].arena, None);
+
+        let teleport = typed(
+            named(
+                "element",
+                vec![
+                    id_holder("m_teleportEntityId", TELEPORT_ENTER),
+                    id_holder("m_contributionTrackerId", ROOT),
+                ],
+            ),
+            action_type::TELEPORT,
+        );
+        assert_eq!(
+            action(&teleport, &Names::new()).expect("action"),
+            Some(Action::Teleport { to: TELEPORT_ENTER })
+        );
+        let wipe = typed(
+            named(
+                "element",
+                vec![base(0, false), id_holder("m_contributionTrackerId", ROOT)],
+            ),
+            objective_type::TEAM_WIPE,
+        );
+        assert_eq!(
+            objective(&wipe, &Names::new())
+                .expect("objective")
+                .map(|objective| objective.kind),
+            Some(ObjectiveKind::TeamWipe)
+        );
     }
 
     /// `QuestGawain`'s `Intro Phase 1 - Play Intro IGC` waits for its cutscene, 56 s, and

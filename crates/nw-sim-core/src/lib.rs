@@ -35,8 +35,8 @@ pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, wa
 pub use camera_check::CameraView;
 pub use cells::{CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, level_bounds};
 pub use character::{
-    Character, CharacterInput, Intent, JumpScale, MountPace, MountPaces, Posture, Sprint180Root,
-    TraversalClip, landing_place, out_of_solid,
+    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, Sprint180Root,
+    landing_place, out_of_solid,
 };
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,

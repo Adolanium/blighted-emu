@@ -35,14 +35,17 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AssetId, BundleMember, CombatEffectMsg, DYNAMIC_SLICE_SUB_ID, FacetHeader,
     GdeMetadataReplicatedState, MemberState, PositionInTheWorldReplicatedState, Rotation,
-    ServerMessage, WorldPosition, facet_entity, facet_of_raw_id, raw_id_of_entity,
+    ServerMessage, VitalsData, VitalsState, WorldPosition, facet_entity, facet_of_raw_id,
+    raw_id_of_entity,
 };
+use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{Position, mob_hit};
 
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
-use super::attack::Pace;
+use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
-use super::{Body, Player, SimWorld};
+use super::status_effects::SpellGiver;
+use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
 
@@ -53,7 +56,7 @@ const POINT_RADIUS_M: f32 = 1.0;
 /// (Inferred: when retail takes an impact's entity away is Unknown).
 const SPELL_ENTITY_MIN_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
-const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
+pub(super) const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
 /// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
 /// `Blunderbuss_ClawShot_Tether` on the first, a spell of CRC 2430201633 on the second).
 /// Observed (1,267 retail ledgers): each of the 1,419 2909s whose spell entity's card came was
@@ -105,6 +108,55 @@ const TRAP_STATIC_MEMBERS: &[&[u8]] = &[
         0x00, 0x00, 0x00,
     ],
 ];
+/// the health state a slice leaves out of its table row
+const UNFILLED_HEALTH: &str = "1:15";
+
+/// a slice with a health state of its own
+struct HealthFill {
+    asset: [u8; ASSET_ID_LEN],
+    /// the state as retail sent it
+    vitals: &'static [u8],
+    /// its health as a share of its caster's most health; `None`: the health of `vitals`
+    owner_share: Option<f32>,
+}
+
+const HEALTH_FILLS: [HealthFill; 2] = [
+    // `Musket_StickyBomb_Explosion`
+    HealthFill {
+        asset: 0xe9c6_f4bf_430f_5606_85da_813d_b306_cfdb_u128.to_be_bytes(),
+        vitals: STICKY_BLAST_VITALS,
+        owner_share: None,
+    },
+    // [`TOMB_SPELL`]
+    HealthFill {
+        asset: 0x9363_23a8_0c2d_52a4_b367_6921_668f_d72b_u128.to_be_bytes(),
+        vitals: TOMB_VITALS,
+        owner_share: Some(TOMB_HEALTH_SHARE),
+    },
+];
+/// the ice around a player (Entomb)
+const TOMB_SPELL: &str = "IceMagic_Spell_Entomb";
+/// `HealthOverride_PercentSpellOwnerMaxHealth` of its vitals row `IceMagicEntomb`. Observed
+/// (`06a_msq_10_talktospeaker`): 8426.865 health for a caster with 16853.73
+const TOMB_HEALTH_SHARE: f32 = 0.5;
+/// what the script tells the ice as the player leaves it (`FUN_141a6be60`, `FUN_142153810`) or
+/// bursts it (`FUN_141a67860`)
+const TOMB_ENDS: [&str; 2] = ["Cancel_Entomb", "Burst_Entomb"];
+/// the ice's health state (`Playthrough_Part_12` 219.129): 7042.172 health, level 60
+const TOMB_VITALS: &[u8] = &[
+    0x01, 0x0f, 0x01, 0xff, 0x45, 0xdc, 0x11, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xbf, 0xc5,
+    0xbb, 0x48, 0x25, 0xa6, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x45,
+    0xdc, 0x11, 0x61, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xb2, 0x67, 0xe8, 0x5f,
+    0x00, 0x00, 0x00, 0x3c, 0x1b, 0x83,
+];
+/// the health state on all 90 retail cards of the sticky bomb's blast (8 captures), but for the
+/// time of its birth: 16 health, level 1, vitals row `Trap`
+const STICKY_BLAST_VITALS: &[u8] = &[
+    0x01, 0x0f, 0x01, 0xff, 0x41, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xb3, 0xc5,
+    0x89, 0x7b, 0xe9, 0x53, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x41,
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x80, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xbe, 0x8f, 0x7f, 0x33,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x10,
+];
 /// How long a landed Musket bear trap stays armed on the ground (retail `inv_cards.txt`: 30.5 s).
 const TRAP_LIFETIME_MS: u64 = 30_000;
 /// Brief arming delay after the trap hits the ground before it can snap on an enemy.
@@ -151,6 +203,33 @@ pub(super) struct SpawnedEntity {
     pub(super) raw_id: [u8; RAW_ID_LEN],
     /// The spell entity of the ability instance that its own instance put out of its slot.
     pub(super) evicted: Option<u64>,
+}
+
+/// the retail health state `bytes` of a spell's thing born at `server_ms`, with `health` in place
+/// of its own. Its most health goes out rounded up (Observed: 118 of 118 retail cards of the
+/// pylons and the ice, as 2021.121 with 2022).
+pub(super) fn born_vitals(
+    bytes: &[u8],
+    health: Option<f32>,
+    server_ms: u64,
+) -> Option<BundleMember> {
+    let (mut member, _) = BundleMember::read_from(bytes).ok()?;
+    let MemberState::Vitals(VitalsState {
+        slot_0: Some(slot), ..
+    }) = &mut member.state
+    else {
+        return None;
+    };
+    if let Some(health) = health {
+        // a share of a player's health, some thousands
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let most = health.ceil() as u16;
+        slot.health_amount = Some(health);
+        slot.health_max = Some(health);
+        slot.max_health = Some(most);
+    }
+    slot.vitals_data = Some(VitalsData::alive_since(server_ms));
+    Some(member)
 }
 
 /// Who cast a spell area.
@@ -342,6 +421,24 @@ impl SpellArea {
 }
 
 impl SpellArea {
+    /// How far it goes around its centre.
+    pub(super) fn radius_m(&self) -> f32 {
+        self.spell.radius_m.unwrap_or(POINT_RADIUS_M)
+    }
+
+    /// Whether `at` is in the area of an effect on friends: in its box
+    /// ([`nw_content::player_abilities::AheadBox`]), else no farther from its centre than its
+    /// radius, on the ground plane.
+    fn holds_friend(&self, at: Position) -> bool {
+        let Some(shape) = self.spell.ahead_box else {
+            return at.horizontal_distance(self.centre) <= self.radius_m();
+        };
+        let (forward, right) = yaw_axes(self.yaw);
+        let away = [at.x - self.centre.x, at.y - self.centre.y];
+        let along = |way: [f32; 2]| (away[0] * way[0] + away[1] * way[1]).abs();
+        along(forward) <= shape.half_length_m && along(right) <= shape.half_width_m
+    }
+
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
     /// areas of its slice ([`super::effect_areas`]); `None` before its start and from its end.
     pub(super) fn open_slice(&self, now_ms: u64) -> Option<(u64, &str, u64, Position)> {
@@ -566,9 +663,9 @@ impl SimWorld {
         results
     }
 
-    /// Ends now the areas and the spell entities of the ability instances in `evicted`: the
-    /// oldest instances of full rows
-    /// ([`super::ability_instances::AbilityInstances`]).
+    /// Ends now the areas and the spell entities in `evicted`: the oldest ability instances of
+    /// full rows ([`super::ability_instances::AbilityInstances`]), or the ice a player leaves
+    /// ([`SimWorld::tell_tomb`]).
     pub(super) fn end_evicted_instances(&mut self, evicted: &[u64], now_ms: u64) {
         for area in &mut self.spell_areas {
             if area.entity.is_some_and(|entity| evicted.contains(&entity)) {
@@ -764,26 +861,66 @@ impl SimWorld {
             .evicted
     }
 
+    /// the states retail sent with `slice` that its table row has no bytes for; `None` when one
+    /// of them is not known
+    fn unfilled_states(&self, area: &SpellArea, slice: &SpellSlice) -> Option<Vec<BundleMember>> {
+        if slice.unfilled.is_empty() {
+            return Some(Vec::new());
+        }
+        let fill = HEALTH_FILLS
+            .iter()
+            .find(|fill| fill.asset == slice.asset && slice.unfilled == [UNFILLED_HEALTH])?;
+        let health = match (fill.owner_share, &area.caster) {
+            (None, _) => None,
+            (Some(share), AreaCaster::Player { entity, .. }) => {
+                let most = self.world.get::<Vitals>(*entity)?.health.max();
+                Some(amount_of(most) * share)
+            }
+            (Some(_), AreaCaster::Mob { .. } | AreaCaster::GameMode) => return None,
+        };
+        born_vitals(fill.vitals, health, self.server_ms).map(|vitals| vec![vitals])
+    }
+
+    /// the script of `owner` tells the ice around it the message of CRC-32 `message`: the ice
+    /// goes at once. Observed: 13 of 13 own casts of three captures (`Playthrough_Part_10`, `12`
+    /// and `14`), gone within 0.03 s of the start of the clip that leaves it
+    pub(super) fn tell_tomb(&mut self, owner: Entity, message: u32, now_ms: u64) {
+        if !TOMB_ENDS.map(lowercase_crc32).contains(&message) {
+            return;
+        }
+        let tombs: Vec<u64> = self
+            .spell_areas
+            .iter()
+            .filter(|area| {
+                area.spell.id == TOMB_SPELL
+                    && matches!(area.caster, AreaCaster::Player { entity, .. } if entity == owner)
+            })
+            .filter_map(|area| area.entity)
+            .collect();
+        self.end_evicted_instances(&tombs, now_ms);
+    }
+
     /// Spawns the spell entity of `area`, when its spell has a slice that the server can fill
     /// and its caster is here; a player's entity of a typed slice is tracked as an ability
     /// instance ([`SimWorld::track_ability_instance`]).
     fn spawn_spell_entity(&mut self, area: &SpellArea) -> Option<SpawnedEntity> {
         let spell = lowercase_crc32(&area.spell.id);
         let slice = self.content.spell_slices.of(spell).cloned()?;
-        if !slice.unfilled.is_empty() {
+        let Some(mut states) = self.unfilled_states(area, &slice) else {
             tracing::debug!(
                 spell = %area.spell.id,
                 unfilled = ?slice.unfilled,
                 "spell entity not spawned: states without bytes"
             );
             return None;
-        }
-        let states = slice
+        };
+        let recorded = slice
             .members
             .iter()
             .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
+        states.extend(recorded);
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
@@ -1079,24 +1216,32 @@ impl SimWorld {
             let inside = if targets == SELF_TARGET {
                 vec![caster]
             } else {
-                let mut inside = self.players_within(area.centre, radius);
-                inside.retain(|player| !self.pvp_foes(caster, *player));
+                let reach_m = area.spell.ahead_box.map_or(radius, |shape| {
+                    shape.half_length_m.hypot(shape.half_width_m)
+                });
+                let mut inside = self.players_within(area.centre, reach_m);
+                inside.retain(|player| {
+                    let body = self.world.get::<Body>(*player);
+                    body.is_some_and(|body| area.holds_friend(body.motion.position()))
+                        && !self.pvp_foes(caster, *player)
+                });
                 if targets == GROUP_TARGET {
                     inside.retain(|player| self.group_mates(caster, *player));
                 }
                 inside
             };
+            let cast = self.cast_of(area.spell.damage_row.as_deref(), area.starts_ms);
             for player in &inside {
                 let held = area.players_in.contains(player);
                 if !held {
                     area.players_in.push(*player);
                 }
-                self.spell_effects_on_player(
-                    *player,
-                    &effects,
-                    (area.source, area.hit_amount),
-                    held,
-                );
+                let giver = SpellGiver {
+                    source: area.source,
+                    hit_amount: area.hit_amount,
+                    cast: Some(cast),
+                };
+                self.spell_effects_on_player(*player, &effects, giver, held);
             }
             if area.spell.clear_on_exit {
                 self.clear_area(area, &[], &left(&area.players_in, &inside));
@@ -1144,7 +1289,8 @@ impl SimWorld {
                 }
             }
             if area.foes_in.contains(foe) {
-                self.spell_effects_on_player(*foe, &effects, (area.source, damage_base), !first);
+                let giver = SpellGiver::plain(area.source, damage_base);
+                self.spell_effects_on_player(*foe, &effects, giver, !first);
             }
         }
         if area.spell.clear_on_exit {
@@ -1199,7 +1345,7 @@ impl SimWorld {
                     self.spell_effects_on_player(
                         *player,
                         &effects,
-                        (area.source, area.hit_amount),
+                        SpellGiver::plain(area.source, area.hit_amount),
                         !first,
                     );
                 }
@@ -1328,6 +1474,7 @@ mod tests {
             slice_lasting_ms: None,
             attach_to_owner: false,
             blasts: Vec::new(),
+            ahead_box: None,
         }
     }
 

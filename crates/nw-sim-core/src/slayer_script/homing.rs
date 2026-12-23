@@ -144,7 +144,9 @@ impl HomingRun {
     }
 
     /// Turns and moves the step `asked` of the body `body` in a record of `frame_s` seconds, with
-    /// the target `locked` of the player's lock and the bodies `bodies` around it.
+    /// the target `locked` of the player's lock and the bodies `bodies` around it. Once it moved
+    /// by time, the clip and the keys move the body no more until the step ends, there or not
+    /// (`FUN_14460af50`: while `+0x184` is above 0).
     #[must_use]
     pub fn drive(
         &mut self,
@@ -153,6 +155,14 @@ impl HomingRun {
         (locked, bodies): (Option<u64>, &[Target]),
         frame_s: f32,
     ) -> ScriptedStep {
+        let asked = if self.moved_s > 0.0 {
+            ScriptedStep {
+                move_m: [0.0; 2],
+                ..asked
+            }
+        } else {
+            asked
+        };
         if !(self.step.locks_place && self.target.is_some()) {
             if !self.step.repeats_input
                 && let Some(way) = body.input_way_rad
@@ -203,7 +213,11 @@ impl HomingRun {
         } else {
             [asked.move_m[0] + move_m[0], asked.move_m[1] + move_m[1]]
         };
-        ScriptedStep { move_m, yaw }
+        ScriptedStep {
+            move_m,
+            yaw,
+            ..asked
+        }
     }
 
     /// Where the body goes: `gap` metres before the target's middle line, its own place when it
@@ -286,6 +300,8 @@ mod tests {
     const REST: ScriptedStep = ScriptedStep {
         move_m: [0.0; 2],
         yaw: 0.0,
+        lift_m: 0.0,
+        gravity: 1.0,
     };
 
     fn step() -> HomingStep {
@@ -331,7 +347,12 @@ mod tests {
     }
 
     /// Runs `run` for a second among `bodies`; gives the body's last place and yaw.
-    fn play(mut run: HomingRun, bodies: &[Target]) -> ([f32; 2], f32) {
+    fn play(run: HomingRun, bodies: &[Target]) -> ([f32; 2], f32) {
+        play_with(run, REST, bodies)
+    }
+
+    /// [`play`] with a clip and keys that ask for `asked` in each record.
+    fn play_with(mut run: HomingRun, asked: ScriptedStep, bodies: &[Target]) -> ([f32; 2], f32) {
         let mut at = [0.0; 3];
         let mut yaw = 0.0;
         for _ in 0..30 {
@@ -339,7 +360,7 @@ mod tests {
                 at,
                 input_way_rad: None,
             };
-            let done = run.drive(ScriptedStep { yaw, ..REST }, body, (None, bodies), FRAME_S);
+            let done = run.drive(ScriptedStep { yaw, ..asked }, body, (None, bodies), FRAME_S);
             at[0] += done.move_m[0];
             at[1] += done.move_m[1];
             yaw = done.yaw;
@@ -363,6 +384,21 @@ mod tests {
         let left = (target.x - at[0]).hypot(target.y - at[1]);
         assert!((left - RADIUS_M - HOMING_STOP_GAP_M).abs() < 0.01, "{at:?}");
         assert!((yaw - (-1.0_f32).atan2(3.0)).abs() < 0.01, "{yaw}");
+    }
+
+    /// A homing by time holds the body at its goal after its time, whatever its clip asks
+    /// (`FUN_14460af50` turns the clip's root off in each record until the step ends).
+    #[test]
+    fn it_holds_the_body_where_it_took_it() {
+        const CLIP_M: f32 = 0.05;
+        let target = foe(0.0, 3.0);
+        let clip = ScriptedStep {
+            move_m: [0.0, CLIP_M],
+            ..REST
+        };
+        let (at, _) = play_with(from_rest(step()), clip, &[(1, target)]);
+        let left = target.y - at[1];
+        assert!((left - RADIUS_M - HOMING_STOP_GAP_M).abs() < 0.01, "{at:?}");
     }
 
     /// A homing with a velocity goes by it.

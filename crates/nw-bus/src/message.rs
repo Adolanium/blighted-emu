@@ -127,6 +127,14 @@ pub enum SimInput {
         /// The envelope bytes.
         envelope: Vec<u8>,
     },
+    /// The round trip of a connection, on the gateway's own clock: one for each echoed ping, so
+    /// a sim that takes a player over has it soon.
+    RoundTrip {
+        /// The connection.
+        connection: ConnectionRef,
+        /// Milliseconds.
+        ms: u64,
+    },
     /// The connection is gone.
     Left {
         /// The connection.
@@ -2270,7 +2278,7 @@ impl SimInput {
     pub fn size_bytes(&self) -> usize {
         let envelope = match self {
             Self::ClientMessage { envelope, .. } => envelope.len(),
-            Self::Left { .. } => 0,
+            Self::RoundTrip { .. } | Self::Left { .. } => 0,
         };
         envelope + ITEM_OVERHEAD_BYTES
     }
@@ -2426,6 +2434,10 @@ mod tests {
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
+        });
+        round_trip(SimInput::RoundTrip {
+            connection: connection(),
+            ms: 40,
         });
         round_trip(SimInput::Left {
             connection: connection(),

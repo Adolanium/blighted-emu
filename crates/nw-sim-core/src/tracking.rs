@@ -674,6 +674,11 @@ impl TrackedBody {
         self.character.action_facing()
     }
 
+    /// The angle at which a scripted step stops at what it meets ([`Character::set_halt_arc`]).
+    pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
+        self.character.set_halt_arc(degrees);
+    }
+
     /// Whether it faces the camera and strafes ([`Character::set_faces_camera`]).
     pub const fn set_faces_camera(&mut self, faces_camera: bool) {
         self.character.set_faces_camera(faces_camera);
@@ -690,16 +695,6 @@ impl TrackedBody {
         self.character.set_base_idle(base_idle);
     }
 
-    /// The traversal action the player's runner runs, with its clip
-    /// ([`Character::set_traversal`]).
-    pub fn set_traversal(
-        &mut self,
-        traversal: Option<nw_formats::mannequin_motion::Traversal>,
-        clip: crate::character::TraversalClip,
-    ) {
-        self.character.set_traversal(traversal, clip);
-    }
-
     /// The slide of the player's `Sprint_*_180` turn clip ([`Character::set_sprint_180_root`]).
     pub const fn set_sprint_180_root(&mut self, root: Option<crate::character::Sprint180Root>) {
         self.character.set_sprint_180_root(root);
@@ -710,12 +705,6 @@ impl TrackedBody {
         self.character.set_sprint_180_turns(turns);
     }
 
-    /// The way the body's traversal detection looks
-    /// ([`crate::traversal::TraversalFacts::ahead`], [`Character::traversal_way`]).
-    pub const fn traversal_way(&self) -> [f32; 2] {
-        self.character.traversal_way()
-    }
-
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.character.equip_load()
@@ -724,11 +713,6 @@ impl TrackedBody {
     /// A held `NoSprint` effect keeps it from sprinting ([`Character::set_no_sprint`]).
     pub const fn set_no_sprint(&mut self, no_sprint: bool) {
         self.character.set_no_sprint(no_sprint);
-    }
-
-    /// A held jump pad effect scales the body's next jump ([`Character::set_jump_pad`]).
-    pub const fn set_jump_pad(&mut self, jump_pad: Option<crate::JumpScale>) {
-        self.character.set_jump_pad(jump_pad);
     }
 
     /// A fragment's `ForceWalk` marker holds the body at walk speed ([`Character::set_force_walk`]).
@@ -781,11 +765,6 @@ impl TrackedBody {
     /// damage).
     pub const fn is_grounded(&self) -> bool {
         self.character.is_grounded()
-    }
-
-    /// Its velocity up, m/s ([`Character::rise_mps`]).
-    pub const fn rise_mps(&self) -> f32 {
-        self.character.rise_mps()
     }
 
     /// Whether it is off its floor: lifted in a jump or falling ([`Character::is_lifted`]).

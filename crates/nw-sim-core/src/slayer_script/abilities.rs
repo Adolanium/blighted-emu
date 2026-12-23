@@ -193,7 +193,8 @@ fn cooldown_call(arguments: &Arguments) -> Result<(u32, u32, bool), MachineError
     ))
 }
 
-fn stacked(arguments: &Arguments, number: usize) -> Result<Value, MachineError> {
+/// The argument `number` of a call that is on the stack.
+pub(super) fn stacked(arguments: &Arguments, number: usize) -> Result<Value, MachineError> {
     arguments
         .stack
         .get(number)

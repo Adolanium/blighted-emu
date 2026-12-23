@@ -17,6 +17,7 @@
 //! [`MUSIC_CHILD`]) + [`MUSIC_FACET`] (Observed on six characters).
 
 use crate::facet::FacetHeader;
+use crate::items::FullList;
 use crate::list_delta::ReplicatedList;
 use crate::slots::{children_mask, read_children, read_slot_byte, write_children};
 use crate::wire::{MessageError, Reader, Writer};
@@ -375,6 +376,79 @@ pub struct MusicalPerformanceState {
     pub seeds: [Option<u64>; MAX_PERFORMERS],
     /// Slot 4 child 1 `performanceZonePlayerCount`: the players in the zone.
     pub zone_players: Option<u16>,
+}
+
+/// `TippingPoolComponentReplicatedState` (type 5027), component [`TIPPING_POOL_COMPONENT`] of a
+/// performance: each field is `None` when it is not sent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TippingPoolState {
+    /// Child 0 `replicatedPerformerEntityIds`: who gets the tips.
+    pub performers: Option<FullList<u64>>,
+    /// Child 1 `replicatedTipDonationCost`: one tip, hundredths of a coin.
+    pub cost: Option<u64>,
+    /// Child 2 `replicatedTippingPoolCloseTimePoint`: server ns since 2000-01-01.
+    pub closes_ns: Option<u64>,
+    /// Child 3 `replicatedTippingPoolOpen`.
+    pub open: Option<bool>,
+    /// Child 4 `replicatedTriggerSphereRadius`, m.
+    pub radius: Option<f32>,
+}
+
+/// The type index of [`TippingPoolState`].
+pub const TIPPING_POOL_TYPE_INDEX: u64 = 5027;
+/// Its component of a performance.
+pub const TIPPING_POOL_COMPONENT: u64 = 4;
+const TIPPING_POOL_SLOT: u8 = 1;
+
+impl TippingPoolState {
+    /// Whether it holds no field.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The member body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the list is too long.
+    pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        let sent = [
+            self.performers.is_some(),
+            self.cost.is_some(),
+            self.closes_ns.is_some(),
+            self.open.is_some(),
+            self.radius.is_some(),
+        ];
+        let children = sent
+            .iter()
+            .enumerate()
+            .fold(0_u8, |mask, (child, sent)| mask | u8::from(*sent) << child);
+        if children == 0 {
+            writer.u8(0);
+            return Ok(writer.finish());
+        }
+        writer.u8(TIPPING_POOL_SLOT).u8(children);
+        if let Some(performers) = &self.performers {
+            performers.write(&mut writer, |writer, performer| {
+                writer.u64(*performer);
+                Ok(())
+            })?;
+        }
+        if let Some(cost) = self.cost {
+            writer.u64(cost);
+        }
+        if let Some(closes_ns) = self.closes_ns {
+            writer.u64(closes_ns);
+        }
+        if let Some(open) = self.open {
+            writer.boolean(open);
+        }
+        if let Some(radius) = self.radius {
+            writer.f32(radius);
+        }
+        Ok(writer.finish())
+    }
 }
 
 impl MusicalPerformanceState {
@@ -1017,6 +1091,49 @@ mod tests {
         let mut writer = Writer::new();
         state.write(&mut writer);
         writer.finish()
+    }
+
+    /// `CAP-0069` 1206.989 s (a pool opens) and 1208.990 s (it closes), and
+    /// `20261010-113829-464` 226.272 s (the same performance opens its next pool).
+    #[test]
+    fn a_tipping_pool_is_the_retail_bytes() {
+        const PERFORMER: u64 = 0xb153_1a96_5faa_11dc;
+        const COST: u64 = 1_000;
+        const RADIUS_M: f32 = 20.0;
+        let list = |version, performer| {
+            Some(FullList {
+                version: Some(version),
+                elements: vec![performer],
+            })
+        };
+        let opened = TippingPoolState {
+            performers: list(13, PERFORMER),
+            cost: Some(COST),
+            closes_ns: Some(0x0bc8_debf_0d25_18c7),
+            open: Some(true),
+            radius: Some(RADIUS_M),
+        };
+        let closed = TippingPoolState {
+            open: Some(false),
+            ..TippingPoolState::default()
+        };
+        let again = TippingPoolState {
+            performers: list(39, 0xe34e_14f3_44a9_74cc),
+            closes_ns: Some(0x0bb9_d4f5_a931_bc87),
+            open: Some(true),
+            ..TippingPoolState::default()
+        };
+        for (state, bytes) in [
+            (
+                opened,
+                "011f00010d01b1531a965faa11dc00000000000003e80bc8debf0d2518c70141a00000",
+            ),
+            (closed, "010800"),
+            (again, "010d00012701e34e14f344a974cc0bb9d4f5a931bc8701"),
+        ] {
+            assert_eq!(hex::encode(state.encode().expect("encode")), bytes);
+        }
+        assert!(TippingPoolState::default().is_empty());
     }
 
     fn performance(bytes: &[u8]) -> MusicalPerformanceState {

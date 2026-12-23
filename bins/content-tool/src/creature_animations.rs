@@ -87,6 +87,8 @@ const HIT_VOLUME_FILTER: &str = "HitVolume";
 /// `Leg_L_Shin`, ... whose lowercase CRC-32 the retail hits name), and its head shot flag.
 const VOLUME_NAME_FIELD: &str = "m_volumeName";
 const HEADSHOT_FIELD: &str = "m_isHeadshot";
+/// Its leg shot flag (Observed: the client's `FUN_1468eac40` reads it for `OnLegShot`).
+const LEGSHOT_FIELD: &str = "m_isLegshot";
 /// The bone a hit volume is on (field name Unknown; Observed: joint names of the creature's
 /// skeleton, `Spine1`, `head`, `L_Knee`, ...).
 const VOLUME_BONE_FIELD_CRC: u32 = 0xfe63_f15b;
@@ -329,6 +331,8 @@ pub struct SliceHitVolume {
     pub radius_m: f32,
     /// A hit on it is a head shot.
     pub headshot: bool,
+    /// A hit on it is a leg shot.
+    pub legshot: bool,
 }
 
 fn descendants<'a>(element: &'a Element, found: &mut Vec<&'a Element>) {
@@ -422,6 +426,11 @@ fn slice_hit_volumes(all: &[&Element]) -> Vec<SliceHitVolume> {
                     .iter()
                     .find(|child| child.name_crc == Some(crc))
             };
+            let flag = |name: &str| {
+                field(lowercase_crc32(name))
+                    .and_then(|flag| flag.as_bool().ok())
+                    .unwrap_or_default()
+            };
             let shape = field(SHAPES_FIELD_CRC)?
                 .children
                 .iter()
@@ -446,9 +455,8 @@ fn slice_hit_volumes(all: &[&Element]) -> Vec<SliceHitVolume> {
                     .and_then(|axis| axis.as_vec3().ok())
                     .unwrap_or_default(),
                 radius_m: shape_field(RADIUS_FIELD)?.as_f32().ok()?,
-                headshot: field(lowercase_crc32(HEADSHOT_FIELD))
-                    .and_then(|flag| flag.as_bool().ok())
-                    .unwrap_or_default(),
+                headshot: flag(HEADSHOT_FIELD),
+                legshot: flag(LEGSHOT_FIELD),
             })
         })
         .collect()
@@ -480,6 +488,7 @@ fn placed_volume(
         to_mm: mm_of(add(middle, half)),
         radius_mm,
         headshot: volume.headshot,
+        legshot: volume.legshot,
     })
 }
 
@@ -1330,8 +1339,8 @@ mod tests {
     }
 
     /// A hit volume component named `name` on joint `bone`: a capsule of core `core_m` along y
-    /// when `core_m` is not zero, else a sphere, `offset` from the joint.
-    fn hit_volume(name: &str, bone: &str, offset: Vec3, core_m: f32, headshot: bool) -> Element {
+    /// when `core_m` is not zero, else a sphere, `offset` from the joint, with `flag` set.
+    fn hit_volume(name: &str, bone: &str, offset: Vec3, core_m: f32, flag: &str) -> Element {
         let mut fields = vec![Element::with_value(
             lowercase_crc32(RADIUS_FIELD),
             VOLUME_RADIUS_M.to_be_bytes().to_vec(),
@@ -1359,7 +1368,7 @@ mod tests {
                 Element::with_value(VOLUME_BONE_FIELD_CRC, bone.as_bytes().to_vec()),
                 offset_field,
                 Element::with_children(SHAPES_FIELD_CRC, vec![shape]),
-                Element::with_value(lowercase_crc32(HEADSHOT_FIELD), vec![u8::from(headshot)]),
+                Element::with_value(lowercase_crc32(flag), vec![u8::from(true)]),
             ],
         )
     }
@@ -1370,12 +1379,18 @@ mod tests {
     const LIMB_OFFSET: Vec3 = [0.1, 0.0, 0.0];
 
     #[test]
-    fn a_hit_volume_component_reads_its_name_bone_shape_and_head_shot() {
+    fn a_hit_volume_component_reads_its_name_bone_shape_and_shots() {
         let root = Element::with_children(
             0,
             vec![
-                hit_volume("Torso", "Spine1", [0.0; 3], TORSO_CORE_M, false),
-                hit_volume("Head", "head", LIMB_OFFSET, 0.0, true),
+                hit_volume(
+                    "Leg_L_Thigh",
+                    "Spine1",
+                    [0.0; 3],
+                    TORSO_CORE_M,
+                    LEGSHOT_FIELD,
+                ),
+                hit_volume("Head", "head", LIMB_OFFSET, 0.0, HEADSHOT_FIELD),
                 collider("AICharacterCollider_Lost", 0.5, 0.0),
             ],
         );
@@ -1386,13 +1401,14 @@ mod tests {
             volumes,
             [
                 SliceHitVolume {
-                    name: "Torso".to_owned(),
+                    name: "Leg_L_Thigh".to_owned(),
                     bone: "Spine1".to_owned(),
                     offset: [0.0; 3],
                     core_m: TORSO_CORE_M,
                     axis: Y_AXIS,
                     radius_m: VOLUME_RADIUS_M,
                     headshot: false,
+                    legshot: true,
                 },
                 SliceHitVolume {
                     name: "Head".to_owned(),
@@ -1402,6 +1418,7 @@ mod tests {
                     axis: [0.0; 3],
                     radius_m: VOLUME_RADIUS_M,
                     headshot: true,
+                    legshot: false,
                 },
             ],
             "the body collider is no hit volume"
@@ -1447,6 +1464,7 @@ mod tests {
             axis: Y_AXIS,
             radius_m: VOLUME_RADIUS_M,
             headshot: false,
+            legshot: false,
         };
         assert_eq!(
             placed_volume(&volume, &skeleton),
@@ -1456,6 +1474,7 @@ mod tests {
                 to_mm: [-250, 100, 1_000],
                 radius_mm: 200,
                 headshot: false,
+                legshot: false,
             }),
             "the joint turns the offset and the axis a quarter turn to the left"
         );

@@ -11,8 +11,8 @@
 //! hull of the shape at the two poses ([`SweptShape`]; the server's sweep between two turned
 //! poses is Unknown, the hull holds both and the straight path between them), against every
 //! target's body, so one swing hits every target it passes (retail: 4 of the 84 hits were second
-//! targets of one swing). The `Homing` clip turns the attacker to the best target in its reach
-//! ([`homing_score`]); the client moves the body.
+//! targets of one swing). The script's `Homing` step turns and moves the attacker
+//! ([`super::script_step`]).
 //!
 //! A mob's swing is a wedge in front of its body ([`Wedge`]): mob-side values that its behavior
 //! tree will own.
@@ -20,7 +20,7 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use nw_content::creature_animations::HitVolume;
-use nw_content::player_attacks::{Homing, ShapeKind};
+use nw_content::player_attacks::ShapeKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{
     Rigid, Vec3, ZERO, add, cross, dot, quat_about_z, quat_conjugate, rotate, scale, sub,
@@ -49,41 +49,9 @@ const STEP_SLACK_M: f32 = 1.0;
 /// mob's facing on 16 of 17 hits and further off on one, so the arc keeps a margin over both.
 pub(super) const MOB_SWING_HALF_ARC_RAD: f32 = FRAC_PI_4;
 
-/// Degrees in half a turn.
-const HALF_TURN_DEG: f32 = 180.0;
-
 /// The turn from yaw `facing` to yaw `toward`, -π to π.
 pub(super) fn turn(facing: f32, toward: f32) -> f32 {
     (toward - facing + PI).rem_euclid(TAU) - PI
-}
-
-/// The score of a target of body `body` centred at `at` for the homing `homing` of an attacker
-/// at `from`, lower is better: `RadiusWeight` x its share of `Radius` plus `AngleWeight` x its
-/// share of `MaxAngle`. `None` when it is out of the homing's reach: farther than `Radius` (from
-/// the nearest point of its middle line, to its body's edge for an AI target,
-/// `UseRadiusforAITarget`), further off `facing` than `MaxAngle`, or more than `Height` above or
-/// below. `facing` `None`: a locked target, which the lock turns the attacker to
-/// (`ApplyRotationDuringCameraLock`), so its angle counts nothing.
-pub(super) fn homing_score(
-    homing: &Homing,
-    from: Position,
-    facing: Option<f32>,
-    at: Position,
-    body: Capsule,
-) -> Option<f32> {
-    let edge_m = if homing.use_radius_for_ai_target {
-        body.radius_m
-    } else {
-        0.0
-    };
-    let distance = (body.nearest(at, from).horizontal_distance(from) - edge_m).max(0.0);
-    let max_angle = homing.max_angle_deg * PI / HALF_TURN_DEG;
-    let off = facing.map_or(0.0, |facing| turn(facing, yaw_toward(from, at)).abs());
-    let in_reach =
-        distance <= homing.radius_m && off <= max_angle && (at.z - from.z).abs() <= homing.height_m;
-    in_reach.then(|| {
-        homing.radius_weight * distance / homing.radius_m + homing.angle_weight * off / max_angle
-    })
 }
 
 /// The world pose of a body at `at` facing yaw `facing` (0 north, positive to the west): the
@@ -96,11 +64,12 @@ pub(super) fn body_frame(at: Position, facing: f32) -> Rigid {
 }
 
 /// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, and its head
-/// shot flag ([`HitVolume::headshot`]).
+/// shot and leg shot flags ([`HitVolume`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MetVolume {
     pub(super) name_crc: u32,
     pub(super) headshot: bool,
+    pub(super) legshot: bool,
 }
 
 /// One hit volume of a body in world space: a capsule, a sphere when its ends are one point.
@@ -126,6 +95,7 @@ pub(super) fn placed_volumes(
             met: MetVolume {
                 name_crc: lowercase_crc32(&volume.name),
                 headshot: volume.headshot,
+                legshot: volume.legshot,
             },
             ends: volume.segment_m(scale).map(|end| frame.apply(end)),
             radius_m: volume.radius_m(scale),
@@ -483,70 +453,12 @@ mod tests {
     };
     /// Yaw 0 faces north (+y).
     const NORTH: f32 = 0.0;
-    /// The greatsword light attack's homing (`player_greatsword.adb`, build 25810808).
-    const GREATSWORD: Homing = Homing {
-        radius_m: 4.5,
-        max_angle_deg: 60.0,
-        height_m: 5.0,
-        radius_weight: 1.0,
-        angle_weight: 1.0,
-        use_radius_for_ai_target: true,
-    };
-
     fn at(dx: f32, dy: f32) -> Position {
         Position {
             x: ORIGIN.x + dx,
             y: ORIGIN.y + dy,
             ..ORIGIN
         }
-    }
-
-    fn score(facing: Option<f32>, target: Position) -> Option<f32> {
-        homing_score(&GREATSWORD, ORIGIN, facing, target, BODY)
-    }
-
-    #[test]
-    fn a_target_in_the_homing_radius_angle_and_height_is_in_reach() {
-        assert_eq!(score(Some(NORTH), at(0.0, 0.0)), Some(0.0));
-        // 4.9 m to the middle, 4.4 m to the edge of a 0.5 m body.
-        assert!(score(Some(NORTH), at(0.0, 4.9)).is_some());
-        assert_eq!(score(Some(NORTH), at(0.0, 5.1)), None, "beyond the radius");
-        let without_edge = Homing {
-            use_radius_for_ai_target: false,
-            ..GREATSWORD
-        };
-        assert_eq!(
-            homing_score(&without_edge, ORIGIN, Some(NORTH), at(0.0, 4.9), BODY),
-            None,
-            "the middle counts without UseRadiusforAITarget"
-        );
-        let high = Position {
-            z: ORIGIN.z + GREATSWORD.height_m + 0.1,
-            ..at(0.0, 2.0)
-        };
-        assert_eq!(score(Some(NORTH), high), None, "above the height");
-    }
-
-    #[test]
-    fn the_angle_counts_unless_the_target_is_locked() {
-        // 61 degrees off the facing at 2 m.
-        let off = 61.0_f32.to_radians();
-        let aside = at(-2.0 * off.sin(), 2.0 * off.cos());
-        assert_eq!(score(Some(NORTH), aside), None);
-        assert!(score(None, aside).is_some(), "the lock turns the attacker");
-        let behind = at(0.0, -2.0);
-        assert_eq!(score(Some(NORTH), behind), None);
-    }
-
-    #[test]
-    fn the_weights_rank_nearer_and_straighter_targets_first() {
-        let ahead_far = score(Some(NORTH), at(0.0, 4.0)).expect("in reach");
-        let ahead_near = score(Some(NORTH), at(0.0, 1.5)).expect("in reach");
-        assert!(ahead_near < ahead_far);
-        let near_aside = score(Some(NORTH), at(1.0, 1.0)).expect("in reach");
-        // 1 m to the edge and 45 of 60 degrees against 3.5 m and 0 degrees.
-        assert!((near_aside - ((2.0_f32.sqrt() - 0.5) / 4.5 + 0.75)).abs() < 1e-4);
-        assert!((ahead_far - 3.5 / 4.5).abs() < 1e-4);
     }
 
     /// The greatsword's light attack box (`playermaleanims_2h_meleeattach.adb`): 1.2 x 0.5 x 2 m.
@@ -562,6 +474,7 @@ mod tests {
             to_mm: place_mm,
             radius_mm,
             headshot,
+            legshot: false,
         };
         let volumes = [
             ball("Torso", [0, 0, 1_000], 300, false),
@@ -572,6 +485,7 @@ mod tests {
             Some(MetVolume {
                 name_crc: lowercase_crc32(name),
                 headshot,
+                legshot: false,
             })
         };
         let body = at(0.0, 2.0);

@@ -14,7 +14,7 @@
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
-use super::value::{Address, DWORD, QWORD, Value, signed};
+use super::value::{Address, BYTE, DWORD, QWORD, Value, WORD, signed};
 
 /// The instance's layer vector: its first and its end pointer.
 const LAYERS_START: i64 = 0x190;
@@ -33,18 +33,36 @@ const LAYER_STATE: i64 = 0x78;
 const LAYER_SEQUENCE: i64 = 0x58;
 const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
-const LAYER_TIME: i64 = 0x188;
+pub(super) const LAYER_TIME: i64 = 0x188;
+/// The speed of the layer, a factor.
+const LAYER_SPEED: i64 = 0x14;
 /// The number of the layer's run of a sequence: the start of any sequence (`FUN_14608c600`)
 /// adds one, and nothing else writes it (`0x1460887f0` reads it for the ctx's slot `0x1a8`).
 const LAYER_RUN: i64 = 0x2a0;
-/// The animations a layer plays: the first and the end pointer of a vector of its own, whose
-/// parts hold the animation's item (its first field gives the record with the animation's index),
-/// and the animation's time before the last update and after it, seconds (`FUN_14608d970`).
-const PLAYED_START: i64 = 0x78;
-const PLAYED_END: i64 = 0x80;
-const PLAYED_BYTES: i64 = 0x60;
-const PLAYED_BEFORE: i64 = 0x1c;
-const PLAYED_NOW: i64 = 0x20;
+/// The number of the actor state (the ctx's slot `0xb0`) in which the layer's state started:
+/// `FUN_146090040`, the instance's entry `0x148`, writes it at each start of a state
+/// (`FUN_14608c230`), of the same state too. A sequence that starts inside a state leaves it, and
+/// the client takes a layer of the server as started again by this number (`FUN_1460841f0`).
+const LAYER_STARTED: i64 = 0x220;
+/// The sequences a layer plays, the newest last: the first and the end pointer of a vector of its
+/// own. A sequence that fades out stays in it next to the one that took its place.
+const PLAYS_START: i64 = 0xb8;
+const PLAYS_END: i64 = 0xc0;
+const PLAY_BYTES: i64 = 0x150;
+/// Whether a play has faded out, and its weight (`FUN_14608f7a0`).
+const PLAY_FADED_OUT: i64 = 0x34;
+const PLAY_WEIGHT: i64 = 0x44;
+/// The animations of a play: the first and the end pointer of its vector. A part holds the
+/// animation's item (its first field gives the record with the animation's index), whether it
+/// plays, its time before the last update and after it, seconds, and its weight
+/// (`FUN_14608f070`, which starts the clock of a new part one update before its time).
+const PARTS_START: i64 = 0x48;
+const PARTS_END: i64 = 0x50;
+const PART_BYTES: i64 = 0x60;
+const PART_ACTIVE: i64 = 0x10;
+const PART_BEFORE: i64 = 0x1c;
+const PART_NOW: i64 = 0x20;
+const PART_WEIGHT: i64 = 0x24;
 /// The state number of a layer with no state.
 const NO_STATE: i128 = -1;
 
@@ -62,16 +80,19 @@ pub struct Layer {
     /// The number of its run of a sequence: another number is another start, of the same
     /// sequence too. A loop goes on in its run.
     pub run: u32,
+    /// The number of the actor state in which its state started.
+    pub started: u16,
 }
 
 impl Layer {
-    /// Whether the layer starts anew against `before`: another state, a sequence that started
-    /// again, or a sequence against the rest. The rest has no start of its own.
+    /// Whether the layer starts anew against `before`: another state, a state that started
+    /// again, or a sequence against the rest. The rest has no start of its own, and another
+    /// sequence inside the state is no start.
     #[must_use]
     pub fn starts_after(&self, before: &Self) -> bool {
         self.state != before.state
             || self.sequence.is_some() != before.sequence.is_some()
-            || (self.sequence.is_some() && self.run != before.run)
+            || (self.sequence.is_some() && self.started != before.started)
     }
 }
 
@@ -107,6 +128,37 @@ pub fn update<H: Host>(
     let mut arguments = Arguments::integers(&[Value::Address(instance)]);
     arguments.floats[DT_ARGUMENT] = Value::of_float(frame_s);
     machine.run(INSTANCE_UPDATE, &arguments).map(drop)
+}
+
+/// Sets the speed of layer `layer` of the script instance `instance` (`0x14608bc90`): its update
+/// moves its sequence on by the record's seconds times it (`FUN_14608d970`).
+pub(super) fn set_layer_speed<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+    layer: u32,
+    speed: f32,
+) -> Result<(), MachineError> {
+    let start = machine.read(instance.at(LAYERS_START), QWORD)?.address()?;
+    let at = i64::from(layer) * LAYER_BYTES + LAYER_SPEED;
+    machine.write(start.at(at), DWORD, Value::of_float(speed))
+}
+
+/// The speed of the first layer of the script instance `instance`.
+#[cfg(all(test, feature = "local-data"))]
+pub(super) fn layer_speed(
+    machine: &mut Machine<'_, super::player::PlayerHost>,
+    instance: Address,
+) -> f32 {
+    let start = machine
+        .read(instance.at(LAYERS_START), QWORD)
+        .unwrap()
+        .address()
+        .unwrap();
+    machine
+        .read(start.at(LAYER_SPEED), DWORD)
+        .unwrap()
+        .float()
+        .unwrap()
 }
 
 /// The layers of the script instance `instance` whose ctx is `ctx`, in layer order.
@@ -145,12 +197,18 @@ pub fn layers<H: Host>(
                 sequence,
                 time_s,
                 run: number_at(machine, start.at(layer * LAYER_BYTES + LAYER_RUN))?,
+                started: u16::try_from(
+                    machine
+                        .read(start.at(layer * LAYER_BYTES + LAYER_STARTED), WORD)?
+                        .bits()?,
+                )
+                .map_err(|_| MachineError::Size(WORD))?,
             })
         })
         .collect()
 }
 
-/// An animation that a layer plays.
+/// An animation of a layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Played {
     /// Its index in the script's animations.
@@ -160,37 +218,66 @@ pub(super) struct Played {
     pub(super) now_s: f32,
 }
 
-/// The animations that layer `layer` of the script instance `instance` plays, in the order of
-/// its sequence.
+/// The animation of layer `layer` of the script instance `instance` that moves the root; `None`
+/// when the layer plays none. The client gives each play with a weight and a part that plays a
+/// group of its own (`FUN_146087bc0`), and takes the first animation of the newest group alone
+/// (`FUN_146086520`, `FUN_14612c210`).
 ///
 /// # Errors
 ///
 /// Returns [`MachineError`] when a field cannot be read.
-pub(super) fn played<H: Host>(
+pub(super) fn root_animation<H: Host>(
     machine: &mut Machine<'_, H>,
     instance: Address,
     layer: u32,
-) -> Result<Vec<Played>, MachineError> {
+) -> Result<Option<Played>, MachineError> {
     let layer = machine
         .read(instance.at(LAYERS_START), QWORD)?
         .address()?
         .at(i64::from(layer) * LAYER_BYTES);
-    let Value::Address(start) = machine.read(layer.at(PLAYED_START), QWORD)? else {
+    let plays = elements(machine, layer, [PLAYS_START, PLAYS_END], PLAY_BYTES)?;
+    for play in plays.into_iter().rev() {
+        let faded_out = machine.read(play.at(PLAY_FADED_OUT), BYTE)?.bits()? != 0;
+        if faded_out || float_at(machine, play.at(PLAY_WEIGHT))? <= 0.0 {
+            continue;
+        }
+        for part in elements(machine, play, [PARTS_START, PARTS_END], PART_BYTES)? {
+            let active = machine.read(part.at(PART_ACTIVE), BYTE)?.bits()? != 0;
+            if !active || float_at(machine, part.at(PART_WEIGHT))? <= 0.0 {
+                continue;
+            }
+            let item = machine.read(part, QWORD)?.memory()?;
+            let record = machine.read(item, QWORD)?.memory()?;
+            return Ok(Some(Played {
+                animation: number_at(machine, record)?,
+                before_s: float_at(machine, part.at(PART_BEFORE))?,
+                now_s: float_at(machine, part.at(PART_NOW))?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The places of the elements, `bytes` each, of the vector whose first and end pointer are at
+/// `start` and `end` of `owner`.
+fn elements<H: Host>(
+    machine: &mut Machine<'_, H>,
+    owner: Address,
+    [start, end]: [i64; 2],
+    bytes: i64,
+) -> Result<Vec<Address>, MachineError> {
+    let Value::Address(start) = machine.read(owner.at(start), QWORD)? else {
         return Ok(Vec::new());
     };
-    let end = machine.read(layer.at(PLAYED_END), QWORD)?.address()?;
-    (0..(end.offset - start.offset) / PLAYED_BYTES)
-        .map(|number| {
-            let part = start.at(number * PLAYED_BYTES);
-            let item = machine.read(part, QWORD)?.address()?;
-            let record = machine.read(item, QWORD)?.address()?;
-            Ok(Played {
-                animation: number_at(machine, record)?,
-                before_s: machine.read(part.at(PLAYED_BEFORE), DWORD)?.float()?,
-                now_s: machine.read(part.at(PLAYED_NOW), DWORD)?.float()?,
-            })
-        })
-        .collect()
+    let end = machine.read(owner.at(end), QWORD)?.address()?;
+    Ok((0..(end.offset - start.offset) / bytes)
+        .map(|number| start.at(number * bytes))
+        .collect())
+}
+
+/// The float at `at`.
+fn float_at<H: Host>(machine: &mut Machine<'_, H>, at: Address) -> Result<f32, MachineError> {
+    machine.read(at, DWORD)?.float()
 }
 
 /// The number at `at`.
@@ -209,30 +296,13 @@ pub(super) mod local_data_tests {
 
     use super::*;
     use crate::slayer_script::{
-        PlayerBody, PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
+        PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
     };
 
     /// A player's entity id.
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
     /// A body at rest on flat ground.
-    pub(in crate::slayer_script) const BODY: PlayerBody = PlayerBody {
-        state_number: 1,
-        time_anchor_us: 1_000_000,
-        time_offset_ms: 0,
-        place: [0.0, 0.0, 0.0],
-        data_bits: 0,
-        more_data_bits: 0,
-        extra_network_data: 0,
-        water_depth: 0,
-        ground_distance_m: 0.0,
-        ground_normal: [0.0, 0.0, 1.0],
-        on_character: false,
-        velocity: [0.0, 0.0, 0.0],
-        output_velocity: [0.0, 0.0, 0.0],
-        moved_velocity: [0.0, 0.0, 0.0],
-        terrain_height_m: Some(0.0),
-        yaw: 0.0,
-    };
+    pub(in crate::slayer_script) use crate::slayer_script::runner::calls::STANDING as BODY;
 
     /// The layers of the player script's template (Observed: the instance's set-up
     /// `FUN_146089100` makes one per layer of the template, and the template the client's code
@@ -284,6 +354,7 @@ pub(super) mod local_data_tests {
                     sequence: None,
                     time_s: 0.0,
                     run: 0,
+                    started: 0,
                 }
             );
         }

@@ -226,6 +226,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                         }
                         PeerEvent::RoundTrip { ms } => {
                             metrics::histogram!(METRIC_ROUND_TRIP_MS).record(ms as f64);
+                            self.gateway.world.round_trip(connection, ms);
                         }
                     }
                 }
@@ -985,8 +986,13 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(received, vec![(MESSAGE_CHANNEL, Some(LOGIN_TYPE_INDEX))]);
         let connection = first_join(&world).await;
-        wait_for(|| !sent(&world).is_empty()).await;
-        assert_eq!(sent(&world), vec![Sent::Left(connection)]);
+        wait_for(|| sent(&world).contains(&Sent::Left(connection))).await;
+        let sent = sent(&world);
+        let (last, before) = sent.split_last().expect("a departure");
+        assert_eq!(*last, Sent::Left(connection));
+        assert!(!before.is_empty(), "no round trip");
+        let measured = |sent: &Sent| matches!(sent, Sent::RoundTrip(of, _) if *of == connection);
+        assert!(before.iter().all(measured), "{before:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

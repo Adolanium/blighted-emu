@@ -43,9 +43,6 @@ pub enum AttackRefusal {
     /// The shot has no aim: the client sent no view and holds no lock-on.
     #[error("no aim")]
     NoAim,
-    /// The weapon has no shot loaded.
-    #[error("no shot loaded")]
-    NoAmmo,
     /// The target fights on the attacker's side: an Outpost Rush summon of the attacker's team
     /// ([`crate::mob_ai::TreeMind::spares`]).
     #[error("the target is on the attacker's side")]
@@ -66,7 +63,6 @@ impl AttackRefusal {
             Self::OutOfReach => "out_of_reach",
             Self::TooFast => "too_fast",
             Self::NoAim => "no_aim",
-            Self::NoAmmo => "no_ammo",
             Self::OwnSide => "own_side",
         }
     }
@@ -392,6 +388,8 @@ pub mod test_support {
             coefficient: 1.0,
             can_crit: false,
             threat: 0,
+            threat_multiplier: 1.0,
+            taunt: None,
             damage_type: None,
             table: crate::mob_ai::test_support::TEST_MOB_TABLE.to_owned(),
             block_stamina_mod: 0.0,
@@ -433,6 +431,8 @@ pub mod test_support {
                 // The test sword never crits by its chance (0); a hit from behind does.
                 can_crit: true,
                 threat: 0,
+                threat_multiplier: 1.0,
+                taunt: None,
                 damage_type: None,
                 table: table.to_owned(),
                 block_stamina_mod: 0.0,

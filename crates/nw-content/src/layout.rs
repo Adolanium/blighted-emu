@@ -738,7 +738,7 @@ pub const STEPS: [StepSpec; 37] = [
         "player-script",
         StepLevels::None,
         &[StepFile::Build(PLAYER_SCRIPT)],
-        &[],
+        &[StepFile::Build(BUNDLE), StepFile::Build(PLAYER_ABILITIES)],
     ),
     install_step(
         Step::DungeonGates,

@@ -3053,6 +3053,7 @@ mod tests {
             slice_lasting_ms: None,
             attach_to_owner: false,
             blasts: Vec::new(),
+            ahead_box: None,
         };
         let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
         let weapon = WeaponStance {

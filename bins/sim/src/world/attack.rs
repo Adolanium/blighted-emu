@@ -30,11 +30,10 @@ use std::sync::Arc;
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::combat::{
     AffixDamage, AttackRow, CombatData, DamageCategory, IncomingHit, LevelRow, MobGuard,
-    RangedBlock, WeaponRow,
+    RangedBlock, TauntRow, WeaponRow,
 };
 use nw_content::passive_abilities::Trigger;
-use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Homing, Stance};
-use nw_content::player_sequences::{PlayerSequences, StanceSequences};
+use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
 use nw_content::respawn_points::respawn_point;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
@@ -47,8 +46,8 @@ use nw_messages::{
 };
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
-    CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, TrackedBody, armor_rating,
-    armor_share, mob_hit, player_hit, weapon_damage_scale,
+    CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
+    mob_hit, player_hit, weapon_damage_scale,
 };
 
 use super::anti_cheat::Suspect;
@@ -57,15 +56,17 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, homing_score,
-    nearest_volume, placed_volumes, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, nearest_volume,
+    placed_volumes, turn,
 };
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
-use super::passives::{EventCause, HitAim, HitMods};
-use super::projectile::{Shot, ShotHit};
+use super::passives::{EventCause, HitAim, HitMods, space_between};
+use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
+use super::status_effects::Application;
+use super::turrets::point_on;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
@@ -232,189 +233,6 @@ impl Vitals {
     }
 }
 
-/// One attack the attack key starts: its combo step and kind, its start, and the press it came
-/// from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyAttack {
-    /// The combo step: 0 for the stance's own.
-    pub step: usize,
-    /// Light, heavy or charged.
-    pub kind: AttackKind,
-    /// When it starts.
-    pub started_ms: u64,
-    /// When its attack key was pressed.
-    pub pressed_ms: u64,
-}
-
-/// Whether the charge of a combo step plays after a record ([`AttackKeys::charge_play`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChargePlay {
-    /// None plays.
-    None,
-    /// A melee stance's charge of combo step `step` (0 for the stance's own) has played
-    /// `played_ms`: the key is down and its attack has not started.
-    Plays {
-        /// How long it has played, ms.
-        played_ms: u64,
-        /// Its combo step.
-        step: usize,
-    },
-    /// The key was let go and its buffered attack waits for its start: what played goes on.
-    Waits,
-}
-
-/// How the attack key of a player starts its attacks, by the weapon in its hand
-/// ([`SimWorld::attack_input`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyFire {
-    /// The basic attacks of a melee stance start where the player's action lists start them
-    /// ([`RunnerAttack`]); the keys read along ([`AttackKeys::record`]), and start a shooting
-    /// stance's attacks and a stance's aimed shot ([`AttackKeys::aimed_record`]).
-    Attacks,
-    /// A spread-shot weapon fires through its own request ([`SimWorld::spreadshot`]): the key
-    /// starts no attack and the hand keeps the weapon. Only the client's own weapon keys change
-    /// the hand (live 2026-12-12: a swing guessed from a late shot request took the back-bar
-    /// sword in hand while the client held the blunderbuss).
-    SpreadShot,
-    /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
-    /// fires the shots its script fires ([`super::script_events`]): the key starts no attack of
-    /// its own. A staff's cast is its spell's, which the runner casts.
-    /// A magic weapon also lands the melee swings its script plays: the void blade's light and heavy attacks.
-    SeenShots,
-}
-
-impl KeyFire {
-    /// How the key fires with `held` in the hand (`None`: no weapon), by `data`.
-    pub fn of(data: &CombatData, held: Option<&WeaponRow>) -> Self {
-        match held {
-            Some(weapon) if weapon.spread_shot => Self::SpreadShot,
-            Some(weapon)
-                if data
-                    .player_sequences()
-                    .stance(weapon.stance)
-                    .is_some_and(StanceSequences::shoots)
-                    || data.stance(weapon.stance).is_some_and(Self::casts_only) =>
-            {
-                Self::SeenShots
-            }
-            _ => Self::Attacks,
-        }
-    }
-
-    /// Whether `stance` is a magic weapon's: it has a basic attack, none of them is a melee hit
-    /// ([`SimWorld::swings`]), and it has no aimed shot (a bow or a gun aims: [`Stance::aimed`]).
-    /// The fire staff, the life staff, the ice gauntlet and the void gauntlet. Their keys took their own light or heavy from the press and release times while
-    /// the runner and the client played another (Observed, VM 2026-12-10, ice gauntlet: the
-    /// keys made a light at the release of record 8238 and the server cast `IceMagic_Primary` at
-    /// 12:48:50.298, while the runner and the client played `Ability_IceMagic_Heavy` from record
-    /// 8226).
-    fn casts_only(stance: &Stance) -> bool {
-        stance.aimed.is_none()
-            && [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
-                .into_iter()
-                .any(|kind| stance.attack(kind).is_some())
-            && !SimWorld::swings(stance)
-    }
-}
-
-/// The root motion of the basic attack `attack` (its action's `AnimationDrivenMotion`,
-/// [`BasicAttack::motion`]) moves `body` from `since_ms` after its start on (below 0: it starts
-/// that much later): the records the body took since the start are taken again with it, over
-/// `ground` with the sea at `sea_level_m`, and a movement key ends it from its next attack's
-/// start on ([`BasicAttack::next_attack_from_ms`], [`TrackedBody::start_attack`]); with
-/// `target`, the body its `Homing` clip takes it to ([`homing_body`]), the clip moves it there
-/// instead. Gives where the attack started; `None` for an attack that leaves the motion to the
-/// keys. The sim calls it for every basic attack the attack key starts
-/// ([`SimWorld::attack_input`]); the replays of retail captures call it so too (`content-tool`
-/// `own_replay`).
-pub fn start_attack_motion(
-    body: &mut TrackedBody,
-    attack: &BasicAttack,
-    target: Option<CharacterBody>,
-    since_ms: f32,
-    ground: &(impl Ground + ?Sized),
-    sea_level_m: f32,
-) -> Option<Position> {
-    let motion = Arc::new(attack.motion.clone()?);
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let keys_from_ms = attack.next_attack_from_ms() as f32;
-    // The body rolls in the attack's cancel windows, as the sim's dodge
-    // ([`PlayingAttack::dodge_free`]).
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let dodge_windows_ms = attack.dodge_cancel_ms.as_ref().map(|windows| {
-        windows
-            .iter()
-            .map(|[from, until]| [*from as f32, *until as f32])
-            .collect()
-    });
-    Some(body.start_attack(
-        motion,
-        (keys_from_ms, dodge_windows_ms),
-        target,
-        since_ms,
-        ground,
-        sea_level_m,
-    ))
-}
-
-/// The body that the `Homing` clip of the melee attack `attack` takes a player at `from` to,
-/// with the aim `aim`, among `places` ([`SimWorld::melee_facing`]: the target the attack's swing
-/// turns to); `None` for an attack without the clip or with no target in its reach.
-pub(super) fn homing_body(
-    attack: &BasicAttack,
-    from: Position,
-    aim: Aim,
-    places: &[(u64, Position, Capsule)],
-) -> Option<CharacterBody> {
-    let AttackHit::Melee { homing, .. } = &attack.hit else {
-        return None;
-    };
-    let (at, body) = SimWorld::melee_facing(homing.as_ref(), from, aim, places)?.1?;
-    Some(body.body_at(at))
-}
-
-/// [`homing_body`] among the bodies `characters`, for a player that looks along the yaw
-/// `facing`: the replays of retail captures, which know a mob's place and its capsule
-/// (`content-tool` `own_replay`).
-pub fn homing_body_among(
-    attack: &BasicAttack,
-    from: Position,
-    facing: Option<f32>,
-    characters: &[CharacterBody],
-) -> Option<CharacterBody> {
-    let places: Vec<(u64, Position, Capsule)> = (0..)
-        .zip(characters)
-        .map(|(index, body)| {
-            let at = Position {
-                x: body.x,
-                y: body.y,
-                z: body.feet_m,
-            };
-            let capsule = Capsule {
-                radius_m: body.radius_m,
-                height_m: body.height_m,
-                half_line_m: body.half_line_m,
-            };
-            (index, at, capsule)
-        })
-        .collect();
-    let aim = Aim {
-        facing,
-        ..Aim::default()
-    };
-    homing_body(attack, from, aim, &places)
-}
-
-/// Whether `record` names, in its input row 1, a sequence whose retail follow-up the server
-/// starts at once, not at the release ([`PlayerSequences::follow_up`]): a chained charge whose
-/// charged attack starts in the next record ([`AttackKeys::name_charge`]).
-pub fn names_answered_charge(sequences: &PlayerSequences, record: &InputRecord) -> bool {
-    record
-        .slayer_input()
-        .and_then(|input| sequences.follow_up(input.sequence))
-        .is_some_and(|follow_up| !follow_up.at_release)
-}
-
 /// A health amount as the `f32` of the wire (hit messages, the vitals block).
 #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
 pub(super) const fn amount_of(amount: u32) -> f32 {
@@ -460,6 +278,105 @@ const fn record_target_lock(record_flags: u64) -> bool {
 /// score ([`super::InputTime`], [`super::anti_cheat::Suspect::ClockAhead`]).
 fn shot_records(attack: &BasicAttack, frame_s: f32) -> u64 {
     attack.next_attack_from_ms() / nearest_ms(f64::from(frame_s)).max(u64::from(INPUT_RECORD_MS))
+}
+
+/// How long a shot of the script and the request of its client wait for each other, ms (Inferred:
+/// the records and the requests of a client come on two channels, and records come in batches).
+const SPREAD_WAIT_MS: u64 = 1_000;
+/// The most shots or requests that wait.
+const SPREAD_WAITING: usize = 4;
+/// How far a primary shot spreads per metre (Inferred: twice the disc of
+/// `BlunderbussPrimaryFire_Spread`, 0.53 m at 10 m, for the discs of its other clips).
+const PRIMARY_SPREAD_PER_M: f32 = 0.106;
+/// How far a blast spreads per metre (Inferred: its custom shots fan out about 30 degrees to
+/// each side).
+const BLAST_SPREAD_PER_M: f32 = 0.577;
+/// How far a target may stand off the line of the shot besides (Inferred: the client shows a
+/// character where it stood 100 to 200 ms ago, and aims from its camera, a metre off the body).
+const SPREAD_SLACK_M: f32 = 2.0;
+
+/// The spread shots of a player: the script fires each, and the request of its client names what
+/// the pellets met. Neither lands alone.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SpreadShots {
+    /// When the script fired each shot that has no request yet.
+    fired_ms: Vec<u64>,
+    /// The requests whose shot the script did not fire yet, with when they came.
+    early: Vec<(SpreadshotRequestMsg, u64)>,
+}
+
+impl SpreadShots {
+    /// Drops what waited too long at `now_ms`.
+    fn drop_old(&mut self, now_ms: u64) {
+        let waits = |since_ms: u64| since_ms + SPREAD_WAIT_MS > now_ms;
+        self.fired_ms.retain(|fired_ms| waits(*fired_ms));
+        self.early.retain(|(_, came_ms)| waits(*came_ms));
+    }
+
+    /// The script fires a shot at `now_ms`: the request that waited for it.
+    fn fired(&mut self, now_ms: u64) -> Option<SpreadshotRequestMsg> {
+        self.drop_old(now_ms);
+        if self.fired_ms.len() < SPREAD_WAITING {
+            self.fired_ms.push(now_ms);
+        }
+        (!self.early.is_empty()).then(|| self.early.remove(0).0)
+    }
+
+    /// Whether the script fired the shot of `request` by `now_ms`; else the request waits for it.
+    fn take(&mut self, request: &SpreadshotRequestMsg, now_ms: u64) -> bool {
+        self.drop_old(now_ms);
+        if self.fired_ms.is_empty() {
+            if self.early.len() < SPREAD_WAITING {
+                self.early.push((request.clone(), now_ms));
+            }
+            return false;
+        }
+        self.fired_ms.remove(0);
+        true
+    }
+}
+
+/// Where the pellets of a spread shot can go, from the server's own body and the look of its
+/// player: the client names its targets, and one outside is refused.
+pub(super) struct SpreadReach {
+    /// The place the shooter stands at.
+    from: Position,
+    line: AimLine,
+    range_m: f32,
+    spread_per_m: f32,
+}
+
+impl SpreadReach {
+    /// Whether a pellet can meet a body `body` that stands at `at`: in range, near enough to the
+    /// line of the shot, with no solid of `ground` between.
+    pub(super) fn meets(&self, ground: &dyn Ground, at: Position, body: Capsule) -> bool {
+        if at.horizontal_distance(self.from) > self.range_m {
+            return false;
+        }
+        let upright = |foot: Position, share: f32, height_m: f32| Position {
+            z: foot.z + height_m * share,
+            ..foot
+        };
+        let muzzle = muzzle_of(self.from);
+        let middle = upright(at, HALF, body.height_m);
+        let ahead = point_on(muzzle, self.line, 1.0);
+        let along_m = ((middle.x - muzzle.x) * (ahead.x - muzzle.x)
+            + (middle.y - muzzle.y) * (ahead.y - muzzle.y)
+            + (middle.z - muzzle.z) * (ahead.z - muzzle.z))
+            .max(0.0);
+        let off_m = space_between(point_on(muzzle, self.line, along_m), middle);
+        let body_m = body.radius_m.max(body.height_m * HALF);
+        if off_m > body_m + SPREAD_SLACK_M + self.spread_per_m * along_m {
+            return false;
+        }
+        // Over a low wall the heads still see each other.
+        [HALF, 1.0].into_iter().any(|share| {
+            let end = upright(at, share, body.height_m);
+            ground
+                .first_solid(upright(self.from, share, PLAYER_CAPSULE.height_m), end)
+                .is_none_or(|(solid, _)| space_between(solid, end) <= body_m + SPREAD_SLACK_M)
+        })
+    }
 }
 
 /// The pellets of a shot with the Nine effect (`Blunderbuss_Nine`): its radb shots have 2
@@ -760,38 +677,6 @@ enum RemoteBlow {
 /// Milliseconds per client input record (retail: 34 ms apart, median; input note).
 pub const INPUT_RECORD_MS: u16 = 33;
 
-/// The client's input records per second while its input is not throttled (frame time 0.0333 s).
-const RECORDS_PER_SECOND: u16 = 30;
-/// [`RECORDS_PER_SECOND`] as a rate.
-const RECORDS_PER_S: f32 = RECORDS_PER_SECOND as f32;
-/// A 30 Hz input record in [`record_share`] units.
-pub const ONE_RECORD_SHARE: u32 = 1_000;
-/// The longest frame time a record counts, in [`record_share`] units: a record of the client's
-/// throttled 20 Hz input (0.05 s). No retail record has a longer one, and a longer one would let
-/// a client make its holds shorter than they are.
-const THROTTLED_RECORD_SHARE: u32 = 1_500;
-
-/// The frame time `frame_s` of one input record in 30 Hz records, in thousandths: 1,000 for a
-/// 30 Hz record, 1,500 for a record of the throttled 20 Hz input; at most 1,500.
-///
-/// Observed (heavy hold study 2026-11-29, 1,220 retail ledgers): the frame time of every retail
-/// record was 0.0333 s or 0.05 s (15 % of the records of a sixth of the ledgers), and retail
-/// started the hold of an attack by the time held, not by the records: the hold `39` after the
-/// press start `9840` came 19 records after the press in 1,848 holds of 30 Hz records (633 ms)
-/// and 13 records after it in all 38 holds of 20 Hz records (650 ms), for example
-/// `02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_22_destroyshrine-The-Plot-against-Prydwen`
-/// 424,984 ms into the ledger (press record 10847, hold start 10860). Counted by records, a 20 Hz
-/// client's hold took 950 ms, and its heavy attacks stopped.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to 0..=1,500 first"
-)]
-pub fn record_share(frame_s: f32) -> u32 {
-    let share = (frame_s * RECORDS_PER_S * ONE_RECORD_SHARE as f32).round();
-    share.clamp(0.0, THROTTLED_RECORD_SHARE as f32) as u32
-}
-
 /// How far behind the last record a record may come and still be an older copy; a record
 /// further behind is the client's new count. The client starts its record counter again at 1
 /// when it loads a level (live 2026-09-18, our run-9 capture: 11336, then 1 at the open-world
@@ -848,6 +733,10 @@ struct Strike<'a> {
     /// Where its pull takes a mob ([`Pace::pull_to`]).
     pull_to: Option<Position>,
 }
+
+/// The status effect of a taunted mob (Observed: `TauntAI` of the category `Taunt`, 4 s where the
+/// damage row names no time, shown in its nameplate).
+const TAUNT_EFFECT: &str = "TauntAI";
 
 /// How [`SimWorld::hit_paced`] counts a hit.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1159,8 +1048,8 @@ impl SimWorld {
             .get::<Player>(target_entity)
             .and_then(Player::body_facing);
         let aim = HitAim {
-            headshot: false,
             behind: row.backstab && self.stands_behind(entity, facing, at),
+            ..HitAim::default()
         };
         let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
             .chain(aim.triggers())
@@ -1168,7 +1057,7 @@ impl SimWorld {
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
         let armor_share = rent_share(
             self.worn_armor_share(target, number, row.category),
-            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(),
+            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(aim),
             row.category,
         );
         let attack = PlayerAttack {
@@ -1189,20 +1078,22 @@ impl SimWorld {
         let modifier = self.equip_load_damage(entity)
             + mods.dealt_share_for(aim)
             + crit_mods.dealt_share_for(aim);
-        let mut hit = player_hit(&attack, crit, modifier, armor_share);
         let taken_triggers: Vec<Trigger> = std::iter::once(Trigger::HitTaken)
             .chain(crit.then_some(Trigger::CritTaken))
             .collect();
-        let taken = self
-            .passive_hit_mods(
-                target_entity,
-                number,
-                &taken_triggers,
-                Some(row_key),
-                now_ms,
-            )
-            .taken_scale();
-        let scale = pvp_factor * taken * self.player_hit_scale(entity, target, tag);
+        let taken = self.passive_hit_mods(
+            target_entity,
+            number,
+            &taken_triggers,
+            Some(row_key),
+            now_ms,
+        );
+        let attack = PlayerAttack {
+            crit_multiplier: taken.crit_multiplier_taken(attack.crit_multiplier),
+            ..attack
+        };
+        let mut hit = player_hit(&attack, crit, modifier, armor_share);
+        let scale = pvp_factor * taken.taken_scale() * self.player_hit_scale(entity, target, tag);
         // A hit of a few thousand points.
         #[allow(
             clippy::cast_possible_truncation,
@@ -1240,7 +1131,7 @@ impl SimWorld {
             ranged: false,
             blockable: row.blockable,
             category: row.category,
-            power_level: row.power_level,
+            power_level: mods.power_level.unwrap_or(row.power_level),
             hit_stun: row.hit_stun,
             stagger: row.stagger(&weapon) as f32,
             breakout: row.stun_breakout as f32,
@@ -1259,7 +1150,12 @@ impl SimWorld {
         let outcome = self
             .apply_hit_with(target, number, hit.amount, 0, now_ms, Some(&style))
             .ok_or(AttackRefusal::TargetDead)?;
-        self.player_hit_effects_taken(target_entity, number, Some(row_key), hit.amount);
+        self.player_hit_effects_taken(
+            target_entity,
+            number,
+            (Some(row_key), mods.effects.as_deref()),
+            hit.amount,
+        );
         self.shake(
             target_entity,
             number,
@@ -1347,7 +1243,7 @@ impl SimWorld {
         if vitals.health.is_dead() {
             return Err(AttackRefusal::Dead);
         }
-        if let Some(outcome) = self.structure_hit(entity, number, target, damage_id) {
+        if let Some(outcome) = self.structure_hit((entity, number), target, damage_id, now_ms) {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
@@ -1373,11 +1269,8 @@ impl SimWorld {
         }
         if spawn_index(target).is_none() {
             let row = self
-                .combat
-                .data
-                .attack(damage_id)
-                .ok_or(AttackRefusal::NotWeaponAttack)?
-                .clone();
+                .hit_row(entity, target, damage_id, now_ms)
+                .ok_or(AttackRefusal::NotWeaponAttack)?;
             if paced {
                 self.check_pace(entity, &vitals, now_ms)?;
             }
@@ -1403,11 +1296,8 @@ impl SimWorld {
             return Err(AttackRefusal::Returning);
         }
         let row = self
-            .combat
-            .data
-            .attack(damage_id)
-            .ok_or(AttackRefusal::NotWeaponAttack)?
-            .clone();
+            .hit_row(entity, target, damage_id, now_ms)
+            .ok_or(AttackRefusal::NotWeaponAttack)?;
         if reach_m.is_some_and(|reach_m| view.position.horizontal_distance(position) > reach_m) {
             return Err(self.out_of_reach(entity, now_ms));
         }
@@ -1441,6 +1331,25 @@ impl SimWorld {
             },
         )?;
         Ok(outcome)
+    }
+
+    /// The row of a hit of player `entity` with damage row `damage_id` on `target` at `now_ms`,
+    /// or the row one of its abilities puts in its place (`DamageTableRowOverride`).
+    fn hit_row(
+        &self,
+        entity: Entity,
+        target: u64,
+        damage_id: &str,
+        now_ms: u64,
+    ) -> Option<AttackRow> {
+        let data = &self.combat.data;
+        let row = data.attack(damage_id)?;
+        let key = RowKey::of(&row.table, &row.damage_id);
+        let instead = self
+            .passive_hit_mods(entity, target, &[Trigger::Hit], Some(key), now_ms)
+            .row;
+        let row = instead.and_then(|id| data.attack(&id)).unwrap_or(row);
+        Some(row.clone())
     }
 
     /// The refusal of an attack of player `entity` at `now_ms` on a target out of reach, counted
@@ -1529,13 +1438,19 @@ impl SimWorld {
             headshot: headshot && row.headshot,
             behind: row.backstab
                 && self.stands_behind(entity, self.mobs.facing(target), view.position),
+            legshot: volume.is_some_and(|volume| volume.legshot)
+                && self
+                    .content
+                    .passive_abilities
+                    .hit(row_key)
+                    .is_some_and(|hit| hit.ranged),
         };
         // The passives that the hit fires change its crit before the roll.
         let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
             .chain(aim.triggers())
             .collect();
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
-        let armor_share = rent_share(plain_share, rend * mods.armor_scale(), row.category);
+        let armor_share = rent_share(plain_share, rend * mods.armor_scale(aim), row.category);
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let (crit_chance, crit_multiplier) = (
             if aim.headshot || aim.behind {
@@ -1637,7 +1552,17 @@ impl SimWorld {
             (hit.amount, rated),
             now_ms,
         );
-        let threat = row.threat.saturating_add(u64::from(hit.amount));
+        // Threat of a few thousand points.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a scaled threat stays a few thousand points"
+        )]
+        let threat = (row.threat.saturating_add(u64::from(hit.amount)) as f64
+            * row.threat_multiplier
+            * mods.threat_scale())
+        .round() as u64;
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
@@ -1681,9 +1606,17 @@ impl SimWorld {
             }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
-                self.player_hit_effects(target, number, row_key, hit.amount);
+                self.player_hit_effects(
+                    target,
+                    number,
+                    (row_key, mods.effects.as_deref()),
+                    hit.amount,
+                );
             }
             if view.owner.is_none() {
+                if let Some(taunt) = row.taunt {
+                    self.taunt_mob(target, (entity, number), taunt, now_ms);
+                }
                 let pull_m = row.impact.of_hit(block.is_some(), hit.crit).pull_m();
                 self.pull_mob(entity, target, pull_m, pull_to);
             }
@@ -1732,6 +1665,43 @@ impl SimWorld {
         };
         self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(message));
         Ok(outcome)
+    }
+
+    /// A hit of the taunt row `taunt` of player `entity` (`number`), whose taunts are active, on mob
+    /// `mob` of this sim at `now_ms`: the mob holds [`TAUNT_EFFECT`] for the row's time and goes for
+    /// the player that long. A mob whose effects take that time away (`AI_Taunt_Immunity`:
+    /// `Taunt=-1.0`) is not taunted.
+    fn taunt_mob(
+        &mut self,
+        mob: u64,
+        (entity, number): (Entity, u64),
+        taunt: TauntRow,
+        now_ms: u64,
+    ) {
+        let active = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.standing.taunts);
+        if !active {
+            return;
+        }
+        let effect = lowercase_crc32(TAUNT_EFFECT);
+        let application = Application {
+            duration_ms: Some(taunt.duration_ms),
+            ..self.given_by(number, effect)
+        };
+        let content = Arc::clone(&self.content);
+        let server_ms = self.server_ms;
+        let effects = self.mob_effects.entry(mob).or_default();
+        effects.add(&content.status_effects, effect, application, server_ms);
+        let left_ms = effects
+            .ends_ms(effect)
+            .map_or(0, |ends_ms| ends_ms.saturating_sub(server_ms));
+        if left_ms > 0 {
+            let threat = (taunt.least_threat, taunt.boost);
+            self.mobs
+                .taunt(mob, number, threat, now_ms.saturating_add(left_ms));
+        }
     }
 
     /// Mob `mob` of this sim goes up to `metres` over the floor toward `centre`, the centre of
@@ -1810,7 +1780,11 @@ impl SimWorld {
 
     /// The player of `shooter` fires the spread shot `request` at `now_ms` with the spread-shot
     /// weapon it wears (ranged note): the answer goes to the shooter at once, then each pellet that
-    /// hit a living mob in range lands as one hit. Retail trusts the targets the client names. The
+    /// hit a living mob or a PvP foe lands as one hit. The client only names the targets: the
+    /// script of the player on this server must fire the shot too ([`SpreadShots`]; a request
+    /// that comes first waits for it), and each target must be where the shot can go from the
+    /// player's own body and look ([`SpreadReach`]). The script's own step takes the shell
+    /// (`ConsumeLoadedAmmo`), the request takes none. The
     /// answer names the radb shot of the clip the client fired ([`BasicAttack::ranged_attack`]):
     /// an Azoth Shrapnel Blast's while its strike plays, as its strike picked it by the upgrades
     /// the player holds ([`Vitals::shrapnel_blast`]); else the primary shot clip's whose
@@ -1842,10 +1816,10 @@ impl SimWorld {
         let shrapnel_blast = vitals.shrapnel_blast;
         let number = player.number;
         let position = body.motion.position();
-        let data = Arc::clone(&self.combat.data);
-        let Some(player) = self.world.get::<Player>(entity) else {
-            return refused(AttackRefusal::NotInWorld);
+        let Some(look) = player.view else {
+            return refused(AttackRefusal::NoAim);
         };
+        let data = Arc::clone(&self.combat.data);
         let held = player.gear.as_ref().and_then(|gear| {
             let (item, gear_score) = gear.main_weapon()?;
             let weapon = *data.weapon_of_item(item)?;
@@ -1901,13 +1875,11 @@ impl SimWorld {
             );
             return refused(AttackRefusal::TooFast);
         }
-        let fired = self
-            .world
-            .get_mut::<Player>(entity)
-            .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
-            .unwrap_or(false);
-        if !fired {
-            return refused(AttackRefusal::NoAmmo);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return refused(AttackRefusal::NotInWorld);
+        };
+        if !player.spread.take(request, now_ms) {
+            return Vec::new();
         }
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             // The blast fired its one shot; the next primary shot counts from a primary shot.
@@ -1930,9 +1902,22 @@ impl SimWorld {
         for viewer in self.seers_of(entity) {
             self.send_reliable(viewer, &processed);
         }
+        let reach = SpreadReach {
+            from: position,
+            line: AimLine {
+                yaw: look.yaw,
+                pitch: look.pitch,
+            },
+            range_m,
+            spread_per_m: if shrapnel_blast.is_some() {
+                BLAST_SPREAD_PER_M
+            } else {
+                PRIMARY_SPREAD_PER_M
+            },
+        };
         let mut results =
-            self.pellets_on_objects(shooter, request, (&row.damage_id, range_m), now_ms);
-        for object in self.quest_objects_of_pellets(entity, request, range_m) {
+            self.pellets_on_objects(shooter, request, (&row.damage_id, &reach), now_ms);
+        for object in self.quest_objects_of_pellets(entity, request, &reach) {
             results.push(self.hit_paced(
                 shooter,
                 object,
@@ -1942,10 +1927,25 @@ impl SimWorld {
                 now_ms,
             ));
         }
-        let on_mobs: Vec<Result<AttackOutcome, AttackRefusal>> = request
+        let places = self.attack_places(entity);
+        let body_of = |target: u64| {
+            places
+                .iter()
+                .find(|(number, _, _)| *number == target)
+                .map_or(PLAYER_CAPSULE, |(_, _, body)| *body)
+        };
+        let foes = self.foe_places(entity);
+        let on_bodies: Vec<Result<AttackOutcome, AttackRefusal>> = request
             .pellet_targets()
             .into_iter()
             .map(|target| {
+                if let Some((_, at, body)) = foes.iter().find(|(foe, _, _)| *foe == target) {
+                    if !reach.meets(&*self.ground, *at, *body) {
+                        return Err(self.out_of_reach(entity, now_ms));
+                    }
+                    let pace = Pace::of(false);
+                    return self.hit_paced(shooter, target, &row.damage_id, None, pace, now_ms);
+                }
                 if spawn_index(target).is_none() {
                     return Err(AttackRefusal::UnknownTarget);
                 }
@@ -1958,7 +1958,7 @@ impl SimWorld {
                 if view.returning {
                     return Err(AttackRefusal::Returning);
                 }
-                if view.position.horizontal_distance(position) > range_m {
+                if !reach.meets(&*self.ground, view.position, body_of(target)) {
                     return Err(self.out_of_reach(entity, now_ms));
                 }
                 self.strike(
@@ -1982,7 +1982,7 @@ impl SimWorld {
                 )
             })
             .collect();
-        results.extend(on_mobs);
+        results.extend(on_bodies);
         results
     }
 
@@ -2166,6 +2166,8 @@ impl SimWorld {
                 .map_or(TUTORIAL_START, Tutorial::respawn_at)
         } else if let Some(at) = self.dungeon_respawn(entity) {
             at
+        } else if let Some((at, _)) = self.leave_key_arena(entity) {
+            at
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
             // player bound (travel study: retail's 1938 named the bound ids).
@@ -2245,14 +2247,6 @@ impl SimWorld {
         }
     }
 
-    /// Whether `stance` has a melee basic attack.
-    fn swings(stance: &Stance) -> bool {
-        [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
-            .into_iter()
-            .filter_map(|kind| stance.attack(kind))
-            .any(|attack| matches!(attack.hit, AttackHit::Melee { .. }))
-    }
-
     /// Lands the player attacks due at `now_ms` ([`SimWorld::land`]), then the projectiles that
     /// got to their mob ([`SimWorld::projectile_flights_due`]). A melee attack waits through its
     /// damage window for a target.
@@ -2264,6 +2258,16 @@ impl SimWorld {
         self.tick_shot_entities(now_ms);
         results.extend(self.projectile_flights_due(now_ms));
         results
+    }
+
+    /// The script of player `entity` fires the spread shot of `attack` at `now_ms`: the request
+    /// that waited for it.
+    pub(super) fn spread_shot_fired(
+        &mut self,
+        entity: Entity,
+        now_ms: u64,
+    ) -> Option<SpreadshotRequestMsg> {
+        self.world.get_mut::<Player>(entity)?.spread.fired(now_ms)
     }
 
     /// The script of player `entity` fires `attack` with a spread-shot weapon: whether the shot
@@ -2333,11 +2337,21 @@ impl SimWorld {
     }
 
     /// The weapon in the hand of the player `entity` with its gear score, when its row is known.
-    /// How the player `entity` blocks a projectile: with the shield worn with its weapon in the
+    /// How the player `entity` blocks a projectile: whole with an ability that says so
+    /// ([`super::standing`]), with the shield worn with its weapon in the
     /// hand when that has `CanBlockRanged`, else with that weapon (Inferred: a shield's block is
     /// the shield's); `None` when neither blocks one.
     fn ranged_block_of(&self, entity: Entity) -> Option<RangedBlock> {
-        let gear = self.world.get::<Player>(entity)?.gear.as_ref()?;
+        /// "You can now block 100% of the ranged attack damage" (`Passive_Greatsword_Def_7`).
+        const WHOLE_BLOCK: RangedBlock = RangedBlock {
+            health_scale: 0.0,
+            stamina_scale: 1.0,
+        };
+        let player = self.world.get::<Player>(entity)?;
+        if player.standing.blocks_ranged {
+            return Some(WHOLE_BLOCK);
+        }
+        let gear = player.gear.as_ref()?;
         let block = |item: &str| self.combat.data.weapon_of_item(item)?.ranged_block;
         gear.off_hand_weapon()
             .and_then(block)
@@ -2444,30 +2458,6 @@ impl SimWorld {
             .collect()
     }
 
-    /// The target of the homing `homing` of a player at `from` with the aim `aim` among `places`:
-    /// the locked target when it is in reach, else the best one in reach at the aim's yaw
-    /// ([`homing_score`]); `None` when none is.
-    fn homing_target(
-        homing: &Homing,
-        from: Position,
-        aim: Aim,
-        places: &[(u64, Position, Capsule)],
-    ) -> Option<u64> {
-        let best = |facing: Option<f32>, wanted: Option<u64>| {
-            places
-                .iter()
-                .filter(|(mob, _, _)| wanted.is_none_or(|wanted| wanted == *mob))
-                .filter_map(|(mob, at, body)| {
-                    Some((homing_score(homing, from, facing, *at, *body)?, *mob))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, mob)| mob)
-        };
-        aim.lock_target
-            .and_then(|lock| best(None, Some(lock)))
-            .or_else(|| best(Some(aim.facing?), None))
-    }
-
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
     /// ([`SimWorld::cast`]).
     pub(super) fn land(
@@ -2513,26 +2503,6 @@ impl SimWorld {
                 self.fire(swing, Shot::hit_scan(range_m), position, &places, now_ms)
             }
         }
-    }
-
-    /// The yaw a player at `from` faces in a melee attack with `aim`: toward the target of the
-    /// attack's homing when one is in its reach (the clip turns the attacker,
-    /// `ApplyRotationDuringCameraLock` toward a locked one), else the aim's; with the homing
-    /// target's place and body.
-    fn melee_facing(
-        homing: Option<&Homing>,
-        from: Position,
-        aim: Aim,
-        places: &[(u64, Position, Capsule)],
-    ) -> Option<(f32, Option<(Position, Capsule)>)> {
-        let target = homing
-            .and_then(|homing| Self::homing_target(homing, from, aim, places))
-            .and_then(|target| places.iter().find(|(mob, _, _)| *mob == target))
-            .map(|(_, at, body)| (*at, *body));
-        target
-            .map(|(at, _)| yaw_toward(from, at))
-            .or(aim.facing)
-            .map(|facing| (facing, target))
     }
 
     /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
@@ -2809,6 +2779,8 @@ impl SimWorld {
         // The player's status effects take their share of the hit (`Abs*`).
         let tag = style.map_or(DEFAULT_HIT_TAG, |style| style.tag);
         let amount = self.player_absorbs(entity, tag, amount);
+        let row = style.and_then(|style| style.row);
+        let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
         let goes_down = self.goes_down(entity, attacker);
         let door = &self.content.deaths_door;
@@ -3152,19 +3124,47 @@ impl SimWorld {
         let player = self.world.get::<Player>(entity)?;
         // The progression counts levels from 0; the damage rule from 1.
         let level = content.progression.level_of(player.experience) + 1;
-        let mut values = [0; ATTRIBUTE_COUNT];
-        for (index, value) in values.iter_mut().enumerate() {
-            let id = u32::try_from(index).unwrap_or(u32::MAX);
-            *value = player
-                .attributes
-                .value(&content.progression.points, id)
-                .saturating_add(
-                    player
-                        .status_effects
-                        .attribute_bonus(&content.status_effects, index),
-                );
+        Some((level, player.attribute_values(content)))
+    }
+
+    /// The least health damage leaves player `entity` ([`StatusEffects::health_floor`]).
+    pub(super) fn health_floor(&self, entity: Entity) -> u32 {
+        self.world.get::<Player>(entity).map_or(0, |player| {
+            player
+                .status_effects
+                .health_floor(&self.content.status_effects)
+        })
+    }
+
+    /// What a hit of `attacker` (damage row `row`) for `amount` takes from player `entity` at
+    /// `now_ms`: nothing below its health floor. One that would kill it fires its
+    /// `OnFatalDamageTaken` passives, and one of them that names a health
+    /// (`SetHealthOnFatalDamageTaken`) leaves it that health.
+    fn survived_hit(
+        &mut self,
+        (entity, attacker): (Entity, u64),
+        (row, amount): (Option<RowKey>, u32),
+        now_ms: u64,
+    ) -> u32 {
+        let floor = self.health_floor(entity);
+        let Some(vitals) = self.world.get::<Vitals>(entity).copied() else {
+            return amount;
+        };
+        let current = vitals.health.current();
+        let amount = amount.min(current.saturating_sub(floor));
+        if amount < current || current == 0 || vitals.downed() {
+            return amount;
         }
-        Some((level, values))
+        let fatal = [Trigger::FatalDamageTaken];
+        let left = self.fatal_hit_health((entity, attacker), row, now_ms);
+        self.run_passives((entity, attacker), &fatal, (row, amount), now_ms);
+        let Some(left) = left else {
+            return amount;
+        };
+        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+            vitals.health = Health::at(left, vitals.health.max());
+        }
+        0
     }
 
     /// The share the equip load of player `entity` adds to the damage of its hits
@@ -3177,13 +3177,19 @@ impl SimWorld {
     }
 
     /// The multiple of player `entity`'s armor against a hit of `category` from its held effects
-    /// (`PhysicalArmor`, `ElementalArmor`).
+    /// (`PhysicalArmor`, `ElementalArmor`) and its abilities.
     fn player_armor_scale(&self, entity: Entity, category: DamageCategory) -> f64 {
         self.world.get::<Player>(entity).map_or(1.0, |player| {
-            player.status_effects.armor_scale(
-                &self.content.status_effects,
-                category != DamageCategory::Elemental,
-            )
+            let physical = category != DamageCategory::Elemental;
+            let own = if physical {
+                player.standing.physical_armor
+            } else {
+                player.standing.elemental_armor
+            };
+            let held = player
+                .status_effects
+                .armor_scale(&self.content.status_effects, physical);
+            (held + own).max(0.0)
         })
     }
 
@@ -3234,7 +3240,7 @@ impl SimWorld {
     /// 0.6091 of a hit; retail kept 0.6006 (live capture 2026-09-12, 3601 scale), 1.4 % apart.
     /// A player of another sim (a ghost) rates by the items that show on it, at their base gear
     /// score (Inferred: a ghost carries no gear score).
-    fn player_armor(&mut self, number: u64, category: DamageCategory) -> f64 {
+    pub(super) fn player_armor(&mut self, number: u64, category: DamageCategory) -> f64 {
         let entity = self.player_by_number(number);
         let worn: Vec<(&str, u32)> =
             match entity.and_then(|entity| self.world.get::<Player>(entity)?.gear.as_ref()) {
@@ -3474,8 +3480,22 @@ impl SimWorld {
                 block.health_scale,
             ),
         };
+        // The passives of a blocked hit take a share of its block stamina. The row of
+        // `Passive_Greatsword_Def_7` ("reduce the stamina damage from all attacks while blocking")
+        // names `OnBlockedHit`.
+        let block_taken = self
+            .passive_hit_mods(
+                entity,
+                attacker,
+                &[Trigger::BlockedHitTaken, Trigger::BlockedHit],
+                row,
+                now_ms,
+            )
+            .block_taken_scale();
         let mut player = self.world.get_mut::<Player>(entity)?;
         let block_up = !player.script.block_disabled;
+        // A few dozen stamina points.
+        let block_stamina = block_stamina * block_taken as f32;
         let guard = (can_block && vitals.blocking() && block_up && player.stamina.current() > 0.0)
             .then(|| player.stamina.blocked_hit(block_stamina));
         let stamina = player.stamina.current();
@@ -3836,7 +3856,7 @@ impl SimWorld {
             let outcome = self.apply_hit_with(target, mob, amount, 0, now_ms, Some(&style));
             self.shake(entity, mob, (style.blow(), guard), outcome.as_ref(), now_ms);
             if outcome.is_some() {
-                self.player_hit_effects_taken(entity, mob, style.row, amount);
+                self.player_hit_effects_taken(entity, mob, (style.row, None), amount);
                 self.run_passives(
                     (entity, mob),
                     &[Trigger::HitTaken],
@@ -3860,7 +3880,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nw_sim_core::MobState;
 
     use super::*;
@@ -4060,27 +4080,6 @@ mod tests {
         let mut world = fight_at(x);
         tick(&mut world, NOW);
         world
-    }
-
-    /// Heavy hold study 2026-11-29: every retail record's frame time is 0.0333 or 0.05 s, and a
-    /// longer one counts as 0.05 s.
-    #[test]
-    fn a_record_counts_its_frame_time_in_30_hz_records() {
-        const THIRTY_HZ_S: f32 = 1.0 / 30.0;
-        const TWENTY_HZ_S: f32 = 0.05;
-        const ONE_SECOND_S: f32 = 1.0;
-        assert_eq!(record_share(THIRTY_HZ_S), ONE_RECORD_SHARE);
-        assert_eq!(record_share(TWENTY_HZ_S), THROTTLED_RECORD_SHARE);
-        assert_eq!(
-            record_share(ONE_SECOND_S),
-            THROTTLED_RECORD_SHARE,
-            "no longer hold"
-        );
-        assert_eq!(
-            record_share(crate::camera::RecordView::default().frame_s()),
-            ONE_RECORD_SHARE,
-            "a record without a frame time"
-        );
     }
 
     fn amount(hit: u32) -> f32 {
@@ -4770,6 +4769,103 @@ mod tests {
         world.world.get::<Player>(entity)?.gear.as_ref()?.drawn()
     }
 
+    /// The yaw of a shooter that looks west, at the mob.
+    const LOOKS_WEST: f32 = std::f32::consts::FRAC_PI_2;
+
+    /// Player 1 of `world` looks at the mob, its script fires a shot and its client asks for
+    /// `request` at `now_ms`.
+    fn fire_spread(
+        world: &mut SimWorld,
+        request: &SpreadshotRequestMsg,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
+            yaw: LOOKS_WEST,
+            pitch: 0.0,
+        });
+        assert!(world.spread_shot_fired(entity, now_ms).is_none());
+        world.spreadshot(&connection(1), request, now_ms)
+    }
+
+    /// A client cannot name what its shot cannot meet: a mob behind the player's back takes
+    /// nothing.
+    #[test]
+    fn a_pellet_on_a_mob_behind_the_player_is_refused() {
+        let mut world = shooter_at(MOB_X + 6.0);
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(nw_messages::LookDir {
+            yaw: -LOOKS_WEST,
+            pitch: 0.0,
+        });
+        assert!(world.spread_shot_fired(entity, NOW).is_none());
+        assert_eq!(
+            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            [Err(AttackRefusal::OutOfReach)]
+        );
+    }
+
+    /// A request without a shot of the server's own script does nothing; it waits for the shot,
+    /// and for no more than [`SPREAD_WAIT_MS`].
+    #[test]
+    fn a_shot_request_waits_for_the_script_s_shot() {
+        let mut world = shooter_at(MOB_X + 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let look = nw_messages::LookDir {
+            yaw: LOOKS_WEST,
+            pitch: 0.0,
+        };
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(look);
+        let request = shot(2);
+        assert!(world.spreadshot(&connection(1), &request, NOW).is_empty());
+        assert_eq!(
+            world.spread_shot_fired(entity, NOW + 1).as_ref(),
+            Some(&request)
+        );
+        assert!(matches!(
+            world
+                .spreadshot(&connection(1), &request, NOW + 1)
+                .as_slice(),
+            [Ok(AttackOutcome::Hit { .. })]
+        ));
+        let mut world = shooter_at(MOB_X + 2.0);
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(look);
+        assert!(world.spreadshot(&connection(1), &request, NOW).is_empty());
+        assert!(
+            world
+                .spread_shot_fired(entity, NOW + SPREAD_WAIT_MS)
+                .is_none()
+        );
+    }
+
+    /// A shot takes one shell, by the script's step alone, and the last one still lands. Observed
+    /// (retail, [`shot_records`]): two shots, then a reload. The request took one more, so the
+    /// owner's gun was empty after each shot (client trace 2026-12-23, records 6859 and 6882).
+    #[test]
+    fn a_shot_request_takes_no_shell_of_its_own() {
+        const ONE_SHELL: Option<u32> = Some(1);
+        let mut world = shooter_at(NEAR_MOB_X);
+        let entity = world.by_connection[&connection(1)];
+        for (left, frame) in (0..BLUNDERBUSS_SHOTS)
+            .rev()
+            .zip((FIRST_SHOT_FRAME..).step_by(usize::from(SHOT_RECORDS)))
+        {
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                gear.take_loaded(ONE_SHELL, NOW);
+            }
+            let results = fire_spread(&mut world, &shot_at_frame(ONE_HIT_PELLETS, frame), NOW);
+            assert!(
+                matches!(results.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
+                "{results:?}"
+            );
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.gear.as_ref().and_then(Gear::held_loaded), Some(left));
+        }
+    }
+
     /// The hand follows the client's own weapon keys only: a shot request while the blade is in
     /// the hand is refused and takes nothing in hand.
     #[test]
@@ -4783,7 +4879,7 @@ mod tests {
         }
         world.tick_hands(NOW + LONG_AFTER_MS, SERVER_TIME);
         assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2), "the blade");
-        let results = world.spreadshot(&connection(1), &shot(2), NOW + LONG_AFTER_MS);
+        let results = fire_spread(&mut world, &shot(2), NOW + LONG_AFTER_MS);
         assert!(
             matches!(results.as_slice(), [Err(AttackRefusal::NotWeaponAttack)]),
             "{results:?}"
@@ -4846,15 +4942,15 @@ mod tests {
         records: u16,
         between: impl FnOnce(&mut SimWorld),
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let first = world.spreadshot(
-            &connection(1),
+        let first = fire_spread(
+            &mut world,
             &shot_at_frame(ONE_HIT_PELLETS, FIRST_SHOT_FRAME),
             NOW,
         );
         assert!(first.iter().all(Result::is_ok), "{first:?}");
         between(&mut world);
-        world.spreadshot(
-            &connection(1),
+        fire_spread(
+            &mut world,
             &shot_at_frame(ONE_HIT_PELLETS, FIRST_SHOT_FRAME + records),
             NOW,
         )
@@ -4902,25 +4998,24 @@ mod tests {
     #[test]
     fn the_shot_gap_counts_the_client_records_not_the_arrival() {
         let mut world = shooter_at(MOB_X + 2.0);
-        let first = world.spreadshot(&connection(1), &shot_at_frame(2, 100), NOW);
+        let first = fire_spread(&mut world, &shot_at_frame(2, 100), NOW);
         assert!(first.iter().all(Result::is_ok), "{first:?}");
         // Both arrive in one tick: the network held the first back.
-        let second = world.spreadshot(&connection(1), &shot_at_frame(2, 100 + SHOT_RECORDS), NOW);
+        let second = fire_spread(&mut world, &shot_at_frame(2, 100 + SHOT_RECORDS), NOW);
         assert!(
             matches!(second.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
             "{second:?}"
         );
         // The counter wraps.
         let mut world = shooter_at(MOB_X + 2.0);
-        world.spreadshot(&connection(1), &shot_at_frame(2, u16::MAX), NOW);
+        fire_spread(&mut world, &shot_at_frame(2, u16::MAX), NOW);
         assert_eq!(
-            world
-                .spreadshot(
-                    &connection(1),
-                    &shot_at_frame(2, SHOT_RECORDS - 2),
-                    NOW + SHOT_GAP_MS
-                )
-                .as_slice(),
+            fire_spread(
+                &mut world,
+                &shot_at_frame(2, SHOT_RECORDS - 2),
+                NOW + SHOT_GAP_MS
+            )
+            .as_slice(),
             [Err(AttackRefusal::TooFast)]
         );
     }
@@ -4931,7 +5026,7 @@ mod tests {
         const EIGHT: usize = 8;
         let mut world = shooter_at(MOB_X + 2.0);
         let request = shot(SIX);
-        let results = world.spreadshot(&connection(1), &request, NOW);
+        let results = fire_spread(&mut world, &request, NOW);
         assert_eq!(results.len(), SIX - 1, "the missed pellet does nothing");
         assert!(results.iter().all(|result| matches!(
             result,
@@ -4959,17 +5054,16 @@ mod tests {
             vec![ServerMessage::DamageDealt(pellet); SIX - 1]
         );
         assert_eq!(
-            world
-                .spreadshot(
-                    &connection(1),
-                    &shot_at_frame(EIGHT, SHOT_RECORDS - 1),
-                    NOW + SHOT_GAP_MS
-                )
-                .as_slice(),
+            fire_spread(
+                &mut world,
+                &shot_at_frame(EIGHT, SHOT_RECORDS - 1),
+                NOW + SHOT_GAP_MS
+            )
+            .as_slice(),
             [Err(AttackRefusal::TooFast)]
         );
-        world.spreadshot(
-            &connection(1),
+        fire_spread(
+            &mut world,
             &shot_at_frame(EIGHT, SHOT_RECORDS),
             NOW + SHOT_GAP_MS,
         );
@@ -5100,7 +5194,7 @@ mod tests {
             *range_m = TABLE_RANGE_M;
         });
         world.take_messages();
-        let pellets = world.spreadshot(&connection(1), &shot(ONE_HIT_PELLETS), NOW);
+        let pellets = fire_spread(&mut world, &shot(ONE_HIT_PELLETS), NOW);
         assert!(
             matches!(pellets.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
             "{pellets:?}"
@@ -5167,7 +5261,7 @@ mod tests {
     fn a_shot_without_a_spread_shot_weapon_is_refused() {
         let mut world = fight();
         assert_eq!(
-            world.spreadshot(&connection(1), &shot(1), NOW).as_slice(),
+            fire_spread(&mut world, &shot(1), NOW).as_slice(),
             [Err(AttackRefusal::NotWeaponAttack)]
         );
         assert!(messages_to(&world.take_messages(), 1).is_empty());
@@ -5179,12 +5273,12 @@ mod tests {
         const SPREAD_RANGE_M: f32 = 14.0;
         let mut world = shooter_at(MOB_X + SPREAD_RANGE_M - 1.0);
         assert!(matches!(
-            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            fire_spread(&mut world, &shot(2), NOW).as_slice(),
             [Ok(AttackOutcome::Hit { .. })]
         ));
         let mut world = shooter_at(MOB_X + SPREAD_RANGE_M + 1.0);
         assert_eq!(
-            world.spreadshot(&connection(1), &shot(2), NOW).as_slice(),
+            fire_spread(&mut world, &shot(2), NOW).as_slice(),
             [Err(AttackRefusal::OutOfReach)]
         );
     }
@@ -5275,7 +5369,10 @@ mod tests {
     }
 
     /// The passive `rows` held by every player of `world` (an ability at 0 attribute points).
-    fn holding(world: &mut SimWorld, rows: &[nw_content::generated::AbilityData]) {
+    pub(in crate::world) fn holding(
+        world: &mut SimWorld,
+        rows: &[nw_content::generated::AbilityData],
+    ) {
         use nw_content::attribute_bonuses::AttributeBonuses;
         use nw_content::passive_abilities::PassiveAbilities;
         let mut content = (*world.content).clone();
@@ -5319,6 +5416,7 @@ mod tests {
                 slice_lasting_ms: None,
                 attach_to_owner: true,
                 blasts: Vec::new(),
+                ahead_box: None,
             },
             flies: false,
             table: None,
@@ -5921,7 +6019,7 @@ mod tests {
             join(&mut world, PLAYER_2, MOB_X + 3.0);
             holding(&mut world, &[stamina_passive("on_healed")]);
             stamina_back(&mut world, |world| {
-                world.healed_passives((1, target), HEALED, NOW);
+                world.healed_passives((1, target), (HEALED, None), NOW);
             })
         };
         #[allow(clippy::cast_precision_loss, reason = "ten points")]
@@ -6891,6 +6989,8 @@ mod tests {
                 coefficient,
                 can_crit: false,
                 threat: 0,
+                threat_multiplier: 1.0,
+                taunt: None,
                 damage_type: Some(SLASH),
                 table: BOSS_TABLE.to_owned(),
                 block_stamina_mod: 0.2,
@@ -7552,8 +7652,8 @@ mod tests {
                 .world
                 .get_mut::<Player>(target)
                 .expect("player")
-                .facing
-                .yaw = Some(yaw);
+                .tracked
+                .face(yaw);
             match world.hit_paced(
                 &connection(1),
                 PLAYER_2,

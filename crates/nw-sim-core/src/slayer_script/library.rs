@@ -88,6 +88,12 @@ const ACQUIRE_LOCK: &str = "KERNEL32.dll!AcquireSRWLockExclusive";
 const RELEASE_LOCK: &str = "KERNEL32.dll!ReleaseSRWLockExclusive";
 const WAKE_ALL: &str = "KERNEL32.dll!WakeAllConditionVariable";
 const ALIGNED_ALLOCATE: &str = "api-ms-win-crt-heap-l1-1-0.dll!_aligned_malloc";
+const FREE: &str = "api-ms-win-crt-heap-l1-1-0.dll!free";
+const ALIGNED_FREE: &str = "api-ms-win-crt-heap-l1-1-0.dll!_aligned_free";
+/// `std::type_info::compare`: a `std::function` asks it for the type of what it holds.
+const COMPARE_TYPES: &str = "VCRUNTIME140.dll!__std_type_info_compare";
+/// The decorated name in a type's data.
+const TYPE_NAME: i64 = 0x8;
 const COMPARE_CASELESS: &str = "api-ms-win-crt-string-l1-1-0.dll!_stricmp";
 const TO_UPPER: &str = "api-ms-win-crt-string-l1-1-0.dll!toupper";
 const TO_LOWER: &str = "api-ms-win-crt-string-l1-1-0.dll!tolower";
@@ -186,6 +192,11 @@ pub enum Library {
     WakeAll,
     /// [`ALIGNED_ALLOCATE`]: (size, alignment).
     AlignedAllocate,
+    /// [`FREE`] and [`ALIGNED_FREE`]: (address, or 0 for none).
+    RuntimeFree,
+    /// [`COMPARE_TYPES`]: (first, second); the difference of the first bytes of their names that
+    /// differ, as an int.
+    CompareTypes,
     /// [`COMPARE_CASELESS`]: (first, second); the difference of the first bytes that differ
     /// with `A` to `Z` made lowercase, as an int.
     CompareCaseless,
@@ -311,6 +322,7 @@ impl Library {
             | Self::SpinLock
             | Self::ReleaseVariable
             | Self::OperatorNew
+            | Self::RuntimeFree
             | Self::InitializeLock
             | Self::AcquireLock
             | Self::ReleaseLock
@@ -321,7 +333,7 @@ impl Library {
             | Self::NetworkToHostShort
             | Self::NetworkToHostLong
             | Self::HashNumber => 1,
-            Self::AlignedAllocate | Self::CompareCaseless => 2,
+            Self::AlignedAllocate | Self::CompareCaseless | Self::CompareTypes => 2,
             Self::FindVariable | Self::SystemResize | Self::MemorySet | Self::MemoryCopy => 3,
             Self::AddVariable
             | Self::SystemAllocate
@@ -368,6 +380,8 @@ impl Library {
             RELEASE_LOCK => Self::ReleaseLock,
             WAKE_ALL => Self::WakeAll,
             ALIGNED_ALLOCATE => Self::AlignedAllocate,
+            FREE | ALIGNED_FREE => Self::RuntimeFree,
+            COMPARE_TYPES => Self::CompareTypes,
             COMPARE_CASELESS => Self::CompareCaseless,
             TO_UPPER => Self::ToUpper,
             TO_LOWER => Self::ToLower,
@@ -487,6 +501,12 @@ impl Library {
                 machine.free(argument(1).memory()?)?;
                 Ok(done)
             }
+            Self::RuntimeFree => {
+                if argument(0) != Value::Bits(0) {
+                    machine.free(argument(0).memory()?)?;
+                }
+                Ok(done)
+            }
             Self::InitializeLock | Self::ReleaseLock => {
                 machine.write(argument(0).memory()?, QWORD, Value::Bits(LOCK_FREE))?;
                 Ok(done)
@@ -506,16 +526,12 @@ impl Library {
                 let second = machine
                     .c_string(argument(1).memory()?)?
                     .to_ascii_lowercase();
-                let difference = first
-                    .iter()
-                    .chain([&0])
-                    .zip(second.iter().chain([&0]))
-                    .map(|(first, second)| i32::from(*first) - i32::from(*second))
-                    .find(|difference| *difference != 0)
-                    .unwrap_or(0);
-                Ok(Returned::integer(Value::Bits(u128::from(
-                    difference as u32,
-                ))))
+                Ok(difference(&first, &second))
+            }
+            Self::CompareTypes => {
+                let first = machine.c_string(argument(0).memory()?.at(TYPE_NAME))?;
+                let second = machine.c_string(argument(1).memory()?.at(TYPE_NAME))?;
+                Ok(difference(&first, &second))
             }
             Self::ToUpper | Self::ToLower => {
                 // Past ASCII the case is the locale's, which the program may set (`setlocale`,
@@ -590,6 +606,18 @@ impl Library {
             }
         }
     }
+}
+
+/// The difference of the first bytes of two C strings that differ, as an int; 0 for the same.
+fn difference(first: &[u8], second: &[u8]) -> Returned {
+    let difference = first
+        .iter()
+        .chain([&0])
+        .zip(second.iter().chain([&0]))
+        .map(|(first, second)| i32::from(*first) - i32::from(*second))
+        .find(|difference| *difference != 0)
+        .unwrap_or(0);
+    Returned::integer(Value::Bits(u128::from(difference as u32)))
 }
 
 /// A byte count argument.
@@ -696,6 +724,7 @@ mod tests {
     const HOLDER_ALIGNMENT: u128 = 8;
 
     /// A host with no objects and no calls.
+    #[derive(Clone)]
     struct NoHost;
 
     impl Host for NoHost {
@@ -737,6 +766,7 @@ mod tests {
             paperdoll_slots: Vec::new(),
             animations: Vec::new(),
             step_classes: Vec::new(),
+            host_calls: Vec::new(),
         }
     }
 
@@ -780,6 +810,32 @@ mod tests {
             Library::ToUpper.run(&mut machine, &past_ascii),
             Err(MachineError::LocaleCharacter(0xe9))
         );
+    }
+
+    /// The names of two types of the client, as their data holds them.
+    #[test]
+    fn types_compare_by_their_names() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let mut of = |name: &[u8]| {
+            let data = machine.allocate();
+            for (at, byte) in (TYPE_NAME..).zip(name.iter().chain([&0])) {
+                machine
+                    .write(data.at(at), 1, Value::Bits(u128::from(*byte)))
+                    .unwrap();
+            }
+            Value::Address(data)
+        };
+        let context = of(b".?AVClientContext@MB@@");
+        let same = of(b".?AVClientContext@MB@@");
+        let screens = of(b".?AVUiDataManager@Javelin@@");
+        let mut compare = |types: [Value; 2]| {
+            let compared = call(&mut machine, Library::CompareTypes, &types, Vec::new());
+            compared.bits().unwrap() as u32 as i32
+        };
+        assert_eq!(compare([context, same]), 0);
+        assert!(compare([context, screens]) < 0);
+        assert!(compare([screens, context]) > 0);
     }
 
     #[test]

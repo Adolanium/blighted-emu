@@ -100,6 +100,8 @@ use nw_world::records::PatrolPath;
 use nw_world::slice_data::GUID_LEN;
 use uuid::Uuid;
 
+mod key_arena;
+
 use super::encounter_roots::EncounterObjects;
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
@@ -245,6 +247,9 @@ pub(super) trait ScriptHost {
     fn defended_place(&self, _entity: u64) -> Option<Position> {
         None
     }
+    /// The living players of `fighters` go to `at` and face `yaw_deg` at `now_ms` (a key arena's
+    /// fight). A host without players does nothing.
+    fn teleport(&mut self, _fighters: &[u64], _at: [f32; 3], _yaw_deg: f32, _now_ms: u64) {}
     /// Mob `mob` takes the nearest of `objectives` (defended objects and their places) as its
     /// attack objective, or none when `objectives` is empty. A host without mob minds does
     /// nothing.
@@ -261,6 +266,8 @@ pub(super) struct ScriptView {
     pub(super) living: Vec<Position>,
     /// The places of every player, living or dead.
     pub(super) everyone: Vec<Position>,
+    /// Each living player's entity number and place.
+    pub(super) numbered: Vec<(u64, Position)>,
     /// Some player is in the instance (living or dead).
     pub(super) present: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
@@ -577,6 +584,12 @@ struct EncounterRun {
     /// Its mobs took its defended objects as their attack objectives in its last tick
     /// ([`aim_at_defended`]).
     aimed: bool,
+    /// The players of its key arena's fight ([`key_arena`]).
+    fighters: std::collections::BTreeSet<u64>,
+    /// A living fighter is in the arena's bounds.
+    fighters_stand: bool,
+    /// Its arena's fight ended with a reset, and the sim has not sent the players out yet.
+    arena_ended: bool,
 }
 
 /// How the encounters of the open world start and end (see the module text).
@@ -1582,7 +1595,10 @@ fn position([x, y, z]: [f32; 3]) -> Position {
 /// `99a_msq_03_climbarcturus` fits both: the cylinder of `99A_Enc_MSQ_09_Torment` has its
 /// bottom at the floor, z 153.84, and started with the feet at 154.06, not at 152.48).
 fn detects(encounter: &Encounter, at: Position, radius_m: f32) -> bool {
-    match &encounter.detector {
+    // A key arena waits for its group in the volume the group starts it from: its interact stands
+    // outside its fight's bounds.
+    let arena = encounter.arena.as_ref().map(|arena| &arena.activation);
+    match arena.or(encounter.detector.as_ref()) {
         Some(detector) => {
             detector.contains([at.x, at.y, at.z])
                 || detector.contains([at.x, at.y, at.z + BODY_MIDDLE_M])
@@ -1838,6 +1854,11 @@ fn tick_encounter(
             .map(|cutscene| (*cutscene, now_ms)),
     );
     run.cutscenes_playing.clone_from(&view.cutscenes_playing);
+    run.fighters_stand = encounter.arena.as_ref().is_some_and(|arena| {
+        view.numbered.iter().any(|(number, at)| {
+            run.fighters.contains(number) && key_arena::holds(&arena.bounds, *at)
+        })
+    });
     bury(run, host, now_ms);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
@@ -2123,6 +2144,7 @@ fn reset(run: &mut EncounterRun, host: &mut impl ScriptHost) {
         stages: vec![StageRun::default(); stages],
         own_areas: run.own_areas,
         no_own_areas: run.no_own_areas,
+        arena_ended: run.arena_ended || !run.fighters.is_empty(),
         ..EncounterRun::default()
     };
 }
@@ -2362,8 +2384,14 @@ fn step_stage(
                 || (objective.failure && !holds_its_stage(def, objective))
                 || objective.kind == ObjectiveSpec::WaitForParent
         });
+    // Beside a failure condition (`01_TeamWipe` of a key arena) the wait for the parent holds the
+    // stage.
+    let waits = def
+        .objectives
+        .iter()
+        .any(|objective| objective.kind == ObjectiveSpec::WaitForParent);
     let ended = if own {
-        own_done && (children_ended || def.child_stages_optional)
+        own_done && !waits && (children_ended || def.child_stages_optional)
     } else {
         children_ended
     };
@@ -3486,6 +3514,7 @@ fn objective_met(
                     || (*on_deactivated && sent(EVENT_DEACTIVATE))
                     || (run.open_world
                         && run.engaged
+                        && encounter.arena.is_none()
                         && !changed_by_a_stage(encounter, *entity, *on_activated, *on_deactivated))
             } else {
                 // Inferred: the entity is a timeline that the encounter's trigger area starts
@@ -3507,6 +3536,7 @@ fn objective_met(
                 && !run.cutscenes_playing.contains(&id)
         }
         ObjectiveSpec::WaitForParent => false,
+        ObjectiveSpec::TeamWipe => !run.fighters.is_empty() && !run.fighters_stand,
         ObjectiveSpec::InvasionWave => {
             let spawned_all = run.stages[stage].due.is_empty()
                 && !run.refills.iter().any(|refill| refill.stage == stage)
@@ -3603,6 +3633,10 @@ fn run_actions(
                     }
                 }
             }
+            StageAction::Teleport { at, yaw_deg } => {
+                let fighters: Vec<u64> = run.fighters.iter().copied().collect();
+                host.teleport(&fighters, *at, *yaw_deg, now_ms);
+            }
         }
     }
 }
@@ -3663,6 +3697,10 @@ impl ScriptHost for SimHost<'_> {
             let now_ms = self.world.last_now_ms;
             self.world.mobs.provoke(mob, number, now_ms);
         }
+    }
+
+    fn teleport(&mut self, fighters: &[u64], at: [f32; 3], yaw_deg: f32, now_ms: u64) {
+        self.world.place_fighters(fighters, (at, yaw_deg), now_ms);
     }
 
     fn spawn_object(
@@ -4009,6 +4047,7 @@ impl SimWorld {
             view.everyone.push(at);
             if !vitals.health.is_dead() {
                 view.living.push(at);
+                view.numbered.push((player.number, at));
             }
         }
     }
@@ -4071,6 +4110,7 @@ impl SimWorld {
                     let event = event.to_owned();
                     self.reward_encounter(position(at), radius_m, &event, now_ms);
                 }
+                self.reward_fighters(&run, index, now_ms);
                 if let Some((at, radius_m, event)) = run.success_event_of(index) {
                     let event = event.to_owned();
                     let took_part = run.took_part(index);
@@ -4084,6 +4124,8 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
+        self.end_arena_fights(&mut run, now_ms);
+        self.show_key_arenas(&run, now_ms);
         self.world_events = Some(run);
     }
 

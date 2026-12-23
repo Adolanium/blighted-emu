@@ -44,7 +44,8 @@ use super::camp_raids::delayed_event;
 use super::camps::put_member;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::projectile::muzzle_of;
-use super::spell_areas::{SpawnedEntity, SpellArea};
+use super::spell_areas::{SpawnedEntity, SpellArea, born_vitals};
+use super::status_effects::SpellGiver;
 use super::{Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -295,19 +296,12 @@ fn vitals_member(state: VitalsState) -> BundleMember {
 
 /// The vitals of a new pylon of `kind` with `health` at `server_ms`.
 fn birth_vitals(kind: &PylonKind, health: f32, server_ms: u64) -> Option<VitalsState> {
-    let (member, _) = BundleMember::read_from(VITALS_STATE).ok()?;
+    let member = born_vitals(VITALS_STATE, Some(health), server_ms)?;
     let MemberState::Vitals(VitalsState { slot_0, slot_1 }) = member.state else {
         return None;
     };
-    // A share of a player's health, some thousands.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let most = health.round() as u16;
     Some(VitalsState {
         slot_0: Some(VitalsSlot0 {
-            health_amount: Some(health),
-            health_max: Some(health),
-            max_health: Some(most),
-            vitals_data: Some(VitalsData::alive_since(server_ms)),
             vitals_id: Some(kind.vitals_id),
             ..slot_0?
         }),
@@ -559,7 +553,7 @@ impl SimWorld {
         pylon.frosts = frosts;
         let effects = [FROST_EFFECT.to_owned()];
         if frosts {
-            let source = (pylon.owner_number, f64::default());
+            let source = SpellGiver::plain(pylon.owner_number, f64::default());
             self.spell_effects_on_player(pylon.owner, &effects, source, true);
         } else {
             self.clear_spell_effects_on_player(pylon.owner, &effects);
@@ -1044,6 +1038,16 @@ mod tests {
             messages(&mut world, owner),
             [lowercase_crc32(DEATH_MESSAGE)]
         );
+    }
+
+    /// the most health of a pylon goes out rounded up (retail: 2021.121 with 2022)
+    #[test]
+    fn a_pylon_s_most_health_rounds_up() {
+        const RETAIL: (f32, u16) = (2_021.121, 2_022);
+        let kind = PylonKind::of(REGEN).expect("kind");
+        let vitals = birth_vitals(kind, RETAIL.0, 0).expect("vitals");
+        let slot = vitals.slot_0.expect("slot");
+        assert_eq!(slot.max_health, Some(RETAIL.1));
     }
 
     /// The states of a new pylon are the bytes of the retail one (`b25b6250…` at 622.843 s).

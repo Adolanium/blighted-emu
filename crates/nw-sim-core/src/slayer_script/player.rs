@@ -22,9 +22,11 @@
 //!   paperdoll component ([`set_gear`]), filled with the server's slot maps and worn items.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::{ItemClass, PaperdollSlot};
+use nw_content::status_effects::JumpModifier;
 use nw_messages::SlotBits;
 use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
@@ -35,7 +37,7 @@ use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
-use super::value::{Address, BYTE, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
+use super::value::{Address, BYTE, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value, WORD};
 use crate::EquipLoad;
 use crate::character::{CapsuleShape, PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
@@ -116,7 +118,6 @@ const BODY_STATE_NUMBER: i64 = 0x8;
 ///   `timeOffsetRel`; the replica reader `FUN_142a2bc70` sets both from the state's children);
 const BODY_TIME_ANCHOR: i64 = 0x20;
 const BODY_TIME_OFFSET: i64 = 0x28;
-const WORD: u32 = 2;
 /// - the flag word (the entry `0xe0`, `FUN_142a28ae0`, tests its bit 4): `dataBits` in the low
 ///   byte, `moreDataBits` in the high byte (`FUN_142a2bc70`); the physics update
 ///   `FUN_142a256a0` sets bit 4 when the ground probe finds ground;
@@ -153,7 +154,7 @@ const BODY_VELOCITY: i64 = 0x500;
 /// Where the script instance holds its script data, the `PlayerState` (main table
 /// `0x148059ac0`, whose name getter gives that name): the instance's init `FUN_146089100` stores
 /// there what its owner's slot `0x38` makes (`param_1[0x38]`).
-const INSTANCE_PLAYER_STATE: i64 = 0x1c0;
+pub(super) const INSTANCE_PLAYER_STATE: i64 = 0x1c0;
 /// The `PlayerState`'s tags, a bit set (part table `0x148059b08`, 155 bits; research findings
 /// 2026-12-20, section 7).
 const PLAYER_STATE_TAGS: i64 = 0xa8;
@@ -237,14 +238,26 @@ const ALC_ENTITY_ID: u64 = 0x1_4483_c990;
 ///   (`+0x20`) the ctx looks the entity's bus handlers up by; the server gives the ALC's own
 ///   entity reference ([`FACETED_OWN_ENTITY`]), which holds the id at the same place;
 const ALC_ENTITY: u64 = 0x1_433b_6dd0;
+/// - `0xd0` (`0x1448348e0`): the byte at `+0x1d75` of the ALC's client facet (the facet maker
+///   `FUN_1448394e0` makes the `ActionListComponentClientFacet`, `FUN_14482c2b0`, whose
+///   constructor clears it). No client code writes it on its own (Observed: the only instruction
+///   with the displacement `0x1d75` is that read; the decompiled code has no other write of
+///   `+0x1d74` or `+0x1d75`), so it is clear for the server (Inferred). The client gives it no
+///   name;
+const ALC_FACET_FLAG: u64 = 0x1_4483_48e0;
 /// - `0x1c0` (`FUN_144841b90`): whether the ALC's entity is the local player (`FUN_14485c4d0`:
 ///   the player component of the entity is the local client's). The server runs each player's
 ///   script as that player's own client runs it, so it answers true.
 const ALC_LOCAL_PLAYER: u64 = 0x1_4484_1b90;
-const TRUE: u128 = 1;
 /// - `FUN_1416b0170`: (entity reference); the entity reference of the entity's
 ///   `GameTransformComponent`, which is the entity's own: the same one.
 const ENTITY_OF_TRANSFORM: u64 = 0x1_416b_0170;
+/// - `FUN_140865920`: (out, entity id, message); sends a message of the transform bus to an
+///   entity and gives its answer, four floats. The script sends one: the push of a hit toward a
+///   point (`FUN_14488ca30`) asks for the place of the ALC's entity with
+///   [`ENTITY_PLACE_MESSAGE`] and takes it from the point.
+const ENTITY_TRANSFORM: u64 = 0x1_4086_5920;
+const ENTITY_PLACE_MESSAGE: u64 = 0x1_4057_17fc;
 /// - the client facet's character resize (`FUN_144864ac0`, from the ALC's entry `0x5c0`,
 ///   `FUN_144848e20`): it asks the entity's character controller for the shape of the resize
 ///   type at its second argument (`CharacterControllerResizeTypes`), with the radius and half
@@ -253,11 +266,16 @@ const FACET_RESIZE: u64 = 0x1_4486_4ac0;
 /// - the ctx's entry `0xb58` (`FUN_14488bfe0`): puts on the player the status effect whose id
 ///   CRC is at the second argument's `+8`, while the ALC's entity is the local player and has a
 ///   body (the ALC's entries `0x1c0` and `0x50`): `FUN_14401d530` finds the effect in the
-///   status effect database of the entity's `StatusEffectsComponent` and stacks it. The
+///   status effect database of the entity's `StatusEffectsComponent` and stacks it when it is
+///   `IsClientPredicted`: the script's next question finds it, in the same record. The
 ///   server's status effects put it on: the host keeps the CRC for them
 ///   ([`PlayerHost::take_status_effects`]).
 const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
 const STATUS_EFFECT_ID: i64 = 0x8;
+/// The script instance's entry `0x4d0` (`FUN_146084910`): whether the condition of a name holds.
+/// It finds the condition by the CRC at the name's `+8` in the maps of its template and calls it
+/// (the columns `SlayerScriptCondition` and `PostHitSlayerScriptCondition` of `AbilityData`).
+const INSTANCE_CONDITION: i64 = 0x4d0;
 /// The argument that holds a status effect's name or a category's (its id CRC at
 /// [`STATUS_EFFECT_ID`]), and the one that asks for the entity's own effects.
 const STATUS_EFFECT_NAME: usize = 1;
@@ -293,9 +311,9 @@ const STATUS_EFFECT_CATEGORY_HELD: u64 = 0x1_4489_84a0;
 ///   second argument's `+8`, while the entity is the local player (a false third argument) and
 ///   the component's entity ref names an entity: one stack of it (a true fourth argument,
 ///   `FUN_14403d230`) or all of it (`FUN_14403d0a0`). The component ends it only when its data
-///   is `IsClientPredicted` and the entity holds it (the table's entry `0x10`). The host keeps
-///   the end for the server's status effects ([`PlayerHost::take_status_effect_ends`]), which
-///   apply that rule.
+///   is `IsClientPredicted` and the entity holds it (the table's entry `0x10`), at once. The
+///   host keeps the end for the server's status effects
+///   ([`PlayerHost::take_status_effect_ends`]), which apply that rule.
 const STATUS_EFFECT_END: u64 = 0x1_448a_2760;
 /// - the ctx's entry `0x788` (`FUN_14489a220`): whether an input is held, through an option
 ///   that turns a hold into a toggle (its sixth argument, the option's name: the script names
@@ -342,9 +360,13 @@ const WIDE_PREFIXED_MOST_BYTES: i64 = 9;
 /// Whether the input record (the first argument) holds an input (the second): its bit in the
 /// record's words (`FUN_142a23f30`). The host runs the client's code for it.
 const INPUT_HELD: u64 = 0x1_42a2_3f30;
+/// The ALC interface's entry `0x450` (`FUN_14483ed20`): (interface, vector out); the place of the
+/// player's transform. The host runs the client's code for it.
+const OWN_PLACE: u64 = 0x1_4483_ed20;
 /// The client functions the host runs on the machine: the table holds them.
-pub const HOST_RUNS: [u64; 5] = [
+pub const HOST_RUNS: [u64; 6] = [
     INPUT_HELD,
+    OWN_PLACE,
     RECORD_CONSTRUCTOR,
     RECORD_COPY,
     RECORD_READER,
@@ -352,7 +374,42 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 86] = [
+pub const HOST_FUNCTIONS: [u64; 123] = [
+    PLAYER_FLAG,
+    super::items::ALIAS_IS_WEAPON,
+    super::items::WEAPON_NEEDS_MET,
+    super::extras::ANALYTICS_JUMP.1,
+    super::extras::IN_GROUP,
+    super::extras::ATTRIBUTE,
+    super::extras::PERFORMANCE_GRADE_IS,
+    super::extras::INSTRUMENT,
+    super::extras::INSTRUMENT_IS,
+    super::extras::GAIN_CHARGE,
+    super::extras::CLIENT_PARTS[0],
+    super::extras::CLIENT_PARTS[1],
+    super::extras::CLIENT_PARTS[2],
+    super::extras::CLIENT_PARTS[3],
+    super::extras::CLIENT_PARTS[4],
+    super::extras::CLIENT_PARTS[5],
+    super::extras::CLIENT_PARTS[6],
+    super::extras::CLIENT_PARTS[7],
+    super::extras::KEEP_JUMP_MODIFIER,
+    super::items::CONSUMABLE_COOLDOWN,
+    super::extras::LOG_FORMAT,
+    super::extras::INTERACTION_AVAILABLE,
+    super::extras::LOG_CORE,
+    super::extras::LOG_CHANNEL,
+    super::extras::LOG_LINE,
+    super::extras::INTERACTION_TAG,
+    super::spells::LOCKED_IN_REACH,
+    ALC_FACET_FLAG,
+    LOG_TAKES,
+    super::settings::READ_SWITCH,
+    super::settings::READ_NUMBER,
+    super::extras::PAPERDOLL_TOOL_OUT,
+    super::extras::CAMP_PLACED,
+    super::extras::CAMP_TURNED,
+    super::extras::ALIGN_TO_INTERACTION,
     super::extras::LEAVE_INTERACTION,
     super::extras::PAY_MANA,
     super::extras::GATHERING_TOOL_AWAY,
@@ -371,6 +428,7 @@ pub const HOST_FUNCTIONS: [u64; 86] = [
     super::hands::CONSUME_SLOT_SET,
     super::hands::CONSUME_SLOT_CLEARED,
     ENTITY_OF_TRANSFORM,
+    ENTITY_TRANSFORM,
     super::extras::CLIENT_SCREEN[0],
     super::extras::CLIENT_SCREEN[1],
     super::extras::CLIENT_SCREEN[2],
@@ -382,6 +440,7 @@ pub const HOST_FUNCTIONS: [u64; 86] = [
     super::extras::NEW_ENTITY_ID,
     super::extras::TAKE_ITEM,
     super::extras::LOAD_AMMO,
+    super::extras::LOAD_SLOT_AMMO,
     super::extras::MANA_STOPS,
     super::extras::HITS_FORGOTTEN,
     super::spells::AIM,
@@ -418,7 +477,6 @@ pub const HOST_FUNCTIONS: [u64; 86] = [
     super::extras::ITEM_ANIMATION_PLAYS,
     super::extras::ITEM_ANIMATION_STARTS,
     super::extras::ITEM_ANIMATION_STOPS,
-    super::extras::RUMBLE,
     super::extras::SET_STEALTH,
     super::extras::STAMINA_STOPS,
     super::extras::STAMINA_DELAY,
@@ -438,9 +496,25 @@ pub const HOST_FUNCTIONS: [u64; 86] = [
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
     super::components::STAT_MULTIPLIER,
+    super::components::SPEED_MULTIPLIER,
     super::components::ALC_SERVER_STATE,
 ];
 
+/// `FUN_146167130`: (module, level); whether the client's log takes lines of the level. The
+/// server keeps no log of the client's code.
+const LOG_TAKES: u64 = 0x1_4616_7130;
+/// The ctx's entry `0x14c8` (`0x1448981e0`): the `PlayerComponent`'s byte `+0x288`. The
+/// constructor clears it and nothing sets it.
+const PLAYER_FLAG: u64 = 0x1_4489_81e0;
+/// The client functions with the same answer every time.
+const CONSTANT_ANSWERS: [(u64, bool); 6] = [
+    (PLAYER_FLAG, false),
+    (ALC_LOCAL_PLAYER, true),
+    (ALC_FACET_FLAG, false),
+    (LOG_TAKES, false),
+    (super::extras::RUNS_AGAIN, false),
+    (super::buses::ABILITY_DISABLED, false),
+];
 /// The ctx's entry `0x8f0` (`FUN_1448a4810`): (ctx, event, number, parameter); sends the event
 /// (`CAGE.OutOfStamina`) to the client's own screens. The server has none, so it does nothing.
 const GAME_EVENT: u64 = 0x1_448a_4810;
@@ -466,21 +540,14 @@ const ENCUMBERED_MOST_ARGUMENT: u8 = 4;
 const CTX_PLAYER_COMPONENT: i64 = 0x68;
 const PLAYER_COMPONENT_INTERFACE: i64 = 0x98;
 const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
-/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the terrain height at the
-/// body, at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the
-/// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
-const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
+/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the water's surface at the body,
+/// at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the least
+/// positive float, and nothing else writes it. The surface is the first of the three fields of a
+/// `region.waterqt` cell (`FUN_146a0f1d0`; the floor is `FUN_146a0f1b0`, the flags
+/// `FUN_146a0f180`). The ctx's entry `0x1020` asks it: the swim test `FUN_1421ad840` wants the
+/// feet 1.4 m under it.
+const WATER_HEIGHT: u64 = 0x1_4483_fc30;
 
-/// A flag of the ALC's client facet (the facet maker `FUN_1448394e0` makes the
-/// `ActionListComponentClientFacet`, `FUN_14482c2b0`, and stores it at [`FACETED_FACET`]; the
-/// ALC's entry `0x5c0` asks it for the character resize, [`FACET_RESIZE`]). It is the one field
-/// of the facet the script reads: the ALC's interface entry `0xd0` (`0x1448348e0`:
-/// the byte at `+0x1d75` of the facet the interface's `-0x18` holds) reads. The facet's
-/// constructor `FUN_14482c2b0` clears it (the word at `+0x1d74`), and no client code writes it
-/// on its own (Observed: the only instruction with the displacement `0x1d75` in the Ghidra
-/// project is that read; the decompiled code has no other write of `+0x1d74` or `+0x1d75`).
-/// So it is clear for the server (Inferred). The client gives it no name.
-const FACET_FLAG_1D75: i64 = 0x1d75;
 /// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
 /// interface `+0xe68`) gives it. The ALC's activate (`FUN_144843310`, through `FUN_145bde1d0`)
 /// fills each of its fields with the component of the entity of one type id (research
@@ -622,6 +689,11 @@ const PAPERDOLL_MOVE_SCALE: i64 = 0x268c;
 const PAPERDOLL_LOAD_MOVE_SCALES: i64 = 0x26c8;
 const PAPERDOLL_LIMITS_FOUND: i64 = 0x2820;
 const NO_MOVE_SCALE: f32 = 1.0;
+/// Whether the player may not swap loadouts, a byte. Its setter is the table's entry `0x1e0`
+/// (`0x146927eb0`), which the action lists' `DisableLoadoutSwapping` (`FUN_142aee360`) calls
+/// too, and the swap's test `FUN_14679e160` refuses while it is set. The script sets it in a
+/// fight with the loadout screen closed (`FUN_14248a190`, through the ctx's entry `0xf78`).
+pub(super) const PAPERDOLL_SWAPS_BARRED: i64 = 0x2afa;
 /// The paperdoll's weapon states, one for each of [`AMMO_SLOTS`] (`0x1485175a8`): the loaded
 /// ammo is the byte at a state's `+0x10` (the interface's entry `0x338`, `0x146801950`, gives
 /// it for the slot, which the ctx's entry `0x10a8` asks; `FUN_1467ad0e0` takes the ammo of a
@@ -827,8 +899,11 @@ pub struct PlayerHost {
     stack_config: KeyStack,
     /// The component interfaces the server answers ([`super::components`]).
     pub(super) components: super::components::Components,
-    /// The terrain's height at the body, none where the server has no terrain.
-    terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    water_height_m: Option<f32>,
+    /// The round trip of the player's network, as its last input says it
+    /// ([`nw_messages::InputHead::round_trip`]).
+    pub(super) round_trip: Duration,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
     /// The ctx's interactor handler, once the ctx is made.
@@ -837,7 +912,7 @@ pub struct PlayerHost {
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
 /// lower-case CRC of its id and of each of its categories (`EffectCategories`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeldStatusEffect {
     /// The id's CRC.
     pub id: u32,
@@ -845,6 +920,8 @@ pub struct HeldStatusEffect {
     pub categories: Vec<u32>,
     /// How many times it is stacked.
     pub stacks: u8,
+    /// What it does to a jump (`JumpModType`, `JumpModScalar`).
+    pub jump: Option<JumpModifier>,
 }
 
 /// An end of a status effect the script asks for ([`STATUS_EFFECT_END`]): the server ends it
@@ -892,7 +969,8 @@ impl PlayerHost {
             components: super::components::Components::default(),
             item_facts: BTreeMap::new(),
             tag_lists: BTreeMap::new(),
-            terrain_height_m: None,
+            water_height_m: None,
+            round_trip: Duration::ZERO,
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }
@@ -924,6 +1002,17 @@ impl PlayerHost {
             .ok_or_else(|| MachineError::StackVariableNotFlag(name.to_owned()))
     }
 
+    /// The client's number `name` ([`super::settings`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::StackVariableNotNumber`] when a layer's value is not a number.
+    pub(super) fn number_setting(&self, name: &str) -> Result<f32, MachineError> {
+        self.stack_config
+            .client_number(name)
+            .ok_or_else(|| MachineError::StackVariableNotNumber(name.to_owned()))
+    }
+
     /// Takes the id CRCs of the status effects the script put on since the last take, in order,
     /// for the server's status effects to put on.
     pub fn take_status_effects(&mut self) -> Vec<u32> {
@@ -933,6 +1022,45 @@ impl PlayerHost {
     /// Sets the status effects the player holds, which the script asks about.
     pub fn set_status_effects(&mut self, held: Vec<HeldStatusEffect>) {
         self.held_status_effects = held;
+    }
+
+    /// Puts one stack of the status effect `id` on the player, for the script's next questions,
+    /// when it is one the client puts on itself.
+    fn hold_predicted(&mut self, id: u32) {
+        let Some(effect) = self.components.tables.predicted_effects.get(&id) else {
+            return;
+        };
+        let held = &mut self.held_status_effects;
+        if let Some(held) = held.iter_mut().find(|held| held.id == id) {
+            held.stacks = held.stacks.saturating_add(1).min(effect.most_stacks);
+        } else {
+            held.push(HeldStatusEffect {
+                id,
+                categories: effect.categories.clone(),
+                stacks: 1,
+                jump: effect.jump,
+            });
+        }
+    }
+
+    /// Ends a status effect as `end` says, for the script's next questions, when it is one the
+    /// client ends itself.
+    fn end_predicted(&mut self, end: StatusEffectEnd) {
+        if !self
+            .components
+            .tables
+            .predicted_effects
+            .contains_key(&end.id)
+        {
+            return;
+        }
+        self.held_status_effects.retain_mut(|held| {
+            if held.id != end.id {
+                return true;
+            }
+            held.stacks = held.stacks.saturating_sub(1);
+            end.one_stack && held.stacks > 0
+        });
     }
 
     /// Whether the player holds a status effect of the category with the CRC `category`.
@@ -1042,6 +1170,32 @@ impl PlayerHost {
     }
 }
 
+/// [`ENTITY_TRANSFORM`]: the place of the body of the ALC whose own entity's id is asked.
+fn entity_place(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [out, id, message, ..] = arguments.integers;
+    if machine.code_at(message.memory()?)? != Code::Function(ENTITY_PLACE_MESSAGE) {
+        return Err(MachineError::NoCall(Target::Code(Code::Function(
+            ENTITY_TRANSFORM,
+        ))));
+    }
+    let alc = id.memory()?.at(-ENTITY_REF_ID - FACETED_OWN_ENTITY);
+    let body = machine.read(alc.at(ALC_BODY_STATE), QWORD)?.memory()?;
+    let place = machine.read(body.at(BODY_PLACE), VECTOR)?;
+    machine.write(out.memory()?, VECTOR, place)?;
+    Ok(super::components::flag(false))
+}
+
+/// The answer to `function`, when it is one of the [`CONSTANT_ANSWERS`].
+fn constant_answer(function: u64) -> Option<bool> {
+    let mut answers = CONSTANT_ANSWERS.iter();
+    answers
+        .find(|(asked, _)| *asked == function)
+        .map(|(_, answer)| *answer)
+}
+
 impl Host for PlayerHost {
     fn read(
         machine: &mut Machine<'_, Self>,
@@ -1078,6 +1232,11 @@ impl Host for PlayerHost {
         target: Target,
         arguments: &Arguments,
     ) -> Result<Returned, MachineError> {
+        if let Target::Code(Code::Function(function)) = target
+            && let Some(answer) = constant_answer(function)
+        {
+            return Ok(super::components::flag(answer));
+        }
         if let Some(answered) = super::components::answer(machine, target, arguments)
             .or_else(|| super::buses::answer(machine, target, arguments))
             .or_else(|| super::extras::answer(machine, target, arguments))
@@ -1085,6 +1244,7 @@ impl Host for PlayerHost {
             .or_else(|| super::hands::answer(machine, target, arguments))
             .or_else(|| super::animations::answer(machine, target, arguments))
             .or_else(|| super::step_classes::answer(machine, target, arguments))
+            .or_else(|| super::settings::answer(machine, target, arguments))
         {
             return answered;
         }
@@ -1104,9 +1264,7 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(ENTITY_OF_TRANSFORM)) => {
                 Ok(Returned::integer(arguments.integers[0]))
             }
-            Target::Code(Code::Function(ALC_LOCAL_PLAYER)) => {
-                Ok(Returned::integer(Value::Bits(TRUE)))
-            }
+            Target::Code(Code::Function(ENTITY_TRANSFORM)) => entity_place(machine, arguments),
             Target::Code(Code::Function(INPUT_MAP_NUMBER)) => {
                 let crc = (arguments.integers[1].bits()? & u128::from(u32::MAX)) as u32;
                 let number = machine.host.input_number(crc).map_or(NO_INPUT, u128::from);
@@ -1115,6 +1273,7 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STATUS_EFFECT_PUT_ON)) => {
                 let id = status_effect_crc(machine, arguments)?;
                 machine.host.status_effects.push(id);
+                machine.host.hold_predicted(id);
                 Ok(Returned::integer(Value::Bits(0)))
             }
             Target::Code(Code::Function(STATUS_EFFECT_HELD)) => {
@@ -1136,10 +1295,9 @@ impl Host for PlayerHost {
             Target::Code(Code::Function(STATUS_EFFECT_END)) => {
                 let id = status_effect_crc(machine, arguments)?;
                 let one_stack = flag(arguments.integers[STATUS_EFFECT_ONE_STACK])?;
-                machine
-                    .host
-                    .status_effect_ends
-                    .push(StatusEffectEnd { id, one_stack });
+                let end = StatusEffectEnd { id, one_stack };
+                machine.host.status_effect_ends.push(end);
+                machine.host.end_predicted(end);
                 Ok(Returned::integer(Value::Bits(0)))
             }
             Target::Code(Code::Function(STACK_CONFIG_FLAG)) => {
@@ -1191,9 +1349,7 @@ impl Host for PlayerHost {
                 Ok(Returned::integer(status))
             }
             Target::Code(Code::Function(INPUT_HELD_THROUGH_OPTION)) => {
-                let ctx = arguments.integers[0].address()?;
-                let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
-                let record = machine.read(alc.at(ALC_INPUT_RECORD), QWORD)?;
+                let record = input_record(machine, arguments)?;
                 let fifth = arguments
                     .stack
                     .get(OPTION_FIFTH_FLAG_ON_STACK)
@@ -1206,14 +1362,12 @@ impl Host for PlayerHost {
                 };
                 machine.call(
                     Target::Code(Code::Function(INPUT_HELD)),
-                    &Arguments::integers(&[record, input, Value::Bits(0)]),
+                    &Arguments::integers(&[Value::Address(record), input, Value::Bits(0)]),
                 )
             }
             Target::Code(Code::Function(GAME_EVENT)) => Ok(Returned::integer(Value::Bits(0))),
             Target::Code(Code::Function(FISHING_STATE_IS)) => {
-                let ctx = arguments.integers[0].address()?;
-                let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
-                let record = machine.read(alc.at(ALC_INPUT_RECORD), QWORD)?.address()?;
+                let record = input_record(machine, arguments)?;
                 let state = machine.read(record.at(RECORD_FISHING), BYTE)?.bits()?;
                 let asked = arguments.integers[1].bits()? & u128::from(u8::MAX);
                 Ok(Returned::integer(Value::Bits(u128::from(state == asked))))
@@ -1244,11 +1398,11 @@ impl Host for PlayerHost {
                     &asked,
                 )
             }
-            Target::Code(Code::Function(GROUND_HEIGHT)) => {
-                let terrain = machine.host.terrain_height_m.unwrap_or(f32::MIN_POSITIVE);
+            Target::Code(Code::Function(WATER_HEIGHT)) => {
+                let water = machine.host.water_height_m.unwrap_or(f32::MIN_POSITIVE);
                 Ok(Returned {
                     integer: Value::Bits(0),
-                    float: float(terrain.max(f32::MIN_POSITIVE)),
+                    float: float(water.max(f32::MIN_POSITIVE)),
                 })
             }
             Target::Code(Code::Function(FACET_RESIZE)) => {
@@ -1299,6 +1453,10 @@ impl Host for PlayerHost {
             target => Err(MachineError::NoCall(target)),
         }
     }
+
+    fn is_constant(function: u64) -> bool {
+        constant_answer(function).is_some()
+    }
 }
 
 /// The server's state of a player's body that the script reads: the values the server's own
@@ -1336,8 +1494,8 @@ pub struct PlayerBody {
     pub output_velocity: [f32; 3],
     /// How far the body went in the last step, over its time, m/s.
     pub moved_velocity: [f32; 3],
-    /// The terrain's height at the body, none where there is no terrain.
-    pub terrain_height_m: Option<f32>,
+    /// The water's surface at the body, none where there is no water.
+    pub water_height_m: Option<f32>,
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
@@ -1427,8 +1585,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_INPUT_RECORD), QWORD, Value::Address(record))?;
     host.fill(body_state, QWORD, program(BODY_TABLE))?;
     host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
-    let facet = make_faceted(host, alc, host.entity, MAIN_ENTITY_NAME)?;
-    host.fill(facet.at(FACET_FLAG_1D75), BYTE, Value::Bits(0))?;
+    make_faceted(host, alc, host.entity, MAIN_ENTITY_NAME)?;
     let components = make_components(host, alc)?;
     let component_objects = super::components::make(host, &components)?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
@@ -1516,6 +1673,7 @@ pub fn make_player(
         floats([NO_MOVE_SCALE; 4]),
     )?;
     host.fill(paperdoll.at(PAPERDOLL_LIMITS_FOUND), BYTE, Value::Bits(1))?;
+    host.fill(paperdoll.at(PAPERDOLL_SWAPS_BARRED), BYTE, Value::Bits(0))?;
     host.fill(
         paperdoll.at(super::hands::CONSUME_SLOT),
         DWORD,
@@ -1656,6 +1814,39 @@ pub fn marker(
     test_bit(machine, objects, PLAYER_STATE_MARKERS, bit)
 }
 
+/// Whether the script condition whose lowercase name has the CRC-32 `name` holds: the script
+/// instance's own test ([`INSTANCE_CONDITION`]), with the name object `name_object`.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code fails.
+pub fn condition(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    (name_object, name): (Address, u32),
+) -> Result<bool, MachineError> {
+    machine.host.fill(
+        name_object.at(STATUS_EFFECT_ID),
+        DWORD,
+        Value::Bits(u128::from(name)),
+    )?;
+    let table = machine.read(objects.instance, QWORD)?.address()?;
+    let holds = machine
+        .call(
+            Target::Slot {
+                table,
+                slot: INSTANCE_CONDITION,
+            },
+            &Arguments::integers(&[
+                Value::Address(objects.instance),
+                Value::Address(name_object),
+            ]),
+        )?
+        .integer
+        .bits()?;
+    Ok(holds & FLAG_BYTE != 0)
+}
+
 /// Runs the [`BIT_SET_TEST`] of the `PlayerState`'s bit set at `part` on `bit`.
 fn test_bit(
     machine: &mut Machine<'_, PlayerHost>,
@@ -1769,7 +1960,7 @@ pub fn set_body(
     ] {
         host.fill(at.at(field), VECTOR, floats([x, y, z, 0.0]))?;
     }
-    host.terrain_height_m = body.terrain_height_m;
+    host.water_height_m = body.water_height_m;
     let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
     let rows = [
         [right_x, forward_x, 0.0, x],
@@ -2297,6 +2488,48 @@ fn set_control(
     )
 }
 
+/// The ALC of the ctx a call has as its first argument.
+fn alc_of(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Address, MachineError> {
+    let ctx = arguments.integers[0].memory()?;
+    machine.read(ctx.at(CTX_ALC), QWORD)?.address()
+}
+
+/// The current input record of the ctx a call has as its first argument.
+pub(super) fn input_record(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Address, MachineError> {
+    let alc = alc_of(machine, arguments)?;
+    machine.read(alc.at(ALC_INPUT_RECORD), QWORD)?.address()
+}
+
+/// The place of the player of the ctx a call has as its first argument.
+pub(super) fn own_place(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<[f32; 3], MachineError> {
+    let interface = alc_of(machine, arguments)?.at(ALC_INTERFACE);
+    let out = machine.host.object();
+    let arguments = Arguments::integers(&[Value::Address(interface), Value::Address(out)]);
+    machine.call(Target::Code(Code::Function(OWN_PLACE)), &arguments)?;
+    vector(machine, out)
+}
+
+/// The three floats at `at`.
+pub(super) fn vector(
+    machine: &mut Machine<'_, PlayerHost>,
+    at: Address,
+) -> Result<[f32; 3], MachineError> {
+    let mut axes = [0.0; 3];
+    for (axis, offset) in axes.iter_mut().zip((0..).step_by(DWORD as usize)) {
+        *axis = machine.read(at.at(offset), DWORD)?.float()?;
+    }
+    Ok(axes)
+}
+
 /// A new input record on the heap ([`construct_record`]).
 fn new_record(machine: &mut Machine<'_, PlayerHost>) -> Result<Address, MachineError> {
     let record = machine.allocate();
@@ -2332,17 +2565,18 @@ fn copy_record(
     Ok(())
 }
 
-/// The input words of the input record at `record` ([`RECORD_WORDS_START`]).
+/// The input words of the input record at `record` ([`RECORD_WORDS_START`]). A client that loads
+/// sends a record with none: every input is off then (`FUN_142a23f30`).
 fn record_words(
     machine: &mut Machine<'_, PlayerHost>,
     record: Address,
 ) -> Result<Vec<u32>, MachineError> {
-    let start = machine
-        .read(record.at(RECORD_WORDS_START), QWORD)?
-        .address()?;
-    let end = machine
-        .read(record.at(RECORD_WORDS_END), QWORD)?
-        .address()?;
+    let start = machine.read(record.at(RECORD_WORDS_START), QWORD)?;
+    let end = machine.read(record.at(RECORD_WORDS_END), QWORD)?;
+    if start == end {
+        return Ok(Vec::new());
+    }
+    let (start, end) = (start.address()?, end.address()?);
     (0..(end.offset - start.offset) / WORD_BYTES)
         .map(|number| Ok(machine.read(start.at(number * WORD_BYTES), DWORD)?.bits()? as u32))
         .collect()
@@ -2431,12 +2665,15 @@ mod tests {
 
 #[cfg(all(test, feature = "local-data"))]
 pub(super) mod local_data_tests {
+    use std::sync::Arc;
+
     use nw_messages::client_input::{Bit8, InputPosition, InputRecord};
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
     use nw_messages::client_keys::{ClientControls, InputDevice};
 
     use super::*;
     use crate::slayer_script::buses::{self, PlayerBuses, PlayerGameModes, Warfare};
+    use crate::slayer_script::components::{ComponentTables, PredictedEffect, set_tables};
     use crate::slayer_script::items::ItemUse;
     use crate::slayer_script::layers::local_data_tests::template;
     use crate::slayer_script::steps::{StepAction, take_steps};
@@ -2477,7 +2714,7 @@ pub(super) mod local_data_tests {
         velocity: [1.5, -2.0, 0.0],
         output_velocity: [1.25, -1.75, 0.5],
         moved_velocity: [1.0, -1.5, 0.25],
-        terrain_height_m: Some(83.5),
+        water_height_m: Some(83.5),
         yaw: 0.5,
     };
 
@@ -2501,7 +2738,7 @@ pub(super) mod local_data_tests {
     pub(in crate::slayer_script) const MAIN_HAND_1: u32 = 0x18;
     pub(in crate::slayer_script) const MAIN_HAND_2: u32 = 0x19;
     pub(in crate::slayer_script) const OFF_HAND_1: u32 = 0x1b;
-    const LOADED_ARROWS: u8 = 3;
+    pub(in crate::slayer_script) const LOADED_ARROWS: u8 = 3;
     /// A weapon the player may have in the hand, which is nothing to use.
     const HELD_WEAPON: ItemFacts = ItemFacts {
         weapon: true,
@@ -2516,6 +2753,7 @@ pub(super) mod local_data_tests {
         tags: Vec::new(),
         off_hand_tags: Vec::new(),
         ammo: crate::slayer_script::items::AmmoType::None,
+        consumable: None,
     };
 
     /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`
@@ -3089,7 +3327,8 @@ pub(super) mod local_data_tests {
     /// The ctx's entries that call its bus handlers give the server's values of the player: its
     /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
     /// (`0x1100`), the game modes (`0x15b0`, `0x15b8`), the war (`0x1538`), a touched character (`0x13c0`), the auto traverse
-    /// option (`0x1400`), a housing placement (`0x1410`) and an unstuck (`0x1428`).
+    /// option (`0x1400`), a housing placement (`0x1410`), an unstuck (`0x1428`) and the gender
+    /// (`0xea8`).
     #[test]
     fn the_script_reads_the_bus_handlers() {
         const HAS_ABILITY: i64 = 0x10f0;
@@ -3105,6 +3344,7 @@ pub(super) mod local_data_tests {
         const PLACING_HOUSING: i64 = 0x1410;
         const IN_HOUSING_PLOT: i64 = 0x13d0;
         const UNSTUCK: i64 = 0x1428;
+        const IS_FEMALE: i64 = 0xea8;
         const HELD: &str = "Ability_Sword_Whirlwind";
         const OTHER: &str = "Ability_Bow_Multishot";
         const PASSIVE: &str = "Passive_Sword_Bleed";
@@ -3125,6 +3365,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, IN_WAR, &[ON, ON]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), OFF);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), OFF);
         machine
             .host
             .set_buses(PlayerBuses {
@@ -3149,6 +3390,7 @@ pub(super) mod local_data_tests {
                     flags: [0, 1 << (IN_FLAG % 8), 0, 0, 0, 0],
                 },
                 touches_character: true,
+                female: true,
             })
             .unwrap();
         for (name, held, learned, on) in [
@@ -3203,6 +3445,7 @@ pub(super) mod local_data_tests {
         assert_eq!(plain(&mut machine, PLACING_HOUSING, &[]), ON);
         assert_eq!(plain(&mut machine, IN_HOUSING_PLOT, &[]), ON);
         assert_eq!(plain(&mut machine, UNSTUCK, &[]), ON);
+        assert_eq!(plain(&mut machine, IS_FEMALE, &[]), ON);
         let pressed = record_of(&[nw_messages::abilities::ABILITY_KEYS[1]]);
         give_record(&mut machine, &objects, pressed, CONTROL_FREE).unwrap();
         assert_eq!(ask(&mut machine, ABILITY_INPUT, HELD, &[OFF, OFF, OFF]), ON);
@@ -3256,11 +3499,11 @@ pub(super) mod local_data_tests {
             let answer = machine.call(target, &Arguments::integers(&[table]));
             answer.unwrap().float.float().unwrap()
         };
-        let terrain = BODY.terrain_height_m.unwrap();
-        assert_eq!(number(&mut machine, GROUND), terrain);
+        let water = BODY.water_height_m.unwrap();
+        assert_eq!(number(&mut machine, GROUND), water);
         assert_eq!(
             number(&mut machine, GROUND_BELOW),
-            terrain - (BODY.place[2] - BODY.ground_distance_m)
+            water - (BODY.place[2] - BODY.ground_distance_m)
         );
         for (degrees, steeper) in [
             (GROUND_ANGLE_DEGREES - 1.0, ON),
@@ -3336,8 +3579,8 @@ pub(super) mod local_data_tests {
             let mut arguments = Arguments::integers(&[
                 Value::Address(interface),
                 Value::Bits(add),
-                Value::Bits(TRUE),
-                Value::Bits(TRUE),
+                Value::Bits(1),
+                Value::Bits(1),
             ]);
             arguments.stack = vec![Value::Bits(0), Value::Bits(0), Value::Bits(SOURCE)];
             machine
@@ -3390,7 +3633,7 @@ pub(super) mod local_data_tests {
                 &mut machine,
                 bits,
                 BIT_SET_SET,
-                &[Value::Bits(u128::from(bit)), Value::Bits(TRUE)],
+                &[Value::Bits(u128::from(bit)), Value::Bits(1)],
             );
             assert!(read(&mut machine, &objects, bit).unwrap());
             assert!(!read(&mut machine, &objects, bit + 1).unwrap());
@@ -3441,6 +3684,22 @@ pub(super) mod local_data_tests {
         {
             assert!((got - want).abs() < 1e-6, "{got} against {want}");
         }
+    }
+
+    /// A record with no input words, as a client sends while it loads, turns every input off
+    /// (`FUN_142a23f30`), and the next key counts again.
+    #[test]
+    fn a_record_without_input_words_turns_every_input_off() {
+        const KEY: u32 = 26;
+        let (mut machine, objects) = player_machine();
+        let mut on = |record| {
+            give_record(&mut machine, &objects, record, CONTROL_FREE).unwrap();
+            machine.host.states[KEY as usize].on
+        };
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
+        assert!(!on(InputRecord::default()));
+        assert!(on(record_of(&[KEY])));
     }
 
     /// The server's record is the record the client's reader makes of the one asked for: the
@@ -3564,6 +3823,7 @@ pub(super) mod local_data_tests {
             id: MORTAR_EFFECT,
             categories: vec![STUN_CATEGORY],
             stacks: HELD_STACKS,
+            jump: None,
         }]);
         let mut ask = |slot, crc| {
             low_byte(
@@ -3586,6 +3846,47 @@ pub(super) mod local_data_tests {
                 argument: STATUS_EFFECT_OWN_ARGUMENT,
             })
         ));
+    }
+
+    /// A predicted status effect counts in the record the script puts it on or ends it
+    /// (`FUN_14401d530`, `FUN_14403d0a0`, `FUN_14403d230`), up to its most stacks; another
+    /// effect waits for the server.
+    #[test]
+    fn a_predicted_status_effect_counts_at_once() {
+        const PUT_ON: i64 = 0xb58;
+        const END: i64 = 0xb60;
+        const STACKS: i64 = 0x1358;
+        const MOST_STACKS: u8 = 2;
+        const ONE_STACK: [Value; 2] = [Value::Bits(0), Value::Bits(1)];
+        let (mut machine, objects) = player_machine();
+        let predicted = PredictedEffect {
+            categories: vec![STUN_CATEGORY],
+            most_stacks: MOST_STACKS,
+            jump: None,
+        };
+        set_tables(
+            &mut machine.host,
+            Arc::new(ComponentTables {
+                predicted_effects: [(MORTAR_EFFECT, predicted)].into(),
+                ..ComponentTables::default()
+            }),
+        );
+        let mut call = |slot, crc, more: &[Value]| {
+            let answer = named_ctx_slot(&mut machine, &objects, slot, crc, more).unwrap();
+            low_byte(answer.integer)
+        };
+        let mut stacks = Vec::new();
+        for _ in 0..=MOST_STACKS {
+            call(PUT_ON, MORTAR_EFFECT, &[]);
+            stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        }
+        call(END, MORTAR_EFFECT, &ONE_STACK);
+        stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        call(END, MORTAR_EFFECT, &[Value::Bits(0), Value::Bits(0)]);
+        stacks.push(call(STACKS, MORTAR_EFFECT, &[Value::Bits(0)]));
+        call(PUT_ON, HEAVY_EFFECT, &[]);
+        stacks.push(call(STACKS, HEAVY_EFFECT, &[Value::Bits(0)]));
+        assert_eq!(stacks, [1, 2, 2, 1, 0, 0]);
     }
 
     /// A status effect end the script asks for (the ctx's entry `0xb60`) goes to the server's

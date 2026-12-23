@@ -73,10 +73,11 @@ impl Stack {
 }
 
 impl Gear {
-    /// Whether the item worn in `slot_id` is broken: it has durability and none is left.
-    pub(in crate::world) fn worn_broken(&self, slot_id: u32) -> bool {
-        self.worn_stacks()
-            .any(|(worn, stack)| worn == slot_id && stack.is_broken())
+    /// Whether the item that `slot_id` shows ([`Self::shown_items`]) is broken: it has durability
+    /// and none is left.
+    pub(in crate::world) fn shown_broken(&self, slot_id: u32) -> bool {
+        self.shown_stacks()
+            .any(|(shown, stack)| shown == slot_id && stack.is_some_and(Stack::is_broken))
     }
 
     /// Marks a change of an item's own values: the client and the next save get it.

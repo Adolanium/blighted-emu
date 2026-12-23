@@ -224,6 +224,14 @@ impl PlayerSocial {
         self.group_entity.as_ref().map(|entity| entity.group)
     }
 
+    /// How many members the player's group has; `None` in no group.
+    pub(super) fn group_size(&self) -> Option<usize> {
+        let entity = self.group_entity.as_ref()?;
+        let members = entity.state.members.iter();
+        let cards = members.filter_map(|member| member.card.as_ref());
+        Some(cards.filter(|card| card.character.0.is_some()).count())
+    }
+
     /// The raid entity id of the raid the player is in; `None` when it is in none.
     pub(super) fn raid(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.raid.as_ref().map(|raid| raid.entity)
@@ -669,6 +677,12 @@ pub(super) mod tests {
             ..SocialDeliveries::default()
         });
         assert!(!world.group_mates(player, stranger), "in another group");
+        let size = |entity| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.social.group_size()
+        };
+        // the view of a delivery names its own player alone
+        assert_eq!(size(player), Some(1));
     }
 
     #[test]

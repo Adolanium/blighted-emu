@@ -89,11 +89,9 @@ interest_radius_m = 100.0
 # The most other players one player sees. Players who fight that player come first, then the
 # nearest ones. At most 500. A retail war of 45 against 45 showed one client 180 other players.
 max_visible_players = 200
-# How far below the ground a player's position may be, in metres, before the sim refuses it.
+# How far below the floor (the terrain or a building's floor) a player's position may be, in
+# metres, before the sim refuses it.
 ground_tolerance_m = 2.0
-# How far above the ground a player's position may be, in metres. It is above the longest
-# fall seen on retail (128.6 m).
-max_height_above_ground_m = 150.0
 # The movement check. The sim refuses a move that is faster than
 # run_speed_mps x (1 + speed_margin) metres a second: 3.25 x 4 = 13 m/s with these values.
 # run_speed_mps is the run speed of the game data. The margin lets dodges through: the fastest
