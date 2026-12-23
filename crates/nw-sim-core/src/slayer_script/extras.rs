@@ -10,9 +10,13 @@ use super::MachineError;
 use super::buses::Interaction;
 use super::components::{self, CACHE_HOMING, CACHE_MOUNT, MOUNT_INTERFACE, flag};
 use super::facets::{CACHE_HOUSING, EMOTE_PLAYS, EMOTES_BLOCKED, FACET, OWN_LOOK, STEALTH_LOOK};
+use super::layers::call_method;
 use super::machine::{Arguments, Machine, Returned, Target};
-use super::player::{FACETED_FACET, NO_ENTITY, PlayerHost, make_component_alone};
-use super::steps::{StepAction, StepEvent, low_dword};
+use super::player::{
+    FACETED_FACET, INSTANCE_PLAYER_STATE, NO_ENTITY, PlayerHost, make_component_alone,
+};
+use super::settings::JUMP_PAD_SCALAR;
+use super::steps::{CTX_INSTANCE, StepAction, StepEvent, low_dword};
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Region, Value};
 use nw_formats::objectstream::lowercase_crc32;
 
@@ -142,24 +146,34 @@ pub(super) const ALIGN_TO_INTERACTION: u64 = 0x1_4484_d9b0;
 /// - `0x1270` (`0x1448a2a40`) and `0x1278` (`0x1448a26d0`) go to the client facet of the
 ///   `InteractorComponent`.
 /// - `0x1298` (`0x144891110`) ends the client's repeat of its last craft.
-/// - `0x1360` (`0x1448a71c0`) keeps the scale of a jump pad's effect for the jump's motion. The
-///   movement takes it from the same effect ([`crate::JumpScale`]).
 /// - `0x1480` (`0x1448a22a0`) goes to the client's `LoreReader`.
 /// - `0x1578` (`0x144890f40`) ends the client's own count of a summon; the server has its own.
 /// - `0x1660` (`0x1448a01a0`) keeps the rider's walk key; the server reads it from the record.
 /// - `0x16e8` (`0x1448a66b0`) names the steps of a cast (`Fishing: Action - CastStartAction`) to
 ///   the client facet of the `FishingComponent`, which tells the server itself.
-pub(super) const CLIENT_PARTS: [u64; 9] = [
+pub(super) const CLIENT_PARTS: [u64; 8] = [
     0x1_448a_1090,
     0x1_448a_2a40,
     0x1_448a_26d0,
     0x1_4489_1110,
-    0x1_448a_71c0,
     0x1_448a_22a0,
     0x1_4489_0f40,
     0x1_448a_01a0,
     0x1_448a_66b0,
 ];
+/// The ctx's entry `0x1360` (`FUN_1448a71c0`): (ctx, category name); a jump that starts on a jump
+/// pad keeps the jump modifier of the held effects of the category in the script's data
+/// ([`JUMP_SCALAR`], [`JUMP_KIND`]). The jump states `FUN_1423f5430` and `FUN_1423fa630` ask for
+/// it when the client's record says that it jumps on a pad
+/// ([`nw_messages::client_keys::JUMP_PAD_FLAG_BIT`]), scale the clip's root by it in each update,
+/// and clear it at their end. The effects are the server's own: a record that says so with no
+/// held effect keeps nothing and is a plain jump.
+pub(super) const KEEP_JUMP_MODIFIER: u64 = 0x1_448a_71c0;
+/// The jump modifier in the script's data: its scalar, and the CRC of its kind's name (0: none),
+/// the key of the kind's vectors (`FUN_142150ae0`, `FUN_1421502f0`).
+const JUMP_SCALAR: i64 = 0x280;
+const JUMP_KIND: i64 = 0x284;
+const NO_JUMP_KIND: u32 = 0;
 /// The ctx's entry `0x868` (`0x144898940`): (ctx); whether the player is in a group
 /// (`ActionConditionIfInGroup`, `FUN_14344a190`).
 pub(super) const IN_GROUP: u64 = 0x1_4489_8940;
@@ -408,6 +422,7 @@ pub(super) fn answer(
         _ if CLIENT_SCREEN.contains(&function) || CLIENT_PARTS.contains(&function) => {
             Ok(Returned::integer(Value::Bits(0)))
         }
+        KEEP_JUMP_MODIFIER => keep_jump_modifier(machine, arguments),
         IN_GROUP => Ok(flag(machine.host.components.state.in_group)),
         ATTRIBUTE => attribute(machine, arguments),
         PERFORMANCE_GRADE_IS => named(machine, arguments.integers[ASKED])
@@ -680,6 +695,55 @@ fn controller_arc(
     Ok(tell(machine, StepAction::HaltArc(arc)))
 }
 
+/// Runs [`KEEP_JUMP_MODIFIER`]: the first effect gives the kind and the scalar, each other effect of
+/// the same kind adds its scalar, and one of another kind clears both. A set
+/// [`JUMP_PAD_SCALAR`] takes the place of the first scalar, and the others add nothing.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a scalar of 1 or less in the data"
+)]
+fn keep_jump_modifier(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let ctx = arguments.integers[0].address()?;
+    let category = named(machine, arguments.integers[ASKED])?;
+    let instance = call_method(machine, ctx, CTX_INSTANCE, &[])?
+        .integer
+        .address()?;
+    let data = machine
+        .read(instance.at(INSTANCE_PLAYER_STATE), QWORD)?
+        .address()?;
+    let mut scalar = machine.read(data.at(JUMP_SCALAR), DWORD)?.float()?;
+    let mut kind = low_dword(machine.read(data.at(JUMP_KIND), DWORD)?)?;
+    let set_scalar = machine.host.number_setting(JUMP_PAD_SCALAR)?;
+    let held = &machine.host.held_status_effects;
+    for effect in held
+        .iter()
+        .filter(|effect| effect.categories.contains(&category))
+    {
+        let (own_kind, own_scalar) = effect.jump.map_or((NO_JUMP_KIND, 0.0), |jump| {
+            (lowercase_crc32(jump.kind.name()), jump.scalar as f32)
+        });
+        if kind == NO_JUMP_KIND {
+            kind = own_kind;
+            scalar = if set_scalar == 0.0 {
+                own_scalar
+            } else {
+                set_scalar
+            };
+        } else if kind != own_kind {
+            (kind, scalar) = (NO_JUMP_KIND, 0.0);
+            break;
+        } else if set_scalar == 0.0 {
+            scalar += own_scalar;
+        }
+    }
+    machine.write(data.at(JUMP_SCALAR), DWORD, Value::of_float(scalar))?;
+    machine.write(data.at(JUMP_KIND), DWORD, Value::Bits(u128::from(kind)))?;
+    Ok(Returned::integer(Value::Bits(0)))
+}
+
 /// Runs [`STATUS_EFFECT_STACKS`].
 fn status_effect_stacks(
     machine: &mut Machine<'_, PlayerHost>,
@@ -816,6 +880,8 @@ pub(super) fn tell(machine: &mut Machine<'_, PlayerHost>, action: StepAction) ->
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use nw_content::status_effects::{JUMP_PADS_CATEGORY, JumpKind, JumpModifier};
+
     use super::super::buses::PlayerBuses;
     use super::super::components::local_data_tests::{call, holds, name_of};
     use super::super::components::{GatheringWork, SpellPlace, set_gathering};
@@ -854,6 +920,7 @@ mod local_data_tests {
                 id: EFFECT,
                 categories,
                 stacks: 1,
+                jump: None,
             }]);
             call(&mut machine, objects.ctx, entry, &[], &[]);
             let events = take_steps(&mut machine.host).into_iter();
@@ -866,6 +933,62 @@ mod local_data_tests {
             told(CTX_GATHERING_TOOL_AWAY, vec![]),
             [StepAction::ToolAway]
         );
+    }
+
+    /// A jump on a jump pad keeps the kind and the scalar of the held effects of the category, as
+    /// the client's `FUN_1448a71c0` does: the same kind adds up, two kinds keep none, and an
+    /// effect of no such category counts for nothing.
+    #[test]
+    fn a_pad_jump_keeps_the_modifier_of_the_held_effects() {
+        const CTX_KEEP_JUMP_MODIFIER: i64 = 0x1360;
+        const OTHER_CATEGORY: u32 = 0x1234;
+        /// The keys of the client's own jump table (`FUN_1418cb800`).
+        const HIGH: u32 = 0xf105_e455;
+        const LONG: u32 = 0x3b97_a968;
+        const SCALAR: f32 = 0.5;
+        let pads = lowercase_crc32(JUMP_PADS_CATEGORY);
+        let kept = |held: &[(u32, JumpKind)]| {
+            let (mut machine, objects) = player();
+            let effect = |(category, kind): &(u32, JumpKind)| HeldStatusEffect {
+                id: *category,
+                categories: vec![*category],
+                stacks: 1,
+                jump: Some(JumpModifier {
+                    kind: *kind,
+                    scalar: f64::from(SCALAR),
+                }),
+            };
+            machine
+                .host
+                .set_status_effects(held.iter().map(effect).collect());
+            let name = name_of(&mut machine, pads);
+            call(
+                &mut machine,
+                objects.ctx,
+                CTX_KEEP_JUMP_MODIFIER,
+                &[(ASKED, name)],
+                &[],
+            );
+            let data = machine
+                .read(objects.instance.at(INSTANCE_PLAYER_STATE), QWORD)
+                .unwrap()
+                .address()
+                .unwrap();
+            let kind = machine.read(data.at(JUMP_KIND), DWORD).unwrap();
+            let scalar = machine.read(data.at(JUMP_SCALAR), DWORD).unwrap();
+            (low_dword(kind).unwrap(), scalar.float().unwrap())
+        };
+        let high = (pads, JumpKind::High);
+        let long = (pads, JumpKind::Long);
+        assert_eq!(kept(&[]), (NO_JUMP_KIND, 0.0));
+        assert_eq!(
+            kept(&[(OTHER_CATEGORY, JumpKind::High)]),
+            (NO_JUMP_KIND, 0.0)
+        );
+        assert_eq!(kept(&[high]), (HIGH, SCALAR));
+        assert_eq!(kept(&[long]), (LONG, SCALAR));
+        assert_eq!(kept(&[high, high]), (HIGH, SCALAR + SCALAR));
+        assert_eq!(kept(&[high, long]), (NO_JUMP_KIND, 0.0));
     }
 
     /// The start of a gathering asks the tags of the tool that gathers the thing: the client copies

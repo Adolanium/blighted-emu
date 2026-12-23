@@ -217,7 +217,7 @@ const MOST_ROUND_TRIP_S: f32 = 2.0;
 /// The ctx slot that gives the number of the layer that updates.
 const CTX_LAYER: i64 = 0x58;
 /// The ctx slot that gives the script instance.
-const CTX_INSTANCE: i64 = 0x580;
+pub(super) const CTX_INSTANCE: i64 = 0x580;
 /// The speed of a layer that no step slows.
 const PLAIN_SPEED: f32 = 1.0;
 

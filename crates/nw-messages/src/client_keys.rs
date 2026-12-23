@@ -31,6 +31,12 @@ pub const KEYBOARD_FLAGS: u64 = 0x0200_04f0;
 /// builder `FUN_142a24660` sets `0x4000000` when the camera lock component's device byte says so
 /// (findings `2026-12-03-player-settings.md`, section 4).
 pub const GAMEPAD_FLAG_BIT: u32 = 26;
+/// The record flag of a client that holds a jump pad's effect. Observed: the client's jump tests
+/// `FUN_1423f79d0` and `FUN_1423faab0` set it (the ctx's entry `0x1080`, `FUN_1448a8c40`), and the
+/// server's jump asks for it (`0x1088`, `FUN_1448a9230`). All 32 pad launches of two retail
+/// ledgers (`20261204-151614-142`, `nightaven`) had it in the jump's first record and none in the
+/// records after it.
+pub const JUMP_PAD_FLAG_BIT: u32 = 30;
 
 /// The device whose input a client sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

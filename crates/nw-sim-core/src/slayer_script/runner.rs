@@ -275,14 +275,16 @@ mod local_data_tests {
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_items::PlayerItems;
-    use nw_content::status_effects::StatusEffectRules;
+    use nw_content::status_effects::{
+        JUMP_PADS_CATEGORY, JumpKind, JumpModifier, StatusEffectRules,
+    };
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::player_builds::PlayerBuilds;
     use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
     use nw_messages::client_input::{Bit8, GATHER_KIND, InputPosition, InteractionRequest};
-    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice, JUMP_PAD_FLAG_BIT};
     use nw_messages::paperdoll::SlotBits;
     use nw_messages::wire::RAW_ID_LEN;
 
@@ -377,6 +379,10 @@ mod local_data_tests {
         hit: Option<(u16, PlayerHit)>,
         /// What the client's own code starts on the base layer, and before which record.
         start: Option<(u16, Start)>,
+        /// Its records say that it holds a jump pad's effect.
+        says_jump_pad: bool,
+        /// The effects it holds from its first record.
+        holds: Vec<HeldStatusEffect>,
         /// The effects the server puts on it when the script asks.
         effects: Option<&'static StatusEffectRules>,
         /// What a spell it casts tells it in the next record.
@@ -394,7 +400,6 @@ mod local_data_tests {
     }
 
     /// The effects a player of a scene holds, with the record each ends before.
-    #[derive(Default)]
     struct HeldEffects(Vec<(HeldStatusEffect, Option<u64>)>);
 
     impl HeldEffects {
@@ -425,6 +430,7 @@ mod local_data_tests {
                             id: rule.crc,
                             categories: categories.map(|name| lowercase_crc32(name)).collect(),
                             stacks: 1,
+                            jump: rule.jump,
                         };
                         self.0.push((effect, ends));
                     }
@@ -468,6 +474,8 @@ mod local_data_tests {
                 interacts: None,
                 presses: None,
                 locked_on: None,
+                says_jump_pad: false,
+                holds: Vec::new(),
                 effects: None,
                 spell_says: None,
                 round_trip: Duration::ZERO,
@@ -503,7 +511,8 @@ mod local_data_tests {
         let mut fall_mps = 0.0;
         let mut before = ClientControls::new(InputDevice::Keys);
         let mut asks_for_ray = false;
-        let mut effects = HeldEffects::default();
+        let holds = scene.holds.iter().cloned();
+        let mut effects = HeldEffects(holds.map(|effect| (effect, None)).collect());
         let mut messages = Vec::new();
         let records = keys
             .iter()
@@ -534,6 +543,9 @@ mod local_data_tests {
                 }
                 if let Some((_, input)) = scene.presses.filter(|(from, _)| *from == counter) {
                     record.slots.set_input(input);
+                }
+                if scene.says_jump_pad {
+                    record.bit_0 = record.bit_0.map(|flags| flags | 1 << JUMP_PAD_FLAG_BIT);
                 }
                 if let Some(target) = scene.locked_on {
                     record.bit_0 = record.bit_0.map(|flags| flags | CAMERA_LOCKED);
@@ -912,6 +924,69 @@ mod local_data_tests {
         }
         let top = heights.iter().copied().fold(0.0, f32::max);
         assert!((top - RETAIL_TOP_M).abs() < LEVEL_M, "top {top} m");
+    }
+
+    /// A running jump of a player that holds a jump pad's effect flies as the retail server's own
+    /// places did, from the first record of its jump to well past its top: the height over the
+    /// record before, for each kind of pad. High: ledger `20261204-151614-142`, own states from
+    /// 12434. Super and Long: ledger `nightaven`, own states from 23706 and 7498.
+    #[test]
+    fn a_running_jump_on_a_pad_flies_as_in_retail() {
+        const JUMP: u32 = 1207;
+        const RETAIL_RECORDS: usize = 33;
+        const HIGH_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 2.18, 4.18, 5.96, 7.54, 8.93, 10.10, 11.06, 11.82, 12.35,
+            12.66, 12.71, 12.67, 12.62, 12.57, 12.50, 12.42, 12.35, 12.25, 12.14, 12.02, 11.88,
+            11.75, 11.58, 11.43, 11.26, 11.06, 10.86, 10.66, 10.44,
+        ];
+        const SUPER_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 0.91, 1.73, 2.47, 3.11, 3.68, 4.16, 4.55, 4.87, 5.09, 5.20,
+            5.20, 5.19, 5.14, 5.09, 5.02, 4.95, 4.85, 4.75, 4.65, 4.53, 4.40, 4.26, 4.10, 3.94,
+            3.78, 3.59, 3.39, 3.17, 2.97,
+        ];
+        const LONG_M: [f32; RETAIL_RECORDS] = [
+            0.00, 0.00, 0.00, 0.00, 0.44, 0.82, 1.19, 1.51, 1.78, 2.01, 2.22, 2.37, 2.47, 2.53,
+            2.52, 2.48, 2.45, 2.40, 2.33, 2.27, 2.17, 2.08, 1.95, 1.83, 1.70, 1.56, 1.39, 1.24,
+            1.07, 0.89, 0.70, 0.49, 0.27,
+        ];
+        /// How far the retail launches of one pad lie from each other in one record.
+        const LEVEL_M: f32 = 0.05;
+        const FORWARD_JUMP: &[ClientKey] = &[ClientKey::Forward, ClientKey::Jump];
+        for (kind, scalar, retail) in [
+            (JumpKind::High, 0.85, HIGH_M),
+            (JumpKind::Super, 0.7, SUPER_M),
+            (JumpKind::Long, 0.85, LONG_M),
+        ] {
+            let category = lowercase_crc32(JUMP_PADS_CATEGORY);
+            let scene = Scene {
+                says_jump_pad: true,
+                holds: vec![HeldStatusEffect {
+                    id: category,
+                    categories: vec![category],
+                    stacks: 1,
+                    jump: Some(JumpModifier { kind, scalar }),
+                }],
+                ..Scene::default()
+            };
+            let keys = [
+                REST,
+                (24, &[ClientKey::Forward]),
+                (6, FORWARD_JUMP),
+                (40, &[ClientKey::Forward]),
+            ];
+            let records = play_scene(template(), &scene, &keys).unwrap();
+            let start = records
+                .iter()
+                .position(|record| record.step.layers[0].sequence == Some(JUMP))
+                .unwrap();
+            let flight = records[start..].iter().map(|record| record.body.place[2]);
+            for (number, (ours, retail)) in (1..).zip(flight.zip(retail)) {
+                assert!(
+                    (ours - retail).abs() < LEVEL_M,
+                    "{kind:?}, record {number}: {ours} m, retail {retail} m"
+                );
+            }
+        }
     }
 
     /// A run goes on at full speed after a roll: the roll gives the player a predicted effect at

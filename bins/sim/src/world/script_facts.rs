@@ -174,6 +174,7 @@ pub(super) fn held_status_effects(
                 .map(|category| lowercase_crc32(category))
                 .collect(),
             stacks,
+            jump: rule.jump,
         })
         .collect()
 }

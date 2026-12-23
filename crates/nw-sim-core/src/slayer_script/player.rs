@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::{ItemClass, PaperdollSlot};
+use nw_content::status_effects::JumpModifier;
 use nw_messages::SlotBits;
 use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
@@ -153,7 +154,7 @@ const BODY_VELOCITY: i64 = 0x500;
 /// Where the script instance holds its script data, the `PlayerState` (main table
 /// `0x148059ac0`, whose name getter gives that name): the instance's init `FUN_146089100` stores
 /// there what its owner's slot `0x38` makes (`param_1[0x38]`).
-const INSTANCE_PLAYER_STATE: i64 = 0x1c0;
+pub(super) const INSTANCE_PLAYER_STATE: i64 = 0x1c0;
 /// The `PlayerState`'s tags, a bit set (part table `0x148059b08`, 155 bits; research findings
 /// 2026-12-20, section 7).
 const PLAYER_STATE_TAGS: i64 = 0xa8;
@@ -392,7 +393,7 @@ pub const HOST_FUNCTIONS: [u64; 123] = [
     super::extras::CLIENT_PARTS[5],
     super::extras::CLIENT_PARTS[6],
     super::extras::CLIENT_PARTS[7],
-    super::extras::CLIENT_PARTS[8],
+    super::extras::KEEP_JUMP_MODIFIER,
     super::items::CONSUMABLE_COOLDOWN,
     super::extras::LOG_FORMAT,
     super::extras::INTERACTION_AVAILABLE,
@@ -911,7 +912,7 @@ pub struct PlayerHost {
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
 /// lower-case CRC of its id and of each of its categories (`EffectCategories`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeldStatusEffect {
     /// The id's CRC.
     pub id: u32,
@@ -919,6 +920,8 @@ pub struct HeldStatusEffect {
     pub categories: Vec<u32>,
     /// How many times it is stacked.
     pub stacks: u8,
+    /// What it does to a jump (`JumpModType`, `JumpModScalar`).
+    pub jump: Option<JumpModifier>,
 }
 
 /// An end of a status effect the script asks for ([`STATUS_EFFECT_END`]): the server ends it
@@ -1035,6 +1038,7 @@ impl PlayerHost {
                 id,
                 categories: effect.categories.clone(),
                 stacks: 1,
+                jump: effect.jump,
             });
         }
     }
@@ -3819,6 +3823,7 @@ pub(super) mod local_data_tests {
             id: MORTAR_EFFECT,
             categories: vec![STUN_CATEGORY],
             stacks: HELD_STACKS,
+            jump: None,
         }]);
         let mut ask = |slot, crc| {
             low_byte(
@@ -3857,6 +3862,7 @@ pub(super) mod local_data_tests {
         let predicted = PredictedEffect {
             categories: vec![STUN_CATEGORY],
             most_stacks: MOST_STACKS,
+            jump: None,
         };
         set_tables(
             &mut machine.host,

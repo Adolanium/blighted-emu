@@ -36,7 +36,7 @@ pub use cells::{
     CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
 };
 pub use character::{
-    Character, CharacterInput, Intent, JumpScale, MountPace, MountPaces, Posture, Sprint180Root,
+    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, Sprint180Root,
     landing_place, out_of_solid,
 };
 pub use combat::{

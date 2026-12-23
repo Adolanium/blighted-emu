@@ -23,9 +23,7 @@ use nw_bus::{EffectRepeat, PlayerStatusEffect};
 use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::{EffectMatch, Trigger};
 use nw_content::perk_effects::PerkEffects;
-use nw_content::status_effects::{
-    Control, JumpModifier, RowKey, StatusEffectRule, StatusEffectRules,
-};
+use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
 use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::keyed_list::KeyedList;
@@ -1284,13 +1282,6 @@ impl StatusEffects {
             .fold(Control::default(), |control, rule| {
                 control.with(rule.control)
             })
-    }
-
-    /// The jump modifier of the held jump pad effect (`JumpModType`, `JumpModScalar`), if any.
-    /// The client takes one at a time ("The player should only gain a single jump type of status
-    /// effects at a time", `FUN_1448a71c0`); the first held one stands for it.
-    pub(super) fn jump_modifier(&self, rules: &StatusEffectRules) -> Option<JumpModifier> {
-        self.rules(rules).find_map(|rule| rule.jump)
     }
 
     /// The holder went to death's door: the effects with `RemoveOnDeathsDoor` end.

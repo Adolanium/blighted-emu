@@ -44,7 +44,6 @@
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds, TurnRates};
-use nw_content::status_effects::{JumpKind, JumpModifier};
 
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
@@ -122,49 +121,12 @@ pub const GRAVITY_MPS2: f32 = 15.24;
 /// where the server kept the rise's pull, landed a record before the client and took it over
 /// into its landing roll in the air.
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
-/// The pulls of a moving jump with no jump pad: the jump's while it rises, a fall's from its top
+/// The pulls of a moving jump: the jump's while it rises, a fall's from its top
 /// ([`FALL_GRAVITY_MPS2`]). A standing jump's clip (`Jump_Standing`) moves the body to 867 ms
 /// (`Enable_Gravity`), past its landing; a moving jump's (`Jump`) to 400 ms, near its top.
 const MOVING_JUMP_PULL: AirPull = AirPull {
     rising_mps2: GRAVITY_MPS2,
     falling_mps2: FALL_GRAVITY_MPS2,
-};
-/// The scales of a pad jump's rise for each `JumpModType`, along the ground plane and up
-/// (Observed: `FUN_1418cb800` builds the client's jump table, keyed by the CRC-32 of the lowercase
-/// type name; `FUN_1423f5430` reads its first vector through `FUN_142150ae0` each update, times
-/// the effect's `JumpModScalar` (`FUN_1448a71c0` stores both when the effect is gained), and
-/// hands it to the scale of its animation's root motion: interface slot `0xa20`,
-/// `FUN_14488c290`, stores it where `FUN_14483ed60` multiplies each axis of the sampled root
-/// motion. `High` (2, 2, 15, 2) at `0x148081b00`, `Long` (7.5, 7.5, 3, 7.5) at `0x148081d00`,
-/// `Super` (15, 15, 7.5, 15) at `0x148081d80`; x and y along the ground plane, z up). Observed
-/// against retail: nine own launches of two `GM_JumpPad_High` pads (two retail captures of one
-/// town, 2026-12-12 study) peaked 12.71 to 12.73 m over the pad 0.350 to 0.367 s after the
-/// lift, where a plain jump times 15 × 0.85 peaks 12.56 m after 0.36 s. The table's second
-/// vector (`FUN_1421502f0`, read by `FUN_1423fa630`) changes no part of those flights: their
-/// fall is a plain one ([`JumpScale`]).
-const HIGH_JUMP_SCALE: JumpScale = JumpScale {
-    along: 2.0,
-    up: 15.0,
-};
-/// See [`HIGH_JUMP_SCALE`].
-const LONG_JUMP_SCALE: JumpScale = JumpScale {
-    along: 7.5,
-    up: 3.0,
-};
-/// See [`HIGH_JUMP_SCALE`].
-const SUPER_JUMP_SCALE: JumpScale = JumpScale {
-    along: 15.0,
-    up: 7.5,
-};
-/// The part of a moving jump's speed along the ground plane that its animation's root motion
-/// gives, m/s: a pad's scale along the ground plane adds its share over 1 of it. Observed (fit):
-/// the nine retail `GM_JumpPad_High` launches ran at 5.4 to 7.0 m/s (median 5.8) and went on
-/// at 6.8 to 7.1 m/s (median 7.1) in the air, 1.3 m/s more at a scale of 1.7 (2 × 0.85).
-const JUMP_ROOT_SPEED_MPS: f32 = 1.86;
-/// The scale of a jump with no jump pad effect.
-const PLAIN_JUMP: JumpScale = JumpScale {
-    along: 1.0,
-    up: 1.0,
 };
 /// Input records between a standing jump's key and the lift (Observed: 3 in 7 of the newchar
 /// standing jumps).
@@ -974,43 +936,6 @@ struct Dodge {
     moved: bool,
 }
 
-/// How a held jump pad effect scales the body's next jump (its kind's scale, such as
-/// [`HIGH_JUMP_SCALE`], times the effect's `JumpModScalar`): its rise and its speed along the
-/// ground plane. The rise is its animation's root motion, which [`JUMP_SPEED_MPS`] and
-/// [`GRAVITY_MPS2`] fit: the up scale multiplies both, so the height at each moment of the rise
-/// is the scale times the plain jump's and the top comes as late. From the top on the body falls
-/// as from an edge ([`FALL_GRAVITY_MPS2`]) and keeps its speed along the ground plane. Observed:
-/// the nine retail `GM_JumpPad_High` launches fell 1.10, 2.25, 3.79 and 5.4 to 5.7 m 0.4, 0.6,
-/// 0.8 and 1.0 s after their top, a plain fall from a slow start (0.8, 1.8, 3.1 and 4.9 m from
-/// rest), and went on at 6.8 to 7.0 m/s along the ground.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct JumpScale {
-    /// The share of the jump's speed along the ground plane.
-    pub along: f32,
-    /// The share of the jump's rise.
-    pub up: f32,
-}
-
-impl JumpScale {
-    /// The scale of a jump pad effect's `JumpModType` and `JumpModScalar`.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "a scalar of 1 or less in the data"
-    )]
-    pub fn of(modifier: JumpModifier) -> Self {
-        let scalar = modifier.scalar as f32;
-        let kind = match modifier.kind {
-            JumpKind::High => HIGH_JUMP_SCALE,
-            JumpKind::Long => LONG_JUMP_SCALE,
-            JumpKind::Super => SUPER_JUMP_SCALE,
-        };
-        Self {
-            along: kind.along * scalar,
-            up: kind.up * scalar,
-        }
-    }
-}
-
 /// Where the character is between the floors.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Vertical {
@@ -1082,18 +1007,6 @@ pub struct Character {
     equip_load: EquipLoad,
     /// A held status effect keeps it from sprinting (`NoSprint`).
     no_sprint: bool,
-    /// The scale of the held jump pad effect (`EffectCategories` `JumpPads`), if any. The sim
-    /// sets it from the held effects before each record.
-    #[serde(skip)]
-    jump_pad: Option<JumpScale>,
-    /// The jump pad scale of the jump under way: the one held at the jump's press, kept to its
-    /// landing (the client keeps the modifier through the jump and fall states and clears it as
-    /// the fall state ends, `FUN_1423f5430`).
-    #[serde(default)]
-    launch: Option<JumpScale>,
-    /// The body falls from the top of a pad jump: it keeps the jump's speed along the ground.
-    #[serde(default)]
-    pad_fall: bool,
     /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` / `Crouch_Walk` speed
     /// ([`Character::set_force_walk`]).
     force_walk: bool,
@@ -2262,9 +2175,6 @@ impl Character {
             posture_change_s: 0.0,
             equip_load: EquipLoad::Normal,
             no_sprint: false,
-            jump_pad: None,
-            launch: None,
-            pad_fall: false,
             force_walk: false,
             road_haste_s: 0.0,
             road_boost_on: false,
@@ -2581,14 +2491,6 @@ impl Character {
         self.no_sprint = no_sprint;
     }
 
-    /// A held jump pad effect scales its next jump (`GM_JumpPad_*`, `CTF_JumpPad_*`), or no
-    /// effect does. Observed: the client's jump transitions `FUN_1423f79d0` and `FUN_1423faab0`
-    /// start the pad jump on the jump input while the player holds an effect of the `JumpPads`
-    /// category (an automatic jump only with the `javelin.jumppad-auto-enabled` console value).
-    pub const fn set_jump_pad(&mut self, jump_pad: Option<JumpScale>) {
-        self.jump_pad = jump_pad;
-    }
-
     /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` (1.65 m/s) or `Crouch_Walk`
     /// (0.825 m/s) speed (`playeractions_nav.actionlist`), or no longer does.
     pub const fn set_force_walk(&mut self, force_walk: bool) {
@@ -2867,9 +2769,8 @@ impl Character {
         }
         let jumping = matches!(self.vertical, Vertical::Jumping(_));
         self.update_road_boost(ground, dt_s);
-        // A mount's jump and a jump pad's have no lift of the script yet read from the client.
-        let height_step = scripted
-            .filter(|_| self.mount.is_none() && self.jump_pad.is_none() && self.launch.is_none());
+        // A mount's jump has no lift of the script yet read from the client.
+        let height_step = scripted.filter(|_| self.mount.is_none());
         if height_step.is_some() {
             self.jump_held = intent.jump;
         } else if driven.is_none() {
@@ -2949,42 +2850,31 @@ impl Character {
                 }
                 self.vertical = match left.saturating_sub(1) {
                     0 => {
-                        let scale = self.launch.unwrap_or(PLAIN_JUMP);
                         if !standing && dt_s > 0.0 {
                             // The jump keeps the ground plane's share of the speed it lifts
-                            // with: on a slope less than its speed along the floor; a jump
-                            // pad scales it.
-                            self.speed_mps = start.horizontal_distance(next) / dt_s
-                                + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
+                            // with: on a slope less than its speed along the floor.
+                            self.speed_mps = start.horizontal_distance(next) / dt_s;
                             self.jump_speed_mps = self.speed_mps;
                             self.jump_liftoff_vel = [
                                 self.heading[0] * self.speed_mps,
                                 self.heading[1] * self.speed_mps,
                             ];
                         }
-                        Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
+                        Vertical::Jumping(JUMP_SPEED_MPS)
                     }
                     left => Vertical::WindUp { left, standing },
                 };
             }
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
-                let scale = self.launch.unwrap_or(PLAIN_JUMP);
-                let pull = if self.moving_jump && self.launch.is_none() {
+                let pull = if self.moving_jump {
                     MOVING_JUMP_PULL
                 } else {
-                    AirPull::even(GRAVITY_MPS2 * scale.up)
+                    AirPull::even(GRAVITY_MPS2)
                 };
-                self.vertical = match self.fly(&mut next, rise, pull, dt_s, ground) {
-                    None => Vertical::Grounded,
-                    // A pad jump's rise ends at its top: from there it falls as from an edge,
-                    // at the plain jump's speed down.
-                    Some(rise) if self.launch.is_some() && rise <= 0.0 => {
-                        self.pad_fall = true;
-                        Vertical::Falling(rise / scale.up)
-                    }
-                    Some(rise) => Vertical::Jumping(rise),
-                };
+                self.vertical = self
+                    .fly(&mut next, rise, pull, dt_s, ground)
+                    .map_or(Vertical::Grounded, Vertical::Jumping);
             }
             Vertical::Falling(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
@@ -3006,10 +2896,6 @@ impl Character {
         self.swimming = next.z <= swim;
         if !self.swimming {
             self.dash_s = 0.0;
-        }
-        if self.is_grounded() {
-            self.launch = None;
-            self.pad_fall = false;
         }
         if jumping && self.is_grounded() {
             self.jump_delay_s = JUMP_DELAY_S;
@@ -4007,14 +3893,13 @@ impl Character {
     /// to 0.475 (`content-tool` `own_replay`, at most 0.47).
     fn holds_jump_speed(&self) -> bool {
         self.moving_jump
-            && (self.pad_fall
-                || matches!(
-                    self.vertical,
-                    Vertical::WindUp {
-                        standing: false,
-                        ..
-                    } | Vertical::Jumping(_)
-                ))
+            && matches!(
+                self.vertical,
+                Vertical::WindUp {
+                    standing: false,
+                    ..
+                } | Vertical::Jumping(_)
+            )
     }
 
     /// Starts a jump on a new press of the jump key while it stands on a floor, unless
@@ -4027,7 +3912,6 @@ impl Character {
             let standing = self.speed_mps == 0.0;
             self.moving_jump = !standing;
             self.jump_speed_mps = self.speed_mps;
-            self.launch = self.jump_pad;
             self.vertical = Vertical::WindUp {
                 left: if standing {
                     STANDING_JUMP_WIND_UP
@@ -6095,90 +5979,6 @@ mod tests {
         }
     }
 
-    /// The peak height, the speed on the ground plane in the air and the height of a second
-    /// plain jump of a body that ran `run` and pressed `jump` holding the jump pad scale `pad`;
-    /// the pad's effect goes at once after the press (the body left the pad's area).
-    fn pad_jump(run: CharacterInput, jump: CharacterInput, pad: Option<JumpScale>) -> [f32; 3] {
-        const RUN_RECORDS: usize = 30;
-        let mut character = Character::new(origin());
-        for _ in 0..RUN_RECORDS {
-            character.step(run, &Flat, SEA);
-        }
-        let flight = |character: &mut Character| {
-            let mut peak: f32 = 0.0;
-            let mut air_mps: f32 = 0.0;
-            character.step(jump, &Flat, SEA);
-            character.set_jump_pad(None);
-            for _ in 0..SETTLE {
-                character.step(jump, &Flat, SEA);
-                if character.is_grounded() {
-                    return (peak, air_mps);
-                }
-                peak = peak.max(character.position().z);
-                if character.is_lifted() {
-                    air_mps = speed(character);
-                }
-            }
-            panic!("the jump lands");
-        };
-        character.set_jump_pad(pad);
-        let (peak, air_mps) = flight(&mut character);
-        for _ in 0..RUN_RECORDS {
-            character.step(run, &Flat, SEA);
-        }
-        let (again, _) = flight(&mut character);
-        [peak, air_mps, again]
-    }
-
-    /// A jump pressed while the body holds a jump pad effect (retail `GM_JumpPad_Long` and
-    /// `GM_JumpPad_High`, `JumpModScalar` 0.85) goes as the pad's scale makes it: the client's
-    /// jump table times the scalar, along the ground plane and up. A body that holds none jumps
-    /// as before, and the pad's scale ends at the landing.
-    #[test]
-    fn a_jump_on_a_jump_pad_launches_the_body_and_one_off_the_pad_does_not_with_keyboard_and_controller()
-     {
-        const PAD_SCALAR: f64 = 0.85;
-        /// The share a launch may be off its scale: the records cut the flight.
-        const SCALE_TOLERANCE: f32 = 0.05;
-        /// The retail standing jump's peak, m ([`JUMP_SPEED_MPS`]).
-        const PLAIN_PEAK_M: f32 = 1.0;
-        let scale = |kind| {
-            JumpScale::of(JumpModifier {
-                kind,
-                scalar: PAD_SCALAR,
-            })
-        };
-        let near = |got: f32, want: f32| (got / want - 1.0).abs() < SCALE_TOLERANCE;
-        for (run, jump) in devices(1, 0, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |keys| keys.jump = true))
-        {
-            let [plain_peak, plain_mps, plain_again] = pad_jump(run, jump, None);
-            assert!(near(plain_peak, PLAIN_PEAK_M), "{plain_peak}");
-            assert!(near(plain_again, plain_peak), "{plain_again}");
-            for kind in [JumpKind::Long, JumpKind::High, JumpKind::Super] {
-                let pad = scale(kind);
-                let [peak, air_mps, again] = pad_jump(run, jump, Some(pad));
-                assert!(
-                    near(peak, plain_peak * pad.up),
-                    "{kind:?}: peak {peak} against {plain_peak} times {}",
-                    pad.up
-                );
-                let pad_mps = plain_mps + JUMP_ROOT_SPEED_MPS * (pad.along - 1.0);
-                assert!(
-                    near(air_mps, pad_mps),
-                    "{kind:?}: {air_mps} m/s against {pad_mps}"
-                );
-                assert!(
-                    near(again, plain_peak),
-                    "{kind:?}: the next jump off the pad is plain: {again}"
-                );
-            }
-        }
-        let high = scale(JumpKind::High);
-        assert!(near(high.along, 1.7) && near(high.up, 12.75), "{high:?}");
-    }
-
     /// Ground at 0 m up to `edge_m` from the origin, far lower past it.
     struct Ledge {
         edge_m: f32,
@@ -6236,75 +6036,6 @@ mod tests {
                 assert!(character.is_jumping(), "it stays the jump");
                 character.step(jump, &ledge, SEA);
             }
-        }
-    }
-
-    /// A pad jump off a ledge (retail `GM_JumpPad_High`, `JumpModScalar` 0.85) falls from its
-    /// top as from an edge: the plain fall's pull, its speed along the ground plane kept (the
-    /// retail pad launches of [`JumpScale`]). A plain jump off the same ledge stays in its jump
-    /// to the floor.
-    #[test]
-    fn a_pad_jump_off_a_ledge_falls_from_its_top_as_from_an_edge_with_keyboard_and_controller() {
-        const PAD_SCALAR: f64 = 0.85;
-        const RUN_RECORDS: usize = 30;
-        /// How far past the body's place at the press the ledge ends, m.
-        const EDGE_AHEAD_M: f32 = 2.0;
-        /// The share a speed or a pull may be off its scale.
-        const SCALE_TOLERANCE: f32 = 0.02;
-        let pad = JumpScale::of(JumpModifier {
-            kind: JumpKind::High,
-            scalar: PAD_SCALAR,
-        });
-        let near = |got: f32, want: f32| (got / want - 1.0).abs() < SCALE_TOLERANCE;
-        for (run, jump) in devices(1, 0, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |keys| keys.jump = true))
-        {
-            // The heights of the fall records and the speed along the ground plane in the jump
-            // and in the fall.
-            let off_ledge = |launch: Option<JumpScale>| {
-                let mut character = Character::new(origin());
-                for _ in 0..RUN_RECORDS {
-                    character.step(run, &Flat, SEA);
-                }
-                let at = character.position();
-                let ledge = Ledge {
-                    edge_m: at.x.hypot(at.y) + EDGE_AHEAD_M,
-                };
-                character.set_jump_pad(launch);
-                character.step(jump, &ledge, SEA);
-                character.set_jump_pad(None);
-                let (mut jump_mps, mut fall_mps) = (0.0, 0.0);
-                let mut fall = Vec::new();
-                for _ in 0..SETTLE {
-                    character.step(jump, &ledge, SEA);
-                    if character.is_grounded() {
-                        return (fall, jump_mps, fall_mps);
-                    }
-                    if character.is_jumping() {
-                        jump_mps = speed(&character);
-                    } else if character.is_lifted() {
-                        fall_mps = speed(&character);
-                        fall.push(character.position().z);
-                    }
-                }
-                panic!("the fall lands");
-            };
-            let (plain_fall, _, _) = off_ledge(None);
-            assert!(plain_fall.is_empty(), "a plain jump stays in its jump");
-            let (fall, jump_mps, fall_mps) = off_ledge(Some(pad));
-            assert!(
-                near(fall_mps, jump_mps),
-                "{fall_mps} m/s in the fall against {jump_mps} in the jump"
-            );
-            let [first, second, third, ..] = fall[..] else {
-                panic!("three fall records: {fall:?}");
-            };
-            let pull = -(third - 2.0 * second + first) / (DT * DT);
-            assert!(
-                near(pull, FALL_GRAVITY_MPS2),
-                "pull {pull} against {FALL_GRAVITY_MPS2}"
-            );
         }
     }
 

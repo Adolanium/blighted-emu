@@ -83,8 +83,10 @@ const NUMBERS: [(i64, &str); 12] = [
         0x1_49f3_4018,
         "javelin.mount-lerp-to-offroad-from-onroad-seconds",
     ),
-    (0x1_49f2_60d8, "javelin.jumppad-scalar-override"),
+    (0x1_49f2_60d8, JUMP_PAD_SCALAR),
 ];
+/// The number that takes the place of a jump pad effect's own scalar when it is not 0.
+pub(super) const JUMP_PAD_SCALAR: &str = "javelin.jumppad-scalar-override";
 
 /// The answer to a read of a setting; `None` for any other call.
 pub(super) fn answer(

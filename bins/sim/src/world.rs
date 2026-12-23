@@ -2902,13 +2902,6 @@ impl SimWorld {
         {
             player.tracked.set_equip_load(load);
         }
-        // A held jump pad effect (a pad's level area, a capture the flag pad) scales the next
-        // jump, as the client's jump state scales its root motion ([`nw_sim_core::JumpScale`]).
-        let jump_pad = player
-            .status_effects
-            .jump_modifier(&self.content.status_effects)
-            .map(nw_sim_core::JumpScale::of);
-        player.tracked.set_jump_pad(jump_pad);
         if player.tracked.position() != server_at {
             // The server kept the player at its last good place (a refused move; a placement
             // puts the tracked body there too). A body in the air goes on in its jump or fall
@@ -13534,12 +13527,11 @@ mod tests {
 
     /// An open world jump pad: a level area of the pad's effect (the `Jump_Pad_Detection`
     /// entity of the pad slices: `GM_JumpPad_High`, `m_removeOnExit` 1, a sphere of 1.4 m). A
-    /// player that stands on it holds the effect and its jump rises as the pad's scale makes it
-    /// (`JumpModType` `High`, `JumpModScalar` 0.85); a player beside it jumps as before. The
-    /// keys and a pad jump by the same input action (`jump`, the space key and `az_a`).
+    /// player on it holds the effect, and its script makes a running jump of it as high as
+    /// retail's (`JumpModType` `High`, `JumpModScalar` 0.85); a player beside it jumps as before.
+    /// The keys and a pad jump by the same input action (`jump`, the space key and `az_a`).
     #[test]
     fn a_jump_on_an_open_world_jump_pad_launches_the_body_and_one_beside_it_does_not() {
-        use nw_sim_core::{CharacterInput, Intent};
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
         use nw_world::effect_areas::{AreaRules, EffectArea};
@@ -13548,21 +13540,21 @@ mod tests {
         const PAD_SCALAR: f64 = 0.85;
         /// The floor of the test world, at the test players' height.
         const GROUND_M: f32 = 50.0;
-        /// Where the test player joins ([`admit_at`]).
-        const PLAYER_X: f32 = 0.0;
+        /// Where the test player joins ([`admit_at`]), off the west border of the test cell.
+        const PLAYER_X: f32 = 5.0;
         const PLAYER_Y: f32 = 10.0;
         /// How far beside the player the pad stands when the player is not on it, m.
         const BESIDE_M: f32 = 5.0;
         const JUMP_RECORD: u16 = 4;
         const LAST_RECORD: u16 = 90;
-        /// The retail standing jump's peak over the floor, m (retail ledger `WEAPON-CODEX`, 1288.9 s,
-        /// own state 53146; the same in 8 of 9 jumps from a stand in 60 ledgers).
-        const PLAIN_PEAK_M: f32 = 1.175;
+        /// The retail running jump's peak over the floor, m (the newchar ledger, record 24186).
+        const PLAIN_PEAK_M: f32 = 0.982;
         /// The retail peak over a `GM_JumpPad_High` pad, m (retail ledger `20261204-151614-142`,
         /// 438.1 s, own state 12434; 13 own launches in two ledgers: 12.71 to 12.72).
         const PAD_PEAK_M: f32 = 12.72;
-        /// The share a peak may be off its scale: the records cut the flight.
-        const SCALE_TOLERANCE: f32 = 0.05;
+        /// How far a peak may be off retail's, m.
+        const PEAK_ROOM_M: f32 = 0.05;
+        const SAYS_JUMP_PAD: u64 = 1 << nw_messages::client_keys::JUMP_PAD_FLAG_BIT;
         const VIEW: LookDir = LookDir {
             yaw: 0.0,
             pitch: 0.3,
@@ -13577,10 +13569,6 @@ mod tests {
                 "jump_mod_scalar": PAD_SCALAR,
             }))
             .expect("the jump pad's effect row");
-        let pad = nw_sim_core::JumpScale::of(nw_content::status_effects::JumpModifier {
-            kind: nw_content::status_effects::JumpKind::High,
-            scalar: PAD_SCALAR,
-        });
         /// The movement check's saved seconds of the committed config (`burst_seconds` 8): a
         /// pad's rise spends the climb budget, more than the test worlds' 1 s holds.
         const CONFIG_BURST_SECONDS: f32 = 8.0;
@@ -13640,66 +13628,46 @@ mod tests {
                 .applications(nw_formats::objectstream::lowercase_crc32(PAD_EFFECT))
                 .is_some();
             assert_eq!(holds, on_pad, "the pad's area gives its effect");
-            let start = world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position();
-            let mut client = nw_sim_core::Character::new(start);
-            client.set_jump_pad(on_pad.then_some(pad));
+            let place = |world: &SimWorld| {
+                let player = world.world.get::<Player>(entity).expect("player");
+                player.tracked.position()
+            };
             let mut before = ClientControls::new(controls.device);
-            let mut peak = start.z;
+            let mut peak = GROUND_M;
             for counter in 1..=LAST_RECORD {
                 let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
                 let jumps = counter == JUMP_RECORD;
-                client.step(
-                    CharacterInput {
-                        intent: Intent {
-                            jump: jumps,
-                            ..Intent::default()
-                        },
-                        yaw: VIEW.yaw,
-                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                    },
-                    &FlatGround(GROUND_M),
-                    OCEAN_LEVEL_M,
-                );
                 let mut record_controls = controls.clone();
                 if jumps {
                     record_controls.keys.push(ClientKey::Jump);
                 }
-                let record = camera_record(
+                let mut record = camera_record(
                     counter,
-                    client.position(),
+                    place(&world),
                     VIEW,
-                    client.velocity(),
+                    [0.0; 2],
                     &record_controls,
                     &before,
                 );
                 before = record_controls;
+                // It says so beside the pad too: the server goes by the effect it holds.
+                record.bit_0 = record.bit_0.map(|flags| flags | SAYS_JUMP_PAD);
                 let _ = world.move_from_input(&a, &[record], input_at);
                 tick(&mut world, input_at);
-                let at = world
-                    .world
-                    .get::<Player>(entity)
-                    .expect("player")
-                    .tracked
-                    .position();
-                peak = peak.max(at.z);
+                peak = peak.max(place(&world).z);
             }
             peak - GROUND_M
         };
-        for controls in [standing(), ClientControls::new(InputDevice::Pad)] {
+        for controls in [running(), pad_running()] {
             let device = controls.device;
             let beside = peak_over_floor(&controls, false);
             assert!(
-                (beside / PLAIN_PEAK_M - 1.0).abs() < SCALE_TOLERANCE,
+                (beside - PLAIN_PEAK_M).abs() < PEAK_ROOM_M,
                 "{device:?}: beside the pad a plain jump: {beside} m"
             );
             let on = peak_over_floor(&controls, true);
             assert!(
-                (on / PAD_PEAK_M - 1.0).abs() < SCALE_TOLERANCE,
+                (on - PAD_PEAK_M).abs() < PEAK_ROOM_M,
                 "{device:?}: on the pad {on} m against {PAD_PEAK_M} m"
             );
         }

@@ -516,11 +516,17 @@ pub enum JumpKind {
 impl JumpKind {
     /// The kind of the cell `name` (any case), if it names one.
     pub fn of(name: &str) -> Option<Self> {
-        match name.trim().to_lowercase().as_str() {
-            "long" => Some(Self::Long),
-            "high" => Some(Self::High),
-            "super" => Some(Self::Super),
-            _ => None,
+        [Self::Long, Self::High, Self::Super]
+            .into_iter()
+            .find(|kind| kind.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The kind's name, lowercase.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::High => "high",
+            Self::Super => "super",
         }
     }
 }

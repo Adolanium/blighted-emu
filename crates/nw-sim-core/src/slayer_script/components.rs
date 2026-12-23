@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use nw_content::character_points::ATTRIBUTE_COUNT;
 use nw_content::generated::Tables;
-use nw_content::status_effects::StatusEffectRules;
+use nw_content::status_effects::{JumpModifier, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
@@ -709,12 +709,14 @@ pub struct ComponentTables {
 }
 
 /// A status effect the client puts on itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PredictedEffect {
     /// The lowercase CRC-32 of each of its categories.
     pub categories: Vec<u32>,
     /// `StackMax`.
     pub most_stacks: u8,
+    /// `JumpModType` and `JumpModScalar`.
+    pub jump: Option<JumpModifier>,
 }
 
 impl ComponentTables {
@@ -798,6 +800,7 @@ impl ComponentTables {
                     let effect = PredictedEffect {
                         categories: categories.map(|name| lowercase_crc32(name)).collect(),
                         most_stacks: rule.stack_max,
+                        jump: rule.jump,
                     };
                     (rule.crc, effect)
                 })
