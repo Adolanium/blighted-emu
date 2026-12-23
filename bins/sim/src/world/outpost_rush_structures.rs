@@ -74,7 +74,7 @@ use bevy_ecs::entity::Entity;
 use nw_content::outpost_structures::{
     OUTPOSTS, StructureRole, StructureSlice, StructureSpawner, Template,
 };
-use nw_content::war_forts::FortStructure;
+use nw_content::war_forts::{FortStructure, SpawnRule};
 use nw_messages::buildables::GUILD_ID_LEN;
 use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::entity_ids::facet_of_raw_id;
@@ -523,6 +523,8 @@ impl OutpostStructure {
             generator_component: None,
             container_component: None,
             members,
+            major: None,
+            rule: SpawnRule::default(),
         })
     }
 
@@ -2205,9 +2207,9 @@ pub(super) mod tests {
              "drop": {"projectile": {"asset": "05932228880d5bdf8fb1cc50513e7c62", "component": 2, "ranged_attack": 275,
                       "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
                       "spawner_facet": {"xor": "0000003700000000", "component": "603842316ab22336"},
-                      "pour": {"component": 18, "delay_s": 0.3}},
+                      "pour": {"component": 18, "delay_s": 0.3, "on_open": true}},
              "area": {"asset": "b488e3f31cb65871baaf312aa2a52dc4", "ownership_component": 3, "position_component": 1,
-                      "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                      "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                       "radius_m": 5.0, "once": false,
                       "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
                       "effects": []}}]}"#;

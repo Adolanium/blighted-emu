@@ -81,6 +81,7 @@ use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
 use content_tool::town_stations::build_town_stations;
+use content_tool::war_forts::build_war_forts;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
@@ -98,8 +99,8 @@ use nw_content::layout::{
     PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
     RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
     SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES,
-    Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WATER,
-    WATER_LEVELS, write_atomic,
+    Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS,
+    WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -401,6 +402,10 @@ enum Command {
     /// Writes the shot entity file: the projectile slice, attack and speed of each damage row that
     /// a player's shot hits with, from the game paks and the merged content bundle.
     ShotEntities,
+    /// Writes the war fort table (`wars/war-forts.json`): each fort with its points, structures
+    /// and arrivals, and what each siege slice does, from the game paks and the merged content
+    /// bundle.
+    WarForts,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -982,6 +987,21 @@ fn run_step(
             );
             vec![FileRef::build(SHOT_ENTITIES)]
         }
+        Step::WarForts => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_war_forts(&paks()?, &tables, layout)?;
+            println!(
+                "{}: forts of the territories {:?} with {} structures, {} structure kinds, {} \
+                 turret kinds, {} level droppers",
+                report.path.display(),
+                report.territories,
+                report.structures,
+                report.structure_kinds,
+                report.turret_kinds,
+                report.level_droppers
+            );
+            vec![FileRef::build(WAR_FORTS)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -1214,6 +1234,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
         Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
+        Command::WarForts => with_build_levels(Step::WarForts)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,

@@ -75,9 +75,7 @@ impl WarInstances {
             if !open || self.opened.contains_key(&war.war) || self.opening.contains(&war.war) {
                 continue;
             }
-            // A fort of an invasion capture only has no capture point: no war runs there.
-            let fort = forts.fort(war.territory);
-            if fort.is_none_or(|fort| fort.is_invasion_fort() && !war.is_invasion()) {
+            if forts.fort(war.territory).is_none() {
                 continue;
             }
             let members: Vec<Uuid> = war.roster().map(|(character, _)| character).collect();
@@ -149,7 +147,7 @@ mod tests {
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [{"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [5902.48, 5428.12, 57.7], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#;
 
@@ -248,7 +246,7 @@ mod tests {
         let mut wars = WarInstances::default();
         assert!(
             wars.due(&[war(12)], &forts, STARTS_MS).is_empty(),
-            "no capture shows the fort"
+            "the territory has no fort"
         );
         let mut empty = war(8);
         empty.signups.clear();
@@ -263,15 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn an_invasion_fort_takes_only_an_invasion_from_its_own_lead() {
-        let start = FORTS.find("\"points\": [").expect("points");
-        let invasion_fort = format!("{}\"points\": []}}]}}", &FORTS[..start]);
-        let forts = WarForts::parse(&invasion_fort).expect("forts");
+    fn an_invasion_opens_from_its_own_lead() {
+        let forts = WarForts::parse(FORTS).expect("forts");
         let mut wars = WarInstances::default();
-        assert!(
-            wars.due(&[war(8)], &forts, STARTS_MS).is_empty(),
-            "no war at an invasion fort"
-        );
         let invasion = TerritoryWar {
             attacker: nw_db::NO_ATTACKER,
             ..war(8)

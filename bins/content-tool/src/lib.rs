@@ -69,6 +69,7 @@ pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
 pub mod town_stations;
+pub mod war_forts;
 pub mod water;
 pub mod world;
 

@@ -124,6 +124,14 @@ pub enum ToolError {
         /// What it lacks.
         part: &'static str,
     },
+    /// A siege slice lacks a part.
+    #[error("{path} has no {part}")]
+    SiegeSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
     /// A component state cannot be written.
     #[error(transparent)]
     State(#[from] nw_messages::MessageError),

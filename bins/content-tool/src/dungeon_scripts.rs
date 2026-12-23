@@ -456,13 +456,15 @@ fn is_capitals_of(path: &str, folder: &str) -> bool {
 }
 
 /// A capital of a level whose slice is a level script.
-struct ScriptCapital {
+pub(crate) struct ScriptCapital {
     /// The pak path of its slice.
-    script: String,
+    pub(crate) script: String,
     /// Its GUID text.
-    guid: String,
+    pub(crate) guid: String,
+    /// Its slice asset id text.
+    pub(crate) asset: String,
     /// Its place.
-    place: Transform,
+    pub(crate) place: Transform,
 }
 
 /// The folders of the levels that have capitals.
@@ -490,7 +492,7 @@ pub(crate) fn script_placements(
 }
 
 /// The capitals of level `folder` whose slice is a level script of `wanted`.
-fn script_capitals(
+pub(crate) fn script_capitals(
     index: &PakIndex,
     folder: &str,
     wanted: impl Fn(&str) -> bool,
@@ -509,6 +511,7 @@ fn script_capitals(
                 found.push(ScriptCapital {
                     script,
                     guid: capital.id,
+                    asset: capital.slice_asset_id,
                     place: Transform::placed(
                         capital.position,
                         capital.rotation,
@@ -2848,6 +2851,7 @@ mod tests {
         let capital = ScriptCapital {
             script: SCRIPT.to_owned(),
             guid: "f6593b66-abc3-7460-7a4d-5afaeb8b2620".to_owned(),
+            asset: String::new(),
             place: Transform::placed(
                 [100.0, 200.0, 50.0],
                 [0.0, 0.0, half_turn.sin(), half_turn.cos()],

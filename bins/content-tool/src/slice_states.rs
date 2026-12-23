@@ -76,7 +76,7 @@ const ALIGNMENT_HEAD: [u8; 2] = [0x01, 0x01];
 /// The lowest alignment mode sent.
 const LOWEST_ALIGNMENT_MODE: u32 = 1;
 /// The list version of a state's first list.
-const FIRST_LIST_VERSION: u64 = 2;
+pub const FIRST_LIST_VERSION: u64 = 2;
 /// The list version of a timeline that started right after its spawn.
 const STARTED_LIST_VERSION: u64 = 3;
 /// A timeline's `Environment`: the client runs it with the server, or the server alone does.
@@ -88,7 +88,7 @@ const BEAM_LIST_HEAD: [u8; 4] = [0x01, 0x01, 0x00, 0x01];
 /// Bytes of one beam element, all zero until a beam fires.
 const BEAM_ELEMENT_LEN: usize = 74;
 /// The buildable state of a whole structure (`eBuildableState` 5, `Complete`).
-const BUILT: u8 = 5;
+pub const BUILT: u8 = 5;
 /// The ammunition of a projectile spawner that uses none.
 const NO_AMMO: u16 = u16::MAX;
 /// The permission rules a structure allows (`m_canBe...`), and that of one which names none.

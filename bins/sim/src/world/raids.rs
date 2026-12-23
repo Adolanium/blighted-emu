@@ -220,10 +220,10 @@ impl SimWorld {
             else {
                 continue;
             };
-            let Some([x, y, z]) = fort.arrival(side) else {
+            let Some(place) = self.war_arrival(fort, side) else {
                 continue;
             };
-            self.invite_to_war_raid(entity, war, target.clone(), Position { x, y, z });
+            self.invite_to_war_raid(entity, war, target.clone(), place);
         }
     }
 
@@ -571,7 +571,10 @@ mod tests {
         "arrivals": [{"side": 1, "position": [6001.5, 5291.0, 56.6]}],
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
-        "points": []}]}"#;
+        "points": [{"number": 4, "asset": "33333333333333333333333333333333",
+          "gde_ref": "44444444444444444444444444444444", "facet": {"xor": "0000000000000000", "component": "0000000000000001"},
+          "place": [5902.5, 5428.1, 57.7], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
+          "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#;
 
     #[test]
     fn a_player_placed_after_the_instance_opened_gets_its_invite_at_the_next_read() {

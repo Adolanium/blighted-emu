@@ -653,6 +653,13 @@ impl Territories {
         &self.dominion
     }
 
+    /// The darkness and the upgrades are read as `dominion`.
+    #[cfg(test)]
+    pub(super) fn set_dominion(&mut self, dominion: super::invasions::Dominion) {
+        self.dominion_read = true;
+        self.dominion = dominion;
+    }
+
     /// The owner of the claim of `territory`; `None` when no company owns it.
     pub(super) fn owner(&self, territory: u16) -> Option<&ClaimOwner> {
         self.owners.get(&territory)

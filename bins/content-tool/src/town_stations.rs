@@ -548,7 +548,7 @@ pub(crate) fn place_member(component: u8, place: &Transform) -> Option<String> {
 }
 
 /// The root element of the pak entry `path`.
-fn entry_root(index: &PakIndex, path: &str) -> Result<Element, ToolError> {
+pub(crate) fn entry_root(index: &PakIndex, path: &str) -> Result<Element, ToolError> {
     index
         .read_each(&[path.to_owned()], slice_root)
         .pop()

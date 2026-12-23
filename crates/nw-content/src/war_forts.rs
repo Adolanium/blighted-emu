@@ -1,42 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The forts of the territory wars (wars and sieges study 2026-11-12, findings
-//! `2026-11-12-wars-and-sieges.md`, section "The framed instance and the war fight"): for each
-//! fort that a retail war capture shows, the frame of its war instance, where the players of
-//! each side arrived, the siege data entity and the four capture points with their spawn cards.
+//! The forts of the territory wars: for each fort its frame, where the players of each side
+//! arrive, its siege data entity, its capture points and its siege structures, and the kinds of
+//! siege structures with what each one does. `content-tool war-forts` makes the table from the
+//! game paks ([`rows`] is its file form).
 //!
-//! Observed (the `warforts` bin of the capture tools over every retail ledger with the siege
-//! warfare data, 4103): a war runs in an instance of the open world level whose 1635 names
-//! `NewWorld_VitaeEterna` with a 512 m frame and a private phase (`arvaysa_ES_attacker_war_45vs45`
-//! 1783536302144, frame 5632, 5120, 512, 512). Each of the six forts of the war captures
-//! (territories 4, 8, 10, 11, 15, 17) has its frame at the 512 m grid square that holds its claim
-//! point, and its claim point (number [`CLAIM_POINT_NUMBER`]) at the territory's claim position.
-//! Inside the instance retail spawns a group with the siege data (card and 4103) and, for each
-//! capture point, a group of its card, its place, its ownership and its 333 state; the 4103 keys
-//! a point by the first eight bytes of its `GdeRef` read as a little-endian `u64`
-//! ([`FortPoint::key`]), and the point's 4062 names the point's facet id and that key.
+//! Observed (wars and sieges study 2026-11-12, the retail war captures): a war runs in an instance
+//! of the open world level whose 1635 names `NewWorld_VitaeEterna` with a 512 m frame and a
+//! private phase. The frame is the 512 m grid square that holds the fort's claim point (number
+//! [`CLAIM_POINT_NUMBER`]). Inside the instance retail spawns a group with the siege data (card
+//! and 4103) and, for each capture point, a group of its card, its place, its ownership and its
+//! 333 state; the 4103 keys a point by the first eight bytes of its `GdeRef` read as a
+//! little-endian `u64` ([`FortPoint::key`]), and the point's 4062 names the point's facet and that
+//! key. An invasion's instance has the frame and the gates but no capture point.
 //!
-//! The table file is mined from the captures (no tracked file holds capture data): a fort that no
-//! capture shows has no entry, and it gets no war instance. The invasion forts (territories 2, 5
-//! and 16) showed a frame but no capture point in the instance: their entries have no point
-//! ([`WarFort::is_invasion_fort`]), and only an invasion runs there.
-//!
-//! **Turrets** (turret study 2026-11-12): each fort lists the turrets its war capture showed in
-//! the frame ([`FortStructure`]: territory 4 13, 8 18, 10 13, 11 12 repeaters, 15 three cannons, 17
-//! none seen), each with the members of its first state as retail sent them; the table's turret
-//! kinds ([`TurretKind`]) hold the values of each turret slice (`slices/structures/siege/`: the
-//! `TurretComponent` and `ProjectileSpawnerComponent` fields, the ranged attack database's range
-//! and radius of the spawner's attack, the ammo of its `AddAmmo` and the health of its `AddHealth`
-//! interaction option) and the facet rule of its turret and spawner components ([`FacetRule`],
-//! Observed on the four turrets whose calls the captures hold).
-//!
-//! **Siege structures** (siege structure study 2026-11-12): the fort's list holds every siege
-//! structure retail showed in the frame ([`FortStructure`]: the turrets, the fire barrel droppers,
-//! the horns of resilience and the supply generators), and the table's structure kinds
-//! ([`StructureKind`]) every defensive structure and generator slice of the asset catalog with
-//! the first group retail sent of it in any ledger (its template for a new build; Observed: the
-//! T3 ballista and explosive launcher only in `fort-equipements-territory`, the T1 repeater and the
-//! T1 and T2 explosive launchers in no ledger). The build costs and the supply generator recipes
-//! come from the data tables ([`SiegeBlueprints`]).
+//! **Structures**: a fort's slice names each structure with the territory upgrade it follows, the
+//! lowest tier that has it, its slice at each tier and when it stands ([`SpawnRule`]). The gates
+//! follow the upgrade `FortGates`, the empty defense sockets `FortHardPoints`; a defender builds
+//! on a socket ([`WarForts::replacement`]). The structures of the war camp in the fort's frame
+//! are the attackers'. Turret kinds ([`TurretKind`]) hold the values of each turret slice
+//! (`slices/structures/siege/`: the `TurretComponent` and `ProjectileSpawnerComponent` fields, the
+//! ranged attack database's range and radius of the spawner's attack, the ammo of its `AddAmmo`
+//! and the health of its `AddHealth` interaction option) and the facet rule of its turret and
+//! spawner components ([`FacetRule`]); structure kinds ([`StructureKind`]) every siege structure
+//! slice with the first state of its components (the template for a build). The build costs and the
+//! supply generator recipes come from the data tables ([`SiegeBlueprints`]).
 //!
 //! **Outpost Rush vats** (game mode helper B16, 2026-11-13): the burning oil vats of the Outpost
 //! Rush layouts (`or_turretfire`, `or_turretfire_trench`) are structure kinds too, T1 fire
@@ -46,12 +33,16 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
-
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::layout::{ContentLayout, WAR_FORTS};
+use rows::{
+    AreaRow, FacetRow, FortRow, KindRow, ProjectileRow, StructureKindRow, StructureRow, TableFile,
+    TimerRow, WeaponRow,
+};
+
+pub mod rows;
 
 /// The bytes of an asset id and of a `GdeRef`.
 pub const ID_LEN: usize = 16;
@@ -103,232 +94,8 @@ pub enum WarFortsError {
     },
 }
 
-#[derive(Deserialize)]
-struct TableFile {
-    forts: Vec<FortRow>,
-    #[serde(default)]
-    turret_kinds: Vec<KindRow>,
-    #[serde(default)]
-    structure_kinds: Vec<StructureKindRow>,
-    #[serde(default)]
-    level_droppers: Vec<LevelDropperRow>,
-    #[serde(default)]
-    encounter_turrets: Vec<StructureRow>,
-}
-
-#[derive(Deserialize)]
-struct LevelDropperRow {
-    capital: String,
-    #[serde(default)]
-    members_inferred: bool,
-    structure: StructureRow,
-    kind: StructureKindRow,
-}
-
-#[derive(Deserialize)]
-struct StructureRow {
-    asset: String,
-    gde_ref: String,
-    #[serde(default)]
-    place: [f32; 3],
-    #[serde(default)]
-    yaw: f32,
-    #[serde(default)]
-    side: Option<u8>,
-    card_component: u64,
-    #[serde(default)]
-    turret_component: Option<u64>,
-    interact_component: Option<u64>,
-    spawner_component: Option<u64>,
-    ownership_component: Option<u64>,
-    #[serde(default)]
-    generator_component: Option<u64>,
-    #[serde(default)]
-    container_component: Option<u64>,
-    members: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct StructureKindRow {
-    asset: String,
-    slice: String,
-    template: Option<StructureRow>,
-    #[serde(default)]
-    template_inferred: bool,
-    #[serde(default)]
-    trigger: Option<FacetRow>,
-    #[serde(default)]
-    use_timers: Option<Vec<TimerRow>>,
-    #[serde(default)]
-    drop: Option<DropRow>,
-    #[serde(default)]
-    area: Option<AreaRow>,
-    #[serde(default)]
-    use_interact: Option<u64>,
-    #[serde(default)]
-    gate: Option<GateRow>,
-    #[serde(default)]
-    weapon: Option<WeaponRow>,
-}
-
-#[derive(Deserialize)]
-struct WeaponRow {
-    kind: u32,
-    xor: String,
-}
-
-#[derive(Deserialize)]
-struct GateRow {
-    physical_radius_m: Option<f32>,
-    repair_delay: Option<TimerRow>,
-    #[serde(default)]
-    door_interact: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TimerRow {
-    component: u64,
-    delay_s: f32,
-    /// Older tables have no flag: every timer they hold starts at once.
-    #[serde(default = "starts_at_once")]
-    on_open: bool,
-}
-
-/// The start flag of a timer row of a table that names none.
-const fn starts_at_once() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct DamageRow {
-    table: String,
-    row: String,
-    base_damage: u32,
-    rate_s: f32,
-}
-
-#[derive(Deserialize)]
-struct AreaRow {
-    asset: String,
-    ownership_component: Option<u64>,
-    position_component: Option<u64>,
-    timers: Vec<TimerRow>,
-    radius_m: Option<f32>,
-    once: bool,
-    damage: Option<DamageRow>,
-    effects: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct DropRow {
-    projectile: ProjectileRow,
-    ownership_component: Option<u64>,
-    gravity_mps2: f32,
-    spawner_facet: FacetRow,
-    pour: TimerRow,
-}
-
-#[derive(Deserialize)]
-struct FacetRow {
-    xor: String,
-    component: String,
-}
-
-#[derive(Deserialize)]
-struct ProjectileRow {
-    asset: String,
-    component: u64,
-    ranged_attack: u64,
-    damage_table_crc: u32,
-    row_index: u16,
-}
-
-#[derive(Deserialize)]
-struct KindRow {
-    asset: String,
-    slice: String,
-    hold_to_fire: bool,
-    repeat_fire_delay_s: f32,
-    fire_speed_mps: f32,
-    yaw_max_deg: f32,
-    pitch_min_deg: f32,
-    pitch_max_deg: f32,
-    heat_capacity: f32,
-    heat_gain_per_s: f32,
-    heat_loss_per_s: f32,
-    heat_loss_delay_s: f32,
-    fire_cooldown_s: f32,
-    gravity_mps2: f32,
-    uses_ammo: bool,
-    max_ammo: u16,
-    #[serde(default)]
-    ammo_refill: Option<u16>,
-    repair_health: f32,
-    damage_table: String,
-    damage_row: String,
-    range_m: f32,
-    radius_m: f32,
-    turret_facet: FacetRow,
-    spawner_facet: FacetRow,
-    projectile: Option<ProjectileRow>,
-    #[serde(default)]
-    area: Option<AreaRow>,
-    #[serde(default)]
-    ammo_effect: Option<String>,
-    #[serde(default)]
-    weapon: Option<WeaponRow>,
-}
-
-#[derive(Deserialize)]
-struct FortRow {
-    territory: u16,
-    frame: [f32; 4],
-    arrivals: Vec<ArrivalRow>,
-    siege: SiegeRow,
-    points: Vec<PointRow>,
-    #[serde(default)]
-    structures: Vec<StructureRow>,
-    #[serde(default)]
-    major_structures: Vec<MajorRow>,
-}
-
-#[derive(Deserialize)]
-struct MajorRow {
-    gde_ref: String,
-    kind: u32,
-}
-
-#[derive(Deserialize)]
-struct ArrivalRow {
-    side: u8,
-    position: [f32; 3],
-}
-
-#[derive(Deserialize)]
-struct SiegeRow {
-    asset: String,
-    gde_ref: String,
-    card_component: u64,
-    state_component: u64,
-}
-
-#[derive(Deserialize)]
-struct PointRow {
-    number: u32,
-    asset: String,
-    gde_ref: String,
-    facet: String,
-    place: [f32; 3],
-    kind: u8,
-    position: String,
-    card_component: u64,
-    position_component: u64,
-    ownership_component: u64,
-    point_component: u64,
-}
-
-/// Where a player of a side arrived in a war instance (Observed: the capture player's first place
-/// inside the frame after the instance's 1635).
+/// Where a player of a side arrives in a war instance: a respawn point of the fort (the
+/// defenders') or of its war camp (the attackers').
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Arrival {
     /// [`SIDE_ATTACKER`] or [`SIDE_DEFENDER`].
@@ -359,13 +126,13 @@ pub struct FortPoint {
     pub asset: [u8; ID_LEN],
     /// Its `GdeRef`.
     pub gde_ref: [u8; ID_LEN],
-    /// The facet id of its 4062 and 4063.
-    pub facet: u64,
+    /// The facet rule of its 4062 and 4063.
+    pub facet: FacetRule,
     /// Its place (the 333 cold data's).
     pub place: [f32; 3],
-    /// Its kind in its first 333 state of the instance.
+    /// Its kind when the war starts.
     pub kind: u8,
-    /// Its place state as one bundle member's bytes (component, class, body), as retail sent it.
+    /// Its place state as one bundle member's bytes (component, class, body).
     pub position: Vec<u8>,
     /// The component of its card.
     pub card_component: u64,
@@ -408,28 +175,10 @@ pub struct WarFort {
     /// Its siege structures: turrets, droppers, horns, supply generators, fort gates and war
     /// camp gates.
     pub structures: Vec<FortStructure>,
-    /// Its major structures: the entries of the siege data's `fortMajorStructureStates`.
-    pub major_structures: Vec<MajorStructure>,
 }
 
-/// A major structure of a fort (4103 child 2, `fortMajorStructureStates`): a fort gate.
-///
-/// Observed (`RS_offensive_war`, the five fort gates of territory 15): each entry is keyed by
-/// its gate's facet entity ([`FortStructure::facet_entity`]), with the gate's place, a kind of
-/// its own (5 to 9, one per gate, not by size: Unknown meaning, mined per gate), its health in
-/// percent (100, 85, 66, 43, 32, 0 as the gates fell) and a byte that is the gate's buildable
-/// state (5 whole, 6 broken: the `l_t2` gate's entry went to 0 and 6 when it broke, 933.736 s).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MajorStructure {
-    /// The `GdeRef` of its gate.
-    pub gde_ref: [u8; ID_LEN],
-    /// Its kind in the siege data.
-    pub kind: u32,
-}
-
-/// One siege structure of a fort, as its war capture showed it first (or, as the template of a
-/// [`StructureKind`], as retail first sent its slice anywhere: then its place, facing and side
-/// are not used).
+/// One siege structure of a fort or of its war camp, as its slice shows it first (or, as the
+/// template of a [`StructureKind`], anywhere: then its place, facing and side are not used).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FortStructure {
     /// Its slice asset (a [`StructureKind`]; a turret's is also a [`TurretKind`]).
@@ -461,10 +210,58 @@ pub struct FortStructure {
     /// The component of its container state (1755).
     pub container_component: Option<u64>,
     /// Every other member of its first state (place, vitals, damage receiver, buildable
-    /// controller, status effects, container, placement obstruction, delayed events, its turret,
-    /// interact and projectile spawner states), each as one bundle member's bytes, as retail sent
-    /// it.
+    /// controller, container, placement obstruction, delayed events, its turret, interact and
+    /// projectile spawner states), each as one bundle member's bytes.
     pub members: Vec<Vec<u8>>,
+    /// Its kind in the siege data's `fortMajorStructureStates` (4103 child 2), for a fort gate:
+    /// its spawner's `m_fortSpawnId`.
+    ///
+    /// Observed (`RS_offensive_war`, the five fort gates of territory 15): each entry is keyed by
+    /// its gate's facet entity ([`Self::facet_entity`]), with the gate's place, its kind (5 to 9,
+    /// one per gate), its health in percent (100, 85, 66, 43, 32, 0 as the gates fell) and a
+    /// byte that is the gate's buildable state (5 whole, 6 broken: the `l_t2` gate's entry went
+    /// to 0 and 6 when it broke, 933.736 s).
+    pub major: Option<u32>,
+    /// When it stands, and as which slice.
+    pub rule: SpawnRule,
+}
+
+/// When a structure of a fort stands and as which slice: its row in the fort's `m_fortSpawns`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnRule {
+    /// The territory upgrade it follows (`m_settlementProgressionCategory`); `None` for one
+    /// that follows none.
+    pub upgrade: Option<u8>,
+    /// The upgrade's lowest tier that has it (`m_settlementProgressionRequiredLevel`).
+    pub required_level: u8,
+    /// Its slice asset at each tier (`m_settlementProgressionLevelSliceOverrides`); empty for
+    /// one slice at all of them.
+    pub levels: Vec<[u8; ID_LEN]>,
+    /// `m_activeCondition`. Inferred from the rows of the 13 forts: 0 always, 3 while a faction
+    /// controls the fort (its control point and that one's gates), 4 in a siege (the fort
+    /// gates), 6 in a war alone (the capture points).
+    pub condition: u32,
+}
+
+/// The conditions of a [`SpawnRule`] that hold in every siege.
+const SIEGE_CONDITIONS: [u32; 2] = [0, 4];
+
+impl SpawnRule {
+    /// The slice asset it stands as in a siege where each upgrade has the tier `tier` gives
+    /// (`own` with no slice of the tier); `None` when it does not stand.
+    pub fn asset_at(&self, own: [u8; ID_LEN], tier: impl Fn(u8) -> u8) -> Option<[u8; ID_LEN]> {
+        let tier = self.upgrade.map_or(0, tier);
+        if tier < self.required_level || !SIEGE_CONDITIONS.contains(&self.condition) {
+            return None;
+        }
+        let highest = self.levels.len().saturating_sub(1);
+        Some(
+            self.levels
+                .get(usize::from(tier).min(highest))
+                .copied()
+                .unwrap_or(own),
+        )
+    }
 }
 
 impl FortStructure {
@@ -729,28 +526,15 @@ impl SiegeWeaponRule {
 }
 
 impl WarFort {
-    /// Whether it is the fort of an invasion capture only: it has no capture point, so no war
-    /// runs there (a war needs its claim point).
-    pub fn is_invasion_fort(&self) -> bool {
-        self.points.is_empty()
-    }
-
-    /// Where a player of `side` arrives: the first Observed arrival of its side, else the first
-    /// Observed arrival of the fort (Inferred: the spawn camps of the sides are Unknown).
-    pub fn arrival(&self, side: u8) -> Option<[f32; 3]> {
-        self.arrivals
+    /// Where a player of `side` arrives: one of its side's spawn points, by `roll` (Inferred:
+    /// retail picks one at random).
+    pub fn arrival(&self, side: u8, roll: usize) -> Option<[f32; 3]> {
+        let points: Vec<_> = self
+            .arrivals
             .iter()
-            .find(|arrival| arrival.side == side)
-            .or_else(|| self.arrivals.first())
-            .map(|arrival| arrival.position)
-    }
-
-    /// The siege data kind of the major structure whose gate is `gde_ref`.
-    pub fn major_kind(&self, gde_ref: &[u8; ID_LEN]) -> Option<u32> {
-        self.major_structures
-            .iter()
-            .find(|major| &major.gde_ref == gde_ref)
-            .map(|major| major.kind)
+            .filter(|arrival| arrival.side == side)
+            .collect();
+        Some(points.get(roll.checked_rem(points.len())?)?.position)
     }
 
     /// Whether `at` is in one of the boxes of the fort's gates where no attacker places a weapon
@@ -863,6 +647,9 @@ pub enum StructureRole {
     /// A rest tent of a war camp (`siege_restcamp`): a side's players rest at it (Observed,
     /// `everfall_war` 80.766 s).
     RestTent,
+    /// An empty defense socket of a fort (`siege_defensesocket`): a defender builds one of
+    /// [`DEFENSE_CHOICES`] on it.
+    DefenseSocket,
 }
 
 /// The defensive structures of a 2646 build by its choice (Observed, `fort-equipements-territory`:
@@ -894,6 +681,19 @@ const LEVEL_DROPPER_TIER: u8 = 1;
 /// The name of the war camps' rest tent and its tier (its master name is `@TentT2_MasterName`).
 const REST_TENT: &str = "siege_restcamp";
 const REST_TENT_TIER: u8 = 2;
+/// The name of the empty defense socket and its tier (one slice for every tier).
+const DEFENSE_SOCKET: &str = "siege_defensesocket";
+const DEFENSE_SOCKET_TIER: u8 = 1;
+/// The territory upgrades of the siege structures (`SettlementProgressionCategory`:
+/// `BallistaUpgrade`, `FireBarrelUpgrade`, `RepeaterUpgrade`, `HornUpgrade`, `ExplosiveUpgrade`).
+const BALLISTA_UPGRADE: u8 = 13;
+const FIRE_BARREL_UPGRADE: u8 = 14;
+const REPEATER_UPGRADE: u8 = 15;
+const HORN_UPGRADE: u8 = 16;
+const EXPLOSIVE_UPGRADE: u8 = 17;
+/// The tier of a siege structure at level 0 of its upgrade, and the last one.
+const FIRST_STRUCTURE_TIER: u8 = 1;
+const LAST_STRUCTURE_TIER: u8 = 3;
 /// The tier part of a slice name, and the parts that name each role.
 const TIER_PREFIX: &str = "_t";
 const ROLE_PARTS: [(&str, StructureRole); 9] = [
@@ -921,6 +721,9 @@ impl StructureRole {
         }
         if name.starts_with(REST_TENT) {
             return Some((Self::RestTent, REST_TENT_TIER));
+        }
+        if name.starts_with(DEFENSE_SOCKET) {
+            return Some((Self::DefenseSocket, DEFENSE_SOCKET_TIER));
         }
         // A platform's own name also holds the weapon (`platform_t3_repeater`): the platform
         // part goes first.
@@ -950,11 +753,27 @@ impl StructureRole {
             Self::FireBarrelDropper => "DropperFireBarrel",
             Self::HornOfResilience => "SupportHornOfResilience",
             Self::SupplyGenerator => return Some(format!("Siege_SupplyGenerator_T{tier}")),
-            Self::Platform | Self::FortGate | Self::WarCampGate | Self::RestTent => {
-                return None;
-            }
+            Self::Platform
+            | Self::FortGate
+            | Self::WarCampGate
+            | Self::RestTent
+            | Self::DefenseSocket => return None,
         };
         Some(format!("{name}T{tier}"))
+    }
+
+    /// The territory upgrade whose level is the tier of the role's structure on a fort's socket
+    /// (`settlementprogression.sprd`: levels 0 to 2 are the T1 to T3 slices); `None` for a role
+    /// no socket takes.
+    pub const fn upgrade(self) -> Option<u8> {
+        match self {
+            Self::Ballista => Some(BALLISTA_UPGRADE),
+            Self::Repeater => Some(REPEATER_UPGRADE),
+            Self::ExplosiveLauncher => Some(EXPLOSIVE_UPGRADE),
+            Self::FireBarrelDropper => Some(FIRE_BARREL_UPGRADE),
+            Self::HornOfResilience => Some(HORN_UPGRADE),
+            _ => None,
+        }
     }
 }
 
@@ -969,13 +788,9 @@ pub struct StructureKind {
     pub role: StructureRole,
     /// Its tier, 1 to 3.
     pub tier: u8,
-    /// The first group retail sent of it (its card's component, its members); `None` when no
-    /// ledger holds one.
+    /// Its slice's card component and the first state of its components; `None` for a slice
+    /// that nothing builds.
     pub template: Option<FortStructure>,
-    /// The template is not retail's: no capture holds the kind, and the table built it from
-    /// the template of its role at another tier with the vitals and buildable members of its
-    /// own tier (Inferred; the T1 and T2 explosive launchers).
-    pub template_inferred: bool,
     /// The facet rule of its trigger component (the 3135 of a use), for a structure a player
     /// uses with a trigger (a dropper, a horn).
     pub trigger: Option<FacetRule>,
@@ -1203,10 +1018,8 @@ impl SiegeBlueprints {
 pub struct LevelDropper {
     /// Its capital's GUID.
     pub capital: String,
-    /// Its entity: the capital's slice asset, place and facing, its first retail members.
+    /// Its entity: the capital's slice asset, place and facing, the first state of its components.
     pub structure: FortStructure,
-    /// Its members are another level dropper's (no capture shows it; Inferred).
-    pub members_inferred: bool,
     /// Its slice's use parts (trigger, pour, drop, area, use interact).
     pub kind: StructureKind,
 }
@@ -1269,7 +1082,6 @@ impl WarForts {
                     Ok(LevelDropper {
                         capital: row.capital,
                         structure,
-                        members_inferred: row.members_inferred,
                         kind: kind?,
                     })
                 })
@@ -1307,8 +1119,7 @@ impl WarForts {
     }
 
     /// The template and the kind of the turret of slice `slice` (its pak path) that an
-    /// instance's encounter spawns (the template is the first group retail sent of it: the Isle
-    /// of Night ballista, `ION-a9280e800e2eccdc` 440.476 s); `None` when no capture holds one.
+    /// instance's encounter spawns (the Isle of Night ballista); `None` for another slice.
     pub fn encounter_turret(&self, slice: &str) -> Option<(&FortStructure, &TurretKind)> {
         let kind = self
             .kinds
@@ -1354,20 +1165,30 @@ impl WarForts {
             .find(|kind| &kind.asset == asset)
     }
 
-    /// The structure a 2646 build of `choice` on a structure of slice `asset` makes: the
-    /// [`DEFENSE_CHOICES`] role of the choice at the tier of `asset`'s kind (Observed for T3;
-    /// Inferred: a T1 or T2 socket builds the same roles of its own tier). `None` for a choice
-    /// out of the list, a structure of no defensive kind, or a kind no slice has. Only war fort
-    /// structures build and are built ([`StructureKind::is_war_siege`]).
-    pub fn replacement(&self, asset: &[u8; ID_LEN], choice: u32) -> Option<&StructureKind> {
+    /// The structure a 2646 build of `choice` on a structure or socket of slice `asset` makes:
+    /// the [`DEFENSE_CHOICES`] role of the choice at the tier `level_of` gives for the level of
+    /// its territory upgrade ([`StructureRole::upgrade`]). `None` for a choice out of the list,
+    /// a structure of no defensive kind, or a kind no slice has. Only war fort structures build
+    /// and are built ([`StructureKind::is_war_siege`]).
+    pub fn replacement(
+        &self,
+        asset: &[u8; ID_LEN],
+        choice: u32,
+        level_of: impl Fn(u8) -> u8,
+    ) -> Option<&StructureKind> {
         let old = self.structure_kind(asset)?;
-        if !DEFENSE_CHOICES.contains(&old.role) || !old.is_war_siege() {
+        let takes_a_build =
+            old.role == StructureRole::DefenseSocket || DEFENSE_CHOICES.contains(&old.role);
+        if !takes_a_build || !old.is_war_siege() {
             return None;
         }
         let role = *DEFENSE_CHOICES.get(usize::try_from(choice).ok()?)?;
+        let tier = FIRST_STRUCTURE_TIER
+            .saturating_add(level_of(role.upgrade()?))
+            .min(LAST_STRUCTURE_TIER);
         self.structure_kinds
             .iter()
-            .find(|kind| kind.role == role && kind.tier == old.tier && kind.is_war_siege())
+            .find(|kind| kind.role == role && kind.tier == tier && kind.is_war_siege())
     }
 
     /// The turret kind of slice asset `asset`.
@@ -1375,7 +1196,7 @@ impl WarForts {
         self.kinds.iter().find(|kind| &kind.asset == asset)
     }
 
-    /// The fort of `territory`, when a capture shows it.
+    /// The fort of `territory`.
     pub fn fort(&self, territory: u16) -> Option<&WarFort> {
         self.forts.iter().find(|fort| fort.territory == territory)
     }
@@ -1408,6 +1229,14 @@ fn id_of(territory: u16, text: &str) -> Result<[u8; ID_LEN], WarFortsError> {
     bytes
         .try_into()
         .map_err(|_| WarFortsError::Len { territory, len })
+}
+
+/// The id of an entity whose row names none: the sim names it when it makes it.
+pub const UNNAMED: [u8; ID_LEN] = [0; ID_LEN];
+
+/// The `GdeRef` in hex `text`; [`UNNAMED`] for none.
+fn gde_ref_of(territory: u16, text: Option<&str>) -> Result<[u8; ID_LEN], WarFortsError> {
+    text.map_or(Ok(UNNAMED), |text| id_of(territory, text))
 }
 
 /// The big-endian `u64` in hex `text`.
@@ -1514,7 +1343,6 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
     let territory = row.territory;
     let bytes = |text: &str| bytes_of(territory, text);
     let id = |text: &str| id_of(territory, text);
-    let facet = |text: &str| facet_of(territory, text);
     let structures = row
         .structures
         .into_iter()
@@ -1527,8 +1355,8 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
             Ok(FortPoint {
                 number: point.number,
                 asset: id(&point.asset)?,
-                gde_ref: id(&point.gde_ref)?,
-                facet: facet(&point.facet)?,
+                gde_ref: gde_ref_of(territory, point.gde_ref.as_deref())?,
+                facet: rule_of(&point.facet)?,
                 place: point.place,
                 kind: point.kind,
                 position: bytes(&point.position)?,
@@ -1540,10 +1368,7 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
         })
         .collect::<Result<Vec<_>, WarFortsError>>()?;
     points.sort_by_key(|point| point.number);
-    // An invasion fort has no capture point (Observed: the instances of `invasion`,
-    // `Reekwater_Invasion` and `Playthrough_Part_21` hold none); a war fort has its claim point.
-    let war_fort_without_claim = !points.is_empty() && !points.iter().any(FortPoint::is_claim);
-    if war_fort_without_claim || row.arrivals.is_empty() {
+    if !points.iter().any(FortPoint::is_claim) {
         return Err(WarFortsError::NoClaimPoint { territory });
     }
     Ok(WarFort {
@@ -1559,22 +1384,12 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
             .collect(),
         siege: SiegeEntity {
             asset: id(&row.siege.asset)?,
-            gde_ref: id(&row.siege.gde_ref)?,
+            gde_ref: gde_ref_of(territory, row.siege.gde_ref.as_deref())?,
             card_component: row.siege.card_component,
             state_component: row.siege.state_component,
         },
         points,
         structures,
-        major_structures: row
-            .major_structures
-            .iter()
-            .map(|major| {
-                Ok(MajorStructure {
-                    gde_ref: id(&major.gde_ref)?,
-                    kind: major.kind,
-                })
-            })
-            .collect::<Result<Vec<_>, WarFortsError>>()?,
     })
 }
 
@@ -1582,7 +1397,7 @@ fn fort_of(row: FortRow) -> Result<WarFort, WarFortsError> {
 fn structure_of(territory: u16, row: StructureRow) -> Result<FortStructure, WarFortsError> {
     Ok(FortStructure {
         asset: id_of(territory, &row.asset)?,
-        gde_ref: id_of(territory, &row.gde_ref)?,
+        gde_ref: gde_ref_of(territory, row.gde_ref.as_deref())?,
         place: row.place,
         yaw: row.yaw,
         side: row.side.unwrap_or(SIDE_DEFENDER),
@@ -1598,6 +1413,17 @@ fn structure_of(territory: u16, row: StructureRow) -> Result<FortStructure, WarF
             .iter()
             .map(|member| bytes_of(territory, member))
             .collect::<Result<Vec<_>, _>>()?,
+        major: row.major,
+        rule: SpawnRule {
+            upgrade: row.upgrade,
+            required_level: row.required_level,
+            levels: row
+                .levels
+                .iter()
+                .map(|asset| id_of(territory, asset))
+                .collect::<Result<Vec<_>, _>>()?,
+            condition: row.condition,
+        },
     })
 }
 
@@ -1614,7 +1440,6 @@ fn structure_kind_of(row: StructureKindRow) -> Result<Option<StructureKind>, War
             .template
             .map(|template| structure_of(NO_TERRITORY, template))
             .transpose()?,
-        template_inferred: row.template_inferred,
         trigger: row.trigger.as_ref().map(rule_of).transpose()?,
         use_timers: row
             .use_timers
@@ -1658,16 +1483,16 @@ pub(crate) mod tests {
         "territory": 8,
         "ledger": "made-up",
         "frame": [5632.0, 5120.0, 512.0, 512.0],
-        "arrivals": [{"side": 1, "position": [6001.5, 5291.0, 56.6], "ledger": "made-up", "unix_ms": 1}],
+        "arrivals": [{"side": 1, "position": [6001.5, 5291.0, 56.6]}, {"side": 1, "position": [6010.0, 5300.0, 56.6]}],
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [
           {"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [5902.4795, 5428.118, 57.691372], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4},
           {"number": 1, "asset": "33333333333333333333333333333333",
-           "gde_ref": "aabbccddeeff00112222222222222222", "facet": "0a0b0c0d0e0f0002",
+           "gde_ref": "aabbccddeeff00112222222222222222", "facet": {"xor": "0000000000000000", "component": "f90a0c1e30424458"},
            "place": [5972.198, 5363.1045, 56.932175], "kind": 4, "position": "020d010345baa19645a798d6132103b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 3}
         ]}]}"#;
@@ -1737,17 +1562,16 @@ pub(crate) mod tests {
         let claim = &fort.points[1];
         assert!(claim.is_claim());
         assert_eq!(claim.key(), 0x0102_0304_0506_0708);
-        assert_eq!(claim.facet, 0x0a0b_0c0d_0e0f_0001);
+        assert_eq!(claim.facet.target(claim.key()), 0x0a0b_0c0d_0e0f_0001);
         assert_eq!(fort.points[0].key(), 0x1100_ffee_ddcc_bbaa);
         assert!(fort.frames(5902.48, 5428.12));
         assert!(!fort.frames(5631.0, 5428.12));
-        assert_eq!(fort.arrival(SIDE_ATTACKER), Some([6001.5, 5291.0, 56.6]));
-        assert_eq!(
-            fort.arrival(SIDE_DEFENDER),
-            Some([6001.5, 5291.0, 56.6]),
-            "no defender arrival: the fort's first"
-        );
-        assert!(forts.fort(12).is_none(), "no capture shows that fort");
+        let first = Some([6001.5, 5291.0, 56.6]);
+        assert_eq!(fort.arrival(SIDE_ATTACKER, 0), first);
+        assert_eq!(fort.arrival(SIDE_ATTACKER, 1), Some([6010.0, 5300.0, 56.6]));
+        assert_eq!(fort.arrival(SIDE_ATTACKER, 2), first, "one of its side's");
+        assert_eq!(fort.arrival(SIDE_DEFENDER, 0), None);
+        assert!(forts.fort(12).is_none());
     }
 
     /// A made-up fort with one made-up turret and the turret kind of a made-up slice whose facet
@@ -1758,7 +1582,7 @@ pub(crate) mod tests {
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [{"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [14046.733, 4820.699, 57.647453], "kind": 6, "position": "020d0103465b7aef4596a598133743ffc1",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}],
         "structures": [{"asset": "44444444444444444444444444444444", "gde_ref": "c8e5b15b50b29d585555555555555555",
@@ -1823,7 +1647,8 @@ pub(crate) mod tests {
                       "interact_component": 13, "spawner_component": null, "ownership_component": 4, "members": ["0a8b22010100"]}},
         {"asset": "b1000000000000000000000000000000", "slice": "slices/structures/siege/turret/turret_t2_repeater.dynamicslice", "template": null},
         {"asset": "c1000000000000000000000000000000", "slice": "slices/structures/siege/siege_supplygenerator_t2.dynamicslice", "template": null},
-        {"asset": "d1000000000000000000000000000000", "slice": "slices/structures/siege/platform/platform_t3_repeater.dynamicslice", "template": null}]}"#;
+        {"asset": "d1000000000000000000000000000000", "slice": "slices/structures/siege/platform/platform_t3_repeater.dynamicslice", "template": null},
+        {"asset": "e1000000000000000000000000000000", "slice": "slices/structures/siege/siege_defensesocket.dynamicslice", "template": null}]}"#;
 
     fn asset(first: u8) -> [u8; ID_LEN] {
         let mut asset = [0; ID_LEN];
@@ -1858,34 +1683,67 @@ pub(crate) mod tests {
         );
     }
 
-    /// Retail `fort-equipements-territory` 26.024 to 47.325 s: choices 0 to 4 on the T3 socket.
+    /// Retail `fort-equipements-territory` 26.024 to 47.325 s: choices 0 to 4, each at the tier
+    /// of its own upgrade.
     #[test]
-    fn a_build_choice_names_the_role_of_the_old_structures_tier() {
+    fn a_build_choice_names_its_role_at_the_tier_of_its_upgrade() {
+        const REPEATER_LEVEL: u8 = 1;
+        const HIGHEST_LEVEL: u8 = 2;
         let forts = WarForts::parse(KINDS_TABLE).expect("table");
-        for (choice, first) in [(0, 0xa0), (1, 0xa1), (2, 0xa2), (3, 0xa3), (4, 0xa4)] {
-            let new = forts.replacement(&asset(0xa4), choice).expect("a T3 kind");
-            assert_eq!(new.asset, asset(first), "choice {choice}");
+        let level_of = |upgrade| {
+            if upgrade == REPEATER_UPGRADE {
+                REPEATER_LEVEL
+            } else {
+                HIGHEST_LEVEL
+            }
+        };
+        let built = |old: u8, choice| {
+            forts
+                .replacement(&asset(old), choice, level_of)
+                .map(|kind| kind.asset)
+        };
+        for (choice, first) in [(0, 0xa0), (1, 0xb1), (2, 0xa2), (3, 0xa3), (4, 0xa4)] {
+            assert_eq!(built(0xa4, choice), Some(asset(first)), "choice {choice}");
+            assert_eq!(
+                built(0xe1, choice),
+                Some(asset(first)),
+                "on an empty socket"
+            );
         }
-        assert!(
-            forts.replacement(&asset(0xa4), 5).is_none(),
-            "out of the list"
-        );
-        assert!(
-            forts.replacement(&asset(0xb1), 0).is_none(),
-            "no T2 ballista slice in the table"
-        );
-        assert_eq!(
-            forts.replacement(&asset(0xb1), 1).map(|kind| kind.asset),
-            Some(asset(0xb1))
-        );
-        assert!(
-            forts.replacement(&asset(0xc1), 1).is_none(),
-            "a generator is not a socket"
-        );
-        assert!(
-            forts.replacement(&asset(0xd1), 1).is_none(),
-            "a platform is not a socket"
-        );
+        assert_eq!(built(0xa4, 5), None, "out of the list");
+        assert_eq!(built(0xc1, 1), None, "a generator is not a socket");
+        assert_eq!(built(0xd1, 1), None, "a platform is not a socket");
+        let low = forts.replacement(&asset(0xa4), 0, |_| 0);
+        assert!(low.is_none(), "no T1 ballista slice in the table");
+    }
+
+    /// The gates follow their upgrade's level by slice, the sockets come with it, and a fort
+    /// that no faction controls has no `_fcp` gate (`m_fortSpawns` of the fort slices).
+    #[test]
+    fn a_structure_stands_as_the_slice_of_its_upgrade_level() {
+        const UPGRADE: u8 = 11;
+        const FACTION_CONTROL: u32 = 3;
+        let gate = SpawnRule {
+            upgrade: Some(UPGRADE),
+            levels: vec![asset(1), asset(2), asset(3)],
+            condition: 4,
+            ..SpawnRule::default()
+        };
+        assert_eq!(gate.asset_at(asset(9), |_| 0), Some(asset(1)));
+        assert_eq!(gate.asset_at(asset(9), |_| 2), Some(asset(3)));
+        assert_eq!(gate.asset_at(asset(9), |_| 7), Some(asset(3)), "the last");
+        let socket = SpawnRule {
+            upgrade: Some(UPGRADE),
+            required_level: 1,
+            ..SpawnRule::default()
+        };
+        assert_eq!(socket.asset_at(asset(9), |_| 0), None);
+        assert_eq!(socket.asset_at(asset(9), |_| 1), Some(asset(9)));
+        let controlled = SpawnRule {
+            condition: FACTION_CONTROL,
+            ..SpawnRule::default()
+        };
+        assert_eq!(controlled.asset_at(asset(9), |_| 2), None);
     }
 
     /// The use, drop and area rows of the T1 dropper and the T2 horn as the table holds them
@@ -1895,24 +1753,24 @@ pub(crate) mod tests {
     /// `BombTurret_Explosion` once in 5 m).
     const USE_TABLE_KINDS: &str = r#", "structure_kinds": [
         {"asset": "4906e0ed66b052588dfadb3b8bb8988e", "slice": "slices/structures/siege/dropper/dropper_t1_firebarrel.dynamicslice",
-         "template": null, "template_inferred": false,
+         "template": null, 
          "trigger": {"xor": "0000000000000001", "component": "0000000000000002"}, "use_timers": [],
          "drop": {"projectile": {"asset": "05932228880d5bdf8fb1cc50513e7c62", "component": 2, "ranged_attack": 531,
                   "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
                   "spawner_facet": {"xor": "0000000000000003", "component": "0000000000000004"},
-                  "pour": {"component": 19, "delay_s": 0.3}},
+                  "pour": {"component": 19, "delay_s": 0.3, "on_open": true}},
          "area": {"asset": "b488e3f31cb65871baaf312aa2a52dc4", "ownership_component": 3, "position_component": 1,
-                  "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                  "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                   "radius_m": 5.0, "once": false,
                   "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
                   "effects": []}},
         {"asset": "09ea044a0f525bcbaaddc0b5f9e51067", "slice": "slices/structures/siege/support/support_t2_hornofresilience.dynamicslice",
          "template": null, "trigger": {"xor": "0000000000000005", "component": "0000000000000006"},
-         "use_timers": [{"component": 17, "delay_s": 7.0}, {"component": 18, "delay_s": 7.0},
-                        {"component": 19, "delay_s": 10.0}, {"component": 20, "delay_s": 90.0}],
+         "use_timers": [{"component": 17, "delay_s": 7.0, "on_open": true}, {"component": 18, "delay_s": 7.0, "on_open": true},
+                        {"component": 19, "delay_s": 10.0, "on_open": true}, {"component": 20, "delay_s": 90.0, "on_open": true}],
          "drop": null,
          "area": {"asset": "2b622d29df025e9c91825ed757b1245e", "ownership_component": 1, "position_component": 2,
-                  "timers": [{"component": 3, "delay_s": 1.0}], "radius_m": 40.0, "once": true, "damage": null,
+                  "timers": [{"component": 3, "delay_s": 1.0, "on_open": true}], "radius_m": 40.0, "once": true, "damage": null,
                   "effects": ["HornOfResilience_T2"]}}]}"#;
 
     #[test]
@@ -1958,14 +1816,14 @@ pub(crate) mod tests {
     /// 1715.608 s); the facet entity of the retail vat of slot 123.
     const VAT_KINDS: &str = r#"{"forts": [], "structure_kinds": [
         {"asset": "1326dd54e1345e24a15063bf88cfcff4", "slice": "slices/outpostrush/structures/or_turretfire.dynamicslice",
-         "template": null, "template_inferred": false, "use_interact": 16,
+         "template": null,  "use_interact": 16,
          "trigger": {"xor": "0000022e8d2bb976", "component": "bfcf71e4ebd21074"}, "use_timers": [],
          "drop": {"projectile": {"asset": "05932228880d5bdf8fb1cc50513e7c62", "component": 2, "ranged_attack": 275,
                   "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
                   "spawner_facet": {"xor": "0000003700000000", "component": "603842316ab22336"},
-                  "pour": {"component": 18, "delay_s": 0.3}},
+                  "pour": {"component": 18, "delay_s": 0.3, "on_open": true}},
          "area": {"asset": "b488e3f31cb65871baaf312aa2a52dc4", "ownership_component": 3, "position_component": 1,
-                  "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                  "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                   "radius_m": 5.0, "once": false,
                   "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
                   "effects": []}},
@@ -2001,12 +1859,14 @@ pub(crate) mod tests {
         );
         let war_dropper = id_of(0, "a3000000000000000000000000000000").expect("id");
         assert_eq!(
-            forts.replacement(&war_dropper, 3).map(|kind| kind.asset),
+            forts
+                .replacement(&war_dropper, 3, |_| 0)
+                .map(|kind| kind.asset),
             Some(war_dropper),
             "a war T1 socket builds the war dropper, not the vat"
         );
         assert!(
-            forts.replacement(&vat.asset, 3).is_none(),
+            forts.replacement(&vat.asset, 3, |_| 0).is_none(),
             "a vat is no war socket"
         );
     }
@@ -2043,18 +1903,6 @@ pub(crate) mod tests {
             Some(10)
         );
         assert!(blueprints.generator(1).is_none());
-    }
-
-    #[test]
-    fn an_invasion_fort_has_no_capture_point_and_reads() {
-        let start = TABLE.find("\"points\": [").expect("points");
-        let end = TABLE[start..].find("        ]}]}").expect("end") + start;
-        let table = format!("{}\"points\": [\n{}", &TABLE[..start], &TABLE[end..]);
-        let forts = WarForts::parse(&table).expect("table");
-        let fort = forts.fort(8).expect("fort");
-        assert!(fort.is_invasion_fort());
-        let war_forts = WarForts::parse(TABLE).expect("table");
-        assert!(!war_forts.fort(8).expect("fort").is_invasion_fort());
     }
 
     #[test]
@@ -2103,16 +1951,17 @@ pub(crate) mod tests {
         assert!(!DEFENSE_CHOICES.contains(&StructureRole::FortGate));
     }
 
-    /// A fort gate kind with its slice's parts, and a fort with its major structure kinds (the
+    /// A fort gate kind with its slice's parts, and a fort with that gate's major kind (the
     /// retail `l_t2` gate of territory 15: kind 6, its `RepairDelay` component 8 at 30 s).
     #[test]
-    fn a_gate_kind_and_the_major_structures_read() {
+    fn a_gate_kind_and_its_major_kind_read() {
         const GATE: &str = "847074e0e8035352b95d12460d479b5f";
-        const GATE_REF: &str = "4a3b68394a3652fbcc38065d07a87038";
         let table = TABLE
             .replace(
                 "\"points\": [",
-                &format!("\"major_structures\": [{{\"gde_ref\": \"{GATE_REF}\", \"kind\": 6}}],\n        \"points\": ["),
+                &format!(
+                    "\"structures\": [{{\"asset\": \"{GATE}\", \"card_component\": 0, \"members\": [], \"major\": 6}}],\n        \"points\": ["
+                ),
             )
             .replacen(
                 "]}]}",
@@ -2126,9 +1975,8 @@ pub(crate) mod tests {
             );
         let forts = WarForts::parse(&table).expect("table");
         let fort = forts.fort(8).expect("fort");
-        let gate_ref: [u8; ID_LEN] = hex::decode(GATE_REF).expect("hex").try_into().expect("16");
-        assert_eq!(fort.major_kind(&gate_ref), Some(6));
-        assert_eq!(fort.major_kind(&[0; ID_LEN]), None);
+        assert_eq!(fort.structures[0].major, Some(6));
+        assert_eq!(fort.structures[0].gde_ref, UNNAMED);
         let asset: [u8; ID_LEN] = hex::decode(GATE).expect("hex").try_into().expect("16");
         let kind = forts.structure_kind(&asset).expect("kind");
         assert_eq!((kind.role, kind.tier), (StructureRole::FortGate, 2));
@@ -2173,12 +2021,11 @@ pub(crate) mod tests {
     }
 
     /// Observed (`invasion` 335.079 s, the cow launcher's area): a start-on-trigger timer opens
-    /// at 0 and does not hold the area open; a table row with no flag starts at once.
+    /// at 0 and does not hold the area open.
     #[test]
     fn only_the_timers_that_start_on_open_show_their_delay_and_hold_the_area() {
         let row = |text: &str| -> TimerRow { serde_json::from_str(text).expect("row") };
-        let old = timer_of(&row(r#"{"component": 4, "delay_s": 4.0}"#));
-        assert!(old.on_open, "an old table's timer starts at once");
+        let old = timer_of(&row(r#"{"component": 4, "delay_s": 4.0, "on_open": true}"#));
         let later = timer_of(&row(
             r#"{"component": 13, "delay_s": 3.0, "on_open": false}"#,
         ));
@@ -2223,7 +2070,6 @@ pub(crate) mod tests {
         );
         let forts = WarForts::parse(&table).expect("table");
         let dropper = &forts.level_droppers()[0];
-        assert!(!dropper.members_inferred);
         assert_eq!(
             (dropper.kind.role, dropper.kind.tier),
             (StructureRole::FireBarrelDropper, 1)

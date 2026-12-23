@@ -1596,7 +1596,7 @@ impl SimWorld {
                 fight
                     .structures
                     .iter()
-                    .filter(|run| !run.body.broken)
+                    .filter(|run| !run.body.broken && run.body.stands())
                     .map(|run| {
                         let body = &run.body;
                         let foe = body.structure.side != side;
@@ -1739,7 +1739,9 @@ impl SimWorld {
             .iter()
             .map(|run| &run.body)
             .chain(fight.structures.iter().map(|run| &run.body))
-            .filter(|body| body.structure.side != side && !body.broken && !body.invulnerable)
+            .filter(|body| {
+                body.structure.side != side && !body.broken && !body.invulnerable && body.stands()
+            })
             .map(|body| (body.number, body.place(), structure_body(body)))
             .collect()
     }
@@ -2270,7 +2272,7 @@ pub(crate) mod tests {
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [{"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [13694.4, 6314.97, 57.7], "kind": 6, "position": "020d01034655f99d45c557b911c943f846",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}],
         "structures": [

@@ -409,7 +409,7 @@ content_files! {
     /// The quests of the open world with their tasks, givers and places (the light client bot).
     QUEST_GUIDE: BuildFile = "quest-guide", OpenWorld, "quest-guide.json", Scope::Build, Derived;
     /// The war instances of every fort.
-    WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Pack;
+    WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Install;
     /// The invasions of every fort.
     INVASION_FORTS: BuildFile = "invasion-forts", Wars, "invasion-forts.json", Scope::Build, Pack;
     /// The Outpost Rush structures.
@@ -521,6 +521,8 @@ pub enum Step {
     SpellSlices,
     /// `shot-entities`.
     ShotEntities,
+    /// `war-forts`.
+    WarForts,
     /// `quick-courses`.
     QuickCourses,
     /// `store`.
@@ -629,7 +631,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 40] = [
+pub const STEPS: [StepSpec; 41] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -840,6 +842,17 @@ pub const STEPS: [StepSpec; 40] = [
         StepLevels::None,
         &[StepFile::Build(SHOT_ENTITIES)],
         &[StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::WarForts,
+        "war-forts",
+        StepLevels::None,
+        &[StepFile::Build(WAR_FORTS)],
+        &[
+            StepFile::Build(BUNDLE),
+            StepFile::Level(WORLD),
+            StepFile::Level(TERRITORY_AREAS),
+        ],
     ),
     install_step(
         Step::QuickCourses,

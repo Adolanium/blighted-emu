@@ -214,7 +214,7 @@ impl Dominion {
         }
     }
 
-    fn of(darkness: Vec<TerritoryDarkness>, upgrades: Vec<TerritoryUpgrade>) -> Self {
+    pub(super) fn of(darkness: Vec<TerritoryDarkness>, upgrades: Vec<TerritoryUpgrade>) -> Self {
         Self {
             darkness: darkness
                 .into_iter()
