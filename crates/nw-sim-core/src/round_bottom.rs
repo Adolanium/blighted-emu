@@ -7,7 +7,7 @@
 //! the structures and mounted alike (`nw_world::collision_index::CollisionIndex::round_floor_at`
 //! holds the numbers).
 
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
 
 /// `ground` with its floors where a round bottom of radius `radius_m` rests, within `rise_m`
 /// ([`Ground::round_floor_at`]); every other answer is the ground's own.
@@ -46,6 +46,10 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         self.ground.round_height_at(x, y, radius_m)
+    }
+
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        self.ground.plane_under(feet)
     }
 
     fn blocked(&self, from: Position, to: Position) -> bool {

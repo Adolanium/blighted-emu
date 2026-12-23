@@ -47,7 +47,7 @@ use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds,
 
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
 use crate::round_bottom::RoundBottom;
 use crate::steering::turn_toward;
 use crate::traversal::{edge_between, high_cast_free, top_holds_body};
@@ -1726,33 +1726,28 @@ const SLIDE_PART_M: f32 = PLAYER_RADIUS_M / 4.0;
 /// step's face has its top at the contact or over it, a steep slope or a wall none within the
 /// step. Inferred: our choice, a crack.
 const FACE_SIDE_M: f32 = 0.01;
-/// how far to a side of the middle [`floor_steepness`] reads the floor, m
-const POINT_SIDE_M: f32 = 0.05;
 /// the distance [`Character::walk`] shortens by the slope of a step that follows it already: none
 const NO_MORE_SLOPE_M: f32 = 0.0;
 
+/// the plane under the middle of a body at `feet` ([`Ground::plane_under`]): `None` where nothing
+/// is under it or the surface is too steep to stand on (`FUN_141714b40`)
+fn floor_plane(ground: &(impl Ground + ?Sized), feet: Position) -> Option<FloorPlane> {
+    let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
+    ground
+        .plane_under(feet)
+        .filter(|plane| plane.normal[2] >= min_up)
+}
+
 /// how much the floor under the middle of a body at `feet` rises along `way` (a unit vector in
 /// the ground plane), m per m: the plane at the one point the client's ray down meets
-/// (`FUN_141714b40`, `FUN_142a256a0`), along which it moves the body (`FUN_142a2ac20`). The
-/// flatter side counts, so an edge beside the point is no slope. Observed (client traces to
-/// 2026-12-23, 43 sprint steps on structures where the two slopes differ): the client's steps are
-/// a mean 0.0024 m off this one, 0.0162 m off the slope across the capsule
+/// (`FUN_141714b40`, `FUN_142a256a0`), along which it moves the body (`FUN_142a2ac20`)
 pub fn floor_steepness(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> f32 {
-    let rise = |from_m: f32, to_m: f32| {
-        let [from, to] = [from_m, to_m].map(|side_m| Position {
-            x: feet.x + way[0] * side_m,
-            y: feet.y + way[1] * side_m,
-            ..feet
-        });
-        let floor =
-            |at: Position| ground.round_floor_at(at.x, at.y, at.z, POINT_BOTTOM_M, POINT_BOTTOM_M);
-        Some((floor(to)? - floor(from)?) / from.horizontal_distance(to))
-    };
-    [rise(0.0, POINT_SIDE_M), rise(-POINT_SIDE_M, 0.0)]
-        .into_iter()
-        .flatten()
-        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-        .unwrap_or_default()
+    floor_plane(ground, feet).map_or(
+        0.0,
+        |FloorPlane {
+             normal: [x, y, up], ..
+         }| { -(x * way[0] + y * way[1]) / up },
+    )
 }
 
 /// How far a solid may reach into the capsule where the capsule still fits ([`capsule_fits`]),
@@ -2414,6 +2409,12 @@ impl Character {
     /// Whether it stands on a floor: not in a jump and not falling.
     pub const fn is_grounded(&self) -> bool {
         matches!(self.vertical, Vertical::Grounded)
+    }
+
+    /// whether gravity turns its scripted step along the floor under it: it stands, or on foot its
+    /// middle is near enough to that floor in the air (`FUN_142a2ac20`)
+    pub fn follows_floor(&self, ground: &(impl Ground + ?Sized)) -> bool {
+        self.is_grounded() || (self.mount.is_none() && self.script_floor_holds(ground))
     }
 
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
@@ -4203,9 +4204,15 @@ impl Character {
             }
             return;
         }
+        // the client turns the step along a floor this near also in the air (`FUN_142a2ac20`)
+        let rise_m = if step.gravity > 0.0 && self.script_floor_holds(ground) {
+            self.follow_floor(next, ground)
+        } else {
+            0.0
+        };
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
         let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
-        next.z += lift_m - self.script_fall_mps * dt_s;
+        next.z += rise_m + lift_m - self.script_fall_mps * dt_s;
         let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
         if landed {
             self.script_fall_mps = 0.0;
@@ -4738,6 +4745,92 @@ mod tests {
             (at.z - CLIENT_END.z).abs() < HEIGHT_CLOSE_M,
             "{at:?}, the client {CLIENT_END:?}"
         );
+    }
+
+    /// one record of the client's own trace of 2026-12-23
+    #[cfg(feature = "local-data")]
+    struct ClientStep {
+        record: u32,
+        /// its place before the record, m
+        from: [f32; 3],
+        /// the move on the ground plane its script asked for, m
+        ask_m: [f32; 2],
+        /// how far the script's lift and the fall take it up, m
+        up_m: f32,
+        /// how far it went, m
+        went_m: [f32; 3],
+    }
+
+    /// runs each of `steps` on a scripted body, in the air when `flies`, and gives the bodies after
+    /// them. each step must end within `close_m` of the client's
+    #[cfg(feature = "local-data")]
+    fn step_like_the_client(steps: &[ClientStep], flies: bool, close_m: f32) -> Vec<Character> {
+        /// how far gravity takes a body down in its first record of a fall
+        const FIRST_FALL_M: f32 = FALL_GRAVITY_MPS2 * DT * DT;
+        let (ground, sea) = open_world();
+        steps
+            .iter()
+            .map(|client| {
+                let [x, y, z] = client.from;
+                let mut character = Character::new(Position { x, y, z });
+                let mut lift_m = client.up_m;
+                if flies {
+                    character.vertical = Vertical::Falling(0.0);
+                    lift_m += FIRST_FALL_M;
+                }
+                let step = ScriptedStep {
+                    move_m: client.ask_m,
+                    yaw: 0.0,
+                    lift_m,
+                    gravity: 1.0,
+                };
+                character.step_scripted(input(1, 0), step, &ground, sea);
+                let at = character.position();
+                let went_m = [at.x - x, at.y - y, at.z - z];
+                let off_m = went_m
+                    .iter()
+                    .zip(client.went_m)
+                    .map(|(ours, theirs)| (ours - theirs).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    off_m < close_m,
+                    "record {}: went {went_m:?}, the client {:?}",
+                    client.record,
+                    client.went_m
+                );
+                character
+            })
+            .collect()
+    }
+
+    /// in a jump over a fountain's rim the client goes along the floor under its middle as soon as
+    /// that is 0.4 m or less under it. ours went level, 0.17 and 0.19 m off
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_body_in_the_air_follows_a_near_floor() {
+        const CLOSE_M: f32 = 0.005;
+        let bodies = step_like_the_client(
+            &[
+                ClientStep {
+                    record: 7675,
+                    from: [7371.125, 3744.415, 112.378],
+                    ask_m: [-0.176, -0.051],
+                    up_m: -0.033,
+                    went_m: [-0.102, -0.029, -0.182],
+                },
+                ClientStep {
+                    record: 9030,
+                    from: [7371.7, 3744.994, 112.386],
+                    ask_m: [-0.182, -0.021],
+                    up_m: 0.014,
+                    went_m: [-0.082, -0.009, 0.177],
+                },
+            ],
+            true,
+            CLOSE_M,
+        );
+        assert!(bodies.iter().all(Character::is_lifted), "it still flies");
     }
 
     /// A floor at 0 m that ends 5 cm east, over a floor 5 m lower.

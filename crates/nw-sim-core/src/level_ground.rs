@@ -26,7 +26,9 @@ use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
 
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
-use crate::movement::{CapsuleContact, Ground, Position};
+use crate::movement::{
+    CapsuleContact, FLOOR_RAY_ABOVE_M, FLOOR_RAY_M, FloorPlane, Ground, Position,
+};
 
 /// How far a rest may lie over the feet that already rest there, m: the rounding of a rest
 /// found again at the same place.
@@ -188,6 +190,29 @@ impl<T: Ground> Ground for LevelGround<T> {
 
     fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
         self.terrain.round_height_at(x, y, radius_m)
+    }
+
+    /// the higher of the terrain's plane and the first solid's on the ray
+    fn plane_under(&self, feet: Position) -> Option<FloorPlane> {
+        let top_m = feet.z + FLOOR_RAY_ABOVE_M;
+        let solid = self
+            .collision
+            .entering_hit(
+                [feet.x, feet.y, top_m],
+                [feet.x, feet.y, top_m - FLOOR_RAY_M],
+            )
+            .map(|hit| FloorPlane {
+                height_m: hit.point[2],
+                normal: hit.normal,
+            });
+        let terrain = self
+            .terrain
+            .plane_under(feet)
+            .filter(|plane| plane.height_m <= top_m);
+        solid
+            .into_iter()
+            .chain(terrain)
+            .max_by(|a, b| a.height_m.total_cmp(&b.height_m))
     }
 
     /// A wall: a wall of the terrain's ground, or the first solid surface of the structures on

@@ -767,6 +767,12 @@ impl TrackedBody {
         self.character.is_grounded()
     }
 
+    /// whether gravity turns its scripted step along the floor under it
+    /// ([`Character::follows_floor`])
+    pub fn follows_floor(&self, ground: &(impl Ground + ?Sized)) -> bool {
+        self.character.follows_floor(ground)
+    }
+
     /// Whether it is off its floor: lifted in a jump or falling ([`Character::is_lifted`]).
     pub const fn is_lifted(&self) -> bool {
         self.character.is_lifted()

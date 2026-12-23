@@ -1130,7 +1130,7 @@ pub(super) fn run_body(
     };
     let normal = player
         .tracked
-        .is_grounded()
+        .follows_floor(ground.ground)
         .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
     let tracked = player
         .tracked

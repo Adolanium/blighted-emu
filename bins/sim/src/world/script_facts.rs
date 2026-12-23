@@ -375,7 +375,8 @@ pub(super) struct LastStep {
 }
 
 /// the velocity a step of `asked_mps` moves the body by, m/s: along the floor of `normal` while
-/// it stands there and gravity pulls it, else level with its own rise (`FUN_142a2ac20`)
+/// the body follows it ([`TrackedBody::follows_floor`]) and gravity pulls it, else level with its
+/// own rise (`FUN_142a2ac20`)
 pub(super) fn output_velocity(
     asked_mps: [f32; 2],
     (normal, gravity): (Option<[f32; 3]>, f32),
