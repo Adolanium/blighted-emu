@@ -312,6 +312,12 @@ pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
 /// no message of the client carries a map to open, so the server only takes the request. No retail
 /// capture has one (Inferred: the same 3743 as the other kinds the client carries out itself).
 pub const OPEN_MAP_KIND: u8 = 77;
+/// The interaction kind of a key arena's menu (`InteractionUIActions` value 66,
+/// `OpenArenaMenu`). The client opens its `arenaentermenu` once the request is taken.
+pub const OPEN_ARENA_MENU_KIND: u8 = 66;
+/// The interaction kind of the key a player puts in a key arena (`InteractionUIActions` value 68,
+/// `UseArenaItem`): the button of the `arenaentermenu`.
+pub const USE_ARENA_ITEM_KIND: u8 = 68;
 /// The interaction kind of a rest at a camp (`InteractionUIActions` value 48,
 /// `ModifyStatusEffect`; its one option in the client's list is `RestAtCamp`). Observed:
 /// `everfall_war` 80.766 s and 209.711 s, `@TentT2_MasterName`.

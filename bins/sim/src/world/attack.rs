@@ -2169,6 +2169,8 @@ impl SimWorld {
                 .map_or(TUTORIAL_START, Tutorial::respawn_at)
         } else if let Some(at) = self.dungeon_respawn(entity) {
             at
+        } else if let Some((at, _)) = self.leave_key_arena(entity) {
+            at
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
             // player bound (travel study: retail's 1938 named the bound ids).

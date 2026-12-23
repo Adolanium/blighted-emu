@@ -5297,6 +5297,7 @@ impl SimWorld {
                     && !self.travel_interaction(entity, number, request, name, now_ms)
                     && !self.turret_interaction(entity, number, request, name, now_ms)
                     && !self.instance_interaction(entity, number, request, name)
+                    && !self.key_arena_interaction(entity, number, request, name, now_ms)
                     && !self.capture_the_flag_interaction(entity, number, request, name)
                     && !self.open_mount_screen(entity, number, request, name)
                 {

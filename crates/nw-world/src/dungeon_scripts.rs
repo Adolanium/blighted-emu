@@ -405,6 +405,8 @@ pub enum ObjectiveSpec {
     WaitForParent,
     /// Every spawn of the stage's timeline spawned and died.
     InvasionWave,
+    /// Every fighter of the key arena is dead or out of its bounds ([`Arena`]).
+    TeamWipe,
     /// `required` slices spawned by the spawners of the target's spawns (`None`: of the stage's
     /// own spawns) since the stage started. Observed: the stronghold siren's `Wave_02 -
     /// Objective: Stop Cannons` tracks its own three `rw_siren_cannonball_complete_gatherable`
@@ -433,7 +435,7 @@ pub struct StageObjective {
 }
 
 /// One start or end action of a stage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StageAction {
     /// An entity event (`EventType`: 0 trigger, 1 untrigger, 2 activate, 3 deactivate).
     EntityEvent {
@@ -453,6 +455,13 @@ pub enum StageAction {
     },
     /// Every spawn of the stage dies.
     KillSpawns,
+    /// The fighters of the key arena go to a place ([`Arena`]).
+    Teleport {
+        /// The place (world metres).
+        at: [f32; 3],
+        /// The way they face, degrees.
+        yaw_deg: f32,
+    },
 }
 
 /// One stage of an encounter.
@@ -493,6 +502,52 @@ impl Detector {
     /// Whether the world point `point` is inside it.
     pub fn contains(&self, point: [f32; 3]) -> bool {
         shape_contains(&self.shape, &self.place, point)
+    }
+}
+
+/// The key arena part of an encounter ([`crate::level_script::ArenaParts`]), with its root's
+/// component numbers. Its root is a capital of the level: the client has the level's slice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Arena {
+    /// The entity id of its capital.
+    pub capital: u64,
+    /// The id of its slice's main entity.
+    pub main_entity: u64,
+    /// The id of the arena component.
+    pub component_id: u64,
+    /// The component number of its arena state.
+    pub component: u64,
+    /// The component number of its manager state.
+    pub manager: u64,
+    /// The component number of each stage of [`Encounter::stages`].
+    pub stages: Vec<u64>,
+    /// The entity that is on while the arena waits for a key: its end starts the fight.
+    pub key_wait: u64,
+    /// Where a player opens the arena menu (world metres).
+    pub interact: [f32; 3],
+    /// The component number of the interact state there.
+    pub interact_component: u64,
+    /// The volume the fight is in.
+    pub bounds: Detector,
+    /// The volume the whole group must be in to start.
+    pub activation: Detector,
+    /// Where the fighters leave to (world metres).
+    pub exit: [f32; 3],
+    /// The way they face there, degrees.
+    pub exit_yaw_deg: f32,
+}
+
+impl Arena {
+    /// The client's id of the slice's entity `entity`: the capital XOR the slice's main entity
+    /// XOR the entity (Observed for the parts of war turrets, `nw_content::war_forts::FacetRule`;
+    /// Inferred for a capital).
+    pub const fn entity_id(&self, entity: u64) -> u64 {
+        self.capital ^ self.main_entity ^ entity
+    }
+
+    /// The facet target of its arena component, which its main entity holds.
+    pub const fn facet_target(&self) -> u64 {
+        self.capital.wrapping_add(self.component_id)
     }
 }
 
@@ -564,6 +619,9 @@ pub struct Encounter {
     /// schedule (`WorldBoss_SpawnGroup_BRIGHTWOOD_Admiral2` `Admiral2`).
     #[serde(default)]
     pub schedule: Option<crate::level_script::ScheduleConstraint>,
+    /// Its key arena part; `None` for another encounter, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arena: Option<Arena>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32
@@ -627,7 +685,8 @@ const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static 
         ObjectiveSpec::BossPhase { target: None, .. }
         | ObjectiveSpec::EncounterEvent { .. }
         | ObjectiveSpec::CutsceneFinished { .. }
-        | ObjectiveSpec::WaitForParent => None,
+        | ObjectiveSpec::WaitForParent
+        | ObjectiveSpec::TeamWipe => None,
     }
 }
 
