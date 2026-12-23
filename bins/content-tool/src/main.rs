@@ -11,7 +11,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use content_tool::ability_instances::build_ability_instances;
-use content_tool::ai_data::{AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, build_ai_data};
+use content_tool::ai_data::{
+    AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_BUILD_DATE, SERVER_PAK_ENV, SERVER_PAK_STEAM_APP,
+    SERVER_PAK_STEAM_DEPOT, SERVER_PAK_STEAM_MANIFEST, build_ai_data,
+};
 use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
@@ -1327,7 +1330,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
                 layout,
                 &options,
                 |spec| run_recorded(context, spec.step, &build_levels(spec)),
-                |line| print_build_line(line, layout, &options.server_pak),
+                |line| print_build_line(line, &options.server_pak),
             )?;
         }
         ContentAction::Status => {
@@ -1374,7 +1377,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
 }
 
 /// Prints what `content build` did with a step or found of a pack file.
-fn print_build_line(line: &BuildLine, layout: &ContentLayout, server_pak: &Path) {
+fn print_build_line(line: &BuildLine, server_pak: &Path) {
     let what = line.what;
     match &line.outcome {
         BuildOutcome::Built => println!("{what}: built"),
@@ -1385,8 +1388,7 @@ fn print_build_line(line: &BuildLine, layout: &ContentLayout, server_pak: &Path)
             println!("{what}: kept, it reads the game install and NW_GAME_DIR is not set")
         }
         BuildOutcome::NoServerPak => println!(
-            "{what}: skipped: Server.pak not found: get it with a depot download of build {} into {}, then build again",
-            layout.client_build(),
+            "{what}: skipped: Server.pak not found. The current game build does not hold it. Log in to Steam with the account that owns the game, download depot {SERVER_PAK_STEAM_DEPOT} of app {SERVER_PAK_STEAM_APP} at manifest {SERVER_PAK_STEAM_MANIFEST} (the build of {SERVER_PAK_BUILD_DATE}), copy its assets/Server.pak to {}, then build again",
             server_pak.display()
         ),
         BuildOutcome::NoPack(files) => println!(
