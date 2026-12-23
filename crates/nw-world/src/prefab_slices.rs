@@ -3,13 +3,8 @@
 //! vitals component and a place component (an ALC, or a position for a kind that stands) is a
 //! kind a server can spawn, and its replicated components are the members of its spawn group.
 //!
-//! Observed (the capture-made table of 2026-12-20 against the creature slices of its 3,977
-//! retail prefabs, `content-tool mob-prefabs` check): the place and vitals components of 3,972
-//! prefabs are the `m_replicationIndex` of the slice's ALC or position and vitals components,
-//! and each member of the classes below stands at the replica number of a slice component of
-//! one component class (the delayed event 3139 on 26,740 members, the ALC 11 on 3,690, the
-//! damage receiver 1528 on 3,883, the paperdoll 3183 on 3,621, the gatherable controller 12 on
-//! 3,573). The values below are those the retail first and death bodies carry.
+//! Observed on the cards of 3,977 kinds: each member stands at the `m_replicationIndex` of a
+//! slice component of its class.
 
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
@@ -17,7 +12,7 @@ pub use crate::camps::{DAMAGE_RECEIVER, POSITION, VITALS};
 pub use crate::stations::DELAYED_EVENT;
 
 use crate::camps::VITALS_ROW;
-use crate::slice_components::replicated_among;
+use crate::slice_components::{ReplicatedComponent, replicated_among};
 use crate::travel_slices::{UUID_LEN, descendants, uuid};
 
 /// `ALCReplicatedState`'s component (member class 11).
@@ -31,16 +26,19 @@ pub const ALIGN_TO_TERRAIN: [u8; UUID_LEN] = uuid(0x1154_125c_dc3e_479f_b336_41b
 /// The projectile spawner (member class 57, retail body `01 03 ffff 00` on 74 of 84 members).
 pub const PROJECTILE_SPAWNER: [u8; UUID_LEN] = uuid(0x8067_684d_6238_4cf7_b7ef_3300_73f1_56cc);
 
+/// The status effects (member class 4236).
+pub const STATUS_EFFECTS: [u8; UUID_LEN] = uuid(0x5c82_2d39_e3ca_73f0_7ab5_9224_57e9_cc9c);
+/// The effects a creature starts with, a field of its status effects component.
+const START_EFFECTS_FIELD: &str = "m_initialStatusEffects";
+/// The id of one of them.
+const EFFECT_ID_FIELD: &str = "m_effectId";
+/// The field that only a stamina component has.
+const ROW_STAMINA_FIELD: &str = "m_useVitalsStaminaValues";
+
 /// The name of the entity whose delayed events start when the creature dies (Observed: the
 /// retail death group of 2,321 of 2,515 dying kinds sets exactly the delayed events of the slice
 /// entity of this name; the other 194 groups came late, with some events already done).
 pub const ON_DEATH_ENTITY: &str = "OnDeathEvent";
-/// A delayed event's delay, seconds (`f32`; name Unknown, CRC Observed: the retail death bodies
-/// carry it as `totalDelayDuration`, 1.0 as `3c00`, 0.1 as `2e66`, 2.0 as `4000`).
-const DELAY_FIELD: u32 = 0x63bf_7cb0;
-/// A damage receiver's `blockWeaponSlotAlias` at spawn (`u32`; name Unknown, CRC Observed: the
-/// retail first body `01 03 00` + this value on 3,879 of 3,883 members; the other 4 blocked).
-const BLOCK_ALIAS_FIELD: u32 = 0x3d9b_8e03;
 /// A gatherable controller's `gatherableState` at spawn (a byte enum; name Unknown, CRC
 /// Observed: the retail first body `01 01` + this value on 3,570 of 3,573 members).
 const GATHERABLE_STATE_FIELD: u32 = 0x818c_0be2;
@@ -48,41 +46,6 @@ const GATHERABLE_STATE_FIELD: u32 = 0x818c_0be2;
 pub const ITEM_NAME_FIELD: &str = "m_itemname";
 /// The paperdoll slot field of a paperdoll item (name Unknown, CRC Observed).
 pub const ITEM_SLOT_FIELD_CRC: u32 = 0x5cdb_aa46;
-
-/// What a replicated component of a slice holds for its member.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SliceValue {
-    /// No value read.
-    None,
-    /// A delayed event: its delay, seconds, and whether its entity is [`ON_DEATH_ENTITY`].
-    DelayedEvent {
-        /// The delay.
-        delay_s: f32,
-        /// It starts at the creature's death.
-        on_death: bool,
-    },
-    /// A damage receiver's `blockWeaponSlotAlias`.
-    DamageReceiver {
-        /// The alias.
-        block_weapon_slot_alias: u32,
-    },
-    /// A gatherable controller's `gatherableState`.
-    GatherableController {
-        /// The state.
-        state: u8,
-    },
-}
-
-/// One replicated component of a slice.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SliceComponent {
-    /// Its member's component number (`m_replicationIndex`).
-    pub index: u8,
-    /// Its class UUID.
-    pub class: [u8; UUID_LEN],
-    /// What it holds for its member.
-    pub value: SliceValue,
-}
 
 /// Where a slice's place goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,51 +56,62 @@ pub enum SlicePlace {
     Position(u8),
 }
 
-/// What a creature slice gives its prefab.
+/// The stamina component of a slice.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PrefabSlice {
+pub struct SliceStamina<'a> {
+    /// `m_initMax`.
+    pub max: f32,
+    /// `m_useVitalsStaminaValues`: the vitals row gives the full stamina.
+    pub of_row: bool,
+    /// `m_initialStamina`, when `m_initCurrentStaminaToMax` does not start it full.
+    pub start: Option<f32>,
+    /// The effects the creature starts with (`m_initialStatusEffects` of its status effects
+    /// component).
+    pub effects: Vec<&'a str>,
+}
+
+/// What a creature slice gives its prefab.
+#[derive(Debug, Clone)]
+pub struct PrefabSlice<'a> {
     /// The vitals row its vitals component names.
-    pub vitals_row: String,
+    pub vitals_row: &'a str,
     /// Its vitals component.
     pub vitals_component: u8,
     /// Where its place goes.
     pub place: SlicePlace,
     /// Its replicated components, lowest number first.
-    pub components: Vec<SliceComponent>,
+    pub components: Vec<ReplicatedComponent<'a>>,
     /// Its paperdoll items: paperdoll slot and item id, lowest slot first.
     pub paperdoll_items: Vec<(u32, String)>,
+    /// Its stamina component.
+    pub stamina: Option<SliceStamina<'a>>,
 }
 
-impl PrefabSlice {
+impl<'a> PrefabSlice<'a> {
     /// The prefab of the dynamic slice whose root element is `root`; `None` for a slice without
     /// a vitals component that names a row, or without an ALC or a position component. Of two
     /// vitals components (the barrels with child barrels), the lowest number is the creature's.
-    pub fn of(root: &Element) -> Option<Self> {
+    pub fn of(root: &'a Element) -> Option<Self> {
         let all = descendants(root);
-        let components = components_of(&all);
-        let lowest = |class: [u8; UUID_LEN]| {
-            components
-                .iter()
-                .find(|(component, _)| component.class == class)
-        };
-        let (vitals, vitals_element) = lowest(VITALS)?;
-        let vitals_row = descendants(vitals_element)
+        let components = replicated_among(&all);
+        let vitals = lowest(&components, VITALS)?;
+        let vitals_row = descendants(vitals.element)
             .into_iter()
             .find(|element| element.name_crc == Some(VITALS_ROW))?
             .as_string()
-            .ok()?
-            .to_owned();
-        let place = match (lowest(ALC), lowest(POSITION)) {
-            (Some((alc, _)), _) => SlicePlace::Alc(alc.index),
-            (None, Some((position, _))) => SlicePlace::Position(position.index),
+            .ok()?;
+        let place = match (lowest(&components, ALC), lowest(&components, POSITION)) {
+            (Some(alc), _) => SlicePlace::Alc(alc.index),
+            (None, Some(position)) => SlicePlace::Position(position.index),
             (None, None) => return None,
         };
         Some(Self {
             vitals_row,
             vitals_component: vitals.index,
             place,
-            components: components.iter().map(|(component, _)| *component).collect(),
             paperdoll_items: paperdoll_items(&all),
+            stamina: stamina_among(&all, start_effects(&components)),
+            components,
         })
     }
 
@@ -149,51 +123,56 @@ impl PrefabSlice {
     /// Whether it has a damage receiver: a kind that stands without one is an object (Observed:
     /// 73 of 73 retail standing prefabs without one were never hurt).
     pub fn has_damage_receiver(&self) -> bool {
-        self.components
-            .iter()
-            .any(|component| component.class == DAMAGE_RECEIVER)
+        self.component_of(DAMAGE_RECEIVER).is_some()
+    }
+
+    /// The lowest number of a component of `class`.
+    pub fn component_of(&self, class: [u8; UUID_LEN]) -> Option<u8> {
+        lowest(&self.components, class).map(|component| component.index)
     }
 }
 
-/// The replicated components of the entities among `all` (a slice's elements), each with its
-/// element, lowest number first.
-fn components_of<'a>(all: &[&'a Element]) -> Vec<(SliceComponent, &'a Element)> {
-    replicated_among(all)
+/// The component of `class` with the lowest number.
+fn lowest<'c, 'a>(
+    components: &'c [ReplicatedComponent<'a>],
+    class: [u8; UUID_LEN],
+) -> Option<&'c ReplicatedComponent<'a>> {
+    components.iter().find(|component| component.class == class)
+}
+
+/// The ids of the effects that the creature of `components` starts with.
+fn start_effects<'a>(components: &[ReplicatedComponent<'a>]) -> Vec<&'a str> {
+    let effect_id = lowercase_crc32(EFFECT_ID_FIELD);
+    lowest(components, STATUS_EFFECTS)
+        .and_then(|component| component.field(START_EFFECTS_FIELD))
         .into_iter()
-        .map(|component| {
-            (
-                SliceComponent {
-                    index: component.index,
-                    class: component.class,
-                    value: value_of(component.element, component.entity == ON_DEATH_ENTITY),
-                },
-                component.element,
-            )
-        })
+        .flat_map(descendants)
+        .filter(|element| element.name_crc == Some(effect_id))
+        .filter_map(|element| element.as_string().ok())
         .collect()
 }
 
-/// What component `element` holds for its member.
-fn value_of(element: &Element, on_death: bool) -> SliceValue {
-    let field = |crc: u32| {
-        descendants(element)
-            .into_iter()
-            .find(|child| child.name_crc == Some(crc))
-    };
-    let read = || match element.type_id {
-        DELAYED_EVENT => Some(SliceValue::DelayedEvent {
-            delay_s: field(DELAY_FIELD)?.as_f32().ok()?,
-            on_death,
-        }),
-        DAMAGE_RECEIVER => Some(SliceValue::DamageReceiver {
-            block_weapon_slot_alias: field(BLOCK_ALIAS_FIELD)?.as_u32().ok()?,
-        }),
-        GATHERABLE_CONTROLLER => Some(SliceValue::GatherableController {
-            state: gatherable_state(element)?,
-        }),
-        _ => None,
-    };
-    read().unwrap_or(SliceValue::None)
+/// The stamina component among `all` (a slice's elements), the one with
+/// `m_useVitalsStaminaValues`, of a creature that starts with `effects`. It is not replicated:
+/// the ALC sends the stamina.
+fn stamina_among<'a>(all: &[&'a Element], effects: Vec<&'a str>) -> Option<SliceStamina<'a>> {
+    let of_row_crc = lowercase_crc32(ROW_STAMINA_FIELD);
+    let facet = all
+        .iter()
+        .find(|element| element.child(of_row_crc).is_some())?;
+    let field = |name: &str| facet.child(lowercase_crc32(name));
+    let points = |name: &str| field(name)?.as_f32().ok();
+    let starts_full = field("m_initCurrentStaminaToMax")?.as_bool().ok()?;
+    Some(SliceStamina {
+        max: points("m_initMax")?,
+        of_row: facet.child(of_row_crc)?.as_bool().ok()?,
+        start: if starts_full {
+            None
+        } else {
+            points("m_initialStamina")
+        },
+        effects,
+    })
 }
 
 /// The `gatherableState` that the gatherable controller `element` has at its spawn.
@@ -247,7 +226,11 @@ mod tests {
     const ALIVE_EVENT_INDEX: u8 = 8;
     const DEATH_EVENT_INDEX: u8 = 9;
     const PAPERDOLL_INDEX: u8 = 10;
+    const EFFECTS_INDEX: u8 = 11;
     const POSITION_INDEX: u8 = 2;
+    const BASE: &str = "BASE - Wolf";
+    const STAMINA: f32 = 50.0;
+    const TIRED: &str = "Wolf_RemoveStamina";
     const BLOCK_ALIAS: u32 = 0x20;
     const HEALTHY: u8 = 4;
     const DEATH_DELAY_S: f32 = 2.0;
@@ -294,7 +277,7 @@ mod tests {
             DELAYED_EVENT,
             index,
             vec![Element::with_value(
-                DELAY_FIELD,
+                lowercase_crc32("m_timeDelaySeconds"),
                 delay_s.to_be_bytes().to_vec(),
             )],
         )
@@ -305,7 +288,7 @@ mod tests {
     fn wolf() -> Element {
         let base = entity(
             1,
-            "BASE - Wolf",
+            BASE,
             vec![
                 component(ALC, ALC_INDEX, Vec::new()),
                 component(
@@ -320,7 +303,7 @@ mod tests {
                     DAMAGE_RECEIVER,
                     DAMAGE_INDEX,
                     vec![Element::with_value(
-                        BLOCK_ALIAS_FIELD,
+                        lowercase_crc32("m_blockWeaponSlotAlias"),
                         BLOCK_ALIAS.to_be_bytes().to_vec(),
                     )],
                 ),
@@ -331,6 +314,15 @@ mod tests {
                 ),
                 delayed_event(ALIVE_EVENT_INDEX, 0.0),
                 component(POSITION, 0, Vec::new()),
+                named(
+                    "stamina",
+                    vec![
+                        value("m_initMax", &STAMINA.to_be_bytes()),
+                        value(ROW_STAMINA_FIELD, &[1]),
+                        value("m_initCurrentStaminaToMax", &[1]),
+                        value("m_initialStamina", &0.0_f32.to_be_bytes()),
+                    ],
+                ),
             ],
         );
         let death = entity(
@@ -345,10 +337,20 @@ mod tests {
                 value(ITEM_NAME_FIELD, TEETH.as_bytes()),
             ],
         );
+        let start = named(
+            START_EFFECTS_FIELD,
+            vec![named(
+                "element",
+                vec![value(EFFECT_ID_FIELD, TIRED.as_bytes())],
+            )],
+        );
         let inventory = entity(
             3,
             "Inventory",
-            vec![component(PAPERDOLL, PAPERDOLL_INDEX, vec![item])],
+            vec![
+                component(PAPERDOLL, PAPERDOLL_INDEX, vec![item]),
+                component(STATUS_EFFECTS, EFFECTS_INDEX, vec![start]),
+            ],
         );
         let wrapper = component(SLICE_COMPONENT, ALC_INDEX, Vec::new());
         named(
@@ -359,49 +361,40 @@ mod tests {
 
     #[test]
     fn a_creature_slice_gives_its_members_by_replica_number() {
-        let slice = PrefabSlice::of(&wolf()).expect("creature");
+        let root = wolf();
+        let slice = PrefabSlice::of(&root).expect("creature");
         assert_eq!(slice.vitals_row, WOLF_ROW);
         assert_eq!(slice.vitals_component, VITALS_INDEX);
         assert_eq!(slice.place, SlicePlace::Alc(ALC_INDEX));
         assert!(!slice.stands());
         assert!(slice.has_damage_receiver());
-        let members: Vec<(u8, SliceValue)> = slice
+        let members: Vec<(u8, [u8; UUID_LEN], &str)> = slice
             .components
             .iter()
-            .map(|component| (component.index, component.value))
+            .map(|component| (component.index, component.class, component.entity))
             .collect();
         assert_eq!(
             members,
-            vec![
-                (ALC_INDEX, SliceValue::None),
-                (VITALS_INDEX, SliceValue::None),
-                (
-                    DAMAGE_INDEX,
-                    SliceValue::DamageReceiver {
-                        block_weapon_slot_alias: BLOCK_ALIAS
-                    }
-                ),
-                (
-                    GATHERABLE_INDEX,
-                    SliceValue::GatherableController { state: HEALTHY }
-                ),
-                (
-                    ALIVE_EVENT_INDEX,
-                    SliceValue::DelayedEvent {
-                        delay_s: 0.0,
-                        on_death: false
-                    }
-                ),
-                (
-                    DEATH_EVENT_INDEX,
-                    SliceValue::DelayedEvent {
-                        delay_s: DEATH_DELAY_S,
-                        on_death: true
-                    }
-                ),
-                (PAPERDOLL_INDEX, SliceValue::None),
+            [
+                (ALC_INDEX, ALC, BASE),
+                (VITALS_INDEX, VITALS, BASE),
+                (DAMAGE_INDEX, DAMAGE_RECEIVER, BASE),
+                (GATHERABLE_INDEX, GATHERABLE_CONTROLLER, BASE),
+                (ALIVE_EVENT_INDEX, DELAYED_EVENT, BASE),
+                (DEATH_EVENT_INDEX, DELAYED_EVENT, ON_DEATH_ENTITY),
+                (PAPERDOLL_INDEX, PAPERDOLL, "Inventory"),
+                (EFFECTS_INDEX, STATUS_EFFECTS, "Inventory"),
             ],
             "the slice wrapper and a component without a replica number are no members"
+        );
+        assert_eq!(
+            slice.stamina,
+            Some(SliceStamina {
+                max: STAMINA,
+                of_row: true,
+                start: None,
+                effects: vec![TIRED],
+            })
         );
         assert_eq!(slice.paperdoll_items, vec![(MOUTH_SLOT, TEETH.to_owned())]);
     }
@@ -436,11 +429,11 @@ mod tests {
         no_vitals.children[0].children[2]
             .children
             .retain(|component| component.type_id != VITALS);
-        assert_eq!(PrefabSlice::of(&no_vitals), None);
+        assert!(PrefabSlice::of(&no_vitals).is_none());
         let mut no_place = wolf();
         no_place.children[0].children[2]
             .children
             .retain(|component| component.type_id != ALC && component.type_id != POSITION);
-        assert_eq!(PrefabSlice::of(&no_place), None);
+        assert!(PrefabSlice::of(&no_place).is_none());
     }
 }

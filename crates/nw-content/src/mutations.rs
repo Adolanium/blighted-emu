@@ -47,7 +47,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
-use crate::generated::{BuffBucketData, MutationDifficultyStaticData};
+use crate::buff_buckets::{AppliedEffect, BuffBuckets, DEFAULT_POTENCY, potency};
+use crate::generated::MutationDifficultyStaticData;
 
 /// Seconds in a week: the mutation cadence.
 pub const WEEK_SECONDS: u64 = 604_800;
@@ -62,22 +63,10 @@ pub const SETS_PER_WEEK: usize = 3;
 const WILDCARD: &str = "Wildcard";
 /// A `TRUE` cell of the datasheets.
 const TRUE_CELL: &str = "true";
-/// A buff bucket entry that is a status effect.
-const ENTRY_STATUS_EFFECT: &str = "statuseffect";
-/// A buff bucket entry that is another buff bucket.
-const ENTRY_BUFF_BUCKET: &str = "buffbucket";
-/// A buff bucket that takes one of its entries.
-const TABLE_OR: &str = "or";
-/// The suffix of the row that holds an `OR` bucket's roll thresholds.
-const PROBS_SUFFIX: &str = "_probs";
-/// Deepest chain of buff buckets followed (the data nests 3 deep).
-const MAX_BUCKET_DEPTH: usize = 8;
 /// The separator of a list cell (`MutDiff,MutDiff1`).
 const LIST_SEPARATOR: char = ',';
 /// The separator of a gear score range (`725-730`).
 const RANGE_SEPARATOR: char = '-';
-/// The potency of a bucket entry without one.
-const DEFAULT_POTENCY: f64 = 1.0;
 /// The factor of a mob stat without a mutation.
 const UNCHANGED: f64 = 1.0;
 /// Milliseconds in a second.
@@ -622,26 +611,6 @@ struct Perks {
     perk_buckets: Vec<String>,
 }
 
-/// One entry of a buff bucket.
-#[derive(Debug, Clone, PartialEq)]
-enum BucketEntry {
-    /// A status effect at a potency.
-    Effect(String, f64),
-    /// Another bucket at a potency.
-    Bucket(String, f64),
-}
-
-/// One buff bucket.
-#[derive(Debug, Clone, PartialEq)]
-struct Bucket {
-    /// `TableType` `OR`: one entry, else every entry.
-    one_of: bool,
-    /// The entries.
-    entries: Vec<BucketEntry>,
-    /// The roll thresholds of an `OR` bucket (`<id>_Probs`) and its `MaxRoll`.
-    thresholds: Option<(Vec<u32>, u32)>,
-}
-
 /// One mutable expedition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutableMode {
@@ -710,15 +679,6 @@ pub struct MutationContext {
     pub difficulty: u8,
 }
 
-/// A status effect a mutation puts on a mob or a player.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AppliedEffect {
-    /// `StatusID`.
-    pub status_id: String,
-    /// The potency.
-    pub potency: f64,
-}
-
 /// What a mutation does to one mob.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobMutation {
@@ -766,10 +726,8 @@ pub struct MutationCatalog {
     promotions: Vec<Promotion>,
     curses: Vec<Curse>,
     perks: Vec<Perks>,
-    /// Buff buckets by lowercase id.
-    buckets: HashMap<String, Bucket>,
-    /// Every status effect id, by lowercase id.
-    effects: HashMap<String, String>,
+    /// The buff buckets and the status effect ids.
+    buckets: BuffBuckets,
     /// The `CastSpell` and the `BaseDuration` (ms) of each status effect that casts a spell, by
     /// lowercase id.
     casts: HashMap<String, (String, u64)>,
@@ -793,15 +751,6 @@ fn list(cell: Option<&str>) -> Vec<String> {
 
 fn tier(value: i64) -> Option<u8> {
     u8::try_from(value).ok()
-}
-
-/// A potency cell as a factor; a negative cell is none.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "potencies of a few hundred are exact in f64"
-)]
-fn potency(value: i64) -> f64 {
-    value.max(0) as f64
 }
 
 fn non_empty(cell: &str) -> Option<String> {
@@ -857,56 +806,6 @@ fn difficulty(row: &MutationDifficultyStaticData) -> Option<Difficulty> {
         min_level: u32::try_from(row.matchmaking_min_level).unwrap_or_default(),
         recommended_gear_score: u32::try_from(row.recommended_gear_score).unwrap_or_default(),
     })
-}
-
-fn bucket(row: &BuffBucketData, probs: Option<&BuffBucketData>) -> Bucket {
-    let buffs = [
-        (&row.buff1, &row.buff_type1, row.buff_potency1),
-        (&row.buff2, &row.buff_type2, row.buff_potency2),
-        (&row.buff3, &row.buff_type3, row.buff_potency3),
-        (&row.buff4, &row.buff_type4, row.buff_potency4),
-        (&row.buff5, &row.buff_type5, row.buff_potency5),
-        (&row.buff6, &row.buff_type6, row.buff_potency6),
-    ];
-    let entries = buffs
-        .into_iter()
-        .filter_map(|(id, kind, value)| {
-            let id = id.as_deref().and_then(non_empty)?;
-            let value = value.map_or(DEFAULT_POTENCY, potency);
-            match kind.as_deref()?.to_lowercase().as_str() {
-                ENTRY_STATUS_EFFECT => Some(BucketEntry::Effect(id, value)),
-                ENTRY_BUFF_BUCKET => Some(BucketEntry::Bucket(id, value)),
-                _ => None,
-            }
-        })
-        .collect();
-    let thresholds = probs.map(|probs| {
-        let cells = [
-            &probs.buff1,
-            &probs.buff2,
-            &probs.buff3,
-            &probs.buff4,
-            &probs.buff5,
-            &probs.buff6,
-        ];
-        let values = cells
-            .into_iter()
-            .filter_map(|cell| cell.as_deref()?.trim().parse::<u32>().ok())
-            .collect();
-        let max = probs
-            .max_roll
-            .and_then(|max| u32::try_from(max).ok())
-            .unwrap_or_default();
-        (values, max)
-    });
-    Bucket {
-        one_of: row
-            .table_type
-            .as_deref()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case(TABLE_OR)),
-        entries,
-        thresholds,
-    }
 }
 
 /// splitmix64 of `value`.
@@ -1012,29 +911,12 @@ impl MutationCatalog {
                 .collect(),
             })
             .collect();
-        let bucket_rows: HashMap<String, &BuffBucketData> = tables
-            .buff_bucket_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .map(|row| (row.buff_bucket_id.to_lowercase(), row))
-            .collect();
-        let buckets = bucket_rows
-            .iter()
-            .filter(|(id, _)| !id.ends_with(PROBS_SUFFIX))
-            .map(|(id, row)| {
-                let probs = bucket_rows.get(&format!("{id}{PROBS_SUFFIX}")).copied();
-                (id.clone(), bucket(row, probs))
-            })
-            .collect();
         let status_rows = || {
             tables
                 .status_effect_data
                 .iter()
                 .flat_map(|table| &table.rows)
         };
-        let effects = status_rows()
-            .map(|row| (row.status_id.to_lowercase(), row.status_id.clone()))
-            .collect();
         let casts = status_rows()
             .filter_map(|row| {
                 let spell = row.cast_spell.as_deref().and_then(non_empty)?;
@@ -1134,8 +1016,7 @@ impl MutationCatalog {
             promotions,
             curses,
             perks,
-            buckets,
-            effects,
+            buckets: BuffBuckets::from_tables(tables),
             casts,
             chains,
             scale_mods,
@@ -1192,7 +1073,7 @@ impl MutationCatalog {
         let (spell, _) = self.casts.get(&cast.to_lowercase())?;
         let chain = self.chains.get(&spell.to_lowercase())?;
         Some(CurseExplosion {
-            cast: self.effects.get(&cast.to_lowercase())?.clone(),
+            cast: self.buckets.effect(cast)?.to_owned(),
             effects: chain.effects.clone(),
             radius_m: chain.radius_m,
             jumps: chain.jumps,
@@ -1364,69 +1245,6 @@ impl MutationCatalog {
         id.replace(WILDCARD, category)
     }
 
-    /// The status effects of buff bucket or status effect `id` at `potency`, into `out`; `below`
-    /// rolls an `OR` bucket. An id that is neither is left out.
-    fn resolve(
-        &self,
-        id: &str,
-        potency: f64,
-        depth: usize,
-        below: &mut impl FnMut(u32) -> u32,
-        out: &mut Vec<AppliedEffect>,
-    ) {
-        if depth > MAX_BUCKET_DEPTH {
-            return;
-        }
-        let key = id.to_lowercase();
-        if let Some(status_id) = self.effects.get(&key) {
-            out.push(AppliedEffect {
-                status_id: status_id.clone(),
-                potency,
-            });
-            return;
-        }
-        let Some(bucket) = self.buckets.get(&key) else {
-            return;
-        };
-        let chosen: Vec<&BucketEntry> = if bucket.one_of {
-            Self::one_entry(bucket, below).into_iter().collect()
-        } else {
-            bucket.entries.iter().collect()
-        };
-        for entry in chosen {
-            match entry {
-                BucketEntry::Effect(id, entry_potency) | BucketEntry::Bucket(id, entry_potency) => {
-                    self.resolve(id, potency * entry_potency, depth + 1, below, out);
-                }
-            }
-        }
-    }
-
-    /// The entry an `OR` bucket takes: with roll thresholds and a `MaxRoll`, the last entry whose
-    /// threshold the roll in `0..=MaxRoll` reaches; else one entry at random (best guess: every
-    /// retail `_Probs` row of a mutation bucket is all 0 with `MaxRoll` 0).
-    fn one_entry<'a>(
-        bucket: &'a Bucket,
-        below: &mut impl FnMut(u32) -> u32,
-    ) -> Option<&'a BucketEntry> {
-        let count = u32::try_from(bucket.entries.len())
-            .ok()
-            .filter(|n| *n > 0)?;
-        if let Some((thresholds, max)) = &bucket.thresholds
-            && *max > 0
-        {
-            let roll = below(max.saturating_add(1));
-            let index = thresholds
-                .iter()
-                .take(bucket.entries.len())
-                .rposition(|threshold| roll >= *threshold)?;
-            return bucket.entries.get(index);
-        }
-        bucket
-            .entries
-            .get(usize::try_from(below(count)).unwrap_or_default())
-    }
-
     /// The stat factor of scale effect `effect` at `potency`, with `mod_of` its mod.
     fn scale(&self, effect: &str, potency: f64, mod_of: impl Fn(&(f64, f64)) -> f64) -> f64 {
         self.scale_mods
@@ -1454,13 +1272,11 @@ impl MutationCatalog {
             elemental.category.eq_ignore_ascii_case(&set.elemental)
                 && elemental.tier == difficulty.elemental_tier
         }) {
-            self.resolve(
+            effects.extend(self.buckets.resolve(
                 elemental.buckets.of(creature),
                 DEFAULT_POTENCY,
-                0,
                 below,
-                &mut effects,
-            );
+            ));
         }
         if creature.promoted()
             && let Some(effect) = self
@@ -1473,7 +1289,7 @@ impl MutationCatalog {
                         .get(usize::from(difficulty.tier.saturating_sub(1)))
                 })
         {
-            self.resolve(effect, DEFAULT_POTENCY, 0, below, &mut effects);
+            effects.extend(self.buckets.resolve(effect, DEFAULT_POTENCY, below));
         }
         MobMutation {
             health_factor: self.scale(
@@ -1505,7 +1321,6 @@ impl MutationCatalog {
         context: &MutationContext,
         below: &mut impl FnMut(u32) -> u32,
     ) -> Vec<AppliedEffect> {
-        let mut effects = Vec::new();
         if let (Some(difficulty), Some(curse)) = (
             self.difficulty(context.difficulty),
             self.curse(&context.set.curse),
@@ -1515,9 +1330,9 @@ impl MutationCatalog {
                 .any(|id| id.eq_ignore_ascii_case(&curse.id))
         {
             let id = Self::with_category(&curse.major, &context.set.elemental);
-            self.resolve(&id, DEFAULT_POTENCY, 0, below, &mut effects);
+            return self.buckets.resolve(&id, DEFAULT_POTENCY, below);
         }
-        effects
+        Vec::new()
     }
 
     /// What mutation `context` adds to the loot of its instance.

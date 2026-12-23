@@ -77,6 +77,11 @@ pub const ENCOUNTER_STAGE: ComponentClass = uuid(0xd1bc_08ce_e244_4f31_84f4_dbd4
 /// The level object's slayer script component (member class 3362).
 pub const SLAYER_SCRIPT: ComponentClass = uuid(0x3d93_9617_3f24_41dc_a05f_2f29_8e8f_4cb8);
 
+/// The boss phase component (member class 403).
+pub const BOSS_PHASE: ComponentClass = uuid(0x735b_7bc7_87c7_4fed_ae64_eb03_a080_14ce);
+/// The temporary affiliation component (member class 3563).
+pub const TEMPORARY_AFFILIATION: ComponentClass = uuid(0x171f_a882_c8af_41df_bd19_09cb_bfeb_1c1c);
+
 /// `MB::SlayerScriptReplicatedState`.
 const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
 /// A slayer script that has spawned nothing: slot 0, its third child, a full list at

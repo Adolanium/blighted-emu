@@ -35,7 +35,7 @@ use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPo
 use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_messages::{BundleMember, MemberState, VitalsData, VitalsState};
-use nw_sim_core::combat::mob_max_health;
+use nw_sim_core::combat::{first_vitals, mob_max_health};
 use nw_world::camps::{POSITION, VITALS};
 use nw_world::catacomb_tiles::CatacombTiles;
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
@@ -317,7 +317,7 @@ fn first_state(
 }
 
 /// The vitals of an object of each vitals row ([`Rows::vitals`]).
-fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsState>, ToolError> {
+pub(crate) fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsState>, ToolError> {
     let combat = CombatData::from_tables(tables, &CombatRows::default())?;
     let of_row = |row: &str, level: u32| {
         let vitals_id = lowercase_crc32(row);
@@ -327,10 +327,11 @@ fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsState>, ToolEr
             kind.health_mod,
             kind.category_health_mod,
         );
-        Some(
-            VitalsState::creature(health, health, vitals_id, NO_CATEGORY_ID, level)
-                .with_life(VitalsData::alive_since(0)),
-        )
+        Some(first_vitals(
+            VitalsState::creature(health, health, vitals_id, NO_CATEGORY_ID, level),
+            VitalsData::alive_since(0),
+            kind.card_vitals,
+        ))
     };
     Ok(vitals_levels(tables)
         .into_iter()

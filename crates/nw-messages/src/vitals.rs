@@ -49,8 +49,6 @@ const DEAD_HEAD: u8 = 1;
 /// The `vitalsData` head byte of a player at death's door (status effects note 2026-10-31:
 /// `NH-MSQ-5.1` 523.141 s, with `invulnerability` 1, before the dead head).
 const DEATHS_DOOR_HEAD: u8 = 2;
-/// The `invulnerability` (and `displayImmuneWhenInvulnerable`) of a creature that takes hits.
-const TAKES_HITS: u8 = 0;
 /// The category id of a creature with no vitals category (the CRC-32 of the empty id). Retail
 /// leaves `vitalsCategoryId` out for such a creature: 821 creature cards in four boss-fight
 /// recordings had no category child (the `QuestGawain` boss `Lost_Monarch` at 139.905 s among
@@ -282,42 +280,17 @@ impl VitalsState {
         }
     }
 
-    /// A recorded retail first state of a creature (with its stamina, data and tick children)
-    /// with this creature's `health`, `health_max`, ids and `level` written in, as
-    /// [`VitalsState::creature`] sets them. A recorded invulnerability is of the retail moment
-    /// of the recording: the state says the creature takes hits, and the sim sends its own
-    /// invulnerability over it. Live 2026-11-24 07:25Z: the recorded first state of
-    /// `Lost_Monarch` (the Gawain trial boss, recorded during its intro) said invulnerable, the
-    /// sim took every hit on it, and the bots fought the other mobs and never the boss.
-    pub fn creature_as_recorded(
-        &self,
-        health: u32,
-        health_max: u32,
-        vitals_id: u32,
-        category_id: u32,
-        level: u32,
-    ) -> Self {
-        let ours = Self::creature(health, health_max, vitals_id, category_id, level).slot_0;
-        let (Some(recorded), Some(ours)) = (self.slot_0, ours) else {
-            return Self::creature(health, health_max, vitals_id, category_id, level);
-        };
-        Self {
-            slot_0: Some(VitalsSlot0 {
-                health_amount: ours.health_amount,
-                health_max: ours.health_max,
-                vitals_id: ours.vitals_id,
-                vitals_category_id: ours.vitals_category_id,
-                vitals_level: ours.vitals_level,
-                max_health: ours.max_health,
-                invulnerability: recorded.invulnerability.map(|_| TAKES_HITS),
-                display_immune: recorded.display_immune.map(|_| TAKES_HITS),
-                ..recorded
-            }),
-            slot_1: self.slot_1.clone(),
-        }
+    /// This first state with `HealthTickRate` the binary16 of its vitals row's
+    /// `HealthBaseTickRate` `rate` (Observed: 0, or `0x5fd0` for the rows of 500).
+    #[must_use]
+    pub fn with_health_tick_rate(mut self, rate: f32) -> Self {
+        self.slot_0
+            .get_or_insert_with(VitalsSlot0::default)
+            .health_tick_rate = Some(half_bits(rate));
+        self
     }
 
-    /// This first state with the player's life block `life` and no health change flags, as
+    /// This first state with the life block `life` and no health change flags, as
     /// retail sends them on every player's first card (general-other-01: `vitalsData` and
     /// `healthChangeFlags` 0 on the own card and on the other players' first cards).
     #[must_use]
@@ -1079,55 +1052,6 @@ mod tests {
         assert_eq!(round(&state), state);
     }
 
-    #[test]
-    fn a_recorded_creature_state_keeps_its_children_with_our_health() {
-        // Sailor 1's first vitals body (mob-cards note, section 2.1).
-        const RETAIL_SAILOR: &str = concat!(
-            "01ff43b0800000000000000bb5e1fa5b636ba00000000000000000ff0043b0800000003f8000004f00",
-            "00886982c9a452daaa000000010161"
-        );
-        const HEALTH: u32 = 300;
-        const LEVEL: u32 = 2;
-        let bytes: Vec<u8> = (0..RETAIL_SAILOR.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&RETAIL_SAILOR[at..at + 2], 16).expect("hex"))
-            .collect();
-        let recorded = VitalsState::read(&mut Reader::new(&bytes)).expect("read");
-        let ours = recorded.creature_as_recorded(HEALTH, HEALTH, 1, 2, LEVEL);
-        let (Some(was), Some(now)) = (recorded.slot_0, ours.slot_0) else {
-            panic!("slot 0");
-        };
-        assert_eq!(now.health_amount, Some(HEALTH as f32));
-        assert_eq!((now.vitals_id, now.vitals_level), (Some(1), Some(LEVEL)));
-        assert_eq!(now.vitals_data, was.vitals_data, "the recorded data stays");
-        assert_eq!(now.stamina_max, was.stamina_max);
-    }
-
-    #[test]
-    fn a_recorded_invulnerable_creature_state_says_it_takes_hits() {
-        // The recorded first vitals of `Lost_Monarch` (mob prefab looks, asset `243f3827...`).
-        const RETAIL_MONARCH: &str = concat!(
-            "01bd463e0000000bbd9be88f0d39c70000000000000000ff00463e000000005a45016ce000000011",
-            "012f80"
-        );
-        const HEALTH: u32 = 12_160;
-        const LEVEL: u32 = 17;
-        const INVULNERABLE: u8 = 1;
-        let bytes: Vec<u8> = (0..RETAIL_MONARCH.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&RETAIL_MONARCH[at..at + 2], 16).expect("hex"))
-            .collect();
-        let recorded = read_all(&bytes);
-        let ours = recorded.creature_as_recorded(HEALTH, HEALTH, 1, 2, LEVEL);
-        let (Some(was), Some(now)) = (recorded.slot_0, ours.slot_0) else {
-            panic!("slot 0");
-        };
-        assert_eq!(was.invulnerability, Some(INVULNERABLE), "recorded");
-        assert_eq!(now.invulnerability, Some(TAKES_HITS));
-        assert_eq!(now.display_immune, was.display_immune.map(|_| TAKES_HITS));
-        assert_eq!(now.vitals_data, was.vitals_data, "the recorded data stays");
-    }
-
     /// Retail `QuestGawain` 139.905 s: the first vitals of `Lost_Monarch`, a creature with no
     /// category, carry no `vitalsCategoryId`; a creature with a category carries it.
     #[test]
@@ -1158,9 +1082,6 @@ mod tests {
             )),
             Some(CATEGORY_ID)
         );
-        let recorded = VitalsState::creature(HEALTH, HEALTH, VITALS_ID, CATEGORY_ID, LEVEL);
-        let ours = recorded.creature_as_recorded(HEALTH, HEALTH, VITALS_ID, NO_CATEGORY_ID, LEVEL);
-        assert_eq!(category_of(ours), None, "a recorded category does not stay");
         let sent = round(&VitalsState::creature(
             HEALTH,
             HEALTH,

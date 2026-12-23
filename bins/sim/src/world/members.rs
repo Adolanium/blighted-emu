@@ -14,7 +14,7 @@
 //! position members, as before M6-B.
 
 use nw_bus::MobGhost;
-use nw_content::combat::MobGuard;
+use nw_content::combat::CardVitals;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
 use nw_messages::items::FullList;
 use nw_messages::list_delta::ReplicatedList;
@@ -29,12 +29,12 @@ use nw_messages::{
     MAX_BUNDLE_INDEXES, MemberState, MessageError, MobStep, OwnMigration, OwnTurn,
     PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates, PositionInTheWorldReplicatedState,
     RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle, SPAWN_MOVEMENT, SPAWN_STATE_ID,
-    SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage, StatusEffectsState, StepPlace,
-    TeleportStep, VitalsData, VitalsSlot0, VitalsState, WorldPosition, boss_phase_change,
-    change_members, offset_from, player_members, raw_id_of_entity, remote_player_members,
-    teleport_and_migration_id,
+    SPAWN_STATE_MS, ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData,
+    VitalsSlot0, VitalsState, WorldPosition, boss_phase_change, change_members, offset_from,
+    player_members, raw_id_of_entity, remote_player_members, teleport_and_migration_id,
 };
 use nw_sim_core::Position;
+use nw_sim_core::combat::first_vitals;
 
 use super::MAX_BUNDLE_MEMBERS;
 use super::mob_timeline::MobFrame;
@@ -112,9 +112,8 @@ pub(super) struct MobCard {
     pub(super) blocking: bool,
     /// Its block rose or fell since the last bundle step.
     pub(super) blocking_changed: bool,
-    /// Its guard, for a mob of this sim that can block ([`crate::mobs::Mobs::guard`]): its
-    /// first vitals state carries the guard's stamina ([`VitalsState::with_stamina`]).
-    pub(super) guard: Option<MobGuard>,
+    /// The cells of its vitals row that its first vitals state carries.
+    pub(super) row: CardVitals,
     /// Its guard stamina in whole segments ([`nw_messages::stamina_segments`]), for a mob of
     /// this sim that can block: its card and its states carry it as ALC child 44, from which the
     /// client draws the guard bar.
@@ -122,13 +121,12 @@ pub(super) struct MobCard {
     /// Its guard segments changed since the last state of it that carried them.
     pub(super) guard_segments_changed: bool,
     /// The temporary affiliations (3563) of an Outpost Rush summon: its team's pair, in place
-    /// of its prefab's recorded list ([`summon_affiliations`]).
+    /// of its prefab's list ([`summon_affiliations`]).
     pub(super) affiliations: Option<Vec<Affiliation>>,
-    /// The turn (quaternion x, y, z, w) a mob that stands sends in its position state, in place
-    /// of its prefab's recorded one: a damageable structure's slice turn
+    /// The turn (quaternion x, y, z, w) a mob that stands sends in its position state: a
+    /// damageable structure's slice turn
     /// ([`crate::mobs::HitBox::spawn_rotation`]). Observed: retail sent each Windsward veil with
-    /// its own spawn group's turn (z 0.99994 for the one turned 179 degrees), where a prefab
-    /// holds the turn of the one veil it was recorded from.
+    /// its own spawn group's turn (z 0.99994 for the one turned 179 degrees).
     pub(super) rotation: Option<[f32; 4]>,
     /// The copy of its newest state that goes with this tick, when it has no new state
     /// ([`super::mob_copies`]).
@@ -177,7 +175,10 @@ pub(super) const fn card_of(
         skinned_changed: false,
         blocking: false,
         blocking_changed: false,
-        guard: None,
+        row: CardVitals {
+            health_tick_rate: 0.0,
+            stamina: None,
+        },
         guard_segments: None,
         guard_segments_changed: false,
         affiliations: None,
@@ -387,7 +388,7 @@ pub(super) fn remote_group(
 /// own. **Observed** (`opr_match_4`, team 0's bear on circle A_2, its card at unix
 /// 1782163744.356 s, the summon's first sighting at 724.6 s; findings
 /// `2026-11-13-outpost-rush-summons.md`): component 7 list version 2 `(1,4),(0,0)`; the prefabs'
-/// recorded team 1 list is `(0,4),(1,0)`. The players hold their own team first
+/// own team 1 list is `(0,4),(1,0)`. The players hold their own team first
 /// ([`super::game_mode_entity::team_affiliations`]).
 pub(super) fn summon_affiliations(team: u8) -> Vec<Affiliation> {
     let mut affiliations = super::game_mode_entity::team_affiliations(team);
@@ -395,8 +396,8 @@ pub(super) fn summon_affiliations(team: u8) -> Vec<Affiliation> {
     affiliations
 }
 
-/// Puts `affiliations` into the recorded temporary affiliation member of a summon's card
-/// `members`, keeping its list version. A prefab that records no such member gets none: the
+/// Puts `affiliations` into the temporary affiliation member of a summon's card
+/// `members`, keeping its list version. A prefab without such a member gets none: the
 /// client's prefab then has no component for it.
 fn put_summon_affiliations(members: &mut [BundleMember], affiliations: &[Affiliation]) {
     for member in members {
@@ -455,8 +456,8 @@ pub(super) fn mob_group(
         return Ok(None);
     };
     let position = if let PrefabPlace::Position(component) = look.place {
-        // A mob that stands sends its place with its card only, with its retail rotation and
-        // scale (the totems of `0716_0101_malevolentofferings`).
+        // A mob that stands sends its place with its card only (the totems of
+        // `0716_0101_malevolentofferings`).
         carded.then(|| BundleMember {
             component,
             state: MemberState::Position(PositionInTheWorldReplicatedState {
@@ -465,11 +466,8 @@ pub(super) fn mob_group(
                     card.position.y,
                     card.position.z,
                 ),
-                rotation: card
-                    .rotation
-                    .map(Rotation::of_quaternion)
-                    .or_else(|| look.position.as_ref().and_then(|place| place.rotation)),
-                ..look.position.unwrap_or_default()
+                rotation: card.rotation.map(Rotation::of_quaternion),
+                ..PositionInTheWorldReplicatedState::default()
             }),
         })
     } else {
@@ -524,40 +522,17 @@ pub(super) fn mob_group(
         if let Some(affiliations) = &card.affiliations {
             put_summon_affiliations(&mut group.members, affiliations);
         }
-        let mut vitals = match &look.vitals {
-            Some(recorded) => recorded.creature_as_recorded(
+        Some(first_vitals(
+            VitalsState::creature(
                 mob.health,
                 mob.max_health,
                 mob.vitals_id,
                 mob.category_id,
                 mob.level,
             ),
-            None => VitalsState::creature(
-                mob.health,
-                mob.max_health,
-                mob.vitals_id,
-                mob.category_id,
-                mob.level,
-            ),
-        };
-        if let Some(slot) = vitals.slot_0.as_mut() {
-            slot.vitals_data = Some(VitalsData::creature_first(mob.health, card.server_ms));
-        }
-        // A recorded retail state holds its own stamina; a mob without one shows its guard's
-        // (later vitals carry no stamina; the ALC states carry the guard's segments:
-        // [`VitalsState::with_stamina`]).
-        let unrecorded = vitals
-            .slot_0
-            .as_ref()
-            .is_none_or(|slot| slot.stamina_max.is_none());
-        match card.guard.filter(|_| unrecorded) {
-            Some(guard) => Some(vitals.with_stamina(
-                guard.row_stamina_initial,
-                guard.row_stamina_max,
-                guard.tick_rate,
-            )),
-            None => Some(vitals),
-        }
+            VitalsData::creature_first(mob.health, card.server_ms),
+            card.row,
+        ))
     } else {
         // Retail sends the health once after each change (a vitals delta after each hit), with
         // its change flags at the first damage.
@@ -594,16 +569,10 @@ pub(super) fn mob_group(
             },
         });
     }
-    // The status effects others see go with the card (after the prefab's empty map) and after
-    // each change, on the component of the prefab's status effects state (status effects note:
-    // retail mob component 8).
-    let effects_component = look
-        .first
-        .iter()
-        .find(|member| member.state.type_index() == STATUS_EFFECTS_TYPE_INDEX)
-        .map(|member| member.component);
+    // The status effects others see go with the card and after each change, on the component of
+    // the prefab's status effects state (status effects note: retail mob component 8).
     if let (Some((version, entries)), Some(component)) =
-        (card.remote_effects.as_ref(), effects_component)
+        (card.remote_effects.as_ref(), look.effects_component)
         && (carded || card.remote_effects_changed)
     {
         group.members.push(BundleMember {
@@ -1185,6 +1154,7 @@ fn group_bytes(group: &BundleGroup) -> Result<usize, MessageError> {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::combat::CardStamina;
     use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
         EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT, PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD,
@@ -1718,8 +1688,6 @@ mod tests {
     fn a_standing_mob_sends_its_place_with_its_card_only_and_its_health_on_change() {
         const POSITION_COMPONENT: u64 = 3;
         const MOB: u64 = (1 << 34) + 0x7c02;
-        /// A scale of 1.5 as binary16.
-        const SCALE_BITS: u16 = 0x3e00;
         let look = MobLook {
             asset: AssetId {
                 id: [0xdf; GDE_ID_LEN],
@@ -1727,12 +1695,9 @@ mod tests {
             },
             place: PrefabPlace::Position(POSITION_COMPONENT),
             vitals_component: 1,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: Some(PositionInTheWorldReplicatedState {
-                scale: Some(nw_messages::Scale::Uniform(SCALE_BITS)),
-                ..PositionInTheWorldReplicatedState::default()
-            }),
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -1772,11 +1737,6 @@ mod tests {
             place.position,
             WorldPosition::from_metres(here.x, here.y, here.z)
         );
-        assert_eq!(
-            place.scale,
-            Some(nw_messages::Scale::Uniform(SCALE_BITS)),
-            "retail scale"
-        );
         assert!(carries_vitals(&carded), "the card sends the health");
         let hurt = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
             .expect("encode")
@@ -1814,7 +1774,6 @@ mod tests {
             })
             .expect("its place");
         assert_eq!(place.rotation, Some(Rotation::of_quaternion(VEIL_TURN)));
-        assert_eq!(place.scale, Some(nw_messages::Scale::Uniform(SCALE_BITS)));
     }
 
     /// Retail leaves `vitalsCategoryId` out of the card of a creature with no category (the
@@ -1831,9 +1790,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 1,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -1888,9 +1847,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 10,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -1951,9 +1910,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -1999,13 +1958,10 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: Some(EFFECTS_COMPONENT),
             alc: None,
             vitals: None,
-            position: None,
-            first: vec![BundleMember {
-                component: EFFECTS_COMPONENT,
-                state: MemberState::StatusEffects(StatusEffectsState::default()),
-            }],
+            first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
@@ -2055,9 +2011,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -2128,9 +2084,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: vec![card_phase.clone()],
             death: Vec::new(),
             drawn: Vec::new(),
@@ -2195,9 +2151,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
@@ -2274,10 +2230,10 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
             // A recorded first position somewhere else: the group moves it to the mob.
             alc: InputPosition::from_metres(1.0, 2.0, 3.0).map(AlcState::at_position),
             vitals: None,
-            position: None,
             first: vec![gatherable.clone()],
             death: vec![death.clone()],
             drawn: Vec::new(),
@@ -2334,14 +2290,21 @@ mod tests {
         assert_eq!(
             vitals.slot_0.and_then(|slot| slot.stamina_max),
             None,
-            "a mob without a guard shows no stamina"
+            "a mob whose row has no stamina shows none"
         );
-        // A shield mob's card carries its guard's stamina (retail damned pistoleer: 50 of 50,
-        // tick rate `0x4000`), and its later health changes carry none.
-        const GUARD_TICK_RATE_BITS: u16 = 0x4000;
-        let guard = MobGuard::of((50, 50, 2, 1), 1);
+        // A card carries its row's stamina and health tick rate, and its later health changes
+        // carry none.
+        const TWO_AS_BINARY16: u16 = 0x4000;
+        const ROW: CardVitals = CardVitals {
+            health_tick_rate: 2.0,
+            stamina: Some(CardStamina {
+                initial: 40.0,
+                max: 50.0,
+                tick_rate: 2.0,
+            }),
+        };
         let guarded = MobCard {
-            guard,
+            row: ROW,
             ..card.clone()
         };
         let shield = mob_group(FIRST_REMOTE_INTEREST, &guarded, Some(&look), true)
@@ -2355,32 +2318,18 @@ mod tests {
             (
                 slot.stamina_amount,
                 slot.stamina_max,
-                slot.stamina_tick_rate
+                slot.stamina_tick_rate,
+                slot.health_tick_rate
             ),
-            (Some(50.0), Some(50.0), Some(GUARD_TICK_RATE_BITS))
-        );
-        // A category's stamina mod stays off the card: retail
-        // `Evil_Knight_Heavy_Named_DG_GreatCleave_00` (250 x `Dungeon+` 6) sends 250 of 250.
-        const DUNGEON_PLUS_STAMINA_MOD: f64 = 6.0;
-        const KNIGHT_ROW_STAMINA: f32 = 250.0;
-        let knight = MobCard {
-            guard: MobGuard::of((250, 250, 2, 0), 1)
-                .map(|guard| guard.in_category(DUNGEON_PLUS_STAMINA_MOD)),
-            ..card.clone()
-        };
-        let knight = mob_group(FIRST_REMOTE_INTEREST, &knight, Some(&look), true)
-            .expect("encode")
-            .expect("group");
-        let MemberState::Vitals(vitals) = &knight.members[2].state else {
-            panic!("the vitals third: {knight:?}");
-        };
-        let slot = vitals.slot_0.expect("slot 0");
-        assert_eq!(
-            (slot.stamina_amount, slot.stamina_max),
-            (Some(KNIGHT_ROW_STAMINA), Some(KNIGHT_ROW_STAMINA))
+            (
+                Some(40.0),
+                Some(50.0),
+                Some(TWO_AS_BINARY16),
+                Some(TWO_AS_BINARY16)
+            )
         );
         let hurt_shield = MobCard {
-            guard,
+            row: ROW,
             ..card_of(ENTITY, at(), state(HEALTH / 2), None)
         };
         let hurt_shield = mob_group(FIRST_REMOTE_INTEREST, &hurt_shield, Some(&look), false)
@@ -2508,9 +2457,9 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
             alc: Some(recorded),
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),

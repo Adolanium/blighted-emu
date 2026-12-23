@@ -25,8 +25,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
+use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceMode;
-use nw_content::mutations::{AppliedEffect, MutationCatalog, MutationContext, MutationWeek};
+use nw_content::mutations::{MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,

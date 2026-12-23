@@ -416,7 +416,7 @@ struct Names {
     combat_leash: Option<KeyId>,
 }
 
-/// The slice asset of each vitals id's most seen look (the mob prefab table's).
+/// The slice asset of each vitals id's default look (the mob prefab table's).
 pub type LookAssets = HashMap<u32, [u8; ASSET_ID_LEN]>;
 /// The vitals id of each creature slice asset of the mob prefab table: what a tree's
 /// `ExecuteSpawn` of that slice spawns.
@@ -7756,9 +7756,6 @@ mod tests {
     const GUARD: MobGuard = MobGuard {
         stamina_max: 50.0,
         stamina_initial: 50.0,
-        row_stamina_max: 50.0,
-        row_stamina_initial: 50.0,
-        tick_rate: 2.0,
         regen_per_s: 2.0,
         mitigation: 1.0,
         beast: false,
@@ -7849,9 +7846,6 @@ mod tests {
         const BEAR: MobGuard = MobGuard {
             stamina_max: 1_000.0,
             stamina_initial: 1_000.0,
-            row_stamina_max: 1_000.0,
-            row_stamina_initial: 1_000.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 0.0,
             beast: true,
@@ -7959,9 +7953,6 @@ mod tests {
         const HEAVY: MobGuard = MobGuard {
             stamina_max: 500.0,
             stamina_initial: 500.0,
-            row_stamina_max: 500.0,
-            row_stamina_initial: 500.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 1.0,
             beast: false,
@@ -8028,9 +8019,6 @@ mod tests {
         const GUARD: MobGuard = MobGuard {
             stamina_max: 250.0,
             stamina_initial: 250.0,
-            row_stamina_max: 250.0,
-            row_stamina_initial: 250.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 0.0,
             beast: false,

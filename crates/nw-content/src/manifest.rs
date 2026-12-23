@@ -444,7 +444,7 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{COLLISION, MOB_PREFABS, TUTORIAL_LEVEL};
+    use crate::layout::{COLLISION, DUNGEON_GATE_RULES, TUTORIAL_LEVEL};
 
     const BUILD: &str = "12345";
     const MADE_BY: &str = "0123abcd";
@@ -453,7 +453,7 @@ mod tests {
     fn record_adds_entries_and_keeps_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
+        record(&layout, &[FileRef::build(DUNGEON_GATE_RULES)], MADE_BY).unwrap();
         record(
             &layout,
             &[FileRef::level(COLLISION, TUTORIAL_LEVEL)],
@@ -462,7 +462,7 @@ mod tests {
         .unwrap();
         let manifest = layout.read_manifest().unwrap().expect("manifest");
         assert_eq!(manifest.build, BUILD);
-        assert_eq!(manifest.files["mob-prefabs"].source, Source::Pack);
+        assert_eq!(manifest.files["dungeon-gate-rules"].source, Source::Pack);
         let collision = &manifest.files["collision/ftue_v2"];
         assert_eq!(collision.made_by, MADE_BY);
         assert_eq!(
@@ -478,9 +478,9 @@ mod tests {
         assert!(collision.made_at.ends_with('Z'), "{}", collision.made_at);
         assert!(collision.made_at_time().is_some());
         let readme = std::fs::read_to_string(layout.build_dir().join(README_FILE)).unwrap();
-        assert!(
-            readme.contains("`mobs/mob-prefabs.json`: capture (made from recorded retail play")
-        );
+        assert!(readme.contains(
+            "`instances/dungeon-gate-rules.json`: capture (made from recorded retail play"
+        ));
     }
 
     #[test]
@@ -489,11 +489,11 @@ mod tests {
         let path = dir.path().join(MANIFEST_FILE);
         std::fs::write(
             &path,
-            br#"{"build":"1","extra":1,"files":{"mob-prefabs":{"source":"pack","made_by":"migrated","made_at":"2026-11-16T13:39:45Z","inputs":[],"later":true}}}"#,
+            br#"{"build":"1","extra":1,"files":{"dungeon-gate-rules":{"source":"pack","made_by":"migrated","made_at":"2026-11-16T13:39:45Z","inputs":[],"later":true}}}"#,
         )
         .unwrap();
         let manifest = Manifest::read(&path).unwrap().expect("manifest");
-        let entry = &manifest.files["mob-prefabs"];
+        let entry = &manifest.files["dungeon-gate-rules"];
         assert_eq!((entry.stamp, entry.made_from.as_ref()), (None, None));
         std::fs::write(&path, b"[]").unwrap();
         assert!(matches!(
@@ -504,14 +504,14 @@ mod tests {
 
     /// The manifest entry of the mob prefab table of `layout`.
     fn prefab_entry(layout: &ContentLayout) -> ManifestEntry {
-        layout.read_manifest().unwrap().expect("manifest").files["mob-prefabs"].clone()
+        layout.read_manifest().unwrap().expect("manifest").files["dungeon-gate-rules"].clone()
     }
 
     #[test]
     fn a_record_of_an_unchanged_file_keeps_its_time() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATE_RULES);
         crate::layout::write_atomic(&layout.path(&file), b"[]").unwrap();
         record(&layout, std::slice::from_ref(&file), MADE_BY).unwrap();
         let first = prefab_entry(&layout);
@@ -538,7 +538,7 @@ mod tests {
         const EARLIER: Duration = Duration::from_secs(3600);
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATE_RULES);
         let path = layout.path(&file);
         crate::layout::write_atomic(&path, b"[]").unwrap();
         let earlier = SystemTime::now() - EARLIER;
@@ -570,7 +570,7 @@ mod tests {
         const FUTURE: &str = "2099-01-01T00:00:00Z";
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATE_RULES);
         crate::layout::write_atomic(&layout.path(&file), b"[]").unwrap();
         let mut manifest = Manifest::new(BUILD);
         manifest.files.insert(

@@ -375,7 +375,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 // A summon of an object's slice spawns no mob.
                 prefabs
                     .iter()
-                    .filter(|(_, prefab)| !prefab.is_object())
+                    .filter(|(_, prefab)| !prefab.object)
                     .map(|((vitals_id, asset), _)| (asset, vitals_id))
                     .collect::<SliceVitals>(),
                 prefabs

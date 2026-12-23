@@ -20,7 +20,7 @@ use nw_content::player_attacks;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{
-    ActionList, AnimDatabase, CageGrid, ControllerDef, Fragment, GridList, TagDefinition,
+    ActionList, AnimDatabase, CageGrid, ControllerDef, Fragment, GridList, TagDefinition, pak_path,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::rigid::{Vec3, add, rotate, scale, sub};
@@ -116,6 +116,13 @@ const SCOPE_TICKS_PER_SECOND: f64 = 30.0;
 /// the hit's stun (`HitStunContext`; Observed: the boar's `r_R2_F` has it at 0.18714666 s and
 /// retail switched the boar's speed at 5.61 frames of the reaction).
 const HIT_STUN_CLIP: &str = "HitStun";
+/// The fragment clip that spawns a slice, its slice parameter, and the flag of a clip whose
+/// slice comes from an area spawner: a mob, not an aura or a shot (Observed: every summoned
+/// creature of the damned, brute, wolf and reindeer databases has it, no aura, shield or orb).
+const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
+const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+const AREA_SPAWNER_PARAM: &str = "UseAreaSpawner";
+const PARAM_ON: &str = "true";
 /// Microseconds per second.
 const US_PER_SECOND: f64 = 1_000_000.0;
 
@@ -145,8 +152,11 @@ pub struct CreatureAnimationsReport {
     pub creatures: usize,
     /// Assets with a problem, and what it was.
     pub skipped: Vec<(String, String)>,
-    /// Vitals rows whose spawners spawn one creature slice ([`SpawnerSlices::by_vitals`]).
+    /// Vitals rows whose spawners spawn one creature slice ([`SpawnerSlices::by_vitals`]) or
+    /// whose casters summon one.
     pub spawned_vitals: usize,
+    /// Of these, the minion rows ([`minions_by_slice`]).
+    pub minion_vitals: usize,
 }
 
 /// The extension of a dynamic slice in the paks.
@@ -208,12 +218,13 @@ impl SpawnerSlices {
         slices_by_vitals(&self.spawners, &self.aliases)
     }
 
-    /// Every vitals row a spawner gives each slice it may spawn, by slice asset: its
+    /// Every vitals row a spawner gives each slice it may spawn, by slice asset, with the number
+    /// of these spawners: its
     /// `m_sliceAsset`, else every entry of its `m_aliasAsset`. Observed: the open world's
     /// `Damned_Rifleman_M-F_62` spawners spawn `alias_base_damned_rifleman_m-f`, a male and a
     /// female slice, and the alias spawner picks one of them at each spawn.
-    pub fn every_row(&self) -> HashMap<AssetId, BTreeSet<String>> {
-        let mut rows: HashMap<AssetId, BTreeSet<String>> = HashMap::new();
+    pub fn every_row(&self) -> HashMap<AssetId, BTreeMap<String, u32>> {
+        let mut rows: HashMap<AssetId, BTreeMap<String, u32>> = HashMap::new();
         for spawner in &self.spawners {
             let slices = match (&spawner.slice, &spawner.alias) {
                 (Some(slice), _) => vec![slice.guid],
@@ -221,9 +232,11 @@ impl SpawnerSlices {
                 (None, None) => Vec::new(),
             };
             for slice in slices {
-                rows.entry(slice)
+                *rows
+                    .entry(slice)
                     .or_default()
-                    .insert(spawner.vitals_id.clone());
+                    .entry(spawner.vitals_id.clone())
+                    .or_default() += 1;
             }
         }
         rows
@@ -719,6 +732,66 @@ fn fragment_ticks(
     })
 }
 
+/// The slices (pak paths) of the mobs that a creature of tags `tags` summons: the
+/// [`SPAWN_SLICE_CLIP`] clips with an area spawner of the fragments that the actions of `lists`
+/// play in `database`, only the actions the creature's grid names.
+fn summoned_slices<'a>(
+    database: &AnimDatabase,
+    lists: impl IntoIterator<Item = (&'a GridList, &'a ActionList)>,
+    tags: &[String],
+) -> BTreeSet<String> {
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let fragments: BTreeSet<&str> = lists
+        .into_iter()
+        .flat_map(|(grid, list)| {
+            list.actions
+                .iter()
+                .filter(|action| grid.names(&action.name))
+        })
+        .map(|action| action.fragment.as_str())
+        .collect();
+    fragments
+        .into_iter()
+        .flat_map(|fragment| database.options(fragment, &tags))
+        .flat_map(|option| option.clips_of(SPAWN_SLICE_CLIP))
+        .filter(|clip| clip.param(AREA_SPAWNER_PARAM) == Some(PARAM_ON))
+        .filter_map(|clip| clip.param(SPAWN_SLICE_PARAM))
+        .map(pak_path)
+        .collect()
+}
+
+/// The slice each vitals row without a prefab has as a minion, by slice asset: the row is the
+/// `MinionVitalsId` of a caster (`minions`, by the caster's vitals id), and the slices of the
+/// casters' prefabs (`casters`: vitals id, asset) summon one creature slice only
+/// (`summoned`, by caster asset). Observed: `Damned_Priest` names `Damned_Priest_Hound_65`, and
+/// its action `PRIEST_Summon_Hounds` spawns `priest_lesser_damned_hound`. A row whose casters
+/// summon two creature slices is left out: which of them it is is Unknown.
+fn minions_by_slice(
+    casters: impl IntoIterator<Item = (u32, AssetId)>,
+    minions: &HashMap<u32, &str>,
+    summoned: &HashMap<AssetId, BTreeSet<AssetId>>,
+) -> HashMap<AssetId, Vec<String>> {
+    let casters: Vec<(u32, AssetId)> = casters.into_iter().collect();
+    let shown: HashSet<u32> = casters.iter().map(|(vitals_id, _)| *vitals_id).collect();
+    let mut looks: BTreeMap<&str, BTreeSet<AssetId>> = BTreeMap::new();
+    for (vitals_id, asset) in &casters {
+        if let Some(minion) = minions.get(vitals_id)
+            && !shown.contains(&lowercase_crc32(minion))
+            && let Some(slices) = summoned.get(asset)
+        {
+            looks.entry(minion).or_default().extend(slices);
+        }
+    }
+    let mut by_slice: HashMap<AssetId, Vec<String>> = HashMap::new();
+    for (minion, slices) in looks {
+        let mut slices = slices.into_iter();
+        if let (Some(slice), None) = (slices.next(), slices.next()) {
+            by_slice.entry(slice).or_default().push(minion.to_owned());
+        }
+    }
+    by_slice
+}
+
 /// The pace of each option of each fragment of `fragments` in `database` for `tags` that has a
 /// [`HIT_STUN_CLIP`] and a length by `lengths` ([`CreatureRow::reaction_paces`]); a fragment
 /// without such an option is left out.
@@ -1061,8 +1134,13 @@ pub fn build_rows(
     let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
     let weapons = item_weapons(tables);
     let skeletons = character_skeletons(source, mannequins.values())?;
-    let spawned = SpawnerSlices::read(source)?.by_vitals();
-    report.spawned_vitals = spawned.values().map(Vec::len).sum();
+    let mut spawned = SpawnerSlices::read(source)?.by_vitals();
+    let creatures: HashMap<&str, AssetId> = prefabs
+        .iter()
+        .filter(|(_, prefab)| !prefab.object)
+        .filter_map(|((_, asset), _)| Some((slices.get(&asset)?.as_str(), asset)))
+        .collect();
+    let mut summoned: HashMap<AssetId, BTreeSet<AssetId>> = HashMap::new();
     let mut rows = Vec::new();
     for asset in &assets {
         let name = hex::encode(asset);
@@ -1110,6 +1188,18 @@ pub fn build_rows(
             .animation_database
             .as_ref()
             .and_then(|path| databases.get(path));
+        if let Some(database) = database {
+            let lists = lists
+                .iter()
+                .filter_map(|list| Some((list, action_lists.get(&list.pak_path())?)));
+            summoned.insert(
+                *asset,
+                summoned_slices(database, lists, &default_tags)
+                    .iter()
+                    .filter_map(|path| creatures.get(path.as_str()).copied())
+                    .collect(),
+            );
+        }
         let fragment_ticks = database
             .map(|database| {
                 fragment_ticks(database, &controller.fragments, &default_tags, &lengths)
@@ -1150,9 +1240,33 @@ pub fn build_rows(
                 .unwrap_or_default(),
             skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
-            spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
+            spawned_vitals: Vec::new(),
             weapon_animation_database: weapon.and_then(|weapon| weapon.animation_database.clone()),
         });
+    }
+    let minions: HashMap<u32, &str> = tables
+        .vitals_base_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                lowercase_crc32(&row.vitals_id),
+                row.minion_vitals_id.as_deref()?,
+            ))
+        })
+        .collect();
+    let casters = prefabs.iter().map(|(key, _)| key);
+    for (asset, vitals) in minions_by_slice(casters, &minions, &summoned) {
+        report.minion_vitals += vitals.len();
+        spawned.entry(asset).or_default().extend(vitals);
+    }
+    report.spawned_vitals = spawned.values().map(Vec::len).sum();
+    let mut spawned: HashMap<String, Vec<String>> = spawned
+        .into_iter()
+        .map(|(asset, vitals)| (hex::encode(asset), vitals))
+        .collect();
+    for row in &mut rows {
+        row.spawned_vitals = spawned.remove(&row.asset).unwrap_or_default();
     }
     rows.sort_by(|left, right| left.asset.cmp(&right.asset));
     report.creatures = rows.len();
@@ -1162,6 +1276,7 @@ pub fn build_rows(
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::mannequin::GridAction;
     use nw_formats::objectstream::write_object_stream;
     use nw_world::prefab_slices::{ITEM_NAME_FIELD, ITEM_SLOT_FIELD_CRC};
 
@@ -1560,7 +1675,7 @@ mod tests {
         let rows = |asset| {
             every
                 .get(&asset)
-                .map(|rows| rows.iter().map(String::as_str).collect::<Vec<_>>())
+                .map(|rows| rows.keys().map(String::as_str).collect::<Vec<_>>())
         };
         assert_eq!(
             rows(LION),
@@ -1571,6 +1686,80 @@ mod tests {
             rows(CUB),
             Some(vec!["Barbary_Lion_61", "Lion_Cub", "Pride"])
         );
+    }
+
+    #[test]
+    fn a_minion_row_has_the_one_slice_its_casters_summon() {
+        const PRIEST: u32 = 1;
+        const MAGE: u32 = 2;
+        const WOLF: u32 = 3;
+        const PRIEST_SLICE: AssetId = [1; 16];
+        const MAGE_SLICE: AssetId = [2; 16];
+        const HOUND: AssetId = [3; 16];
+        const SKELETON: AssetId = [4; 16];
+        let casters = [
+            (PRIEST, PRIEST_SLICE),
+            (MAGE, MAGE_SLICE),
+            (WOLF, PRIEST_SLICE),
+            (lowercase_crc32("Wolf_Minion"), HOUND),
+        ];
+        let minions = HashMap::from([
+            (PRIEST, "Priest_Hound"),
+            (MAGE, "Mage_Minion"),
+            (WOLF, "Wolf_Minion"),
+        ]);
+        let summoned = HashMap::from([
+            (PRIEST_SLICE, BTreeSet::from([HOUND])),
+            (MAGE_SLICE, BTreeSet::from([HOUND, SKELETON])),
+        ]);
+        assert_eq!(
+            minions_by_slice(casters, &minions, &summoned),
+            HashMap::from([(HOUND, vec!["Priest_Hound".to_owned()])]),
+            "not of two slices, and not a row with a prefab"
+        );
+    }
+
+    #[test]
+    fn a_creature_summons_the_mobs_of_the_actions_its_grid_names() {
+        let clip = |slice: &str, area_spawner: bool| {
+            format!(
+                r#"<Fragment Tags="Staff"><ProcLayer><Blend ExitTime="0"/>
+                  <Procedural type="SpawnSlice"><ProceduralParams>
+                    <SliceToSpawn value="slices/Characters/{slice}.dynamicslice"/>
+                    <UseAreaSpawner value="{area_spawner}"/>
+                  </ProceduralParams></Procedural></ProcLayer></Fragment>"#
+            )
+        };
+        let database = parsed_database(&format!(
+            "<AnimDB><FragmentList><Hounds>{}</Hounds><Shield>{}</Shield><Trap>{}</Trap>\
+             </FragmentList></AnimDB>",
+            clip("Hound", true),
+            clip("Shield", false),
+            clip("Mine", true),
+        ))
+        .expect("database");
+        let list = ActionList::parse(
+            r#"<ActionList><Actions><Action Name="Hounds" FragmentName="Hounds"/>
+               <Action Name="Shield" FragmentName="Shield"/>
+               <Action Name="Trap" FragmentName="Trap"/></Actions></ActionList>"#,
+        )
+        .expect("list");
+        let grid = GridList {
+            aliased: ["Hounds", "Shield"]
+                .map(|name| GridAction {
+                    name: name.to_owned(),
+                    ..GridAction::default()
+                })
+                .to_vec(),
+            ..GridList::default()
+        };
+        let summoned = |tag: &str| summoned_slices(&database, [(&grid, &list)], &[tag.to_owned()]);
+        assert_eq!(
+            summoned("Staff"),
+            BTreeSet::from(["slices/characters/hound.dynamicslice".to_owned()]),
+            "not the shield, and not the trap of another creature's grid"
+        );
+        assert!(summoned("Bow").is_empty());
     }
 
     #[test]

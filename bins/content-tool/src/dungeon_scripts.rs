@@ -591,10 +591,7 @@ fn lone_encounter(
     };
     build_encounter(
         source,
-        MobSources {
-            prefabs: None,
-            ..mobs
-        },
+        mobs,
         report,
         (&entity, slice, script, placed),
         points,
@@ -1075,12 +1072,9 @@ pub struct MobTables {
     pub levels: HashMap<String, u32>,
     /// The family of each vitals row ([`vitals_families`]).
     pub families: HashMap<String, String>,
-    /// The vitals row of each creature slice asset of the mob prefab file ([`prefab_mobs`]).
-    pub prefabs: HashMap<[u8; ASSET_ID_LEN], String>,
-    /// Every creature slice asset of the mob prefab file with the CRC of each vitals row the
-    /// retail captures showed it with as a mob, objects left out ([`MobSources::seen`],
-    /// [`nw_content::mob_prefabs::MobPrefab::is_object`]).
-    pub seen: HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The asset of each creature slice of the mob prefab file, objects left out
+    /// ([`nw_content::mob_prefabs::MobPrefab::object`]).
+    pub creatures: HashSet<[u8; ASSET_ID_LEN]>,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`crate::plant_gatherables::variation_gatherables`]): a slice's selected variant names
     /// its gatherable before its own controller does.
@@ -1088,31 +1082,28 @@ pub struct MobTables {
 }
 
 impl MobTables {
-    /// The sources of these tables, with the prefab rows of the grouped encounters.
+    /// The sources of these tables.
     pub fn sources(&self) -> MobSources<'_> {
         MobSources {
             levels: &self.levels,
             families: &self.families,
-            prefabs: Some(&self.prefabs),
-            seen: &self.seen,
+            creatures: &self.creatures,
             variants: &self.variants,
         }
     }
 }
 
-/// The mob tables of `tables` and of the mob prefab file of `layout` (empty prefab tables
-/// without the file).
+/// The mob tables of `tables` and of the mob prefab file of `layout` (no creatures without the
+/// file).
 pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
-    let names = vitals_names(tables);
     let table = MobPrefabs::load(layout).unwrap_or_default();
     MobTables {
         levels: vitals_levels(tables),
         families: vitals_families(tables),
-        prefabs: prefab_mobs(&table, &names),
-        seen: table
+        creatures: table
             .iter()
-            .filter(|(_, prefab)| !prefab.is_object())
-            .map(|((vitals, asset), _)| (asset, vitals))
+            .filter(|(_, prefab)| !prefab.object)
+            .map(|((_, asset), _)| asset)
             .collect(),
         variants: crate::plant_gatherables::variation_gatherables(tables)
             .map(|(table, variant, entry)| {
@@ -1172,10 +1163,7 @@ pub fn build_level(
             if spawned_script.manager().is_some() {
                 let encounter = build_encounter(
                     source,
-                    MobSources {
-                        prefabs: None,
-                        ..mobs
-                    },
+                    mobs,
                     report,
                     (entity, &spawned_path, &spawned_script, own_place),
                     points,
@@ -1627,7 +1615,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if let Some(alias) = alias
             && alias.path.ends_with(ALIAS_SUFFIX)
         {
-            // The creatures of a mixed alias that no capture showed keep their own rows
+            // The creatures of a mixed alias that are no mobs keep their own rows
             // ([`Self::alias_creature_rows`]): the target of the world boss adds
             // (`alias_worldboss_admiralbrute_adds01`) names the same four slices as the adds'
             // area spawner spawns.
@@ -2193,23 +2181,19 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(members)
     }
 
-    /// The mob the slice `slice` spawns and how many of it one spawn makes: its creature row
-    /// when the retail captures showed its asset with that row, else its own vitals row (a
-    /// spawner slice's), the mob the retail captures showed for its asset (only with the mob
-    /// prefab table: a grouped encounter's), or the mobs of the slices its spawners and its
-    /// stages spawn, at most `depth` slices down (each open world spawn group spawns its
-    /// encounter slice, which may spawn a nested one). No mob for a slice that leads to none.
-    /// With the table, the mobs of the nested slices of one difficulty each (`_dt<n>`) are kept
-    /// by difficulty.
+    /// The mob the slice `slice` spawns and how many of it one spawn makes: the creature row of a
+    /// creature slice, else its own vitals row (a spawner slice's), or the mobs of the slices its
+    /// spawners and its stages spawn, at most `depth` slices down (each open world spawn group
+    /// spawns its encounter slice, which may spawn a nested one). No mob for a slice that leads to
+    /// none. The mobs of the nested slices of one difficulty each (`_dt<n>`) are kept by
+    /// difficulty.
     ///
     /// Observed for the creature row: `catacombs_ancientguardianheavy_boss` holds the vitals
     /// row `AncientGuardian_Heavy_Boss_Named_DG_Everfall_00` and the creature row
-    /// `AncientGuardian_Heavy_Boss_Catacombs`, and the retail boss had the creature row (mob
-    /// prefab table); a creature row no capture showed is not used, as retail spawns such
-    /// slices with the row of the spawner that spawns them (788 tracked open world slices, for
-    /// example `hercyne_boar` as `FL_Hercyne_Boar_09FL13`) or they are boss attack objects
-    /// without a body that carry the boss's row (`catacombs_dryad_siren_boss_lightning_spear_
-    /// planted`, `catacombs_soulharvester_boss_flight_single`: no position in any capture).
+    /// `AncientGuardian_Heavy_Boss_Catacombs`, and the retail boss had the creature row. A slice
+    /// without a place component or with a place and no damage receiver is no creature: a boss
+    /// attack object that carries the boss's row
+    /// (`catacombs_dryad_siren_boss_lightning_spear_planted`).
     fn mob_of(
         &mut self,
         slice: &AssetRef,
@@ -2220,10 +2204,10 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         else {
             return Ok(SliceMobs::default());
         };
-        let seen_row = script
+        let creature_row = script
             .creature_vitals()
-            .filter(|row| self.mobs.seen.contains(&(slice.guid, lowercase_crc32(row))));
-        if let Some(vitals_id) = seen_row {
+            .filter(|_| self.mobs.creatures.contains(&slice.guid));
+        if let Some(vitals_id) = creature_row {
             return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
@@ -2251,13 +2235,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 members,
                 boss_phases: spawned.map(|(_, phases)| phases).unwrap_or_default(),
             });
-        }
-        if let Some(vitals_id) = self
-            .mobs
-            .prefabs
-            .and_then(|prefabs| prefabs.get(&slice.guid))
-        {
-            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if depth == 0 {
             return Ok(SliceMobs::default());
@@ -2370,8 +2347,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(found)
     }
 
-    /// The mobs of a spawner's mixed alias `candidates` whose creature slices no capture showed:
-    /// each entry's own creature row with its weight, when the alias has more than one entry,
+    /// The mobs of a spawner's mixed alias `candidates`: each entry's own creature row with its weight, when the alias has more than one entry,
     /// every entry is a creature slice of no difficulty and no two have one row; else `None` (one slice with a
     /// creature row can be a boss's attack object, which is no mob). Observed (game paks, build
     /// 25810808): the area spawner of `admiral_brute_worldboss_addsintro` names no row and
@@ -2593,13 +2569,9 @@ pub struct MobSources<'a> {
     pub levels: &'a HashMap<String, u32>,
     /// The `Family` of each vitals row, by lower-case id ([`vitals_families`]).
     pub families: &'a HashMap<String, String>,
-    /// The vitals row of each creature slice asset the retail captures showed ([`prefab_mobs`]);
-    /// used for the encounters of an alias spawner only, `None` for the others.
-    pub prefabs: Option<&'a HashMap<[u8; ASSET_ID_LEN], String>>,
-    /// Every creature slice asset the retail captures showed as a mob, with the CRC of each
-    /// vitals row it had ([`MobTables::seen`]): a creature slice spawns with its own creature
-    /// row only when this holds the pair ([`EncounterBuilder::mob_of`]).
-    pub seen: &'a HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The asset of each creature slice that is a mob ([`MobTables::creatures`]): it spawns with
+    /// its own creature row ([`EncounterBuilder::mob_of`]).
+    pub creatures: &'a HashSet<[u8; ASSET_ID_LEN]>,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`MobTables::variants`]).
     pub variants: &'a HashMap<(String, String), String>,
@@ -2623,29 +2595,8 @@ fn slice_difficulty(path: &str) -> Option<u32> {
         .and_then(|number| number.parse().ok())
 }
 
-/// The vitals row id of the creature slice asset of each mob the retail captures showed (the
-/// mob prefab table's asset seen most often of each row; of two rows with one asset, the lower
-/// CRC).
-fn prefab_mobs(
-    prefabs: &MobPrefabs,
-    names: &HashMap<u32, String>,
-) -> HashMap<[u8; ASSET_ID_LEN], String> {
-    let mut by_asset: BTreeMap<[u8; ASSET_ID_LEN], u32> = BTreeMap::new();
-    for (vitals, asset) in prefabs.default_assets() {
-        by_asset
-            .entry(asset)
-            .and_modify(|known| *known = (*known).min(vitals))
-            .or_insert(vitals);
-    }
-    by_asset
-        .into_iter()
-        .filter_map(|(asset, vitals)| Some((asset, names.get(&vitals)?.clone())))
-        .collect()
-}
-
-/// Gives the grouped encounters (the corrupted breaches) the mobs of the difficulties no capture
-/// showed (their target slices have the mobs the retail captures showed for their assets,
-/// [`EncounterBuilder::mob_of`], Observed): a slice or nested slice of a difficulty without a mob
+/// Gives the grouped encounters (the corrupted breaches) the mobs of the difficulties their
+/// slices name none for: a slice or nested slice of a difficulty without a mob
 /// takes the row of a sibling difficulty's with that difficulty's mark (`Corruption_Impaler_DT2`
 /// gives `Corruption_Impaler_DT5` when the vitals table has it; Inferred from the rows' names).
 fn fill_grouped_encounters(
@@ -3186,8 +3137,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &points,
@@ -3295,8 +3245,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3335,8 +3284,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3395,8 +3343,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3422,8 +3369,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3520,12 +3466,7 @@ mod tests {
         }
         let mut source = Slices(slices);
         let levels = HashMap::from(KINDS.map(|(_, vitals, _)| (vitals.to_lowercase(), 75)));
-        let seen: HashSet<([u8; ASSET_ID_LEN], u32)> = KINDS
-            .iter()
-            .map(|(_, vitals, _)| *vitals)
-            .chain(TIERS.iter().map(|(_, vitals)| *vitals))
-            .map(|vitals| ([ALIAS_ENTRY_GUID; ASSET_ID_LEN], lowercase_crc32(vitals)))
-            .collect();
+        let creatures = HashSet::from([[ALIAS_ENTRY_GUID; ASSET_ID_LEN]]);
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -3533,8 +3474,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3565,17 +3505,16 @@ mod tests {
         let tiered = builder.target_slice(&tiered, 0).expect("tiered");
         assert!(tiered.alias_mobs.is_empty(), "mobs by difficulty roll none");
         assert_eq!(tiered.difficulty_mobs.len(), TIERS.len());
-        // No capture showed the creatures (the world boss adds): a mixed alias still gives each
+        // The slices are no mobs: a mixed alias still gives each
         // creature's own row, and an alias by difficulty gives none.
-        let unseen = HashSet::new();
+        let no_creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &unseen,
+                creatures: &no_creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3603,7 +3542,7 @@ mod tests {
         assert!(tiered.alias_mobs.is_empty());
         assert!(
             tiered.mob.is_none(),
-            "an unseen creature by difficulty is no mob"
+            "a slice by difficulty that is no mob gives none"
         );
     }
 
@@ -3658,15 +3597,14 @@ mod tests {
                 ]),
             ),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3784,14 +3722,13 @@ mod tests {
             CORE_GATHERABLE.to_owned(),
         )]);
         let mut report = DungeonScriptsReport::default();
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &variants,
             },
             &mut report,
@@ -3829,13 +3766,12 @@ mod tests {
         )
     }
 
-    /// A creature row spawns only when the retail captures showed the slice's asset with it,
-    /// and then before the slice's own vitals row (the catacombs' ancient guardian boss holds
+    /// A creature row spawns only when the slice is a mob, and then before the slice's own vitals row (the catacombs' ancient guardian boss holds
     /// `AncientGuardian_Heavy_Boss_Named_DG_Everfall_00` and the retail boss had its creature
     /// row `AncientGuardian_Heavy_Boss_Catacombs`); a boss attack object that carries the
-    /// boss's row and was never seen as a mob spawns none.
+    /// boss's row spawns none.
     #[test]
-    fn a_creature_row_spawns_only_where_the_captures_showed_it() {
+    fn a_creature_row_spawns_only_where_the_slice_is_a_mob() {
         const BOSS: &str = "slices/characters/test_heavy_boss.dynamicslice";
         const SPEAR: &str = "slices/characters/test_siren_spear_planted.dynamicslice";
         const BOSS_GUID: u8 = 9;
@@ -3863,9 +3799,9 @@ mod tests {
             (SPEAR.to_owned(), spear),
         ]));
         let levels = HashMap::new();
-        let seen = HashSet::from([([BOSS_GUID; ASSET_ID_LEN], lowercase_crc32(OWN_ROW))]);
-        let unseen = HashSet::new();
-        let mob = |source: &mut Slices, seen: &HashSet<([u8; ASSET_ID_LEN], u32)>, path, guid| {
+        let creatures = HashSet::from([[BOSS_GUID; ASSET_ID_LEN]]);
+        let no_creatures = HashSet::new();
+        let mob = |source: &mut Slices, creatures: &HashSet<[u8; ASSET_ID_LEN]>, path, guid| {
             let mut report = DungeonScriptsReport::default();
             let families = HashMap::new();
             let mut builder = EncounterBuilder::new(
@@ -3873,8 +3809,7 @@ mod tests {
                 MobSources {
                     levels: &levels,
                     families: &families,
-                    prefabs: None,
-                    seen,
+                    creatures,
                     variants: &NO_VARIANTS,
                 },
                 &mut report,
@@ -3890,15 +3825,15 @@ mod tests {
                 .map(|mob| mob.vitals_id)
         };
         assert_eq!(
-            mob(&mut source, &seen, BOSS, BOSS_GUID).as_deref(),
+            mob(&mut source, &creatures, BOSS, BOSS_GUID).as_deref(),
             Some(OWN_ROW)
         );
         assert_eq!(
-            mob(&mut source, &unseen, BOSS, BOSS_GUID).as_deref(),
+            mob(&mut source, &no_creatures, BOSS, BOSS_GUID).as_deref(),
             Some(VARIANT_ROW),
-            "an unseen creature row leaves the slice's own vitals row"
+            "the creature row of no mob leaves the slice's own vitals row"
         );
-        assert_eq!(mob(&mut source, &seen, SPEAR, SPEAR_GUID), None);
+        assert_eq!(mob(&mut source, &creatures, SPEAR, SPEAR_GUID), None);
     }
 
     /// The world boss point spawner names no row: it spawns the boss's creature slice with that
@@ -3960,15 +3895,14 @@ mod tests {
         ]));
         let levels = HashMap::new();
         let families = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4020,7 +3954,7 @@ mod tests {
         };
         let flight = creature_with_row(FLIGHT_ROW);
         let levels = HashMap::new();
-        let seen = HashSet::from([([FLIGHT_GUID; ASSET_ID_LEN], lowercase_crc32(FLIGHT_ROW))]);
+        let creatures = HashSet::from([[FLIGHT_GUID; ASSET_ID_LEN]]);
         for (on_initialize, spawns) in [(0, false), (1, true)] {
             let mut source = Slices(HashMap::from([
                 (FLIGHTS.to_owned(), spawner(on_initialize)),
@@ -4033,8 +3967,7 @@ mod tests {
                 MobSources {
                     levels: &levels,
                     families: &families,
-                    prefabs: None,
-                    seen: &seen,
+                    creatures: &creatures,
                     variants: &NO_VARIANTS,
                 },
                 &mut report,
@@ -4180,15 +4113,14 @@ mod tests {
             (SPAWNER_SLICE.to_owned(), spawner_slice),
             (DEBRIS.to_owned(), debris),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4301,18 +4233,14 @@ mod tests {
         let families = HashMap::from([(TORNADO_ROW.to_lowercase(), "AngryEarth".to_owned())]);
         // The tornado as the hazard names it and as the point spawner names it (`spawner`'s
         // asset 1).
-        let seen = HashSet::from([
-            ([TORNADO_GUID; ASSET_ID_LEN], lowercase_crc32(TORNADO_ROW)),
-            ([1; ASSET_ID_LEN], lowercase_crc32(TORNADO_ROW)),
-        ]);
+        let creatures = HashSet::from([[TORNADO_GUID; ASSET_ID_LEN], [1; ASSET_ID_LEN]]);
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4451,7 +4379,7 @@ mod tests {
             catalog: HashMap::from([([4; ASSET_ID_LEN], CREATURE.to_owned())]),
         };
         let levels = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -4459,8 +4387,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4494,8 +4421,7 @@ mod tests {
         let mobs = MobSources {
             levels: &levels,
             families: &HashMap::new(),
-            prefabs: None,
-            seen: &HashSet::new(),
+            creatures: &HashSet::new(),
             variants: &NO_VARIANTS,
         };
         let mut report = DungeonScriptsReport::default();
@@ -4876,15 +4802,14 @@ mod tests {
             (TIMELINE.to_owned(), timeline_root),
             (ELEMENTAL.to_owned(), elemental),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4970,15 +4895,14 @@ mod tests {
             entity(2, "InstancedLoot", vec![loot]),
         ]);
         let mut source = Slices(HashMap::from([(NURSE.to_owned(), nurse)]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -5011,7 +4935,7 @@ mod tests {
             slice(vec![entity(1, "Gatherable", Vec::new())]),
         )]));
         let levels = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -5019,8 +4943,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,

@@ -364,8 +364,8 @@ content_files! {
     SHOT_ENTITIES: BuildFile = "shot-entities", Combat, "shot-entities.json", Scope::Build, Install;
     /// The status effect areas of levels and spells.
     EFFECT_AREAS: BuildFile = "effect-areas", Combat, "effect-areas.json", Scope::Build, Derived;
-    /// The mob prefabs (looks) of the captures.
-    MOB_PREFABS: BuildFile = "mob-prefabs", Mobs, "mob-prefabs.json", Scope::Build, Pack;
+    /// The looks of the mobs.
+    MOB_PREFABS: BuildFile = "mob-prefabs", Mobs, "mob-prefabs.json", Scope::Build, Install;
     /// The creature animations.
     CREATURE_ANIMATIONS: BuildFile = "creature-animations", Mobs, "creature-animations.json", Scope::Build, Derived;
     /// The behavior trees and the AI of every creature slice.
@@ -515,6 +515,8 @@ pub enum Step {
     SeasonalSpawns,
     /// `structure-boxes`.
     StructureBoxes,
+    /// `mob-prefabs`.
+    MobPrefabs,
     /// `spell-slices`.
     SpellSlices,
     /// `shot-entities`.
@@ -637,7 +639,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 45] = [
+pub const STEPS: [StepSpec; 46] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -834,6 +836,13 @@ pub const STEPS: [StepSpec; 45] = [
         StepLevels::None,
         &[StepFile::Build(STRUCTURE_BOXES)],
         &[],
+    ),
+    install_step(
+        Step::MobPrefabs,
+        "mob-prefabs",
+        StepLevels::None,
+        &[StepFile::Build(MOB_PREFABS)],
+        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::SpellSlices,
@@ -1670,7 +1679,7 @@ mod tests {
         );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);
         assert_eq!(keys(&catacombs), ["mob-prefabs", "bundle"]);
-        assert!(keys(&FileRef::build(MOB_PREFABS)).is_empty());
+        assert!(keys(&FileRef::build(RETAIL_BUNDLE)).is_empty());
         write_atomic(&layout.level_file(RETAIL_WORLD, TUTORIAL_LEVEL), b"x").unwrap();
         assert_eq!(
             keys(&FileRef::build(BUNDLE)),

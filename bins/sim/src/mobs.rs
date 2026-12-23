@@ -33,7 +33,7 @@ use std::sync::Arc;
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
+use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::vitals::NO_CATEGORY_ID;
@@ -807,7 +807,7 @@ pub struct Mobs {
     /// The design overrides of the GM mobs that have any, by spawn index.
     gm_ai: BTreeMap<u32, SpawnAi>,
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
-    /// grunt), by spawn index; the others show their vitals id's most seen look.
+    /// grunt), by spawn index; the others show their vitals id's default look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
     /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
     spawn_looks: Arc<SpawnLooks>,
@@ -1355,7 +1355,7 @@ impl Mobs {
     }
 
     /// The archetype of a mob of `spawn` shown with slice asset `asset` (else its vitals id's
-    /// most seen look).
+    /// default look).
     fn archetype(&self, spawn: &VitalsSpawn, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<u32> {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
@@ -2856,6 +2856,14 @@ impl Mobs {
     /// Whether mob `entity` has its block up (its tree's mind, as of its last step).
     pub fn blocking(&self, entity: u64) -> bool {
         self.tree(entity).is_some_and(TreeMind::blocking)
+    }
+
+    /// The cells of vitals row `vitals_id` that a first vitals state carries.
+    pub fn card_vitals(&self, vitals_id: u32) -> CardVitals {
+        self.data
+            .mob_type(vitals_id)
+            .unwrap_or(&MobType::PLAIN)
+            .card_vitals
     }
 
     /// The guard of mob `entity`, when it can block.
@@ -5323,7 +5331,7 @@ mod retail_tests {
     /// Retail: the invasion siege grunt shares `Invasion_Grunt`'s vitals but shows
     /// `invasion_grunt_cowlauncher.dynamicslice` (mob prefab table, build 25810808): a GM mob
     /// spawned with that slice shows it on its card and runs the slice's tree; one spawned
-    /// without shows the vitals id's most seen look.
+    /// without shows the vitals id's default look.
     #[test]
     fn a_gm_mob_shows_its_own_slice_and_runs_its_tree() {
         const ID: &str = "Invasion_Grunt";

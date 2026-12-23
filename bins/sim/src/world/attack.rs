@@ -4217,9 +4217,6 @@ pub(super) mod tests {
     const SHIELD_GUARD: MobGuard = MobGuard {
         stamina_max: 50.0,
         stamina_initial: 50.0,
-        row_stamina_max: 50.0,
-        row_stamina_initial: 50.0,
-        tick_rate: 2.0,
         regen_per_s: 2.0,
         mitigation: 1.0,
         beast: false,
@@ -4233,14 +4230,40 @@ pub(super) mod tests {
         // player who fights it.
         const HIT: u32 = 100;
         const HITS_AFTER_BLOCK: u32 = 3;
-        // The retail look of `CK_Undead_Pistoleer_10WS08_Gold` (prefab table, build 25810808),
-        // on the test mob's vitals row: its states go the prefab way, with its recorded vitals.
-        let mut prefab: serde_json::Value =
-            serde_json::from_str(include_str!("testdata/gold-pistoleer-prefab.json"))
-                .expect("prefab json");
-        prefab[0]["vitals_id"] = serde_json::Value::from(
-            nw_formats::objectstream::lowercase_crc32(crate::combat::test_support::TEST_MOB),
-        );
+        const RECEIVER_COMPONENT: u64 = 3;
+        const ALC_COMPONENT: u64 = 6;
+        const VITALS_COMPONENT: u64 = 10;
+        // A look with a damage receiver on the test mob's vitals row: its states go the prefab
+        // way.
+        let first = |component: u64, state: &nw_messages::MemberState| {
+            serde_json::json!({
+                "component": component,
+                "class": state.type_index(),
+                "body": hex::encode(state.body().expect("a body")),
+            })
+        };
+        let prefab = serde_json::json!([{
+            "vitals_id": nw_formats::objectstream::lowercase_crc32(
+                crate::combat::test_support::TEST_MOB,
+            ),
+            "vitals_name": null,
+            "asset": hex::encode([7; 16]),
+            "sub_id": 2,
+            "alc_component": ALC_COMPONENT,
+            "vitals_component": VITALS_COMPONENT,
+            "first_members": [
+                first(
+                    RECEIVER_COMPONENT,
+                    &nw_messages::MemberState::DamageReceiver(Default::default()),
+                ),
+                first(
+                    ALC_COMPONENT,
+                    &nw_messages::MemberState::Alc(nw_messages::AlcState::mob_at_rest(0)),
+                ),
+            ],
+            "death_members": [],
+            "drawn_members": [],
+        }]);
         let prefabs =
             nw_content::mob_prefabs::MobPrefabs::parse(&prefab.to_string()).expect("prefab table");
         let (mob_looks, _) = crate::player_content::MobLooks::of(&prefabs);
@@ -4485,9 +4508,6 @@ pub(super) mod tests {
         const PISTOLEER_GUARD: MobGuard = MobGuard {
             stamina_max: 50.0,
             stamina_initial: 50.0,
-            row_stamina_max: 50.0,
-            row_stamina_initial: 50.0,
-            tick_rate: 2.0,
             regen_per_s: 2.0,
             mitigation: 1.0,
             beast: false,

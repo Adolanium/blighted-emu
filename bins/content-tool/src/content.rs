@@ -711,8 +711,8 @@ fn read_full(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usi
 #[cfg(test)]
 mod tests {
     use nw_content::layout::{
-        AI_DATA, COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, MOB_PREFABS, OPEN_WORLD_LEVEL,
-        TUTORIAL_LEVEL, write_atomic,
+        AI_DATA, COLLISION, CREATURE_ANIMATIONS, DUNGEON_GATE_RULES, FTUE_ENTITIES,
+        OPEN_WORLD_LEVEL, TUTORIAL_LEVEL, write_atomic,
     };
 
     use super::*;
@@ -788,12 +788,8 @@ mod tests {
         assert_eq!(ran[0], "build");
         assert!(ran.contains(&"design") && ran.contains(&"store"));
         assert_eq!(
-            outcome_of(&lines, "mob-prefabs"),
+            outcome_of(&lines, "dungeon-gate-rules"),
             &BuildOutcome::PackMissing
-        );
-        assert_eq!(
-            outcome_of(&lines, "creature-animations"),
-            &BuildOutcome::NoPack(vec!["mob-prefabs"])
         );
         assert_eq!(outcome_of(&lines, "ai-data"), &BuildOutcome::NoServerPak);
     }
@@ -841,7 +837,7 @@ mod tests {
     fn derived_builds_only_the_derived_steps() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[]").unwrap();
         std::fs::write(dir.path().join("Server.pak"), b"pak").unwrap();
         let derived = BuildOptions {
             derived_only: true,
@@ -877,8 +873,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
         write_atomic(&layout.file(CREATURE_ANIMATIONS), b"[]").unwrap();
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        record(&layout, &[FileRef::build(DUNGEON_GATE_RULES)], MADE_BY).unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[]").unwrap();
         let rows = content_status(&layout, &options(dir.path())).unwrap();
         let state = |key: &str| {
             rows.iter()
@@ -886,7 +882,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("no row {key}"))
                 .state
         };
-        assert_eq!(state("mob-prefabs"), FileState::Ok);
+        assert_eq!(state("dungeon-gate-rules"), FileState::Ok);
         assert_eq!(state("creature-animations"), FileState::Old);
         assert_eq!(state("ftue-entities"), FileState::Missing);
         assert_eq!(state("collision/ftue_v2"), FileState::Missing);
@@ -894,7 +890,7 @@ mod tests {
         assert_eq!(state("world/<level>"), FileState::Missing);
         assert!(
             rows.iter()
-                .any(|row| row.key == "mob-prefabs" && row.made_at.is_some())
+                .any(|row| row.key == "dungeon-gate-rules" && row.made_at.is_some())
         );
     }
 
@@ -902,20 +898,20 @@ mod tests {
     fn record_takes_a_pack_file_an_outside_tool_changed() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
-        write_atomic(&layout.file(MOB_PREFABS), b"[1, 2]").unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[]").unwrap();
+        record(&layout, &[FileRef::build(DUNGEON_GATE_RULES)], MADE_BY).unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[1, 2]").unwrap();
         let state = |layout: &ContentLayout| {
             content_status(layout, &options(dir.path()))
                 .unwrap()
                 .into_iter()
-                .find(|row| row.key == "mob-prefabs")
+                .find(|row| row.key == "dungeon-gate-rules")
                 .expect("mob-prefabs row")
                 .state
         };
         assert_eq!(state(&layout), FileState::Old);
-        let recorded = record_pack_files(&layout, &["mob-prefabs".to_owned()]).unwrap();
-        assert_eq!(recorded, vec![FileRef::build(MOB_PREFABS)]);
+        let recorded = record_pack_files(&layout, &["dungeon-gate-rules".to_owned()]).unwrap();
+        assert_eq!(recorded, vec![FileRef::build(DUNGEON_GATE_RULES)]);
         assert_eq!(state(&layout), FileState::Ok);
     }
 
@@ -930,8 +926,8 @@ mod tests {
         ));
         write_atomic(&layout.file(FTUE_ENTITIES), b"{}").unwrap();
         assert!(matches!(
-            record_pack_files(&layout, &["ftue-entities".to_owned(), "mob-prefabs".to_owned()]),
-            Err(ToolError::PackFileMissing { path }) if path == layout.file(MOB_PREFABS)
+            record_pack_files(&layout, &["ftue-entities".to_owned(), "dungeon-gate-rules".to_owned()]),
+            Err(ToolError::PackFileMissing { path }) if path == layout.file(DUNGEON_GATE_RULES)
         ));
         assert!(layout.read_manifest().unwrap().is_none());
     }
@@ -956,7 +952,7 @@ mod tests {
                 dir.join(format!("world-{BUILD}-{OPEN_WORLD_LEVEL}.bin")),
                 b"merged open world",
             ),
-            (dir.join(format!("mob-prefabs-{BUILD}.json")), b"[]"),
+            (dir.join(format!("dungeon-gate-rules-{BUILD}.json")), b"[]"),
             (
                 dir.join(format!("collision-{BUILD}-{TUTORIAL_LEVEL}.bin")),
                 b"solids",
@@ -1021,7 +1017,10 @@ mod tests {
         assert!(!dir.path().join(format!("bundle-{BUILD}.bin")).exists());
         let manifest = layout.read_manifest().unwrap().expect("manifest");
         assert_eq!(manifest.files.len(), 9);
-        assert_eq!(manifest.files["mob-prefabs"].made_by, MADE_BY_MIGRATED);
+        assert_eq!(
+            manifest.files["dungeon-gate-rules"].made_by,
+            MADE_BY_MIGRATED
+        );
         assert_eq!(manifest.files["retail-world/lv"].source, Source::Retail);
         // A hard link keeps the time of its retail file; the manifest time keeps it fresh.
         let rows = content_status(&layout, &options(dir.path())).unwrap();
@@ -1071,7 +1070,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         flat_folder(dir.path());
         let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[1]").unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[1]").unwrap();
         assert!(matches!(
             plan_migration(&layout),
             Err(ToolError::MigrateTargetExists { .. })
@@ -1103,14 +1102,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
         // The run before moved these and stopped before it wrote the manifest.
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        write_atomic(&layout.file(DUNGEON_GATE_RULES), b"[]").unwrap();
         write_atomic(&layout.level_file(COLLISION, TUTORIAL_LEVEL), b"solids").unwrap();
         let plan = plan_migration(&layout).unwrap();
         assert!(plan.moves.is_empty());
         assert_eq!(plan.unrecorded.len(), 2);
         migrate(&layout, &plan).unwrap();
         let manifest = layout.read_manifest().unwrap().expect("manifest");
-        assert_eq!(manifest.files["mob-prefabs"].made_by, MADE_BY_MIGRATED);
+        assert_eq!(
+            manifest.files["dungeon-gate-rules"].made_by,
+            MADE_BY_MIGRATED
+        );
         assert_eq!(
             manifest.files["collision/ftue_v2"].made_by,
             MADE_BY_MIGRATED
@@ -1160,7 +1162,7 @@ mod tests {
             legacy_file("world-1-lv.bin", "1", true).map(|file| file.key()),
             Some("retail-world/lv".to_owned())
         );
-        assert_eq!(legacy_file("mob-prefabs-2.json", "1", false), None);
+        assert_eq!(legacy_file("dungeon-gate-rules-2.json", "1", false), None);
         assert_eq!(legacy_file("world-1.bin", "1", false), None);
     }
 

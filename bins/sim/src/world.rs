@@ -9209,7 +9209,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB)
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -11980,7 +11980,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             encounter::tests::sailor_vitals()
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -13943,7 +13943,7 @@ pub(crate) mod tests {
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,
                 "first_members":[{{"component":5,"class":{},"body":"{body}"}}],
-                "death_members":[],"seen":1}}]"#,
+                "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB),
             nw_messages::ALC_TYPE_INDEX
         );

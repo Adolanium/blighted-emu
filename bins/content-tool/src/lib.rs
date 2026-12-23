@@ -42,7 +42,6 @@ pub mod level_doors;
 pub mod map_cut;
 pub mod map_tiles;
 pub mod melee_shapes;
-pub mod mob_prefab_slices;
 pub mod mob_prefabs;
 pub mod music_charts;
 pub mod outpost_structures;

@@ -5,6 +5,9 @@
 
 use std::collections::HashMap;
 
+use nw_content::combat::CardVitals;
+use nw_messages::{VitalsData, VitalsState};
+
 /// The smallest hit: a hit that lands always costs health.
 pub const MIN_HIT: u32 = 1;
 
@@ -181,6 +184,18 @@ pub fn player_max_health(base: u32, level: u32, constitution_health: u32) -> u32
 pub fn mob_max_health(base_max_health: f64, health_mod: f64, category_mod: f64) -> u32 {
     let typed = (base_max_health.floor() * health_mod).floor();
     to_whole((typed * category_mod).floor())
+}
+
+/// The first vitals state `state` of a creature with its live block `data` and the cells `row`
+/// of its vitals row.
+pub fn first_vitals(state: VitalsState, data: VitalsData, row: CardVitals) -> VitalsState {
+    let state = state
+        .with_life(data)
+        .with_health_tick_rate(row.health_tick_rate);
+    match row.stamina {
+        Some(stamina) => state.with_stamina(stamina.initial, stamina.max, stamina.tick_rate),
+        None => state,
+    }
 }
 
 /// The base hit of a mob, before its attack row and the target's armor: the level's base damage,

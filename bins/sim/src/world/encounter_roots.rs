@@ -1528,7 +1528,7 @@ impl EncounterObjects {
         if let PrefabPlace::Position(component) = look.place {
             members.push(BundleMember {
                 component,
-                state: MemberState::Position(look.position.unwrap_or_default()),
+                state: MemberState::Position(PositionInTheWorldReplicatedState::default()),
             });
         }
         members.sort_by_key(|member| member.component);
@@ -1560,14 +1560,7 @@ impl EncounterObjects {
         let members = std::iter::once(card(kind.asset, gde_ref))
             .chain(kind.members.iter().map(|member| match &member.state {
                 state if state.type_index() == POSITION_CLASS => {
-                    let mut placed = place_member(member.component, at, yaw_deg.to_radians() / 2.0);
-                    // The kind's scale stays (a retail object card's).
-                    if let (MemberState::Position(kept), MemberState::Position(place)) =
-                        (state, &mut placed.state)
-                    {
-                        place.scale = kept.scale;
-                    }
-                    placed
+                    place_member(member.component, at, yaw_deg.to_radians() / 2.0)
                 }
                 // A defended object's life block starts at its spawn (Inferred: as a creature's
                 // first state, [`VitalsData::alive_since`]; retail's block named a time 5.7 s

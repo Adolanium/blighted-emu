@@ -150,8 +150,9 @@
 
 use bevy_ecs::entity::Entity;
 use nw_content::afflictions::AfflictionGain;
+use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceKind;
-use nw_content::mutations::{AppliedEffect, CurseExplosion, CurseFill, CurseMeter};
+use nw_content::mutations::{CurseExplosion, CurseFill, CurseMeter};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::game_mode_participant::{
     GameModeParticipantState, MutationContextWire, PARTICIPANT_FLAGS_LEN,

@@ -2,10 +2,6 @@
 //! `content-tool`: builds generated table code, the content bundle and the world files from a
 //! New World install, builds the content folder (`content build`), and checks capture ledgers.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::io::Write;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -52,12 +48,7 @@ use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
-use content_tool::mob_prefab_slices::{SliceReport, slice_entries};
-use content_tool::mob_prefabs::{
-    DEFAULT_CAPTURE_ROOTS, LedgerSource, MobPrefabsError, PrefabTable, SourceList,
-    find_ledger_sources, keep_unseen, read_entries, run_workers, scan_ledger, vitals_names,
-    worker_process, write_entries,
-};
+use content_tool::mob_prefabs::{MobPrefabsReport, build_mob_prefabs};
 use content_tool::music_charts::build_music_charts;
 use content_tool::outpost_structures::build_outpost_structures;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
@@ -137,10 +128,6 @@ const TYPE_INDEX_FILE: &str = "typeindex.json";
 const TOP_TYPES: usize = 30;
 /// Decode failures printed by `capture-check`.
 const SHOWN_FAILURES: usize = 20;
-/// Failed ledgers and bad archives printed by `mob-prefabs`.
-const SHOWN_MOB_FAILURES: usize = 20;
-/// Classes printed by `mob-prefabs` that cut spawn card groups short.
-const SHOWN_CUT_CLASSES: usize = 10;
 /// Unread spawn cards of each kind printed by `ftue-entities`.
 const SHOWN_UNREAD_CARDS: usize = 20;
 /// Members without a reader left out of spawn groups, printed by `ftue-entities`.
@@ -258,16 +245,6 @@ enum Command {
         /// Folder of nwdb.info creature records.
         #[arg(long, default_value = DEFAULT_NWDB_DIR)]
         nwdb_dir: PathBuf,
-    },
-    /// Builds the mob prefab table from the capture ledgers; each ledger is read by its own
-    /// worker process (run it under a memory limit, for example `ulimit -v 4000000`).
-    MobPrefabs {
-        /// Folders searched for `ledger.bin` files and zip archives that hold them.
-        #[arg(default_values = DEFAULT_CAPTURE_ROOTS)]
-        roots: Vec<PathBuf>,
-        /// Worker processes at a time (default: the number of CPU threads).
-        #[arg(long)]
-        jobs: Option<NonZeroUsize>,
     },
     /// Builds the tutorial entity table (static entities, asset entities and the mobs they name)
     /// from the capture of a new character's tutorial run (run it under a memory limit, for
@@ -409,6 +386,9 @@ enum Command {
     /// a spawn group of the open world spawns (the Demon Storm veil), placed in the world, with
     /// its vitals row and its spawner's respawn time, from the game paks.
     StructureBoxes,
+    /// Builds the mob prefab table: for each vitals row and creature slice that shows it, the
+    /// asset, the components and the first states of its spawn card.
+    MobPrefabs,
     /// Writes the spell slice file: the slice each spell shows, with the component numbers and the
     /// first states of its entity, from the game paks and the merged content bundle.
     SpellSlices,
@@ -485,16 +465,6 @@ enum Command {
         #[arg(long)]
         table: Option<String>,
     },
-    /// Worker of `mob-prefabs`: reads one ledger and prints its tally as JSON.
-    #[command(name = "mob-prefabs-ledger", hide = true)]
-    MobPrefabsLedger {
-        /// The ledger file, or the zip archive that holds it.
-        #[arg(long)]
-        ledger: PathBuf,
-        /// The ledger's entry name in the zip archive.
-        #[arg(long)]
-        entry: Option<String>,
-    },
 }
 
 impl Command {
@@ -506,7 +476,6 @@ impl Command {
             Self::Codegen { .. }
                 | Self::CaptureCheck { .. }
                 | Self::MapTiles { .. }
-                | Self::MobPrefabsLedger { .. }
                 | Self::CheckTables { .. }
                 | Self::DungeonTrace { .. }
         )
@@ -981,6 +950,12 @@ fn run_step(
             );
             vec![FileRef::build(STRUCTURE_BOXES)]
         }
+        Step::MobPrefabs => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_mob_prefabs(&source()?, &tables, layout)?;
+            print_mob_prefabs(&report);
+            vec![FileRef::build(MOB_PREFABS)]
+        }
         Step::SpellSlices => {
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_spell_slices(&paks()?, &tables, layout)?;
@@ -1294,6 +1269,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
+        Command::MobPrefabs => with_build_levels(Step::MobPrefabs)?,
         Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
         Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
         Command::WarForts => with_build_levels(Step::WarForts)?,
@@ -1358,17 +1334,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 nwdb.unreadable,
             );
         }
-        Command::MobPrefabs { roots, jobs } => {
-            let dir = install.dir()?;
-            let global_args = [
-                OsString::from("--game-dir"),
-                dir.as_os_str().to_owned(),
-                OsString::from("--client-build-config"),
-                cli.client_build_config.into_os_string(),
-            ];
-            run_mob_prefabs(&roots, &layout, jobs, &global_args, &GameSource::open(dir)?)?;
-            record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY)?;
-        }
         Command::FtueEntities { ledger } => {
             let out = layout.file(FTUE_ENTITIES);
             let scan = content_tool::ftue_entities::scan_ledger(&read_ledger(&ledger)?)?;
@@ -1413,21 +1378,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             if errors > 0 {
                 return Err(ToolError::TableCheck { errors });
             }
-        }
-        Command::MobPrefabsLedger { ledger, entry } => {
-            let tally = scan_ledger(
-                &LedgerSource {
-                    path: ledger,
-                    entry,
-                }
-                .read()?,
-            );
-            let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &tally).map_err(MobPrefabsError::from)?;
-            stdout.flush().map_err(|source| MobPrefabsError::Io {
-                path: PathBuf::from("stdout"),
-                source,
-            })?;
         }
     }
     Ok(())
@@ -1940,169 +1890,24 @@ fn print_creature_animations(report: &CreatureAnimationsReport, out: &Path) {
         println!("  skipped {asset}: {why}");
     }
     println!(
-        "  {} vitals rows name the creature slice their spawners spawn",
-        report.spawned_vitals
+        "  {} vitals rows name the creature slice their spawners spawn, {} of them as minions",
+        report.spawned_vitals, report.minion_vitals
     );
 }
 
-fn run_mob_prefabs(
-    roots: &[PathBuf],
-    layout: &ContentLayout,
-    jobs: Option<NonZeroUsize>,
-    global_args: &[OsString],
-    source: &GameSource,
-) -> Result<(), ToolError> {
-    let out = layout.file(MOB_PREFABS);
-    let list = find_ledger_sources(roots)?;
-    let exe = std::env::current_exe().map_err(|source| MobPrefabsError::Io {
-        path: PathBuf::from("content-tool"),
-        source,
-    })?;
-    let jobs = jobs
-        .or_else(|| std::thread::available_parallelism().ok())
-        .unwrap_or(NonZeroUsize::MIN);
-    let results = run_workers(&list.sources, jobs, |source| {
-        worker_process(&exe, global_args, source)
-    });
-    let mut table = PrefabTable::default();
-    let mut failures = Vec::new();
-    for result in results {
-        match result {
-            Ok(tally) => table.add(tally),
-            Err(error) => failures.push(error.to_string()),
-        }
-    }
-    let tables = ContentBundle::load(layout)?.tables;
-    let mut entries = table.entries(&vitals_names(&tables));
-    let kept = keep_unseen(&mut entries, read_entries(&out)?);
-    let (slice_entries, slice_report) = slice_entries(source, &tables, &entries)?;
-    entries.extend(slice_entries);
-    entries
-        .sort_by(|left, right| (left.vitals_id, &left.asset).cmp(&(right.vitals_id, &right.asset)));
-    write_entries(&out, &entries)?;
-    let assets: HashSet<&str> = entries.iter().map(|entry| entry.asset.as_str()).collect();
-    print_mob_prefabs(&list, &table, &failures);
-    print_slice_report(&slice_report);
+fn print_mob_prefabs(report: &MobPrefabsReport) {
     println!(
-        "kept from the table before, in no ledger now: {}",
-        kept.iter()
-            .map(|entry| entry.vitals_name.as_deref().unwrap_or("?"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!(
-        "entries: {}, distinct assets: {}, with a vitals name: {}, with a death: {} -> {}",
-        entries.len(),
-        assets.len(),
-        entries
-            .iter()
-            .filter(|entry| entry.vitals_name.is_some())
-            .count(),
-        entries
-            .iter()
-            .filter(|entry| !entry.death_members.is_empty())
-            .count(),
-        out.display()
-    );
-    Ok(())
-}
-
-fn print_slice_report(report: &SliceReport) {
-    println!(
-        "slices: {} dynamic slices read, {} creature slices, {} shown by a capture; {} prefabs made from slices, {} vitals ids only slices show",
-        report.slices_read,
-        report.creature_slices,
-        report.captured,
-        report.entries,
-        report.new_vitals_ids
+        "mob prefabs: {} prefabs of {} vitals ids, from {} creature slices ({} slices read)",
+        report.entries, report.vitals_ids, report.creature_slices, report.slices_read
     );
     if !report.uncatalogued.is_empty() {
         println!(
-            "creature slices the asset catalog does not name: {}",
+            "  not in the asset catalog: {}",
             report.uncatalogued.join(", ")
         );
     }
-    if !report.unindexed_items.is_empty() {
-        println!(
-            "paperdoll items without an item row, shown as item index 0: {}",
-            report
-                .unindexed_items
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    let check = &report.check;
-    println!(
-        "slice path against the captures: default card equal on {} of {} kinds; components equal on {} of {} prefabs",
-        check.card_equal, check.kinds, check.components_equal, check.prefabs
-    );
-    for (class, (retail, equal, missing)) in &check.first_members {
-        println!("  first members of class {class}: {equal} of {retail} equal, {missing} not made");
-    }
-    println!(
-        "  deaths: {} of {} equal, {} came late; draws: {} of {} equal",
-        check.deaths.1, check.deaths.0, check.deaths.2, check.draws.1, check.draws.0
-    );
-    println!(
-        "  paperdoll items: {} of {} equal; ALC template children (child: equal of sent): {}",
-        check.paperdoll_items.1,
-        check.paperdoll_items.0,
-        check
-            .alc_children
-            .iter()
-            .map(|(child, (sent, equal))| format!("{child}: {equal}/{sent}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    for (kind, retail, ours) in &check.paperdoll_differs {
-        println!("  paperdoll items differ: {kind} retail {retail:?} slice path {ours:?}");
-    }
-    for (kind, retail, retail_row, ours) in &check.card_differs {
-        println!(
-            "  card differs: {kind} retail {retail} (slice row {}) slice path {}",
-            retail_row.as_deref().unwrap_or("none"),
-            ours.as_deref().unwrap_or("none")
-        );
-    }
-}
-
-fn print_mob_prefabs(list: &SourceList, table: &PrefabTable, failures: &[String]) {
-    let stats = &table.stats;
-    println!(
-        "mob-prefabs: {} ledgers found, {} merged, {} duplicates, {} failed; {} rar archives not read, {} bad zip archives",
-        list.sources.len(),
-        table.ledgers,
-        table.duplicates,
-        failures.len(),
-        list.rar_archives,
-        list.bad_archives.len()
-    );
-    println!(
-        "bundles {} ({} bad), mob first groups {}, player cards {}, cards without vitals {}, cut card groups {}, deaths {}, resyncs {}, lost payload tails {}, stream failures {}",
-        stats.bundles,
-        stats.bad_bundles,
-        stats.first_groups,
-        stats.player_cards,
-        stats.cards_without_vitals,
-        stats.cut_cards,
-        stats.deaths,
-        stats.resyncs,
-        stats.lost_tails,
-        stats.stream_failures
-    );
-    let mut cut: Vec<(u64, u64)> = stats.cut_classes.iter().map(|(c, n)| (*c, *n)).collect();
-    cut.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-    println!(
-        "classes without a reader that cut card groups (class, groups): {:?}",
-        &cut[..cut.len().min(SHOWN_CUT_CLASSES)]
-    );
-    for failure in failures.iter().take(SHOWN_MOB_FAILURES) {
-        println!("  failed: {failure}");
-    }
-    for (path, reason) in list.bad_archives.iter().take(SHOWN_MOB_FAILURES) {
-        println!("  bad archive: {}: {reason}", path.display());
+    for item in &report.unindexed_items {
+        println!("  paperdoll item without an item row: {item}");
     }
 }
 
