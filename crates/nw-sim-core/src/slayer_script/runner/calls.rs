@@ -708,5 +708,6 @@ pub(super) fn facts(gear: &PlayerGear, busy: bool) -> RunnerFacts<'_> {
         status_effects: Vec::new(),
         hit: busy.then_some(&HIT),
         builder: BUILDER_IDLE,
+        round_trip: Duration::ZERO,
     }
 }

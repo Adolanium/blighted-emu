@@ -16,7 +16,7 @@
 
 use super::MachineError;
 use super::components;
-use super::layers::call_method;
+use super::layers::{LAYER_TIME, call_method, set_layer_speed};
 use super::machine::{Arguments, Machine, Returned};
 use super::player::PlayerHost;
 use super::value::{Address, BYTE, DWORD, QWORD, Value};
@@ -45,6 +45,7 @@ enum Class {
     UsePaperdollItem,
     Homing,
     SpawnSlice,
+    SlowDown,
     /// A class that acts on the client's screen, sound or prediction only.
     ClientOnly,
 }
@@ -77,6 +78,9 @@ const ENTRIES: &[(u64, Class, Part)] = &[
     (0x1_4461_1dd0, Class::Homing, Part::End),
     (0x1_4461_1000, Class::SpawnSlice, Part::Start),
     (0x1_4461_25a0, Class::SpawnSlice, Part::End),
+    (0x1_4461_0540, Class::SlowDown, Part::Start),
+    (0x1_4461_4980, Class::SlowDown, Part::Update),
+    (0x1_4461_24f0, Class::SlowDown, Part::End),
     // AttackHeightRetargeting: writes the aim blend of the character's animation.
     (0x1_4460_be60, Class::ClientOnly, Part::Start),
     (0x1_4461_1600, Class::ClientOnly, Part::End),
@@ -115,10 +119,6 @@ const ENTRIES: &[(u64, Class, Part)] = &[
     (0x1_4461_2200, Class::ClientOnly, Part::End),
     // ShakeCamera.
     (0x1_4461_0430, Class::ClientOnly, Part::Start),
-    // SlowDownPrediction: slows the client's own sequence by the time its server is behind it.
-    (0x1_4461_0540, Class::ClientOnly, Part::Start),
-    (0x1_4461_4980, Class::ClientOnly, Part::Update),
-    (0x1_4461_24f0, Class::ClientOnly, Part::End),
     // ToggleLimbIK.
     (0x1_4461_1180, Class::ClientOnly, Part::Start),
     (0x1_4461_2620, Class::ClientOnly, Part::End),
@@ -209,6 +209,17 @@ const RANGED_CONSUMES_AMMO: i64 = 0xd8;
 const RANGED_AMMO_COUNT: i64 = 0xdc;
 const RANGED_AIM_JOINT: i64 = 0x110;
 const RANGED_CONDITION: i64 = 0x150;
+
+/// `SlowDownPrediction`: the second its window ends at (every step's own field), and the longest
+/// round trip it counts (`FUN_144614980`, `DAT_147fc332c` is the second of a microsecond).
+const STEP_END_S: i64 = 0xc;
+const MOST_ROUND_TRIP_S: f32 = 2.0;
+/// The ctx slot that gives the number of the layer that updates.
+const CTX_LAYER: i64 = 0x58;
+/// The ctx slot that gives the script instance.
+const CTX_INSTANCE: i64 = 0x580;
+/// The speed of a layer that no step slows.
+const PLAIN_SPEED: f32 = 1.0;
 
 /// `PayStaminaCost`; its last field is its run state: the cost is on.
 const STAMINA_COST: i64 = 0x48;
@@ -732,7 +743,8 @@ impl StepRun<'_, '_> {
                     _ => Ok(()),
                 }
             }
-            Class::ClientOnly => Ok(()),
+            // its start only readies the delay the client shows reactions with (`FUN_144610540`)
+            Class::SlowDown | Class::ClientOnly => Ok(()),
         }
     }
 
@@ -748,6 +760,7 @@ impl StepRun<'_, '_> {
             {
                 self.pay_stamina(Some(seconds))
             }
+            Class::SlowDown => self.slow_down(seconds),
             _ => Ok(()),
         }
     }
@@ -777,8 +790,49 @@ impl StepRun<'_, '_> {
             Class::SpawnSlice if self.flag(SLICE_ACTIVE)? && self.flag(SLICE_DESPAWNS)? => {
                 self.ask(StepAction::Despawn)
             }
+            Class::SlowDown => self.set_layer_speed(PLAIN_SPEED),
             _ => Ok(()),
         }
+    }
+
+    /// The layer's clip gets longer by the round trip of the player's network in all, spread
+    /// over the clip up to the step's end (`FUN_144614980`). The server's own clip does too:
+    /// Observed (45 retail ledgers, the own state of `Attack_Primary_2H_Melee_GreatAxe` before
+    /// the next swing): 17 records below 36 ms, 18 from 36 ms, 19 from about 70 ms. The
+    /// client's cvar `g_actionStateLocalAttackAnimDelayToOffsetInterpDelayInReactionInMS` adds
+    /// its default, 0.
+    fn slow_down(&mut self, seconds: f32) -> Result<(), MachineError> {
+        let end_s = self.float(STEP_END_S)?;
+        let layer = self.layer()?;
+        let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
+        let time_s = call_method(self.machine, ctx, LAYER_TIME, &[Value::Bits(layer.into())])?
+            .float
+            .float()?;
+        if seconds <= 0.0 || time_s >= end_s || seconds >= end_s {
+            return Ok(());
+        }
+        let round_trip_s = self
+            .machine
+            .host
+            .round_trip
+            .as_secs_f32()
+            .min(MOST_ROUND_TRIP_S);
+        self.set_layer_speed(end_s / (round_trip_s + end_s))
+    }
+
+    /// The number of the layer the step runs on.
+    fn layer(&mut self) -> Result<u32, MachineError> {
+        let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
+        low_dword(call_method(self.machine, ctx, CTX_LAYER, &[])?.integer)
+    }
+
+    fn set_layer_speed(&mut self, speed: f32) -> Result<(), MachineError> {
+        let layer = self.layer()?;
+        let ctx = self.field(STEP_CTX, QWORD)?.memory()?;
+        let instance = call_method(self.machine, ctx, CTX_INSTANCE, &[])?
+            .integer
+            .address()?;
+        set_layer_speed(self.machine, instance, layer, speed)
     }
 
     fn start_damage(&mut self) -> Result<(), MachineError> {
@@ -1050,6 +1104,9 @@ fn low_byte(value: Value) -> Result<u32, MachineError> {
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use std::time::Duration;
+
+    use super::super::layers::layer_speed;
     use super::super::layers::local_data_tests::player;
     use super::super::machine::Target;
     use super::super::player::PlayerObjects;
@@ -1234,6 +1291,33 @@ mod local_data_tests {
             run(&mut machine, step, Class::ActivateGrit, Part::End),
             [StepAction::Grit(false, ROW)]
         );
+    }
+
+    /// The clip gets longer by the round trip in all, as the retail server's swings do
+    /// ([`StepRun::slow_down`]), by 2 s at most, and the step's end gives the speed back.
+    #[test]
+    fn a_slowed_clip_takes_the_round_trip_longer() {
+        const END_S: f32 = 0.6;
+        let (mut machine, objects) = player();
+        let step = step(&mut machine, &objects);
+        set_float(&mut machine, step, STEP_END_S, END_S);
+        let mut speed_at = |round_trip_ms| {
+            machine.host.round_trip = Duration::from_millis(round_trip_ms);
+            assert!(run(&mut machine, step, Class::SlowDown, Part::Start).is_empty());
+            assert!(run(&mut machine, step, Class::SlowDown, Part::Update).is_empty());
+            let slowed = layer_speed(&mut machine, objects.instance);
+            assert!(run(&mut machine, step, Class::SlowDown, Part::End).is_empty());
+            assert_eq!(layer_speed(&mut machine, objects.instance), PLAIN_SPEED);
+            slowed
+        };
+        assert_eq!(speed_at(0), PLAIN_SPEED);
+        for (round_trip_ms, whole_s) in [(50, 0.65), (100, 0.7), (9_000, 2.6)] {
+            let slowed_s = END_S / speed_at(round_trip_ms);
+            assert!(
+                (slowed_s - whole_s).abs() < 1e-5,
+                "{round_trip_ms} ms: {slowed_s} s"
+            );
+        }
     }
 
     /// The machine asks the server for each entry the table leaves out.

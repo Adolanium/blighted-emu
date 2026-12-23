@@ -33,7 +33,9 @@ const LAYER_STATE: i64 = 0x78;
 const LAYER_SEQUENCE: i64 = 0x58;
 const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
-const LAYER_TIME: i64 = 0x188;
+pub(super) const LAYER_TIME: i64 = 0x188;
+/// The speed of the layer, a factor.
+const LAYER_SPEED: i64 = 0x14;
 /// The number of the layer's run of a sequence: the start of any sequence (`FUN_14608c600`)
 /// adds one, and nothing else writes it (`0x1460887f0` reads it for the ctx's slot `0x1a8`).
 const LAYER_RUN: i64 = 0x2a0;
@@ -115,6 +117,37 @@ pub fn update<H: Host>(
     let mut arguments = Arguments::integers(&[Value::Address(instance)]);
     arguments.floats[DT_ARGUMENT] = Value::of_float(frame_s);
     machine.run(INSTANCE_UPDATE, &arguments).map(drop)
+}
+
+/// Sets the speed of layer `layer` of the script instance `instance` (`0x14608bc90`): its update
+/// moves its sequence on by the record's seconds times it (`FUN_14608d970`).
+pub(super) fn set_layer_speed<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+    layer: u32,
+    speed: f32,
+) -> Result<(), MachineError> {
+    let start = machine.read(instance.at(LAYERS_START), QWORD)?.address()?;
+    let at = i64::from(layer) * LAYER_BYTES + LAYER_SPEED;
+    machine.write(start.at(at), DWORD, Value::of_float(speed))
+}
+
+/// The speed of the first layer of the script instance `instance`.
+#[cfg(all(test, feature = "local-data"))]
+pub(super) fn layer_speed(
+    machine: &mut Machine<'_, super::player::PlayerHost>,
+    instance: Address,
+) -> f32 {
+    let start = machine
+        .read(instance.at(LAYERS_START), QWORD)
+        .unwrap()
+        .address()
+        .unwrap();
+    machine
+        .read(start.at(LAYER_SPEED), DWORD)
+        .unwrap()
+        .float()
+        .unwrap()
 }
 
 /// The layers of the script instance `instance` whose ctx is `ctx`, in layer order.

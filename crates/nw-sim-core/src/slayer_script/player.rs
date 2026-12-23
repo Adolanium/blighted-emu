@@ -22,6 +22,7 @@
 //!   paperdoll component ([`set_gear`]), filled with the server's slot maps and worn items.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::{ItemClass, PaperdollSlot};
@@ -895,6 +896,9 @@ pub struct PlayerHost {
     pub(super) components: super::components::Components,
     /// The water's surface at the body, none where there is no water.
     water_height_m: Option<f32>,
+    /// The round trip of the player's network, as its last input says it
+    /// ([`nw_messages::InputHead::round_trip`]).
+    pub(super) round_trip: Duration,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
     /// The ctx's interactor handler, once the ctx is made.
@@ -959,6 +963,7 @@ impl PlayerHost {
             item_facts: BTreeMap::new(),
             tag_lists: BTreeMap::new(),
             water_height_m: None,
+            round_trip: Duration::ZERO,
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }

@@ -275,6 +275,8 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
+    /// The round trip of its network, as its last input says it.
+    pub(super) round_trip: Duration,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
     immune: BTreeMap<Option<u32>, bool>,
     /// Its grit is on.
@@ -759,6 +761,7 @@ pub(super) fn run_record(
                 .camp_build
                 .as_ref()
                 .map_or(BUILDER_IDLE, CampBuild::builder_state),
+            round_trip: player.script.round_trip,
         },
     )?;
     let markers = MoveMarkers {
