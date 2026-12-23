@@ -1048,9 +1048,9 @@ impl Loop {
     /// A client message or a departure. Those of a handed-off connection go on to its new sim.
     fn input(&mut self, input: SimInput) {
         let connection = match &input {
-            SimInput::ClientMessage { connection, .. } | SimInput::Left { connection } => {
-                connection.clone()
-            }
+            SimInput::ClientMessage { connection, .. }
+            | SimInput::RoundTrip { connection, .. }
+            | SimInput::Left { connection } => connection.clone(),
         };
         if let Some(forward) = self.forwards.target(&connection, self.now_ms()).cloned() {
             if matches!(input, SimInput::Left { .. }) {
@@ -1074,6 +1074,7 @@ impl Loop {
                 self.world.input_here(&connection);
                 self.client_message(&connection, &envelope);
             }
+            SimInput::RoundTrip { connection, ms } => self.world.round_trip(&connection, ms),
             SimInput::Left { connection } => {
                 let started = Instant::now();
                 if let Some(departure) = self.world.leave(&connection) {

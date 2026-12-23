@@ -2794,7 +2794,7 @@ impl SimWorld {
         if let Some(entity) = self.by_connection.get(connection)
             && let Some(mut player) = self.world.get_mut::<Player>(*entity)
         {
-            player.script.round_trip = input.head.round_trip();
+            player.script.round_trip.said = input.head.round_trip();
         }
         let moved = self.move_from_input(connection, records, now_ms);
         parts.input(InputPart::Move);

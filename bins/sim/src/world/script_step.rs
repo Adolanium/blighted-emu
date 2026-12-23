@@ -4,10 +4,11 @@
 //! read before its input records run, and the run of one record with all it changes on the
 //! player ([`run_record`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
 use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
@@ -275,8 +276,8 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
-    /// The round trip of its network, as its last input says it.
-    pub(super) round_trip: Duration,
+    /// The round trip of its network.
+    pub(super) round_trip: RoundTrip,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
     immune: BTreeMap<Option<u32>, bool>,
     /// Its grit is on.
@@ -307,6 +308,55 @@ pub(super) struct PlayerScript {
     pub(super) hits_told: u8,
     /// The errors its code stopped with, each written to the log in full once.
     faults: BTreeSet<String>,
+}
+
+/// How far under the gateway's least measure the client's round trip may lie. The client's number
+/// holds the whole network trip, the gateway's also the time the client takes to answer a ping.
+/// Observed (207,321 pings of 60 retail ledgers): 18 ms at most for 99 of 100.
+const UNDER_MEASURED: Duration = Duration::from_millis(20);
+/// How far over the gateway's most the client's round trip may lie. The client counts from its
+/// input to the state that answers it (`FUN_144866290`), so it also holds the waits for the tick
+/// and for the state. Observed (60 retail ledgers): 9,994 of 10,000 numbers lie within this of
+/// the least one near them.
+const OVER_MEASURED: Duration = Duration::from_millis(100);
+/// The most a client may say before the first measure. Observed (60 retail ledgers): 99 of 100
+/// numbers are at most this.
+const USUAL_ROUND_TRIP: Duration = Duration::from_millis(121);
+/// How many measures count, one each second: the client's number follows a change slowly, by a
+/// 16th of the difference with each state (`FUN_144866290`).
+const MEASURES: usize = 5;
+
+/// The round trip that slows the player's swings: the one its client says, held near what its
+/// gateway measured. A false one is a cheat: 2 s hold the grit of a swing on for 2 s more, and 0
+/// make a swing shorter.
+#[derive(Debug, Default)]
+pub(super) struct RoundTrip {
+    /// As its last input says it.
+    pub(super) said: Duration,
+    /// What the gateway measured last, the newest at the end, [`MEASURES`] at most.
+    measured: VecDeque<Duration>,
+}
+
+impl RoundTrip {
+    fn measure(&mut self, round_trip: Duration) {
+        if self.measured.len() == MEASURES {
+            self.measured.pop_front();
+        }
+        self.measured.push_back(round_trip);
+    }
+
+    /// The client's own number, or the edge of the range that is nearest to it. The range goes
+    /// from [`UNDER_MEASURED`] under the least measure to [`OVER_MEASURED`] over the most.
+    fn held(&self) -> Duration {
+        let (least, most) = (self.measured.iter().min(), self.measured.iter().max());
+        let (Some(least), Some(most)) = (least, most) else {
+            return self.said.min(USUAL_ROUND_TRIP);
+        };
+        self.said.clamp(
+            least.saturating_sub(UNDER_MEASURED),
+            most.saturating_add(OVER_MEASURED),
+        )
+    }
 }
 
 impl PlayerScript {
@@ -761,7 +811,7 @@ pub(super) fn run_record(
                 .camp_build
                 .as_ref()
                 .map_or(BUILDER_IDLE, CampBuild::builder_state),
-            round_trip: player.script.round_trip,
+            round_trip: player.script.round_trip.held(),
         },
     )?;
     let markers = MoveMarkers {
@@ -1103,6 +1153,15 @@ pub(super) fn run_body(
 }
 
 impl SimWorld {
+    /// The gateway measured the round trip of `connection`.
+    pub fn round_trip(&mut self, connection: &ConnectionRef, ms: u64) {
+        if let Some(entity) = self.by_connection.get(connection)
+            && let Some(mut player) = self.world.get_mut::<Player>(*entity)
+        {
+            player.script.round_trip.measure(Duration::from_millis(ms));
+        }
+    }
+
     /// What the script of player `entity` asks of the world now; `None` for no such player.
     pub(super) fn script_world(&self, entity: Entity) -> Option<WorldFacts> {
         let player = self.world.get::<Player>(entity)?;
@@ -1199,6 +1258,56 @@ mod tests {
             .open_interaction = Some((TARGET, Vec::new()));
         let open = world.script_world(entity).expect("the player");
         assert_eq!(open.interaction, Interaction::Entity);
+    }
+
+    /// The round trip of a player whose client says `said_ms` after the gateway measured
+    /// `measured_ms`.
+    fn held_ms(said_ms: u64, measured_ms: &[u64]) -> u128 {
+        let mut round_trip = RoundTrip {
+            said: Duration::from_millis(said_ms),
+            ..RoundTrip::default()
+        };
+        for ms in measured_ms {
+            round_trip.measure(Duration::from_millis(*ms));
+        }
+        round_trip.held().as_millis()
+    }
+
+    /// A false round trip of 2 s, the most the client's own code counts, does not hold a swing's
+    /// grit on: it goes to the edge over the gateway's measure.
+    #[test]
+    fn a_false_long_round_trip_is_held_to_the_measure() {
+        assert_eq!(held_ms(2_000, &[40]), 140);
+        assert_eq!(held_ms(2_000, &[]), 121, "no measure yet");
+    }
+
+    /// A false round trip of 0 does not shorten a swing by more than the edge under the measure.
+    #[test]
+    fn a_false_short_round_trip_is_held_to_the_measure() {
+        assert_eq!(held_ms(0, &[40]), 20);
+    }
+
+    /// Retail's own numbers (`Playthrough_Part_02`, 39 and 53 ms) stay as they are, and after a
+    /// change of the network the old measures count until the client's number has followed.
+    #[test]
+    fn an_honest_round_trip_stays() {
+        for said in [39, 53] {
+            assert_eq!(held_ms(said, &[20]), u128::from(said));
+            assert_eq!(held_ms(said, &[20, 300, 300, 300, 300]), u128::from(said));
+        }
+        assert_eq!(held_ms(39, &[20, 300, 300, 300, 300, 300]), 280);
+    }
+
+    /// The gateway's measure reaches the player of its connection.
+    #[test]
+    fn a_measure_holds_the_player_of_its_connection() {
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        world.round_trip(&connection(1), 40);
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        player.script.round_trip.said = Duration::from_secs(2);
+        assert_eq!(player.script.round_trip.held().as_millis(), 140);
     }
 
     /// A script that stopped lets go of all it held on, and the player's next runner waits
