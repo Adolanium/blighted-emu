@@ -537,6 +537,7 @@ mod tests {
                         vitals_id: TEST_MOB.to_owned(),
                         category_id: String::new(),
                         level: TEST_LEVEL,
+                        buckets: None,
                     }),
                     ..TargetSlice::default()
                 }],

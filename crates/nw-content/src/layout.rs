@@ -366,6 +366,8 @@ content_files! {
     EFFECT_AREAS: BuildFile = "effect-areas", Combat, "effect-areas.json", Scope::Build, Derived;
     /// The looks of the mobs.
     MOB_PREFABS: BuildFile = "mob-prefabs", Mobs, "mob-prefabs.json", Scope::Build, Install;
+    /// The buff buckets of the spawner slices.
+    SPAWNER_BUCKETS: BuildFile = "spawner-buckets", Mobs, "spawner-buckets.json", Scope::Build, Install;
     /// The creature animations.
     CREATURE_ANIMATIONS: BuildFile = "creature-animations", Mobs, "creature-animations.json", Scope::Build, Derived;
     /// The behavior trees and the AI of every creature slice.
@@ -517,6 +519,8 @@ pub enum Step {
     StructureBoxes,
     /// `mob-prefabs`.
     MobPrefabs,
+    /// `spawner-buckets`.
+    SpawnerBuckets,
     /// `spell-slices`.
     SpellSlices,
     /// `shot-entities`.
@@ -639,7 +643,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 46] = [
+pub const STEPS: [StepSpec; 47] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -843,6 +847,13 @@ pub const STEPS: [StepSpec; 46] = [
         StepLevels::None,
         &[StepFile::Build(MOB_PREFABS)],
         &[StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::SpawnerBuckets,
+        "spawner-buckets",
+        StepLevels::None,
+        &[StepFile::Build(SPAWNER_BUCKETS)],
+        &[],
     ),
     install_step(
         Step::SpellSlices,

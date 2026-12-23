@@ -47,6 +47,7 @@ use nw_world::random_encounters::{EncounterSpawns, RandomEncounters, master_plac
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
+use nw_world::spawner_buckets::{self, SpawnBuckets};
 use nw_world::territory_areas::LevelTerritoryAreas;
 use nw_world::water::WaterMap;
 
@@ -532,6 +533,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         &content.mob_looks,
     );
     content.spawn_looks = Arc::new(spawn_looks);
+    content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");
@@ -1026,6 +1028,34 @@ pub(crate) fn world_with_encounters(
         }
     };
     Ok((world_file, random_encounters))
+}
+
+/// The buff buckets that the point spawners of `world_file` give its vitals spawns; none, with a
+/// warning, without the spawner bucket file.
+fn level_spawn_buckets(layout: &ContentLayout, world_file: &WorldFile) -> SpawnBuckets {
+    match spawner_buckets::load(layout) {
+        Ok(spawners) => {
+            let buckets = SpawnBuckets::of(
+                &spawners,
+                &world_file.vitals,
+                &world_file.capitals,
+                &world_file.child_slices,
+            );
+            tracing::info!(
+                spawners = spawners.len(),
+                spawns = buckets.len(),
+                "spawner buff buckets"
+            );
+            buckets
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no spawner buff buckets: a mob gets the buffs of its vitals row alone; make the file with `content-tool spawner-buckets`"
+            );
+            SpawnBuckets::default()
+        }
+    }
 }
 
 /// The looks of the vitals spawns of `world_file` and the spawns that do not stand: the alias

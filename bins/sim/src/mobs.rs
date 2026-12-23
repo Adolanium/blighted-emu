@@ -33,6 +33,7 @@ use std::sync::Arc;
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
@@ -44,6 +45,7 @@ use nw_sim_core::{
 };
 use nw_world::alias_spawners::SpawnLooks;
 pub use nw_world::records::VitalsSpawn;
+use nw_world::spawner_buckets::SpawnBuckets;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
@@ -809,6 +811,13 @@ pub struct Mobs {
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
     /// grunt), by spawn index; the others show their vitals id's default look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The buff buckets the spawners of the GM mobs give them, by spawn index
+    /// ([`Mobs::set_gm_buckets`]).
+    gm_buckets: BTreeMap<u32, SpawnerBuckets>,
+    /// The buff buckets the spawners of the world spawns give their mobs.
+    spawn_buckets: Arc<SpawnBuckets>,
+    /// Mobs made since the last [`Mobs::take_made`].
+    made: Vec<u64>,
     /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
     spawn_looks: Arc<SpawnLooks>,
     /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
@@ -1171,6 +1180,9 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            gm_buckets: BTreeMap::new(),
+            spawn_buckets: Arc::default(),
+            made: Vec::new(),
             spawn_looks: Arc::default(),
             rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
@@ -1330,6 +1342,39 @@ impl Mobs {
         std::mem::take(&mut self.left)
     }
 
+    /// The mobs made since the last call (first spawns and respawns), by entity number: each
+    /// rolls its buff buckets.
+    pub fn take_made(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// Lets the new mob `mob` of index `index` live.
+    fn enter(&mut self, index: u32, mob: Mob) {
+        self.live.insert(index, mob);
+        self.made.push(mob_entity(index));
+    }
+
+    /// Gives the world spawns the buff buckets of their spawners.
+    pub fn set_spawn_buckets(&mut self, buckets: Arc<SpawnBuckets>) {
+        self.spawn_buckets = buckets;
+    }
+
+    /// Gives GM mob `entity` the buff buckets of its spawner, for each of its lives.
+    pub fn set_gm_buckets(&mut self, entity: u64, buckets: SpawnerBuckets) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_buckets.insert(index, buckets);
+        }
+    }
+
+    /// The buff buckets the spawner of mob `entity` gives it.
+    pub fn spawner_buckets(&self, entity: u64) -> Option<&SpawnerBuckets> {
+        let index = spawn_index(entity)?;
+        self.gm_buckets.get(&index).or_else(|| {
+            let spawn = self.spawns.get(index as usize)?;
+            self.spawn_buckets.get(spawn)
+        })
+    }
+
     /// The mobs that respawned since the last call, by entity number: each is a new spawn with a
     /// new id and card, as on retail (GDE id note).
     pub fn take_respawned(&mut self) -> Vec<u64> {
@@ -1474,7 +1519,7 @@ impl Mobs {
         }
         let swing_gap_ms = pace.map_or(0, |pace| pace.swing_gap_ms.0);
         self.extra.next = self.extra.after(index);
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.personal.insert(
             index,
@@ -1590,7 +1635,7 @@ impl Mobs {
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.gm.insert(index, spawn);
         Some(mob_entity(index))
@@ -1621,6 +1666,7 @@ impl Mobs {
         };
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
+        self.gm_buckets.remove(&index);
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
@@ -2096,7 +2142,7 @@ impl Mobs {
                 return;
             };
             self.extra.next = self.extra.after(index);
-            self.live.insert(index, mob);
+            self.enter(index, mob);
             self.wake_index(index);
             self.summoned.insert(
                 index,
@@ -2134,7 +2180,7 @@ impl Mobs {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
-                        self.live.insert(index, mob);
+                        self.enter(index, mob);
                         if self.patrols(index) {
                             self.wake_index(index);
                         }
@@ -2237,7 +2283,7 @@ impl Mobs {
                     y,
                     "time of day spawn came"
                 );
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -2486,7 +2532,7 @@ impl Mobs {
             };
             if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -2603,7 +2649,7 @@ impl Mobs {
         let look = self.asset(mob_entity(index));
         if let Some(mob) = self.make(index, &spawn, look) {
             tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
-            self.live.insert(index, mob);
+            self.enter(index, mob);
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
             self.unsummon(index);

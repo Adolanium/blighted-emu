@@ -225,6 +225,7 @@ mod tests {
         let by_one_entry = "{5F73D58A-9A75-7BB1-C173-7ABFA824B56D}:2";
         let one_entry = "slices/characters/alias/alias_base_barbary_lion.aliasasset";
         let creature = |slice: Option<&str>, alias: &str| SpawnerCreature {
+            buckets: None,
             vitals_id: ROW.to_owned(),
             slice: slice.map(reference),
             alias: Some(reference(alias)),
@@ -278,6 +279,7 @@ mod tests {
             (
                 key(named),
                 SpawnerCreature {
+                    buckets: None,
                     vitals_id: ROW.to_owned(),
                     slice: Some(reference(
                         "slices/characters/damned_villager_axethrower.dynamicslice",
@@ -288,6 +290,7 @@ mod tests {
             (
                 key(unnamed),
                 SpawnerCreature {
+                    buckets: None,
                     vitals_id: String::new(),
                     slice: None,
                     alias: Some(reference(ALIAS)),

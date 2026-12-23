@@ -1306,6 +1306,12 @@ impl MutationCatalog {
         }
     }
 
+    /// Whether a mutation puts its buckets on a mob of creature type `creature_type` in place of
+    /// the mob's own (Observed: 5 of 5 retail kinds of mutated runs whose rows have buckets).
+    pub fn replaces_buckets(creature_type: Option<&str>) -> bool {
+        creature_type.and_then(MutatedCreature::of).is_some()
+    }
+
     fn curse(&self, id: &str) -> Option<&Curse> {
         self.curses
             .iter()

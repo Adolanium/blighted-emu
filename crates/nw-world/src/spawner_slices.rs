@@ -22,6 +22,7 @@
 //! its name. A spawner whose lists name a waypoint walks only the listed ones
 //! ([`SpawnerSlice::walked`]).
 
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::records::{Capital, PathMode, PatrolPath, WaypointTask};
@@ -329,6 +330,8 @@ pub struct SpawnerCreature {
     pub slice: Option<crate::level_script::AssetRef>,
     /// Its `m_aliasAsset`.
     pub alias: Option<crate::level_script::AssetRef>,
+    /// The buff buckets it gives its mob.
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 impl SpawnerCreature {
@@ -344,6 +347,14 @@ impl SpawnerCreature {
             let row = element.child(VITALS_ROW_FIELD)?.as_string().ok()?;
             (is_vitals_table(table) && !row.is_empty()).then(|| row.to_owned())
         })?;
+        let buckets = all
+            .iter()
+            .find(|element| element.type_id == crate::level_script::BUFF_BUCKETS_TYPE)
+            .and_then(|component| {
+                crate::level_script::spawner_buckets(component)
+                    .ok()
+                    .flatten()
+            });
         // The references sit in the component's base class (`PrefabSpawnerComponent`); the first
         // element below it that names a slice or an alias is the spawner's.
         let (slice_crc, alias_crc) = (
@@ -362,6 +373,7 @@ impl SpawnerCreature {
                 vitals_id: vitals_id.clone(),
                 slice,
                 alias,
+                buckets: buckets.clone(),
             })
         })
     }

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
@@ -39,6 +40,9 @@ pub struct TargetMob {
     pub category_id: String,
     /// The creature level (the spawner's, else the vitals row's).
     pub level: u32,
+    /// The buff buckets its spawner gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 /// A mob that a slice's own delayed event spawns: the event triggers a spawner of the slice
@@ -966,6 +970,7 @@ mod tests {
                         vitals_id: "Undead_Brute_Boss".to_owned(),
                         category_id: String::new(),
                         level: 25,
+                        buckets: None,
                     }),
                     mobs_per_spawn: 1,
                     waypoints: None,
@@ -984,6 +989,7 @@ mod tests {
                             vitals_id: "AngryEarth_Dryad_Siren_Tornado_Catacombs".to_owned(),
                             category_id: String::new(),
                             level: 25,
+                            buckets: None,
                         },
                     }],
                     lifetime_s: Some(33.0),
@@ -1004,6 +1010,7 @@ mod tests {
                                 vitals_id: "Skeleton_Crawler_DG_Reekwater_00_Spawn".to_owned(),
                                 category_id: "Skeleton_Crawler_DG_Reekwater_00".to_owned(),
                                 level: 60,
+                                buckets: None,
                             },
                             offset: [0.5, 0.0, 0.0],
                             respawn_s: Some(8.0),
@@ -1018,6 +1025,7 @@ mod tests {
                             vitals_id: "Sulfur_Elemental_Entity_Spawn".to_owned(),
                             category_id: String::new(),
                             level: 60,
+                            buckets: None,
                         },
                     }],
                     members: vec![SpawnerMember {
@@ -1025,6 +1033,7 @@ mod tests {
                             vitals_id: "Dynasty_Summoner_Named_DG_Ebonscale_00".to_owned(),
                             category_id: String::new(),
                             level: 55,
+                            buckets: None,
                         },
                         offset: [-1.0, 9.0, 0.0],
                         slices: vec![
@@ -1063,6 +1072,7 @@ mod tests {
             vitals_id: vitals.to_owned(),
             category_id: String::new(),
             level: 55,
+            buckets: None,
         };
         let slice = TargetSlice {
             mob: Some(mob("Corruption_Swarmer_DG_Ebonscale_00")),

@@ -3724,6 +3724,9 @@ impl ScriptHost for SimHost<'_> {
         ) {
             Ok(entities) => {
                 let entity = entities.first().copied()?;
+                if let Some(buckets) = &mob.buckets {
+                    self.world.mobs.set_gm_buckets(entity, buckets.clone());
+                }
                 if self.mutated {
                     self.world.mutate_mob(entity);
                 }
@@ -4536,6 +4539,7 @@ mod tests {
                     vitals_id: vitals.to_owned(),
                     category_id: String::new(),
                     level: LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -5626,6 +5630,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
             offset,
             slices: vec![slice.to_owned()],
@@ -6269,6 +6274,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
             percent,
         };
@@ -6486,6 +6492,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             ..TargetSlice::default()
         };
@@ -6496,6 +6503,7 @@ mod tests {
                 vitals_id: SWARMER_DT1.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             difficulty_mobs: [(2, SWARMER_DT2), (3, SWARMER_DT3)]
                 .into_iter()
@@ -6506,6 +6514,7 @@ mod tests {
                             vitals_id: vitals.to_owned(),
                             category_id: String::new(),
                             level: LEVEL,
+                            buckets: None,
                         },
                     )
                 })
@@ -6718,6 +6727,7 @@ mod tests {
                         vitals_id: TEST_MOB.to_owned(),
                         category_id: String::new(),
                         level: TEST_LEVEL,
+                        buckets: None,
                     }),
                     ..TargetSlice::default()
                 }],
@@ -7034,6 +7044,7 @@ mod tests {
             vitals_id: TEST_MOB.to_owned(),
             category_id: category.to_owned(),
             level: TEST_LEVEL,
+            buckets: None,
         };
         let mut host = SimHost {
             world: &mut world,
@@ -7243,6 +7254,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             spawned_slices: vec![spawned.to_owned()],
             family: family.to_owned(),
@@ -7426,6 +7438,7 @@ mod tests {
                     vitals_id: vitals.to_owned(),
                     category_id: String::new(),
                     level: LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -7631,6 +7644,7 @@ mod tests {
                     vitals_id: SANDWORM.to_owned(),
                     category_id: String::new(),
                     level: SANDWORM_LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -7689,6 +7703,7 @@ mod tests {
                 vitals_id: TORNADO.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
         };
         let hazard = Target {
@@ -7878,6 +7893,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: 60,
+                buckets: None,
             },
             offset: [0.0; 3],
             respawn_s,
@@ -8043,6 +8059,7 @@ mod tests {
                             vitals_id: ELEMENTAL.to_owned(),
                             category_id: String::new(),
                             level: 60,
+                            buckets: None,
                         },
                     })
                     .collect(),

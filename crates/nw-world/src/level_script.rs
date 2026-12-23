@@ -39,6 +39,9 @@
 //! (16 bytes), its sub id and type, then the hint path as a big-endian `u64` length at byte 48
 //! and the text (Observed: 9,821 of 9,821 references of the dungeon slices).
 
+use std::collections::HashSet;
+
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::dungeon_gates::GateTimeline;
 use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_crc32};
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,7 @@ use crate::collision::Geometry;
 use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
+use crate::travel_slices::descendants;
 
 /// `{418D3A41-A6F7-47BD-8F7D-33AE499CC523}` `ParticipantTrackerComponent` (the class name is in
 /// `NewWorld.exe`, `FUN_1427282c0`; its server facet's fields in `FUN_142732050`). Observed: the
@@ -124,6 +128,17 @@ const HEALTH_PERCENT_NAME: u32 = 0xf467_82de;
 pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
     0x8b, 0x86, 0xf1, 0xed, 0x3c, 0xa0, 0x4e, 0x28, 0xb8, 0x16, 0x4f, 0x5b, 0xa3, 0x26, 0x7c, 0x13,
 ];
+/// `{CE314F18-FE45-4683-BA5F-C045A19DFAEA}` `BuffBucketsProviderComponent` (client
+/// `FUN_143bc4120`).
+pub const BUFF_BUCKETS_TYPE: [u8; UUID_SIZE] = [
+    0xce, 0x31, 0x4f, 0x18, 0xfe, 0x45, 0x46, 0x83, 0xba, 0x5f, 0xc0, 0x45, 0xa1, 0x9d, 0xfa, 0xea,
+];
+/// The bucket list of a [`BUFF_BUCKETS_TYPE`] component.
+const BUFF_BUCKET_LIST: &str = "m_buffBucketEditorData";
+/// The bucket id of an entry of that list.
+const BUFF_BUCKET_ID: &str = "m_buffBucketId";
+/// Its flag that the buckets of the vitals row do not count.
+const OVERRIDE_BUCKETS: &str = "m_overrideDefaultBuckets";
 /// `{41BC3BB3-EF30-41E4-B751-12C4EAB97C0E}` `DetectionVolumeComponent`.
 pub const DETECTION_VOLUME_TYPE: [u8; UUID_SIZE] = [
     0x41, 0xbc, 0x3b, 0xb3, 0xef, 0x30, 0x41, 0xe4, 0xb7, 0x51, 0x12, 0xc4, 0xea, 0xb9, 0x7c, 0x0e,
@@ -561,6 +576,8 @@ pub struct VitalsVariant {
     pub category_id: String,
     /// `m_vitalsLevel`; 0 takes the level of the vitals row.
     pub level: u32,
+    /// The buff buckets its spawner gives its mob; `None` for a spawner without some.
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 /// An encounter's activation (`EncounterManagerComponent`).
@@ -964,6 +981,9 @@ pub struct ScriptEntity {
     pub variation: Option<(String, String)>,
     /// Its `IsRuntimeActive` is false: it does not activate as the level loads.
     pub inactive_at_load: bool,
+    /// It is inactive at load, and nothing in its slice activates it: no event of a component
+    /// and no layer of a timeline.
+    pub stays_inactive: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
     /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
@@ -1037,18 +1057,22 @@ pub struct RandomizerRules {
 
 impl ScriptEntity {
     /// Whether its spawner spawns only when something triggers it: `m_spawnOnTrigger` without
-    /// `m_spawnOnInitialize` (a point or prefab spawner) or `m_spawnOnEnable` (an area spawner).
+    /// `m_spawnOnInitialize` (a point or prefab spawner) or `m_spawnOnEnable` (an area spawner),
+    /// or an entity that is off and stays off ([`Self::stays_inactive`]).
     /// Observed: the soul harvester's `catacombs_soulharvester_boss_flightspawner` area
     /// spawners (`m_spawnOnEnable` 0, `m_spawnOnTrigger` 1) spawn the boss's flights only during
     /// its attack (`catacombshigh` 468.9 s, five flights for 1 s), and the lightning hazard's
     /// `Single_*` point spawners (`m_spawnOnInitialize` 0, `m_spawnOnTrigger` 1) never showed a
-    /// spawn in the four retail hazard runs (`CATACOMBS3` 449.6 s, `CATACOMBS5` 823.6 s).
+    /// spawn in the four retail hazard runs (`CATACOMBS3` 449.6 s, `CATACOMBS5` 823.6 s), nor did
+    /// its tornado area spawner, which stays off. The wolf wave of `werewolf_attackwave_varlaam`
+    /// has its spawners off too, but delayed events activate them.
     pub fn waits_for_trigger(&self) -> bool {
         let Some(spawner) = &self.spawner else {
             return false;
         };
         let spawns_when_enabled = self.rules.is_some_and(|rules| rules.spawn_on_enable);
-        spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled
+        self.stays_inactive
+            || (spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled)
     }
 }
 
@@ -1654,6 +1678,22 @@ fn flag(element: &Element, name_crc: u32) -> Result<bool, LevelScriptError> {
         .map_err(LevelScriptError::from)
 }
 
+/// The buckets of the [`BUFF_BUCKETS_TYPE`] component `component`; `None` when it changes nothing
+/// (an empty list that does not replace the row's own).
+pub(crate) fn spawner_buckets(
+    component: &Element,
+) -> Result<Option<SpawnerBuckets>, LevelScriptError> {
+    let ids = find(component, lowercase_crc32(BUFF_BUCKET_LIST), FIELD_DEPTH)
+        .map(|list| list.children.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| text(entry, lowercase_crc32(BUFF_BUCKET_ID), FIELD_DEPTH))
+        .filter(|id| !id.as_ref().is_ok_and(String::is_empty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let replaces_own = flag(component, lowercase_crc32(OVERRIDE_BUCKETS))?;
+    Ok((replaces_own || !ids.is_empty()).then_some(SpawnerBuckets { ids, replaces_own }))
+}
+
 fn number(element: &Element, name_crc: u32) -> Result<u32, LevelScriptError> {
     find(element, name_crc, FIELD_DEPTH)
         .map_or(Ok(0), Element::as_u32)
@@ -2214,6 +2254,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         ..ScriptEntity::default()
     };
     let mut destroys_spawns_on_deactivate = false;
+    let mut buckets = None;
     for component in element
         .child(names.components)
         .map(|list| list.children.as_slice())
@@ -2289,11 +2330,13 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                 read.creature_vitals = (!vitals.is_empty()).then_some(vitals);
                 read.has_vitals = true;
             }
+            BUFF_BUCKETS_TYPE => buckets = spawner_buckets(component)?,
             VARIANT_PROVIDER_TYPE => {
                 read.variant = Some(VitalsVariant {
                     vitals_id: text(component, names.vitals_row, FIELD_DEPTH)?,
                     category_id: text(component, names.category_row, FIELD_DEPTH)?,
                     level: number(component, names.vitals_level)?,
+                    buckets: None,
                 });
             }
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
@@ -2389,6 +2432,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
     if let Some(spawner) = read.spawner.as_mut() {
         spawner.destroys_spawns_on_deactivate = destroys_spawns_on_deactivate;
     }
+    if let Some(variant) = read.variant.as_mut() {
+        variant.buckets = buckets;
+    }
     Ok(read)
 }
 
@@ -2409,13 +2455,27 @@ pub fn slice_script(root: &Element) -> Result<SliceScript, LevelScriptError> {
                 .find_map(|component| component.child(names.entities))
         })
         .ok_or(LevelScriptError::NoEntities)?;
-    Ok(SliceScript {
-        entities: entities
-            .children
+    let mut entities: Vec<ScriptEntity> = entities
+        .children
+        .iter()
+        .map(|element| entity(element, &names))
+        .collect::<Result<_, _>>()?;
+    let mut activated = HashSet::new();
+    for data in descendants(root) {
+        if let Some((id, TriggerEvent::Activate)) = entity_event(data, &names)? {
+            activated.insert(id);
+        }
+    }
+    activated.extend(
+        entities
             .iter()
-            .map(|element| entity(element, &names))
-            .collect::<Result<_, _>>()?,
-    })
+            .flat_map(|entity| &entity.timeline_layers)
+            .map(|(_, id)| *id),
+    );
+    for entity in &mut entities {
+        entity.stays_inactive = entity.inactive_at_load && !activated.contains(&entity.id);
+    }
+    Ok(SliceScript { entities })
 }
 
 /// One slice of an alias asset with its weight (`Percent`).
@@ -2589,6 +2649,40 @@ pub(crate) mod tests {
             .map(|entity| entity.inactive_at_load)
             .collect();
         assert_eq!(inactive, [true, false, false]);
+    }
+
+    /// An inactive spawner stays off unless an event of its slice activates it.
+    #[test]
+    fn an_inactive_spawner_spawns_when_an_event_activates_it() {
+        const ACTIVATED: u64 = 2;
+        let inactive = |id: u64| {
+            let mut off = entity(id, "Spawner", vec![named(
+                    "element",
+                    vec![
+                        asset_value("m_sliceAsset", [1; GUID_LEN], "slices/wolf.dynamicslice"),
+                        value("m_spawnOnInitialize", &[1]),
+                    ],
+                )]);
+            off.children.push(value("IsRuntimeActive", &[0]));
+            off
+        };
+        let event = named(
+            "m_eventData",
+            vec![
+                named("m_entityRef", vec![id_holder("EntityId", ACTIVATED)]),
+                value("m_type", &2_u32.to_be_bytes()),
+            ],
+        );
+        let root = entity(1, "Root", vec![typed(named("element", vec![event]), DELAYED_EVENT_TYPE)]);
+
+        let script = slice_script(&slice(vec![root, inactive(ACTIVATED), inactive(3)])).expect("script");
+
+        let waits: Vec<bool> = script
+            .entities
+            .iter()
+            .map(ScriptEntity::waits_for_trigger)
+            .collect();
+        assert_eq!(waits, [false, false, true]);
     }
 
     /// The Starstone `AreaMutatorStart` holds a box of `Dimensions` 3 x 20 x 20 under its
@@ -3716,6 +3810,22 @@ pub(crate) mod tests {
 
     #[test]
     fn a_spawner_slice_names_its_vitals_and_a_chest_its_loot_table() {
+        let buckets = typed(
+            named(
+                "element",
+                vec![named(
+                    "m_serverFacetPtr",
+                    vec![
+                        named(
+                            BUFF_BUCKET_LIST,
+                            vec![named("element", vec![value(BUFF_BUCKET_ID, b"TestBuffs")])],
+                        ),
+                        value(OVERRIDE_BUCKETS, &[1]),
+                    ],
+                )],
+            ),
+            BUFF_BUCKETS_TYPE,
+        );
         let variant = typed(
             named(
                 "element",
@@ -3740,18 +3850,50 @@ pub(crate) mod tests {
             ),
             GATHERABLE_CONTROLLER_TYPE,
         );
-        let script =
-            slice_script(&slice(vec![entity(1, "Spawner", vec![variant, chest])])).expect("script");
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "Spawner",
+            vec![buckets, variant, chest],
+        )]))
+        .expect("script");
         assert_eq!(
             script.variant(),
             Some(&VitalsVariant {
                 vitals_id: VITALS.to_owned(),
                 category_id: VITALS.to_owned(),
                 level: 0,
+                buckets: Some(SpawnerBuckets {
+                    ids: vec!["TestBuffs".to_owned()],
+                    replaces_own: true,
+                }),
             })
         );
         assert_eq!(script.loot_table(), Some(LOOT));
         assert!(script.manager().is_none());
+    }
+
+    #[test]
+    fn an_empty_bucket_list_counts_only_when_it_replaces_the_row_s_own() {
+        let component = |replaces: u8| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        named(BUFF_BUCKET_LIST, Vec::new()),
+                        value(OVERRIDE_BUCKETS, &[replaces]),
+                    ],
+                ),
+                BUFF_BUCKETS_TYPE,
+            )
+        };
+        assert_eq!(spawner_buckets(&component(0)), Ok(None));
+        assert_eq!(
+            spawner_buckets(&component(1)),
+            Ok(Some(SpawnerBuckets {
+                ids: Vec::new(),
+                replaces_own: true,
+            }))
+        );
     }
 
     #[test]

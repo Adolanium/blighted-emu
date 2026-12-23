@@ -493,6 +493,7 @@ mod tests {
                         vitals_id: SOLDIER.to_owned(),
                         category_id: CATEGORY.to_owned(),
                         level: LEVEL,
+                        buckets: None,
                     }),
                     ..ScriptEntity::default()
                 },
@@ -578,6 +579,7 @@ mod tests {
                     vitals_id: RABBIT.to_owned(),
                     category_id: RABBIT.to_owned(),
                     level: LEVEL,
+                    buckets: None,
                 }),
                 ..ScriptEntity::default()
             }],

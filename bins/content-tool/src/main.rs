@@ -68,6 +68,7 @@ use content_tool::seasonal_spawns::build_seasonal_spawns;
 use content_tool::shot_entities::build_shot_entities;
 use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_text};
 use content_tool::source::GameSource;
+use content_tool::spawner_buckets::build_spawner_buckets;
 use content_tool::spell_slices::build_spell_slices;
 use content_tool::station_buildings::build_station_buildings;
 use content_tool::store::write_store_table;
@@ -90,13 +91,13 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS,
-    INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS,
-    MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
-    QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
-    SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS,
-    TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
+    INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile,
+    MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES,
+    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
+    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES,
+    STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS,
+    TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -389,6 +390,8 @@ enum Command {
     /// Builds the mob prefab table: for each vitals row and creature slice that shows it, the
     /// asset, the components and the first states of its spawn card.
     MobPrefabs,
+    /// Builds the spawner bucket table: the buff buckets that point spawner slices give their mobs
+    SpawnerBuckets,
     /// Writes the spell slice file: the slice each spell shows, with the component numbers and the
     /// first states of its entity, from the game paks and the merged content bundle.
     SpellSlices,
@@ -956,6 +959,19 @@ fn run_step(
             print_mob_prefabs(&report);
             vec![FileRef::build(MOB_PREFABS)]
         }
+        Step::SpawnerBuckets => {
+            let report = build_spawner_buckets(&source()?, layout)?;
+            println!(
+                "{}: {} spawners with buff buckets, {} in place of the row's own ({} slices without \
+                 an asset: {:?})",
+                report.path.display(),
+                report.spawners,
+                report.replacing,
+                report.uncatalogued.len(),
+                report.uncatalogued
+            );
+            vec![FileRef::build(SPAWNER_BUCKETS)]
+        }
         Step::SpellSlices => {
             let tables = ContentBundle::load(layout)?.tables;
             let report = build_spell_slices(&paks()?, &tables, layout)?;
@@ -1270,6 +1286,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::MobPrefabs => with_build_levels(Step::MobPrefabs)?,
+        Command::SpawnerBuckets => with_build_levels(Step::SpawnerBuckets)?,
         Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
         Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
         Command::WarForts => with_build_levels(Step::WarForts)?,

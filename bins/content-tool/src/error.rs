@@ -144,6 +144,9 @@ pub enum ToolError {
     /// The alias spawner file cannot be written.
     #[error(transparent)]
     AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// The spawner bucket file.
+    #[error(transparent)]
+    SpawnerBuckets(#[from] nw_world::spawner_buckets::SpawnerBucketsError),
     /// A settlement station slice does not read.
     #[error("{path}: {source}")]
     StationSlice {

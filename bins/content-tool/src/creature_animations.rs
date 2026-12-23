@@ -160,7 +160,7 @@ pub struct CreatureAnimationsReport {
 }
 
 /// The extension of a dynamic slice in the paks.
-const DYNAMIC_SLICE_PAK_SUFFIX: &str = ".dynamicslice";
+pub(crate) const DYNAMIC_SLICE_PAK_SUFFIX: &str = ".dynamicslice";
 
 /// The point spawners of the dynamic slices of the paks (level spawner slices, world event and
 /// encounter slices), each with the vitals row it names, and the entries of the aliases they
@@ -1636,6 +1636,7 @@ mod tests {
         };
         let spawner =
             |vitals: &str, slice: Option<AssetRef>, alias: Option<AssetRef>| SpawnerCreature {
+                buckets: None,
                 vitals_id: vitals.to_owned(),
                 slice,
                 alias,

@@ -153,6 +153,7 @@ mod loot_bag;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
 mod mob_shot;
@@ -1997,6 +1998,7 @@ impl SimWorld {
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
+        mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -3541,6 +3543,7 @@ impl SimWorld {
         for entity in self.mobs.take_respawned() {
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
+            self.mob_effects.remove(&entity);
         }
         for entity in self.mobs.take_slept() {
             self.mob_timelines.forget(entity);

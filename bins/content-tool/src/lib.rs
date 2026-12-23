@@ -63,6 +63,7 @@ pub mod slice_meta;
 pub mod slice_spawns;
 pub mod slice_states;
 pub mod source;
+pub mod spawner_buckets;
 pub mod spell_slices;
 pub mod stand_in_trees;
 pub mod station_buildings;

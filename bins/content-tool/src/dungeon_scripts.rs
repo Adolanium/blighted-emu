@@ -777,6 +777,11 @@ fn encounter_points(
 /// `wb_evil_knight_great_axe_firevariant` as `WB_Brute_Cutlass_AdmiralBrute_BerserkerMinion`).
 /// Inferred: the match by name words (no retail capture shows these assets).
 ///
+/// A creature slice with a vitals row of its own that no point of the place names takes a free
+/// point too, when the point's row name holds every word of its own row's: a variant of that row.
+/// Observed: a Reekwater encounter spawns the slice of the row `Skeleton_Archer`, and the level
+/// lists `Skeleton_Archer_DG_Reekwater_00` at its place.
+///
 /// Only a slice that can make a creature takes a point: a slice with neither a creature vitals
 /// component nor a spawner is a place marker (`stag_spawn_loc`, `staff_barrier_spawn_loc`,
 /// `isabella_dynastyshipyard_stage2_mark`, `mammoth_open_world_force_remover`,
@@ -791,16 +796,23 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
         .map(|mob| mob.vitals_id.to_lowercase())
         .collect();
     let place = encounter.position;
-    let free: Vec<(&EncounterPoint, Vec<String>)> = points
+    let here: Vec<&EncounterPoint> = points
         .iter()
         .filter(|point| {
-            let near = point
+            point
                 .position
                 .iter()
                 .zip(place)
-                .all(|(a, b)| (a - b).abs() <= ENCOUNTER_POINT_MATCH_M);
-            near && !named.contains(&point.vitals_id.to_lowercase())
+                .all(|(a, b)| (a - b).abs() <= ENCOUNTER_POINT_MATCH_M)
         })
+        .collect();
+    let near: HashSet<String> = here
+        .iter()
+        .map(|point| point.vitals_id.to_lowercase())
+        .collect();
+    let free: Vec<(&EncounterPoint, Vec<String>)> = here
+        .into_iter()
+        .filter(|point| !named.contains(&point.vitals_id.to_lowercase()))
         .map(|point| (point, name_words(&point.vitals_id)))
         .collect();
     let holders = |word: &String| {
@@ -813,9 +825,11 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
         .iter_mut()
         .flat_map(|target| &mut target.slices)
         .filter(|slice| {
-            slice.mob.is_none()
-                && is_creature(&slice.path)
-                && bodies.can_spawn.contains(&slice.path)
+            let open = slice.mob.as_ref().is_none_or(|mob| {
+                bodies.own_rows.contains(&slice.path)
+                    && !near.contains(&mob.vitals_id.to_lowercase())
+            });
+            open && is_creature(&slice.path) && bodies.can_spawn.contains(&slice.path)
         })
         .collect();
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
@@ -827,7 +841,15 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
             .and_then(|name| name.strip_suffix(DYNAMIC_SLICE_SUFFIX))
             .unwrap_or_default();
         let words = name_words(stem);
+        let own_words = slice
+            .mob
+            .as_ref()
+            .map(|mob| name_words(&mob.vitals_id))
+            .unwrap_or_default();
         for (point_index, (_, point_words)) in free.iter().enumerate() {
+            if !own_words.iter().all(|word| point_words.contains(word)) {
+                continue;
+            }
             let shared: f64 = point_words
                 .iter()
                 .filter(|word| words.contains(word))
@@ -853,6 +875,7 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
             vitals_id: point.vitals_id.clone(),
             category_id: String::new(),
             level: point.level,
+            buckets: None,
         });
     }
 }
@@ -1364,6 +1387,8 @@ struct SliceBodies {
     /// The paths of the target slices that can make a creature: a creature vitals component
     /// ([`SliceScript::has_vitals`]) or a spawner.
     can_spawn: HashSet<String>,
+    /// The paths of the creature slices with a vitals row of their own.
+    own_rows: HashSet<String>,
 }
 
 impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
@@ -1636,6 +1661,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         vitals_id: variant.vitals_id.clone(),
                         category_id: String::new(),
                         level,
+                        buckets: None,
                     });
                 }
                 target.slices.push(entry);
@@ -1660,13 +1686,20 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             path: self.source.asset_path(slice)?,
             guid: slice.guid,
         };
-        let found = self.mob_of(slice, NESTED_DEPTH)?;
-        let mobs_per_spawn = found.count;
         let script = read_script(
             &mut *self.source,
             &slice.path,
             &mut self.report.missing_slices,
         )?;
+        let kept_hazard = match &script {
+            Some(script) => self.hazard(script)?,
+            None => None,
+        };
+        let found = match kept_hazard {
+            Some(_) => SliceMobs::default(),
+            None => self.mob_of(slice, NESTED_DEPTH)?,
+        };
+        let mobs_per_spawn = found.count;
         if let Some(script) = &script {
             let has_spawner = script
                 .entities
@@ -1718,6 +1751,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         vitals_id: vitals_id.clone(),
                         category_id: String::new(),
                         level: level_of(vitals_id),
+                        buckets: None,
                     },
                 )
             })
@@ -1734,6 +1768,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 vitals_id: variant.vitals_id,
                 category_id: variant.category_id,
                 level,
+                buckets: variant.buckets,
             }
         };
         let mob = found.variant.map(&mut target_mob);
@@ -1795,10 +1830,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         } else {
             self.report.other_slices += 1;
         }
-        let kept_hazard = match (&mob, &script) {
-            (None, Some(script)) => self.hazard(script)?,
-            _ => None,
-        };
         let (mobs_per_spawn, refill, hazard) = match kept_hazard {
             Some((live, refill, hazard)) => (live, Some(refill), Some(hazard)),
             None => (mobs_per_spawn, found.refill, None),
@@ -1987,8 +2018,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
 
     /// The hazard object the area spawner of `script` keeps standing, with the spawner's live
     /// count and refill rule ([`HazardObject`]): an area spawner that spawns with its stage and
-    /// keeps its population, whose slice has a creature vitals component but no mob, and that
-    /// slice's own timer removes it; `None` for another slice.
+    /// keeps its population, whose slice has a creature vitals component and a timer of its own
+    /// that removes it (no mob, whatever row it has); `None` for another slice.
     fn hazard(
         &mut self,
         script: &SliceScript,
@@ -2011,9 +2042,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 path: self.source.asset_path(&object)?,
                 guid: object.guid,
             };
-            if self.mob_of(&object, NESTED_DEPTH)?.variant.is_some() {
-                continue;
-            }
             let Some(object_script) = read_script(
                 &mut *self.source,
                 &object.path,
@@ -2208,6 +2236,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             .creature_vitals()
             .filter(|_| self.mobs.creatures.contains(&slice.guid));
         if let Some(vitals_id) = creature_row {
+            self.bodies.own_rows.insert(path.clone());
             return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
@@ -2481,6 +2510,7 @@ impl SliceMobs {
                 vitals_id: vitals_id.to_owned(),
                 category_id: String::new(),
                 level: 0,
+                buckets: None,
             }),
             count: ONE_MOB,
             by_difficulty: slice_difficulty(path)
@@ -2675,6 +2705,7 @@ fn sibling_mob(
             vitals_id,
             category_id: String::new(),
             level,
+            buckets: None,
         })
     })
 }
@@ -3173,6 +3204,7 @@ mod tests {
                 vitals_id: VITALS.to_owned(),
                 category_id: VITALS.to_owned(),
                 level: LEVEL,
+                buckets: None,
             })
         );
         let ObjectiveSpec::SliceDestroyed { target, required } = &stage.objectives[0].kind else {
@@ -3189,6 +3221,7 @@ mod tests {
                 vitals_id: NAMED_ADD.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             "the creature slice takes the encounter point its spawners do not name"
         );
@@ -4311,6 +4344,7 @@ mod tests {
                 .iter()
                 .map(|slice| slice.path.clone())
                 .collect(),
+            own_rows: HashSet::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4357,6 +4391,7 @@ mod tests {
         let points = [point("Elk_Motherwell_Stag"), point("MegaTurkey")];
         let bodies = SliceBodies {
             can_spawn: HashSet::from([stag.path.clone(), turkey.path.clone()]),
+            own_rows: HashSet::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4369,6 +4404,53 @@ mod tests {
             [None, Some("Elk_Motherwell_Stag"), Some("MegaTurkey")],
             "the marker shares 'stag' but has no body"
         );
+    }
+
+    /// A creature slice with a row of its own takes the level's variant of that row, and keeps
+    /// its own when the level lists it or lists no variant.
+    #[test]
+    fn a_creature_slice_takes_the_level_s_variant_of_its_own_row() {
+        let creature = |row: &str| TargetSlice {
+            path: format!("{CREATURE_DIR}{}.dynamicslice", row.to_lowercase()),
+            mob: Some(TargetMob {
+                vitals_id: row.to_owned(),
+                level: LEVEL,
+                ..TargetMob::default()
+            }),
+            ..TargetSlice::default()
+        };
+        let slices = ["Test_Baroness", "Test_Wolf", "Test_Bear"].map(creature);
+        let paths: HashSet<String> = slices.iter().map(|slice| slice.path.clone()).collect();
+        let mut encounter = Encounter {
+            position: PLACE,
+            targets: vec![Target {
+                name: ALIAS.to_owned(),
+                slices: slices.to_vec(),
+            }],
+            ..Encounter::default()
+        };
+        let points = [
+            "Test_Baroness_Deep",
+            "Test_Wolf",
+            "Test_Wolf_Deep",
+            "Other_Bear",
+        ]
+        .map(|vitals| EncounterPoint {
+            vitals_id: vitals.to_owned(),
+            level: LEVEL,
+            position: PLACE,
+        });
+        let bodies = SliceBodies {
+            can_spawn: paths.clone(),
+            own_rows: paths,
+        };
+        assign_creatures(&mut encounter, &points, &bodies);
+        let rows: Vec<&str> = encounter.targets[0]
+            .slices
+            .iter()
+            .filter_map(|slice| Some(slice.mob.as_ref()?.vitals_id.as_str()))
+            .collect();
+        assert_eq!(rows, ["Test_Baroness_Deep", "Test_Wolf", "Test_Bear"]);
     }
 
     #[test]

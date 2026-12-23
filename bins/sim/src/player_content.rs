@@ -5,6 +5,7 @@
 use nw_bus::MISSION_BOARD_ID_LEN;
 use nw_content::attribute_bonuses::AttributeBonuses;
 use nw_content::attribute_damage::AttributeDamage;
+use nw_content::buff_buckets::BuffBuckets;
 use nw_content::camps::CampRules;
 use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
@@ -67,6 +68,7 @@ use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::sign_boards::SignBoard;
+use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1209,6 +1211,10 @@ pub struct PlayerContent {
     /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
     /// looks; none until the sim loads their file.
     pub spawn_looks: Arc<SpawnLooks>,
+    /// The buff buckets of the sim level's spawns ([`crate::mobs::Mobs::set_spawn_buckets`]).
+    pub spawn_buckets: Arc<SpawnBuckets>,
+    /// The buff buckets of the vitals rows and spawners.
+    pub buff_buckets: BuffBuckets,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
     pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
@@ -2204,6 +2210,8 @@ impl PlayerContent {
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
             spawn_looks: Arc::default(),
+            spawn_buckets: Arc::default(),
+            buff_buckets: BuffBuckets::from_tables(tables),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
