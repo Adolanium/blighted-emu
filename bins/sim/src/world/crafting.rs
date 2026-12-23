@@ -31,6 +31,7 @@ use nw_content::crafting::{
 use nw_content::perks::PERK_SLOTS;
 use nw_content::recipe_cooldowns::RecipeCooldown;
 use nw_content::town_props::TownProps;
+use nw_content::town_stations::TownTradingPost;
 use nw_content::tradeskill_xp::{ROLL_BONUS_SCALE, bonus_crafts};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::crafting_state::{CraftingCooldown, CraftingState};
@@ -48,7 +49,6 @@ use nw_messages::{
     committed_resource,
 };
 use nw_sim_core::Position;
-use nw_world::station_buildings::StationBuildings;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
@@ -348,14 +348,14 @@ pub(super) const fn list_at<T>(version: u64, elements: Vec<T>) -> FullList<T> {
 }
 
 impl Stations {
-    /// The level's `stations`, whose blueprints cost `costs`, then the settlements' trading
-    /// posts ([`super::trading_post_cards`]) and the settlement props `props` but the station
-    /// buildings of `buildings` ([`super::town_props::stations`]).
+    /// The level's `stations`, whose blueprints cost `costs`, then its settlements' trading
+    /// posts `trading_posts` ([`super::trading_post_cards`]) and its props `props`
+    /// ([`super::town_props::stations`]).
     pub(super) fn build(
         stations: &[CraftingStation],
         costs: &StructureCosts,
+        trading_posts: &[TownTradingPost],
         props: &TownProps,
-        buildings: &StationBuildings,
     ) -> Self {
         let rests = stations
             .iter()
@@ -378,8 +378,8 @@ impl Stations {
                 }
             })
             .collect();
-        stations.extend(super::trading_post_cards::stations());
-        stations.extend(super::town_props::stations(props, buildings));
+        stations.extend(super::trading_post_cards::stations(trading_posts));
+        stations.extend(super::town_props::stations(props));
         let by_ref = stations
             .iter()
             .enumerate()
@@ -1407,12 +1407,7 @@ mod tests {
 
     #[test]
     fn a_station_goes_out_on_view_entry_only_and_names_its_answer() {
-        let stations = Stations::build(
-            &[campfire()],
-            &costs(),
-            &TownProps::default(),
-            &StationBuildings::default(),
-        );
+        let stations = Stations::build(&[campfire()], &costs(), &[], &TownProps::default());
         let number = STATION_ENTITY_BASE;
         assert_eq!(
             stations.numbers_near(NEAR, RADIUS_M).collect::<Vec<_>>(),

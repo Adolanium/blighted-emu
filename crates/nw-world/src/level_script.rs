@@ -502,6 +502,14 @@ pub struct Spawner {
     pub on_initialize: bool,
     /// `m_spawnOnTrigger`.
     pub on_trigger: bool,
+    /// `m_isClientAuthoratative` (the client's spelling): each client spawns the slice itself
+    /// (Inferred from the name).
+    pub client_spawned: bool,
+    /// `m_persistPrefab`: the server keeps the spawn, also when the client has the spawner's own
+    /// slice as a part of its level. Observed (build 25810808): it is set on the house plots of
+    /// the settlements' slices, which the server sends, and clear on the lamps of the same
+    /// slices, which it does not.
+    pub persists: bool,
     /// `m_locations`: the entities an area spawner spawns at (empty for other spawners).
     pub locations: Vec<u64>,
     /// `m_destroySpawnsOnDeactivate` of the entity's [`SPAWNER_SETTINGS_TYPE`] component (client
@@ -768,6 +776,70 @@ impl Transform {
     /// The yaw, degrees counter-clockwise from the x axis.
     pub fn yaw_degrees(&self) -> f64 {
         self.basis[1][0].atan2(self.basis[0][0]).to_degrees()
+    }
+
+    /// The length of each axis: its scale.
+    pub fn scale(&self) -> [f64; 3] {
+        std::array::from_fn(|column| {
+            (0..self.basis.len())
+                .map(|row| self.basis[row][column].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+    }
+
+    /// The transform that undoes it; `None` when an axis has no length. Its axes must stand
+    /// square to each other, as every placement's do.
+    pub fn inverse(&self) -> Option<Self> {
+        let scale = self.scale();
+        if scale.iter().any(|length| *length <= 0.0) {
+            return None;
+        }
+        let basis: Basis = std::array::from_fn(|row| {
+            std::array::from_fn(|column| self.basis[column][row] / scale[row].powi(2))
+        });
+        Some(Self {
+            basis,
+            translation: crate::slice_data::apply(&basis, &self.translation).map(|value| -value),
+        })
+    }
+
+    /// Its turn as a quaternion x, y, z, w with w not negative; `None` when an axis has no
+    /// length.
+    pub fn quaternion(&self) -> Option<[f64; 4]> {
+        let scale = self.scale();
+        if scale.iter().any(|length| *length <= 0.0) {
+            return None;
+        }
+        let turn = |row: usize, column: usize| self.basis[row][column] / scale[column];
+        let trace = turn(0, 0) + turn(1, 1) + turn(2, 2);
+        let mut parts = [0.0; 4];
+        if trace > 0.0 {
+            let double = 2.0 * (1.0 + trace).sqrt();
+            parts[0] = (turn(2, 1) - turn(1, 2)) / double;
+            parts[1] = (turn(0, 2) - turn(2, 0)) / double;
+            parts[2] = (turn(1, 0) - turn(0, 1)) / double;
+            parts[3] = double / 4.0;
+        } else {
+            let largest = (1..3).fold(0, |best, axis| {
+                if turn(axis, axis) > turn(best, best) {
+                    axis
+                } else {
+                    best
+                }
+            });
+            let (next, last) = ((largest + 1) % 3, (largest + 2) % 3);
+            let double =
+                2.0 * (1.0 + turn(largest, largest) - turn(next, next) - turn(last, last)).sqrt();
+            parts[largest] = double / 4.0;
+            parts[next] = (turn(next, largest) + turn(largest, next)) / double;
+            parts[last] = (turn(last, largest) + turn(largest, last)) / double;
+            parts[3] = (turn(last, next) - turn(next, last)) / double;
+        }
+        if parts[3] < 0.0 {
+            parts = parts.map(|part| -part);
+        }
+        Some(parts)
     }
 }
 
@@ -1041,6 +1113,21 @@ impl SliceScript {
             .fold(Transform::default(), |placed, local| placed.then(local))
     }
 
+    /// The transform of entity `id` relative to the spawner that spawns the slice: the spawner's
+    /// transform takes the place of the slice's root entity (the first with no parent), so the
+    /// root's own transform is undone.
+    ///
+    /// Observed (build 25810808): the light post of the wrecked galleon of `ebonscale00dungeon`
+    /// has a root that is moved and turned, and its lamps stand where this rule puts them.
+    pub fn spawned_placement_of(&self, id: u64) -> Transform {
+        let own = self.placement_of(id);
+        self.entities
+            .iter()
+            .find(|entity| entity.parent.is_none())
+            .and_then(|root| self.placement_of(root.id).inverse())
+            .map_or(own, |undone| undone.then(&own))
+    }
+
     /// The entity with the encounter manager, when the slice is an encounter.
     pub fn manager(&self) -> Option<(&ScriptEntity, &EncounterManager)> {
         self.entities
@@ -1246,6 +1333,8 @@ struct Names {
     alias_asset: u32,
     on_initialize: u32,
     on_trigger: u32,
+    client_spawned: u32,
+    persists: u32,
     destroy_spawns_on_deactivate: u32,
     add_status_effects: u32,
     effect_id: u32,
@@ -1333,6 +1422,8 @@ impl Names {
             alias_asset: lowercase_crc32("m_aliasAsset"),
             on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             on_trigger: lowercase_crc32("m_spawnOnTrigger"),
+            client_spawned: lowercase_crc32("m_isClientAuthoratative"),
+            persists: lowercase_crc32("m_persistPrefab"),
             destroy_spawns_on_deactivate: lowercase_crc32("m_destroySpawnsOnDeactivate"),
             add_status_effects: lowercase_crc32("m_addStatusEffects"),
             effect_id: lowercase_crc32("m_effectId"),
@@ -1961,6 +2052,8 @@ fn spawner(component: &Element, names: &Names) -> Result<Spawner, LevelScriptErr
         alias: asset(find(component, names.alias_asset, FIELD_DEPTH))?,
         on_initialize: flag(component, names.on_initialize)?,
         on_trigger: flag(component, names.on_trigger)?,
+        client_spawned: flag(component, names.client_spawned)?,
+        persists: flag(component, names.persists)?,
         locations: references(find(component, names.locations, FIELD_DEPTH), names)?,
         destroys_spawns_on_deactivate: false,
     })
@@ -2364,6 +2457,79 @@ pub fn alias_slices(root: &Element) -> Result<Vec<AliasSlice>, LevelScriptError>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// How far a computed value may be from the expected one.
+    const PLACE_TOLERANCE: f64 = 1e-6;
+
+    fn same_place(a: &Transform, b: &Transform) -> bool {
+        a.basis
+            .iter()
+            .flatten()
+            .chain(&a.translation)
+            .zip(b.basis.iter().flatten().chain(&b.translation))
+            .all(|(a, b)| (a - b).abs() < PLACE_TOLERANCE)
+    }
+
+    #[test]
+    fn a_place_and_its_inverse_undo_each_other() {
+        let place = Transform::placed([5.0, -3.0, 2.0], [0.5, 0.5, 0.5, 0.5], 2.0);
+        let undone = place.inverse().expect("inverse");
+        assert!(same_place(&place.then(&undone), &Transform::default()));
+        assert!(same_place(&undone.then(&place), &Transform::default()));
+        assert!(
+            Transform::placed([0.0; 3], [0.0, 0.0, 0.0, 1.0], 0.0)
+                .inverse()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_turn_reads_back_as_its_quaternion() {
+        for turn in [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.6, 0.8],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.1, 0.7, 0.1, 0.7],
+        ] {
+            let read = Transform::placed([1.0; 3], turn, 3.0)
+                .quaternion()
+                .expect("a turn");
+            for (read, given) in read.iter().zip(turn) {
+                assert!(
+                    (read - f64::from(given)).abs() < PLACE_TOLERANCE,
+                    "{turn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spawned_slice_loses_the_place_of_its_root() {
+        let root = Transform::placed([10.0, 0.0, 0.0], [0.0, 0.0, 0.6, 0.8], 1.0);
+        let child = Transform::placed([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 1.0);
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: 1,
+                    local: root,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: 2,
+                    parent: Some(1),
+                    local: child,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert!(same_place(
+            &script.spawned_placement_of(1),
+            &Transform::default()
+        ));
+        assert!(same_place(&script.spawned_placement_of(2), &child));
+    }
 
     const ENCOUNTER: u64 = 0xa6;
     const WAVE: u64 = 0x8e;

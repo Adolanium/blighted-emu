@@ -1,44 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The spawn groups of the settlement and fort props ([`nw_content::town_props`]): each prop
-//! is an entity with a card of its slice and the states retail sent with it, at the place its
+//! is an entity with a card of its slice and the first states of the slice, at the place its
 //! place state names. A prop comes into a view as a crafting station does; it has no station
-//! type, so no recipe names it. A station building ([`nw_world::station_buildings`]) is not
-//! spawned here: it comes and goes with its station, at the station's tier
-//! ([`super::town_stations`]).
+//! type, so no recipe names it. A prop that hangs under one tier of a crafting station
+//! ([`TownProp::station`]) comes and goes with that station ([`super::town_stations`]).
 
 use nw_content::town_props::{TownProp, TownProps};
 use nw_messages::{
     AssetId, BundleMember, DYNAMIC_SLICE_SUB_ID, GdeMetadataReplicatedState, MemberState,
 };
 use nw_sim_core::Position;
-use nw_world::station_buildings::StationBuildings;
 
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
 
 /// Names the ids this server makes for props.
 const PROP_NAMESPACE: u64 = 0x746f_776e_7072_6f70;
 
-/// The props of `props` as stations, but the buildings of `buildings`. A prop whose states do
-/// not read or name no place is left out: without a place it is in no view.
-pub(super) fn stations(props: &TownProps, buildings: &StationBuildings) -> Vec<Station> {
-    standing(props, buildings)
+/// The props of `props` that always stand, as stations. A prop whose states do not read or name
+/// no place is left out: without a place it is in no view.
+pub(super) fn stations(props: &TownProps) -> Vec<Station> {
+    standing(props)
         .filter_map(|(index, prop)| station(index, prop))
         .collect()
 }
 
-/// The props of `props` that always stand, with their place in the table: all but the
-/// buildings of `buildings`.
-pub(super) fn standing<'a>(
-    props: &'a TownProps,
-    buildings: &'a StationBuildings,
-) -> impl Iterator<Item = (usize, &'a TownProp)> {
+/// The props of `props` that always stand, with their place in the table: all that hang under
+/// no station tier.
+pub(super) fn standing(props: &TownProps) -> impl Iterator<Item = (usize, &TownProp)> {
     props
         .iter()
         .enumerate()
-        .filter(|(_, prop)| !buildings.is_building(prop.asset))
+        .filter(|(_, prop)| prop.station.is_none())
 }
 
-fn station(index: usize, prop: &TownProp) -> Option<Station> {
+/// The prop `prop`, at `index` of its table, as a station; `None` when its states do not read
+/// or name no place.
+pub(super) fn station(index: usize, prop: &TownProp) -> Option<Station> {
     spawned_station(
         dynamic_ref(PROP_NAMESPACE, index),
         prop.asset,
@@ -49,7 +46,7 @@ fn station(index: usize, prop: &TownProp) -> Option<Station> {
 }
 
 /// The station that the server spawns as a card of the slice asset `asset` with the id
-/// `gde_ref`, then the retail states `members` (each the bytes of one bundle member), with the
+/// `gde_ref`, then the states `members` (each the bytes of one bundle member), with the
 /// station type `station_type` and the interaction name `name` ([`station_of`]); `None` when a
 /// state does not read or none names a place.
 pub(super) fn spawned_station<'a>(
@@ -109,50 +106,35 @@ pub(super) fn station_of(
 mod tests {
     use super::*;
 
-    /// The carpentry building of a retail settlement and a prop without a place state.
+    /// A prop, one without a place state, and one under a station tier.
     const TABLE: &str = r#"{"props": [
-        {"asset": "007cf140474555d9aa1af9a817fc5443",
-         "members": ["010d01034599065345d8bbc91f74037fff"]},
-        {"asset": "007cf140474555d9aa1af9a817fc5443", "members": []}
+        {"asset": "0011223344556677889900aabbccddee",
+         "members": ["010d010344fa0000457a00008000037fff"]},
+        {"asset": "0011223344556677889900aabbccddee", "members": []},
+        {"asset": "0011223344556677889900aabbccddee",
+         "station": {"territory": 6, "upgrade": 9, "tier": 4},
+         "members": ["010d010344fa0000457a00008000037fff"]}
     ]}"#;
 
     #[test]
-    fn a_prop_is_a_card_of_its_slice_and_its_retail_states_at_its_place() {
+    fn a_prop_is_a_card_of_its_slice_and_its_states_at_its_place() {
         let props = TownProps::parse(TABLE).expect("table");
-        let stations = stations(&props, &StationBuildings::default());
-        assert_eq!(stations.len(), 1, "the prop without a place is left out");
+        let stations = stations(&props);
+        assert_eq!(
+            stations.len(),
+            1,
+            "the prop without a place and the one of a station are left out"
+        );
         let prop = &stations[0];
-        assert!((prop.position.x - 4896.79).abs() < 0.01);
-        assert!((prop.position.y - 6935.47).abs() < 0.01);
+        assert!((prop.position.x - 2000.0).abs() < 0.01);
+        assert!((prop.position.y - 4000.0).abs() < 0.01);
         let hex: Vec<String> = prop
             .members
             .iter()
             .map(|member| hex::encode(member.encode().expect("encode")))
             .collect();
-        assert!(hex[0].starts_with("000a0103007cf140474555d9aa1af9a817fc544300000002"));
-        assert_eq!(hex[1], "010d01034599065345d8bbc91f74037fff");
+        assert!(hex[0].starts_with("000a01030011223344556677889900aabbccddee00000002"));
+        assert_eq!(hex[1], "010d010344fa0000457a00008000037fff");
         assert_eq!(nw_messages::as_dynamic_raw_id(prop.gde_ref), prop.gde_ref);
-    }
-
-    #[test]
-    fn a_station_building_prop_is_left_to_its_station() {
-        use nw_world::station_buildings::StationBuilding;
-        /// The carpentry building's asset of [`TABLE`].
-        const CARPENTRY: [u8; 16] = [
-            0x00, 0x7c, 0xf1, 0x40, 0x47, 0x45, 0x55, 0xd9, 0xaa, 0x1a, 0xf9, 0xa8, 0x17, 0xfc,
-            0x54, 0x43,
-        ];
-        let props = TownProps::parse(TABLE).expect("table");
-        let buildings = StationBuildings::of([StationBuilding {
-            asset: CARPENTRY,
-            ..StationBuilding::default()
-        }]);
-        assert!(stations(&props, &buildings).is_empty());
-        assert_eq!(standing(&props, &buildings).count(), 0);
-        assert_eq!(
-            standing(&props, &StationBuildings::default()).count(),
-            2,
-            "without a building table every prop stands"
-        );
     }
 }

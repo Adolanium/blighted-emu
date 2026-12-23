@@ -90,7 +90,7 @@ impl Names {
 }
 
 /// Every element under `root` (itself first), depth first.
-pub(crate) fn descendants(root: &Element) -> Vec<&Element> {
+pub fn descendants(root: &Element) -> Vec<&Element> {
     let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(element) = stack.pop() {

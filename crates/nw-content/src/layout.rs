@@ -385,9 +385,9 @@ content_files! {
     /// The catacombs tile variations.
     CATACOMB_TILES: BuildFile = "catacomb-tiles", Instances, "catacomb-tiles.json", Scope::Build, Derived;
     /// The station buildings, lights and house plots of the towns.
-    TOWN_PROPS: BuildFile = "town-props", OpenWorld, "town-props.json", Scope::Build, Pack;
+    TOWN_PROPS: BuildFile = "town-props", OpenWorld, "town-props.json", Scope::Build, Install;
     /// The crafting and refining stations of the towns.
-    TOWN_STATIONS: BuildFile = "town-stations", OpenWorld, "town-stations.json", Scope::Build, Pack;
+    TOWN_STATIONS: BuildFile = "town-stations", OpenWorld, "town-stations.json", Scope::Build, Install;
     /// The encounter states of the world events.
     ENCOUNTER_ROOTS: BuildFile = "encounter-roots", OpenWorld, "encounter-roots.json", Scope::Build, Pack;
     /// The start objects of the world events.
@@ -471,6 +471,10 @@ pub enum Step {
     Design,
     /// `water`.
     Water,
+    /// `territory-areas`.
+    TerritoryAreas,
+    /// `town-stations`.
+    TownStations,
     /// `collision`.
     Collision,
     /// `roads`.
@@ -479,8 +483,6 @@ pub enum Step {
     LevelDoors,
     /// `quest-volumes`.
     QuestVolumes,
-    /// `territory-areas`.
-    TerritoryAreas,
     /// `player-attacks`.
     PlayerAttacks,
     /// `player-abilities`.
@@ -629,7 +631,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 39] = [
+pub const STEPS: [StepSpec; 40] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -668,6 +670,27 @@ pub const STEPS: [StepSpec; 39] = [
         &[],
     ),
     install_step(
+        Step::TerritoryAreas,
+        "territory-areas",
+        StepLevels::Named(&TERRITORY_AREAS_LEVELS),
+        &[StepFile::Level(TERRITORY_AREAS)],
+        &[],
+    ),
+    install_step(
+        Step::TownStations,
+        "town-stations",
+        StepLevels::None,
+        &[StepFile::Build(TOWN_STATIONS), StepFile::Build(TOWN_PROPS)],
+        &[StepFile::Level(TERRITORY_AREAS)],
+    ),
+    install_step(
+        Step::StationBuildings,
+        "station-buildings",
+        StepLevels::None,
+        &[StepFile::Build(STATION_BUILDINGS)],
+        &[],
+    ),
+    install_step(
         Step::Collision,
         "collision",
         StepLevels::Named(&COLLISION_LEVELS),
@@ -677,6 +700,7 @@ pub const STEPS: [StepSpec; 39] = [
             StepFile::Level(WATER),
             StepFile::Build(TOWN_PROPS),
             StepFile::Build(TOWN_STATIONS),
+            StepFile::Build(STATION_BUILDINGS),
         ],
     ),
     install_step(
@@ -698,13 +722,6 @@ pub const STEPS: [StepSpec; 39] = [
         "quest-volumes",
         StepLevels::Named(&QUEST_VOLUMES_LEVELS),
         &[StepFile::Level(QUEST_VOLUMES)],
-        &[],
-    ),
-    install_step(
-        Step::TerritoryAreas,
-        "territory-areas",
-        StepLevels::Named(&TERRITORY_AREAS_LEVELS),
-        &[StepFile::Level(TERRITORY_AREAS)],
         &[],
     ),
     install_step(
@@ -775,13 +792,6 @@ pub const STEPS: [StepSpec; 39] = [
         "camp-slices",
         StepLevels::None,
         &[StepFile::Build(CAMP_SLICES)],
-        &[],
-    ),
-    install_step(
-        Step::StationBuildings,
-        "station-buildings",
-        StepLevels::None,
-        &[StepFile::Build(STATION_BUILDINGS)],
         &[],
     ),
     install_step(
@@ -1601,7 +1611,8 @@ mod tests {
                 "world/ftue_v2",
                 "water/ftue_v2",
                 "town-props",
-                "town-stations"
+                "town-stations",
+                "station-buildings"
             ]
         );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);

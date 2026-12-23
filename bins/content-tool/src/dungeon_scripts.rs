@@ -12,7 +12,7 @@
 //! its spawner slice names (`AIVariantProviderComponent`), whose level 0 is the level of the
 //! vitals row (`VitalsLevelVariantData`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
@@ -452,6 +452,17 @@ struct ScriptCapital {
     guid: String,
     /// Its place.
     place: Transform,
+}
+
+/// The folders of the levels that have capitals.
+pub(crate) fn capital_levels(index: &PakIndex) -> BTreeSet<String> {
+    let levels = format!("{COATLICUE_DIR}/");
+    index
+        .paths(|path| path.starts_with(&levels) && path.ends_with(CAPITALS_SUFFIX))
+        .iter()
+        .filter_map(|path| path.strip_prefix(&levels)?.split_once(PATH_SEPARATOR))
+        .map(|(folder, _)| folder.to_owned())
+        .collect()
 }
 
 /// The place of every capital of level `folder` whose slice is a level script of `wanted`, as

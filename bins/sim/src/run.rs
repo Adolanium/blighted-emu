@@ -586,13 +586,14 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.town_props =
         match nw_content::town_props::TownProps::load(&layout, nw_content::layout::TOWN_PROPS) {
             Ok(props) => {
-                tracing::info!(props = props.len(), "town props");
+                let props = props.of_level(&config.level);
+                tracing::info!(props = props.len(), "town props of the level");
                 props
             }
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "no town props: station buildings, lights and house plots do not show"
+                    "no town props: lights, armories and house plots do not show"
                 );
                 nw_content::town_props::TownProps::default()
             }
@@ -605,7 +606,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Err(error) => {
             tracing::warn!(
                 %error,
-                "no town stations: the settlements have no crafting or refining station"
+                "no town stations: the settlements have no station and no trading post"
             );
             nw_content::town_stations::TownStations::default()
         }
@@ -618,7 +619,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Err(error) => {
             tracing::warn!(
                 %error,
-                "no station buildings: each station building stands at its captured tier"
+                "no station buildings: the settlements' stations stand without their buildings"
             );
             nw_world::station_buildings::StationBuildings::default()
         }

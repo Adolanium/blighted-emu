@@ -57,6 +57,7 @@ pub mod seasonal_spawns;
 pub mod shot_entities;
 pub mod slayer_recipes;
 pub mod slice_meta;
+pub mod slice_spawns;
 pub mod slice_states;
 pub mod source;
 pub mod spell_slices;
@@ -67,6 +68,7 @@ pub mod structure_boxes;
 pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
+pub mod town_stations;
 pub mod water;
 pub mod world;
 

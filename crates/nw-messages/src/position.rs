@@ -59,6 +59,18 @@ impl WorldPosition {
         })
     }
 
+    /// The position of a slice the server spawns, from metres: as [`Self::from_metres`], but the
+    /// height is cut to its step, not rounded (Observed: the spawn cards of the settlement props
+    /// carry the slice's own height cut, as [`Rotation::of_quaternion`] cuts the turn).
+    pub fn of_spawn(x: f32, y: f32, z: f32) -> Option<Self> {
+        let rounded = Self::from_metres(x, y, z)?;
+        let above = rounded.z() > z && rounded.z_raw > 0;
+        Some(Self {
+            z_raw: rounded.z_raw - u16::from(above),
+            ..rounded
+        })
+    }
+
     /// The height in metres.
     pub fn z(&self) -> f32 {
         height_from_raw(self.z_raw, POSITION_Z_MIN, POSITION_Z_MAX)

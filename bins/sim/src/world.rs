@@ -1978,8 +1978,8 @@ impl SimWorld {
         let mut stations = crafting::Stations::build(
             &content.stations,
             &content.structure_costs,
+            content.town_stations.trading_posts(),
             &content.town_props,
-            &content.station_buildings,
         );
         let claim_entities = claim_entities::ClaimEntities::place(
             &mut stations,

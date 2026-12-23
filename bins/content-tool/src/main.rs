@@ -81,6 +81,7 @@ use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
+use content_tool::town_stations::build_town_stations;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
@@ -100,7 +101,7 @@ use nw_content::layout::{
     QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
     ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPELL_SLICES, STATION_BUILDINGS,
     STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES,
-    WATER, WATER_LEVELS, write_atomic,
+    TOWN_PROPS, TOWN_STATIONS, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -371,6 +372,10 @@ enum Command {
     /// Writes the territory area file of the open world: the polygon on the ground and the
     /// centre of every zone, area and point of interest, from the game paks.
     TerritoryAreas,
+    /// Writes the settlement station file (each craft's place, its slice at each tier and the
+    /// trading posts) and the prop file (house plots, lights and armories of every level), from
+    /// the game paks.
+    TownStations,
     /// Writes the music chart file: the notes of every music sheet, from the game paks.
     MusicCharts,
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
@@ -863,6 +868,18 @@ fn run_step(
             );
             vec![FileRef::build(CAMP_SLICES)]
         }
+        Step::TownStations => {
+            let report = build_town_stations(&paks()?, layout)?;
+            println!(
+                "{}: {} station places, {} station slices, {} trading posts",
+                report.stations_path.display(),
+                report.slots,
+                report.slices,
+                report.trading_posts
+            );
+            println!("{}: {:?}", report.props_path.display(), report.props);
+            vec![FileRef::build(TOWN_STATIONS), FileRef::build(TOWN_PROPS)]
+        }
         Step::StationBuildings => {
             let report = build_station_buildings(&source()?, layout)?;
             println!(
@@ -1162,6 +1179,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
+        Command::TownStations => with_build_levels(Step::TownStations)?,
         Command::EffectAreas { levels } => at_levels(Step::EffectAreas, &levels)?,
         Command::Design { check } => {
             let mode = if check {

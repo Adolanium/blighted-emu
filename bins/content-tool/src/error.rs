@@ -103,6 +103,31 @@ pub enum ToolError {
     /// The breach tiers file cannot be made.
     #[error(transparent)]
     BreachTiers(#[from] BreachTiersError),
+    /// A pak entry cannot be read.
+    #[error(transparent)]
+    Pak(#[from] nw_formats::pak::PakError),
+    /// The territory area file cannot be read.
+    #[error(transparent)]
+    TerritoryAreaFile(#[from] nw_world::territory_areas::TerritoryAreasError),
+    /// The game paks hold no such entry.
+    #[error("the game paks have no {0}")]
+    MissingEntry(String),
+    /// No territory polygon holds a settlement.
+    #[error("no territory holds the settlement at {x}, {y}")]
+    SettlementTerritory {
+        /// East, m.
+        x: f32,
+        /// North, m.
+        y: f32,
+    },
+    /// A slice of a settlement lacks a part.
+    #[error("{path} has no {part}")]
+    SettlementSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
     /// A component state cannot be written.
     #[error(transparent)]
     State(#[from] nw_messages::MessageError),

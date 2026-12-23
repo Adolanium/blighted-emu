@@ -214,13 +214,13 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `instances/dungeon-entrances.json` | capture | No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
 | `instances/breach-tiers.json` | capture | `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
-| `open-world/town-props.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `townprops.py` of the capture tools) | Station buildings, lights and house plots do not show |
-| `open-world/town-stations.json` | capture | No tool here. It is mined from the retail captures (`townstations`, `stationslices`, `claimtiers` and `townstations.py` of the capture tools) | The settlements have no crafting or refining station |
+| `open-world/town-props.json` | install | `content-tool town-stations` | Lights, armories and house plots do not show |
+| `open-world/town-stations.json` | install | `content-tool town-stations` | The settlements have no crafting station, refining station or trading post |
 | `open-world/encounter-roots.json` | capture | No tool here. It is mined with `town-props` | The world events show no encounter states |
 | `open-world/encounter-objects.json` | capture | No tool here. It is mined with `town-props` | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
-| `open-world/station-buildings.json` | install | `content-tool station-buildings` | Each station building stands at the tier its town props capture had |
+| `open-world/station-buildings.json` | install | `content-tool station-buildings` | The settlement stations stand without their buildings |
 | `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
 | `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
 | `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |

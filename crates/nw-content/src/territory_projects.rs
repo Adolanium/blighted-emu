@@ -78,6 +78,14 @@ const CATEGORIES: [(&str, u8); 22] = [
     ("SummerEvent", 21),
 ];
 
+/// The `SettlementProgressionCategory` number of `name`.
+pub fn progression_category(name: &str) -> Option<u8> {
+    CATEGORIES
+        .iter()
+        .find(|(category, _)| *category == name)
+        .map(|(_, number)| *number)
+}
+
 /// Milliseconds per minute.
 const MS_PER_MINUTE: u64 = 60_000;
 

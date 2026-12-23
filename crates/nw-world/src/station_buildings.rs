@@ -216,13 +216,6 @@ impl StationBuildings {
             .find(|building| building.station_asset == station)
     }
 
-    /// Whether `asset` is the slice of a station's building.
-    pub fn is_building(&self, asset: [u8; GUID_LEN]) -> bool {
-        self.buildings
-            .iter()
-            .any(|building| building.asset == asset)
-    }
-
     /// Buildings in the table.
     pub fn len(&self) -> usize {
         self.buildings.len()
@@ -312,8 +305,6 @@ mod tests {
             table.of_station(STATION_ASSET).map(|b| b.asset),
             Some(BUILDING_ASSET)
         );
-        assert!(table.is_building(BUILDING_ASSET));
-        assert!(!table.is_building(STATION_ASSET));
     }
 
     #[test]
