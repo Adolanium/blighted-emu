@@ -312,7 +312,9 @@ pub(super) fn answer(
     let answered = match function {
         _ if function == RIDING.1 => flag(riding),
         _ if function == SUMMON.1 => tell(machine, StepAction::SummonMount),
+        // the client empties the ride word in the call, so the dismount starts in this record
         _ if function == LEAVE.1 => {
+            machine.host.components.state.riding = false;
             return Some(
                 arguments.integers[LEAVE_REASON]
                     .bits()
@@ -615,6 +617,7 @@ mod local_data_tests {
                 .map(|event| event.action)
                 .collect();
             assert_eq!(told, [asked]);
+            assert!(!machine.host.components.state.riding, "off at once");
         }
     }
 
