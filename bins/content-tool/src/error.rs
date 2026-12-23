@@ -103,9 +103,6 @@ pub enum ToolError {
     /// The breach tiers file cannot be made.
     #[error(transparent)]
     BreachTiers(#[from] BreachTiersError),
-    /// The realm data pack cannot be made or installed.
-    #[error(transparent)]
-    RealmPack(#[from] crate::realm_pack::PackError),
     /// A component state cannot be written.
     #[error(transparent)]
     State(#[from] nw_messages::MessageError),

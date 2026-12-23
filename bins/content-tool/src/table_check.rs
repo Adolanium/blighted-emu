@@ -10,32 +10,37 @@
 //! - the links of [`check_references`] name rows or level folders that exist;
 //! - each `position` or `place` of three numbers (and the `x`/`y` of an object without `w`) lies
 //!   in the open world map, except in the tables of local offsets ([`LOCAL_OFFSET_TABLES`]);
-//! - the file still has the size the manifest recorded (a warning: changed since);
-//! - with `--pack` (a realm pack zip): each pack row is still in the folder's table, unchanged.
-//!   A merge may add rows; a pack row that is gone or changed is an error.
+//! - the file still has the size the manifest recorded (a warning: changed since).
 //!
 //! Observed (our folder 25810808, 2026-12-10): no list of [`UNIQUE_IDS`] has a missing or
 //! repeated id. Inferred: tables whose ids repeat on purpose (`mob-prefabs` `asset`, the tutorial
 //! mobs' `asset`) are left out of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
-use std::path::Path;
 
+use nw_content::breach_tiers::BreachTiers;
 use nw_content::creature_animations::CreatureAnimations;
-use nw_content::dungeon_gates::DungeonGates;
+use nw_content::dungeon_entrances::DungeonEntrances;
+use nw_content::dungeon_gates::{DungeonGates, GateRules};
+use nw_content::fragment_states::FragmentStates;
+use nw_content::ftue_entities::FtueEntities;
+use nw_content::invasion_forts::InvasionForts;
 use nw_content::layout::{
-    BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, Scope, Source, pack_files,
+    BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, Scope, Source,
 };
 use nw_content::level_doors::LevelDoors;
 use nw_content::manifest::FileStamp;
+use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::outpost_structures::OutpostStructures;
 use nw_content::player_attacks::PlayerAttacks;
+use nw_content::shot_entities::ShotEntities;
+use nw_content::spell_slices::SpellSlices;
+use nw_content::town_props::TownProps;
+use nw_content::town_stations::TownStations;
+use nw_content::war_forts::WarForts;
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::territory_areas::LevelTerritoryAreas;
 use serde_json::Value;
-
-use crate::realm_pack::make::parse_pack_table;
-use crate::realm_pack::manifest::table_file_name;
 
 /// The east and north edge of the open world map, m (`nw_world::map_tiles`).
 pub const OPEN_WORLD_M: f64 = 14_336.0;
@@ -43,8 +48,6 @@ pub const OPEN_WORLD_M: f64 = 14_336.0;
 const HEIGHT_RANGE_M: (f64, f64) = (-1_000.0, 5_000.0);
 /// Findings shown for each file and kind; the rest are counted.
 const SHOWN_PER_KIND: usize = 10;
-/// The longest text of a lost pack row in a finding.
-const ROW_TEXT_MAX: usize = 160;
 
 /// The lists whose ids must be unique: table, list key (`None`: the top-level list), id key.
 pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
@@ -89,7 +92,7 @@ pub struct Finding {
     /// The table's path in the build folder (`wars/war-forts.json`).
     pub file: String,
     /// The kind of check (`json`, `load`, `unique`, `reference`, `position`, `manifest`,
-    /// `pack`, `missing`).
+    /// `missing`).
     pub kind: &'static str,
     /// What is wrong.
     pub text: String,
@@ -102,12 +105,6 @@ pub struct TableReport {
     pub files_checked: usize,
     /// Positions looked at.
     pub positions_checked: usize,
-    /// Pack tables compared.
-    pub pack_tables: usize,
-    /// Rows of those pack tables.
-    pub pack_rows: usize,
-    /// Rows the folder has beyond the pack's (added by merges).
-    pub merged_rows: usize,
     /// Everything found.
     pub findings: Vec<Finding>,
 }
@@ -149,12 +146,6 @@ impl TableReport {
         for ((file, kind), count) in hidden {
             lines.push(format!("      {file} [{kind}] ... and {count} more"));
         }
-        if self.pack_tables > 0 {
-            lines.push(format!(
-                "pack: {} tables, {} pack rows, {} rows added by merges",
-                self.pack_tables, self.pack_rows, self.merged_rows
-            ));
-        }
         lines.push(format!(
             "checked {} tables, {} positions: {} errors, {} warnings",
             self.files_checked,
@@ -183,8 +174,8 @@ struct Loaded {
     value: Value,
 }
 
-/// Checks every JSON table of `layout`, and with `pack` (a realm pack zip) the pack rows.
-pub fn check_tables(layout: &ContentLayout, pack: Option<&Path>) -> TableReport {
+/// Checks every JSON table of `layout`.
+pub fn check_tables(layout: &ContentLayout) -> TableReport {
     let mut report = TableReport::default();
     let manifest = layout.read_manifest().unwrap_or_else(|error| {
         report.add(
@@ -264,9 +255,6 @@ pub fn check_tables(layout: &ContentLayout, pack: Option<&Path>) -> TableReport 
         }
     }
     check_references(&loaded, &level_folders(layout), &mut report);
-    if let Some(pack) = pack {
-        check_pack(layout, pack, &loaded, &mut report);
-    }
     report
 }
 
@@ -316,7 +304,19 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "level-doors" => done(LevelDoors::parse(text)),
         "quest-volumes" => done(LevelQuestVolumes::parse(text)),
         "territory-areas" => done(LevelTerritoryAreas::parse(text)),
-        _ if pack_files().any(|file| file.name == name) => done(parse_pack_table(name, text)),
+        "mob-prefabs" => done(MobPrefabs::parse(text)),
+        "ftue-entities" => done(FtueEntities::parse(text)),
+        "breach-tiers" => done(BreachTiers::parse(text)),
+        "fragment-states" => done(FragmentStates::parse(text)),
+        "town-props" | "encounter-roots" | "encounter-objects" => done(TownProps::parse(text)),
+        "spell-slices" => done(SpellSlices::parse(text)),
+        "shot-entities" => done(ShotEntities::parse(text)),
+        "dungeon-gate-rules" => done(GateRules::parse(text)),
+        "dungeon-entrances" => done(DungeonEntrances::parse(text)),
+        "invasion-forts" => done(InvasionForts::parse(text)),
+        "war-forts" => done(WarForts::parse(text)),
+        "outpost-structures" => done(OutpostStructures::parse(text)),
+        "town-stations" => done(TownStations::parse(text)),
         _ => return None,
     })
 }
@@ -509,119 +509,6 @@ fn check_references(loaded: &[Loaded], levels: &BTreeSet<String>, report: &mut T
     }
 }
 
-/// The rows of a table for the pack compare: the top-level list, or each top-level list by its
-/// key; each row as its JSON text.
-pub fn table_rows(value: &Value) -> BTreeMap<String, Vec<String>> {
-    let mut lists = BTreeMap::new();
-    match value {
-        Value::Array(rows) => {
-            lists.insert(String::new(), rows.iter().map(Value::to_string).collect());
-        }
-        Value::Object(map) => {
-            for (key, inner) in map {
-                if let Some(rows) = inner.as_array() {
-                    lists.insert(key.clone(), rows.iter().map(Value::to_string).collect());
-                }
-            }
-        }
-        _ => {}
-    }
-    lists
-}
-
-/// The rows of `pack` that `folder` lost or changed (list, row), the pack's row count, and the
-/// rows `folder` has beyond the pack's.
-pub fn pack_rows_lost(pack: &Value, folder: &Value) -> (Vec<(String, String)>, usize, usize) {
-    let folder_lists = table_rows(folder);
-    let mut lost = Vec::new();
-    let (mut pack_rows, mut added) = (0, 0);
-    for (list, rows) in table_rows(pack) {
-        pack_rows += rows.len();
-        let mut have: HashMap<&str, usize> = HashMap::new();
-        for row in folder_lists.get(&list).map_or(&[][..], Vec::as_slice) {
-            *have.entry(row.as_str()).or_default() += 1;
-        }
-        for row in &rows {
-            match have.get_mut(row.as_str()) {
-                Some(count) if *count > 0 => *count -= 1,
-                _ => lost.push((list.clone(), row.clone())),
-            }
-        }
-        added += have.values().sum::<usize>();
-    }
-    (lost, pack_rows, added)
-}
-
-/// Compares each pack table of the zip `pack` with the folder's table.
-fn check_pack(layout: &ContentLayout, pack: &Path, loaded: &[Loaded], report: &mut TableReport) {
-    let shown = pack.to_string_lossy().into_owned();
-    let entries = match read_zip(pack) {
-        Ok(entries) => entries,
-        Err(error) => {
-            report.add(
-                Severity::Error,
-                &shown,
-                "pack",
-                format!("does not read: {error}"),
-            );
-            return;
-        }
-    };
-    for file in pack_files() {
-        let entry = table_file_name(file.name, layout.client_build());
-        let Some(bytes) = entries.get(&entry) else {
-            report.add(Severity::Warning, &shown, "pack", format!("has no {entry}"));
-            continue;
-        };
-        let Ok(pack_value) = serde_json::from_slice::<Value>(bytes) else {
-            report.add(
-                Severity::Error,
-                &shown,
-                "pack",
-                format!("{entry} is not JSON"),
-            );
-            continue;
-        };
-        let Some(table) = loaded.iter().find(|table| table.name == file.name) else {
-            continue;
-        };
-        let (lost, rows, added) = pack_rows_lost(&pack_value, &table.value);
-        report.pack_tables += 1;
-        report.pack_rows += rows;
-        report.merged_rows += added;
-        for (list, mut row) in lost {
-            row.truncate(row.floor_char_boundary(ROW_TEXT_MAX));
-            let list_name = if list.is_empty() { "rows" } else { &list };
-            report.add(
-                Severity::Error,
-                &table.file,
-                "pack",
-                format!("pack row of `{list_name}` is gone or changed: {row}"),
-            );
-        }
-    }
-}
-
-/// Each entry of the zip at `path`, by name.
-fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
-    let mut entries = BTreeMap::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-        let name = entry
-            .name()
-            .map_err(|error| error.to_string())?
-            .into_owned();
-        let mut bytes = Vec::new();
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        entries.insert(name, bytes);
-    }
-    Ok(entries)
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -671,27 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_may_add_rows_but_not_change_a_pack_row() {
-        let pack = json!({"props": [{"slice": "a", "cards": 1}, {"slice": "b", "cards": 2}]});
-        let merged = json!({"props": [
-            {"slice": "a", "cards": 1},
-            {"slice": "b", "cards": 2},
-            {"slice": "c", "cards": 3}
-        ]});
-        let (lost, rows, added) = pack_rows_lost(&pack, &merged);
-        assert!(lost.is_empty());
-        assert_eq!((rows, added), (2, 1));
-        let changed = json!({"props": [{"slice": "a", "cards": 1}, {"slice": "b", "cards": 9}]});
-        let (lost, _, added) = pack_rows_lost(&pack, &changed);
-        assert_eq!(lost.len(), 1);
-        assert!(lost[0].1.contains("\"b\""));
-        assert_eq!(added, 1, "the changed row counts as an added one");
-        let (lost, _, _) =
-            pack_rows_lost(&json!({"forts": [{"territory": 4}]}), &json!({"forts": []}));
-        assert_eq!(lost.len(), 1, "an empty table loses the pack rows");
-    }
-
-    #[test]
     fn a_folder_with_a_broken_and_an_empty_table_fails_and_says_why() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(dir.path(), "1");
@@ -699,11 +565,11 @@ mod tests {
         std::fs::create_dir_all(&wars).expect("wars");
         std::fs::write(wars.join("war-forts.json"), "{not json").expect("write");
         std::fs::write(wars.join("invasion-forts.json"), r#"{"forts": []}"#).expect("write");
-        let report = check_tables(&layout, None);
+        let report = check_tables(&layout);
         assert_eq!(errors(&report, "json"), 1, "{:?}", report.findings);
         assert!(
             errors(&report, "missing") > 0,
-            "the other pack tables are missing"
+            "the other tables are missing"
         );
         let lines = report.lines();
         assert!(

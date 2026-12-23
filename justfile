@@ -26,7 +26,6 @@ test-scripts:
     scripts/live-stack.test.sh
     scripts/patch-client.test.sh
     scripts/launcher-release-manifest.test.sh
-    scripts/realm-data.test.sh
     scripts/sim-tests.test.sh
     scripts/issue-cert.test.sh
 
@@ -130,15 +129,6 @@ map-tiles:
 # install (NW_GAME_DIR). Run it after `just content`.
 item-icons:
     cargo run --release -p content-tool -- item-icons
-
-# Maintainers: install a zip of the capture-made tables into the content folder
-# (NW_CONTENT_DIR) and build the tables made from it: `just realm-data <zip>`. `--rebuild` builds
-# the derived tables again, `--replace` replaces differing tables. Build the install tables first
-# (README, "Content data").
-[private]
-[positional-arguments]
-realm-data *args:
-    scripts/realm-data.sh "$@"
 
 # Issue the TLS certificate edge-http serves for the configured domain. With `domain = "localhost"`
 # it makes the self-signed development certificate; with a real domain it renews via certbot's

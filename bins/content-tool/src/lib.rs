@@ -52,7 +52,6 @@ pub mod quest_guide;
 pub mod quest_volumes;
 pub mod quick_courses;
 pub mod random_encounters;
-pub mod realm_pack;
 pub mod roads;
 pub mod seasonal_spawns;
 pub mod shot_entities;

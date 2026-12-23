@@ -264,8 +264,8 @@ pub enum Scope {
 /// One content file of the registry.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ContentFile {
-    /// The registry name: the stem of the old flat file name (`mob-prefabs`), the manifest key
-    /// and the realm pack entry stem.
+    /// The registry name: the stem of the old flat file name (`mob-prefabs`) and the manifest
+    /// key.
     pub name: &'static str,
     /// The topic folder.
     pub topic: Topic,

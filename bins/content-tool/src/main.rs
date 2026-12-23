@@ -69,8 +69,6 @@ use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::random_encounters::build_random_encounters;
-use content_tool::realm_pack::install::{TableOutcome, install_pack};
-use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::seasonal_spawns::build_seasonal_spawns;
 use content_tool::shot_entities::build_shot_entities;
@@ -118,8 +116,6 @@ use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
 
 const DEFAULT_CLIENT_BUILD_CONFIG: &str = "config/client-build.toml";
-/// Where `realm-pack make` writes the pack.
-const DEFAULT_PACK_DIR: &str = "local-data/realm-pack";
 /// The levels whose effect areas `effect-areas` reads by default: the open world, the
 /// catacombs and the dungeon whose sulfur pools hold `Env_SulfurPool_DoT`.
 const DEFAULT_EFFECT_AREA_LEVELS: [&str; 3] = [
@@ -457,19 +453,7 @@ enum Command {
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
     /// positions and manifest sizes. Prints a report and fails when it found an error. Writes
     /// nothing.
-    CheckTables {
-        /// A realm pack zip: each of its rows must still be in the folder's tables.
-        #[arg(long, hide = true)]
-        pack: Option<PathBuf>,
-    },
-    /// Makes or installs the realm data pack: the capture-made tables, scrubbed of player data
-    /// (for maintainers).
-    #[command(hide = true)]
-    RealmPack {
-        /// What to do.
-        #[command(subcommand)]
-        action: RealmPackAction,
-    },
+    CheckTables,
     /// Compares the tables of the content folder with those of another one, field by field, and
     /// writes nothing (for a study of the game's own data).
     #[command(hide = true)]
@@ -537,32 +521,6 @@ enum ContentAction {
         /// Prints the moves only.
         #[arg(long)]
         dry_run: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum RealmPackAction {
-    /// Scrubs and scans a copy of the pack tables of the content folder and writes
-    /// `realm-data-<build>.zip`, `SHA256SUMS` and `scan-report.txt` (read the report before
-    /// publishing). The content folder is only read.
-    Make {
-        /// Where the pack files go.
-        #[arg(long, default_value = DEFAULT_PACK_DIR)]
-        out_dir: PathBuf,
-        /// The pack version (one up per published pack).
-        #[arg(long)]
-        pack_version: u32,
-        /// The server commit whose loaders read these tables (`git rev-parse HEAD`).
-        #[arg(long)]
-        source_commit: String,
-    },
-    /// Checks a pack zip in full and writes its tables into the content folder.
-    Install {
-        /// The pack zip.
-        zip: PathBuf,
-        /// Replace tables of the folder that differ from the pack's.
-        #[arg(long)]
-        replace: bool,
     },
 }
 
@@ -1360,9 +1318,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 println!("{report}");
             }
         }
-        Command::RealmPack { action } => run_realm_pack(action, &layout)?,
-        Command::CheckTables { pack } => {
-            let report = check_tables(&layout, pack.as_deref());
+        Command::CheckTables => {
+            let report = check_tables(&layout);
             for line in report.lines() {
                 println!("{line}");
             }
@@ -2160,45 +2117,6 @@ fn print_combat(report: &CombatCheck, unreadable: usize) {
             mismatch.vitals_id, mismatch.level, mismatch.nwdb
         );
     }
-}
-
-fn run_realm_pack(action: RealmPackAction, layout: &ContentLayout) -> Result<(), ToolError> {
-    match action {
-        RealmPackAction::Make {
-            out_dir,
-            pack_version,
-            source_commit,
-        } => {
-            let report = make_pack(layout, &out_dir, pack_version, &source_commit)?;
-            println!(
-                "{}: {} owner, turret and roster states looked at and set to no one, {} player ids zeroed, {} words in the review report (read it before publishing)",
-                report.zip.display(),
-                report.identity_states,
-                report.player_ids,
-                report.review_words
-            );
-        }
-        RealmPackAction::Install { zip, replace } => {
-            let report = install_pack(&zip, layout, replace, MADE_BY)?;
-            for (table, outcome) in &report.tables {
-                println!("{table}: {outcome:?}");
-            }
-            if report
-                .tables
-                .iter()
-                .any(|(_, outcome)| *outcome == TableOutcome::Kept)
-            {
-                println!(
-                    "kept tables differ from the pack's: run again with --replace to take the pack's"
-                );
-            }
-            println!(
-                "{} replicated members of a class with no reader were not checked",
-                report.unknown_class_members
-            );
-        }
-    }
-    Ok(())
 }
 
 fn run_capture_check(ledgers: &[PathBuf]) -> Result<CaptureReport, ToolError> {
