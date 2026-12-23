@@ -152,7 +152,8 @@ impl SimWorld {
         if vitals.health.is_dead() {
             return Err(LayerRefusal::Dead);
         }
-        if player.combat.in_combat() {
+        // a key arena's fighter is out of combat between two waves
+        if player.combat.in_combat() || player.arena.fights() {
             return Err(LayerRefusal::Fight);
         }
         let travels = player.frozen
@@ -468,7 +469,11 @@ mod tests {
         world.set_table(&table).expect("table");
         assert_eq!(asked(&world, layer(2)), Err(LayerRefusal::Full(layer(2))));
         world.set_table(&two_layers()).expect("table");
-        // A fight, then dead.
+        // A key arena between two waves, a fight, then dead.
+        set(&mut world, &|player| player.arena.set_fights(true));
+        assert_eq!(asked(&world, layer(2)), Err(LayerRefusal::Fight));
+        set(&mut world, &|player| player.arena.set_fights(false));
+        assert_eq!(asked(&world, layer(2)), Ok(()));
         set(&mut world, &|player| player.combat.hit(NOW, false));
         assert_eq!(asked(&world, layer(2)), Err(LayerRefusal::Fight));
         world
