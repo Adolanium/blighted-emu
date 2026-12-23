@@ -1314,7 +1314,8 @@ impl SimWorld {
         })
     }
 
-    /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`])
+    /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`]), or
+    /// as far ahead of its feet as its box says ([`nw_content::player_abilities::AheadBox`])
     /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
     /// within its own area ([`SpellRow::inner_spells`]). Observed in
     /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
@@ -1339,7 +1340,9 @@ impl SimWorld {
         let single_friend_heal = spell.target_types.as_deref() == Some("Friend")
             && spell.radius_m.is_some_and(|radius| radius <= 1.0)
             && reach_m > 0.0;
-        let at = if self_cast {
+        let at = if let Some(shape) = spell.ahead_box {
+            ahead_of(caster.from, caster.yaw(), shape.ahead_m)
+        } else if self_cast {
             caster.from
         } else if single_friend_heal {
             let aimed = aimed_point(&*self.ground, caster, reach_m, now_ms);
@@ -1764,12 +1767,15 @@ fn effect_crcs(rules: &StatusEffectRules, effects: &[String]) -> Vec<u32> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use nw_content::player_abilities::AheadBox;
     use nw_content::player_attacks::Flight;
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
+    use nw_sim_core::Motion;
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
     use crate::mobs::mob_entity;
+    use crate::world::Body;
     use crate::world::tests::{CELL_M, NOW, join, table, test_spawn, tick, world_with_spawns};
 
     /// One gain gives 6 points at most. While the charge drains, half of the most may come back,
@@ -2009,6 +2015,7 @@ mod tests {
             slice_lasting_ms: None,
             attach_to_owner: false,
             blasts: Vec::new(),
+            ahead_box: None,
         }
     }
 
@@ -2404,6 +2411,61 @@ mod tests {
             &world.content.status_effects,
             GROUND,
         )
+    }
+
+    /// Retail (`FFA_KillNamedThenDie` 194 to 598 s, `Open World - file-sharing - GREATSWORD -
+    /// BLUNDERBUSS cap` 219 s, `CTF_QueueAndJoin_PickUpSpeedHealthAndFlagThenDied` 274 s): the own
+    /// player's place along and beside its Lingering Flow, and whether it held the effect then.
+    #[test]
+    fn a_box_ahead_of_its_caster_holds_the_players_retail_s_holds() {
+        const AHEAD_M: f32 = 3.0;
+        const PLACES: [([f32; 2], bool); 9] = [
+            ([-3.0, 0.0], true),
+            ([-0.82, -0.08], true),
+            ([2.67, 2.21], true),
+            ([-0.44, 1.60], true),
+            ([5.35, 3.41], false),
+            ([3.16, 4.46], false),
+            ([-1.95, -4.31], false),
+            ([7.06, 0.14], false),
+            ([-6.54, 1.24], false),
+        ];
+        for ([along_m, beside_m], held) in PLACES {
+            let (mut world, caster) = spell_fight(&[]);
+            with_ground_effect(&mut world);
+            let flow = SpellRow {
+                shape: Some("Box".to_owned()),
+                cast_distance_m: None,
+                duration_ms: Some(GROUND_MS),
+                status_effects: vec![GROUND.to_owned()],
+                target_types: Some("Friend".to_owned()),
+                ahead_box: Some(AheadBox {
+                    ahead_m: AHEAD_M,
+                    half_width_m: 3.0,
+                    half_length_m: 5.0,
+                }),
+                ..spell()
+            };
+            world.cast_ability_spell(caster, "Test", &flow, CastKind::Plain, NOW);
+            {
+                let limits = world.settings.limits;
+                let mut body = world.world.get_mut::<Body>(caster).expect("body");
+                let from = body.motion.position();
+                // Facing west, right is north.
+                let at = Position {
+                    x: from.x - AHEAD_M - along_m,
+                    y: from.y + beside_m,
+                    ..from
+                };
+                body.motion = Motion::new(at, NOW, &limits);
+            }
+            world.tick_spell_areas(NOW);
+            assert_eq!(
+                holds_ground(&mut world, 1),
+                held,
+                "{along_m} m along, {beside_m} m beside"
+            );
+        }
     }
 
     #[test]

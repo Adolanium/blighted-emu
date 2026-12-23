@@ -5416,6 +5416,7 @@ pub(super) mod tests {
                 slice_lasting_ms: None,
                 attach_to_owner: true,
                 blasts: Vec::new(),
+                ahead_box: None,
             },
             flies: false,
             table: None,

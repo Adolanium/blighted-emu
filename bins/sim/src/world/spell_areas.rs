@@ -38,6 +38,7 @@ use nw_messages::{
     ServerMessage, VitalsData, VitalsState, WorldPosition, facet_entity, facet_of_raw_id,
     raw_id_of_entity,
 };
+use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{Position, mob_hit};
 
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
@@ -423,6 +424,19 @@ impl SpellArea {
     /// How far it goes around its centre.
     pub(super) fn radius_m(&self) -> f32 {
         self.spell.radius_m.unwrap_or(POINT_RADIUS_M)
+    }
+
+    /// Whether `at` is in the area of an effect on friends: in its box
+    /// ([`nw_content::player_abilities::AheadBox`]), else no farther from its centre than its
+    /// radius, on the ground plane.
+    fn holds_friend(&self, at: Position) -> bool {
+        let Some(shape) = self.spell.ahead_box else {
+            return at.horizontal_distance(self.centre) <= self.radius_m();
+        };
+        let (forward, right) = yaw_axes(self.yaw);
+        let away = [at.x - self.centre.x, at.y - self.centre.y];
+        let along = |way: [f32; 2]| (away[0] * way[0] + away[1] * way[1]).abs();
+        along(forward) <= shape.half_length_m && along(right) <= shape.half_width_m
     }
 
     /// The open area's caster number, spell, start and centre at `now_ms`, for the effect
@@ -1202,8 +1216,15 @@ impl SimWorld {
             let inside = if targets == SELF_TARGET {
                 vec![caster]
             } else {
-                let mut inside = self.players_within(area.centre, radius);
-                inside.retain(|player| !self.pvp_foes(caster, *player));
+                let reach_m = area.spell.ahead_box.map_or(radius, |shape| {
+                    shape.half_length_m.hypot(shape.half_width_m)
+                });
+                let mut inside = self.players_within(area.centre, reach_m);
+                inside.retain(|player| {
+                    let body = self.world.get::<Body>(*player);
+                    body.is_some_and(|body| area.holds_friend(body.motion.position()))
+                        && !self.pvp_foes(caster, *player)
+                });
                 if targets == GROUP_TARGET {
                     inside.retain(|player| self.group_mates(caster, *player));
                 }
@@ -1453,6 +1474,7 @@ mod tests {
             slice_lasting_ms: None,
             attach_to_owner: false,
             blasts: Vec::new(),
+            ahead_box: None,
         }
     }
 
