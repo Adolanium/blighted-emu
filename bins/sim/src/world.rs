@@ -6430,6 +6430,7 @@ impl SimWorld {
             performances: &self.performances,
             progression: &content.progression,
             cooldown_abilities: &content.cooldown_abilities,
+            status_effects: &content.status_effects,
             store: &content.store,
             entitlement_indexes: &content.entitlement_indexes,
             reset_clock: content.loot_limits.as_ref().map(|rules| rules.clock),
@@ -7211,6 +7212,8 @@ struct Neighbourhood<'a> {
     progression: &'a Progression,
     /// The abilities of each key's whole cooldown map ([`PlayerContent::cooldown_abilities`]).
     cooldown_abilities: &'a [u32],
+    /// The status effects of the content, for a player's speeds.
+    status_effects: &'a nw_content::status_effects::StatusEffectRules,
     /// The store table and the bit of each entitlement, for the entitlement state.
     store: &'a StoreTable,
     entitlement_indexes: &'a EntitlementIndexes,
@@ -7907,11 +7910,11 @@ impl Neighbourhood<'_> {
                         put_member(&mut group.members, member);
                     }
                     let version = player.list_version + 1;
-                    if let Some(member) = player.status_effects.take_speed_member(
-                        &self.content.status_effects,
-                        first,
-                        version,
-                    ) {
+                    if let Some(member) =
+                        player
+                            .status_effects
+                            .take_speed_member(self.status_effects, first, version)
+                    {
                         player.list_version = version;
                         put_member(&mut group.members, member);
                     }
