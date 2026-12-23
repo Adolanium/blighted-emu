@@ -471,8 +471,8 @@ impl MoveLimits {
     /// `position` standing where an arriving player starts on `ground`, with the sea at
     /// `sea_level_m`: on the floor under it (the terrain, or a structure's floor), or at the
     /// swim height where water is over that floor; from the terrain when it is under the
-    /// floor. A place inside a solid (a saved spot in a wall that stood
-    /// again) gives the nearest place where the body stands
+    /// floor, or under the terrain with no floor near its feet. A place inside a solid (a saved
+    /// spot in a wall that stood again) gives the nearest place where the body stands
     /// ([`crate::character::out_of_solid`]). Unchanged where the level has no height data.
     ///
     /// Observed (2026-11-07): retail's first own position at a login is 0.00 to 0.08 m over the
@@ -489,11 +489,15 @@ impl MoveLimits {
         let Some(terrain) = ground.height_at(position.x, position.y) else {
             return position;
         };
-        let from = if self.over_floor(ground, position) == Some(true) {
-            position.z
-        } else {
-            terrain
-        };
+        // under the terrain only a floor near the feet counts, as in a cave: a deep one is a fall
+        let reach = self.ground_tolerance_m;
+        let stands = ground
+            .floor_at(position.x, position.y, position.z)
+            .is_some_and(|floor| {
+                position.z >= floor - reach
+                    && (position.z >= terrain - reach || position.z <= floor + reach)
+            });
+        let from = if stands { position.z } else { terrain };
         let floor = ground
             .floor_at(position.x, position.y, from)
             .unwrap_or(terrain);
