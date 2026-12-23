@@ -67,6 +67,15 @@ use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
+/// The Steam app of the game.
+pub const SERVER_PAK_STEAM_APP: u32 = 1_063_730;
+/// The Steam depot that holds Server.pak.
+pub const SERVER_PAK_STEAM_DEPOT: u32 = 1_063_731;
+/// The depot manifest that holds Server.pak. Later builds, the pinned client build too, do not
+/// hold the file.
+pub const SERVER_PAK_STEAM_MANIFEST: u64 = 3_129_454_692_625_577_733;
+/// The date of the game build of [`SERVER_PAK_STEAM_MANIFEST`].
+pub const SERVER_PAK_BUILD_DATE: &str = "2024-02-13";
 /// The environment variable that names the Server.pak file of `content-tool`.
 pub const SERVER_PAK_ENV: &str = "NW_SERVER_PAK";
 /// The `CAGE-RangedAttack` parameter that names the projectile slice.
