@@ -1717,6 +1717,9 @@ const SLIDE_PART_M: f32 = PLAYER_RADIUS_M / 4.0;
 /// step's face has its top at the contact or over it, a steep slope or a wall none within the
 /// step. Inferred: our choice, a crack.
 const FACE_SIDE_M: f32 = 0.01;
+/// the plain step of a scripted body in the air: none. No client function steps a body up in the
+/// air (`FUN_142a29f70`, `FUN_142a256a0`), so a side with its top over the feet stops it
+const AIR_STEP_UP_M: f32 = 0.0;
 /// How far a solid may reach into the capsule where the capsule still fits ([`capsule_fits`]),
 /// m: a body the slide stopped at a solid touches it, within the rounding of its contact. From
 /// the retail places on structures: the nearest stood 0.408 m from a solid, 0.002 m inside the
@@ -1760,7 +1763,7 @@ type SidePlane = ([f32; 2], f32, bool);
 /// body steps onto it or stays out of it ([`Character::walk_floor`]). A face whose contact is
 /// lower than the automatic step-up's height ([`AUTO_STEP_UP_M`]) over the feet is a step's face
 /// when its solid has a top at the contact or over it on either side of the face
-/// ([`FACE_SIDE_M`]): no side when the top is within the plain step ([`STEP_UP_M`]) of the feet,
+/// ([`FACE_SIDE_M`]): no side when the top is within the plain step `plain_step_m` of the feet,
 /// or within the automatic step-up's height and `steps_up` (the contact, the top) says the body
 /// steps up onto it. A face that faces down is a solid's underside: its top is the floor under
 /// the contact, as the solid's sides block the body where its top is too high. Retail tutorial
@@ -1774,6 +1777,7 @@ fn side_planes(
     feet: Position,
     shape: CapsuleShape,
     reach_m: f32,
+    plain_step_m: f32,
     mut steps_up: impl FnMut(&CapsuleContact, f32) -> bool,
     contacts: &mut Vec<CapsuleContact>,
 ) -> Vec<SidePlane> {
@@ -1815,7 +1819,7 @@ fn side_planes(
             let push = [contact.normal[0] / across, contact.normal[1] / across];
             let step = contact.point[2] < feet.z + AUTO_STEP_UP_M
                 && step_top(contact, push)
-                    .is_some_and(|top| top <= feet.z + STEP_UP_M || steps_up(contact, top));
+                    .is_some_and(|top| top <= feet.z + plain_step_m || steps_up(contact, top));
             (!step).then_some((push, contact.gap_m / across, contact.of_character))
         })
         .collect()
@@ -1887,7 +1891,8 @@ pub struct Slide {
 /// [`SLIDE_PART_M`], each the part of its share of the step that goes into no side further than
 /// the side's room ([`clip_to_planes`]), as the client's character controller moves its capsule
 /// against the planes of its contacts. A part that a side stops whole ends the slide. The height
-/// stays `to`'s; `to` itself where no side takes a part. With `step_up` (the way of a body that
+/// stays `to`'s; `to` itself where no side takes a part. A step's face with its top at most
+/// `plain_step_m` over the feet is no side. With `step_up` (the way of a body that
 /// the automatic step-up may take: a move toward where it faces), a step's face up to the
 /// automatic step-up's height is no side where the step-up takes the body
 /// ([`auto_step_up_holds`], from the face's contact); the answer then also says whether it
@@ -1923,6 +1928,7 @@ pub fn slide_along_solids(
     from: Position,
     to: Position,
     shape: CapsuleShape,
+    plain_step_m: f32,
     step_up: Option<[f32; 2]>,
 ) -> Slide {
     let step = [to.x - from.x, to.y - from.y];
@@ -1974,7 +1980,15 @@ pub fn slide_along_solids(
             slide.stepped |= holds;
             holds
         };
-        let planes = side_planes(ground, feet, shape, step_m * share, steps_up, &mut contacts);
+        let planes = side_planes(
+            ground,
+            feet,
+            shape,
+            step_m * share,
+            plain_step_m,
+            steps_up,
+            &mut contacts,
+        );
         let moved = clip_to_planes(part, &planes);
         let clipped = moved != part;
         slid |= clipped;
@@ -2009,7 +2023,15 @@ pub fn slide_along_solids(
 pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
     let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
     let mut contacts = Vec::new();
-    let sides = side_planes(ground, feet, shape, 0.0, |_, _| false, &mut contacts);
+    let sides = side_planes(
+        ground,
+        feet,
+        shape,
+        0.0,
+        STEP_UP_M,
+        |_, _| false,
+        &mut contacts,
+    );
     let roofs = contacts
         .iter()
         .filter(|contact| contact.face[2] <= -min_up)
@@ -2804,7 +2826,13 @@ impl Character {
                 }
         );
         let step_up = (walks && climbs).then_some(self.heading);
-        let slide = slide_along_solids(ground, start, free, self.capsule_shape(), step_up);
+        let plain_step_m = if height_step.is_some() && self.is_lifted() {
+            AIR_STEP_UP_M
+        } else {
+            STEP_UP_M
+        };
+        let shape = self.capsule_shape();
+        let slide = slide_along_solids(ground, start, free, shape, plain_step_m, step_up);
         let mut next = slide.end;
         let climbs = (climbs, slide.stepped);
         self.wall_slid = false;
@@ -4397,6 +4425,54 @@ mod tests {
             (stood.first(), stood.last()),
             (Some(&true), Some(&false)),
             "it stands at the rim, then it is off it"
+        );
+    }
+
+    /// the client's own trace of 2026-12-23, records 1753 to 1757: it jumps at a rock, stops at
+    /// its side and slides along it. ours went up onto the rock from the air
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_jump_slides_along_the_side_of_a_low_rock() {
+        const START: Position = Position {
+            x: 7340.525,
+            y: 3777.468,
+            z: 123.475,
+        };
+        /// the way its keys push it each record
+        const PUSH_M: [f32; 2] = [-0.064, -0.172];
+        /// how far the client went up in each record
+        const CLIENT_LIFTS_M: [f32; 5] = [0.109, 0.091, 0.076, 0.059, 0.042];
+        /// where the client was after them
+        const CLIENT_END: Position = Position {
+            x: 7340.146,
+            y: 3777.18,
+            z: 123.852,
+        };
+        /// one record's push: a body that goes up onto the rock ends 0.28 m away
+        const PLACE_CLOSE_M: f32 = 0.18;
+        /// the trace's places are rounded to 1 mm
+        const HEIGHT_CLOSE_M: f32 = 0.005;
+        let (ground, sea) = open_world();
+        let mut character = Character::new(START);
+        let mut jump = input(0, 0);
+        jump.intent.jump = true;
+        for lift_m in CLIENT_LIFTS_M {
+            let step = ScriptedStep {
+                move_m: PUSH_M,
+                yaw: 0.0,
+                lift_m,
+                gravity: 0.0,
+            };
+            character.step_scripted(jump, step, &ground, sea);
+        }
+        let at = character.position();
+        assert!(
+            at.horizontal_distance(CLIENT_END) < PLACE_CLOSE_M,
+            "{at:?}, the client {CLIENT_END:?}"
+        );
+        assert!(
+            (at.z - CLIENT_END.z).abs() < HEIGHT_CLOSE_M,
+            "{at:?}, the client {CLIENT_END:?}"
         );
     }
 
@@ -7264,7 +7340,7 @@ mod tests {
             y: 0.7,
             z: 0.0,
         };
-        let at = slide_along_solids(&ground, from, to, CapsuleShape::Default, None).end;
+        let at = slide_along_solids(&ground, from, to, CapsuleShape::Default, STEP_UP_M, None).end;
         let corner = FACE_M - PLAYER_RADIUS_M;
         assert!(
             (at.x - corner).abs() < CLOSE && (at.y - corner).abs() < CLOSE,
