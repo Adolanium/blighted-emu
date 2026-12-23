@@ -33,8 +33,8 @@ use super::gathering::tests::{place_nodes, request};
 use super::level_flow::AchievementRules;
 use super::progression::Masteries;
 use super::tests::{
-    CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, camera_record, connection, join, settings, table,
-    test_spawn, world_with_combat,
+    CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
+    world_with_combat,
 };
 use super::{Body, Player, SimWorld, Vitals, gear};
 use crate::mobs::VitalsSpawn;
@@ -57,6 +57,9 @@ const VIEW: LookDir = LookDir {
 const FLOOR_M: f32 = 50.0;
 const FRAME_MS: u64 = 33;
 const FRAME_S: f32 = 0.033;
+/// How far the server clock (ms since 2000-01-01) is past the sim's, which starts with the sim: the
+/// first record of a retail cooldown (`nw_messages::cooldowns`).
+const SERVER_AHEAD_MS: u64 = 846_279_677_606;
 /// The records of a tap of a key, and of a hold that charges.
 const TAP: usize = 4;
 const HOLD: usize = 40;
@@ -300,7 +303,7 @@ impl Drive {
             .client_input(&connection(PLAYER), &input, self.now_ms);
         self.now_ms += FRAME_MS;
         self.world
-            .tick(self.now_ms, SERVER_TIME + self.now_ms - NOW)
+            .tick(self.now_ms, SERVER_AHEAD_MS + self.now_ms)
             .expect("tick");
         let slayer = self.world.combat.data.player_sequences().slayer_shared();
         for layer in self.player().slayer.layers().to_vec() {
@@ -496,6 +499,54 @@ fn every_ability_plays_with_no_script_error() {
         errors
     });
     assert_no_error(&errors);
+}
+
+/// An ability is refused while it cools and works again after: retail starts the spear's Cyclone
+/// again 3.4 s after its cooldown ended (ledger `Playthrough_Part_06`, 10617.785 s). Its cooldown
+/// starts at the time of its record's own state (8,383 of 8,492 starts in 46 retail ledgers).
+#[test]
+fn an_ability_works_again_after_its_cooldown() {
+    const ABILITY: u32 = 3_704_119_028;
+    const US_PER_MS: u64 = 1_000;
+    let is_ability = |point: &&PointRule| lowercase_crc32(&point.id) == ABILITY;
+    let (item, point) = installed()
+        .weapons
+        .iter()
+        .find_map(|(item, _)| Some((item, ability_points(item).into_iter().find(is_ability)?)))
+        .expect("the weapon of the ability");
+    let mut drive = Drive::new(&[item], false);
+    drive.learns(&[point]);
+    drive.tap(ClientKey::Weapon1, REST);
+    let cooldown = |drive: &Drive| {
+        let started = drive.player().abilities.carried_cooldowns();
+        let own = started.iter().find(|one| one.ability == ABILITY)?;
+        Some((own.start_us, own.end_us))
+    };
+    // presses the key and lets the ability end: the cooldown, checked at its start
+    let press = |drive: &mut Drive| {
+        for keys in std::iter::repeat_n(&[ClientKey::Ability1][..], TAP).chain([&[][..]; REST]) {
+            let before = cooldown(drive);
+            drive.hold(keys, 1);
+            let now = cooldown(drive);
+            if now != before {
+                let state = drive.player().state_number.expect("its state");
+                assert_eq!(
+                    now.map(|(start_us, _)| start_us),
+                    Some(state.since_ms * US_PER_MS)
+                );
+            }
+        }
+        cooldown(drive)
+    };
+    let first = press(&mut drive);
+    let (_, end_us) = first.expect("the first use");
+    assert_eq!(press(&mut drive), first, "it cools");
+    while (SERVER_AHEAD_MS + drive.now_ms) * US_PER_MS <= end_us {
+        drive.hold(&[], 1);
+    }
+    let (start_us, _) = press(&mut drive).expect("the second use");
+    assert!(start_us >= end_us, "no second use: {:?}", drive.started);
+    assert_no_error(&drive.errors);
 }
 
 /// A hit of each power level shakes the player with no script error, met by a block or not;

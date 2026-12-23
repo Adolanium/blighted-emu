@@ -341,6 +341,12 @@ fn input_clock_after(clock: Option<u64>, frame_s: f32, now_ms: u64) -> u64 {
     })
 }
 
+/// The server time (ms since 2000-01-01) of the sim time `sim_ms`, where `server_ms` is that of
+/// `now_ms`. The two clocks have two starts, so no time of one is set against one of the other.
+const fn server_time_of(sim_ms: u64, (now_ms, server_ms): (u64, u64)) -> u64 {
+    server_ms.saturating_add(sim_ms).saturating_sub(now_ms)
+}
+
 /// How far a body goes from the place its client last got before it counts as moved, m.
 const STOP_SYNC_MOVED_M: f32 = 0.05;
 /// The input records a body stands at one place before it is at rest.
@@ -1076,6 +1082,9 @@ struct Player {
     stop_sync: StopSync,
     /// The client's time of that record on the sim's clock ([`input_clock_after`]).
     input_clock_ms: Option<u64>,
+    /// The same time on the server clock ([`server_time_of`]): its script's now, the start of the
+    /// cooldowns the record starts and the time of its state.
+    record_server_ms: Option<u64>,
     /// The number of its ALC states from that counter ([`StateNumber`]).
     state_number: Option<StateNumber>,
     /// The ALC fields frozen when its state moved on to its number at the tick
@@ -1831,6 +1840,8 @@ pub struct SimWorld {
     mob_passives: HashMap<u64, passives::PassiveReady>,
     /// The server time (ms since 2000-01-01) of the newest tick, admit or handoff.
     server_ms: u64,
+    /// The sim time of `server_ms`.
+    server_ms_at: u64,
 }
 
 /// A quest a player runs.
@@ -2091,6 +2102,7 @@ impl SimWorld {
             mob_effects: HashMap::new(),
             mob_passives: HashMap::new(),
             server_ms: 0,
+            server_ms_at: 0,
             instance_sim: settings.instance_role,
             instance_run: None,
             coin_moves: HashMap::new(),
@@ -2179,7 +2191,7 @@ impl SimWorld {
         now_ms: u64,
         server_time: u64,
     ) -> Result<Option<Outgoing>, WorldError> {
-        self.server_ms = server_time;
+        self.set_server_time(now_ms, server_time);
         // A login of a character whose body stays takes it over: with the same entity number
         // (the director's release, [`Self::lingering_number`]) the viewers keep it and get
         // `playerConnected` 1 (Observed: 194 retail flips back with no stop and no new card).
@@ -2357,7 +2369,7 @@ impl SimWorld {
         now_ms: u64,
         server_time: u64,
     ) -> Result<Option<Outgoing>, WorldError> {
-        self.server_ms = server_time;
+        self.set_server_time(now_ms, server_time);
         // The player keeps the id the giver's client knows it by.
         if let Err(refusal) = nw_messages::adopt_raw_id(self.raw_ids, offer.entity, offer.gde_ref) {
             tracing::warn!(player = offer.entity, %refusal, "handoff id not adopted");
@@ -2986,6 +2998,8 @@ impl SimWorld {
             crate::tail_trace::input_record();
             let body_started = Instant::now();
             let clock_ms = player.input_clock_ms.unwrap_or(now_ms);
+            let record_server_ms = server_time_of(clock_ms, (self.server_ms_at, self.server_ms));
+            player.record_server_ms = Some(record_server_ms);
             let BodyRun {
                 tracked,
                 hand_move,
@@ -2999,7 +3013,7 @@ impl SimWorld {
                     record,
                     counter: own_state_counter(self.settings.own_state_lead, counter),
                     frame_s: input.character.dt_s,
-                    clock_ms,
+                    clock_ms: (clock_ms, record_server_ms),
                     at_ms: (now_ms, self.server_ms),
                     vitals: &vitals,
                     world: &around,
@@ -3786,6 +3800,12 @@ impl SimWorld {
             .collect()
     }
 
+    /// Takes `server_time` as the server clock at sim time `now_ms`.
+    const fn set_server_time(&mut self, now_ms: u64, server_time: u64) {
+        self.server_ms = server_time;
+        self.server_ms_at = now_ms;
+    }
+
     /// One tick: handoffs to start, ghost lists for other sims, a bundle for every player that
     /// is not frozen, and a `TimeSynchMsg` when one is due.
     ///
@@ -3794,7 +3814,7 @@ impl SimWorld {
     /// Returns [`MessageError`] when a message cannot be encoded.
     pub fn tick(&mut self, now_ms: u64, server_time: u64) -> Result<TickOutput, MessageError> {
         self.last_now_ms = now_ms;
-        self.server_ms = server_time;
+        self.set_server_time(now_ms, server_time);
         let ghosts_started = Instant::now();
         let ttl = self.settings.ghost_ttl_ms;
         self.ghosts
@@ -6134,24 +6154,16 @@ impl SimWorld {
         lists.into_iter().collect()
     }
 
-    /// Moves the player's state on to its client's newest record at `now_ms` (server time
-    /// `server_time`), and its slayer state with it: one step for each own state. The body is at
-    /// `place` then: every ALC field of this state number is frozen in [`Player::state_snapshot`].
-    fn step_state(
-        player: &mut Player,
-        place: Position,
-        (now_ms, server_time): (u64, u64),
-        lead: u16,
-    ) {
+    /// Moves the player's state on to its client's newest record at `server_time`, and its slayer
+    /// state with it: one step for each own state. The body is at `place` then: every ALC field of
+    /// this state number is frozen in [`Player::state_snapshot`].
+    fn step_state(player: &mut Player, place: Position, server_time: u64, lead: u16) {
         if let Some(counter) = player.input_counter {
             // The state's time is its record's on the client's clock, as retail stamps it.
-            let record_time = player.input_clock_ms.map_or(server_time, |clock| {
-                server_time.saturating_sub(now_ms.saturating_sub(clock))
-            });
             player.state_number = Some(StateNumber::after(
                 player.state_number,
                 own_state_counter(lead, counter),
-                record_time,
+                player.record_server_ms.unwrap_or(server_time),
             ));
         }
         let clock = Self::alc_clock(player, server_time);
@@ -6181,12 +6193,7 @@ impl SimWorld {
             .query::<(&mut Player, &Body, &Vitals)>()
             .iter_mut(&mut self.world)
         {
-            Self::step_state(
-                &mut player,
-                body.motion.position(),
-                (now_ms, server_time),
-                lead,
-            );
+            Self::step_state(&mut player, body.motion.position(), server_time, lead);
             Self::step_block(&mut player, vitals);
             Self::step_prone(&mut player);
             Self::step_gauges(&mut player, items, (now_ms, server_time));
@@ -6599,6 +6606,7 @@ impl SimWorld {
                     stop_sync: StopSync::default(),
                     script: script_step::PlayerScript::default(),
                     input_clock_ms: None,
+                    record_server_ms: None,
                     state_number: None,
                     state_snapshot: None,
                     view: None,

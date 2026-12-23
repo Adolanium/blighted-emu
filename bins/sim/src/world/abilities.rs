@@ -136,10 +136,10 @@ pub(super) struct AbilityRecord {
     pub(super) stats: AbilityStats,
     /// Its own state number ([`super::members::own_state_counter`]).
     pub(super) counter: u16,
-    /// The sim time, ms.
+    /// The sim time it came at, ms.
     pub(super) now_ms: u64,
-    /// The same time on the server clock, ms since 2000-01-01.
-    pub(super) server_ms: u64,
+    /// Its time on the client's clock, ms: as sim time and as server time (ms since 2000-01-01).
+    pub(super) clock_ms: (u64, u64),
 }
 
 /// The most heart rune charge, in points: a point is a percent of the client's `chrgPcnt` (the
@@ -613,8 +613,7 @@ impl AbilityRun {
                     self.start_script_cooldown((ability, endless), (mapped, tables), record);
                 }
                 StepAction::CooldownReady(ready) => {
-                    let at = (record.now_ms, record.server_ms);
-                    self.ready_where(|ability| ability == ready, at);
+                    self.ready_where(|ability| ability == ready, record.clock_ms);
                 }
                 StepAction::GainCharge(points) => self.charge.gain(points),
                 StepAction::TakeFreeUse(ability) => {
@@ -672,7 +671,7 @@ impl AbilityRun {
             time_ms,
             "ability used"
         );
-        self.begin_cooldown((ability, key), time_ms, (record.now_ms, record.server_ms));
+        self.begin_cooldown((ability, key), time_ms, record.clock_ms);
     }
 
     /// Ends the running cooldowns of the abilities `ends` names at `now_ms` and `server_ms`.
@@ -1839,7 +1838,7 @@ mod tests {
             },
             counter: 5,
             now_ms: NOW,
-            server_ms: SERVER_MS,
+            clock_ms: (NOW, SERVER_MS),
         };
         let mut run = AbilityRun::default();
         let ask = |run: &mut AbilityRun, actions: Vec<StepAction>| {

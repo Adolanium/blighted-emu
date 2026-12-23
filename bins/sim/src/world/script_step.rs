@@ -474,8 +474,8 @@ pub(super) struct RecordFacts<'a> {
     pub(super) counter: u16,
     /// Its frame time, s.
     pub(super) frame_s: f32,
-    /// Its time on the client's clock, ms.
-    pub(super) clock_ms: u64,
+    /// Its time on the client's clock, ms: as sim time and as server time (ms since 2000-01-01).
+    pub(super) clock_ms: (u64, u64),
     /// The sim time, ms, and the server time, ms since 2000-01-01.
     pub(super) at_ms: (u64, u64),
     /// The player's vitals.
@@ -671,6 +671,7 @@ pub(super) fn run_record(
     facts: RecordFacts<'_>,
 ) -> Result<RecordRun, MachineError> {
     let (now_ms, server_ms) = facts.at_ms;
+    let (_, record_server_ms) = facts.clock_ms;
     let rules = &content.status_effects;
     let abilities_on = abilities_on(
         (data, content),
@@ -715,7 +716,7 @@ pub(super) fn run_record(
         .collect();
     let mut cooldowns = player
         .abilities
-        .script_cooldowns(server_ms, (mapped.clone(), free_uses));
+        .script_cooldowns(record_server_ms, (mapped.clone(), free_uses));
     cooldowns.consumables = player
         .cooldowns
         .iter()
@@ -749,7 +750,7 @@ pub(super) fn run_record(
         (ground.ground, facts.sea_level_m),
         BodyClock {
             number: facts.counter,
-            time_us: facts.clock_ms.saturating_mul(US_PER_MS),
+            time_us: record_server_ms.saturating_mul(US_PER_MS),
         },
         player.script.last,
     );
@@ -878,7 +879,7 @@ pub(super) fn run_record(
             stats,
             counter: facts.counter,
             now_ms,
-            server_ms,
+            clock_ms: facts.clock_ms,
         },
     );
     let events = spend_costs(player, events, (data, tables), facts.at_ms);
@@ -1695,7 +1696,7 @@ mod local_data_tests {
                         record: &InputRecord::of_controls(counter, &rest, &rest),
                         counter,
                         frame_s: FRAME_S,
-                        clock_ms: NOW,
+                        clock_ms: (NOW, NOW),
                         at_ms: (NOW, NOW),
                         vitals: &vitals,
                         world: &around,
