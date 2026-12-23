@@ -435,14 +435,14 @@ mod tests {
         let mut world = world();
         join_layer(&mut world, (1, "Ann"), "sim-a", layer(1));
         join_layer(&mut world, (2, "Bob"), "sim-b", layer(2));
-        let mut heard = |channel: ChatChannel, answer: u64| -> Vec<Uuid> {
+        let mut heard = |channel: ChatChannel, answer: u64, at_ms: u64| -> Vec<Uuid> {
             let mut heard: Vec<Uuid> = call(
                 &mut world,
                 1,
                 "sim-a",
                 SEND_CHAT_MESSAGE_TYPE_INDEX,
                 &line(channel, "hello", ""),
-                NOW_MS,
+                at_ms,
             )
             .iter()
             .filter_map(|effect| match effect {
@@ -457,13 +457,14 @@ mod tests {
             heard
         };
         assert_eq!(
-            heard(ChatChannel::Area, RECEIVE_CHAT_MESSAGE_TYPE_INDEX),
+            heard(ChatChannel::Area, RECEIVE_CHAT_MESSAGE_TYPE_INDEX, NOW_MS),
             [character(1)]
         );
         assert_eq!(
             heard(
                 ChatChannel::Global,
-                RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX
+                RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
+                NOW_MS + MIN_GAP_MS,
             ),
             [character(1), character(2)]
         );
