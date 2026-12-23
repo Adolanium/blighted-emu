@@ -171,11 +171,6 @@ impl Default for MountDash {
 }
 
 impl MountDash {
-    /// Whether the mount dashes.
-    const fn dashing(&self) -> bool {
-        self.dashing
-    }
-
     /// The rider gets on a mount with the stamina `rules` of its movement row; the changed own
     /// children go into `change`.
     fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {

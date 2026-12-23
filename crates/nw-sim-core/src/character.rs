@@ -3495,9 +3495,11 @@ mod tests {
             TUTORIAL_SEA,
         );
         assert_eq!(beach.posture(), Posture::Prone);
-        while beach.position().x <= 0.0 {
+        // over the edge it falls the 0.5 m first, it wades from the deeper floor on
+        while beach.position().z > SHALLOW_FLOOR_M {
             sprint(&mut beach, input(0, 1), &Shallows, TUTORIAL_SEA);
         }
+        assert_eq!(beach.posture(), Posture::Prone, "no wading in the fall");
         sprint(&mut beach, input(0, 1), &Shallows, TUTORIAL_SEA);
         assert_eq!(beach.posture(), Posture::Crouch);
     }
