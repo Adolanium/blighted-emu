@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The way map of a level for the light client bot: where a player can stand and step, on a grid,
-//! as a player sees it from the ground, the walls and the roads of the client's own level data.
+//! as a player sees it from the ground, the walls, the water and the roads of the client's own
+//! level data. Deep water has a floor too: where the feet of a swimmer are.
 //! `content-tool way-map` writes it.
 //!
 //! Each cell holds its floors, lowest first, each with the directions in which a player walks
 //! from it to the next cell. A step leads to the floor of the next cell that is nearest in
-//! height ([`WayMap::next`]).
+//! height ([`WayMap::next`]). A climb leads up an edge that a player gets over with the jump and
+//! the forward key ([`WayMap::climb`]).
 //!
 //! A door that a player passes by its use ([`WayDoor`]) joins two places that no step joins.
 //!
 //! The file is [`WAY_MAP_MAGIC`], [`WAY_MAP_VERSION`], then a zlib stream: the number of doors,
 //! and per door its id, its name ([`DoorName`]), its place and the places on its two sides; then the cell size, the
 //! number of chunks, and per chunk its column and row, the number of floors of each cell, row by
-//! row from the south, and the floors (height in decimetres, step bits, road flag). All numbers
-//! are little-endian.
+//! row from the south, and the floors (height in decimetres, step bits, climb bits, [`GroundKind`]). All
+//! numbers are little-endian.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -26,7 +28,7 @@ use thiserror::Error;
 /// The first 4 bytes of a way map file.
 pub const WAY_MAP_MAGIC: [u8; 4] = *b"NWWY";
 /// The version of the file format.
-pub const WAY_MAP_VERSION: u16 = 3;
+pub const WAY_MAP_VERSION: u16 = 5;
 /// Cells on a side of a chunk.
 pub const CHUNK_SIDE: usize = 32;
 /// Cells of a chunk.
@@ -46,6 +48,12 @@ pub const STEPS: [[i32; 2]; 8] = [
     [0, -1],
     [1, -1],
 ];
+/// The highest edge that a player walks up with no key, m (the client's player script: the
+/// condition `FUN_142407b90` starts the automatic step-up for an edge of 0.4 to 0.65 m).
+pub const AUTO_STEP_UP_M: f32 = 0.65;
+/// The highest edge that a player climbs, m (the client's `slices/player.dynamicslice`,
+/// `m_mantlingMaxDetectionHeight`).
+pub const MAX_CLIMB_M: f32 = 3.0;
 /// Half a cell.
 const HALF: f32 = 0.5;
 
@@ -58,6 +66,9 @@ pub enum WayMapError {
     /// The file is no way map of this version.
     #[error("no way map of version {WAY_MAP_VERSION}")]
     NotAWayMap,
+    /// No ground has the kind of this byte.
+    #[error("no ground kind {0}")]
+    GroundKind(u8),
     /// No door has the name of this byte.
     #[error("no door name {0}")]
     DoorName(u8),
@@ -69,6 +80,29 @@ pub enum WayMapError {
 /// A cell: its column (east) and row (north).
 pub type Cell = [i32; 2];
 
+/// What a floor is of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GroundKind {
+    /// Ground or a solid with no road.
+    #[default]
+    Land = 0,
+    /// A road.
+    Road = 1,
+    /// Water in which a player swims.
+    Water = 2,
+}
+
+impl GroundKind {
+    /// Every kind.
+    const ALL: [Self; 3] = [Self::Land, Self::Road, Self::Water];
+
+    /// The kind of the byte `code` of the file.
+    fn of(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| *kind as u8 == code)
+    }
+}
+
 /// One floor of a cell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Floor {
@@ -76,8 +110,10 @@ pub struct Floor {
     height: i16,
     /// The steps a player can walk from here, bit `n` for [`STEPS`] `n`.
     pub steps: u8,
-    /// Whether a road runs over it.
-    pub road: bool,
+    /// The climbs up an edge from here, bit `n` toward [`STEPS`] `n`.
+    pub climbs: u8,
+    /// What it is of.
+    pub kind: GroundKind,
 }
 
 impl Floor {
@@ -87,16 +123,23 @@ impl Floor {
         Self { steps, ..self }
     }
 
+    /// This floor with the climbs `climbs`.
+    #[must_use]
+    pub const fn with_climbs(self, climbs: u8) -> Self {
+        Self { climbs, ..self }
+    }
+
     /// A floor at `height_m` with no steps yet.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "a level lies within the i16 range of decimetres; the cast saturates"
     )]
-    pub fn at(height_m: f32, road: bool) -> Self {
+    pub fn at(height_m: f32, kind: GroundKind) -> Self {
         Self {
             height: (height_m * HEIGHT_UNITS_PER_M).round() as i16,
             steps: 0,
-            road,
+            climbs: 0,
+            kind,
         }
     }
 
@@ -314,6 +357,29 @@ impl WayMap {
             .and_then(|cell| self.nearest_floor(cell, floor.height_m()))
     }
 
+    /// The lowest floor of `cell` that a player at the height `height_m` can only climb to.
+    pub fn floor_to_climb(&self, cell: Cell, height_m: f32) -> Option<FloorRef> {
+        let edges = height_m + AUTO_STEP_UP_M..=height_m + MAX_CLIMB_M;
+        let index = self
+            .floors(cell)
+            .iter()
+            .position(|floor| edges.contains(&floor.height_m()))?;
+        Some(FloorRef {
+            cell,
+            floor: u8::try_from(index).ok()?,
+        })
+    }
+
+    /// Where the climb toward step `step` of [`STEPS`] from `at` leads, when a player can climb
+    /// there.
+    pub fn climb(&self, at: FloorRef, step: usize) -> Option<FloorRef> {
+        let floor = self.floor(at)?;
+        let way = STEPS.get(step)?;
+        (floor.climbs & (1 << step) != 0)
+            .then(|| [at.cell[0] + way[0], at.cell[1] + way[1]])
+            .and_then(|cell| self.floor_to_climb(cell, floor.height_m()))
+    }
+
     /// The bytes of the file.
     ///
     /// # Errors
@@ -345,7 +411,7 @@ impl WayMap {
             out.write_all(&counts)?;
             for floor in &chunk.floors {
                 let [low, high] = floor.height.to_le_bytes();
-                out.write_all(&[low, high, floor.steps, u8::from(floor.road)])?;
+                out.write_all(&[low, high, floor.steps, floor.climbs, floor.kind as u8])?;
             }
         }
         Ok(out.finish()?)
@@ -392,11 +458,12 @@ impl WayMap {
             }
             let mut floors = Vec::with_capacity(usize::from(end));
             for _ in 0..end {
-                let [low, high, steps, road]: [u8; 4] = array(&mut stream)?;
+                let [low, high, steps, climbs, kind]: [u8; 5] = array(&mut stream)?;
                 floors.push(Floor {
                     height: i16::from_le_bytes([low, high]),
                     steps,
-                    road: road != 0,
+                    climbs,
+                    kind: GroundKind::of(kind).ok_or(WayMapError::GroundKind(kind))?,
                 });
             }
             if map.chunks.insert(key, Chunk { starts, floors }).is_some() {
@@ -435,9 +502,17 @@ mod tests {
         let mut cells = vec![Vec::new(); CHUNK_CELLS];
         cells[0] = vec![Floor {
             steps: 1 << EAST,
-            ..Floor::at(10.0, true)
+            ..Floor::at(10.0, GroundKind::Road)
         }];
-        cells[1] = vec![Floor::at(6.0, false), Floor::at(10.4, false)];
+        cells[1] = vec![
+            Floor::at(6.0, GroundKind::Water),
+            Floor::at(10.4, GroundKind::Land).with_climbs(1 << EAST),
+        ];
+        cells[2] = vec![
+            Floor::at(10.4, GroundKind::Land),
+            Floor::at(12.9, GroundKind::Land),
+            Floor::at(13.2, GroundKind::Land),
+        ];
         let mut map = WayMap::new(CELL_M);
         map.put_chunk([1, 0], &cells);
         map.with_doors(vec![WayDoor {
@@ -472,5 +547,15 @@ mod tests {
         assert_eq!(map.next(next, EAST), None, "no step from there");
         assert_eq!(map.middle(next.cell), [67.0, 1.0]);
         assert!(map.floors([-1, 0]).is_empty(), "outside");
+    }
+
+    #[test]
+    fn a_climb_leads_to_the_lowest_edge_over_the_step() {
+        let map = map();
+        let start = map.nearest_floor([33, 0], 10.4).expect("the ground floor");
+        let top = map.climb(start, EAST).expect("the climb east");
+        assert_eq!((top.cell, top.floor), ([34, 0], 1));
+        assert_eq!(map.climb(top, EAST), None, "no climb from there");
+        assert_eq!(map.floor_to_climb([34, 0], 6.0), None, "too high");
     }
 }

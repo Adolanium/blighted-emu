@@ -1583,13 +1583,15 @@ fn print_map_cut(report: &MapCutReport) {
 
 fn print_way_map(report: &WayMapReport) {
     println!(
-        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road), {} doors",
+        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road, {} water), {} climbs, {} doors",
         report.path.display(),
         report.bytes,
         report.cell_m,
         report.floors,
         report.closed,
         report.roads,
+        report.water,
+        report.climbs,
         report.doors
     );
 }

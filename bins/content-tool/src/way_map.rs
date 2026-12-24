@@ -20,7 +20,8 @@ use nw_content::layout::{
 use nw_content::level_doors::LevelDoors;
 use nw_formats::rigid::Vec3;
 use nw_formats::way_map::{
-    CHUNK_SIDE, DoorName, Floor, MAX_FLOORS, STEPS, WayDoor, WayMap, cells_of,
+    AUTO_STEP_UP_M, CHUNK_SIDE, DoorName, Floor, GroundKind, MAX_FLOORS, STEPS, WayDoor, WayMap,
+    cells_of,
 };
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
@@ -53,9 +54,6 @@ const PLAYER_RADIUS_M: f32 = 0.41;
 const PLAYER_CAPSULE_LINE_M: f32 = 0.8;
 /// The height of a standing player, m.
 const BODY_HEIGHT_M: f32 = PLAYER_CAPSULE_LINE_M + 2.0 * PLAYER_RADIUS_M;
-/// The highest ledge a player walks up with no key, m (the client's player script: the condition
-/// `FUN_142407b90` starts the automatic step-up for a ledge of 0.4 to 0.65 m).
-const AUTO_STEP_UP_M: f32 = 0.65;
 /// The bits of a level entity's id that tell its kind ([`DISTRIBUTION_TAG`]).
 const ENTITY_KIND_BITS: u64 = 0b111;
 /// The heights over the floor at which a wall stops the body, m: just over the step-up and near
@@ -68,8 +66,15 @@ const MAX_RISE_PER_M: f32 = 1.0;
 const MAX_DROP_M: f32 = 1.5;
 /// The floor is looked at this often along a step, m.
 const SAMPLE_M: f32 = 0.5;
-/// Water deeper than this over a floor closes it, m (Inferred: to the chest).
-const DEEP_WATER_M: f32 = 1.2;
+/// How far the feet of a swimmer are under the water's surface, m (Observed: the retail feet at
+/// 18.59 m in the tutorial's sea of 20 m and at 38.59 m in a pool of 40 m). A floor deeper than
+/// this is out of reach: the player swims over it.
+const SWIM_DEPTH_M: f32 = 1.41;
+/// The part of a climb that may be slope and not the edge itself, m: a player climbs an edge and
+/// no steep hill.
+const CLIMB_SLOPE_M: f32 = AUTO_STEP_UP_M;
+/// The profile of a climb is looked at this often, m.
+const CLIMB_SAMPLE_M: f32 = 0.25;
 /// The road share at which a cell is road.
 const ROAD_SHARE: f32 = 0.5;
 /// The most threads the build uses.
@@ -90,6 +95,10 @@ pub struct WayMapReport {
     pub closed: usize,
     /// The floors with a road.
     pub roads: usize,
+    /// The floors in which a player swims.
+    pub water: usize,
+    /// The climbs over an edge.
+    pub climbs: usize,
     /// The doors.
     pub doors: usize,
 }
@@ -325,6 +334,8 @@ fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport {
         floors: 0,
         closed: 0,
         roads: 0,
+        water: 0,
+        climbs: 0,
         doors: map.doors().len(),
     };
     for floor in map
@@ -334,7 +345,9 @@ fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport {
     {
         report.floors += 1;
         report.closed += usize::from(floor.steps == 0);
-        report.roads += usize::from(floor.road);
+        report.climbs += floor.climbs.count_ones() as usize;
+        report.roads += usize::from(floor.kind == GroundKind::Road);
+        report.water += usize::from(floor.kind == GroundKind::Water);
     }
     report
 }
@@ -370,7 +383,10 @@ fn way_map(land: &(impl Land + Sync), regions: &[[f32; 2]], region_m: f32, cell_
                 floors
                     .floors(cell)
                     .iter()
-                    .map(|floor| floor.with_steps(steps_from(land, &floors, cell, *floor)))
+                    .map(|floor| {
+                        let floor = floor.with_steps(steps_from(land, &floors, cell, *floor));
+                        floor.with_climbs(climbs_from(land, &floors, cell, floor))
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()
@@ -413,25 +429,43 @@ fn on_threads<T: Send>(
 /// The floors on which a player stands at `at`, lowest first.
 fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     let [x, y] = at;
-    let water = land.water_at(x, y);
-    let road = land.road_share(x, y) >= ROAD_SHARE;
+    let kind = if land.road_share(x, y) >= ROAD_SHARE {
+        GroundKind::Road
+    } else {
+        GroundKind::Land
+    };
+    let swim = swim_floor(land, at);
+    let fits = |height: f32| {
+        let over = |above: f32| [x, y, height + above];
+        !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
+            && !land.inside_solid(over(BODY_HEIGHT_M / 2.0))
+    };
     let mut floors: Vec<Floor> = Vec::new();
     let mut under = LEVEL_TOP_M;
     while floors.len() < MAX_FLOORS
         && let Some(height) = land.floor_at(x, y, under - FLOOR_SEARCH_ABOVE_M)
         && height < under
     {
-        let over = |above: f32| [x, y, height + above];
-        let deep = water.is_some_and(|surface| surface - height > DEEP_WATER_M);
-        let fits = !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
-            && !land.inside_solid(over(BODY_HEIGHT_M / 2.0));
-        if !deep && fits {
-            floors.push(Floor::at(height, road));
+        if let Some(swim) = swim.filter(|swim| height < *swim) {
+            // Nothing under a swimmer is in reach.
+            if fits(swim) {
+                floors.push(Floor::at(swim, GroundKind::Water));
+            }
+            break;
+        }
+        if fits(height) {
+            floors.push(Floor::at(height, kind));
         }
         under = height - SAME_FLOOR_M;
     }
     floors.reverse();
     floors
+}
+
+/// Where the feet of a swimmer at `at` are, where there is water.
+fn swim_floor(land: &impl Land, at: [f32; 2]) -> Option<f32> {
+    land.water_at(at[0], at[1])
+        .map(|surface| surface - SWIM_DEPTH_M)
 }
 
 /// The step bits of `floor` of `cell` of `map`: the steps a player walks from it.
@@ -453,6 +487,49 @@ fn steps_from(land: &impl Land, map: &WayMap, cell: [i32; 2], floor: Floor) -> u
                 })
         })
         .fold(0, |bits, (step, _)| bits | 1 << step)
+}
+
+/// The climb bits of `floor` of `cell` of `map`: the steps no player walks from it and that lead
+/// over an edge.
+fn climbs_from(land: &impl Land, map: &WayMap, cell: [i32; 2], floor: Floor) -> u8 {
+    let foot = (map.middle(cell), floor.height_m());
+    STEPS
+        .iter()
+        .enumerate()
+        .filter(|(step, way)| {
+            let next = [cell[0] + way[0], cell[1] + way[1]];
+            floor.steps & (1 << step) == 0
+                && map
+                    .floor_to_climb(next, floor.height_m())
+                    .and_then(|top| map.floor(top))
+                    .is_some_and(|top| climbs(land, foot, (map.middle(next), top.height_m())))
+        })
+        .fold(0, |bits, (step, _)| bits | 1 << step)
+}
+
+/// Whether a player climbs from the foot `foot` over one edge to the top `top` (each a place,
+/// east and north, and a height, m): the way up and over the edge is free, and the rise is an
+/// edge and no slope.
+fn climbs(land: &impl Land, foot: ([f32; 2], f32), top: ([f32; 2], f32)) -> bool {
+    let (([x, y], low), ([top_x, top_y], high)) = (foot, top);
+    let (dx, dy) = (top_x - x, top_y - y);
+    let over = high + BODY_HEIGHT_M;
+    let free = !land.solid_between([x, y, low + WALL_HEIGHTS_M[0]], [x, y, over])
+        && WALL_HEIGHTS_M.iter().all(|height| {
+            !land.solid_between([x, y, high + height], [top_x, top_y, high + height])
+        });
+    let samples = (dx.hypot(dy) / CLIMB_SAMPLE_M).ceil().max(1.0) as u32;
+    let mut before = low;
+    let mut edge: f32 = 0.0;
+    for sample in 1..=samples {
+        let part = sample as f32 / samples as f32;
+        let Some(height) = land.floor_at(x + dx * part, y + dy * part, high) else {
+            return false;
+        };
+        edge = edge.max(height - before);
+        before = height;
+    }
+    free && high - low - edge <= CLIMB_SLOPE_M
 }
 
 /// Whether a player walks straight from the floor `from` to the floor `to` (each a place, east
@@ -480,6 +557,7 @@ fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
         let Some(floor) = land.floor_at(at[0], at[1], search) else {
             return false;
         };
+        let floor = swim_floor(land, at).map_or(floor, |swim| swim.max(floor));
         if feet - floor > MAX_DROP_M || floor - feet > AUTO_STEP_UP_M {
             return false;
         }
@@ -520,16 +598,24 @@ mod tests {
     const WALL_X: f32 = 20.0;
     const DOOR_Y: std::ops::Range<f32> = 30.0..34.0;
     const CLIFF_X: f32 = 40.0;
+    const LEDGE_X: f32 = 48.0;
+    const LEDGE_M: f32 = 2.5;
+    const HILL_Y: f32 = 48.0;
     const LAKE_X: f32 = 56.0;
 
-    /// Flat land with a wall at [`WALL_X`] that has a door, a cliff up at [`CLIFF_X`] and a lake
-    /// from [`LAKE_X`] on.
+    /// Flat land with a wall at [`WALL_X`] that has a door, a cliff up at [`CLIFF_X`], a ledge up
+    /// on it at [`LEDGE_X`], which is a steep slope from [`HILL_Y`] on, and a lake from [`LAKE_X`]
+    /// on.
     struct Field;
 
     impl Land for Field {
-        fn floor_at(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+        fn floor_at(&self, x: f32, y: f32, _: f32) -> Option<f32> {
+            let up = (x - LEDGE_X) / OPEN_WORLD_CELL_M;
             Some(if x >= LAKE_X {
                 -5.0
+            } else if x >= LEDGE_X {
+                let slope = if y >= HILL_Y { up.min(1.0) } else { 1.0 };
+                FLOOR_M + 8.0 + LEDGE_M * slope
             } else if x >= CLIFF_X {
                 FLOOR_M + 8.0
             } else {
@@ -579,11 +665,34 @@ mod tests {
     }
 
     #[test]
-    fn deep_water_has_no_floor() {
+    fn a_player_climbs_a_ledge_and_no_cliff_and_no_steep_slope() {
         let map = land();
-        assert!(map.floors(map.cell_at([60.0, 5.0])).is_empty());
+        let climbs = |at: [f32; 2]| {
+            map.floors(map.cell_at(at))
+                .first()
+                .is_some_and(|floor| floor.climbs & 1 != 0)
+        };
+        assert!(climbs([47.0, 5.0]), "the ledge");
+        assert!(!goes_east(&map, [47.0, 5.0]), "no walk leads up");
+        assert!(!climbs([39.0, 5.0]), "the cliff");
+        assert!(!climbs([47.0, 55.0]), "the slope");
+        assert!(!climbs([49.0, 5.0]), "a walk needs no climb");
+    }
+
+    #[test]
+    fn a_player_swims_in_deep_water_and_does_not_climb_out_at_a_cliff() {
+        let map = land();
+        let at = [60.0, 5.0];
+        let [swim] = map.floors(map.cell_at(at)) else {
+            panic!("one floor in the lake");
+        };
+        assert_eq!(swim.kind, GroundKind::Water);
+        assert!((swim.height_m() - (SEA_M - SWIM_DEPTH_M)).abs() < SAMPLE_M);
+        assert!(goes_east(&map, at), "it swims on");
+        assert!(!goes_east(&map, [55.0, 5.0]), "the cliff over the lake");
         let report = report(PathBuf::new(), 0, &map);
         assert_eq!((report.closed, report.roads), (0, 0));
+        assert!(report.water > 0);
     }
 
     #[test]
