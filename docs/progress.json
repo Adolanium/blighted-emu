@@ -7786,6 +7786,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-23",
-  "lastCommit": "68c0bd7c"
+  "updated": "2026-12-24",
+  "lastCommit": "6d1f3c7f"
 }
