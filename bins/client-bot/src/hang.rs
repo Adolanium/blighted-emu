@@ -7,12 +7,14 @@
 use nw_messages::InputPosition;
 use nw_rep_client::own_state::KeptState;
 
-/// The own state numbers of a body in the water and of one in a fall (the first Observed in that
+/// The own body states (layer 0) of a body in the water and of one in a fall (the first Observed in that
 /// live run, in the open sea too; the second in retail, see [`nw_messages::alc`]).
-const SWIM_STATE: u16 = 6;
-const FALL_STATE: u16 = 13;
-/// The own state number of a run (Observed in that live run: both slow bodies had it).
-const RUN_STATE: u16 = 26;
+const SWIM_STATE: u64 = 6;
+const FALL_STATE: u64 = 13;
+/// The own body state of a run (Observed in that live run: both slow bodies had it).
+const RUN_STATE: u64 = 26;
+/// The slayer layer of the whole body.
+const BODY_LAYER: usize = 0;
 /// From this height of the feet over the floor (`distGround`, a byte over 10 m) a body in any
 /// state hangs: 0.25 m, more than a rest on uneven ground (our choice).
 const HANG_DISTANCE: u8 = 7;
@@ -43,8 +45,8 @@ impl Hang {
             Some((at, since_ms)) if stays(at, place) => {
                 if now_ms.saturating_sub(since_ms) > HANG_MS && self.why.is_none() {
                     self.why = Some(format!(
-                        "hangs in state {:?} at ({:.2}, {:.2}, {:.2}) for {} s",
-                        state.number,
+                        "hangs in body state {:?} at ({:.2}, {:.2}, {:.2}) for {} s",
+                        body_state(state),
                         place.x,
                         place.y,
                         place.z(),
@@ -63,10 +65,13 @@ impl Hang {
     }
 }
 
+/// The state of the whole body, slayer layer 0.
+fn body_state(state: &KeptState) -> Option<u64> {
+    state.layers[BODY_LAYER].state
+}
+
 fn is_held(state: &KeptState) -> bool {
-    state
-        .number
-        .is_some_and(|number| [SWIM_STATE, FALL_STATE, RUN_STATE].contains(&number))
+    body_state(state).is_some_and(|state| [SWIM_STATE, FALL_STATE, RUN_STATE].contains(&state))
         || state
             .ground_distance
             .is_some_and(|distance| distance >= HANG_DISTANCE)
@@ -82,11 +87,13 @@ fn stays(at: InputPosition, place: InputPosition) -> bool {
 mod tests {
     use super::*;
 
-    const STAND_STATE: u16 = 1;
+    const STAND_STATE: u64 = 1;
 
-    fn body(number: u16, ground_distance: u8, x: f32) -> KeptState {
+    fn body(state: u64, ground_distance: u8, x: f32) -> KeptState {
+        let mut layers = KeptState::default().layers;
+        layers[BODY_LAYER].state = Some(state);
         KeptState {
-            number: Some(number),
+            layers,
             ground_distance: Some(ground_distance),
             place: InputPosition::from_metres(x, 363.8, 24.9),
             ..KeptState::default()
