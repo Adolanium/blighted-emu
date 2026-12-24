@@ -1,0 +1,217 @@
+name = "watch_object_cinematic"
+action = "watch_object_cinematic"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261008-102517-153-7707ec982541d02c/20261008-102517-153/dtls/ledger.bin"
+connection = "2484517942416:0"
+from_ms = 1791449194649
+to_ms = 1791449200178
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "an object plays a video (interaction kind 81; mask bit 8 names the object): 6606 and the video screen after 0.5 s, then 6542, 2473 and the game view; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 239 pvp_spectatorcam_return_to_self, 252 ui_tooltip_scroll_down_released, 321 move_up, 377 ui_cancel, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6606
+record = 118158
+after_frame = 16
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 118158
+after_frame = 16
+
+[[steps]]
+kind = "frames"
+frames = 58
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 19
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 28
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 23
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6542
+record = 118605
+after_frame = 162
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 118605
+after_frame = 162
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 118605
+after_frame = 162
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

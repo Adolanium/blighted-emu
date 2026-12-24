@@ -1,0 +1,39 @@
+name = "loadout_save"
+action = "loadout_save"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Equipment-bafbfecd6064ed91/Hive Equipment/dtls/ledger.bin"
+connection = "2502780831680:0"
+from_ms = 1782815895781
+to_ms = 1782815896081
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the loadout (checked by the gate)",
+]
+note = "the worn items are saved to a loadout; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5542
+record = 19597
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

@@ -1,0 +1,48 @@
+name = "house_item_remove"
+action = "house_item_remove"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/furniture-a53abde9112ed32a/furniture/dtls/ledger.bin"
+connection = "1365231901888:0"
+from_ms = 1782304232229
+to_ms = 1782304232529
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item (checked by the gate)",
+]
+note = "a furniture item is removed; recorded inputs: 344 PlayerActionMapDisabled, 366 housing_menu_quickpickup, 476 housing_context_menu"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344, 366, 476]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1435
+record = 4268
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false

@@ -1,0 +1,73 @@
+name = "trade_open"
+action = "trade_open"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/trading_between_players-0daabf7f0336d268/dtls/ledger.bin"
+connection = "2200648661632:0"
+from_ms = 1781818548795
+to_ms = 1781818549095
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back; the bot fills the offer, which is empty in every retail opening (35 of 35); the screen goes out as recorded (checked by the gate)",
+]
+note = "the trade window opens after the answer: the performance is left (4881), the screen, the first offer (1437); recorded inputs: 344 PlayerActionMapDisabled, 452 Player_InteractingStorage, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4881
+record = 4859
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4871
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 1437
+record = 4871
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 452]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4873
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

@@ -1,0 +1,143 @@
+name = "read_lore"
+action = "read_lore"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/NH-MSQ-2.2-0bcbadbbe5623e58/ledger.bin"
+connection = "924175296:0"
+from_ms = 1789562113296
+to_ms = 1789562114936
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a lore note is read and closed (interaction kind 47; mask bit 8 names the object): the lore screen (2617) after 0.5 s, then the game view (2617); no 2473 in any of 123 uses; recorded inputs: 7 rotateyaw, 64 ui_interact, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 171 rotate_pitch_mouse, 233 crossbar_option1, 239 pvp_spectatorcam_return_to_self, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 377 ui_cancel, 436 ui_tooltip_scroll_down, 439 rotate_character, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 580 musicalactions_end_tipping_release, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 64, 95, 107, 132, 171, 233, 265, 268, 321, 436, 439, 520, 531, 538, 565, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 321, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 252, 321, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4971
+after_frame = 8
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [239, 344, 377]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 5051
+after_frame = 29
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 239, 377, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false

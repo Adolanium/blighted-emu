@@ -1,0 +1,58 @@
+name = "repair_class"
+action = "repair_class"
+status = "catalog"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261002-184508-050-fc1438439b82584a/20261002-184508-050/dtls/ledger.bin"
+connection = "1601551321472:0"
+from_ms = 1790964254642
+to_ms = 1790964254942
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2079 is made by nw-messages (ItemRepairMsg::encode) in the place of the retail 2549; a failed play is Unknown side, no server fault",
+]
+note = "every damaged item of one item class is repaired. The shape of message 2079 is not from a retail capture (no capture holds one; packet catalog). The frames, the channel and the header are those of a retail item lock call (2549), of the same component and from the same open bag screen; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2079
+record = 467754
+after_frame = 3
+made = "repair_class"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344, 578, 585]
+stretch = false

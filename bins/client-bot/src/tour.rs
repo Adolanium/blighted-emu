@@ -1,0 +1,1847 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The tour of a bot: the systems of the game that no quest asks for, one stop after the other
+//! ([`STOPS`]). A stop is a list of acts, each one built recipe with the bot's own values, played
+//! in the open world or at a counter of a town that stays open for them.
+//!
+//! An act that the bot cannot do yet (no item for it, too few coins) puts its stop off for
+//! [`AGAIN_MS`]; the report says why. What an act must bring is checked as for every recipe
+//! ([`crate::verdict`]).
+
+use std::sync::Arc;
+
+use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::player_builds::PlayerBuilds;
+use nw_formats::quest_guide::{GuideObject, ServiceKind};
+use nw_messages::buildables::GuildCrest;
+use nw_messages::contracts::{
+    CHARACTER_PARTICIPANT_TYPE, COMPLETE_CONTRACT_TYPE_INDEX, CREATE_CONTRACT_TYPE_INDEX,
+    CREATE_ITEM_BLOCK_LEN, ContractKind, CreateOrder,
+    LOOKUP_CONTRACTS_TYPE_INDEX as LOOKUP_BY_ID_TYPE_INDEX, Participant, reason,
+};
+use nw_messages::facet::{
+    EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
+    UNEQUIP_ITEM_TYPE_INDEX,
+};
+use nw_messages::item_calls::{
+    GIVE_ITEM_TYPE_INDEX, GIVE_ITEMS_BY_CLASS_TYPE_INDEX, ItemRef, LOCATION_BAG,
+    REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX, RENAME_LOADOUT_TYPE_INDEX,
+    SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX, SWITCH_TO_LOADOUT_TYPE_INDEX, TAKE_ITEM_TYPE_INDEX,
+    TAKE_ITEMS_BY_CLASS_TYPE_INDEX,
+};
+use nw_messages::item_descriptor::ShortItemDescriptor;
+use nw_messages::item_repair::{INITIATE_REPAIR_TYPE_INDEX, REPAIR_ALL_ITEM_CLASS_TYPE_INDEX};
+use nw_messages::lookups::LOOKUP_CONTRACTS_TYPE_INDEX as LOOKUP_OWN_TYPE_INDEX;
+use nw_messages::mount::{CHANGE_MOUNT_TYPE_INDEX, RENAME_MOUNT_TYPE_INDEX};
+use nw_messages::paperdoll::slot;
+use nw_messages::points_client::{
+    MASTERY_TREE_RESPEC_TYPE_INDEX, SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX,
+};
+use nw_messages::seasons::{REDEEM_REWARD_TYPE_INDEX, STAMP_SQUARE_TYPE_INDEX};
+use nw_messages::social::SocialCall;
+use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
+use nw_messages::social::guilds::{
+    CREATE_GUILD_TYPE_INDEX, DEPOSIT_TYPE_INDEX, EDIT_MOTD_TYPE_INDEX, GuildCall,
+    LIST_BY_CLAIMS_TYPE_INDEX, LIST_BY_MEMBERS_TYPE_INDEX, LIST_BY_NAME_TYPE_INDEX, ListOrder,
+    NAME_AVAILABILITY_TYPE_INDEX, WITHDRAW_TYPE_INDEX,
+};
+use nw_messages::title_choice::SET_TITLE_TYPE_INDEX;
+use nw_messages::travel::{
+    ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
+    MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, PLACE_STRUCTURE_TYPE_INDEX,
+    REMOVE_ITEM_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX, SET_WAYPOINT_TYPE_INDEX,
+    TAXES_DUE_REQUEST_TYPE_INDEX,
+};
+use nw_messages::travel_states::OwnedHouse;
+use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
+
+use crate::brain::distance;
+use crate::errand::{Counter, Errands, ObjectUse, Scene};
+use crate::quest::QuestNext;
+use crate::rng::Rng;
+use crate::sends::{Choices, Fill, ObjectRef};
+
+/// The time between two acts of a stop, ms: the answer of the first one must come.
+const ACT_PAUSE_MS: u64 = 3_000;
+/// The time before the bot plays the way to a stop again, ms: the server must take it into the
+/// house or out of it first.
+const WAY_AGAIN_MS: u64 = 10_000;
+/// How long a stop the bot cannot do yet is put off, ms.
+const AGAIN_MS: u64 = 300_000;
+
+/// What an act plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Act {
+    /// The recipe.
+    pub recipe: &'static str,
+    /// The bot's own values in it.
+    pub choices: Choices,
+    /// Of a move: the place it goes to (east and north, m) and how long its run holds, ms
+    /// (`None`: as retail played it).
+    pub toward: Option<([f32; 2], Option<u64>)>,
+}
+
+/// What an act does next.
+#[derive(Debug, Clone, PartialEq)]
+enum Doing {
+    /// It plays a recipe and is over.
+    Play(Act),
+    /// It walks to this place (east and north, m) until within the distance, m, and goes on.
+    Walk([f32; 2], f32),
+    /// It waits for the server.
+    Wait,
+    /// The world shows its result: it is over.
+    Seen,
+    /// The world does not show its result: it is over, and the report says why.
+    Failed(String),
+}
+
+/// What an act leaves for the acts after it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Notes {
+    /// What the client's tables say of each item a character can wear.
+    items: Option<Arc<PlayerBuilds>>,
+    /// The own place and health when a swim or a fall started, and the time, ms.
+    start: Option<([f32; 3], f32, u64)>,
+    /// The worn item the bot took off: its slot and its instance.
+    taken_off: Option<(u32, [u8; RAW_ID_LEN])>,
+    /// The stack the bot put into the storage.
+    stored: Option<[u8; RAW_ID_LEN]>,
+    /// When the last recipe started, ms.
+    played_ms: u64,
+    /// The title the bot asked for.
+    title: Option<u32>,
+    /// The ability pool the bot reset.
+    pool: Option<u32>,
+    /// The square of the season card the bot stamped, and the rerolls and the filled cards
+    /// before its last season call.
+    square: Option<[u8; 2]>,
+    rerolls: u8,
+    cards_done: u16,
+    /// The furniture the bot placed last before its last placement.
+    furniture: Option<u16>,
+}
+
+/// What an act plays in a scene, or why the bot cannot do it now.
+type ActOf = fn(&Scene<'_>, &mut Notes) -> Result<Doing, String>;
+
+/// Where the acts of a stop are played.
+#[derive(Debug, Clone, Copy)]
+enum At {
+    /// Anywhere.
+    Anywhere,
+    /// At a counter that stays open for them.
+    Counter(Counter),
+    /// Anywhere, once the bot has a house: it buys one first.
+    HouseOwner,
+    /// In the bot's first house. It goes in for an item of its bag that the test takes, or for
+    /// nothing in its bag.
+    InHouse(Option<fn(u32) -> bool>),
+    /// At this place, east and north, m.
+    Place([f32; 2]),
+}
+
+/// One stop.
+#[derive(Debug, Clone, Copy)]
+struct Stop {
+    name: &'static str,
+    at: At,
+    acts: &'static [ActOf],
+}
+
+/// The emote of the stop (free for every player in the client's emote table).
+const WAVE: &str = "Emote_Wave";
+/// How far east of the bot its map marker goes, m.
+const WAYPOINT_EAST_M: f32 = 40.0;
+/// The name the bot gives its mount.
+const MOUNT_NAME: &str = "Scout";
+/// The gear set the bot works with (retail used the sets 1 to 6) and its name.
+const LOADOUT: u8 = 1;
+const LOADOUT_NAME: &str = "Tour";
+/// The worn slots of which the bot takes one off and wears it again.
+const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
+/// "Any bag slot" of an unequip (retail: `0xffffffff` in each unequip to the bag).
+const ANY_BAG_SLOT: u32 = u32::MAX;
+/// The UI item class of armor (`eItemClass_UI_Armor`).
+const ARMOR_CLASS: u64 = 72;
+/// The weapon slots a swap changes (retail: 24 and 25).
+const WEAPON_SLOTS: [u32; 2] = [slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2];
+/// The UI item class that goes into the storage and back (Observed: the most frequent class of
+/// the retail 2945 and 2946; its name is Unknown).
+const STORED_CLASS: u64 = 92;
+/// The item, the units, the price (hundredths of a coin) and the days of the bot's buy order.
+const ORDER_ITEM: &str = "WoodT1";
+const ORDER_COUNT: u32 = 1;
+const ORDER_PRICE: u64 = 1;
+const ORDER_DAYS: u32 = 1;
+/// The most contracts of a search the bot reads again.
+const MOST_READ: usize = 10;
+/// The territory ids whose standing the bot looks for a point in: a standing is the CRC-32 of the
+/// id's digits (Observed: the retail 4040 name the territories 2 to 17 this way).
+const TERRITORIES: std::ops::RangeInclusive<u32> = 2..=20;
+/// The standing bonus the bot takes (Observed: 20 of 177 retail picks).
+const STANDING_BONUS: &str = "TB_GainXP";
+/// The camp of a new player (Observed: a retail placement names it as its skin).
+const FIRST_CAMP: &str = "CampT1";
+/// How far north of the bot its camp goes, m.
+const CAMP_NORTH_M: f32 = 2.0;
+/// The rotation of the camp: none.
+const CAMP_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// A company name: these words, then letters of the bot's own.
+const COMPANY_NAME: &str = "The Tour";
+const COMPANY_NAME_LETTERS: usize = 5;
+const LETTERS: u64 = 26;
+const COMPANY_NOTE: &str = "Welcome";
+/// The coins the bot pays into the company and takes out again, hundredths.
+const TREASURY_COINS: u64 = 100;
+/// The companies of one page of a list (retail: 20 in every list call).
+const COMPANIES_PER_PAGE: u16 = 20;
+
+/// How far the bot goes for a stop at a place, and how near counts as there, m.
+const MOST_WAY_M: f32 = 1_500.0;
+const NEAR_PLACE_M: f32 = 25.0;
+const ARRIVE_M: f32 = 1.5;
+/// The recipe that walks on straight.
+const WALK_RECIPE: &str = "walk_forward";
+/// The pool of the retail swim capture (`Swimming-53e93f2e030af49a` 83.0 to 103.0 s): its bank,
+/// the place in the water where the player came down, the far side it swam to, the edge where
+/// it climbed out and the place behind the edge; east and north, m.
+const POOL_BANK: [f32; 2] = [2331.3, 4288.3];
+const POOL_WATER: [f32; 2] = [2327.2, 4284.4];
+const POOL_FAR_SIDE: [f32; 2] = [2318.0, 4281.0];
+const POOL_EDGE: [f32; 2] = [2326.8, 4292.2];
+const POOL_BEHIND_EDGE: [f32; 2] = [2321.0, 4291.2];
+/// The height of a player who swims in it, m (Observed: 38.59 in the middle, 38.53 at the edge),
+/// how far the bot's may be from it, and how much higher the land is (Observed: 40.50).
+const POOL_HEIGHT_M: f32 = 38.59;
+const SWIM_TOLERANCE_M: f32 = 0.3;
+const CLIMB_M: f32 = 1.5;
+/// How long the bot swims, ms, and how far it must come, m (Observed: 2 to 3 m a second).
+const SWIM_MS: u64 = 4_000;
+const SWIM_M: f32 = 4.0;
+/// The time the walk into the water takes, ms.
+const INTO_WATER_MS: u64 = 1_500;
+/// The ledge of a retail fall (`gather_node_20260912_233949` 631.4 to 633.0 s: the player ran
+/// off it at height 74.5 and landed at 62.2, and the 3601 of the fall took 302.7 of its
+/// health, 2.9 %): the place before it and the foot, east and north, m.
+const LEDGE_TOP: [f32; 2] = [7081.6, 2488.1];
+const LEDGE_FOOT: [f32; 2] = [7071.0, 2499.9];
+/// How long the bot walks to go over it, ms, and how much lower it must be then, m.
+const LEDGE_WALK_MS: u64 = 3_500;
+const LEDGE_DROP_M: f32 = 11.0;
+/// The longest wait for the loss of health after it, ms.
+const FALL_RESULT_MS: u64 = 10_000;
+/// The longest wait for the result of an act, ms (Observed: 30 to 70 ms after each of these calls).
+const RESULT_MS: u64 = 10_000;
+/// The season of the client data, its first reward and that reward's index: the reward of level
+/// 0, which needs no season experience (`JavelinData_SeasonPassData_Season10`; Observed: a
+/// player took it at 756.2 s of `3v3-dca09bb2aac4aa87`).
+const SEASON: &str = "Season10";
+const SEASON_REWARD: &str = "S10_BattlePass_Free_00";
+const SEASON_REWARD_INDEX: usize = 0;
+/// The task and the wild flag of a stamp that uses a wild stamp (Observed in each of the retail
+/// 5645 bodies whose stamp became a wild one: the task 0, the row, the column, 1).
+const WILD_TASK: u8 = 0;
+const WILD_STAMP: u8 = 1;
+/// The recipes of the way into an own house and out of it, and the interaction kind and the name
+/// of the way in (proof in the recipes).
+const HOUSE_ENTER_RECIPE: &str = "house_enter";
+const HOUSE_LEAVE_RECIPE: &str = "house_leave";
+const HOUSE_ENTER_KIND: u8 = 58;
+const HOUSE_NAME: &str = "@ui_housing";
+/// The client item index of the first and the last row of the housing item tables.
+const HOUSE_ITEMS: std::ops::RangeInclusive<u32> = 45_539..=46_639;
+const NO_HOUSE_ITEM: &str = "the bag has no such housing item";
+/// The client item indexes of the housing items with a `HousingStatusEffect`: the trophies.
+const TROPHIES: [std::ops::RangeInclusive<u32>; 6] = [
+    45_776..=45_835,
+    46_601..=46_601,
+    46_608..=46_609,
+    46_614..=46_616,
+    46_620..=46_620,
+    46_622..=46_622,
+];
+/// Two places of furniture on the floor of the two types of house where retail players placed
+/// some, in the frame of the house: 27.20 and 39.10 s of `furniture-a53abde9112ed32a`, 248.96 and
+/// 259.56 s of `20261010-125035-658-1c978e6f6f069083`. That a house of the same type in another
+/// town has the same floor is Inferred.
+const FLOOR_PLACES: [(&str, [ItemPlacement; 2]); 2] = [
+    (
+        "HouseTypeTier1",
+        [
+            floor_place([-0.255_859, -1.217_041, 5.754_593], [0.967_460, 0.255_766]),
+            floor_place([-2.019_531, 1.572_998, 5.753_906], [0.977_553, 0.212_956]),
+        ],
+    ),
+    (
+        "HouseTypeTier4",
+        [
+            floor_place([-3.539_551, 2.041_504, -0.190_262], [0.933_592, -0.359_458]),
+            floor_place([-4.918_457, 3.583_008, -0.189_728], [0.933_592, -0.359_458]),
+        ],
+    ),
+];
+
+/// A placement at `position` that turns around the vertical axis by the quaternion's `turn` (z
+/// and w).
+const fn floor_place(position: [f32; 3], turn: [f32; 2]) -> ItemPlacement {
+    let [z, w] = turn;
+    ItemPlacement {
+        position,
+        rotation: [0.0, 0.0, z, w],
+    }
+}
+
+/// The stops, in the order the bot does them.
+const STOPS: &[Stop] = &[
+    Stop {
+        name: "emote",
+        at: At::Anywhere,
+        acts: &[wave],
+    },
+    Stop {
+        name: "waypoint",
+        at: At::Anywhere,
+        acts: &[waypoint],
+    },
+    Stop {
+        name: "mount",
+        at: At::Anywhere,
+        acts: &[mount_pick, mount_rename],
+    },
+    Stop {
+        name: "gear",
+        at: At::Anywhere,
+        acts: &[take_off, wear_again, swap_weapons],
+    },
+    Stop {
+        name: "loadout",
+        at: At::Anywhere,
+        acts: &[loadout_save, loadout_rename, loadout_use, loadout_clear],
+    },
+    Stop {
+        name: "salvage",
+        at: At::Anywhere,
+        acts: &[salvage],
+    },
+    Stop {
+        name: "repair item",
+        at: At::Anywhere,
+        acts: &[take_off_damaged, repair_item, wear_again],
+    },
+    Stop {
+        name: "repair kit",
+        at: At::Anywhere,
+        acts: &[take_off_for_kit, repair_kit, wear_again],
+    },
+    Stop {
+        name: "repair class",
+        at: At::Anywhere,
+        acts: &[take_off_damaged, repair_class, wear_again],
+    },
+    Stop {
+        name: "repair worn",
+        at: At::Anywhere,
+        acts: &[repair_worn],
+    },
+    Stop {
+        name: "standing",
+        at: At::Anywhere,
+        acts: &[standing_point],
+    },
+    Stop {
+        name: "storage",
+        at: At::Counter(Counter::Service(ServiceKind::Storage)),
+        acts: &[store, take_back, store_class, take_class_back],
+    },
+    Stop {
+        name: "trading post",
+        at: At::Counter(Counter::TradingPost),
+        acts: &[read_contracts, post_order, own_contracts, cancel_order],
+    },
+    Stop {
+        name: "pvp flag",
+        at: At::Anywhere,
+        acts: &[pvp_flag, pvp_flag],
+    },
+    Stop {
+        name: "camp",
+        at: At::Anywhere,
+        acts: &[camp, camp_skin, camp_cancel],
+    },
+    Stop {
+        name: "company",
+        at: At::Anywhere,
+        acts: &[
+            company_name_check,
+            company_create,
+            company_message,
+            company_list_name,
+            company_list_members,
+            company_list_claims,
+            company_deposit,
+            company_withdraw,
+            company_leave,
+        ],
+    },
+    Stop {
+        name: "house",
+        at: At::HouseOwner,
+        acts: &[
+            house_residents,
+            house_taxes_due,
+            house_pay_taxes,
+            house_travel,
+        ],
+    },
+    Stop {
+        name: "title",
+        at: At::Anywhere,
+        acts: &[titles_ask, title_set, title_seen],
+    },
+    Stop {
+        name: "mastery respec",
+        at: At::Anywhere,
+        acts: &[respec_mastery, mastery_seen],
+    },
+    Stop {
+        name: "attribute respec",
+        at: At::Anywhere,
+        acts: &[respec_attributes, attributes_seen],
+    },
+    Stop {
+        name: "season reward",
+        at: At::Anywhere,
+        acts: &[season_reward, season_reward_seen],
+    },
+    Stop {
+        name: "season stamp",
+        at: At::Anywhere,
+        acts: &[season_stamp, season_stamp_seen],
+    },
+    Stop {
+        name: "season reroll",
+        at: At::Anywhere,
+        acts: &[season_reroll, season_reroll_seen],
+    },
+    Stop {
+        name: "season card",
+        at: At::Anywhere,
+        acts: &[season_card, season_card_seen],
+    },
+    Stop {
+        name: "furniture",
+        at: At::InHouse(Some(is_furniture)),
+        acts: &[
+            furniture_place,
+            placed_seen,
+            furniture_move,
+            furniture_remove,
+            removed_seen,
+        ],
+    },
+    Stop {
+        name: "trophy",
+        at: At::InHouse(Some(is_trophy)),
+        acts: &[trophy_place, placed_seen],
+    },
+    Stop {
+        name: "swim",
+        at: At::Place(POOL_BANK),
+        acts: &[into_water, swim, swim_seen, to_edge, climb_out, climb_seen],
+    },
+    Stop {
+        name: "fall",
+        at: At::Place(LEDGE_TOP),
+        acts: &[to_ledge, over_ledge, fall_seen],
+    },
+    Stop {
+        name: "house end",
+        at: At::InHouse(None),
+        acts: &[house_abandon, house_gone],
+    },
+];
+
+/// The play of `recipe` with the bot's own values `fills`.
+fn play(recipe: &'static str, fills: Vec<(u64, Fill)>) -> Doing {
+    Doing::Play(Act {
+        recipe,
+        choices: Choices {
+            fills,
+            ..Choices::default()
+        },
+        toward: None,
+    })
+}
+
+/// The play of `recipe` toward `to` for `hold_ms`.
+fn move_on(recipe: &'static str, to: [f32; 2], hold_ms: Option<u64>) -> Doing {
+    Doing::Play(Act {
+        recipe,
+        choices: Choices::default(),
+        toward: Some((to, hold_ms)),
+    })
+}
+
+/// A new id of a request; the answer repeats it.
+fn request_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
+    let mut rng = Rng::new(own_entity(scene)? ^ scene.now_ms);
+    let mut id = [0; RAW_ID_LEN];
+    for half in id.chunks_mut(size_of::<u64>()) {
+        half.copy_from_slice(&rng.next().to_be_bytes());
+    }
+    Ok(id)
+}
+
+fn own_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
+    scene
+        .world
+        .holdings()
+        .own_id()
+        .ok_or_else(|| "the own entity is not known".to_owned())
+}
+
+fn own_entity(scene: &Scene<'_>) -> Result<u64, String> {
+    own_id(scene).map(|id| facet_of_raw_id(&id))
+}
+
+/// The own place, m.
+fn own_place(scene: &Scene<'_>) -> Result<[f32; 3], String> {
+    scene
+        .world
+        .own_place()
+        .map(|place| [place.x, place.y, place.z()])
+        .ok_or_else(|| "the own place is not known".to_owned())
+}
+
+/// The first stack of the bag that `wanted` takes, with its bag slot.
+fn bag_stack<'a>(
+    scene: &Scene<'a>,
+    wanted: impl Fn(&ItemRecord) -> bool,
+) -> Option<(u32, &'a ItemRecord)> {
+    scene
+        .world
+        .bag()
+        .iter()
+        .enumerate()
+        .find(|(_, item)| item.quantity > 0 && wanted(item))
+        .and_then(|(at, item)| Some((u32::try_from(at).ok()?, item)))
+}
+
+fn wave(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(Doing::Play(Act {
+        recipe: "emote",
+        choices: Choices {
+            emote: Some(lowercase_crc32(WAVE)),
+            // The chat line holds the localized text of the emote.
+            left_out: vec![SEND_CHAT_MESSAGE_TYPE_INDEX],
+            ..Choices::default()
+        },
+        toward: None,
+    }))
+}
+
+fn waypoint(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let [x, y, z] = own_place(scene)?;
+    let marker = Fill::Place([x + WAYPOINT_EAST_M, y, z]);
+    Ok(play("waypoint", vec![(SET_WAYPOINT_TYPE_INDEX, marker)]))
+}
+
+fn own_mount(scene: &Scene<'_>) -> Result<u32, String> {
+    let mount = scene.world.own_mount();
+    mount.ok_or_else(|| "the bot has no mount".to_owned())
+}
+
+fn mount_pick(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let mount = Fill::Mount(own_mount(scene)?);
+    Ok(play("mount_pick", vec![(CHANGE_MOUNT_TYPE_INDEX, mount)]))
+}
+
+fn mount_rename(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let name = Fill::MountName {
+        mount: own_mount(scene)?,
+        name: MOUNT_NAME.to_owned(),
+    };
+    Ok(play("mount_rename", vec![(RENAME_MOUNT_TYPE_INDEX, name)]))
+}
+
+fn take_off(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    take_off_armor(scene, notes, |_, _| true, "the bot wears no armor")
+}
+
+/// Puts the first worn armor whose slot `wanted` takes into the bag, or fails with `missing`.
+fn take_off_armor(
+    scene: &Scene<'_>,
+    notes: &mut Notes,
+    wanted: impl Fn(u32, &ItemRecord) -> bool,
+    missing: &str,
+) -> Result<Doing, String> {
+    if scene.world.bag_full() {
+        return Err("the bag is full".to_owned());
+    }
+    let (slot, item) = ARMOR_SLOTS
+        .into_iter()
+        .filter_map(|slot| Some((slot, scene.world.worn(slot)?)))
+        .find(|(slot, item)| wanted(*slot, item))
+        .ok_or(missing)?;
+    notes.taken_off = Some((slot, item.instance));
+    let unequip = Fill::Unequip {
+        slot,
+        bag_slot: ANY_BAG_SLOT,
+        quantity: item.quantity,
+    };
+    Ok(play(
+        "unequip_item",
+        vec![(UNEQUIP_ITEM_TYPE_INDEX, unequip)],
+    ))
+}
+
+fn wear_again(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (equip_slot, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
+    let (bag_slot, _) = bag_stack(scene, |item| item.instance == instance)
+        .ok_or("the item the bot took off is not in the bag")?;
+    let equip = Fill::Equip {
+        bag_slot,
+        equip_slot,
+        instance,
+    };
+    Ok(play("equip_item", vec![(EQUIP_ITEM_TYPE_INDEX, equip)]))
+}
+
+/// Fails while the bot has no repair parts or no coins: the client then sends no repair.
+fn may_pay_repair(scene: &Scene<'_>) -> Result<(), String> {
+    if scene.world.repair_parts() == (0, 0) {
+        Err("the bot has no repair parts".to_owned())
+    } else if scene.world.coins() == 0 {
+        Err("the bot has no coins".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether play damaged the worn item in paperdoll slot `slot`.
+fn is_damaged(scene: &Scene<'_>, slot: u32) -> bool {
+    let durability = scene.world.worn_durability(slot);
+    durability.is_some_and(|(now, full)| now < full)
+}
+
+/// Puts a worn armor that play damaged into the bag: retail names only bag items in the item
+/// calls of this component (2549, 26 of 26 bodies).
+fn take_off_damaged(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    may_pay_repair(scene)?;
+    let damaged = |slot, _: &ItemRecord| is_damaged(scene, slot);
+    take_off_armor(scene, notes, damaged, "no worn armor is damaged yet")
+}
+
+/// Puts a damaged worn armor into the bag whose tier has a repair kit there: a kit repairs an
+/// item of its own tier (the client's check `FUN_142eb1190`).
+fn take_off_for_kit(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let items = notes
+        .items
+        .clone()
+        .ok_or("the bot has no item table with the tiers")?;
+    let fits = |slot, item: &ItemRecord| {
+        let tier = items.gear.get(&item.item_index).map(|gear| gear.tier);
+        is_damaged(scene, slot) && scene.world.repair_kits().any(|(kit, _)| Some(kit) == tier)
+    };
+    take_off_armor(
+        scene,
+        notes,
+        fits,
+        "no worn armor is damaged and has a repair kit of its tier in the bag",
+    )
+}
+
+/// The repair `recipe` of the item the bot took off.
+fn repair_taken_off(
+    scene: &Scene<'_>,
+    notes: &Notes,
+    recipe: &'static str,
+) -> Result<Doing, String> {
+    const NO_EXTRA: u32 = 0;
+    let (_, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
+    let (slot, _) = bag_stack(scene, |item| item.instance == instance)
+        .ok_or("the item the bot took off is not in the bag")?;
+    let item = Fill::RepairItem(ItemRef {
+        location: LOCATION_BAG,
+        slot,
+        instance,
+        extra: NO_EXTRA,
+    });
+    Ok(play(recipe, vec![(INITIATE_REPAIR_TYPE_INDEX, item)]))
+}
+
+fn repair_item(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    repair_taken_off(scene, notes, "repair_item")
+}
+
+fn repair_kit(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    repair_taken_off(scene, notes, "repair_kit")
+}
+
+/// The repair of the bag's armor: the item the bot took off is one.
+fn repair_class(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let class = Fill::ItemClass(ARMOR_CLASS);
+    Ok(play(
+        "repair_class",
+        vec![(REPAIR_ALL_ITEM_CLASS_TYPE_INDEX, class)],
+    ))
+}
+
+fn repair_worn(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    may_pay_repair(scene)?;
+    if scene.world.worn_damage() == 0 {
+        return Err("no worn item is damaged yet".to_owned());
+    }
+    Ok(play("repair_all", Vec::new()))
+}
+
+fn swap_weapons(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let worn = |slot| {
+        let item = scene.world.worn(slot).map(|item| item.instance);
+        item.ok_or("the bot does not wear two weapons")
+    };
+    let [first, second] = WEAPON_SLOTS;
+    let swap = Fill::Swap {
+        slots: WEAPON_SLOTS,
+        instances: [worn(first)?, worn(second)?],
+    };
+    Ok(play("swap_items", vec![(SWAP_ITEMS_TYPE_INDEX, swap)]))
+}
+
+fn loadout_save(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let saved = (SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX, Fill::Loadout(LOADOUT));
+    Ok(play("loadout_save", vec![saved]))
+}
+
+fn loadout_rename(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let name = Fill::LoadoutName {
+        loadout: LOADOUT,
+        name: LOADOUT_NAME.to_owned(),
+    };
+    Ok(play(
+        "loadout_rename",
+        vec![(RENAME_LOADOUT_TYPE_INDEX, name)],
+    ))
+}
+
+fn loadout_use(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let worn = (SWITCH_TO_LOADOUT_TYPE_INDEX, Fill::Loadout(LOADOUT));
+    Ok(play("loadout_use", vec![worn]))
+}
+
+fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let cleared = (
+        REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX,
+        Fill::Loadout(LOADOUT),
+    );
+    Ok(play("loadout_clear", vec![cleared]))
+}
+
+/// The salvage of the bag's gear of the lowest gear score.
+fn salvage(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let gear = |item: &ItemRecord| item.max_durability > 0;
+    let lowest = scene
+        .world
+        .bag()
+        .iter()
+        .filter(|item| item.quantity > 0 && gear(item))
+        .map(|item| item.gear_score)
+        .min()
+        .ok_or("the bag has no gear to salvage")?;
+    let (bag_slot, item) = bag_stack(scene, |item| gear(item) && item.gear_score == lowest)
+        .ok_or("the bag has no gear to salvage")?;
+    let salvage = Fill::Salvage {
+        bag_slot,
+        instance: item.instance,
+        quantity: item.quantity,
+    };
+    Ok(play(
+        "salvage",
+        vec![(INITIATE_SALVAGE_TYPE_INDEX, salvage)],
+    ))
+}
+
+fn standing_point(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let standing = TERRITORIES
+        .map(|territory| lowercase_crc32(&territory.to_string()))
+        .find(|standing| {
+            scene
+                .world
+                .pool_points(*standing)
+                .is_some_and(|points| points > 0)
+        })
+        .ok_or("no territory has an unspent standing point")?;
+    let point = Fill::StandingPoint {
+        standing,
+        point: lowercase_crc32(STANDING_BONUS),
+    };
+    Ok(play(
+        "spend_standing_point",
+        vec![(SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX, point)],
+    ))
+}
+
+/// The own storage, as the storage calls name it.
+fn storage(scene: &Scene<'_>) -> Result<nw_messages::ContainerRef, String> {
+    let storage = scene.world.holdings().storage_ref();
+    storage.ok_or_else(|| "the own entity is not known".to_owned())
+}
+
+/// Puts one whole stack of something that is not gear into the storage.
+fn store(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (_, item) =
+        bag_stack(scene, |item| item.max_durability == 0).ok_or("the bag has no stack to store")?;
+    notes.stored = Some(item.instance);
+    let stack = Fill::MoveStack {
+        container: storage(scene)?,
+        instance: item.instance,
+        quantity: item.quantity,
+    };
+    Ok(play("storage_put", vec![(GIVE_ITEM_TYPE_INDEX, stack)]))
+}
+
+/// Takes the stack back. A stack that joined another one in the storage has no own instance any
+/// more.
+fn take_back(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let instance = notes.stored.ok_or("the bot stored nothing")?;
+    let item = scene
+        .world
+        .holdings()
+        .stored(&instance)
+        .ok_or("the stored stack is not in the storage list")?;
+    let stack = Fill::MoveStack {
+        container: storage(scene)?,
+        instance,
+        quantity: item.quantity,
+    };
+    Ok(play("storage_take", vec![(TAKE_ITEM_TYPE_INDEX, stack)]))
+}
+
+fn stored_class(scene: &Scene<'_>) -> Result<Fill, String> {
+    Ok(Fill::MoveClass {
+        container: storage(scene)?,
+        class: STORED_CLASS,
+    })
+}
+
+fn store_class(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let class = (GIVE_ITEMS_BY_CLASS_TYPE_INDEX, stored_class(scene)?);
+    Ok(play("storage_put_class", vec![class]))
+}
+
+fn take_class_back(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let class = (TAKE_ITEMS_BY_CLASS_TYPE_INDEX, stored_class(scene)?);
+    Ok(play("storage_take_class", vec![class]))
+}
+
+/// Reads the first contracts of the search again, as the client does for the ones it shows.
+fn read_contracts(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let found = scene.world.holdings().found();
+    if found.is_empty() {
+        return Err("the trading post showed no contract".to_owned());
+    }
+    let ids = Fill::Contracts {
+        ids: found.iter().take(MOST_READ).copied().collect(),
+        lookup: request_id(scene)?,
+    };
+    Ok(play("market_lookup", vec![(LOOKUP_BY_ID_TYPE_INDEX, ids)]))
+}
+
+fn own_contracts(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let own = Fill::OwnContracts {
+        participant: Participant {
+            id: own_id(scene)?,
+            kind: CHARACTER_PARTICIPANT_TYPE,
+        },
+        lookup: request_id(scene)?,
+    };
+    Ok(play("market_own", vec![(LOOKUP_OWN_TYPE_INDEX, own)]))
+}
+
+fn post_order(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let order = Fill::Order {
+        order: CreateOrder {
+            kind: ContractKind::Buy.value(),
+            price: ORDER_PRICE,
+            count: ORDER_COUNT,
+            days: ORDER_DAYS,
+            item_crc: lowercase_crc32(ORDER_ITEM),
+            item_block: [0; CREATE_ITEM_BLOCK_LEN],
+        },
+        request: request_id(scene)?,
+    };
+    Ok(play(
+        "market_order",
+        vec![(CREATE_CONTRACT_TYPE_INDEX, order)],
+    ))
+}
+
+fn cancel_order(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let order = scene
+        .world
+        .holdings()
+        .orders()
+        .first()
+        .ok_or("the bot has no open order")?;
+    let cancel = Fill::Deal {
+        contract: order.id,
+        request: request_id(scene)?,
+        kind: order.kind.value(),
+        count: order.quantity,
+        reason: reason::CANCELED,
+        // A cancel names no item (5 of 5 retail cancels).
+        item: ShortItemDescriptor {
+            item_crc: 0,
+            quantity: 1,
+            gear_score: 0,
+            perks: Vec::new(),
+        },
+    };
+    Ok(play(
+        "market_deal",
+        vec![(COMPLETE_CONTRACT_TYPE_INDEX, cancel)],
+    ))
+}
+
+fn pvp_flag(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    faction_member(scene)?;
+    Ok(play("pvp_flag", Vec::new()))
+}
+
+/// Whether the bot has a faction, which the flag and a company need.
+fn faction_member(scene: &Scene<'_>) -> Result<(), String> {
+    if scene.world.faction() == 0 {
+        return Err("the bot has no faction".to_owned());
+    }
+    Ok(())
+}
+
+/// The camp skin in use, or the first camp.
+fn own_camp_skin(scene: &Scene<'_>) -> u32 {
+    let skin = scene.world.holdings().camp_skin();
+    skin.unwrap_or_else(|| lowercase_crc32(FIRST_CAMP))
+}
+
+fn camp(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let [x, y, z] = own_place(scene)?;
+    let camp = Fill::Camp {
+        place: [x, y + CAMP_NORTH_M, z],
+        rotation: CAMP_ROTATION,
+        skin: own_camp_skin(scene),
+        own_id: own_id(scene)?,
+    };
+    Ok(play("camp", vec![(PLACE_STRUCTURE_TYPE_INDEX, camp)]))
+}
+
+fn camp_skin(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    if !scene.world.holdings().camped() {
+        return Err("the bot has no camp".to_owned());
+    }
+    let skin = Fill::CampSkin(own_camp_skin(scene));
+    Ok(play("camp_skin", vec![(SET_CAMP_SKIN_TYPE_INDEX, skin)]))
+}
+
+fn camp_cancel(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(play("camp_cancel", Vec::new()))
+}
+
+/// The name of the bot's company: the same for each act.
+fn company_name(scene: &Scene<'_>) -> Result<String, String> {
+    let mut rest = own_entity(scene)?;
+    let mut name = format!("{COMPANY_NAME} ");
+    for at in 0..COMPANY_NAME_LETTERS {
+        let letter = u8::try_from(rest % LETTERS).unwrap_or_default();
+        rest /= LETTERS;
+        name.push(char::from(if at == 0 { b'A' } else { b'a' } + letter));
+    }
+    Ok(name)
+}
+
+/// The play of `recipe` with the company call `call`.
+fn company(recipe: &'static str, type_index: u64, call: GuildCall) -> Doing {
+    play(
+        recipe,
+        vec![(type_index, Fill::Social(SocialCall::Guild(call)))],
+    )
+}
+
+/// Whether the bot is in a company.
+fn company_member(scene: &Scene<'_>) -> Result<(), String> {
+    if !scene.world.holdings().in_company() {
+        return Err("the bot is in no company".to_owned());
+    }
+    Ok(())
+}
+
+fn company_name_check(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let call = GuildCall::NameAvailability {
+        request: request_id(scene)?,
+        name: company_name(scene)?,
+    };
+    Ok(company(
+        "company_name_check",
+        NAME_AVAILABILITY_TYPE_INDEX,
+        call,
+    ))
+}
+
+fn company_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    faction_member(scene)?;
+    if scene.world.holdings().in_company() {
+        return Err("the bot is in a company".to_owned());
+    }
+    let call = GuildCall::Create {
+        name: company_name(scene)?,
+        crest: GuildCrest::NONE,
+    };
+    Ok(company("company_create", CREATE_GUILD_TYPE_INDEX, call))
+}
+
+fn company_message(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    let call = GuildCall::EditMotd {
+        text: COMPANY_NOTE.to_owned(),
+    };
+    Ok(company("company_message", EDIT_MOTD_TYPE_INDEX, call))
+}
+
+/// The first page of the list of the companies by `order`.
+fn company_page(
+    scene: &Scene<'_>,
+    order: ListOrder,
+    descending: bool,
+) -> Result<GuildCall, String> {
+    Ok(GuildCall::List {
+        order,
+        request: request_id(scene)?,
+        descending,
+        page_size: COMPANIES_PER_PAGE,
+        token: String::new(),
+    })
+}
+
+fn company_list_name(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let call = company_page(scene, ListOrder::Name, false)?;
+    Ok(company("company_list_name", LIST_BY_NAME_TYPE_INDEX, call))
+}
+
+fn company_list_members(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let call = company_page(scene, ListOrder::Members, true)?;
+    Ok(company(
+        "company_list_members",
+        LIST_BY_MEMBERS_TYPE_INDEX,
+        call,
+    ))
+}
+
+fn company_list_claims(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let call = company_page(scene, ListOrder::Claims, true)?;
+    Ok(company(
+        "company_list_claims",
+        LIST_BY_CLAIMS_TYPE_INDEX,
+        call,
+    ))
+}
+
+fn company_deposit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    if scene.world.coins() < TREASURY_COINS {
+        return Err("the bot has too few coins".to_owned());
+    }
+    let call = GuildCall::Deposit {
+        amount: TREASURY_COINS,
+    };
+    Ok(company("company_deposit", DEPOSIT_TYPE_INDEX, call))
+}
+
+fn company_withdraw(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    if scene.world.holdings().treasury() < TREASURY_COINS {
+        return Err("the treasury has too few coins".to_owned());
+    }
+    let call = GuildCall::Withdraw {
+        amount: TREASURY_COINS,
+    };
+    Ok(company("company_withdraw", WITHDRAW_TYPE_INDEX, call))
+}
+
+fn company_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    Ok(play("company_leave", Vec::new()))
+}
+
+fn own_house<'a>(scene: &Scene<'a>) -> Result<&'a OwnedHouse, String> {
+    let house = scene.world.holdings().houses().first();
+    house.ok_or_else(|| "the bot has no house".to_owned())
+}
+
+/// The plot of the bot's first house.
+fn own_plot(scene: &Scene<'_>) -> Result<Fill, String> {
+    let plot = own_house(scene)?.plot;
+    Ok(Fill::Object(ObjectRef {
+        id: plot.id,
+        entity: plot.facet,
+        target: plot.extra,
+    }))
+}
+
+fn house_residents(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(play("house_residents", Vec::new()))
+}
+
+fn house_taxes_due(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let plot = (TAXES_DUE_REQUEST_TYPE_INDEX, own_plot(scene)?);
+    Ok(play("house_taxes_due", vec![plot]))
+}
+
+fn house_pay_taxes(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let plot = (PAY_TAXES_TYPE_INDEX, own_plot(scene)?);
+    Ok(play("house_pay_taxes", vec![plot]))
+}
+
+fn house_travel(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let plot = (FAST_TRAVEL_HOME_TYPE_INDEX, own_plot(scene)?);
+    Ok(play("house_travel", vec![plot]))
+}
+
+/// The end of an act whose result is `seen` or not yet: the bot waits for it for [`RESULT_MS`]
+/// and then fails with `missing`.
+fn result(scene: &Scene<'_>, notes: &Notes, seen: bool, missing: &str) -> Doing {
+    if seen {
+        Doing::Seen
+    } else if scene.now_ms < notes.played_ms + RESULT_MS {
+        Doing::Wait
+    } else {
+        Doing::Failed(missing.to_owned())
+    }
+}
+
+fn titles_ask(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(play("titles_ask", Vec::new()))
+}
+
+/// Shows a title of the character that it does not show now.
+fn title_set(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let held = scene.world.holdings();
+    let title = held
+        .titles()
+        .iter()
+        .copied()
+        .find(|title| held.title() != Some(*title))
+        .ok_or("the bot has no other title")?;
+    notes.title = Some(title);
+    let title = (SET_TITLE_TYPE_INDEX, Fill::Title(title));
+    Ok(play("title_set", vec![title]))
+}
+
+fn title_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.holdings().title() == notes.title;
+    Ok(result(scene, notes, seen, "the title did not change"))
+}
+
+fn respec_mastery(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (pool, table) = scene
+        .world
+        .spent_ability_table()
+        .ok_or("the bot spent no weapon mastery point")?;
+    notes.pool = Some(pool);
+    let table = (MASTERY_TREE_RESPEC_TYPE_INDEX, Fill::AbilityTable(table));
+    Ok(play("respec_mastery", vec![table]))
+}
+
+fn mastery_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let pool = notes.pool.ok_or("the bot reset no ability pool")?;
+    let seen = scene.world.spent_points(pool) == 0;
+    Ok(result(scene, notes, seen, "the pool still holds points"))
+}
+
+fn respec_attributes(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    if !scene.world.holdings().spent_attributes() {
+        return Err("the bot spent no attribute point".to_owned());
+    }
+    Ok(play("respec_attributes", Vec::new()))
+}
+
+fn attributes_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = !scene.world.holdings().spent_attributes();
+    Ok(result(
+        scene,
+        notes,
+        seen,
+        "the attribute points are still spent",
+    ))
+}
+
+/// Whether the character took [`SEASON_REWARD`].
+fn took_season_reward(scene: &Scene<'_>) -> Result<bool, String> {
+    let season = scene.world.holdings().season();
+    season
+        .took_reward(lowercase_crc32(SEASON), SEASON_REWARD_INDEX)
+        .ok_or_else(|| format!("the bot has no {SEASON}"))
+}
+
+fn season_reward(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    if took_season_reward(scene)? {
+        return Err("the bot has the first season reward".to_owned());
+    }
+    // The reward's CRC-32, then that of its season (Observed: 6 of 6 retail 5611 bodies read).
+    let reward =
+        u64::from(lowercase_crc32(SEASON_REWARD)) << u32::BITS | u64::from(lowercase_crc32(SEASON));
+    let reward = (REDEEM_REWARD_TYPE_INDEX, Fill::SeasonReward(reward));
+    Ok(play("season_reward", vec![reward]))
+}
+
+/// What a season call did not bring, with the server's refusal.
+fn season_missing(scene: &Scene<'_>, missing: &str) -> String {
+    match scene.world.holdings().season().refusal() {
+        Some(refusal) => format!("{missing}: the server answered {refusal}"),
+        None => missing.to_owned(),
+    }
+}
+
+fn season_reward_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let missing = season_missing(scene, "the reward is not taken");
+    Ok(result(scene, notes, took_season_reward(scene)?, &missing))
+}
+
+/// Puts a wild stamp on the first free square of the season card.
+fn season_stamp(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let season = scene.world.holdings().season();
+    if season.wild_stamps() == 0 {
+        return Err("the bot has no wild stamp".to_owned());
+    }
+    let square = season.free_square().ok_or("the season card is full")?;
+    notes.square = Some(square);
+    let [row, column] = square;
+    let stamp = Fill::CardSquare {
+        card: season.card_number(),
+        square: [WILD_TASK, row, column, WILD_STAMP],
+    };
+    Ok(play("season_stamp", vec![(STAMP_SQUARE_TYPE_INDEX, stamp)]))
+}
+
+fn season_stamp_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let square = notes.square.ok_or("the bot stamped no square")?;
+    let seen = scene.world.holdings().season().is_stamped(square);
+    let missing = season_missing(scene, "the square has no stamp");
+    Ok(result(scene, notes, seen, &missing))
+}
+
+fn season_reroll(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    notes.rerolls = scene.world.holdings().season().rerolls();
+    Ok(play("season_reroll", Vec::new()))
+}
+
+fn season_reroll_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.holdings().season().rerolls() > notes.rerolls;
+    let missing = season_missing(scene, "the card has the same tasks");
+    Ok(result(scene, notes, seen, &missing))
+}
+
+fn season_card(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let season = scene.world.holdings().season();
+    if season.free_square().is_some() {
+        return Err("the season card is not full".to_owned());
+    }
+    notes.cards_done = season.cards_done();
+    Ok(play("season_new_card", Vec::new()))
+}
+
+fn season_card_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.holdings().season().cards_done() > notes.cards_done;
+    let missing = season_missing(scene, "the bot has no new card");
+    Ok(result(scene, notes, seen, &missing))
+}
+
+/// The play of `recipe` in the housing view, whose inputs hold an interaction with no object
+/// (Observed: `furniture-a53abde9112ed32a` 46.2 to 48.6 s, `Hive_house_plot` 220.7 s).
+fn housing_play(recipe: &'static str, fills: Vec<(u64, Fill)>) -> Doing {
+    Doing::Play(Act {
+        recipe,
+        choices: Choices {
+            interaction: Some(Bit8::Empty),
+            fills,
+            ..Choices::default()
+        },
+        toward: None,
+    })
+}
+
+/// The floor places in the bot's first house.
+fn floor_places(scene: &Scene<'_>) -> Result<[ItemPlacement; 2], String> {
+    let house_type = own_house(scene)?.house_type;
+    FLOOR_PLACES
+        .into_iter()
+        .find(|(known, _)| lowercase_crc32(known) == house_type)
+        .map(|(_, places)| places)
+        .ok_or_else(|| format!("no retail floor place is known in the house type {house_type:08x}"))
+}
+
+/// Places one item of the bag that `wanted` takes at the floor place `at`. Every retail placement
+/// and pick-up left the bag as it was (14 of 14 and 1 of 1), 9 of the placements and the pick-up
+/// changed the storage: whether retail takes an item of the bag is Unknown.
+fn place_in_house(
+    scene: &Scene<'_>,
+    notes: &mut Notes,
+    at: usize,
+    wanted: fn(u32) -> bool,
+) -> Result<Doing, String> {
+    let placement = floor_places(scene)?[at];
+    let (_, item) = bag_stack(scene, |item| wanted(item.item_index)).ok_or(NO_HOUSE_ITEM)?;
+    let item = item.item_index;
+    notes.furniture = scene.world.holdings().furniture();
+    let placed = (
+        PLACE_ITEM_TYPE_INDEX,
+        Fill::PlaceFurniture { item, placement },
+    );
+    Ok(play("house_item_place", vec![placed]))
+}
+
+fn is_furniture(item: u32) -> bool {
+    HOUSE_ITEMS.contains(&item) && !is_trophy(item)
+}
+
+fn is_trophy(item: u32) -> bool {
+    TROPHIES.iter().any(|indexes| indexes.contains(&item))
+}
+
+fn furniture_place(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    place_in_house(scene, notes, 0, is_furniture)
+}
+
+/// Places a trophy. No retail capture shows its effect after the placement: the one retail
+/// placement (`20261010-125035-658-1c978e6f6f069083` 259.56 s) was followed by the result 3691
+/// alone.
+fn trophy_place(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    place_in_house(scene, notes, 1, is_trophy)
+}
+
+fn placed_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let placed = scene.world.holdings().furniture();
+    let seen = placed.is_some() && placed != notes.furniture;
+    Ok(result(
+        scene,
+        notes,
+        seen,
+        "the item is not placed (no retail capture shows a placement from the bag)",
+    ))
+}
+
+/// The furniture the bot placed.
+fn own_furniture(scene: &Scene<'_>) -> Result<u16, String> {
+    let furniture = scene.world.holdings().furniture();
+    furniture.ok_or_else(|| "the bot placed no furniture".to_owned())
+}
+
+fn furniture_move(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let [_, placement] = floor_places(scene)?;
+    let to = Fill::MoveFurniture {
+        index: own_furniture(scene)?,
+        placement,
+    };
+    Ok(housing_play(
+        "house_item_move",
+        vec![(MOVE_ITEM_TYPE_INDEX, to)],
+    ))
+}
+
+fn furniture_remove(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let furniture = Fill::Furniture(own_furniture(scene)?);
+    Ok(housing_play(
+        "house_item_remove",
+        vec![(REMOVE_ITEM_TYPE_INDEX, furniture)],
+    ))
+}
+
+fn removed_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.holdings().furniture().is_none();
+    Ok(result(scene, notes, seen, "the item is still in the house"))
+}
+
+fn house_abandon(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(housing_play("house_abandon", Vec::new()))
+}
+
+fn house_gone(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.holdings().houses().is_empty();
+    Ok(result(scene, notes, seen, "the bot still has its house"))
+}
+
+/// The way into the bot's first house, with an item of the bag that `item` takes; `None` in it.
+fn into_house(
+    errands: &mut Errands,
+    scene: &Scene<'_>,
+    item: Option<fn(u32) -> bool>,
+) -> Result<Option<QuestNext>, String> {
+    let house = own_house(scene)?;
+    if scene.world.holdings().inside() == Some(house.plot.facet) {
+        return Ok(None);
+    }
+    if let Some(wanted) = item {
+        bag_stack(scene, |record| wanted(record.item_index)).ok_or(NO_HOUSE_ITEM)?;
+    }
+    let id = house.plot.id.first_chunk().copied().map(u64::from_le_bytes);
+    let object = GuideObject {
+        id,
+        place: house.position,
+        ..GuideObject::default()
+    };
+    let entry = Fill::Object(ObjectRef {
+        id: house.house_data.id,
+        entity: house.house_data.facet,
+        target: 0,
+    });
+    errands
+        .use_object(
+            scene,
+            &object,
+            ObjectUse {
+                recipe: HOUSE_ENTER_RECIPE,
+                kind: HOUSE_ENTER_KIND,
+                name: HOUSE_NAME,
+                gatherable: None,
+                hold_ms: 0,
+            },
+            vec![(ENTER_PLOT_TYPE_INDEX, entry)],
+        )
+        .map(Some)
+}
+
+/// The step out of the house the bot is in; `None` outside.
+fn out_of_house(scene: &Scene<'_>) -> Option<QuestNext> {
+    let inside = scene.world.holdings().inside()?;
+    let own = scene.world.holdings().houses();
+    let plot = own.iter().find(|house| house.plot.facet == inside)?.plot;
+    Some(QuestNext::Play {
+        recipe: HOUSE_LEAVE_RECIPE,
+        choices: Choices {
+            fills: vec![(
+                EXIT_PLOT_TYPE_INDEX,
+                Fill::Object(ObjectRef {
+                    id: plot.id,
+                    entity: plot.facet,
+                    target: plot.extra,
+                }),
+            )],
+            ..Choices::default()
+        },
+        face: scene.here,
+        hold_ms: None,
+    })
+}
+
+/// The start of a move: the own place and health, and the time.
+fn note_start(scene: &Scene<'_>, notes: &mut Notes) -> Result<(), String> {
+    let health = scene
+        .world
+        .own_health()
+        .ok_or("the own health is not known")?;
+    notes.start = Some((own_place(scene)?, health, scene.now_ms));
+    Ok(())
+}
+
+/// Whether the bot is at the height of a swimmer in the pool.
+fn swims(height: f32) -> bool {
+    (height - POOL_HEIGHT_M).abs() <= SWIM_TOLERANCE_M
+}
+
+fn into_water(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    if distance(scene.here, POOL_BANK) > ARRIVE_M {
+        return Ok(Doing::Walk(POOL_BANK, ARRIVE_M));
+    }
+    Ok(move_on(WALK_RECIPE, POOL_WATER, Some(INTO_WATER_MS)))
+}
+
+fn swim(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let [_, _, height] = own_place(scene)?;
+    if !swims(height) {
+        return Ok(Doing::Failed(format!(
+            "the bot is not in the water: height {height:.2}"
+        )));
+    }
+    note_start(scene, notes)?;
+    Ok(move_on("swim", POOL_FAR_SIDE, Some(SWIM_MS)))
+}
+
+/// Whether the bot came on through the water and stays at its surface.
+fn swim_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let ([x, y, _], _, from_ms) = notes.start.ok_or("the bot did not swim")?;
+    if scene.now_ms < from_ms + SWIM_MS {
+        return Ok(Doing::Wait);
+    }
+    let [_, _, height] = own_place(scene)?;
+    let way = distance([x, y], scene.here);
+    Ok(if swims(height) && way >= SWIM_M {
+        Doing::Seen
+    } else {
+        Doing::Failed(format!("the bot swam {way:.1} m to height {height:.2}"))
+    })
+}
+
+fn to_edge(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(if distance(scene.here, POOL_EDGE) > ARRIVE_M {
+        Doing::Walk(POOL_EDGE, ARRIVE_M)
+    } else {
+        Doing::Seen
+    })
+}
+
+fn climb_out(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(move_on("swim_climb_out", POOL_BEHIND_EDGE, None))
+}
+
+fn climb_seen(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let [_, _, height] = own_place(scene)?;
+    Ok(if height >= POOL_HEIGHT_M + CLIMB_M {
+        Doing::Seen
+    } else {
+        Doing::Failed(format!("the bot is still at height {height:.2}"))
+    })
+}
+
+fn to_ledge(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(if distance(scene.here, LEDGE_TOP) > ARRIVE_M {
+        Doing::Walk(LEDGE_TOP, ARRIVE_M)
+    } else {
+        Doing::Seen
+    })
+}
+
+fn over_ledge(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    note_start(scene, notes)?;
+    Ok(move_on(WALK_RECIPE, LEDGE_FOOT, Some(LEDGE_WALK_MS)))
+}
+
+/// Whether the bot is at the foot of the ledge with less health.
+fn fall_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let ([_, _, top], before, from_ms) = notes.start.ok_or("the bot did not fall")?;
+    let [_, _, height] = own_place(scene)?;
+    let health = scene
+        .world
+        .own_health()
+        .ok_or("the own health is not known")?;
+    Ok(if top - height >= LEDGE_DROP_M && health < before {
+        Doing::Seen
+    } else if scene.now_ms < from_ms + FALL_RESULT_MS {
+        Doing::Wait
+    } else {
+        Doing::Failed(format!(
+            "after a drop of {:.1} m the health is {health:.0} of {before:.0}",
+            top - height
+        ))
+    })
+}
+
+impl At {
+    /// The next step to the place; `None` there.
+    fn way(self, errands: &mut Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
+        match self {
+            Self::Counter(counter) => errands.open(scene, counter),
+            Self::HouseOwner if scene.world.holdings().houses().is_empty() => {
+                errands.buy_house(scene).map(Some)
+            }
+            Self::InHouse(item) => into_house(errands, scene, item),
+            Self::Place(place) => match distance(scene.here, place) {
+                near if near <= NEAR_PLACE_M => Ok(None),
+                way if way <= MOST_WAY_M => Ok(Some(QuestNext::Walk {
+                    to: place,
+                    arrive_m: ARRIVE_M,
+                })),
+                way => Err(format!("its place is {way:.0} m away")),
+            },
+            Self::Anywhere | Self::HouseOwner => Ok(None),
+        }
+    }
+}
+
+/// How far the bot is with one stop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Visit {
+    /// How many of its acts were played.
+    played: usize,
+    /// Why the bot could not do the next one, and from when it tries again, ms.
+    put_off: Option<(String, u64)>,
+    /// The results the world did not show.
+    failed: Vec<String>,
+}
+
+/// The tour of one bot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tour {
+    visits: Vec<Visit>,
+    notes: Notes,
+    /// The time before which the bot plays no act, ms.
+    from_ms: u64,
+    /// The time before which it plays no way to a stop, ms.
+    way_from_ms: u64,
+}
+
+impl Default for Tour {
+    fn default() -> Self {
+        Self {
+            visits: vec![Visit::default(); STOPS.len()],
+            notes: Notes::default(),
+            from_ms: 0,
+            way_from_ms: 0,
+        }
+    }
+}
+
+impl Tour {
+    /// The tour of a bot that knows the items of `items`.
+    pub fn new(items: Option<Arc<PlayerBuilds>>) -> Self {
+        Self {
+            notes: Notes {
+                items,
+                ..Notes::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The next step of the tour; `None` when no stop is due.
+    pub fn step(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
+        for (stop, visit) in STOPS.iter().zip(&mut self.visits) {
+            let Some(act) = stop.acts.get(visit.played) else {
+                continue;
+            };
+            if visit
+                .put_off
+                .as_ref()
+                .is_some_and(|(_, again_ms)| scene.now_ms < *again_ms)
+            {
+                continue;
+            }
+            let way = match stop.at {
+                At::InHouse(_) => stop.at.way(errands, scene),
+                _ => match out_of_house(scene) {
+                    Some(out) => Ok(Some(out)),
+                    None => stop.at.way(errands, scene),
+                },
+            };
+            let next = match way {
+                Ok(Some(QuestNext::Play { .. })) if scene.now_ms < self.way_from_ms => {
+                    Ok(QuestNext::Stand)
+                }
+                Ok(Some(next)) => {
+                    if matches!(next, QuestNext::Play { .. }) {
+                        self.way_from_ms = scene.now_ms + WAY_AGAIN_MS;
+                    }
+                    Ok(next)
+                }
+                Ok(None) if scene.now_ms < self.from_ms => Ok(QuestNext::Stand),
+                Ok(None) => act(scene, &mut self.notes).map(|doing| match doing {
+                    Doing::Play(act) => {
+                        visit.played += 1;
+                        self.from_ms = scene.now_ms + ACT_PAUSE_MS;
+                        self.notes.played_ms = scene.now_ms;
+                        let (face, hold_ms) = act.toward.unwrap_or((scene.here, None));
+                        QuestNext::Play {
+                            recipe: act.recipe,
+                            choices: act.choices,
+                            face,
+                            hold_ms,
+                        }
+                    }
+                    Doing::Walk(to, arrive_m) => QuestNext::Walk { to, arrive_m },
+                    Doing::Wait => QuestNext::Stand,
+                    Doing::Seen => {
+                        visit.played += 1;
+                        QuestNext::Stand
+                    }
+                    Doing::Failed(why) => {
+                        visit.played += 1;
+                        visit.failed.push(why);
+                        QuestNext::Stand
+                    }
+                }),
+                Err(why) => Err(why),
+            };
+            match next {
+                Ok(next) => {
+                    visit.put_off = None;
+                    return Some(next);
+                }
+                Err(why) => visit.put_off = Some((why, scene.now_ms + AGAIN_MS)),
+            }
+        }
+        // No stop is due: the bot does not stay in its house.
+        let out = out_of_house(scene)?;
+        if scene.now_ms < self.way_from_ms {
+            return Some(QuestNext::Stand);
+        }
+        self.way_from_ms = scene.now_ms + WAY_AGAIN_MS;
+        Some(out)
+    }
+
+    /// One report line for each stop.
+    pub fn lines(&self) -> Vec<String> {
+        STOPS
+            .iter()
+            .zip(&self.visits)
+            .map(|(stop, visit)| {
+                let mut line = format!(
+                    "{}: {} of {} acts",
+                    stop.name,
+                    visit.played,
+                    stop.acts.len()
+                );
+                if let Some((why, _)) = &visit.put_off {
+                    line.push_str(&format!(", then: {why}"));
+                }
+                for why in &visit.failed {
+                    line.push_str(&format!("; failed: {why}"));
+                }
+                line
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_formats::player_builds::{ArmorSlot, GearItem, GearSlot};
+    use nw_formats::quest_guide::QuestGuide;
+
+    use super::*;
+    use crate::world::World;
+
+    /// The trophies are housing items: 68 of them have a status effect in the client's tables.
+    #[test]
+    fn a_trophy_is_a_housing_item_and_no_furniture() {
+        const TROPHY_COUNT: usize = 68;
+        let trophies = HOUSE_ITEMS.filter(|item| is_trophy(*item));
+        assert_eq!(trophies.count(), TROPHY_COUNT);
+        assert!(!is_furniture(*TROPHIES[0].start()));
+        assert!(is_furniture(*HOUSE_ITEMS.start()));
+    }
+
+    const HELMET: u32 = 9;
+    const FULL: u32 = 375;
+
+    /// The helmet with the durability `durability`.
+    fn helmet(durability: u32) -> ItemRecord {
+        ItemRecord {
+            quantity: 1,
+            item_index: HELMET,
+            durability,
+            max_durability: FULL,
+            instance: [3; RAW_ID_LEN],
+            ..ItemRecord::EMPTY_SLOT
+        }
+    }
+
+    /// `act` in a bot that shows `world`.
+    fn act_in(act: ActOf, world: &World, notes: &mut Notes) -> Result<Doing, String> {
+        let scene = Scene {
+            world,
+            here: [0.0, 0.0],
+            now_ms: 0,
+            near: &[],
+        };
+        act(&scene, notes)
+    }
+
+    /// The call names the item the bot took off by its bag slot; with no parts nothing is asked.
+    #[test]
+    fn a_damaged_armor_is_repaired_from_the_bag() {
+        let mut notes = Notes {
+            taken_off: Some((slot::HEAD, helmet(0).instance)),
+            ..Notes::default()
+        };
+        let in_bag = World::with_items([], vec![ItemRecord::EMPTY_SLOT, helmet(FULL - 1)]);
+        assert_eq!(in_bag.bag_damage(), 1);
+        assert_eq!(
+            act_in(take_off_damaged, &in_bag, &mut notes),
+            Err("the bot has no repair parts".to_owned())
+        );
+        let Ok(Doing::Play(played)) = act_in(repair_item, &in_bag, &mut notes) else {
+            panic!("the repair plays");
+        };
+        assert_eq!(
+            played.choices.fill(INITIATE_REPAIR_TYPE_INDEX),
+            Some(&Fill::RepairItem(ItemRef {
+                location: LOCATION_BAG,
+                slot: 1,
+                instance: helmet(0).instance,
+                extra: 0,
+            }))
+        );
+    }
+
+    /// A kit repairs an armor of its own tier only.
+    #[test]
+    fn a_repair_kit_of_another_tier_is_not_used() {
+        const KIT_T2: u32 = 38_611;
+        const KIT_T3: u32 = 38_612;
+        let items = PlayerBuilds {
+            gear: [(
+                HELMET,
+                GearItem {
+                    item: "Helmet".to_owned(),
+                    slot: GearSlot::Armor(ArmorSlot::Head),
+                    level: 0,
+                    tier: 3,
+                    weight: None,
+                    mastery: None,
+                },
+            )]
+            .into(),
+            ..PlayerBuilds::default()
+        };
+        let with = |kit, durability| {
+            let kit = ItemRecord {
+                quantity: 1,
+                item_index: kit,
+                ..ItemRecord::EMPTY_SLOT
+            };
+            World::with_items(
+                [(slot::HEAD, helmet(durability))],
+                vec![kit, ItemRecord::EMPTY_SLOT],
+            )
+        };
+        let mut notes = Notes::default();
+        assert_eq!(
+            act_in(take_off_for_kit, &with(KIT_T3, 1), &mut notes),
+            Err("the bot has no item table with the tiers".to_owned())
+        );
+        notes.items = Some(Arc::new(items));
+        for (kit, durability) in [(KIT_T2, 1), (KIT_T3, FULL)] {
+            assert_eq!(
+                act_in(take_off_for_kit, &with(kit, durability), &mut notes),
+                Err(
+                    "no worn armor is damaged and has a repair kit of its tier in the bag"
+                        .to_owned()
+                )
+            );
+        }
+        assert!(matches!(
+            act_in(take_off_for_kit, &with(KIT_T3, 1), &mut notes),
+            Ok(Doing::Play(played)) if played.recipe == "unequip_item"
+        ));
+    }
+
+    #[test]
+    fn a_bot_goes_through_its_stops_once() {
+        let world = World::default();
+        let mut errands = Errands::new(Arc::new(QuestGuide::default()), 7);
+        let mut tour = Tour::default();
+        let here = [0.0, 0.0];
+        let mut played = 0;
+        for turn in 0..u64::try_from(STOPS.len()).unwrap_or(u64::MAX) * 8 {
+            let scene = Scene {
+                world: &world,
+                here,
+                now_ms: turn * ACT_PAUSE_MS,
+                near: &[],
+            };
+            match tour.step(&mut errands, &scene) {
+                Some(QuestNext::Play { .. }) => played += 1,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(played > 0, "the first stop needs nothing");
+        assert_eq!(tour.lines().len(), STOPS.len());
+    }
+}

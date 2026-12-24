@@ -1,0 +1,48 @@
+name = "raid_move"
+action = "raid_move"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/raid_group_influence_race-08d50d55f4fd00a4/raid_group_influence_race/dtls/ledger.bin"
+connection = "1410418968832:0"
+from_ms = 1781970762689
+to_ms = 1781970762989
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a raid member moves to another group; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3501
+record = 4653
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

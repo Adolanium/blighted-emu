@@ -1,0 +1,37 @@
+name = "shop_buy"
+action = "shop_buy"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0108 - Quest steps + Fast travel/ledger.bin"
+connection = "2260206497952:0"
+from_ms = 1793839846493
+to_ms = 1793839846793
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the offer and the count (checked by the gate)",
+]
+note = "one purchase in an open shop; the interaction stays open before and after"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3741
+record = 10569
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false

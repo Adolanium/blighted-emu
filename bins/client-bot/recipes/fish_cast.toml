@@ -1,0 +1,144 @@
+name = "fish_cast"
+action = "fish_cast"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Fishing-fcafd85c00dd3cd8/Fishing/dtls/ledger.bin"
+connection = "2731169299296:0"
+from_ms = 1782652227127
+to_ms = 1782652229317
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the line is cast: the attack key is held, and its release throws; the held run is marked for the power of the cast; the client then tells the server its next fishing step (5339), which the body of the bot sends; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 18
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = true
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

@@ -1,0 +1,39 @@
+name = "song_pick"
+action = "song_pick"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/music_abort_current_song-c568d483e3b29972/music_abort_current_song/dtls/ledger.bin"
+connection = "2068434148816:0"
+from_ms = 1783361783009
+to_ms = 1783361783309
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the song (checked by the gate)",
+]
+note = "a song is chosen; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4867
+record = 3315
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -1,0 +1,39 @@
+name = "use_item"
+action = "use_item"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/SQ-Elysian-Wilds-1-198bcf44f7976fce/09a_s0_secretofthespores-SQ-Secret-of-the-Spores/ledger.bin"
+connection = "1353310928:0"
+from_ms = 1791916512601
+to_ms = 1791916512901
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads 2917 and writes the same bytes back; the bot fills the bag slot, the only field (checked by the gate)",
+]
+note = "the use of a bag item (2917) with the inventory screen open; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2917
+record = 17994
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

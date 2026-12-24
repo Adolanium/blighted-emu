@@ -1,0 +1,38 @@
+name = "fish_hook"
+action = "fish_hook"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Fishing-fcafd85c00dd3cd8/Fishing/dtls/ledger.bin"
+connection = "2731169299296:0"
+from_ms = 1782652243893
+to_ms = 1782652244147
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the fish is hooked at the bite: a short press of the attack key; the client then tells the server its next fishing step (5339), which the body of the bot sends"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

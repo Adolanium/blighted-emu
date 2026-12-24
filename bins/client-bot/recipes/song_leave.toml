@@ -1,0 +1,29 @@
+name = "song_leave"
+action = "song_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0068 - Trading post - buying or selling + Trading post - searching + Trade between players/ledger.bin"
+connection = "1811062492800:0"
+from_ms = 1795857591561
+to_ms = 1795857591861
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the performance is left (4881, no field)"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4881
+record = 26794
+after_frame = 4

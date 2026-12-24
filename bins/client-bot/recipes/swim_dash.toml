@@ -1,0 +1,151 @@
+name = "swim_dash"
+action = "swim_dash"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Swimming-53e93f2e030af49a/ledger.bin"
+connection = "2224433392:0"
+from_ms = 1792947043524
+to_ms = 1792947045524
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the dodge key while the player swims at the surface: a swim dash (the client names the sequence Swim_Dash); the inputs are those of the same keys on land (the client sends nothing more in the water); the left key at the start is of the recorded player; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Dodge", "Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false

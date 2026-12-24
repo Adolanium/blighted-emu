@@ -30,6 +30,7 @@ use crate::brain::{
     DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT, built_recipe, distance,
     no_recipe_for_device,
 };
+use crate::quest::flat;
 use crate::recipe::Recipe;
 use crate::sends::{Choices, Fill, Known, OwnSend, PreparedSends};
 use crate::world::World;
@@ -256,6 +257,16 @@ impl Route {
             .any(|index| index + PACK_LEAD_POINTS < self.next_point)
     }
 
+    /// The next [`WALK_LOOKAHEAD`] points of the walk, east and north, m.
+    fn ahead(&self) -> Vec<[f32; 2]> {
+        self.walk
+            .iter()
+            .skip(self.next_point)
+            .take(WALK_LOOKAHEAD)
+            .map(|point| flat(*point))
+            .collect()
+    }
+
     /// How many encounters were reached.
     pub fn reached(&self) -> usize {
         self.reached.iter().filter(|reached| **reached).count()
@@ -366,11 +377,6 @@ fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 3]>>, String> {
     Ok(legs)
 }
 
-/// The east and north of `point` (east, north and height), m.
-const fn flat(point: [f32; 3]) -> [f32; 2] {
-    [point[0], point[1]]
-}
-
 /// Where a run stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -427,6 +433,8 @@ pub struct Run {
     since_ms: Option<u64>,
     refusal: Option<String>,
     entered: bool,
+    /// Whether the bot stands at the entry screen of the door.
+    at_door: bool,
     route: Route,
     /// Since when the bot waits for its group, ms.
     pack_wait_since: Option<u64>,
@@ -458,6 +466,7 @@ impl Run {
             since_ms: None,
             refusal: None,
             entered: false,
+            at_door: false,
             route,
             pack_wait_since: None,
             runs_wanted: 1,
@@ -468,6 +477,13 @@ impl Run {
             unstuck_ms: None,
             unstucks: 0,
         }
+    }
+
+    /// This run from the door of the game mode, which the bot used: it needs no ask from afar.
+    #[must_use]
+    pub const fn at_door(mut self) -> Self {
+        self.at_door = true;
+        self
     }
 
     /// Whether the bot, with its feet at `feet` (east, north and height, m), asks to be unstuck
@@ -559,6 +575,13 @@ impl Run {
             .flatten()
     }
 
+    /// The game mode of the run while the bot is inside, and the next points of its route from
+    /// where it is (none without a route).
+    pub fn inside(&self) -> Option<(&str, Vec<[f32; 2]>)> {
+        matches!(self.stage, Stage::Inside | Stage::Ended)
+            .then(|| (self.game_mode_id.as_str(), self.route.ahead()))
+    }
+
     /// Where the run stands.
     pub const fn stage(&self) -> Stage {
         self.stage
@@ -633,6 +656,12 @@ impl Run {
                     if waited >= GROUP_TIMEOUT_MS {
                         self.refuse("the own groups state names no group");
                     }
+                    return Ok(RunNext::Wait);
+                }
+                if self.at_door {
+                    let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
+                    body.play(recipe, sends, known, None, &Choices::default())?;
+                    self.next(Stage::Activating, now_ms);
                     return Ok(RunNext::Wait);
                 }
                 let recipe = recipe_of(recipes, DUNGEON_ASK, body)?;

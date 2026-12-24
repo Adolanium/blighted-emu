@@ -1,0 +1,75 @@
+name = "town_board_open"
+action = "town_board_open"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hivetownboardmissions-8a5fc2e07b52713d/Hivetownboardmissions/dtls/ledger.bin"
+connection = "2258264308176:0"
+from_ms = 1781378033340
+to_ms = 1781378034200
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a town project board opens (interaction kind 51; mask bit 8 names the board): 2617 board screen; the board is still open at the end; the held run is marked for the wait for the server's missions; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 171 rotate_pitch_mouse, 233 crossbar_option1, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 436 ui_tooltip_scroll_down, 439 rotate_character, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 2373
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 344, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = true
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false

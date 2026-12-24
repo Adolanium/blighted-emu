@@ -1,0 +1,504 @@
+name = "furniture_storage"
+action = "furniture_storage"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3_arena_group-a6f9c879dbe91dc8/3v3_arena_group/dtls/ledger.bin"
+connection = "2103912332256:0"
+from_ms = 1781892533909
+to_ms = 1781892541421
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "a storage chest of a house opens and closes (interaction kind 69; mask bit 8 names the object): 2617, 3970, 3730, then 3970, 2473, 695, 5578, 2617; recorded inputs: 7 rotateyaw, 45 housing_decorate, 47 pvp_spectatorcam_next_target, 51 ui_radial_hotkey3, 64 ui_interact, 83 switch_buildable_up, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 153 ui_scroll_down, 171 rotate_pitch_mouse, 200 ui_right_slider, 206 ui_genpop_left_slider, 210 distfromtarget_decrease, 225 zoom_out, 233 crossbar_option1, 237 ui_radial_hotkey2, 239 pvp_spectatorcam_return_to_self, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 295 zoom_in, 316 switch_buildable_dn, 321 move_up, 344 PlayerActionMapDisabled, 377 ui_cancel, 394 camera_lock_next_target_cw, 436 ui_tooltip_scroll_down, 438 ui_left_slider, 439 rotate_character, 487 ui_genpop_right_slider, 495 camera_lock_next_target_ccw, 510 lifestaff_next_target_ccw, 520 musicnote_e, 530 lifestaff_next_target_cw, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 576 distfromtarget_increase, 577 ui_scroll_up, 578 Player_LoadoutOpen, 580 musicalactions_end_tipping_release, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [45, 64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 3029
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 3029
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 3730
+record = 3029
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321, 344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 344, 578, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 83, 107, 171, 200, 210, 237, 295, 344, 394, 439, 487, 530, 577, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 210, 295, 344, 439, 577, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [83, 200, 210, 237, 295, 344, 394, 487, 530, 577, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 210, 295, 344, 439, 577, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 10
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [83, 200, 210, 237, 295, 344, 394, 487, 530, 577, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [210, 295, 344, 577, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 51, 107, 153, 171, 206, 225, 316, 344, 438, 439, 495, 510, 576, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 153, 171, 225, 344, 439, 576, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 51, 107, 153, 206, 225, 316, 344, 438, 439, 495, 510, 576, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 153, 171, 225, 344, 439, 576, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 12
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 51, 107, 153, 206, 225, 316, 344, 438, 439, 495, 510, 576, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [153, 225, 344, 576, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 153, 171, 225, 344, 439, 576, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 13
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 20
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 3715
+after_frame = 146
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 3715
+after_frame = 146
+
+[[steps]]
+kind = "send"
+type_index = 695
+record = 3715
+after_frame = 146
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 239, 377, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5578
+record = 3717
+after_frame = 147
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 3717
+after_frame = 147
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false

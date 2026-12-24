@@ -1,0 +1,35 @@
+name = "house_leave"
+action = "house_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0142 - Visiting a house/ledger.bin"
+connection = "2811341826192:0"
+from_ms = 1793851512051
+to_ms = 1793851512351
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the plot: id, facet entity and target (checked by the gate)",
+]
+note = "the house is left (2149), and the game view returns"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2149
+record = 19007
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 19007
+after_frame = 2

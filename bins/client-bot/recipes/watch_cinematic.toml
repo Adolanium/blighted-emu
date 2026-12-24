@@ -1,0 +1,80 @@
+name = "watch_cinematic"
+action = "watch_cinematic"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0129 - Quest steps + Cutscene/ledger.bin"
+connection = "2146229622496:0"
+from_ms = 1793847238543
+to_ms = 1793847242061
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back; the bot fills the scene of 6606 and 6542",
+]
+note = "a cinematic the player skips (ui_cancel): its start (6606) with the video screen (2617), its end (6542) with the game view (2617); no interaction; recorded inputs: 239 pvp_spectatorcam_return_to_self, 377 ui_cancel"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6606
+record = 6743
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6743
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 35
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 66
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6542
+record = 7064
+after_frame = 102
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 7066
+after_frame = 102
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

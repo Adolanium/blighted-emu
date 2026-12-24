@@ -1,0 +1,39 @@
+name = "house_strip"
+action = "house_strip"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_house_plot-e0f6b2e4e4eafb56/Hive house plot/dtls/ledger.bin"
+connection = "2181145213216:0"
+from_ms = 1782815127394
+to_ms = 1782815127694
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "every furniture item is removed (5490, no field); recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5490
+record = 14652
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false

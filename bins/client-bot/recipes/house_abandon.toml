@@ -1,0 +1,45 @@
+name = "house_abandon"
+action = "house_abandon"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_house_plot-e0f6b2e4e4eafb56/Hive house plot/dtls/ledger.bin"
+connection = "2181145213216:0"
+from_ms = 1782815139141
+to_ms = 1782815139441
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the house is given up (3701, no field), and the screen closes; recorded inputs: 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 536 fishing_primary_hold"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3701
+record = 15629
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 15631
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = true
+recorded = [315, 359, 536]
+stretch = false

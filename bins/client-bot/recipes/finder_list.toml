@@ -1,0 +1,39 @@
+name = "finder_list"
+action = "finder_list"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0044 - Group finder + Group invites + Sending chat messages/ledger.bin"
+connection = "1475322676624:0"
+from_ms = 1793896053687
+to_ms = 1793896053987
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the group finder list is asked for; the filter: its meaning is Unknown, 1 in 74 of 74 bodies of 11 ledgers; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1960
+record = 24994
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

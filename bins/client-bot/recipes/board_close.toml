@@ -1,0 +1,66 @@
+name = "board_close"
+action = "board_close"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hivefactionquests-5b1561d0685360a4/Hivefactionquests/dtls/ledger.bin"
+connection = "2698046289472:0"
+from_ms = 1781367048900
+to_ms = 1781367049300
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "the open faction board (interaction kind 51) closes: 6705, 2473 and the game view (2617); a town project board sends no 6705; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 4945
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 4945
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4945
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

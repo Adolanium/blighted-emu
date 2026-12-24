@@ -6,18 +6,23 @@
 //! capture and the stretch of one connection it was read from, and the client functions that
 //! give the fields their meaning.
 //!
-//! A recipe is `built` or `unknown`. An unknown recipe names what was searched and what is
-//! missing; the bot never plays it. [`draft`] writes the runs of a retail stretch, so a built
+//! A recipe is `built`, `catalog` or `unknown`. An unknown recipe names what was searched and what
+//! is missing; the bot never plays it. A catalog recipe is a built one but for its message: the
+//! shape of a [`MadeCall`] is in no retail capture, so the message is made from the retail item
+//! call [`MADE_CALL_CARRIER`] of its stretch, and a failed play of it proves no server fault. [`draft`] writes the runs of a retail stretch, so a built
 //! recipe is the retail stream itself; the gate ([`check`]) reads the stretch again and holds the
 //! recipe's frames and sends against it.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use nw_capture::{ConnectionId, connection_messages, is_retail_capture_path};
+use nw_messages::item_calls::{ItemRef, SET_LOCK_STATE_TYPE_INDEX};
 use nw_messages::{
-    BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice, InputHead,
-    InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice,
+    InputHead, InputRecord, ItemRepairMsg, RAW_ID_LEN, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    item_repair,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +33,10 @@ use crate::scan::{
 
 /// The file extension of a recipe.
 pub const RECIPE_EXTENSION: &str = "toml";
+/// The emotes one stretch may play: the bot names one emote a play.
+const ONE_EMOTE: usize = 1;
+/// The new lock targets one stretch may take: the bot names one a play.
+const ONE_LOCK: usize = 1;
 /// The recipes of the bot, from the crate's directory.
 pub const RECIPES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes");
 
@@ -37,8 +46,76 @@ pub const RECIPES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes");
 pub enum RecipeStatus {
     /// Read from a retail stretch and checked against it: the bot plays it.
     Built,
+    /// As [`RecipeStatus::Built`], but the shape of its message is not from a retail capture
+    /// ([`MadeCall`]).
+    Catalog,
     /// A part is Unknown: the bot never plays it.
     Unknown,
+}
+
+impl RecipeStatus {
+    /// Whether the bot plays a recipe of this status.
+    pub const fn plays(self) -> bool {
+        matches!(self, Self::Built | Self::Catalog)
+    }
+}
+
+/// The retail message a [`MadeCall`] is made from: the item lock call of the same component
+/// (`ItemRepairComponentServerFacet`, 29 retail bodies in 5 ledgers), which names one item from
+/// the open bag screen as a repair does. The made call takes its header and its channel.
+pub const MADE_CALL_CARRIER: u64 = SET_LOCK_STATE_TYPE_INDEX;
+
+/// What a report says of a catalog recipe.
+pub const NOT_FROM_RETAIL: &str =
+    "shape not from a retail capture (a failed play is Unknown side, no server fault)";
+
+/// A message whose shape is not from a retail capture: no capture holds 3003, 3007 or 2079, their
+/// shapes are the packet catalog's (`nw_messages::item_repair`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeCall {
+    /// 3003 for parts and coins.
+    RepairItem,
+    /// 3003 with a repair kit.
+    RepairWithKit,
+    /// 3007: every worn item.
+    RepairAll,
+    /// 2079: every item of one UI item class.
+    RepairClass,
+}
+
+impl MadeCall {
+    /// The message type.
+    pub const fn type_index(self) -> u64 {
+        match self {
+            Self::RepairItem | Self::RepairWithKit => item_repair::INITIATE_REPAIR_TYPE_INDEX,
+            Self::RepairAll => item_repair::REPAIR_ALL_EQUIPMENT_TYPE_INDEX,
+            Self::RepairClass => item_repair::REPAIR_ALL_ITEM_CLASS_TYPE_INDEX,
+        }
+    }
+
+    /// The body with the header `header`; its item or class is empty until the bot fills it.
+    pub fn body(self, header: FacetHeader) -> Vec<u8> {
+        const NO_ITEM: ItemRef = ItemRef {
+            location: 0,
+            slot: 0,
+            instance: [0; RAW_ID_LEN],
+            extra: 0,
+        };
+        match self {
+            Self::RepairItem | Self::RepairWithKit => ItemRepairMsg::InitiateRepair {
+                header,
+                item: NO_ITEM,
+                use_kit: self == Self::RepairWithKit,
+            },
+            Self::RepairAll => ItemRepairMsg::RepairAllEquipment { header },
+            Self::RepairClass => ItemRepairMsg::RepairAllItemClass {
+                header,
+                item_class: 0,
+            },
+        }
+        .encode()
+    }
 }
 
 /// What a recipe's proof names. An unknown recipe with no retail stretch leaves the stretch
@@ -93,6 +170,17 @@ pub enum WaitFor {
     InteractionAnswer,
 }
 
+/// The target a frame is locked on (row 3 of the record, which retail sends in each frame while
+/// the lock is on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockTarget {
+    /// The target from before the recipe.
+    Held,
+    /// The target the bot names for this play.
+    New,
+}
+
 /// One step of a recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -113,6 +201,12 @@ pub enum Step {
         /// Whether the input names an interaction (mask bit 8).
         #[serde(default)]
         interaction: bool,
+        /// Whether the input names the bot's emote (row 15 of the record).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        emote: bool,
+        /// The lock target of the input (row 3 of the record).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock: Option<LockTarget>,
         /// Inputs written as the retail frames held them besides the keys (numbers of the
         /// client's input list; the proof's note names them).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,6 +230,9 @@ pub enum Step {
         record: u32,
         /// The frame it follows.
         after_frame: u32,
+        /// The call made from the [`MADE_CALL_CARRIER`] at `record`, in a catalog recipe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made: Option<MadeCall>,
     },
     /// The client waits for the server.
     Wait {
@@ -257,6 +354,10 @@ pub struct RecipeFrame {
     pub controls: ClientControls,
     /// Whether the input names an interaction.
     pub interaction: bool,
+    /// Whether the input names the bot's emote.
+    pub emote: bool,
+    /// The target the frame is locked on.
+    pub lock: Option<LockTarget>,
 }
 
 impl Recipe {
@@ -312,8 +413,28 @@ impl Recipe {
     /// Returns the first [`RecipeError`] found.
     pub fn validate(&self) -> Result<(), RecipeError> {
         let has_stretch = !self.proof.ledger.is_empty();
-        if self.status == RecipeStatus::Built && !has_stretch {
+        if self.status.plays() && !has_stretch {
             return Err(self.shape("a built recipe names its retail stretch".to_owned()));
+        }
+        let mut makes = false;
+        for step in &self.steps {
+            if let Step::Send {
+                type_index,
+                made: Some(call),
+                ..
+            } = step
+            {
+                makes = true;
+                if *type_index != call.type_index() {
+                    return Err(self.shape(format!("{call:?} is no message {type_index}")));
+                }
+            }
+        }
+        if makes != (self.status == RecipeStatus::Catalog) {
+            return Err(self.shape(
+                "a catalog recipe, and no other one, makes a message whose shape is not from a retail capture"
+                    .to_owned(),
+            ));
         }
         if has_stretch {
             self.proof.connection_id()?;
@@ -328,7 +449,7 @@ impl Recipe {
                 }
                 Ok(())
             }
-            RecipeStatus::Built => {
+            RecipeStatus::Built | RecipeStatus::Catalog => {
                 let frames = self.frames()?;
                 if frames.is_empty() {
                     return Err(self.shape("a built recipe has frames".to_owned()));
@@ -361,6 +482,8 @@ impl Recipe {
                 stick,
                 activity,
                 interaction,
+                emote,
+                lock,
                 recorded,
                 left_out,
                 ..
@@ -391,6 +514,8 @@ impl Recipe {
                 frames.push(RecipeFrame {
                     controls: controls.clone(),
                     interaction: *interaction,
+                    emote: *emote,
+                    lock: *lock,
                 });
             }
         }
@@ -406,10 +531,26 @@ impl Recipe {
                     type_index,
                     record,
                     after_frame,
+                    ..
                 } => Some((*type_index, *record, *after_frame)),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The calls the recipe makes, each with the retail record it is made from.
+    pub fn made(&self) -> impl Iterator<Item = (u32, MadeCall)> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Send { record, made, .. } => Some((*record, (*made)?)),
+            _ => None,
+        })
+    }
+
+    /// The call the recipe makes from the retail message at `record`.
+    pub fn made_at(&self, record: u32) -> Option<MadeCall> {
+        self.made()
+            .find(|(of, _)| *of == record)
+            .map(|(_, call)| call)
     }
 }
 
@@ -432,14 +573,32 @@ pub fn read_recipes(dir: &Path) -> Result<Vec<Recipe>, RecipeError> {
     paths.iter().map(|path| Recipe::read(path)).collect()
 }
 
+/// The lock target of each frame of a retail stretch: the target its first frame is locked on is
+/// held from before, another one is new.
+fn lock_targets(reads: &[FrameRead]) -> Vec<Option<LockTarget>> {
+    let held = reads.first().and_then(|read| read.frame.lock);
+    reads
+        .iter()
+        .map(|read| {
+            read.frame.lock.map(|target| {
+                if held == Some(target) {
+                    LockTarget::Held
+                } else {
+                    LockTarget::New
+                }
+            })
+        })
+        .collect()
+}
+
 /// The steps of a retail stretch: its frame reads run by run (a new run where the keys, the
-/// stick, the activity or the interaction flag change) and each other client message of
+/// stick, the activity, the interaction flag, the emote flag or the lock target change) and each other client message of
 /// `sends` after the last frame at or before its time. No run is marked `stretch`: the author
 /// marks the runs a bot may hold longer.
 pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut send_at = sends.iter().peekable();
-    for (index, read) in reads.iter().enumerate() {
+    for (index, (read, target)) in reads.iter().zip(lock_targets(reads)).enumerate() {
         let keys: Vec<String> = read
             .controls
             .keys
@@ -448,11 +607,13 @@ pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
             .collect();
         let activity = activity_name(read.controls.activity).to_owned();
         let same_run = matches!(steps.last(), Some(Step::Frames {
-            keys: run_keys, stick, activity: run_activity, interaction, recorded, left_out, ..
+            keys: run_keys, stick, activity: run_activity, interaction, emote, lock, recorded, left_out, ..
         }) if *run_keys == keys
             && *stick == read.controls.stick
             && *run_activity == activity
             && *interaction == read.frame.interaction
+            && *emote == read.frame.emote.is_some()
+            && *lock == target
             && *recorded == read.extra
             && *left_out == read.missing);
         if same_run {
@@ -466,6 +627,8 @@ pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
                 stick: read.controls.stick,
                 activity,
                 interaction: read.frame.interaction,
+                emote: read.frame.emote.is_some(),
+                lock: target,
                 recorded: read.extra.clone(),
                 left_out: read.missing.clone(),
                 stretch: false,
@@ -479,6 +642,7 @@ pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
                 type_index: send.type_index,
                 record: send.record,
                 after_frame: u32::try_from(index).unwrap_or(u32::MAX),
+                made: None,
             });
         }
     }
@@ -528,7 +692,15 @@ pub fn check_against_capture(recipe: &Recipe, captures: &Path) -> Result<Vec<Mis
         .proof
         .connection_id()
         .map_err(|error| error.to_string())?;
-    let (reads, sends) = retail_stretch(&bytes, id, recipe.proof.from_ms, recipe.proof.to_ms)?;
+    let (reads, mut sends) = retail_stretch(&bytes, id, recipe.proof.from_ms, recipe.proof.to_ms)?;
+    // A made call stands in the place of its retail carrier; everything else is retail.
+    for send in &mut sends {
+        if send.type_index == MADE_CALL_CARRIER
+            && let Some(call) = recipe.made_at(send.record)
+        {
+            send.type_index = call.type_index();
+        }
+    }
     Ok(check(recipe, &reads, &sends))
 }
 
@@ -640,7 +812,8 @@ pub struct Mismatch {
 
 /// The gate of one built recipe against the reads of its retail stretch and the other client
 /// messages there: the same number of frames; in each frame the same keys, stick, activity and
-/// interaction flag; the input record the bot writes for the frame holds exactly the retail
+/// interaction flag; an emote named in the same frames, one emote in the whole stretch; the same
+/// lock target, one new one in the whole stretch; the input record the bot writes for the frame holds exactly the retail
 /// frame's inputs; the same sends in the same order, each after the same frame within one
 /// client frame of the retail gap.
 pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Mismatch> {
@@ -660,7 +833,8 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
     let mut before = frames.first().map(|frame| {
         ClientControls::new(frame.controls.device).with_activity(frame.controls.activity)
     });
-    for (index, (frame, read)) in frames.iter().zip(reads).enumerate() {
+    let targets = lock_targets(reads);
+    for (index, ((frame, read), target)) in frames.iter().zip(reads).zip(targets).enumerate() {
         let mut differs = |what: String| {
             mismatches.push(Mismatch {
                 frame: Some(index),
@@ -692,6 +866,15 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
                 frame.interaction, read.frame.interaction
             ));
         }
+        if frame.emote != read.frame.emote.is_some() {
+            differs(format!(
+                "emote {}, retail {:?}",
+                frame.emote, read.frame.emote
+            ));
+        }
+        if frame.lock != target {
+            differs(format!("lock {:?}, retail {target:?}", frame.lock));
+        }
         let previous = before.replace(frame.controls.clone()).unwrap_or_default();
         let written = inputs_of(&InputRecord::of_controls(
             read.frame.counter,
@@ -705,6 +888,23 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
                 number_list(&read.frame.inputs)
             ));
         }
+    }
+    let mut emotes: Vec<u32> = reads.iter().filter_map(|read| read.frame.emote).collect();
+    emotes.dedup();
+    if emotes.len() > ONE_EMOTE {
+        mismatches.push(whole(format!("the retail stretch plays emotes {emotes:?}")));
+    }
+    let held = reads.first().and_then(|read| read.frame.lock);
+    let locks: BTreeSet<u64> = reads
+        .iter()
+        .filter_map(|read| read.frame.lock)
+        .filter(|target| held != Some(*target))
+        .collect();
+    if locks.len() > ONE_LOCK {
+        mismatches.push(whole(format!(
+            "the retail stretch locks {} new targets",
+            locks.len()
+        )));
     }
     let ours = recipe.sends();
     let ours_types: Vec<u64> = ours.iter().map(|send| send.0).collect();
@@ -774,6 +974,8 @@ mod tests {
             interaction: false,
             object: None,
             flags: Some(controls.device.record_flags()),
+            emote: None,
+            lock: None,
         }
     }
 
@@ -887,6 +1089,67 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_holds_the_emote_frames_against_retail_and_allows_one_emote() {
+        const DANCE: u32 = 2_999_674_720;
+        const WAVE: u32 = 7;
+        let with_emotes = |emotes: [Option<u32>; 4]| {
+            let mut frames = jump_stretch();
+            for (frame, emote) in frames.iter_mut().zip(emotes) {
+                frame.emote = emote;
+            }
+            read_frames(&frames)
+        };
+        let reads = with_emotes([None, Some(DANCE), Some(DANCE), None]);
+        let recipe = recipe_of(draft(&reads, &[]));
+        let flags: Vec<bool> = recipe
+            .frames()
+            .expect("frames")
+            .iter()
+            .map(|frame| frame.emote)
+            .collect();
+        assert_eq!(flags, [false, true, true, false]);
+        assert_eq!(check(&recipe, &reads, &[]), Vec::new());
+        let longer = with_emotes([None, Some(DANCE), Some(DANCE), Some(DANCE)]);
+        assert_eq!(check(&recipe, &longer, &[])[0].frame, Some(3));
+        let two = with_emotes([None, Some(DANCE), Some(WAVE), None]);
+        assert_eq!(check(&recipe, &two, &[]).len(), 1);
+    }
+
+    #[test]
+    fn the_gate_holds_the_lock_target_against_retail_and_allows_one_new_target() {
+        let with_locks = |locks: [Option<u64>; 4]| {
+            let mut frames = jump_stretch();
+            for (frame, lock) in frames.iter_mut().zip(locks) {
+                frame.lock = lock;
+            }
+            read_frames(&frames)
+        };
+        let reads = with_locks([Some(1), Some(1), Some(2), None]);
+        let recipe = recipe_of(draft(&reads, &[]));
+        let targets: Vec<Option<LockTarget>> = recipe
+            .frames()
+            .expect("frames")
+            .iter()
+            .map(|frame| frame.lock)
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                Some(LockTarget::Held),
+                Some(LockTarget::Held),
+                Some(LockTarget::New),
+                None
+            ]
+        );
+        assert_eq!(check(&recipe, &reads, &[]), Vec::new());
+        let kept = with_locks([Some(1), Some(1), Some(1), None]);
+        assert_eq!(check(&recipe, &kept, &[])[0].frame, Some(2));
+        let two = with_locks([None, Some(1), Some(2), None]);
+        let drafted = recipe_of(draft(&two, &[]));
+        assert_eq!(check(&drafted, &two, &[]).len(), 1);
+    }
+
+    #[test]
     fn the_gate_names_a_frame_whose_keys_differ() {
         let reads = read_frames(&jump_stretch());
         let mut steps = draft(&reads, &[]);
@@ -907,6 +1170,45 @@ mod tests {
         assert!(unknown.validate().is_err());
         unknown.unknown = Some("no capture of the action".to_owned());
         assert!(unknown.validate().is_ok());
+    }
+
+    /// Only the three repair calls may have a shape that no capture shows, and only in a recipe
+    /// that says so.
+    #[test]
+    fn only_a_catalog_recipe_makes_its_own_repair_call() {
+        let with = |type_index, made| {
+            let mut recipe = recipe_of(vec![
+                Step::Frames {
+                    frames: 1,
+                    keys: Vec::new(),
+                    stick: None,
+                    activity: idle_name(),
+                    interaction: false,
+                    emote: false,
+                    lock: None,
+                    recorded: Vec::new(),
+                    left_out: Vec::new(),
+                    stretch: false,
+                },
+                Step::Send {
+                    type_index,
+                    record: 9,
+                    after_frame: 0,
+                    made,
+                },
+            ]);
+            recipe.status = RecipeStatus::Catalog;
+            recipe
+        };
+        let kit = Some(MadeCall::RepairWithKit);
+        let repair = with(item_repair::INITIATE_REPAIR_TYPE_INDEX, kit);
+        assert!(repair.validate().is_ok());
+        assert_eq!(repair.made_at(9), kit);
+        assert!(with(MADE_CALL_CARRIER, kit).validate().is_err());
+        assert!(with(MADE_CALL_CARRIER, None).validate().is_err());
+        let mut built = repair;
+        built.status = RecipeStatus::Built;
+        assert!(built.validate().is_err());
     }
 
     #[test]

@@ -1,0 +1,39 @@
+name = "house_residents"
+action = "house_residents"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_21-c3dc4b4530645d3d/ledger.bin"
+connection = "1426484240:0"
+from_ms = 1793813426692
+to_ms = 1793813426992
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the residents of the territory are asked for (3606, no field); recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3606
+record = 12927
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

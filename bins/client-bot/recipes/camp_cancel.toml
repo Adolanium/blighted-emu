@@ -1,0 +1,72 @@
+name = "camp_cancel"
+action = "camp_cancel"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/RS_offensive_war-dc030f4189d82f86/RS_offensive_war/dtls/ledger.bin"
+connection = "1566372421616:0"
+from_ms = 1782158398367
+to_ms = 1782158398737
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the camp placement mode is left without a camp (1507, then the game view); recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 130 Placing_Building, 239 pvp_spectatorcam_return_to_self, 377 ui_cancel, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 130, 439]
+left_out = [43]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [130]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1507
+record = 75859
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 75861
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false

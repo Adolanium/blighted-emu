@@ -1,0 +1,141 @@
+name = "repeater_fire"
+action = "repeater_fire"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0062 - War or siege battle + War or invasion sign-up and roster + Match with a scoreboard (outpost rush, arena or war)/ledger.bin"
+connection = "2339219098928:0"
+from_ms = 1794027839014
+to_ms = 1794027839439
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages (turrets) reads the call and writes it back; the bot fills the turret, the aim, the server clock, its frame time and the number of the shot",
+]
+note = "one pull of the trigger of a repeater turret: the attack key; the flags of 4145 are 7 in the press frame, 2 while held, 6 in the frame of the shot (0.27 s after the press), 0 after the release; retail sends one 2720 for each frame with the shot flag"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 171982
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 171986
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 171991
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 171995
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 171999
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 172002
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 172006
+after_frame = 6
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 172010
+after_frame = 7
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4145
+record = 172015
+after_frame = 8

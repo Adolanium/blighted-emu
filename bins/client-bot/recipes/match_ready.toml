@@ -1,0 +1,46 @@
+name = "match_ready"
+action = "match_ready"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3-dca09bb2aac4aa87/ledger.bin"
+connection = "844558944:0"
+from_ms = 1789910519930
+to_ms = 1789910520160
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the game mode (checked by the gate)",
+]
+note = "the ready key of the match lobby: 6824 with ready 1; recorded inputs: 289 ready_up_accept, 333 bannerAccept, 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [289, 333, 594]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6824
+record = 29326
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

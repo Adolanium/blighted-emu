@@ -8,26 +8,51 @@
 //! partner for a duel or a group invite; [`answers`] holds the server's answers to a recipe
 //! against retail's, in kind; [`build`] picks each bot's weapons, armor, tree nodes and abilities
 //! by the client's own rules; [`setup`] gives a bot with a build its level, weapon ranks and
-//! items with game master lines before its course.
+//! items with game master lines before its course; [`verdict`] holds what each action must
+//! bring against what the bot then sees: pass, fail or Unknown.
 
 pub mod answers;
+pub mod armory;
+pub mod boards;
 pub mod body;
 pub mod bot;
 pub mod brain;
 pub mod build;
 pub mod camera;
+pub mod chests;
 pub mod config;
 pub mod detour;
 pub mod dress;
 pub mod dungeon;
+pub mod errand;
+pub mod events;
 pub mod fight;
+pub mod fish;
+pub mod flags;
 pub mod fleet;
+pub mod gates;
+pub mod growth;
+pub mod gunner;
+pub mod holdings;
 pub mod loot;
+pub mod matches;
+pub mod musician;
+pub mod outpost;
 pub mod pairs;
+pub mod pick;
 pub mod quest;
 pub mod recipe;
+pub mod rescue;
 pub mod rng;
 pub mod scan;
 pub mod sends;
 pub mod setup;
+pub mod sight;
+pub mod tour;
+pub mod travel;
+pub mod turret_slices;
+pub mod verdict;
+pub mod war;
+pub mod wardrobe;
+pub mod ways;
 pub mod world;

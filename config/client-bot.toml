@@ -50,6 +50,8 @@ duration_seconds = 120
 udp_buffer_bytes = 4194304
 # The metrics page of every sim, read before and after the run.
 metrics_urls = ["http://127.0.0.1:9102/metrics"]
+# The leaderboards read after the run, as the leaderboard screen of the client reads one.
+# leaderboards = ["top-war-score.w1.m1"]
 # The recipes each bot plays in order once in the game (`client-bot recipes check` lists them).
 course = ["stand", "walk_forward", "stand"]
 # The course of the second bot of each pair (bots 1, 3, 5, ...), the answer to its partner's
@@ -74,12 +76,32 @@ course = ["stand", "walk_forward", "stand"]
 # dungeon_walk = "ow captures extracted/<run>/ledger.bin"
 # How many dungeon runs each bot plays; 0: again and again while it runs. Left out: 1.
 # dungeon_runs = 0
-# Quests: the quest guide of the content folder (`content-tool quest-guide` writes it). After
+# Whether each bot also does the tour of the systems no quest needs (storage, trading post,
+# loadouts and the others), one stop at a time between its quests. It needs quest_guides.
+# tour = true
+# Matches: the game modes each bot queues for after its course, in order. The bots must meet the
+# level of the mode, and the queue needs as many players as [instances] of
+# config/world-director.toml says. With a partner_course each bot joins with its group.
+# matches = ["Arena3v3", "OutpostRush", "CaptureTheFlag"]
+# Expeditions and trials each bot visits after its matches with no quest for them, by GameModeID.
+# It needs quest_guides. With a partner_course the group goes in together.
+# visits = ["DungeonAmrine"]
+# How many events of the world map (corrupted breaches, world bosses and others) each bot goes to
+# after its visits. It takes the nearest one for its level. It needs quest_guides.
+# world_events = 2
+# How many large chests of elite areas each bot opens after that. It needs quest_guides.
+# elite_chests = 5
+# A war each bot signs up for after its visits: the leaders of the groups take side, the others
+# the other side. For an invasion: side = "defender" and one_side = true.
+# war = { territory = 8, side = "attacker" }
+# Quests: the levels folder of the content folder, with the quest guide of each level
+# (`content-tool quest-guide` writes them). With no quests and no quest_kind each bot picks its
+# quests itself. After
 # its course each bot plays the objectives of quests (ids, in order) or of quest_kind (a Type,
 # in the order their achievements unlock them: "MainStoryQuest" is the main story). It talks with the
 # givers, plays each task (kill, talk, go to a place), and hands in. It needs goals = "enemies"
 # (the fights of the kill tasks). Each objective it cannot play gets a report line with why.
-# quest_guide = "local-data/content/25810808/open-world/quest-guide.json"
+# quest_guides = "local-data/content/25810808/levels"
 # quest_kind = "MainStoryQuest"
 # quests = ["<objective id>"]
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
@@ -97,6 +119,10 @@ arrive_m = 2.0
 # Whether a bot that the server closed, or whose connection failed after its first login, logs
 # in again 10 s later while its time lasts (the client's own retry). Left out: false.
 # reconnect = true
+# How many minutes each bot stays before it logs out and in again; it then checks that its
+# items, coins, level, faction and quests are the same. It needs a run of a set length. Left
+# out: the bot stays.
+# relog_minutes = 5
 # The player build table of the content folder (`content-tool player-builds` writes it). Each
 # bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
 # the client's own tree rules. Before its course each bot then gets the top level, its two weapon

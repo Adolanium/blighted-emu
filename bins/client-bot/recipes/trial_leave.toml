@@ -1,0 +1,48 @@
+name = "trial_leave"
+action = "trial_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/NH-MSQ-2.2-0bcbadbbe5623e58/ledger.bin"
+connection = "924175296:0"
+from_ms = 1789562087097
+to_ms = 1789562087236
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "the exit of a solo trial (interaction kind 74; mask bit 8 names the object): 926 in the frame of the press (52 of 63 uses); recorded inputs: 321 move_up"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 926
+record = 1823
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false

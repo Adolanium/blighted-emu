@@ -1,0 +1,39 @@
+name = "swap_items"
+action = "swap_items"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/aasdf-8ff763d9bb3b605e/ledger.bin"
+connection = "497684880:0"
+from_ms = 1790193126130
+to_ms = 1790193126430
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the two slots and the two instances (checked by the gate)",
+]
+note = "two worn items change places; the last byte: its meaning is Unknown, 0 in 9 of 9 bodies of 6 ledgers, sent as recorded; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3900
+record = 77023
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

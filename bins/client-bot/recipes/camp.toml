@@ -1,0 +1,246 @@
+name = "camp"
+action = "camp"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_12_camptutorial-Knight-in-the-North/ledger.bin"
+connection = "831049904:0"
+from_ms = 1790520025722
+to_ms = 1790520028655
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the place, the rotation, the skin and its own id (checked by the gate)",
+]
+note = "a camp is placed: the build key opens the placement screen (2617), the attack press places it (2236), then the game view. The three last fields are sent as recorded; the meaning of each is Unknown: the socket 0xffffffff, the value 50 and the flag 1 in every camp (24 of 24 bodies); recorded inputs: 7 rotateyaw, 82 makeCampOn, 97 makeCampOff, 98 Placing_Valid_Location, 107 rotate_yaw_mouse, 130 Placing_Building, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [82]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 97, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 24838
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 98, 107, 130, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 10
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 20
+keys = []
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2236
+record = 25061
+after_frame = 77
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "idle"
+interaction = false
+recorded = [98, 130]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 25088
+after_frame = 85
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

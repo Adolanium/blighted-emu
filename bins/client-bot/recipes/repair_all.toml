@@ -1,0 +1,40 @@
+name = "repair_all"
+action = "repair_all"
+status = "catalog"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261002-184508-050-fc1438439b82584a/20261002-184508-050/dtls/ledger.bin"
+connection = "1601551321472:0"
+from_ms = 1790964227943
+to_ms = 1790964228243
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 3007 is made by nw-messages (ItemRepairMsg::encode) in the place of the retail 2549; a failed play is Unknown side, no server fault",
+]
+note = "every worn item is repaired. The shape of message 3007 is not from a retail capture (no capture holds one; packet catalog). The frames, the channel and the header are those of a retail item lock call (2549), of the same component and from the same open bag screen; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3007
+record = 465436
+after_frame = 2
+made = "repair_all"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

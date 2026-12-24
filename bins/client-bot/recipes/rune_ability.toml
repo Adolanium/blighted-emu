@@ -1,0 +1,57 @@
+name = "rune_ability"
+action = "rune_ability"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_18-93f5c913693a49e8/ledger.bin"
+connection = "1159711152:0"
+from_ms = 1793543577227
+to_ms = 1793543577437
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the worn heart rune is used at a full charge: the press (450 rune_ability), one frame later 10 rune_ability_hold, then the release (154); retail writes the hold input in the frame after the press, so there is no second recipe for the hold; the answer is the own state 5257, whose charge goes from 100 to 0 after 0.31 s; recorded inputs: 10 rune_ability_hold, 154 rune_ability_release, 450 rune_ability"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [450]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [10]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [154]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

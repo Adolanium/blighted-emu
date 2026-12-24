@@ -24,20 +24,24 @@
 use std::collections::VecDeque;
 
 use nw_carrier::MESSAGE_CHANNEL;
-use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORDS};
+use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORDS, NO_EMOTE};
 use nw_messages::facet::component;
+use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
+use nw_messages::game_mode::GameModeClientMsg;
 use nw_messages::social::SocialFacet;
 use nw_messages::social::chat::{ChatCall, ChatChannel};
 use nw_messages::{
     Bit8, BodyCodec, ClientControls, ClientFacetMsg, ClientInputMsg, ClientOptionMsg, FacetHeader,
-    InputDevice, InputHead, InputRecord, MessageError, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    InputDevice, InputHead, InputPosition, InputRecord, MessageError, RAW_ID_LEN,
+    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
 use nw_rep_client::rep::{Received, RepClient, RepError};
 use thiserror::Error;
 
 use crate::camera::camera_of;
-use crate::recipe::{Recipe, RecipeError, RecipeStatus, Step};
+use crate::recipe::{LockTarget, Recipe, RecipeError, Step};
 use crate::sends::{Choices, Known, OwnSend, Prepared, PreparedSends, SendError};
+use crate::verdict::Played;
 use crate::world::{Answer, World, WorldError};
 
 /// The input rate while the server throttles the input, records a second (Observed: the input
@@ -51,6 +55,11 @@ pub const THROTTLED_FRAME_S: f32 = 1.0 / THROTTLED_RATE_HZ as f32;
 pub const INPUT_CHANNEL: u8 = 1;
 /// Whether the input goes reliable (Observed: the retail inputs go unreliable).
 pub const INPUT_RELIABLE: bool = false;
+/// The height of the lock point over the place of the target, m. The client takes a point of the
+/// target's moving body, which the bot does not have (Observed in 24 targets of `own/Valoth
+/// Retail Fight` and `own/newchar-retail-2026-09-18`: 0.6 to 2.6 m, mostly 1 to 2 m, and within
+/// 0.5 m of the place on the ground).
+const LOCK_POINT_HEIGHT_M: f32 = 1.5;
 /// The inputs of a frame whose view turns left or right with the mouse: the client's inputs 7
 /// `rotateyaw`, 107 `rotate_yaw_mouse` and 439 `rotate_character` (the client's input list).
 /// Observed in a retail capture of 32,471 frames: these three alone in 1,217 frames, with the
@@ -129,7 +138,21 @@ fn place_after(
 struct QueuedFrame {
     controls: ClientControls,
     interaction: bool,
+    /// The emote the record names; [`NO_EMOTE`] for none.
+    emote: u32,
+    lock: LockStep,
     sends: Vec<Prepared>,
+}
+
+/// What a frame does to the lock of the bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockStep {
+    /// The bot stays locked on its target, or on none.
+    Keep,
+    /// The bot locks on the target with this raw id.
+    On([u8; RAW_ID_LEN]),
+    /// The bot is locked on no target.
+    Off,
 }
 
 /// The controls of each frame while no recipe plays.
@@ -155,10 +178,14 @@ pub struct Body {
     last_view: Option<[f32; 2]>,
     steady: Steady,
     interaction: Option<Bit8>,
+    /// The raw id of the target the bot is locked on.
+    lock: Option<[u8; RAW_ID_LEN]>,
     queue: VecDeque<QueuedFrame>,
     next_frame_us: Option<u64>,
     owed: Vec<Answer>,
     frames_sent: u64,
+    /// The actions played and not taken yet ([`Self::take_played`]).
+    played: Vec<Played>,
 }
 
 impl Body {
@@ -178,10 +205,12 @@ impl Body {
                 view: [0.0, LOOK_AHEAD_PITCH],
             },
             interaction: None,
+            lock: None,
             queue: VecDeque::new(),
             next_frame_us: None,
             owed: Vec::new(),
             frames_sent: 0,
+            played: Vec::new(),
         }
     }
 
@@ -205,6 +234,11 @@ impl Body {
         self.frames_sent
     }
 
+    /// The actions played since the last take, each with the result it must bring.
+    pub fn take_played(&mut self) -> Vec<Played> {
+        std::mem::take(&mut self.played)
+    }
+
     /// Whether no recipe frame waits to go out.
     pub fn idle(&self) -> bool {
         self.queue.is_empty()
@@ -224,7 +258,8 @@ impl Body {
     /// length, a run marked `stretch` at `stretch_frames` when given; each message after its
     /// frame, with the bot's values of `known` in a field that names the other player and the
     /// bot's `choices` (its value of an own-choice message, the types it leaves out, the object
-    /// its interaction frames name). The view stays the steady one.
+    /// its interaction frames name, the emote its emote frames name, the target its new lock
+    /// frames name). The view stays the steady one.
     ///
     /// # Errors
     ///
@@ -239,7 +274,7 @@ impl Body {
         stretch_frames: Option<u32>,
         choices: &Choices,
     ) -> Result<(), BodyError> {
-        let (mut queued, retail_to_queued) = self.frames_of(recipe, stretch_frames)?;
+        let (mut queued, retail_to_queued) = self.frames_of(recipe, stretch_frames, choices)?;
         for (type_index, record, after_frame) in recipe.sends() {
             if !choices.sends(type_index) {
                 continue;
@@ -256,6 +291,12 @@ impl Body {
             let place = place_after(recipe, &queued, &retail_to_queued, after_frame)?;
             queued[place].sends.push(prepared);
         }
+        let sent = choices
+            .fills
+            .iter()
+            .filter(|(type_index, _)| choices.sends(*type_index))
+            .map(|(type_index, fill)| (*type_index, fill));
+        self.played.extend(Played::of(recipe, sent, &self.world));
         self.interaction.clone_from(&choices.interaction);
         self.queue.extend(queued);
         Ok(())
@@ -276,7 +317,7 @@ impl Body {
         sends: &PreparedSends,
         own: &[OwnSend],
     ) -> Result<(), BodyError> {
-        let (mut queued, retail_to_queued) = self.frames_of(recipe, None)?;
+        let (mut queued, retail_to_queued) = self.frames_of(recipe, None, &Choices::default())?;
         let recipe_sends = recipe.sends();
         let (_, _, after_frame) = *recipe_sends
             .first()
@@ -294,24 +335,32 @@ impl Body {
             };
             queued[place].sends.push(prepared);
         }
+        let sent = own
+            .iter()
+            .filter_map(|send| Some((send.type_index, send.fill.as_ref()?)));
+        self.played.extend(Played::of(recipe, sent, &self.world));
         self.queue.extend(queued);
         Ok(())
     }
 
     /// The frames of `recipe` (its stretched runs `stretch_frames` long, when given) and, for
-    /// each retail frame, the index of its played frame.
+    /// each retail frame, the index of its played frame. Its emote frames and its new lock frames
+    /// name the emote and the target of `choices`; a recipe with no lock frame keeps the lock of
+    /// the bot.
     fn frames_of(
         &self,
         recipe: &Recipe,
         stretch_frames: Option<u32>,
+        choices: &Choices,
     ) -> Result<(Vec<QueuedFrame>, Vec<usize>), BodyError> {
-        if recipe.status != RecipeStatus::Built {
+        if !recipe.status.plays() {
             return Err(refused(recipe, "the recipe is not built"));
         }
         if recipe.device() != self.device {
             return Err(refused(recipe, "the recipe is of another device"));
         }
         let frames = recipe.frames()?;
+        let sets_lock = frames.iter().any(|frame| frame.lock.is_some());
         let mut queued: Vec<QueuedFrame> = Vec::with_capacity(frames.len());
         let mut retail_to_queued: Vec<usize> = Vec::with_capacity(frames.len());
         let mut at = 0_usize;
@@ -338,6 +387,23 @@ impl Body {
                 queued.push(QueuedFrame {
                     controls: frame.controls.clone(),
                     interaction: frame.interaction,
+                    emote: if frame.emote {
+                        choices
+                            .emote
+                            .ok_or_else(|| refused(recipe, "the recipe needs an emote"))?
+                    } else {
+                        NO_EMOTE
+                    },
+                    lock: match frame.lock {
+                        Some(LockTarget::New) => LockStep::On(
+                            choices
+                                .lock
+                                .ok_or_else(|| refused(recipe, "the recipe needs a target"))?,
+                        ),
+                        Some(LockTarget::Held) => LockStep::Keep,
+                        None if sets_lock => LockStep::Off,
+                        None => LockStep::Keep,
+                    },
                     sends: Vec::new(),
                 });
             }
@@ -420,6 +486,19 @@ impl Body {
                     };
                     (call.type_index(), call.encode()?)
                 }
+                Answer::MatchmakingLogin => {
+                    let call = GameModeClientMsg::MatchmakingLoginConfirmed {
+                        header: header(component::GAME_MODE_PARTICIPANT),
+                    };
+                    (call.type_index(), call.encode()?)
+                }
+                Answer::Fishing { next_sequence } => {
+                    let call = FishingClientMsg::StateReceived {
+                        header: header(FISHING_FACET),
+                        next_sequence,
+                    };
+                    (call.type_index(), call.encode())
+                }
             };
             client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
         }
@@ -454,14 +533,22 @@ impl Body {
         // step runs once a frame).
         self.next_frame_us = Some(next.max(now_us) + MICROS_PER_SECOND / u64::from(rate));
         let queued = self.queue.pop_front();
-        let (controls, interaction, sends) = match queued {
-            Some(frame) => (frame.controls, frame.interaction, frame.sends),
+        let (controls, interaction, emote, lock, sends) = match queued {
+            Some(frame) => (
+                frame.controls,
+                frame.interaction,
+                frame.emote,
+                frame.lock,
+                frame.sends,
+            ),
             None => (
                 self.steady
                     .controls
                     .clone()
                     .with_recorded(&self.turn_inputs()),
                 false,
+                NO_EMOTE,
+                LockStep::Keep,
                 Vec::new(),
             ),
         };
@@ -474,8 +561,13 @@ impl Body {
         let Some(camera) = camera_of([place.x, place.y, place.z()], yaw, pitch) else {
             return Ok(());
         };
-        let record =
-            InputRecord::frame(self.counter, frame_s, view, camera, &controls, &self.before);
+        let mut record = InputRecord {
+            row_15: Some(emote),
+            ..InputRecord::frame(self.counter, frame_s, view, camera, &controls, &self.before)
+        };
+        if let Some((target, point)) = self.lock_after(lock) {
+            record = record.locked_on(target, point);
+        }
         self.before = controls;
         self.history.push_front(record);
         self.history.truncate(MAX_HISTORY_RECORDS);
@@ -503,6 +595,28 @@ impl Body {
             send.send(client, entity)?;
         }
         Ok(())
+    }
+
+    /// The target the bot is locked on after `step`, and the point of its body. A target that
+    /// died or left the view ends the lock.
+    fn lock_after(&mut self, step: LockStep) -> Option<([u8; RAW_ID_LEN], InputPosition)> {
+        self.lock = match step {
+            LockStep::Keep => self.lock,
+            LockStep::On(target) => Some(target),
+            LockStep::Off => None,
+        };
+        let locked = self.lock.and_then(|target| {
+            let [x, y, z] = self.world.living_place(&target)?;
+            let point = InputPosition::from_metres(x, y, z + LOCK_POINT_HEIGHT_M)?;
+            Some((target, point))
+        });
+        self.lock = locked.map(|(target, _)| target);
+        locked
+    }
+
+    /// The raw id of the target the bot is locked on.
+    pub const fn lock(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.lock
     }
 
     /// The mouse inputs of a frame whose view differs from the last frame's.
@@ -538,6 +652,7 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe::RecipeStatus;
 
     #[test]
     fn a_turning_view_writes_the_mouse_inputs_of_its_axes() {
@@ -559,5 +674,93 @@ mod tests {
             body.turn_inputs(),
             [MOUSE_YAW_INPUTS.as_slice(), MOUSE_PITCH_INPUTS.as_slice()].concat()
         );
+    }
+
+    #[test]
+    fn an_emote_frame_names_the_bot_emote_and_a_play_without_one_is_refused() {
+        const EMOTE: u32 = 2_999_674_720;
+        let run = |emote| Step::Frames {
+            frames: 1,
+            keys: Vec::new(),
+            stick: None,
+            activity: "idle".to_owned(),
+            interaction: false,
+            emote,
+            lock: None,
+            recorded: Vec::new(),
+            left_out: Vec::new(),
+            stretch: false,
+        };
+        let recipe = Recipe {
+            name: "emote".to_owned(),
+            action: "emote".to_owned(),
+            status: RecipeStatus::Built,
+            unknown: None,
+            pad: false,
+            proof: crate::recipe::Proof {
+                ledger: "own/a/ledger.bin".to_owned(),
+                connection: "1:0".to_owned(),
+                from_ms: 0,
+                to_ms: 1,
+                functions: Vec::new(),
+                note: String::new(),
+            },
+            steps: vec![run(false), run(true)],
+        };
+        let body = Body::new(InputDevice::Keys, InputHead::default());
+        assert!(matches!(
+            body.frames_of(&recipe, None, &Choices::default()),
+            Err(BodyError::Play { .. })
+        ));
+        let (queued, _) = body
+            .frames_of(
+                &recipe,
+                None,
+                &Choices {
+                    emote: Some(EMOTE),
+                    ..Choices::default()
+                },
+            )
+            .expect("the frames");
+        let named: Vec<u32> = queued.iter().map(|frame| frame.emote).collect();
+        assert_eq!(named, [NO_EMOTE, EMOTE]);
+    }
+
+    #[test]
+    fn the_lock_stays_on_the_target_until_it_dies_or_a_frame_ends_it() {
+        const TARGET: [u8; RAW_ID_LEN] = [5; RAW_ID_LEN];
+        const PLACE: [f32; 3] = [7_362.0, 5_324.0, 72.0];
+        let mut body = Body::new(InputDevice::Keys, InputHead::default());
+        assert_eq!(body.lock_after(LockStep::On(TARGET)), None, "not in view");
+        body.world = World::with_target(TARGET, PLACE, false);
+        let (target, point) = body.lock_after(LockStep::On(TARGET)).expect("the lock");
+        assert_eq!((target, point.x, point.y), (TARGET, PLACE[0], PLACE[1]));
+        assert!((point.z() - PLACE[2] - LOCK_POINT_HEIGHT_M).abs() < 0.05);
+        assert!(body.lock_after(LockStep::Keep).is_some());
+        assert_eq!(body.lock(), Some(TARGET));
+        assert_eq!(body.lock_after(LockStep::Off), None);
+        assert_eq!(body.lock_after(LockStep::Keep), None);
+        body.lock_after(LockStep::On(TARGET));
+        body.world = World::with_target(TARGET, PLACE, true);
+        assert_eq!(body.lock_after(LockStep::Keep), None);
+        assert_eq!(body.lock(), None, "a dead target ends the lock");
+    }
+
+    #[test]
+    fn a_record_before_the_emote_reads_back_with_no_emote() {
+        const EMOTE: u32 = 2_999_674_720;
+        let rest = ClientControls::new(InputDevice::Keys);
+        let record = |counter, emote| InputRecord {
+            row_15: Some(emote),
+            ..InputRecord::of_controls(counter, &rest, &rest)
+        };
+        let input = ClientInputMsg::history(vec![record(2, EMOTE), record(1, NO_EMOTE)]);
+        let read = ClientInputMsg::decode(&input.encode().expect("encodes")).expect("reads");
+        let emotes: Vec<Option<u32>> = read
+            .filled_records()
+            .iter()
+            .map(InputRecord::emote_id)
+            .collect();
+        assert_eq!(emotes, [Some(EMOTE), None]);
     }
 }

@@ -1,0 +1,29 @@
+name = "pvp_mission_take"
+action = "pvp_mission_take"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0110 - Faction missions + Visiting a house + Quest steps/ledger.bin"
+connection = "2092054310752:0"
+from_ms = 1793840570162
+to_ms = 1793840570342
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the mission (checked by the gate)",
+]
+note = "one player-against-player mission of the open faction board (interaction kind 51) is taken; the board stays open before and after"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3818
+record = 14555
+after_frame = 2

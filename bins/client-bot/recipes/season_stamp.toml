@@ -1,0 +1,39 @@
+name = "season_stamp"
+action = "season_stamp"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Seasons_Rewards-e58ace25200f8f38/Hive Seasons Rewards/dtls/ledger.bin"
+connection = "2419063728880:0"
+from_ms = 1782814206186
+to_ms = 1782814206486
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the card and the square (checked by the gate)",
+]
+note = "a square of the season card is stamped; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5645
+record = 3104
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

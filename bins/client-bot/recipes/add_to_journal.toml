@@ -1,0 +1,56 @@
+name = "add_to_journal"
+action = "add_to_journal"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/fast_travel_multi-8ddfccd1767b29dc/fast_travel_multi/fast_travel_discover_shrine_town/dtls/ledger.bin"
+connection = "2040799280288:1"
+from_ms = 1781366325807
+to_ms = 1781366326028
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "a lore note goes to the journal with one press (interaction kind 50; mask bit 8 names the object); no message goes out (148 of 188 uses; 32 more hold only a whisper message); recorded inputs: 138 mode_cycle, 574 ui_interact_sec"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [138, 574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+stretch = false

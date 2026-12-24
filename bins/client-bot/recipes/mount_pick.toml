@@ -1,0 +1,48 @@
+name = "mount_pick"
+action = "mount_pick"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_mounts-abebf5c5e737dca3/Hive mounts/dtls/ledger.bin"
+connection = "3079466029200:0"
+from_ms = 1782812300584
+to_ms = 1782812300884
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the mount (checked by the gate)",
+]
+note = "another mount is chosen in the open mount screen; recorded inputs: 344 PlayerActionMapDisabled, 532 mount_toggle"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5619
+record = 3272
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 532]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

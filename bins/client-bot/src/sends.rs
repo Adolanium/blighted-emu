@@ -4,7 +4,8 @@
 //! and target (R1 of `nw_rep_client::rewrite`) and nothing else changed. A message is sent only
 //! when every field of it is known: its type is one the rewrite sends as recorded
 //! (`rewrite::RECORDED_TYPES`), or a reader of `nw-messages` (the facet, option, invite and
-//! social calls, the travel, war sign-up, mount and matchmaking calls, the respawn request) reads its body and
+//! social calls, the travel, war sign-up, mount, matchmaking, title and transmog calls, the
+//! respawn request) reads its body and
 //! writes the same bytes back ([`FieldsKnown::Decoded`]). A send of another type keeps its recipe unknown.
 //!
 //! A message that names the other player ([`Need`]) goes out only once the bot knows that one:
@@ -13,43 +14,58 @@
 //! follows an invite in the own generic invite state. The field takes the bot's value; every
 //! other field stays the retail one.
 //!
-//! A message that carries the bot's own choice ([`Need::Own`]: an equip (3895), a weapon point
-//! (1112), a mapped ability (2701), an attribute spend (1502), the game mode of a remote dungeon
-//! ask (5039), the bag of a storage ask (387), the object and id of an interaction end (2473),
-//! the quest of an accept (3772) or a hand-in (794), the topic of a talk (3158, 5397), the item
-//! of a salvage (1733)) goes out only with the value the bot set ([`Prepared::with_fill`],
-//! [`Choices`]); a course never plays it.
+//! A message that carries the bot's own choice ([`Need::Own`]: an item, an object, a quest, a
+//! place, an amount) goes out only with the value the bot set ([`Prepared::with_fill`],
+//! [`Choices`]); a course never plays it. Each variant of [`Fill`] names the message types whose
+//! field it holds.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use nw_capture::{ConnectionId, connection_messages};
 use nw_messages::arena::{ArenaClientMsg, REQUEST_REMOTE_INTERACT_TYPE_INDEX};
 use nw_messages::client_input::Bit8;
+use nw_messages::contracts::{self, ContractCall, CreateOrder, Participant};
 use nw_messages::conversation_client::{
-    ConversationClientMsg, FINISHED_TOPICS_TYPE_INDEX, REQUEST_TOPIC_TYPE_INDEX,
+    self, ConversationClientMsg, FINISHED_TOPICS_TYPE_INDEX, ObjectiveInteractorClientMsg,
+    REQUEST_TOPIC_TYPE_INDEX,
 };
 use nw_messages::facet::{
-    ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX, COMPLETE_OBJECTIVE_TYPE_INDEX,
-    EQUIP_ITEM_TYPE_INDEX, SET_REPLICATE_STORAGE_TYPE_INDEX, UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
+    self, ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX,
+    COMPLETE_OBJECTIVE_TYPE_INDEX, CraftIngredient, EQUIP_ITEM_TYPE_INDEX,
+    SET_CRAFTING_DETAILS_TYPE_INDEX, SET_REPLICATE_STORAGE_TYPE_INDEX,
+    UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
 };
-use nw_messages::game_mode::GameModeClientMsg;
+use nw_messages::fishing::{self, FishingClientMsg};
+use nw_messages::game_mode::{self, GameModeClientMsg};
 use nw_messages::generic_invite::{
     InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
 };
-use nw_messages::mount::MountClientMsg;
+use nw_messages::item_descriptor::ShortItemDescriptor;
+use nw_messages::mount::{self, MountClientMsg};
+use nw_messages::music::{self, MusicClientMsg};
+use nw_messages::p2p_trade::{self, OfferedStack, TradeCall};
 use nw_messages::points_client::{
-    ASSIGN_POOL_POINTS_TYPE_INDEX, CHANGE_MAPPED_ABILITY_TYPE_INDEX,
+    self, ASSIGN_POOL_POINTS_TYPE_INDEX, CHANGE_MAPPED_ABILITY_TYPE_INDEX,
     SPEND_ATTRIBUTE_POINTS_TYPE_INDEX,
 };
-use nw_messages::social::SocialCall;
+use nw_messages::seasons::{self, SQUARE_LEN, SeasonsCall};
 use nw_messages::social::groups::{
-    GROUP_INVITE_TYPE_INDEX, GroupCall, REPLY_TO_INVITE_TYPE_INDEX as GROUP_REPLY_TYPE_INDEX,
+    self, GROUP_INVITE_TYPE_INDEX, GroupCall, REPLY_TO_INVITE_TYPE_INDEX as GROUP_REPLY_TYPE_INDEX,
 };
-use nw_messages::travel::TravelClientMsg;
-use nw_messages::war_signup::WarSignupClientMsg;
+use nw_messages::social::guilds::{self, GuildCall};
+use nw_messages::social::{SocialCall, chat, group_finder};
+use nw_messages::store::{self, StoreCall};
+use nw_messages::title_choice;
+use nw_messages::travel::{self, ItemPlacement, LandmarkRef, TravelClientMsg};
+use nw_messages::turrets::{self, TurretAim, TurretClientMsg, gde_ref_of};
+use nw_messages::war_signup::{self, WarSignupClientMsg};
 use nw_messages::{
-    BodyCodec, ClientFacetMsg, ClientOptionMsg, PointsClientMsg, RAW_ID_LEN, RequestRespawnMsg,
+    BodyCodec, ClientFacetMsg, ClientOptionMsg, ContainerRef, EconomyCall, FacetHeader,
+    ItemCallMsg, ItemRef, ItemRepairMsg, LookupRequest, MessageError, PointsClientMsg, RAW_ID_LEN,
+    Reader, RequestRespawnMsg, SetTitleRequest, TitleRequest, TransmogClientMsg, WarClientMsg,
+    item_calls, item_repair, lookups, shop,
 };
 use nw_rep_client::rep::{RepClient, RepError};
 use nw_rep_client::rewrite::{
@@ -57,7 +73,7 @@ use nw_rep_client::rewrite::{
 };
 use thiserror::Error;
 
-use crate::recipe::{Recipe, RecipeStatus};
+use crate::recipe::{MADE_CALL_CARRIER, MadeCall, Recipe};
 use crate::scan::{ClientSend, client_sends};
 
 /// How the fields of a retail message are known.
@@ -68,6 +84,9 @@ pub enum FieldsKnown {
     Recorded,
     /// `nw-messages` reads the body and writes the same bytes back.
     Decoded,
+    /// Made from the item call of its retail stretch: the shape is the packet catalog's, not from
+    /// a retail capture.
+    Catalog(MadeCall),
 }
 
 /// One retail message, ready to send with another entity.
@@ -99,9 +118,7 @@ pub enum Need {
     GroupInvite,
     /// A duel answer (3406): an invite in the own generic invite state (no field names it).
     GenericInvite,
-    /// An equip, a weapon point, a mapped ability, an attribute spend, a dungeon ask, a storage
-    /// ask, an interaction end, a quest accept or hand-in, a talk topic or a salvage: the bot's
-    /// own choice.
+    /// A message whose field holds the bot's own choice ([`Fill`]).
     Own,
 }
 
@@ -124,11 +141,124 @@ impl Need {
             | COMPLETE_OBJECTIVE_TYPE_INDEX
             | REQUEST_TOPIC_TYPE_INDEX
             | FINISHED_TOPICS_TYPE_INDEX
+            | SET_CRAFTING_DETAILS_TYPE_INDEX
+            | item_calls::USE_ITEM_TYPE_INDEX
+            | item_calls::GIVE_ITEM_TYPE_INDEX
+            | item_calls::TAKE_ITEM_TYPE_INDEX
+            | item_calls::GIVE_ITEMS_BY_CLASS_TYPE_INDEX
+            | item_calls::TAKE_ITEMS_BY_CLASS_TYPE_INDEX
+            | item_calls::UPDATE_STORAGE_SESSION_TYPE_INDEX
+            | item_calls::SWITCH_TO_LOADOUT_TYPE_INDEX
+            | item_calls::SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX
+            | item_calls::REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX
+            | item_calls::RENAME_LOADOUT_TYPE_INDEX
+            | facet::INITIATE_SALVAGE_TYPE_INDEX
+            | facet::SALVAGE_ITEMS_TYPE_INDEX
+            | facet::SALVAGE_BY_CLASS_TYPE_INDEX
+            | facet::CINEMATIC_STARTED_TYPE_INDEX
+            | facet::CINEMATIC_ENDED_TYPE_INDEX
+            | facet::REQUEST_CUTSCENE_TYPE_INDEX
+            | facet::CUTSCENE_STARTED_TYPE_INDEX
+            | facet::QTE_COMPLETED_TYPE_INDEX
+            | facet::TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX
+            | facet::TAKE_ALL_ITEMS_TYPE_INDEX
+            | facet::TERRITORY_EXITED_TYPE_INDEX
+            | facet::ENTERED_TERRITORY_FALLBACK_TYPE_INDEX
+            | facet::EXITED_TERRITORY_FALLBACK_TYPE_INDEX
+            | facet::SET_FACTION_TYPE_INDEX
+            | facet::UNEQUIP_ITEM_TYPE_INDEX
+            | facet::SWAP_ITEMS_TYPE_INDEX
+            | item_repair::INITIATE_REPAIR_TYPE_INDEX
+            | item_repair::REPAIR_ALL_ITEM_CLASS_TYPE_INDEX
+            | travel::FAST_TRAVEL_LANDMARK_TYPE_INDEX
+            | travel::FAST_TRAVEL_HOME_TYPE_INDEX
+            | travel::PAY_TAXES_TYPE_INDEX
+            | travel::TAXES_DUE_REQUEST_TYPE_INDEX
+            | travel::RESET_COOLDOWN_TYPE_INDEX
+            | title_choice::SET_TITLE_TYPE_INDEX
+            | travel::EXIT_PLOT_TYPE_INDEX
+            | travel::ENTER_PLOT_TYPE_INDEX
+            | travel::PLACE_ITEM_TYPE_INDEX
+            | travel::MOVE_ITEM_TYPE_INDEX
+            | travel::REMOVE_ITEM_TYPE_INDEX
+            | travel::INTERACT_HOUSING_ITEM_TYPE_INDEX
+            | game_mode::LEAVE_GAME_MODE_TYPE_INDEX
+            | travel::SET_CAMP_SKIN_TYPE_INDEX
+            | travel::PLACE_STRUCTURE_TYPE_INDEX
+            | travel::SET_WAYPOINT_TYPE_INDEX
+            | war_signup::REQUEST_LEAVE_TYPE_INDEX
+            | war_signup::REQUEST_SIGNUP_TYPE_INDEX
+            | war_signup::REQUEST_SIGNUP_LIST_TYPE_INDEX
+            | conversation_client::SELECT_OBJECTIVE_TYPE_INDEX
+            | conversation_client::SELECT_PVP_MISSION_TYPE_INDEX
+            | conversation_client::SELECT_COMMUNITY_GOAL_TYPE_INDEX
+            | conversation_client::COMPLETE_OBJECTIVE_TYPE_INDEX
+            | shop::PURCHASE_ITEM_TYPE_INDEX
+            | contracts::SEARCH_CONTRACTS_TYPE_INDEX
+            | contracts::LOOKUP_CONTRACTS_TYPE_INDEX
+            | contracts::CREATE_CONTRACT_TYPE_INDEX
+            | contracts::COMPLETE_CONTRACT_TYPE_INDEX
+            | lookups::LOOKUP_CONTRACTS_TYPE_INDEX
+            | points_client::MASTERY_TREE_RESPEC_TYPE_INDEX
+            | points_client::SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX
+            | fishing::APPLY_BAIT_TYPE_INDEX
+            | music::SET_SONG_TYPE_INDEX
+            | music::SET_SHEET_TYPE_INDEX
+            | music::START_PERFORMANCE_TYPE_INDEX
+            | music::VALIDATE_INPUT_TYPE_INDEX
+            | music::SET_REWARD_TYPE_INDEX
+            | mount::CHANGE_MOUNT_TYPE_INDEX
+            | mount::RENAME_MOUNT_TYPE_INDEX
+            | p2p_trade::UPDATE_OFFERED_ITEMS_TYPE_INDEX
+            | p2p_trade::UPDATE_OFFERED_COIN_TYPE_INDEX
+            | game_mode::ACCEPT_MATCHMAKING_MATCH_TYPE_INDEX
+            | game_mode::SET_READIED_UP_STATUS_TYPE_INDEX
+            | game_mode::LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX
+            | seasons::STAMP_SQUARE_TYPE_INDEX
+            | seasons::REDEEM_REWARD_TYPE_INDEX
+            | store::PURCHASE_REWARD_TYPE_INDEX
+            | chat::SEND_CHAT_MESSAGE_TYPE_INDEX
+            | groups::GROUP_PING_TYPE_INDEX
+            | groups::MOVE_RAID_MEMBER_TYPE_INDEX
+            | groups::REMOVE_RAID_MEMBER_TYPE_INDEX
+            | groups::SWAP_RAID_MEMBERS_TYPE_INDEX
+            | groups::SET_RAID_PERMISSION_TYPE_INDEX
+            | groups::CHOOSE_ROLE_TYPE_INDEX
+            | group_finder::CREATE_GROUP_TYPE_INDEX
+            | group_finder::SUBMIT_APPLICATION_TYPE_INDEX
+            | group_finder::ACCEPT_APPLICATION_TYPE_INDEX
+            | group_finder::GET_GROUP_LIST_TYPE_INDEX
+            | group_finder::GET_GROUP_TYPE_INDEX
+            | group_finder::CONFIRM_APPLICATION_INVITE_TYPE_INDEX
+            | group_finder::DECLINE_APPLICATION_INVITE_TYPE_INDEX
+            | group_finder::REJECT_APPLICATION_TYPE_INDEX
+            | group_finder::REMOVE_APPLICATION_TYPE_INDEX
+            | group_finder::UPDATE_MEMBER_TYPE_INDEX
+            | group_finder::REMOVE_MEMBER_TYPE_INDEX
+            | group_finder::UPDATE_GROUP_TYPE_INDEX
+            | guilds::CREATE_GUILD_TYPE_INDEX
+            | guilds::CREATE_INVITE_TYPE_INDEX
+            | guilds::RESPOND_TO_INVITE_TYPE_INDEX
+            | guilds::SET_MEMBER_RANK_TYPE_INDEX
+            | guilds::REMOVE_MEMBER_TYPE_INDEX
+            | guilds::DEPOSIT_TYPE_INDEX
+            | guilds::WITHDRAW_TYPE_INDEX
+            | guilds::EDIT_MOTD_TYPE_INDEX
+            | guilds::NAME_AVAILABILITY_TYPE_INDEX
+            | guilds::LIST_BY_NAME_TYPE_INDEX
+            | guilds::LIST_BY_MEMBERS_TYPE_INDEX
+            | guilds::LIST_BY_CLAIMS_TYPE_INDEX
+            | turrets::TURRET_INPUT_TYPE_INDEX
+            | turrets::TURRET_FIRE_PROJECTILE_TYPE_INDEX
+            | turrets::TURRET_REPEATER_INPUT_TYPE_INDEX
             | UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
     }
 }
+
+/// The screen of the game view (2617, CRC-32 of `hud`): a client names it when a screen closes.
+const GAME_VIEW: u32 = 0xa112_6b78;
 
 /// What the bot knows of the other player, for the [`Need`]s of its messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,8 +281,47 @@ pub struct OwnSend {
     pub fill: Option<Fill>,
 }
 
-/// The bot's value of a field that names the other player.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An object of the world as the calls name it: its entity id, its facet entity and the facet
+/// target of the component the call is for (the entity plus that component's constant), all three
+/// as the server showed them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObjectRef {
+    /// The entity id.
+    pub id: [u8; RAW_ID_LEN],
+    /// Its facet entity.
+    pub entity: u64,
+    /// The facet target of its component.
+    pub target: u64,
+}
+
+/// The server clock of a client: the time of the last time synch (335) plus the time since it
+/// came (Observed: the time of 581 retail turret calls is that sum to 26 ms or less).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncedClock {
+    /// The time of the synch, ns since 2000-01-01.
+    time_ns: u64,
+    /// When it came.
+    read_at: Instant,
+}
+
+impl SyncedClock {
+    /// The clock of a synch of time `time_ns` that comes now.
+    pub fn synched(time_ns: u64) -> Self {
+        Self {
+            time_ns,
+            read_at: Instant::now(),
+        }
+    }
+
+    /// The server time now, ns since 2000-01-01.
+    pub fn now_ns(&self) -> u64 {
+        let passed = u64::try_from(self.read_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.time_ns.saturating_add(passed)
+    }
+}
+
+/// The bot's value of a field of one message.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Fill {
     /// The invitee: the partner's character id as UUID text.
     Character(String),
@@ -193,6 +362,18 @@ pub enum Fill {
     },
     /// A remote dungeon ask (5039): the game mode (CRC-32 of its lowercase id).
     GameMode(u32),
+    /// Whether the whole group joins the queue (6254); the activity stays. Observed (16 of 16
+    /// retail joins, arena-3v3-flow findings): extra 1 and flag 0 alone, extra 0 and flag 1 for a
+    /// group.
+    QueueAsGroup(bool),
+    /// The side and the territory of a war sign-up (2762). The sign-up counts (2771) that follow
+    /// ask for both sides in every retail sign-up, so they take no fill.
+    WarSide {
+        /// The side (`nw_messages::war_signup::SIDE_ATTACKER` or `SIDE_DEFENDER`).
+        side: u32,
+        /// The territory.
+        territory: u16,
+    },
     /// A storage ask (387): the storage, a loot bag's id.
     Storage([u8; RAW_ID_LEN]),
     /// An interaction end (2473): the object, its facet entity and the interaction id.
@@ -209,11 +390,299 @@ pub enum Fill {
     /// A topic pick (3158) or the topics a talk finished (5397): the topic (CRC-32 of its
     /// lowercase `ConversationTopicID`).
     Topic(u32),
+    /// A craft at the station in use (2997), with no perk item.
+    Craft {
+        /// The recipe (CRC-32 of its lowercase id).
+        recipe: u32,
+        /// How many to craft.
+        quantity: u32,
+        /// The coins the craft costs: the recipe's `CraftingFee` after the station's tax.
+        fee: u32,
+        /// The gear score asked for; 0 for an item without one.
+        gear_score: u16,
+        /// The ingredients, in the order of the recipe.
+        ingredients: Vec<CraftIngredient>,
+    },
+    /// A use of a bag item (2917).
+    UseItem {
+        /// The bag slot.
+        bag_slot: u32,
+    },
+    /// A salvage of one bag item (1733).
+    Salvage {
+        /// The bag slot.
+        bag_slot: u32,
+        /// The item instance id.
+        instance: [u8; RAW_ID_LEN],
+        /// How many of the stack.
+        quantity: u32,
+    },
+    /// A salvage of several bag slots (6188).
+    SalvageSlots(Vec<u32>),
+    /// A salvage of every bag item of one UI item class (6024).
+    SalvageClass {
+        /// The class (`eItemClass`).
+        class: u64,
+        /// The rarities it takes, bit `n` for rarity `n`.
+        rarities: u8,
+    },
+    /// The item of a repair (3003).
+    RepairItem(ItemRef),
+    /// The UI item class of a repair (2079).
+    ItemClass(u64),
+    /// A screen the bot opens (2617; CRC-32 of its lowercase name). A recorded return to the
+    /// game view ([`GAME_VIEW`]) stays as it is.
+    Screen(u32),
+    /// A cinematic (6606, 6542) or cutscene (6703, 6706), CRC-32 of its lowercase name.
+    Scene(u32),
+    /// A finished tutorial key prompt (6638; CRC-32 of the lowercase name of its sequence).
+    Prompt(u32),
+    /// The object of a trigger area (560) or of a take of every item (2939), or the plot of a
+    /// house call (3712, 3716, 3081, 1998, 2149).
+    Object(ObjectRef),
+    /// The area the bot left (6416).
+    Area {
+        /// The area object.
+        object: ObjectRef,
+        /// Its territory.
+        territory: u16,
+    },
+    /// The territory of an entry or exit (6733, 6734) or of a war signup the bot leaves (2784).
+    Territory(u16),
+    /// A town board mission (3816): its place in the offer.
+    Mission(u8),
+    /// A faction mission (3818; CRC-32 of its lowercase id).
+    PvpMission(u32),
+    /// A town project mission (3819).
+    TownProject {
+        /// The mission (CRC-32 of its lowercase id).
+        mission: u32,
+        /// The project (CRC-32 of its lowercase id).
+        project: u32,
+    },
+    /// The pinned quests (1458): their instances of the own objectives state, in order.
+    Tracked(Vec<u64>),
+    /// The mission handed in at a board (2461): its instance of the own objectives state.
+    MissionInstance(u64),
+    /// A faction (3161).
+    Faction(u8),
+    /// A shop purchase (3741).
+    ShopBuy {
+        /// The shop's offer (CRC-32 of its lowercase conversion id).
+        conversion: u32,
+        /// How many.
+        count: u32,
+    },
+    /// A stack put into (2801) or taken from (2942) the open container.
+    MoveStack {
+        /// The container named.
+        container: ContainerRef,
+        /// The stack's instance id.
+        instance: [u8; RAW_ID_LEN],
+        /// How many.
+        quantity: u32,
+    },
+    /// The stacks of one UI item class put into (2946) or taken from (2945) the open container.
+    MoveClass {
+        /// The container named.
+        container: ContainerRef,
+        /// The class (`eItemClass`).
+        class: u64,
+    },
+    /// A trading post search for one item (832).
+    MarketSearch {
+        /// The item id; empty for any.
+        item: Vec<u8>,
+        /// The outposts, as the hex digits of their ids.
+        outposts: Vec<Vec<u8>>,
+        /// The lookup id the answer repeats.
+        lookup: [u8; RAW_ID_LEN],
+    },
+    /// Trading post contracts by id (2975).
+    Contracts {
+        /// The contract ids.
+        ids: Vec<[u8; RAW_ID_LEN]>,
+        /// The lookup id the answer repeats.
+        lookup: [u8; RAW_ID_LEN],
+    },
+    /// The own contracts (2556).
+    OwnContracts {
+        /// The own character.
+        participant: Participant,
+        /// The lookup id the answer repeats.
+        lookup: [u8; RAW_ID_LEN],
+    },
+    /// A new contract (2972).
+    Order {
+        /// The order.
+        order: CreateOrder,
+        /// The request id the answer repeats.
+        request: [u8; RAW_ID_LEN],
+    },
+    /// A completion or a cancel of a contract (2212).
+    Deal {
+        /// The contract.
+        contract: [u8; RAW_ID_LEN],
+        /// The request id the answer repeats.
+        request: [u8; RAW_ID_LEN],
+        /// Its `ContractType`.
+        kind: u32,
+        /// How many units.
+        count: u32,
+        /// `nw_messages::contracts::reason`.
+        reason: u32,
+        /// The item the bot brings or takes.
+        item: ShortItemDescriptor,
+    },
+    /// An unequip (3896).
+    Unequip {
+        /// The paperdoll slot.
+        slot: u32,
+        /// The bag slot it goes to; `u32::MAX` for any.
+        bag_slot: u32,
+        /// How many.
+        quantity: u32,
+    },
+    /// A swap of two worn items (3900).
+    Swap {
+        /// The two paperdoll slots.
+        slots: [u32; 2],
+        /// The instance in each.
+        instances: [[u8; RAW_ID_LEN]; 2],
+    },
+    /// A loadout to put on (5442), save (5542) or empty (5427).
+    Loadout(u8),
+    /// A new loadout name (5487).
+    LoadoutName {
+        /// The loadout.
+        loadout: u8,
+        /// The name.
+        name: String,
+    },
+    /// The ability table a mastery reset names (186): its place in the own ability state.
+    AbilityTable(u16),
+    /// A territory standing point (4040).
+    StandingPoint {
+        /// The territory standing (CRC-32 of its lowercase id).
+        standing: u32,
+        /// The bonus (CRC-32 of its lowercase id).
+        point: u32,
+    },
+    /// A camp skin (742).
+    CampSkin(u32),
+    /// A camp placement (2236).
+    Camp {
+        /// The place, metres.
+        place: [f32; 3],
+        /// The rotation.
+        rotation: [f32; 4],
+        /// The camp skin.
+        skin: u32,
+        /// The own player's entity id (`ClientAddEntryMsg::entry_id`): the first id of the body.
+        /// The second one is the header with its halves swapped (22 of 22 retail bodies).
+        own_id: [u8; RAW_ID_LEN],
+    },
+    /// A bait (2309; CRC-32 of its lowercase item id).
+    Bait(u32),
+    /// The song of a performance (4867; CRC-32 of its lowercase id).
+    Song(u32),
+    /// The sheet of a performance (4879; CRC-32 of its lowercase id).
+    Sheet(u32),
+    /// The length of the song, seconds (4865).
+    SongLength(f32),
+    /// One played note (4892).
+    Note {
+        /// The note of the sheet.
+        note: u32,
+        /// The key.
+        key: u8,
+        /// When, seconds into the song.
+        time_s: f32,
+    },
+    /// The reward of a performance (5022).
+    SongReward(u32),
+    /// A mount (5619; CRC-32 of its lowercase id).
+    Mount(u32),
+    /// The title to show (2474; CRC-32 of its lowercase id).
+    Title(u32),
+    /// A new mount name (5972).
+    MountName {
+        /// The mount.
+        mount: u32,
+        /// The name.
+        name: String,
+    },
+    /// A new piece of furniture (3277).
+    PlaceFurniture {
+        /// The client index of the item, as in the bag.
+        item: u32,
+        /// Where it goes, in the home's frame.
+        placement: ItemPlacement,
+    },
+    /// A placed piece of furniture and its new place (3723).
+    MoveFurniture {
+        /// Its item index.
+        index: u16,
+        /// Where it goes, in the home's frame.
+        placement: ItemPlacement,
+    },
+    /// The item index of a placed piece of furniture: to pick up (1435), to use (3730).
+    Furniture(u16),
+    /// The settlement, shrine, outpost or inn of a fast travel (3713).
+    Landmark(LandmarkRef),
+    /// The map marker (2728), metres.
+    Place([f32; 3]),
+    /// The stacks of a trade offer (1437).
+    TradeItems(Vec<OfferedStack>),
+    /// The coins of a trade offer (122).
+    Coins(u64),
+    /// A match to accept (5741).
+    Match(String),
+    /// A page of the war signup list (2767).
+    Page(u32),
+    /// A square of a season card (5645).
+    CardSquare {
+        /// The card.
+        card: u32,
+        /// The square.
+        square: [u8; SQUARE_LEN],
+    },
+    /// A season reward (5611).
+    SeasonReward(u64),
+    /// A reward of the player-against-player track (4932).
+    TrackReward {
+        /// The reward slot.
+        slot: u8,
+        /// The item (CRC-32 of its lowercase id).
+        item: u32,
+        /// Its cost.
+        cost: u32,
+    },
+    /// The aim, the shot or the trigger of a turret in use (4273, 4274, 4145): the time in the
+    /// call is the server clock when the message goes out.
+    Turret {
+        /// The turret, with the facet target of its `TurretComponent`.
+        turret: ObjectRef,
+        /// The yaw from the turret's facing, radians.
+        yaw: f32,
+        /// The pitch, radians; negative looks down.
+        pitch: f32,
+        /// The bot's server clock.
+        clock: SyncedClock,
+        /// The bot's frame time, seconds (4145 only).
+        frame_s: f32,
+        /// The number of the shot (4274 only): 1 for each shot of a cannon, 1 to 4 and again 1 of
+        /// a ballista (Observed: 34 of 34 retail shots; the name of the field is Unknown).
+        shot: u8,
+    },
+    /// A company, group, raid, group finder, ping or chat (1291) call: every argument is the bot's own.
+    Social(SocialCall),
 }
 
 /// The bot's choices for one play of a recipe ([`crate::body::Body::play`]): the object its
 /// interaction frames name, its value of each [`Need::Own`] message by type, and the types it
-/// leaves out (a talk that only hands in sends no accept).
+/// leaves out (a talk that only hands in sends no accept), the emote of its emote frames, and the
+/// target of its lock frames.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Choices {
     /// The object the interaction frames name (mask bit 8).
@@ -222,6 +691,10 @@ pub struct Choices {
     pub fills: Vec<(u64, Fill)>,
     /// The message types that do not go out.
     pub left_out: Vec<u64>,
+    /// The emote the emote frames name (CRC-32 of its lowercase `UniqueTagID`).
+    pub emote: Option<u32>,
+    /// The raw id of the target the new lock frames name.
+    pub lock: Option<[u8; RAW_ID_LEN]>,
 }
 
 impl Choices {
@@ -239,178 +712,1044 @@ impl Choices {
     }
 }
 
+/// The call families [`rewritten`] knows.
+const READER_COUNT: usize = 23;
+
+/// Every fill holds places, angles and lengths the bot worked out, never a NaN.
+impl Eq for Fill {}
+
 impl Fill {
     /// The body `body` of message `type_index` with this value in its field.
     fn apply(&self, type_index: u64, body: &[u8]) -> Result<Vec<u8>, SendError> {
-        let refused = || SendError::Fill { type_index };
-        let failed = |error: nw_messages::MessageError| SendError::Rewrite(error.to_string());
-        if let Some(call) = PointsClientMsg::decode(type_index, body) {
-            let filled = match (self, call.map_err(failed)?) {
-                (
-                    Self::Point { pool, point },
-                    PointsClientMsg::AssignPoolPoints { header, points, .. },
-                ) => PointsClientMsg::AssignPoolPoints {
-                    header,
-                    pool: *pool,
-                    point: *point,
-                    points,
-                },
-                (
-                    Self::Mapped {
-                        table,
-                        slot,
-                        ability,
-                    },
-                    PointsClientMsg::ChangeMappedAbility { header, .. },
-                ) => PointsClientMsg::ChangeMappedAbility {
-                    header,
-                    table: *table,
-                    slot: *slot,
-                    ability: *ability,
-                },
-                (
-                    Self::Attributes { attributes, points },
-                    PointsClientMsg::SpendAttributePoints { header, .. },
-                ) => PointsClientMsg::SpendAttributePoints {
-                    header,
-                    attributes: attributes.clone(),
-                    points: points.clone(),
-                },
-                _ => return Err(refused()),
-            };
-            return Ok(filled.encode());
+        rewritten(type_index, body, Some(self)).ok_or(SendError::Fill { type_index })?
+    }
+}
+
+/// One family of client calls that `nw-messages` reads and writes back.
+trait ClientCall: Sized {
+    /// The call in `body` when `type_index` is one of the family; `None` otherwise.
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>>;
+    /// The body bytes.
+    fn written(&self) -> Result<Vec<u8>, MessageError>;
+    /// Puts the bot's value in its field; `false` when the call has no field for it.
+    fn put(&mut self, _fill: &Fill) -> bool {
+        false
+    }
+}
+
+/// The body `body` read as a `C` and written again, with the value of `fill` in its field when
+/// given; `None` when `type_index` is not a `C`.
+fn rewritten_as<C: ClientCall>(
+    type_index: u64,
+    body: &[u8],
+    fill: Option<&Fill>,
+) -> Option<Result<Vec<u8>, SendError>> {
+    let failed = |error: MessageError| SendError::Rewrite(error.to_string());
+    let mut call = match C::read(type_index, body)? {
+        Ok(call) => call,
+        Err(error) => return Some(Err(failed(error))),
+    };
+    if fill.is_some_and(|fill| !call.put(fill)) {
+        return Some(Err(SendError::Fill { type_index }));
+    }
+    Some(call.written().map_err(failed))
+}
+
+/// The body `body` of message `type_index` read and written again by the reader of its family,
+/// with the value of `fill` in its field when given; `None` when no reader knows the type.
+fn rewritten(
+    type_index: u64,
+    body: &[u8],
+    fill: Option<&Fill>,
+) -> Option<Result<Vec<u8>, SendError>> {
+    type Reader = fn(u64, &[u8], Option<&Fill>) -> Option<Result<Vec<u8>, SendError>>;
+    const READERS: [Reader; READER_COUNT] = [
+        rewritten_as::<ConversationClientMsg>,
+        rewritten_as::<ObjectiveInteractorClientMsg>,
+        rewritten_as::<ArenaClientMsg>,
+        rewritten_as::<PointsClientMsg>,
+        rewritten_as::<EconomyCall>,
+        rewritten_as::<LookupRequest>,
+        rewritten_as::<ItemCallMsg>,
+        rewritten_as::<ItemRepairMsg>,
+        rewritten_as::<ClientFacetMsg>,
+        rewritten_as::<ClientOptionMsg>,
+        rewritten_as::<TravelClientMsg>,
+        rewritten_as::<WarSignupClientMsg>,
+        rewritten_as::<WarClientMsg>,
+        rewritten_as::<TurretClientMsg>,
+        rewritten_as::<MountClientMsg>,
+        rewritten_as::<GameModeClientMsg>,
+        rewritten_as::<FishingClientMsg>,
+        rewritten_as::<MusicClientMsg>,
+        rewritten_as::<(FacetHeader, SocialCall)>,
+        rewritten_as::<RequestRespawnMsg>,
+        rewritten_as::<TitleRequest>,
+        rewritten_as::<SetTitleRequest>,
+        rewritten_as::<TransmogClientMsg>,
+    ];
+    READERS.iter().find_map(|read| read(type_index, body, fill))
+}
+
+impl ClientCall for ConversationClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Topic(value), Self::RequestTopic { topic, .. }) => *topic = *value,
+            (Fill::Topic(value), Self::FinishedTopics { topics, .. }) => *topics = vec![*value],
+            _ => return false,
         }
-        if let Some(call) = ArenaClientMsg::decode(type_index, body) {
-            let (Self::GameMode(game_mode), ArenaClientMsg::RequestRemoteInteract { header, .. }) =
-                (self, call.map_err(failed)?)
-            else {
-                return Err(refused());
-            };
-            let filled = ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: *game_mode,
-            };
-            return Ok(filled.encode());
-        }
-        if let Some(call) = ConversationClientMsg::decode(type_index, body) {
-            let filled = match (self, call.map_err(failed)?) {
-                (Self::Topic(topic), ConversationClientMsg::RequestTopic { header, .. }) => {
-                    ConversationClientMsg::RequestTopic {
-                        header,
-                        topic: *topic,
-                    }
-                }
-                (Self::Topic(topic), ConversationClientMsg::FinishedTopics { header, .. }) => {
-                    ConversationClientMsg::FinishedTopics {
-                        header,
-                        topics: vec![*topic],
-                    }
-                }
-                _ => return Err(refused()),
-            };
-            return Ok(filled.encode());
-        }
-        if Need::of(type_index) == Some(Need::Own)
-            && let Some(call) = ClientFacetMsg::decode(type_index, body)
-        {
-            let filled = match (self, call.map_err(failed)?) {
-                (
-                    Self::Equip {
-                        bag_slot,
-                        equip_slot,
-                        instance,
-                    },
-                    ClientFacetMsg::EquipItem {
-                        header,
-                        quantity,
-                        flag,
-                        ..
-                    },
-                ) => ClientFacetMsg::EquipItem {
-                    header,
-                    bag_slot: *bag_slot,
-                    equip_slot: *equip_slot,
-                    quantity,
-                    instance: *instance,
-                    flag,
+        true
+    }
+}
+
+impl ClientCall for ObjectiveInteractorClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Mission(value), Self::SelectObjective { index, .. }) => *index = *value,
+            (Fill::PvpMission(value), Self::SelectPvpMission { mission, .. }) => *mission = *value,
+            (
+                Fill::TownProject {
+                    mission: value,
+                    project: of,
                 },
-                (Self::Storage(storage), ClientFacetMsg::SetReplicateStorage { header, .. }) => {
-                    ClientFacetMsg::SetReplicateStorage {
-                        header,
-                        storage: *storage,
-                    }
-                }
-                (
-                    Self::InteractionEnd {
-                        target,
-                        target_entity,
-                        interaction,
-                    },
-                    ClientFacetMsg::CancelInteraction { header, .. },
-                ) => ClientFacetMsg::CancelInteraction {
-                    header,
-                    target: *target,
-                    target_entity: *target_entity,
-                    interaction: *interaction,
+                Self::SelectCommunityGoal {
+                    mission, project, ..
                 },
-                (Self::Objective(objective), ClientFacetMsg::AcceptObjective { header, .. }) => {
-                    ClientFacetMsg::AcceptObjective {
-                        header,
-                        objective: *objective,
-                    }
-                }
-                (Self::Objective(objective), ClientFacetMsg::CompleteObjective { header, .. }) => {
-                    ClientFacetMsg::CompleteObjective {
-                        header,
-                        objective: *objective,
-                    }
-                }
-                _ => return Err(refused()),
-            };
-            return filled.encode().map_err(failed);
+            ) => {
+                *mission = *value;
+                *project = *of;
+            }
+            (Fill::MissionInstance(value), Self::CompleteObjective { instance, .. }) => {
+                *instance = *value
+            }
+            _ => return false,
         }
-        if let Some(call) = InviteCall::decode(type_index, body) {
-            let (
-                Self::Character(character),
-                InviteCall::Send {
-                    header,
-                    activity,
-                    forward,
+        true
+    }
+}
+
+impl ClientCall for ArenaClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::GameMode(value), Self::RequestRemoteInteract { game_mode, .. }) => {
+                *game_mode = *value
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for PointsClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (
+                Fill::Point {
+                    pool: of,
+                    point: value,
+                },
+                Self::AssignPoolPoints { pool, point, .. },
+            ) => {
+                *pool = *of;
+                *point = *value;
+            }
+            (
+                Fill::Mapped {
+                    table: of,
+                    slot: at,
+                    ability: value,
+                },
+                Self::ChangeMappedAbility {
+                    table,
+                    slot,
+                    ability,
                     ..
                 },
-            ) = (self, call.map_err(failed)?)
-            else {
-                return Err(refused());
-            };
-            let filled = InviteCall::Send {
-                header,
-                activity,
-                forward,
-                target: character.clone().into_bytes(),
-            };
-            return filled.encode().map_err(failed);
-        }
-        let (header, call) = SocialCall::decode(type_index, body)
-            .ok_or_else(refused)?
-            .map_err(failed)?;
-        let filled = match (self, call) {
+            ) => {
+                *table = *of;
+                *slot = *at;
+                *ability = *value;
+            }
             (
-                Self::Character(character),
-                SocialCall::Group(GroupCall::Invite { extra, flag, .. }),
-            ) => GroupCall::Invite {
-                character: character.clone(),
-                extra,
-                flag,
-            },
-            (Self::GroupInvite(invite), SocialCall::Group(GroupCall::Reply { answer, .. })) => {
-                GroupCall::Reply {
-                    invite: *invite,
-                    answer,
+                Fill::Attributes {
+                    attributes: wanted,
+                    points: spent,
+                },
+                Self::SpendAttributePoints {
+                    attributes, points, ..
+                },
+            ) => {
+                attributes.clone_from(wanted);
+                points.clone_from(spent);
+            }
+            (
+                Fill::StandingPoint {
+                    standing: of,
+                    point: value,
+                },
+                Self::SpendTerritoryStandingPoint {
+                    standing, point, ..
+                },
+            ) => {
+                *standing = *of;
+                *point = *value;
+            }
+            (Fill::AbilityTable(value), Self::MasteryTreeRespec { table, .. }) => *table = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for EconomyCall {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Character(character), Self::Invite(InviteCall::Send { target, .. })) => {
+                *target = character.clone().into_bytes();
+            }
+            (Fill::ShopBuy { conversion, count }, Self::Shop(call)) => {
+                call.conversion = *conversion;
+                call.count = *count;
+            }
+            (Fill::TradeItems(offered), Self::Trade(TradeCall::UpdateItems { stacks, .. })) => {
+                stacks.clone_from(offered)
+            }
+            (Fill::Coins(value), Self::Trade(TradeCall::UpdateCoin { coin, .. })) => *coin = *value,
+            (
+                Fill::Order {
+                    order: wanted,
+                    request: id,
+                },
+                Self::Contract(ContractCall::Create { order, request, .. }),
+            ) => {
+                order.clone_from(wanted);
+                *request = *id;
+            }
+            (
+                Fill::Deal {
+                    contract: named,
+                    request: id,
+                    kind: of,
+                    count: units,
+                    reason: why,
+                    item: brought,
+                },
+                Self::Contract(ContractCall::Complete {
+                    contract,
+                    request,
+                    kind,
+                    count,
+                    reason,
+                    item,
+                    ..
+                }),
+            ) => {
+                *contract = *named;
+                *request = *id;
+                *kind = *of;
+                *count = *units;
+                *reason = *why;
+                item.clone_from(brought);
+            }
+            (
+                Fill::Contracts {
+                    ids: named,
+                    lookup: id,
+                },
+                Self::Contract(ContractCall::Lookup { ids, lookup, .. }),
+            ) => {
+                ids.clone_from(named);
+                *lookup = *id;
+            }
+            (
+                Fill::MarketSearch {
+                    item,
+                    outposts,
+                    lookup: id,
+                },
+                Self::Contract(ContractCall::Search { query, lookup, .. }),
+            ) => {
+                query.item.clone_from(item);
+                query.outposts.clone_from(outposts);
+                *lookup = *id;
+            }
+            (
+                Fill::CardSquare {
+                    card: of,
+                    square: value,
+                },
+                Self::Seasons(SeasonsCall::StampSquare { card, square, .. }),
+            ) => {
+                *card = *of;
+                *square = *value;
+            }
+            (Fill::SeasonReward(value), Self::Seasons(SeasonsCall::Redeem { reward, .. })) => {
+                *reward = *value
+            }
+            (
+                Fill::TrackReward {
+                    slot: at,
+                    item: value,
+                    cost: price,
+                },
+                Self::Store(StoreCall::PurchaseReward {
+                    slot, item, cost, ..
+                }),
+            ) => {
+                *slot = *at;
+                *item = *value;
+                *cost = *price;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for LookupRequest {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (
+                Fill::OwnContracts {
+                    participant: own,
+                    lookup: id,
+                },
+                Self::Contracts { query, lookup, .. },
+            ) => {
+                query.participant = *own;
+                *lookup = *id;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for ItemCallMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::UseItem { bag_slot: at }, Self::UseItem { bag_slot, .. }) => *bag_slot = *at,
+            (Fill::Storage(value), Self::UpdateStorageSession { storage, .. }) => *storage = *value,
+            (
+                Fill::MoveStack {
+                    container: of,
+                    instance: stack,
+                    quantity: units,
+                },
+                Self::GiveItem {
+                    container,
+                    instance,
+                    quantity,
+                    ..
+                }
+                | Self::TakeItem {
+                    container,
+                    instance,
+                    quantity,
+                    ..
+                },
+            ) => {
+                *container = *of;
+                *instance = *stack;
+                *quantity = *units;
+            }
+            (
+                Fill::MoveClass {
+                    container: of,
+                    class: value,
+                },
+                Self::GiveItemsByClass {
+                    container, class, ..
+                }
+                | Self::TakeItemsByClass {
+                    container, class, ..
+                },
+            ) => {
+                *container = *of;
+                *class = *value;
+            }
+            (
+                Fill::Loadout(value),
+                Self::SwitchToLoadout { loadout, .. }
+                | Self::SavePaperdollToLoadout { loadout, .. }
+                | Self::RemoveAllItemsFromLoadout { loadout, .. },
+            ) => *loadout = *value,
+            (
+                Fill::LoadoutName {
+                    loadout: of,
+                    name: text,
+                },
+                Self::RenameLoadout { loadout, name, .. },
+            ) => {
+                *loadout = *of;
+                *name = text.clone().into_bytes();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for ItemRepairMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::RepairItem(value), Self::InitiateRepair { item, .. }) => *item = *value,
+            (Fill::ItemClass(value), Self::RepairAllItemClass { item_class, .. }) => {
+                *item_class = *value
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for ClientFacetMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (
+                Fill::Equip {
+                    bag_slot: from,
+                    equip_slot: to,
+                    instance: item,
+                },
+                Self::EquipItem {
+                    bag_slot,
+                    equip_slot,
+                    instance,
+                    ..
+                },
+            ) => {
+                *bag_slot = *from;
+                *equip_slot = *to;
+                *instance = *item;
+            }
+            (
+                Fill::Unequip {
+                    slot: from,
+                    bag_slot: to,
+                    quantity: units,
+                },
+                Self::UnequipItem {
+                    slot,
+                    bag_slot,
+                    quantity,
+                    ..
+                },
+            ) => {
+                *slot = *from;
+                *bag_slot = *to;
+                *quantity = *units;
+            }
+            (
+                Fill::Swap { slots, instances },
+                Self::SwapItems {
+                    slot_a,
+                    slot_b,
+                    instance_a,
+                    instance_b,
+                    ..
+                },
+            ) => {
+                [*slot_a, *slot_b] = *slots;
+                [*instance_a, *instance_b] = *instances;
+            }
+            (Fill::Storage(value), Self::SetReplicateStorage { storage, .. }) => *storage = *value,
+            (
+                Fill::InteractionEnd {
+                    target: object,
+                    target_entity: facet,
+                    interaction: id,
+                },
+                Self::CancelInteraction {
+                    target,
+                    target_entity,
+                    interaction,
+                    ..
+                },
+            ) => {
+                *target = *object;
+                *target_entity = *facet;
+                *interaction = *id;
+            }
+            (
+                Fill::Objective(value),
+                Self::AcceptObjective { objective, .. } | Self::CompleteObjective { objective, .. },
+            ) => *objective = *value,
+            (
+                Fill::Craft {
+                    recipe: wanted,
+                    quantity: crafts,
+                    fee: coins,
+                    gear_score: score,
+                    ingredients: taken,
+                },
+                Self::SetCraftingDetails {
+                    recipe,
+                    quantity,
+                    fee,
+                    gear_score,
+                    perk_items,
+                    ingredients,
+                    ..
+                },
+            ) => {
+                *recipe = *wanted;
+                *quantity = *crafts;
+                *fee = *coins;
+                *gear_score = *score;
+                perk_items.clear();
+                ingredients.clone_from(taken);
+            }
+            (
+                Fill::Salvage {
+                    bag_slot: at,
+                    instance: item,
+                    quantity: units,
+                },
+                Self::InitiateSalvage {
+                    bag_slot,
+                    instance,
+                    quantity,
+                    ..
+                },
+            ) => {
+                *bag_slot = *at;
+                *instance = *item;
+                *quantity = *units;
+            }
+            (Fill::SalvageSlots(slots), Self::SalvageItems { bag_slots, .. }) => {
+                bag_slots.clone_from(slots)
+            }
+            (
+                Fill::SalvageClass {
+                    class: value,
+                    rarities: taken,
+                },
+                Self::SalvageByClass {
+                    class, rarities, ..
+                },
+            ) => {
+                *class = *value;
+                *rarities = *taken;
+            }
+            (Fill::Screen(value), Self::UiScreenOpened { screen, .. }) => {
+                if *screen != GAME_VIEW {
+                    *screen = *value;
                 }
             }
-            _ => return Err(refused()),
+            (
+                Fill::Scene(value),
+                Self::CinematicStarted {
+                    cinematic: scene, ..
+                }
+                | Self::CinematicEnded {
+                    cinematic: scene, ..
+                }
+                | Self::RequestCutscene {
+                    cutscene: scene, ..
+                }
+                | Self::CutsceneStarted {
+                    cutscene: scene, ..
+                },
+            ) => *scene = *value,
+            (Fill::Prompt(value), Self::QteCompleted { sequence, .. }) => *sequence = *value,
+            (
+                Fill::Object(of),
+                Self::TriggerAreaPassthrough {
+                    entity: id,
+                    entity_facet: entity,
+                    extra: target,
+                    ..
+                }
+                | Self::TakeAllItems {
+                    container: id,
+                    container_entity: entity,
+                    extra: target,
+                    ..
+                },
+            ) => {
+                *id = of.id;
+                *entity = of.entity;
+                *target = of.target;
+            }
+            (
+                Fill::Area {
+                    object,
+                    territory: value,
+                },
+                Self::TerritoryExited {
+                    area,
+                    area_entity,
+                    extra,
+                    territory,
+                    ..
+                },
+            ) => {
+                *area = object.id;
+                *area_entity = object.entity;
+                *extra = object.target;
+                *territory = *value;
+            }
+            (
+                Fill::Territory(value),
+                Self::EnteredTerritoryFallback { territory, .. }
+                | Self::ExitedTerritoryFallback { territory, .. },
+            ) => *territory = *value,
+            (Fill::Tracked(value), Self::UpdateTrackedObjectives { objectives, .. }) => {
+                objectives.clone_from(value)
+            }
+            (Fill::Faction(value), Self::SetFaction { faction, .. }) => *faction = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for ClientOptionMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+}
+
+impl ClientCall for TravelClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Place(value), Self::SetWaypoint { position, .. }) => *position = *value,
+            (Fill::Landmark(value), Self::FastTravelLandmark { landmark, .. }) => {
+                *landmark = *value
+            }
+            (Fill::CampSkin(value), Self::SetCampSkin { skin, .. }) => *skin = *value,
+            (
+                Fill::Camp {
+                    place,
+                    rotation,
+                    skin,
+                    own_id,
+                },
+                Self::PlaceStructure { header, placement },
+            ) => {
+                placement.position = *place;
+                placement.rotation = *rotation;
+                placement.skin = *skin;
+                placement.structure = *own_id;
+                let (entity, target) = placement.owner.split_at_mut(size_of::<u64>());
+                entity.copy_from_slice(&header.entity.to_be_bytes());
+                target.copy_from_slice(&header.target.to_be_bytes());
+            }
+            (
+                Fill::Object(of),
+                Self::ExitPlot { plot, .. }
+                | Self::FastTravelHome { plot, .. }
+                | Self::ResetCooldown { plot, .. }
+                | Self::PayTaxes { plot, .. }
+                | Self::TaxesDue { plot, .. },
+            ) => {
+                plot.id = of.id;
+                plot.facet = of.entity;
+                plot.extra = of.target;
+            }
+            (Fill::Object(of), Self::EnterPlot { id, facet, .. }) => {
+                *id = of.id;
+                *facet = of.entity;
+            }
+            (
+                Fill::PlaceFurniture {
+                    item: value,
+                    placement: to,
+                },
+                Self::PlaceItem {
+                    item, placement, ..
+                },
+            ) => {
+                *item = *value;
+                *placement = *to;
+            }
+            (
+                Fill::MoveFurniture {
+                    index: value,
+                    placement: to,
+                },
+                Self::MoveItem {
+                    index, placement, ..
+                },
+            ) => {
+                *index = *value;
+                *placement = *to;
+            }
+            (
+                Fill::Furniture(value),
+                Self::RemoveItem { index, .. } | Self::InteractHousingItem { index, .. },
+            ) => *index = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for WarSignupClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Territory(value), Self::RequestLeave { territory, .. }) => *territory = *value,
+            (
+                Fill::WarSide {
+                    side: of,
+                    territory: value,
+                },
+                Self::RequestSignup {
+                    side, territory, ..
+                },
+            ) => {
+                *side = *of;
+                *territory = *value;
+            }
+            (Fill::Page(value), Self::RequestSignupList { page, .. }) => *page = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for WarClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+}
+
+impl ClientCall for TurretClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        let Fill::Turret {
+            turret,
+            yaw,
+            pitch,
+            clock,
+            frame_s: frame,
+            shot,
+        } = fill
+        else {
+            return false;
         };
-        SocialCall::Group(filled).encode(header).map_err(failed)
+        let bot_aim = TurretAim {
+            turret: gde_ref_of(turret.id, turret.entity),
+            turret_facet: turret.target,
+            time_ns: clock.now_ns(),
+            yaw: *yaw,
+            pitch: *pitch,
+        };
+        match self {
+            Self::Input { aim, .. } => *aim = bot_aim,
+            Self::FireProjectile { aim, tail, .. } => {
+                *aim = bot_aim;
+                let [_, number] = tail;
+                *number = *shot;
+            }
+            Self::RepeaterInput { aim, frame_s, .. } => {
+                *aim = bot_aim;
+                *frame_s = *frame;
+            }
+        }
+        true
+    }
+}
+
+impl ClientCall for MountClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Mount(value), Self::ChangeMount { mount_id, .. }) => *mount_id = *value,
+            (
+                Fill::MountName {
+                    mount: of,
+                    name: text,
+                },
+                Self::RenameMount { mount_id, name, .. },
+            ) => {
+                *mount_id = *of;
+                *name = text.clone().into_bytes();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for GameModeClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Object(of), Self::LeaveGameMode { first, second, .. }) => {
+                *first = of.id;
+                let (entity, target) = second.split_at_mut(size_of::<u64>());
+                entity.copy_from_slice(&of.entity.to_be_bytes());
+                target.copy_from_slice(&of.target.to_be_bytes());
+            }
+            (Fill::QueueAsGroup(group), Self::JoinQueueForActivities { activities, .. }) => {
+                for activity in activities {
+                    activity.extra = u16::from(!*group);
+                    activity.flag = u8::from(*group);
+                }
+            }
+            (Fill::Match(value), Self::AcceptMatch { match_id, .. }) => match_id.clone_from(value),
+            (
+                Fill::GameMode(value),
+                Self::SetReadiedUpStatus { game_mode, .. }
+                | Self::LeaveQueueForGameMode { game_mode, .. },
+            ) => *game_mode = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for FishingClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Bait(value), Self::ApplyBait { bait, .. }) => *bait = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for MusicClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, self) {
+            (Fill::Song(value), Self::SetSong { song, .. }) => *song = *value,
+            (Fill::Sheet(value), Self::SetSheet { sheet, .. }) => *sheet = *value,
+            (Fill::SongLength(value), Self::StartPerformance { duration_s, .. }) => {
+                *duration_s = *value
+            }
+            (
+                Fill::Note {
+                    note: of,
+                    key: press,
+                    time_s: at,
+                },
+                Self::ValidateInput {
+                    note, key, time_s, ..
+                },
+            ) => {
+                *note = *of;
+                *key = *press;
+                *time_s = *at;
+            }
+            (Fill::SongReward(value), Self::SetReward { reward, .. }) => *reward = *value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for (FacetHeader, SocialCall) {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        SocialCall::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.1.encode(self.0)
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        match (fill, &mut self.1) {
+            (
+                Fill::Character(value),
+                SocialCall::Group(
+                    GroupCall::Invite { character, .. } | GroupCall::RemoveRaidMember { character },
+                )
+                | SocialCall::Guild(
+                    GuildCall::Invite { character } | GuildCall::RemoveMember { character },
+                ),
+            ) => character.clone_from(value),
+            (Fill::GroupInvite(value), SocialCall::Group(GroupCall::Reply { invite, .. })) => {
+                *invite = *value;
+            }
+            (Fill::Social(call), own) if call.type_index() == own.type_index() => {
+                own.clone_from(call);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl ClientCall for RequestRespawnMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        (type_index == Self::TYPE_INDEX).then(|| Self::decode(body))
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
+    }
+}
+
+impl ClientCall for TitleRequest {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+}
+
+impl ClientCall for SetTitleRequest {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(self.encode())
+    }
+
+    fn put(&mut self, fill: &Fill) -> bool {
+        let Fill::Title(value) = fill else {
+            return false;
+        };
+        self.title = *value;
+        true
+    }
+}
+
+impl ClientCall for TransmogClientMsg {
+    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        Self::decode(type_index, body)
+    }
+
+    fn written(&self) -> Result<Vec<u8>, MessageError> {
+        self.encode()
     }
 }
 
@@ -455,16 +1794,26 @@ impl Prepared {
             },
         )
         .map_err(|error| SendError::Rewrite(error.to_string()))?;
-        let fill = match (&self.fill, self.need) {
-            (None, None | Some(Need::GenericInvite)) => {
+        let made = match self.known {
+            FieldsKnown::Catalog(call) => Some(call),
+            FieldsKnown::Recorded | FieldsKnown::Decoded => None,
+        };
+        match (&self.fill, self.need) {
+            (None, None | Some(Need::GenericInvite)) if made.is_none() => {
                 return Ok(client.send_raw(self.channel, self.reliable, &payload)?);
             }
-            (Some(fill), _) => fill,
             (None, Some(need)) => return Err(SendError::Unfilled(need)),
-        };
-        let (type_index, body) =
+            _ => {}
+        }
+        let (mut type_index, mut body) =
             client_message(&payload).map_err(|error| SendError::Rewrite(error.to_string()))?;
-        let body = fill.apply(type_index, &body)?;
+        if let Some(call) = made {
+            body = made_body(call, &body)?;
+            type_index = call.type_index();
+        }
+        if let Some(fill) = &self.fill {
+            body = fill.apply(type_index, &body)?;
+        }
         Ok(client.send_message(self.channel, self.reliable, type_index, body)?)
     }
 }
@@ -489,58 +1838,20 @@ pub enum SendError {
     Rep(#[from] RepError),
 }
 
+/// The body of `call` with the header of the retail item call `carrier` ([`MADE_CALL_CARRIER`]).
+fn made_body(call: MadeCall, carrier: &[u8]) -> Result<Vec<u8>, SendError> {
+    let header = FacetHeader::read(&mut Reader::new(carrier))
+        .map_err(|error| SendError::Rewrite(error.to_string()))?;
+    Ok(call.body(header))
+}
+
 /// How the fields of the retail message `send` are known; `None` when a field is Unknown.
 pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
     if class_of(send.type_index) == Some(MessageClass::Recorded) {
         return Some(FieldsKnown::Recorded);
     }
-    let (type_index, body) = (send.type_index, send.body.as_slice());
-    let readers: [&dyn Fn() -> Option<Vec<u8>>; 12] = [
-        &|| {
-            Some(
-                ConversationClientMsg::decode(type_index, body)?
-                    .ok()?
-                    .encode(),
-            )
-        },
-        &|| Some(ArenaClientMsg::decode(type_index, body)?.ok()?.encode()),
-        &|| Some(PointsClientMsg::decode(type_index, body)?.ok()?.encode()),
-        &|| InviteCall::decode(type_index, body)?.ok()?.encode().ok(),
-        &|| {
-            let (header, call) = SocialCall::decode(type_index, body)?.ok()?;
-            call.encode(header).ok()
-        },
-        &|| {
-            ClientFacetMsg::decode(type_index, body)?
-                .ok()?
-                .encode()
-                .ok()
-        },
-        &|| Some(ClientOptionMsg::decode(type_index, body)?.ok()?.encode()),
-        &|| Some(TravelClientMsg::decode(type_index, body)?.ok()?.encode()),
-        &|| {
-            WarSignupClientMsg::decode(type_index, body)?
-                .ok()?
-                .encode()
-                .ok()
-        },
-        &|| Some(MountClientMsg::decode(type_index, body)?.ok()?.encode()),
-        &|| {
-            GameModeClientMsg::decode(type_index, body)?
-                .ok()?
-                .encode()
-                .ok()
-        },
-        &|| {
-            (type_index == RequestRespawnMsg::TYPE_INDEX)
-                .then(|| RequestRespawnMsg::decode(body).ok()?.encode().ok())
-                .flatten()
-        },
-    ];
-    readers
-        .iter()
-        .find_map(|read| read())
-        .is_some_and(|written| written == body)
+    rewritten(send.type_index, &send.body, None)?
+        .is_ok_and(|written| written == send.body)
         .then_some(FieldsKnown::Decoded)
 }
 
@@ -589,10 +1900,7 @@ impl PreparedSends {
         let mut ledgers: HashMap<String, Vec<u8>> = HashMap::new();
         let mut connections: HashMap<(String, ConnectionId), (Vec<ClientSend>, u64)> =
             HashMap::new();
-        for recipe in recipes
-            .iter()
-            .filter(|recipe| recipe.status == RecipeStatus::Built)
-        {
+        for recipe in recipes.iter().filter(|recipe| recipe.status.plays()) {
             let sends = recipe.sends();
             if sends.is_empty() {
                 continue;
@@ -618,9 +1926,11 @@ impl PreparedSends {
             }
             let (client, retail_entity) = &connections[&key];
             for (type_index, record, _) in sends {
+                let made = recipe.made_at(record);
+                let retail_type = made.map_or(type_index, |_| MADE_CALL_CARRIER);
                 let send = client
                     .iter()
-                    .find(|send| send.record == record && send.type_index == type_index)
+                    .find(|send| send.record == record && send.type_index == retail_type)
                     .ok_or_else(|| {
                         format!(
                             "recipe {}: no message {type_index} at record {record}",
@@ -653,7 +1963,7 @@ impl PreparedSends {
                         channel: send.channel,
                         reliable: send.reliable,
                         retail_entity: *retail_entity,
-                        known,
+                        known: made.map_or(known, FieldsKnown::Catalog),
                         need: Need::of(type_index),
                         fill: None,
                     },
@@ -667,8 +1977,8 @@ impl PreparedSends {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_messages::FacetHeader;
     use nw_messages::facet::component;
+    use nw_messages::game_mode::QueueActivity;
     use nw_messages::social::SocialFacet;
 
     const PARTNER: &str = "0a1b2c3d-0000-4000-8000-000000000001";
@@ -842,6 +2152,118 @@ mod tests {
         ));
     }
 
+    /// A made repair keeps the header of the retail item call it is made from.
+    #[test]
+    fn a_made_repair_has_the_header_of_its_carrier() {
+        let header = FacetHeader::of_child(component::ITEM_REPAIR, component::CRAFTING_CHILD, 7);
+        let item = ItemRef {
+            location: item_calls::LOCATION_BAG,
+            slot: 3,
+            instance: INVITE,
+            extra: 0,
+        };
+        let carrier = ItemCallMsg::SetLockState {
+            header,
+            item,
+            locked: true,
+        }
+        .encode()
+        .expect("encodes");
+        for (call, use_kit) in [
+            (MadeCall::RepairItem, false),
+            (MadeCall::RepairWithKit, true),
+        ] {
+            let body = made_body(call, &carrier).expect("makes");
+            assert_eq!(
+                Fill::RepairItem(item).apply(call.type_index(), &body).ok(),
+                Some(
+                    ItemRepairMsg::InitiateRepair {
+                        header,
+                        item,
+                        use_kit
+                    }
+                    .encode()
+                )
+            );
+        }
+        assert_eq!(
+            made_body(MadeCall::RepairAll, &carrier).ok(),
+            Some(ItemRepairMsg::RepairAllEquipment { header }.encode())
+        );
+        let class = made_body(MadeCall::RepairClass, &carrier).expect("makes");
+        assert_eq!(
+            Fill::ItemClass(71)
+                .apply(MadeCall::RepairClass.type_index(), &class)
+                .ok(),
+            Some(
+                ItemRepairMsg::RepairAllItemClass {
+                    header,
+                    item_class: 71
+                }
+                .encode()
+            )
+        );
+    }
+
+    #[test]
+    fn a_craft_fill_names_the_recipe_and_its_ingredients_without_a_perk_item() {
+        const HEADER: FacetHeader = FacetHeader {
+            target: 1,
+            entity: 2,
+        };
+        const RECORDED_BYTE: u8 = 0;
+        const RECIPE: u32 = 0x5241_c221;
+        const QUANTITY: u32 = 5;
+        const FEE: u32 = 12;
+        const GEAR_SCORE: u16 = 100;
+        let ingredients = vec![
+            CraftIngredient {
+                kind: 1,
+                quantity: 2,
+                item: 3,
+            },
+            CraftIngredient {
+                kind: 1,
+                quantity: 4,
+                item: 5,
+            },
+        ];
+        let retail = ClientFacetMsg::SetCraftingDetails {
+            header: HEADER,
+            recipe: 7,
+            quantity: 1,
+            fee: 0,
+            gear_score: 0,
+            perk_items: vec![8],
+            unknown: RECORDED_BYTE,
+            ingredients: Vec::new(),
+        };
+        let filled = Fill::Craft {
+            recipe: RECIPE,
+            quantity: QUANTITY,
+            fee: FEE,
+            gear_score: GEAR_SCORE,
+            ingredients: ingredients.clone(),
+        }
+        .apply(
+            SET_CRAFTING_DETAILS_TYPE_INDEX,
+            &retail.encode().expect("encodes"),
+        )
+        .expect("fills");
+        let expected = ClientFacetMsg::SetCraftingDetails {
+            header: HEADER,
+            recipe: RECIPE,
+            quantity: QUANTITY,
+            fee: FEE,
+            gear_score: GEAR_SCORE,
+            perk_items: Vec::new(),
+            unknown: RECORDED_BYTE,
+            ingredients,
+        };
+        assert_eq!(filled, expected.encode().expect("encodes"));
+        assert_eq!(Need::of(SET_CRAFTING_DETAILS_TYPE_INDEX), Some(Need::Own));
+    }
+
     #[test]
     fn a_fill_puts_the_bot_value_in_the_field_and_keeps_the_rest() {
         let header = SocialFacet::Groups.header(5);
@@ -902,5 +2324,567 @@ mod tests {
             ),
             Err(SendError::Fill { .. })
         ));
+    }
+
+    #[test]
+    fn a_group_queue_changes_the_two_values_beside_the_activity() {
+        let join = |extra, flag| {
+            GameModeClientMsg::JoinQueueForActivities {
+                header: FacetHeader::of(component::GAME_MODE_PARTICIPANT, 7),
+                activities: vec![QueueActivity {
+                    activity: game_mode::ARENA_ACTIVITY,
+                    extra,
+                    flag,
+                }],
+            }
+            .encode()
+            .expect("encodes")
+        };
+        let (alone, group) = (join(1, 0), join(0, 1));
+        let filled = |as_group, body: &[u8]| {
+            Fill::QueueAsGroup(as_group)
+                .apply(game_mode::JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX, body)
+                .expect("fills")
+        };
+        assert_eq!(filled(true, &alone), group);
+        assert_eq!(filled(false, &group), alone);
+    }
+
+    /// The longest body of zeros [`blank_body`] tries.
+    const LONGEST_BLANK: usize = 400;
+    const ID: [u8; RAW_ID_LEN] = [0x99; RAW_ID_LEN];
+    const LOOKUP: [u8; RAW_ID_LEN] = [0x77; RAW_ID_LEN];
+    const CRC: u32 = 0xa1a2_a3a4;
+    const OTHER_CRC: u32 = 0xb1b2_b3b4;
+    const COUNT: u32 = 0xc1c2_c3c4;
+    const OBJECT: ObjectRef = ObjectRef {
+        id: ID,
+        entity: 0xe1e2_e3e4_e5e6_e7e8,
+        target: 0xf1f2_f3f4_f5f6_f7f8,
+    };
+    const CONTAINER: ContainerRef = ContainerRef {
+        id: OBJECT.id,
+        entity: OBJECT.entity,
+        extra: OBJECT.target,
+    };
+
+    /// The shortest body of zeros that reads as `type_index` and writes back: a call with every
+    /// field empty.
+    fn blank_body(type_index: u64) -> Option<Vec<u8>> {
+        (0..=LONGEST_BLANK)
+            .map(|length| vec![0; length])
+            .find(|body| {
+                rewritten(type_index, body, None)
+                    .is_some_and(|written| written.is_ok_and(|written| written == *body))
+            })
+    }
+
+    /// The bytes `fill` puts in the empty call `type_index`, in order.
+    fn bytes_put(type_index: u64, fill: &Fill) -> String {
+        let Some(blank) = blank_body(type_index) else {
+            return "no empty body reads".to_owned();
+        };
+        match fill.apply(type_index, &blank) {
+            Ok(filled)
+                if rewritten(type_index, &filled, None)
+                    .is_some_and(|again| again.is_ok_and(|again| again == filled)) =>
+            {
+                filled
+                    .iter()
+                    .filter(|byte| **byte != 0)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect()
+            }
+            Ok(_) => "does not write back".to_owned(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_fill_changes_only_the_bytes_of_its_field() {
+        let id = "99".repeat(RAW_ID_LEN);
+        let lookup = "77".repeat(RAW_ID_LEN);
+        let object = format!("{id}e1e2e3e4e5e6e7e8f1f2f3f4f5f6f7f8");
+        let placement = ItemPlacement {
+            position: [2.0, 3.0, 0.0],
+            rotation: [0.0; 4],
+        };
+        let cases: Vec<(u64, Fill, String)> = vec![
+            (
+                travel::ENTER_PLOT_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                format!("{id}e1e2e3e4e5e6e7e8"),
+            ),
+            (
+                game_mode::LEAVE_GAME_MODE_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::PLACE_ITEM_TYPE_INDEX,
+                Fill::PlaceFurniture {
+                    item: CRC,
+                    placement,
+                },
+                "a1a2a3a4404040".to_owned(),
+            ),
+            (
+                travel::MOVE_ITEM_TYPE_INDEX,
+                Fill::MoveFurniture {
+                    index: 0x1112,
+                    placement,
+                },
+                "1112404040".to_owned(),
+            ),
+            (
+                travel::REMOVE_ITEM_TYPE_INDEX,
+                Fill::Furniture(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                travel::INTERACT_HOUSING_ITEM_TYPE_INDEX,
+                Fill::Furniture(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                war_signup::REQUEST_SIGNUP_TYPE_INDEX,
+                Fill::WarSide {
+                    side: COUNT,
+                    territory: 0x1112,
+                },
+                "c1c2c3c41112".to_owned(),
+            ),
+            (
+                travel::FAST_TRAVEL_LANDMARK_TYPE_INDEX,
+                Fill::Landmark(LandmarkRef {
+                    territory: 0x1112,
+                    landmark_type: 3,
+                    position: [2.0, 3.0, 0.0],
+                }),
+                "111203404040".to_owned(),
+            ),
+            (
+                UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
+                Fill::Tracked(vec![OBJECT.entity]),
+                "01e1e2e3e4e5e6e7e8".to_owned(),
+            ),
+            (
+                item_calls::GIVE_ITEM_TYPE_INDEX,
+                Fill::MoveStack {
+                    container: CONTAINER,
+                    instance: LOOKUP,
+                    quantity: COUNT,
+                },
+                format!("{object}{lookup}c1c2c3c4"),
+            ),
+            (
+                item_calls::TAKE_ITEM_TYPE_INDEX,
+                Fill::MoveStack {
+                    container: CONTAINER,
+                    instance: LOOKUP,
+                    quantity: COUNT,
+                },
+                format!("{object}{lookup}c1c2c3c4"),
+            ),
+            (
+                item_calls::GIVE_ITEMS_BY_CLASS_TYPE_INDEX,
+                Fill::MoveClass {
+                    container: CONTAINER,
+                    class: 0x21,
+                },
+                format!("{object}21"),
+            ),
+            (
+                item_calls::TAKE_ITEMS_BY_CLASS_TYPE_INDEX,
+                Fill::MoveClass {
+                    container: CONTAINER,
+                    class: 0x21,
+                },
+                format!("{object}21"),
+            ),
+            (
+                item_calls::USE_ITEM_TYPE_INDEX,
+                Fill::UseItem { bag_slot: CRC },
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                item_calls::UPDATE_STORAGE_SESSION_TYPE_INDEX,
+                Fill::Storage(ID),
+                id.clone(),
+            ),
+            (
+                item_calls::SWITCH_TO_LOADOUT_TYPE_INDEX,
+                Fill::Loadout(5),
+                "05".to_owned(),
+            ),
+            (
+                item_calls::SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX,
+                Fill::Loadout(5),
+                "05".to_owned(),
+            ),
+            (
+                item_calls::REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX,
+                Fill::Loadout(5),
+                "05".to_owned(),
+            ),
+            (
+                item_calls::RENAME_LOADOUT_TYPE_INDEX,
+                Fill::LoadoutName {
+                    loadout: 5,
+                    name: "ab".to_owned(),
+                },
+                "05026162".to_owned(),
+            ),
+            (
+                facet::INITIATE_SALVAGE_TYPE_INDEX,
+                Fill::Salvage {
+                    bag_slot: CRC,
+                    instance: ID,
+                    quantity: COUNT,
+                },
+                format!("a1a2a3a4{id}c1c2c3c4"),
+            ),
+            (
+                facet::SALVAGE_ITEMS_TYPE_INDEX,
+                Fill::SalvageSlots(vec![CRC]),
+                "01a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::SALVAGE_BY_CLASS_TYPE_INDEX,
+                Fill::SalvageClass {
+                    class: 0x21,
+                    rarities: 3,
+                },
+                "2103".to_owned(),
+            ),
+            (
+                item_repair::INITIATE_REPAIR_TYPE_INDEX,
+                Fill::RepairItem(ItemRef {
+                    location: 1,
+                    slot: CRC,
+                    instance: ID,
+                    extra: 0,
+                }),
+                format!("01a1a2a3a4{id}"),
+            ),
+            (
+                item_repair::REPAIR_ALL_ITEM_CLASS_TYPE_INDEX,
+                Fill::ItemClass(0x21),
+                "21".to_owned(),
+            ),
+            (
+                facet::UI_SCREEN_OPENED_TYPE_INDEX,
+                Fill::Screen(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::CINEMATIC_STARTED_TYPE_INDEX,
+                Fill::Scene(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::CINEMATIC_ENDED_TYPE_INDEX,
+                Fill::Scene(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::REQUEST_CUTSCENE_TYPE_INDEX,
+                Fill::Scene(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::CUTSCENE_STARTED_TYPE_INDEX,
+                Fill::Scene(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::QTE_COMPLETED_TYPE_INDEX,
+                Fill::Prompt(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                facet::TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                facet::TAKE_ALL_ITEMS_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::FAST_TRAVEL_HOME_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::PAY_TAXES_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::TAXES_DUE_REQUEST_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::RESET_COOLDOWN_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                travel::EXIT_PLOT_TYPE_INDEX,
+                Fill::Object(OBJECT),
+                object.clone(),
+            ),
+            (
+                facet::TERRITORY_EXITED_TYPE_INDEX,
+                Fill::Area {
+                    object: OBJECT,
+                    territory: 0x1112,
+                },
+                format!("{object}1112"),
+            ),
+            (
+                facet::ENTERED_TERRITORY_FALLBACK_TYPE_INDEX,
+                Fill::Territory(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                facet::EXITED_TERRITORY_FALLBACK_TYPE_INDEX,
+                Fill::Territory(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                war_signup::REQUEST_LEAVE_TYPE_INDEX,
+                Fill::Territory(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                facet::SET_FACTION_TYPE_INDEX,
+                Fill::Faction(3),
+                "03".to_owned(),
+            ),
+            (
+                facet::UNEQUIP_ITEM_TYPE_INDEX,
+                Fill::Unequip {
+                    slot: CRC,
+                    bag_slot: OTHER_CRC,
+                    quantity: COUNT,
+                },
+                "a1a2a3a4b1b2b3b4c1c2c3c4".to_owned(),
+            ),
+            (
+                facet::SWAP_ITEMS_TYPE_INDEX,
+                Fill::Swap {
+                    slots: [CRC, OTHER_CRC],
+                    instances: [ID, LOOKUP],
+                },
+                format!("a1a2a3a4b1b2b3b4{id}{lookup}"),
+            ),
+            (
+                title_choice::SET_TITLE_TYPE_INDEX,
+                Fill::Title(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                travel::SET_CAMP_SKIN_TYPE_INDEX,
+                Fill::CampSkin(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                travel::SET_WAYPOINT_TYPE_INDEX,
+                Fill::Place([2.0, 3.0, 4.0]),
+                "4040404080".to_owned(),
+            ),
+            (
+                war_signup::REQUEST_SIGNUP_LIST_TYPE_INDEX,
+                Fill::Page(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                conversation_client::SELECT_OBJECTIVE_TYPE_INDEX,
+                Fill::Mission(3),
+                "03".to_owned(),
+            ),
+            (
+                conversation_client::SELECT_PVP_MISSION_TYPE_INDEX,
+                Fill::PvpMission(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                conversation_client::SELECT_COMMUNITY_GOAL_TYPE_INDEX,
+                Fill::TownProject {
+                    mission: CRC,
+                    project: OTHER_CRC,
+                },
+                "a1a2a3a4b1b2b3b4".to_owned(),
+            ),
+            (
+                conversation_client::COMPLETE_OBJECTIVE_TYPE_INDEX,
+                Fill::MissionInstance(OBJECT.entity),
+                "e1e2e3e4e5e6e7e8".to_owned(),
+            ),
+            (
+                shop::PURCHASE_ITEM_TYPE_INDEX,
+                Fill::ShopBuy {
+                    conversion: CRC,
+                    count: COUNT,
+                },
+                "a1a2a3a4c1c2c3c4".to_owned(),
+            ),
+            (
+                contracts::LOOKUP_CONTRACTS_TYPE_INDEX,
+                Fill::Contracts {
+                    ids: vec![ID],
+                    lookup: LOOKUP,
+                },
+                format!("01{id}{lookup}"),
+            ),
+            (
+                points_client::MASTERY_TREE_RESPEC_TYPE_INDEX,
+                Fill::AbilityTable(0x1112),
+                "1112".to_owned(),
+            ),
+            (
+                points_client::SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX,
+                Fill::StandingPoint {
+                    standing: CRC,
+                    point: OTHER_CRC,
+                },
+                "a1a2a3a4b1b2b3b4".to_owned(),
+            ),
+            (
+                fishing::APPLY_BAIT_TYPE_INDEX,
+                Fill::Bait(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                music::SET_SONG_TYPE_INDEX,
+                Fill::Song(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                music::SET_SHEET_TYPE_INDEX,
+                Fill::Sheet(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                music::START_PERFORMANCE_TYPE_INDEX,
+                Fill::SongLength(3.0),
+                "4040".to_owned(),
+            ),
+            (
+                music::VALIDATE_INPUT_TYPE_INDEX,
+                Fill::Note {
+                    note: CRC,
+                    key: 3,
+                    time_s: 3.0,
+                },
+                "a1a2a3a4034040".to_owned(),
+            ),
+            (
+                music::SET_REWARD_TYPE_INDEX,
+                Fill::SongReward(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                mount::CHANGE_MOUNT_TYPE_INDEX,
+                Fill::Mount(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                mount::RENAME_MOUNT_TYPE_INDEX,
+                Fill::MountName {
+                    mount: CRC,
+                    name: "ab".to_owned(),
+                },
+                "a1a2a3a4026162".to_owned(),
+            ),
+            (
+                p2p_trade::UPDATE_OFFERED_ITEMS_TYPE_INDEX,
+                Fill::TradeItems(vec![OfferedStack {
+                    instance: ID,
+                    quantity: 0x21,
+                }]),
+                format!("01{id}21"),
+            ),
+            (
+                p2p_trade::UPDATE_OFFERED_COIN_TYPE_INDEX,
+                Fill::Coins(0x21),
+                "21".to_owned(),
+            ),
+            (
+                game_mode::ACCEPT_MATCHMAKING_MATCH_TYPE_INDEX,
+                Fill::Match("ab".to_owned()),
+                "026162".to_owned(),
+            ),
+            (
+                game_mode::SET_READIED_UP_STATUS_TYPE_INDEX,
+                Fill::GameMode(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                game_mode::LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX,
+                Fill::GameMode(CRC),
+                "a1a2a3a4".to_owned(),
+            ),
+            (
+                seasons::STAMP_SQUARE_TYPE_INDEX,
+                Fill::CardSquare {
+                    card: CRC,
+                    square: [0x55; SQUARE_LEN],
+                },
+                format!("a1a2a3a4{}", "55".repeat(SQUARE_LEN)),
+            ),
+            (
+                seasons::REDEEM_REWARD_TYPE_INDEX,
+                Fill::SeasonReward(0x21),
+                "21".to_owned(),
+            ),
+            (
+                store::PURCHASE_REWARD_TYPE_INDEX,
+                Fill::TrackReward {
+                    slot: 3,
+                    item: CRC,
+                    cost: COUNT,
+                },
+                "03a1a2a3a4c1c2c3c4".to_owned(),
+            ),
+        ];
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(type_index, _, bytes)| (*type_index, bytes.clone()))
+            .collect();
+        let put: Vec<_> = cases
+            .iter()
+            .map(|(type_index, fill, _)| (*type_index, bytes_put(*type_index, fill)))
+            .collect();
+        assert_eq!(put, expected);
+        assert!(
+            cases
+                .iter()
+                .all(|(type_index, ..)| Need::of(*type_index) == Some(Need::Own)
+                    || *type_index == facet::UI_SCREEN_OPENED_TYPE_INDEX)
+        );
+    }
+
+    #[test]
+    fn a_screen_fill_leaves_the_return_to_the_game_view() {
+        let screen_of = |screen| {
+            ClientFacetMsg::UiScreenOpened {
+                header: FacetHeader::of(component::TIME, 7),
+                screen,
+            }
+            .encode()
+            .expect("encodes")
+        };
+        let filled = |screen| {
+            Fill::Screen(CRC)
+                .apply(facet::UI_SCREEN_OPENED_TYPE_INDEX, &screen_of(screen))
+                .expect("fills")
+        };
+        assert_eq!(filled(OTHER_CRC), screen_of(CRC));
+        assert_eq!(filled(GAME_VIEW), screen_of(GAME_VIEW));
     }
 }

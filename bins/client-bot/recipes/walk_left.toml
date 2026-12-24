@@ -4,15 +4,15 @@ status = "built"
 pad = false
 
 [proof]
-ledger = "own/general-other-01/ledger.bin"
-connection = "1302522864:0"
-from_ms = 1792964581405
-to_ms = 1792964581942
+ledger = "ow captures extracted/Playthrough_Part_21-c3dc4b4530645d3d/ledger.bin"
+connection = "1426484240:0"
+from_ms = 1793814830705
+to_ms = 1793814831275
 functions = [
     "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
     "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
 ]
-note = "one held Left key between still frames; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+note = "one held Left key between still frames; no target lock in any frame; recorded inputs: 171 rotate_pitch_mouse, 585 rotatepitch"
 
 [[steps]]
 kind = "frames"
@@ -20,40 +20,37 @@ frames = 2
 keys = []
 activity = "idle"
 interaction = false
-recorded = [7, 107, 171, 439, 585]
 stretch = false
 
 [[steps]]
 kind = "frames"
-frames = 12
+frames = 7
 keys = ["Left"]
 activity = "idle"
 interaction = false
-recorded = [7, 107, 171, 439, 585]
 stretch = false
 
 [[steps]]
 kind = "frames"
 frames = 1
-keys = []
+keys = ["Left"]
 activity = "idle"
 interaction = false
-recorded = [7, 107, 171, 439, 585]
+recorded = [171, 585]
 stretch = false
 
 [[steps]]
 kind = "frames"
-frames = 1
-keys = []
+frames = 4
+keys = ["Left"]
 activity = "idle"
 interaction = false
 stretch = false
 
 [[steps]]
 kind = "frames"
-frames = 1
+frames = 3
 keys = []
 activity = "idle"
 interaction = false
-recorded = [7, 107, 171, 439, 585]
 stretch = false

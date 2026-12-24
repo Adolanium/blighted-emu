@@ -1,0 +1,57 @@
+name = "raid_convert"
+action = "raid_convert"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0058 - Entering an expedition, trial or arena + Queue for a game mode + Trading post - buying or selling/ledger.bin"
+connection = "1759686167776:0"
+from_ms = 1794067245645
+to_ms = 1794067245945
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the group becomes a raid (5317, no field); recorded inputs: 59 ui_click, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5317
+record = 99453
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

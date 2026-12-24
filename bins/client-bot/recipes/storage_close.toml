@@ -1,0 +1,85 @@
+name = "storage_close"
+action = "storage_close"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_03_vaulttutorial-Friends-with-Coin/ledger.bin"
+connection = "831049904:0"
+from_ms = 1790517461695
+to_ms = 1790517461960
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "an open storage closes (the last frames of interaction kind 26): 3970, 2473, 5578 and the game view; recorded inputs: 239 pvp_spectatorcam_return_to_self, 344 PlayerActionMapDisabled, 377 ui_cancel, 452 Player_InteractingStorage, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4806
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 4806
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5578
+record = 4808
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4808
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4808
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4811
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

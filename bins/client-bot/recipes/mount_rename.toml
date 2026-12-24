@@ -1,0 +1,39 @@
+name = "mount_rename"
+action = "mount_rename"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/mounts_operation-43fc1a59c69f7fcf/mounts_operation/dtls/ledger.bin"
+connection = "2366464579104:0"
+from_ms = 1783362189793
+to_ms = 1783362190093
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the mount and the name (checked by the gate)",
+]
+note = "a mount gets a name; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5972
+record = 5118
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

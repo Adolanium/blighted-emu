@@ -1,0 +1,48 @@
+name = "song_abort"
+action = "song_abort"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/music_abort_current_song-c568d483e3b29972/music_abort_current_song/dtls/ledger.bin"
+connection = "2068434148816:0"
+from_ms = 1783361795244
+to_ms = 1783361795544
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the current song is stopped (5417, no field); recorded inputs: 313 walk, 344 PlayerActionMapDisabled, 430 self_target, 546 toggle_free_cam_left_control"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [313, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5417
+record = 4347
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [313, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [313, 430, 546]
+stretch = false

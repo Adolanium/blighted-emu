@@ -1,0 +1,48 @@
+name = "house_travel_reset"
+action = "house_travel_reset"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0121 - Placing furniture in a house + Visiting a house/ledger.bin"
+connection = "1835029717472:0"
+from_ms = 1793844226031
+to_ms = 1793844226331
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the plot: id, facet entity and target (checked by the gate)",
+]
+note = "the house travel cooldown is reset with azoth; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1998
+record = 3995
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

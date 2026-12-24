@@ -1,0 +1,39 @@
+name = "market_own"
+action = "market_own"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/covenant_templar-0bb60ef8c3ad09f0/covenant_trial_of_the_templar/dtls/ledger.bin"
+connection = "1999122863376:0"
+from_ms = 1781461775962
+to_ms = 1781461776262
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the own character and the lookup id (checked by the gate)",
+]
+note = "the own contracts are read"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2556
+record = 492
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false

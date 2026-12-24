@@ -1,0 +1,38 @@
+name = "fish_pole"
+action = "fish_pole"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Fishing-fcafd85c00dd3cd8/Fishing/dtls/ledger.bin"
+connection = "2731169299296:0"
+from_ms = 1782652224679
+to_ms = 1782652224919
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the fishing key takes the pole out (one press); the client then tells the server its next fishing step (5339), which the body of the bot sends"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Fishing"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

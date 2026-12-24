@@ -1,0 +1,46 @@
+name = "finder_convert_confirm"
+action = "finder_convert_confirm"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/04-Dynasty_Shipyard-d2a1ce8c14a99f64/EXP-The-Dynasty-Shipyard/ledger.bin"
+connection = "1204318656:0"
+from_ms = 1792842647139
+to_ms = 1792842647439
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "a member agrees to the change to a group (4739, no field); recorded inputs: 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [594]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4739
+record = 228
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+stretch = false

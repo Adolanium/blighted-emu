@@ -16,22 +16,36 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use nw_messages::client_input::{DOOR_PASS_KIND, INPUT_RATE_HZ};
+use nw_messages::facet::INITIATE_SALVAGE_TYPE_INDEX;
+use nw_messages::item_calls::USE_ITEM_TYPE_INDEX;
+use nw_messages::travel::{FAST_TRAVEL_LANDMARK_TYPE_INDEX, LandmarkRef};
 use nw_messages::{ClientControls, ClientKey, InputDevice};
 use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
-use crate::camera::yaw_toward;
+use crate::camera::{aim_at, yaw_toward};
+use crate::chests::ChestRun;
 use crate::detour::Detour;
-use crate::dungeon::{ROUTE_ARRIVE_M, Run, RunNext};
-use crate::fight::{Fight, Press};
+use crate::dress::{Dress, bag_place};
+use crate::dungeon::{ROUTE_ARRIVE_M, Route, Run, RunNext};
+use crate::errand::ObjectUse;
+use crate::events::Events;
+use crate::fight::{Fight, Hands, Press};
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
-use crate::quest::{KILL_AREA_M, QuestNext, Quester};
-use crate::recipe::{Recipe, RecipeStatus};
-use crate::sends::{Choices, Known, Need, PreparedSends};
+use crate::matches::Match;
+use crate::quest::{ItemAct, KILL_AREA_M, QuestNext, Quester, flat};
+use crate::recipe::Recipe;
+use crate::rescue::Rescue;
+use crate::sends::{Choices, Fill, Known, Need, PreparedSends};
+use crate::travel::{Travel, Traveller};
+use crate::war::War;
+use crate::wardrobe::Wardrobe;
+use crate::ways::{Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 40] = [
+pub const ACTIONS: [&str; 213] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -53,7 +67,7 @@ pub const ACTIONS: [&str; 40] = [
     WEAPON_SWAP,
     "sheathe_and_draw",
     INTERACT,
-    "use_consumable",
+    USE_CONSUMABLE,
     MOUNT,
     FAST_TRAVEL,
     GROUP_INVITE_ACCEPT,
@@ -72,8 +86,183 @@ pub const ACTIONS: [&str; 40] = [
     LOOT,
     TALK,
     UNSTUCK,
+    "add_to_journal",
+    "armory_buy",
+    "board_close",
+    "camp",
+    "camp_cancel",
+    "camp_edit",
+    "camp_skin",
+    "company_answer",
+    "company_create",
+    "company_deposit",
+    "company_invite",
+    "company_kick",
+    "company_leave",
+    "company_list_claims",
+    "company_list_members",
+    "company_list_name",
+    "company_message",
+    "company_name_check",
+    "company_rank",
+    "company_withdraw",
+    "container_take_all",
+    "craft",
+    "ctf_queue",
+    "dismount",
+    "emote",
+    "expedition_leave",
+    "faction_board_open",
+    "faction_pick",
+    "finder_accept",
+    "finder_apply",
+    "finder_confirm",
+    "finder_convert",
+    "finder_convert_confirm",
+    "finder_create",
+    "finder_decline",
+    "finder_list",
+    "finder_read",
+    "finder_reject",
+    "finder_remove",
+    "finder_subscribe",
+    "finder_update",
+    "finish_prompt",
+    "fish_bait",
+    "fish_cast",
+    "fish_hook",
+    "fish_pole",
+    "fish_reel",
+    "furniture_storage",
+    "furniture_use",
+    "gather_tool",
+    "give_resources",
+    "governor_desk",
+    "group_leave",
+    "group_ping",
+    "group_role",
+    "horse_shop_buy",
+    "house_abandon",
+    "house_buy",
+    "house_enter",
+    "house_item_move",
+    "house_item_place",
+    "house_item_remove",
+    "house_leave",
+    "house_pay_taxes",
+    "house_residents",
+    "house_strip",
+    "house_taxes_due",
+    "house_travel",
+    "house_travel_reset",
+    "house_view",
+    "leave_tutorial",
+    "loadout_clear",
+    "loadout_rename",
+    "loadout_save",
+    "loadout_use",
+    "market_deal",
+    "market_lookup",
+    "market_order",
+    "market_own",
+    "match_accept",
+    "match_exit",
+    "match_ready",
+    "mission_hand_in",
+    "mission_take",
+    "mount",
+    "mount_pick",
+    "mount_rename",
+    "open_container",
+    "open_screen",
+    "opr_queue",
+    "pass_door",
+    "press_object",
+    "project_take",
+    "pvp_flag",
+    "pvp_mission_take",
+    "queue_leave",
+    "queue_role",
+    "raid_convert",
+    "raid_move",
+    "raid_permission",
+    "raid_swap",
+    "read_lore",
+    "respec_attributes",
+    "respec_mastery",
+    "revive",
+    "salvage",
+    "salvage_class",
+    "salvage_slots",
+    "season_new_card",
+    "season_reroll",
+    "season_reward",
+    "season_stamp",
+    "shop_buy",
+    "siege_item_use",
+    "song_abort",
+    "song_create",
+    "song_end",
+    "song_leave",
+    "song_note_1",
+    "song_note_2",
+    "song_note_3",
+    "song_note_4",
+    "song_note_5",
+    "song_note_6",
+    "song_note_7",
+    "song_pick",
+    "song_reward",
+    "song_sheet",
+    "song_start",
+    "spectate_stop",
+    "spend_standing_point",
+    "storage_close",
+    "storage_open",
+    "storage_open_other",
+    "storage_put",
+    "storage_put_class",
+    "storage_take",
+    "storage_take_class",
+    "summoning_circle",
+    "swap_items",
+    "take_all",
+    "territory_board",
+    "territory_enter_fallback",
+    "territory_exit",
+    "town_board_open",
+    "track_reward",
+    "trade_cancel",
+    "trade_coins",
+    "trade_confirm",
+    "trade_items",
+    "trade_lock",
+    "trading_post_open",
+    "trial_door",
+    "trial_leave",
+    "trigger_area",
+    "tutorial_lesson",
+    "unequip_item",
+    "use_device",
+    "use_door",
+    "use_inn",
+    "use_item",
+    "use_object",
+    "use_storage",
+    "use_town_board",
+    "use_trading_post",
+    "war_board",
+    "war_roster",
+    "war_signup_leave",
+    "war_signup_list",
+    "watch_cinematic",
+    "watch_cutscene",
+    "watch_object_cinematic",
+    "waypoint",
 ];
 
+/// Drink or eat what the first quick slot holds.
+pub const USE_CONSUMABLE: &str = "use_consumable";
 /// Stand still.
 pub const STAND: &str = "stand";
 /// Take the loot of the own kills ([`crate::loot`]).
@@ -111,6 +300,14 @@ pub const WEAPON_SWAP: &str = "weapon_swap";
 pub const INTERACT: &str = "interact";
 /// Mount and dismount.
 pub const MOUNT: &str = "mount_and_dismount";
+/// How near a bot with a weapon that shoots walks to an enemy, m, and how high above its feet it
+/// aims, m (Inferred: a player shoots at the chest from out of reach).
+const SHOT_M: f32 = 15.0;
+const CHEST_M: f32 = 1.2;
+/// The summon of the mount alone, and the way off it alone.
+pub const SUMMON: &str = "mount";
+/// The action that gets off the mount.
+pub const DISMOUNT: &str = "dismount";
 /// Fast travel.
 pub const FAST_TRAVEL: &str = "fast_travel";
 /// Group invite and accept.
@@ -151,6 +348,13 @@ pub const FIGHT_HEIGHT_M: f32 = 5.0;
 /// Time from the death a bot sees, and from each respawn request, to its next request, ms. The
 /// server refuses a request in its first `min_respawn_ms` (2 s) after the death.
 pub const RESPAWN_PAUSE_MS: u64 = 3_000;
+
+/// The recipe of the use of a bag item from the inventory screen.
+const USE_ITEM_RECIPE: &str = "use_item";
+/// The recipe of the salvage of a bag item.
+const SALVAGE_RECIPE: &str = "salvage";
+/// Milliseconds in a second.
+const MS_PER_S: u64 = 1_000;
 
 /// The fight actions every fighting activity needs.
 const FIGHT: [&str; 7] = [
@@ -350,7 +554,7 @@ impl Activity {
     pub fn readiness(self, recipes: &[Recipe]) -> Readiness {
         let built: BTreeSet<&str> = recipes
             .iter()
-            .filter(|recipe| recipe.status == RecipeStatus::Built)
+            .filter(|recipe| recipe.status.plays())
             .map(|recipe| recipe.action.as_str())
             .collect();
         Readiness {
@@ -403,6 +607,120 @@ pub fn steer(place: [f32; 2], target: [f32; 2], arrive_m: f32, body: &Body) -> O
     })
 }
 
+/// An expedition or a trial that a bot visits with no quest for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Visit {
+    /// Its `GameModeID`.
+    mode: String,
+    /// Whether the bot's group goes with it.
+    grouped: bool,
+    /// The report line of the run and whether it came to its end, once it is over.
+    outcome: Option<(String, bool)>,
+}
+
+impl Visit {
+    /// The visit of the game mode `mode`.
+    pub fn new(mode: &str, grouped: bool) -> Self {
+        Self {
+            mode: mode.to_owned(),
+            grouped,
+            outcome: None,
+        }
+    }
+}
+
+/// A game mode that a bot plays after its course.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Game {
+    /// A match from the queue.
+    Match(Match),
+    /// A war or an invasion.
+    War(War),
+    /// An expedition or a trial.
+    Visit(Visit),
+    /// The events of the world map.
+    Events(Events),
+    /// A run over elite chests.
+    Chests(ChestRun),
+}
+
+impl Game {
+    /// The next step; `quester` knows the bot's level.
+    fn step(
+        &mut self,
+        quester: Option<&mut Quester>,
+        world: &World,
+        here: [f32; 2],
+        now_ms: u64,
+    ) -> QuestNext {
+        match self {
+            Self::Match(game) => game.step(world, here, now_ms),
+            Self::War(war) => war.step(world, here, now_ms),
+            Self::Visit(visit) => QuestNext::Enter {
+                mode: visit.mode.clone(),
+                at_door: false,
+                grouped: visit.grouped,
+            },
+            Self::Events(events) => quester.map_or(QuestNext::Stand, |quester| {
+                quester.outing_step(
+                    |guide, errands, scene| events.step(guide, errands, scene),
+                    world,
+                    here,
+                    now_ms,
+                )
+            }),
+            Self::Chests(chests) => quester.map_or(QuestNext::Stand, |quester| {
+                quester.outing_step(
+                    |guide, errands, scene| chests.step(guide, errands, scene),
+                    world,
+                    here,
+                    now_ms,
+                )
+            }),
+        }
+    }
+
+    /// Whether the bot has nothing more to do in it.
+    pub fn over(&self) -> bool {
+        match self {
+            Self::Match(game) => game.over(),
+            Self::War(war) => war.over(),
+            Self::Visit(visit) => visit.outcome.is_some(),
+            Self::Events(events) => events.over(),
+            Self::Chests(chests) => chests.over(),
+        }
+    }
+
+    /// Whether it was played to its end.
+    fn played(&self) -> bool {
+        self.over()
+            && match self {
+                Self::Match(game) => game.refusal().is_none(),
+                Self::War(war) => war.refusal().is_none(),
+                Self::Visit(visit) => visit.outcome.as_ref().is_some_and(|(_, ended)| *ended),
+                Self::Events(events) => events.won_all(),
+                Self::Chests(chests) => chests.opened_all(),
+            }
+    }
+
+    /// One report line.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Match(game) => game.line(),
+            Self::War(war) => war.line(),
+            Self::Events(events) => events.line(),
+            Self::Chests(chests) => chests.line(),
+            Self::Visit(visit) => visit.outcome.as_ref().map_or_else(
+                || format!("{}: not over", visit.mode),
+                |(line, _)| line.clone(),
+            ),
+        }
+    }
+}
+
+/// How near a foe a bot in a [`Game`] walks before it strikes, m.
+const GAME_ARRIVE_M: f32 = 2.0;
+
 /// One bot's plan: a course of recipes, then a walk to a place.
 #[derive(Debug, Default)]
 pub struct Brain {
@@ -413,15 +731,28 @@ pub struct Brain {
     revival: Revival,
     fight: Fight,
     run: Option<Run>,
+    /// The games the bot plays after its course, in order.
+    games: Vec<Game>,
     partner_calls: usize,
     chase: Chase,
     sidestep: Sidestep,
     detour: Detour,
+    /// The ways the bot finds, when the fleet has the way maps.
+    way: Option<Way>,
+    traveller: Traveller,
     looter: Looter,
+    rescue: Option<Rescue>,
     reconnects: Vec<String>,
     quester: Option<Quester>,
+    /// Whether the run is one that a quest asked for: it ends with the run.
+    quest_run: bool,
+    wardrobe: Option<Wardrobe>,
+    /// What the bot does on its inventory and weapon screens now.
+    chore: Option<Dress>,
 }
 
+/// The recipe of the use of a door that puts the bot on its other side.
+const PASS_DOOR_RECIPE: &str = "pass_door";
 /// An enemy this near a bot on a quest walk is at it: the bot fights it before it walks on,
 /// m (Observed 2026-12-14: a crawler stood 2 to 3 m in front of a walking bot and swung, and
 /// the bot did not move on; whether its body or its hits held the bot is Unknown).
@@ -554,7 +885,7 @@ pub fn built_recipe<'a>(
     device: InputDevice,
 ) -> Option<&'a Recipe> {
     recipes.iter().find(|recipe| {
-        recipe.status == RecipeStatus::Built && recipe.action == action && recipe.device() == device
+        recipe.status.plays() && recipe.action == action && recipe.device() == device
     })
 }
 
@@ -605,10 +936,12 @@ impl Brain {
         }
     }
 
-    /// Fights and loots with the seed `seed` ([`Fight`], [`Looter`]).
+    /// Fights, loots and raises downed players with the seed `seed` ([`Fight`], [`Looter`],
+    /// [`Rescue`]).
     pub fn fight_with(&mut self, seed: u64) {
         self.fight = Fight::new(seed);
         self.looter = Looter::new(seed);
+        self.rescue = Some(Rescue::new(seed));
     }
 
     /// Plays the quests of `quester` after the course; their fights are `then`'s hunt.
@@ -616,9 +949,38 @@ impl Brain {
         self.quester = Some(quester);
     }
 
+    /// Finds the ways of the quests with `finder`; the ids of its door uses come from `seed`.
+    pub fn find_ways(&mut self, finder: WayFinder, seed: u64) {
+        self.way = Some(Way::new(finder, seed));
+    }
+
+    /// Where the bot's walks and the way map did not agree.
+    pub fn way_leads(&self) -> Vec<String> {
+        self.way
+            .iter()
+            .flat_map(Way::leads)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Keeps the bot's gear, potions and points up with `wardrobe`, between fights.
+    pub fn keep(&mut self, wardrobe: Wardrobe) {
+        self.wardrobe = Some(wardrobe);
+    }
+
     /// The quests, when the bot plays some.
     pub const fn quests(&self) -> Option<&Quester> {
         self.quester.as_ref()
+    }
+
+    /// Plays `games` in order after the course, before the quests and the hunt.
+    pub fn play_games(&mut self, games: Vec<Game>) {
+        self.games = games;
+    }
+
+    /// The games of the bot, in order.
+    pub fn games(&self) -> &[Game] {
+        &self.games
     }
 
     /// Plays the dungeon run `run` after the course; its hunt is `then`'s.
@@ -673,6 +1035,7 @@ impl Brain {
     /// are played, or else the walk (if any) arrived; a hunt with neither never ends.
     pub fn done(&self) -> bool {
         self.course.is_empty()
+            && self.games.iter().all(Game::played)
             && match (&self.run, self.then) {
                 (Some(run), _) => run.over() && run.refusal().is_none(),
                 (None, Some(Then::Hunt(_))) if self.quester.is_some() => {
@@ -705,7 +1068,8 @@ impl Brain {
             return Ok(());
         }
         let dead = body.world().own_dead() == Some(true);
-        let respawn_due = self.revival.due(dead, now_ms);
+        // At death's door there is no respawn to ask for: the bot is raised, or it dies there.
+        let respawn_due = self.revival.due(dead && !body.world().own_downed(), now_ms);
         if dead {
             stop(body);
         }
@@ -750,6 +1114,31 @@ impl Brain {
             stop(body);
             return Ok(());
         }
+        if self.quest_run
+            && let Some(run) = self.run.take_if(|run| run.over())
+        {
+            self.quest_run = false;
+            let visit = self.games.iter_mut().find_map(|game| match game {
+                Game::Visit(visit) if visit.outcome.is_none() => Some(visit),
+                _ => None,
+            });
+            if let Some(visit) = visit {
+                visit.outcome = Some((run.line(), run.refusal().is_none()));
+            } else if let (Some(quester), Some(refusal)) = (self.quester.as_mut(), run.refusal()) {
+                quester.failed(refusal);
+            }
+        }
+        if self
+            .wardrobe
+            .as_mut()
+            .is_some_and(|wardrobe| wardrobe.drinks(body.world(), now_ms))
+        {
+            let recipe = built_recipe(recipes, USE_CONSUMABLE, body.device())
+                .ok_or_else(|| no_recipe_for_device(USE_CONSUMABLE))?;
+            body.play(recipe, sends, &known, None, &Choices::default())?;
+            self.played.push(recipe.name.clone());
+            return Ok(());
+        }
         if let Some(choices) = self.looter.ask(body.world()) {
             let recipe = find(recipes, LOOT_ASK_RECIPE)?;
             body.play(recipe, sends, &known, None, &choices)?;
@@ -772,6 +1161,63 @@ impl Brain {
             body.play(recipe, sends, &known, None, &Choices::default())?;
             self.played.push(recipe.name.clone());
             return Ok(());
+        }
+        let raise = self
+            .rescue
+            .as_mut()
+            .and_then(|rescue| rescue.next(body.world(), here, now_ms));
+        if let Some(raise) = raise {
+            let moment = Moment {
+                recipes,
+                sends,
+                known: &known,
+                here,
+                feet,
+                now_ms,
+            };
+            let defence = Hunt {
+                goals: GoalSource::Enemies,
+                arrive_m: GAME_ARRIVE_M,
+            };
+            return self.quest_move(raise, defence, body, &moment);
+        }
+        let fights = body
+            .world()
+            .enemies()
+            .filter_map(|(_, seen)| seen.place)
+            .any(|enemy| distance(here, [enemy.x, enemy.y]) <= DEFEND_M);
+        if !fights && !body.world().mounted() && self.chores(body, recipes, sends, now_ms)? {
+            return Ok(());
+        }
+        if self.run.is_none()
+            && let Some(game) = self.games.iter_mut().find(|game| !game.over())
+        {
+            let mut next = game.step(self.quester.as_mut(), body.world(), here, now_ms);
+            let work = self.quester.as_mut().and_then(|quester| match game {
+                Game::Match(game) => game
+                    .at_work()
+                    .and_then(|work| quester.team_work(work, body.world(), here, now_ms)),
+                Game::War(war) => war
+                    .at_work()
+                    .and_then(|gunner| quester.war_work(gunner, body.world(), here, now_ms)),
+                _ => None,
+            });
+            if let Some(work) = work {
+                next = work;
+            }
+            let moment = Moment {
+                recipes,
+                sends,
+                known: &known,
+                here,
+                feet,
+                now_ms,
+            };
+            let hunt = Hunt {
+                goals: GoalSource::Enemies,
+                arrive_m: GAME_ARRIVE_M,
+            };
+            return self.quest_move(next, hunt, body, &moment);
         }
         match self.then {
             None => {}
@@ -799,7 +1245,9 @@ impl Brain {
                     feet,
                     now_ms,
                 };
-                if let Some(quester) = self.quester.as_mut() {
+                if let Some(quester) = self.quester.as_mut().filter(|quester| {
+                    self.run.is_none() || (self.quest_run && quester.knows_instance(body.world()))
+                }) {
                     let next = quester.step(body.world(), here, now_ms);
                     return self.quest_move(next, hunt, body, &moment);
                 }
@@ -812,6 +1260,9 @@ impl Brain {
                         .filter_map(|(_, seen)| seen.place)
                         .map(|place| [place.x, place.y, place.z()])
                         .collect();
+                    if let Some(open) = self.open_gate(body, &moment) {
+                        return self.quest_step(open, hunt, body, &moment);
+                    }
                     let route = self.run.as_mut().and_then(|run| {
                         if run.waits_for_group(&members, now_ms) {
                             None
@@ -871,6 +1322,16 @@ impl Brain {
             feet,
             now_ms,
         } = *moment;
+        let hands = self
+            .wardrobe
+            .as_ref()
+            .map_or(Hands::FULL, |wardrobe| wardrobe.hands(body.world()));
+        // A bow or a staff hits from afar; the others need the enemy at hand.
+        let reach_m = if hands.ranged {
+            hunt.arrive_m.max(SHOT_M)
+        } else {
+            hunt.arrive_m
+        };
         let chase = &self.chase;
         let run = self.run.as_ref();
         let nearest = hunt
@@ -887,16 +1348,19 @@ impl Brain {
                 let stand = if hunt.goals == GoalSource::Dungeon {
                     (run?.stand_for(goal, feet)?, ROUTE_ARRIVE_M)
                 } else {
-                    (flat_goal, hunt.arrive_m)
+                    (flat_goal, reach_m)
                 };
-                Some((entity, flat_goal, stand))
+                Some((entity, goal, stand))
             })
-            .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, *goal)))
-            .min_by(|(_, a, _), (_, b, _)| distance(here, *a).total_cmp(&distance(here, *b)));
+            .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, flat(*goal))))
+            .min_by(|(_, a, _), (_, b, _)| {
+                distance(here, flat(*a)).total_cmp(&distance(here, flat(*b)))
+            });
         // A bag of the own kills nearer than the next enemy is taken first.
         if let Some(bag) = self.looter.nearest(body.world(), here)
-            && nearest
-                .is_none_or(|(_, goal, _)| distance(here, loot::flat(&bag)) < distance(here, goal))
+            && nearest.is_none_or(|(_, goal, _)| {
+                distance(here, loot::flat(&bag)) < distance(here, flat(goal))
+            })
         {
             let at = loot::flat(&bag);
             if !walk(
@@ -919,7 +1383,9 @@ impl Brain {
         let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
             return Ok(false);
         };
-        if distance(here, goal) > hunt.arrive_m {
+        let target = goal;
+        let goal = flat(target);
+        if distance(here, goal) > reach_m {
             // Out of reach: walk to the place to fight from, or wait there for the goal to
             // come; no progress gives up on it.
             if !walk(
@@ -936,9 +1402,28 @@ impl Brain {
             self.chase.walk_at(entity, here, now_ms);
         } else {
             self.chase.arrived();
-            face(here, goal, body);
+            if hands.ranged {
+                let [x, y, z] = target;
+                body.steer(Steady {
+                    controls: ClientControls::new(body.device()),
+                    view: aim_at(feet, [x, y, z + CHEST_M]),
+                });
+            } else {
+                face(here, goal, body);
+            }
+            if hunt.goals.action() == LIGHT_ATTACK
+                && let Some(id) = body.world().raw_id_of(entity)
+                && let Some(name) = self.fight.lock_press(id, body.lock(), now_ms)
+            {
+                let choices = Choices {
+                    lock: Some(id),
+                    ..Choices::default()
+                };
+                self.play(name, &choices, body, moment)?;
+                return Ok(true);
+            }
             let recipe = match hunt.goals.action() {
-                LIGHT_ATTACK => match self.fight.next(now_ms) {
+                LIGHT_ATTACK => match self.fight.next(hands, now_ms) {
                     Press::Named(name) => find(recipes, name)?,
                     Press::Action(action) => built_recipe(recipes, action, body.device())
                         .ok_or_else(|| no_recipe_for_device(action))?,
@@ -952,8 +1437,170 @@ impl Brain {
         Ok(true)
     }
 
-    /// Carries out what the quests ask (`next`); a quest's fight is a step of `hunt` near the
-    /// task's place.
+    /// One step of what the bot does on its inventory and weapon screens. Returns whether it does
+    /// something: the body stands meanwhile.
+    fn chores(
+        &mut self,
+        body: &mut Body,
+        recipes: &[Recipe],
+        sends: &PreparedSends,
+        now_ms: u64,
+    ) -> Result<bool, BodyError> {
+        let Some(wardrobe) = self.wardrobe.as_mut() else {
+            return Ok(false);
+        };
+        if self.chore.is_none() {
+            self.chore = wardrobe.next(body.world(), now_ms).map(Dress::one);
+        }
+        let Some(chore) = self.chore.as_mut() else {
+            return Ok(false);
+        };
+        stop(body);
+        chore.step(body, recipes, sends, now_ms)?;
+        if let Some(refusal) = chore.refusal() {
+            wardrobe.refuse(refusal.line.clone(), now_ms);
+        } else if !chore.done() {
+            return Ok(true);
+        }
+        self.chore = None;
+        Ok(true)
+    }
+
+    /// Plays the recipe `name` with `choices`.
+    fn play(
+        &mut self,
+        name: &str,
+        choices: &Choices,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<(), BodyError> {
+        let recipe = find(moment.recipes, name)?;
+        body.play(recipe, moment.sends, moment.known, None, choices)?;
+        self.played.push(recipe.name.clone());
+        Ok(())
+    }
+
+    /// One step of the way to `to`: by fast travel and on the mount when it is far
+    /// ([`Traveller`]), along the way the bot finds ([`Way`]), straight without one. Returns
+    /// `false`, with the body standing, once the place is within `arrive_m`.
+    fn go_to(
+        &mut self,
+        to: [f32; 2],
+        arrive_m: f32,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<bool, BodyError> {
+        let (here, now_ms) = (moment.here, moment.now_ms);
+        if distance(here, to) <= arrive_m {
+            stop(body);
+            return Ok(false);
+        }
+        let travel = self.quester.as_ref().map_or(Travel::Go, |quester| {
+            self.traveller
+                .step(quester.guide(), body.world(), here, to, now_ms)
+        });
+        self.go_by(travel, to, body, moment)
+    }
+
+    /// Does `travel`, and then walks or rides the way to `to`. Returns `true`: the bot is on
+    /// its way.
+    fn go_by(
+        &mut self,
+        travel: Travel,
+        to: [f32; 2],
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<bool, BodyError> {
+        let (here, now_ms) = (moment.here, moment.now_ms);
+        match travel {
+            Travel::Go => {}
+            Travel::Stand => {
+                stop(body);
+                return Ok(true);
+            }
+            Travel::To(landmark) => {
+                stop(body);
+                let [x, y, _] = landmark.place;
+                let choices = Choices {
+                    fills: vec![(
+                        FAST_TRAVEL_LANDMARK_TYPE_INDEX,
+                        Fill::Landmark(LandmarkRef {
+                            territory: landmark.territory,
+                            landmark_type: landmark.kind,
+                            position: [x, y, 0.0],
+                        }),
+                    )],
+                    ..Choices::default()
+                };
+                self.play(FAST_TRAVEL, &choices, body, moment)?;
+                return Ok(true);
+            }
+            Travel::Mount => {
+                stop(body);
+                self.play(SUMMON, &Choices::default(), body, moment)?;
+                return Ok(true);
+            }
+            Travel::Dismount => {
+                stop(body);
+                self.play(DISMOUNT, &Choices::default(), body, moment)?;
+                return Ok(true);
+            }
+        }
+        let heading = match (self.way.as_mut(), body.world().level_folder()) {
+            (Some(way), Some(level)) => way.heading(level, moment.feet, to, now_ms),
+            _ => Heading::Toward(to),
+        };
+        match heading {
+            Heading::Wait => stop(body),
+            Heading::Pass(door, interaction) => {
+                stop(body);
+                if body.world().mounted() {
+                    self.play(DISMOUNT, &Choices::default(), body, moment)?;
+                } else if let Some(target) = body.world().card_of(door.id) {
+                    face(here, flat(door.place), body);
+                    let how = ObjectUse {
+                        recipe: PASS_DOOR_RECIPE,
+                        kind: DOOR_PASS_KIND,
+                        name: door.name.text(),
+                        gatherable: None,
+                        hold_ms: 0,
+                    };
+                    let choices = how.choices(target, interaction, Vec::new());
+                    self.play(how.recipe, &choices, body, moment)?;
+                }
+            }
+            Heading::Toward(place) => {
+                walk(
+                    &mut self.sidestep,
+                    Some(&mut self.detour),
+                    here,
+                    place,
+                    0.0,
+                    now_ms,
+                    body,
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    /// The step that opens the closed gate on the bot's way in the game mode it plays; `None`
+    /// when none bars it. The way is the run's route, or the way to the goal of the last step.
+    fn open_gate(&mut self, body: &Body, moment: &Moment<'_>) -> Option<QuestNext> {
+        let quester = self.quester.as_mut()?;
+        let Some((mode, route)) = self.run.as_ref().and_then(Run::inside) else {
+            quester.leave_gates();
+            return None;
+        };
+        let ahead = match self.way.as_ref() {
+            Some(way) if route.is_empty() || quester.gates().at_work() => way.ahead().collect(),
+            _ => route,
+        };
+        quester.open_gate(body.world(), moment.here, moment.now_ms, mode, &ahead)
+    }
+
+    /// Carries out what the quests ask (`next`), after the gate that bars the way to it; a
+    /// quest's fight is a step of `hunt` near the task's place.
     fn quest_move(
         &mut self,
         next: QuestNext,
@@ -961,46 +1608,143 @@ impl Brain {
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<(), BodyError> {
-        let (here, now_ms) = (moment.here, moment.now_ms);
+        let moves = matches!(
+            next,
+            QuestNext::Walk { .. } | QuestNext::Fight { .. } | QuestNext::Strike { .. }
+        );
+        let open = if moves {
+            self.open_gate(body, moment)
+        } else {
+            None
+        };
+        self.quest_step(open.unwrap_or(next), hunt, body, moment)
+    }
+
+    /// One step of `next`; its fight is a step of `hunt`.
+    fn quest_step(
+        &mut self,
+        next: QuestNext,
+        hunt: Hunt,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<(), BodyError> {
+        let here = moment.here;
+        let on_the_way = matches!(
+            next,
+            QuestNext::Walk { .. } | QuestNext::Race { .. } | QuestNext::Stand
+        ) || matches!(next, QuestNext::Fight { at } if distance(here, at) > KILL_AREA_M);
+        if body.world().mounted() && !on_the_way {
+            stop(body);
+            return self.play(DISMOUNT, &Choices::default(), body, moment);
+        }
         match next {
             QuestNext::Walk { to, arrive_m } => {
-                if self.hunt(hunt, Some((here, DEFEND_M)), body, moment)? {
+                // A rider rides on past an enemy.
+                if !body.world().mounted()
+                    && self.hunt(hunt, Some((here, DEFEND_M)), body, moment)?
+                {
                     return Ok(());
                 }
-                if !walk(
-                    &mut self.sidestep,
-                    Some(&mut self.detour),
-                    here,
-                    to,
-                    arrive_m,
-                    now_ms,
-                    body,
-                ) {
-                    stop(body);
-                }
+                self.go_to(to, arrive_m, body, moment)?;
+            }
+            QuestNext::Race { to, mounted } => {
+                let travel = self.traveller.ride(body.world(), mounted, moment.now_ms);
+                self.go_by(travel, to, body, moment)?;
             }
             QuestNext::Fight { at } => {
-                if !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
-                    && !walk(
-                        &mut self.sidestep,
-                        Some(&mut self.detour),
-                        here,
-                        at,
-                        hunt.arrive_m,
-                        now_ms,
-                        body,
-                    )
+                if body.world().mounted() && distance(here, at) > KILL_AREA_M
+                    || !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
                 {
-                    stop(body);
+                    self.go_to(at, hunt.arrive_m, body, moment)?;
                 }
             }
             QuestNext::Play {
                 recipe,
                 choices,
                 face: at,
+                hold_ms,
             } => {
                 face(here, at, body);
                 let recipe = find(moment.recipes, recipe)?;
+                let hold_frames = hold_ms.map(|hold_ms| {
+                    let frames = hold_ms.saturating_mul(u64::from(INPUT_RATE_HZ));
+                    u32::try_from(frames.div_ceil(MS_PER_S)).unwrap_or(u32::MAX)
+                });
+                body.play(recipe, moment.sends, moment.known, hold_frames, &choices)?;
+                self.played.push(recipe.name.clone());
+            }
+            QuestNext::Strike { at } => {
+                if !self.go_to(at, hunt.arrive_m, body, moment)? {
+                    face(here, at, body);
+                    let recipe = built_recipe(moment.recipes, LIGHT_ATTACK, body.device())
+                        .ok_or_else(|| no_recipe_for_device(LIGHT_ATTACK))?;
+                    body.play(
+                        recipe,
+                        moment.sends,
+                        moment.known,
+                        None,
+                        &Choices::default(),
+                    )?;
+                    self.played.push(recipe.name.clone());
+                }
+            }
+            QuestNext::Enter {
+                mode,
+                at_door,
+                grouped,
+            } => {
+                stop(body);
+                let run = Run::new(&mode, grouped, Route::default());
+                self.run = Some(if at_door { run.at_door() } else { run });
+                self.quest_run = true;
+            }
+            QuestNext::Item {
+                act: ItemAct::Wear,
+                index,
+            } => {
+                stop(body);
+                let task = self
+                    .wardrobe
+                    .as_ref()
+                    .and_then(|wardrobe| wardrobe.wear(body.world(), index));
+                match (task, self.quester.as_mut()) {
+                    (Some(task), _) => self.chore = Some(Dress::one(task)),
+                    (None, Some(quester)) => {
+                        quester.failed("the build table does not know the item to wear");
+                    }
+                    (None, None) => {}
+                }
+            }
+            QuestNext::Item {
+                act: act @ (ItemAct::Use | ItemAct::Salvage),
+                index,
+            } => {
+                stop(body);
+                let Some((bag_slot, instance)) = bag_place(body.world().bag(), index) else {
+                    return Ok(());
+                };
+                let (recipe, type_index, fill) = if act == ItemAct::Use {
+                    (
+                        USE_ITEM_RECIPE,
+                        USE_ITEM_TYPE_INDEX,
+                        Fill::UseItem { bag_slot },
+                    )
+                } else {
+                    (
+                        SALVAGE_RECIPE,
+                        INITIATE_SALVAGE_TYPE_INDEX,
+                        Fill::Salvage {
+                            bag_slot,
+                            instance,
+                            quantity: 1,
+                        },
+                    )
+                };
+                let recipe = find(moment.recipes, recipe)?;
+                let choices = Choices {
+                    fills: vec![(type_index, fill)],
+                    ..Choices::default()
+                };
                 body.play(recipe, moment.sends, moment.known, None, &choices)?;
                 self.played.push(recipe.name.clone());
             }

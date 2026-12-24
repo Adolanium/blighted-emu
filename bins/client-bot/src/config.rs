@@ -10,6 +10,7 @@ use nw_common::config::{ConfigError, load_config_apart};
 use serde::Deserialize;
 
 use crate::brain::{GoalSource, Hunt, Target, Then};
+use crate::matches::MatchKind;
 
 /// Environment prefix of overrides.
 pub const BOT_ENV_PREFIX: &str = "NW_BOT_";
@@ -68,10 +69,18 @@ pub struct FleetConfig {
     /// retry loop, [`crate::fleet::RECONNECT_PAUSE`]).
     #[serde(default)]
     pub reconnect: bool,
+    /// How long each bot stays in the game before it logs out and in again and checks that it
+    /// has what it had, minutes (with a run of a set length). Left out: it stays.
+    #[serde(default)]
+    pub relog_minutes: Option<u64>,
     /// Receive and send buffer of each bot socket, bytes.
     pub udp_buffer_bytes: usize,
     /// The sims' metrics pages, read before and after the run (their tick times).
     pub metrics_urls: Vec<String>,
+    /// The leaderboards read after the run as the client's screen reads one
+    /// ([`crate::boards`]), by board id. Left out: none.
+    #[serde(default)]
+    pub leaderboards: Vec<String>,
     /// The recipes each bot plays in order once in the game (recipe names).
     pub course: Vec<String>,
     /// The recipes the members of each group (with groups of two: bots 1, 3, 5, ...) play in
@@ -100,16 +109,40 @@ pub struct FleetConfig {
     /// route walks the retail player's way. Needed with `dungeon`.
     #[serde(default)]
     pub dungeon_walk: Option<PathBuf>,
-    /// The quest guide of the content folder (`open-world/quest-guide.json`, written by
-    /// `content-tool quest-guide`): after its course each bot plays the quests of `quests`, or
-    /// those of `quest_kind`, from it, and fights with the `enemies` goals. Left out: no quests.
+    /// Whether each bot also does the tour of the systems no quest needs, between its quests
+    /// (with `quest_guides`).
     #[serde(default)]
-    pub quest_guide: Option<PathBuf>,
-    /// The objective ids each bot plays, in order (with `quest_guide`).
+    pub tour: bool,
+    /// The game mode ids of the matches each bot plays after its course, in order: `Arena3v3`,
+    /// `OutpostRush` or `CaptureTheFlag`. A bot of a group (`partner_course`) joins with it.
+    #[serde(default)]
+    pub matches: Vec<String>,
+    /// The game mode ids of the expeditions and trials each bot visits after its matches, in
+    /// order, with no quest for them (with `quest_guides`). A bot of a group goes with it.
+    #[serde(default)]
+    pub visits: Vec<String>,
+    /// How many events of the world map (breaches, world bosses and others) each bot goes to
+    /// after its visits (with `quest_guides`). Left out: none.
+    #[serde(default)]
+    pub world_events: u32,
+    /// How many large chests of elite areas each bot opens after its map events (with
+    /// `quest_guides`). Left out: none.
+    #[serde(default)]
+    pub elite_chests: u32,
+    /// The war or the invasion each bot signs up for after its visits. Left out: none.
+    #[serde(default)]
+    pub war: Option<WarConfig>,
+    /// The levels folder of the content folder, with the quest guide of each level
+    /// (`<level>/quest-guide.json`, written by `content-tool quest-guide`): after its course each bot plays the quests of `quests`, or
+    /// those of `quest_kind`, or with neither the ones it picks itself, and fights with the
+    /// `enemies` goals. Left out: no quests.
+    #[serde(default)]
+    pub quest_guides: Option<PathBuf>,
+    /// The objective ids each bot plays, in order (with `quest_guides`).
     #[serde(default)]
     pub quests: Vec<String>,
     /// Or the `Type` of the objectives each bot plays, in the order their achievements unlock
-    /// them (`MainStoryQuest`: the main story; with `quest_guide`).
+    /// them (`MainStoryQuest`: the main story; with `quest_guides`).
     #[serde(default)]
     pub quest_kind: Option<String>,
     /// Where each bot is set before its course, east, north and height, m: a game master
@@ -126,16 +159,53 @@ pub struct FleetConfig {
     /// How near the place of `walk_to` or a goal counts as there, m.
     pub arrive_m: f32,
     /// The player build table (`combat/player-builds.json` of the content folder, written by
-    /// `content-tool player-builds`); each bot picks its build from it. Left out: no builds.
+    /// `content-tool player-builds`): each bot knows its items by it, wears what is better and
+    /// spends its points. Left out: the bots keep what they wear.
     #[serde(default)]
     pub builds_file: Option<PathBuf>,
+    /// Where a bot's build comes from (with `builds_file`).
+    #[serde(default)]
+    pub build_source: BuildSource,
     /// The seed of the builds: bot `n` picks with this seed plus `n`, so a run with the same
     /// seed gives each seat the same build.
     #[serde(default)]
     pub build_seed: u64,
 }
 
-/// The default group: a duel pair.
+/// A war or an invasion the bots sign up for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarConfig {
+    /// The territory.
+    pub territory: u16,
+    /// The side the leaders of the groups sign up for; the others take the other one.
+    pub side: WarSide,
+    /// Whether every bot takes the same side, as in an invasion.
+    #[serde(default)]
+    pub one_side: bool,
+}
+
+/// A side of a war.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarSide {
+    /// The side that attacks the fort.
+    Attacker,
+    /// The side that holds the fort; the only side of an invasion.
+    Defender,
+}
+
+/// Where a bot's build comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildSource {
+    /// Game master lines give it a picked build at the highest level before its course.
+    #[default]
+    Given,
+    /// The bot grows as a player does: it has what it finds and what its levels give.
+    Grown,
+}
+
 /// What picks the quests of a bot from the quest guide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestPick {
@@ -143,6 +213,8 @@ pub enum QuestPick {
     List(Vec<String>),
     /// The objectives of this `Type`, in the order their achievements unlock them.
     Kind(String),
+    /// Each bot picks its quests itself, as a player does ([`crate::pick::Pick`]).
+    Own,
 }
 
 /// The default count of dungeon runs.
@@ -150,6 +222,7 @@ const fn one_run() -> u32 {
     1
 }
 
+/// The default group: a duel pair.
 const fn pair_size() -> usize {
     crate::pairs::PAIR_SIZE
 }
@@ -175,12 +248,12 @@ impl FleetConfig {
         }
     }
 
-    /// The quest guide file and what picks its quests, when the bots play quests.
+    /// The folder of the quest guides and what picks its quests, when the bots play quests.
     ///
     /// # Errors
     ///
-    /// Returns the reason when `quests` or `quest_kind` comes without `quest_guide`, both
-    /// come, or `quest_guide` comes with neither.
+    /// Returns the reason when `quests` or `quest_kind` comes without `quest_guides`, both
+    /// come.
     pub fn quest_pick(&self) -> Result<Option<(&Path, QuestPick)>, String> {
         let pick = match (self.quests.is_empty(), &self.quest_kind) {
             (false, Some(_)) => {
@@ -190,11 +263,10 @@ impl FleetConfig {
             (true, Some(kind)) => Some(QuestPick::Kind(kind.clone())),
             (true, None) => None,
         };
-        match (&self.quest_guide, pick) {
-            (Some(guide), Some(pick)) => Ok(Some((guide, pick))),
+        match (&self.quest_guides, pick) {
+            (Some(guide), pick) => Ok(Some((guide, pick.unwrap_or(QuestPick::Own)))),
             (None, None) => Ok(None),
-            (Some(_), None) => Err("[fleet] quest_guide needs quests or quest_kind".to_owned()),
-            (None, Some(_)) => Err("[fleet] quests and quest_kind need quest_guide".to_owned()),
+            (None, Some(_)) => Err("[fleet] quests and quest_kind need quest_guides".to_owned()),
         }
     }
 
@@ -213,6 +285,21 @@ impl FleetConfig {
                 "[fleet] needs all of dungeon, dungeon_file and dungeon_walk, or none".to_owned(),
             ),
         }
+    }
+
+    /// The matches of `matches`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a game mode id is not that of a match.
+    pub fn match_kinds(&self) -> Result<Vec<MatchKind>, String> {
+        self.matches
+            .iter()
+            .map(|mode| {
+                MatchKind::of_mode(mode)
+                    .ok_or_else(|| format!("[fleet] matches: {mode} is not a matched game mode"))
+            })
+            .collect()
     }
 
     /// The time each bot stays in the world; `None`: until the run is told to stop.
@@ -285,11 +372,11 @@ mod tests {
         assert_eq!(fleet.quest_pick(), Ok(None), "the example plays no quests");
         fleet.quest_kind = Some("MainStoryQuest".to_owned());
         assert!(fleet.quest_pick().is_err(), "a kind needs the guide");
-        fleet.quest_guide = Some(PathBuf::from("quest-guide.json"));
+        fleet.quest_guides = Some(PathBuf::from("levels"));
         assert_eq!(
             fleet.quest_pick(),
             Ok(Some((
-                Path::new("quest-guide.json"),
+                Path::new("levels"),
                 QuestPick::Kind("MainStoryQuest".to_owned())
             )))
         );
@@ -299,11 +386,15 @@ mod tests {
         assert_eq!(
             fleet.quest_pick(),
             Ok(Some((
-                Path::new("quest-guide.json"),
+                Path::new("levels"),
                 QuestPick::List(vec!["01_Intro".to_owned()])
             )))
         );
         fleet.quests.clear();
-        assert!(fleet.quest_pick().is_err(), "a guide with nothing to pick");
+        assert_eq!(
+            fleet.quest_pick(),
+            Ok(Some((Path::new("levels"), QuestPick::Own))),
+            "with no pick each bot picks itself"
+        );
     }
 }

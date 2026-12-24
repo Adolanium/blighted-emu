@@ -1,0 +1,48 @@
+name = "song_note_1"
+action = "song_note_1"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Capture-eae72239a50c911d/08_07_2026_03_52_44/dtls/ledger.bin"
+connection = "1713821969360:0"
+from_ms = 1783471549299
+to_ms = 1783471549509
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the note, the key and the time (checked by the gate)",
+]
+note = "the note of key 1 is played (the 4892 of the capture names key 1); recorded inputs: 43 move_forward, 133 moveforward_onpress, 344 PlayerActionMapDisabled, 434 musicnote_up, 542 debug_moveforward"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [43, 133, 344, 434, 542]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4892
+record = 93312
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [43, 344, 542]
+stretch = false

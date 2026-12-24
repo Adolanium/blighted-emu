@@ -1,0 +1,48 @@
+name = "trade_items"
+action = "trade_items"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/trading_between_players-0daabf7f0336d268/dtls/ledger.bin"
+connection = "2200648661632:0"
+from_ms = 1781818567173
+to_ms = 1781818567473
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the stacks (checked by the gate)",
+]
+note = "the offered items of an open trade change; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1437
+record = 6568
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

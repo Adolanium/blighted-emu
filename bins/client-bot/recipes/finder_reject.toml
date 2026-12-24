@@ -1,0 +1,39 @@
+name = "finder_reject"
+action = "finder_reject"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0007 - Group finder + Dyes, skins or looks + In-game store used/ledger.bin"
+connection = "2923619800640:0"
+from_ms = 1793931978569
+to_ms = 1793931978769
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "an application is rejected; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1383
+record = 7493
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

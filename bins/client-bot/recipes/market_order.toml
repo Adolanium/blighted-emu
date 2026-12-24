@@ -1,0 +1,39 @@
+name = "market_order"
+action = "market_order"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0032 - Trading post - buying or selling + Trading post - searching/ledger.bin"
+connection = "2703640214496:0"
+from_ms = 1793489292748
+to_ms = 1793489293048
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the order and the request id (checked by the gate)",
+]
+note = "a contract is made; the last number: its meaning is Unknown, 5 in 21 of 21 bodies of 10 ledgers, sent as recorded; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2972
+record = 10323
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 439, 585]
+stretch = false

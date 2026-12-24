@@ -1,0 +1,53 @@
+name = "mount"
+action = "mount"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/01-Get_Mounts-cd14fc4d0041e80e/9401_tutorialfood-Hungry-as-a-horse/ledger.bin"
+connection = "1628314512:0"
+from_ms = 1790362043102
+to_ms = 1790362046372
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a mount summon while the player stands: the press and the summon end message (6068) about 3.1 s later; no ride"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["SummonMount"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 93
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6068
+record = 5984
+after_frame = 96
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

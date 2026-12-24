@@ -1,0 +1,39 @@
+name = "salvage"
+action = "salvage"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/opening_reward_chests-fd3dd1dc6806e940/opening_reward_chests/dtls/ledger.bin"
+connection = "1880646479728:0"
+from_ms = 1781984895768
+to_ms = 1781984896068
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads 1733 and writes the same bytes back; the bot fills the bag slot, the instance and the quantity (checked by the gate)",
+]
+note = "the salvage of one bag item (1733) with the inventory screen open; its first number (Inferred: the bag) is 1 in 969 of 970 bodies; the number before the quantity: its meaning is Unknown, 0 in 970 of 970 bodies of 81 ledgers; both are sent as recorded; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1733
+record = 4062
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

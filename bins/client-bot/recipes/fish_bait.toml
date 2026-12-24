@@ -1,0 +1,156 @@
+name = "fish_bait"
+action = "fish_bait"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Fishing-fcafd85c00dd3cd8/Fishing/dtls/ledger.bin"
+connection = "2731169299296:0"
+from_ms = 1782652288392
+to_ms = 1782652290576
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the bait (checked by the gate)",
+]
+note = "a bait is chosen (2309) in the bait window: the two screens (2617) open and the game view returns; recorded inputs: 7 rotateyaw, 47 pvp_spectatorcam_next_target, 59 ui_click, 64 ui_interact, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 159 fishing_primary_release, 171 rotate_pitch_mouse, 233 crossbar_option1, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 315 aim_shoot_hold, 321 move_up, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 436 ui_tooltip_scroll_down, 439 rotate_character, 520 musicnote_e, 531 give_up, 536 fishing_primary_hold, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 567 attack_primary_release, 580 musicalactions_end_tipping_release, 585 rotatepitch, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6774
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6774
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [47, 64, 252, 321, 344, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 11
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 24
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 18
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2309
+record = 6957
+after_frame = 61
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 265, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6959
+after_frame = 62
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false

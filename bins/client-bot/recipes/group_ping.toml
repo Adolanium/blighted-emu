@@ -1,0 +1,37 @@
+name = "group_ping"
+action = "group_ping"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator/ledger.bin"
+connection = "1214014336:0"
+from_ms = 1794846463187
+to_ms = 1794846463487
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole ping (checked by the gate)",
+]
+note = "a ping for the group"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2407
+record = 258136
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

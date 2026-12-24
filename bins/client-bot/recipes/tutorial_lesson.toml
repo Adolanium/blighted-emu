@@ -1,0 +1,37 @@
+name = "tutorial_lesson"
+action = "tutorial_lesson"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792695752317
+to_ms = 1792695766377
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the prompt sequence (checked by the gate)",
+]
+note = "the block lesson of the tutorial: from the end of the first cutscene (6705) to 6638 the retail input holds no input at all (18 of 18 lessons, 14.8 s to 29.2 s; the client keeps the lesson keys for itself), then 6638 with the sequence and the first inputs again; the sequence is 0xf9d80a82 as the bytes f9 d8 0a 82 in 18 of 18 bodies of 10 ledgers, its name is Unknown"
+
+[[steps]]
+kind = "frames"
+frames = 421
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6638
+record = 6557
+after_frame = 420
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

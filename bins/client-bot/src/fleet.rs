@@ -94,6 +94,8 @@ pub struct FleetSettings {
     /// Whether a bot that the server closed, or whose run failed, logs in again while its time
     /// in the world lasts ([`RECONNECT_PAUSE`]).
     pub reconnect: bool,
+    /// How long a bot stays in the game before it logs out and in again; `None`: to the end.
+    pub relog_after: Option<Duration>,
 }
 
 /// The pause from a closed connection, or a failed login, to the next login of a bot that
@@ -390,9 +392,18 @@ async fn run_bot<B: FleetBot>(
                 ends.saturating_duration_since(Instant::now())
             })),
         };
+        let (this_hold, relogs) = match (this_hold, fleet.relog_after) {
+            (Hold::For(left), Some(stay)) if stay + RECONNECT_PAUSE < left => {
+                (Hold::For(stay), true)
+            }
+            (hold, _) => (hold, false),
+        };
         let ran =
             connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
         let why = match after_run(ran, fleet.reconnect, !got_in) {
+            AfterRun::Report(outcome) if relogs && !outcome.closed_by_server => {
+                LOGGED_OUT.to_owned()
+            }
             AfterRun::Report(outcome) => return bot.report(&outcome),
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
@@ -411,6 +422,9 @@ async fn run_bot<B: FleetBot>(
 
 /// The reason a bot logs in again after a connection the server closed.
 pub const CLOSED_BY_SERVER: &str = "closed by the server";
+
+/// The reason after a logout of its own.
+pub const LOGGED_OUT: &str = "logged out";
 
 /// What a bot does after one connection.
 #[derive(Debug)]
@@ -539,6 +553,7 @@ pub mod test_support {
             metrics_urls: vec!["http://127.0.0.1:9102/metrics".to_owned()],
             udp_buffer_bytes: 1 << 20,
             reconnect: false,
+            relog_after: None,
         }
     }
 }

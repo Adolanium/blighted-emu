@@ -1,0 +1,38 @@
+name = "fish_reel"
+action = "fish_reel"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Fishing-fcafd85c00dd3cd8/Fishing/dtls/ledger.bin"
+connection = "2731169299296:0"
+from_ms = 1782652245543
+to_ms = 1782652248367
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the line is reeled in: the attack key is held; the held run is marked for the time of one pull; the client then tells the server its next fishing step (5339), which the body of the bot sends"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 79
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = true
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

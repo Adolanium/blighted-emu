@@ -1,0 +1,69 @@
+name = "ctf_queue"
+action = "ctf_queue"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261010-125035-658-1c978e6f6f069083/20261010-125035-658/dtls/ledger.bin"
+connection = "2330248233248:0"
+from_ms = 1791629618889
+to_ms = 1791629619170
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a solo queue request for capture the flag (6254, activity 0x3016) and the first role of every join (6272 with 1), 51 ms later; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6254
+record = 14137
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6272
+record = 14142
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 14142
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false

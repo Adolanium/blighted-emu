@@ -1,0 +1,38 @@
+name = "dismount"
+action = "dismount"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Mount-quest-572cb4716e03dda4/ledger.bin"
+connection = "942275584:0"
+from_ms = 1789833472070
+to_ms = 1789833472300
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the dismount press of a rider (the summon key); no message goes out with it"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["SummonMount"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

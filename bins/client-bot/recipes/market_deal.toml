@@ -1,0 +1,39 @@
+name = "market_deal"
+action = "market_deal"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0030 - Trading post - buying or selling + Trading post - searching + Putting gems into items/ledger.bin"
+connection = "2797162003104:0"
+from_ms = 1793488651277
+to_ms = 1793488651577
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the contract, the request id, the kind, the count, the reason and the item (checked by the gate)",
+]
+note = "a contract is completed or cancelled; the last number: its meaning is Unknown, 5 in 146 of 146 bodies of 32 ledgers, sent as recorded; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2212
+record = 5167
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 439, 585]
+stretch = false

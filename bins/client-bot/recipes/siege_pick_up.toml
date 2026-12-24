@@ -1,0 +1,64 @@
+name = "siege_pick_up"
+action = "siege_pick_up"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/opr_match_4-cefc1103dc3bed11/opr_match_4/dtls/ledger.bin"
+connection = "2424021651152:0"
+from_ms = 1782163849186
+to_ms = 1782163849946
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the player takes back a placed structure of its own (a deployable; interaction kind 2, mask bit 8 names the object): the second interact key (574) is held for 0.45 s, then the interaction and 71 learnMore; no message; recorded inputs: 71 learnMore, 138 mode_cycle, 380 teleport_player, 574 ui_interact_sec"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [138, 380, 574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [71]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

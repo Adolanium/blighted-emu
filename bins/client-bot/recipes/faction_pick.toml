@@ -1,0 +1,108 @@
+name = "faction_pick"
+action = "faction_pick"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_join_yellow_faction_quest-2326bb6a20bd769e/Hive join yellow faction quest/dtls/ledger.bin"
+connection = "1348755257984:0"
+from_ms = 1782054435031
+to_ms = 1782054441654
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate); the bot fills the topic of 3158 and 5397 and the faction of 3161",
+]
+note = "a talk with a faction recruiter (interaction kind 63; mask bit 8 names the recruiter): the topic (3158), the faction (3161), the end (2473, 2617) and the read topics (5397); recorded inputs: 7 rotateyaw, 64 ui_interact, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 171 rotate_pitch_mouse, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 436 ui_tooltip_scroll_down, 439 rotate_character, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 64, 95, 107, 132, 171, 233, 265, 268, 321, 436, 439, 520, 531, 538, 565, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 57025
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 57025
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 21
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3158
+record = 57111
+after_frame = 21
+
+[[steps]]
+kind = "frames"
+frames = 67
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3161
+record = 57383
+after_frame = 88
+
+[[steps]]
+kind = "frames"
+frames = 41
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 57545
+after_frame = 129
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 57548
+after_frame = 130
+
+[[steps]]
+kind = "send"
+type_index = 5397
+record = 57548
+after_frame = 130
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

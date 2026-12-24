@@ -1,0 +1,39 @@
+name = "loadout_use"
+action = "loadout_use"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/gearsets2-ba2637edaf0f8e79/dtls/ledger.bin"
+connection = "1906285585168:0"
+from_ms = 1781575031566
+to_ms = 1781575031866
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the loadout (checked by the gate)",
+]
+note = "a loadout is put on; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5442
+record = 2779
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

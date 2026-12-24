@@ -1,0 +1,39 @@
+name = "track_reward"
+action = "track_reward"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/pvp_track_unlocked-f5848b3415780f21/pvp_track/dtls/ledger.bin"
+connection = "1365347896000:0"
+from_ms = 1781926409001
+to_ms = 1781926409301
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the slot, the item and the cost (checked by the gate)",
+]
+note = "a reward of the player-against-player track is bought; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4932
+record = 3179
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use nw_formats::player_builds::PlayerBuilds;
 use nw_formats::quest_guide::QuestGuide;
+use nw_messages::level_info::OPEN_WORLD_LEVEL;
+use nw_messages::war_signup::{SIDE_ATTACKER, SIDE_DEFENDER};
 use nw_messages::{InputDevice, InputHead};
 use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
@@ -17,23 +19,65 @@ use nw_rep_client::udp::RepOutcome;
 use crate::body::{Body, BodyError};
 use crate::brain::{
     BLOCK, Brain, DODGE, DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT,
-    EQUIP_ITEM, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
-    SPEND_WEAPON_POINTS, Then, WEAPON_SWAP, built_recipe,
+    EQUIP_ITEM, Game, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
+    SPEND_WEAPON_POINTS, Then, USE_CONSUMABLE, Visit, WEAPON_SWAP, built_recipe,
 };
 use crate::build::Build;
-use crate::config::QuestPick;
+use crate::chests::ChestRun;
+use crate::config::{BuildSource, QuestPick, WarConfig, WarSide};
 use crate::dress::Dress;
 use crate::dungeon::{Route, Run};
+use crate::events::Events;
 use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
+use crate::matches::{Match, MatchKind};
 use crate::pairs::Pairs;
-use crate::quest::{Quester, TALK_RECIPE, TOPIC_RECIPE};
-use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
+use crate::quest::{LevelGuides, Quester, TALK_RECIPE, TOPIC_RECIPE};
+use crate::recipe::{Recipe, read_recipes, retail_head};
 use crate::sends::PreparedSends;
 use crate::setup::{Setup, teleport_line};
+use crate::sight::{Posts, Sight};
+use crate::verdict::{Judge, Played};
+use crate::war::War;
+use crate::wardrobe::Wardrobe;
+use crate::ways::WayFinder;
 
 /// Registration status of an accepted client.
 const REGISTERED: u32 = 0;
+/// The file name of the quest guide in a level's folder.
+const QUEST_GUIDE_FILE: &str = "quest-guide.json";
+
+/// The quest guide of each level that has one in the levels folder `levels`.
+fn level_guides(levels: &Path) -> Result<LevelGuides, String> {
+    let told = |path: &Path, error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let mut guides = LevelGuides::new();
+    for entry in std::fs::read_dir(levels).map_err(|error| told(levels, &error))? {
+        let path = entry
+            .map_err(|error| told(levels, &error))?
+            .path()
+            .join(QUEST_GUIDE_FILE);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|error| told(&path, &error))?;
+        let guide: QuestGuide =
+            serde_json::from_slice(&bytes).map_err(|error| told(&path, &error))?;
+        guides.insert(guide.level.clone(), Arc::new(guide));
+    }
+    if guides.is_empty() {
+        return Err(format!("{}: no level has a quest guide", levels.display()));
+    }
+    Ok(guides)
+}
+
+/// How many of each thing a bot goes out for in the open world.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outings {
+    /// Events of the world map.
+    pub world_events: u32,
+    /// Large chests of elite areas.
+    pub elite_chests: u32,
+}
 
 /// What every bot of a fleet shares: the recipes, their retail messages and the input head.
 #[derive(Debug)]
@@ -49,12 +93,27 @@ pub struct Kit {
     pub partner_course: Vec<String>,
     /// The character ids of the fleet's bots and the size of its groups.
     pub pairs: Pairs,
+    /// What each bot of the fleet says of itself.
+    pub posts: Posts,
+    /// Whether each bot does the tour ([`crate::tour`]).
+    pub tour: bool,
+    /// The expeditions and trials of each bot.
+    pub visits: Vec<String>,
+    /// The matches of each bot.
+    pub matches: Vec<MatchKind>,
+    /// What each bot goes out for in the open world.
+    pub outings: Outings,
+    /// The war of each bot.
+    pub war: Option<WarConfig>,
     /// The game mode id and the route of each bot's dungeon run, when the fleet runs one.
     pub dungeon: Option<(String, Route)>,
     /// How many dungeon runs each bot plays; 0: again and again.
     pub dungeon_runs: u32,
-    /// The quest guide and the objective ids each bot plays, when the fleet plays quests.
-    pub quests: Option<(Arc<QuestGuide>, Vec<String>)>,
+    /// The quest guide of each level and the objective ids each bot plays, when the fleet plays quests; no ids:
+    /// each bot picks its quests itself.
+    pub quests: Option<(Arc<LevelGuides>, Vec<String>)>,
+    /// The way finder of the fleet, when it plays quests.
+    pub ways: Option<WayFinder>,
     /// The device of the course's recipes.
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
@@ -65,6 +124,8 @@ pub struct Kit {
     pub start_at: Option<[f32; 3]>,
     /// Each seat's build, when the fleet has a build table.
     pub builds: Vec<Build>,
+    /// The table the bots know their items by ([`Wardrobe`]).
+    pub items: Option<Arc<PlayerBuilds>>,
     /// The seed of the bots' builds and fights: seat `n` uses `seed + n`.
     pub seed: u64,
 }
@@ -92,7 +153,7 @@ impl Kit {
                 .iter()
                 .find(|recipe| &recipe.name == name)
                 .ok_or_else(|| format!("course recipe {name}: no recipe has this name"))?;
-            if recipe.status != RecipeStatus::Built {
+            if !recipe.status.plays() {
                 return Err(format!("course recipe {name}: not built"));
             }
             if *device.get_or_insert(recipe.device()) != recipe.device() {
@@ -120,9 +181,7 @@ impl Kit {
         {
             for name in ABILITY_RECIPES {
                 let built = recipes.iter().any(|recipe| {
-                    recipe.name == name
-                        && recipe.status == RecipeStatus::Built
-                        && recipe.device() == device
+                    recipe.name == name && recipe.status.plays() && recipe.device() == device
                 });
                 if !built {
                     return Err(format!(
@@ -151,15 +210,23 @@ impl Kit {
             course,
             partner_course,
             pairs: Pairs::default(),
+            posts: Posts::default(),
             device,
             head,
             then,
             start_at: None,
             builds: Vec::new(),
+            items: None,
             seed: 0,
+            tour: false,
+            visits: Vec::new(),
+            matches: Vec::new(),
+            outings: Outings::default(),
+            war: None,
             dungeon: None,
             dungeon_runs: 1,
             quests: None,
+            ways: None,
         })
     }
 
@@ -207,23 +274,25 @@ impl Kit {
         Ok(self)
     }
 
-    /// This kit with quests for each bot: those `pick` takes from the quest guide file `path`
-    /// ([`QuestGuide`]).
+    /// This kit with quests for each bot: those `pick` takes from the quest guides
+    /// ([`QuestGuide`]) of the content's levels folder `path`.
     ///
     /// # Errors
     ///
     /// Returns the reason when the bots hunt no enemies after their course (a quest's fight is
-    /// that hunt), a talk recipe is not built for the course's device, the guide does not read,
+    /// that hunt; a dungeon run opens its gates with the guide), a talk recipe is not built for the course's device, the guide does not read,
     /// or the pick names no objective.
     pub fn with_quests(mut self, path: &Path, pick: &QuestPick) -> Result<Self, String> {
-        if !matches!(self.then, Some(Then::Hunt(hunt)) if hunt.goals == GoalSource::Enemies) {
-            return Err("quests need goals = \"enemies\"".to_owned());
+        let fights = matches!(
+            self.then,
+            Some(Then::Hunt(hunt)) if [GoalSource::Enemies, GoalSource::Dungeon].contains(&hunt.goals)
+        );
+        if !fights {
+            return Err("quests need goals = \"enemies\" or \"dungeon\"".to_owned());
         }
         for name in [TALK_RECIPE, TOPIC_RECIPE] {
             let built = self.recipes.iter().any(|recipe| {
-                recipe.name == name
-                    && recipe.status == RecipeStatus::Built
-                    && recipe.device() == self.device
+                recipe.name == name && recipe.status.plays() && recipe.device() == self.device
             });
             if !built {
                 return Err(format!(
@@ -231,20 +300,23 @@ impl Kit {
                 ));
             }
         }
-        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let guide: QuestGuide = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let guides = level_guides(path)?;
         let list = match pick {
             QuestPick::List(ids) => ids.clone(),
-            QuestPick::Kind(kind) => Quester::list_of_kind(&guide, kind),
+            QuestPick::Kind(kind) => guides
+                .get(OPEN_WORLD_LEVEL.folder)
+                .map(|guide| Quester::list_of_kind(guide, kind))
+                .unwrap_or_default(),
+            QuestPick::Own => Vec::new(),
         };
-        if list.is_empty() {
+        if list.is_empty() && *pick != QuestPick::Own {
             return Err(format!(
                 "{}: the quest pick names no objective",
                 path.display()
             ));
         }
-        self.quests = Some((Arc::new(guide), list));
+        self.ways = Some(WayFinder::of_levels(path.to_path_buf())?);
+        self.quests = Some((Arc::new(guides), list));
         Ok(self)
     }
 
@@ -267,15 +339,27 @@ impl Kit {
         (!lines.is_empty()).then(|| Setup::new(lines))
     }
 
-    /// This kit with a build for each of `bots` seats, picked from the player build table of
-    /// the file `path`; seat `n` picks with the seed `seed + n`.
+    /// This kit with the player build table of the file `path`: each bot wears what is better
+    /// and spends its points by it ([`Wardrobe`]). With [`BuildSource::Given`] each of `bots`
+    /// seats also gets a build picked from it; seat `n` picks with the seed `seed + n`.
     ///
     /// # Errors
     ///
     /// Returns the reason when the file does not read as a build table or a seat's build cannot
     /// be picked from it.
-    pub fn with_builds(mut self, path: &Path, seed: u64, bots: usize) -> Result<Self, String> {
-        for action in [EQUIP_ITEM, SPEND_WEAPON_POINTS, SPEND_ATTRIBUTES] {
+    pub fn with_builds(
+        mut self,
+        path: &Path,
+        how: BuildSource,
+        seed: u64,
+        bots: usize,
+    ) -> Result<Self, String> {
+        for action in [
+            EQUIP_ITEM,
+            SPEND_WEAPON_POINTS,
+            SPEND_ATTRIBUTES,
+            USE_CONSUMABLE,
+        ] {
             if built_recipe(&self.recipes, action, self.device).is_none() {
                 return Err(format!("a bot with a build needs a built {action} recipe"));
             }
@@ -284,14 +368,77 @@ impl Kit {
         let table: PlayerBuilds = serde_json::from_slice(&text)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         self.seed = seed;
-        self.builds = (0..bots)
-            .map(|seat| {
-                let seat = u64::try_from(seat).unwrap_or(u64::MAX);
-                Build::pick(&table, seed.wrapping_add(seat))
-                    .map_err(|error| format!("{}: {error}", path.display()))
-            })
-            .collect::<Result<_, _>>()?;
+        self.builds = match how {
+            BuildSource::Grown => Vec::new(),
+            BuildSource::Given => (0..bots)
+                .map(|seat| {
+                    let seat = u64::try_from(seat).unwrap_or(u64::MAX);
+                    Build::pick(&table, seed.wrapping_add(seat))
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        self.items = Some(Arc::new(table));
         Ok(self)
+    }
+
+    /// This kit whose bots do the tour when `tour` says so.
+    #[must_use]
+    pub const fn with_tour(mut self, tour: bool) -> Self {
+        self.tour = tour;
+        self
+    }
+
+    /// This kit with the matches `matches`, the expeditions and trials `visits`, the
+    /// `outings` and the war `war` for each bot.
+    #[must_use]
+    pub fn with_games(
+        mut self,
+        matches: Vec<MatchKind>,
+        visits: Vec<String>,
+        outings: Outings,
+        war: Option<WarConfig>,
+    ) -> Self {
+        self.matches = matches;
+        self.visits = visits;
+        self.outings = outings;
+        self.war = war;
+        self
+    }
+
+    /// The games of bot `seat`, in order.
+    fn games(&self, seat: usize) -> Vec<Game> {
+        let grouped = !self.partner_course.is_empty();
+        let leads = self.pairs.leads(seat);
+        let matches = self
+            .matches
+            .iter()
+            .map(|kind| Game::Match(Match::new(*kind, grouped)));
+        let war = self.war.map(|war| {
+            let attacks = (war.side == WarSide::Attacker) == (leads || war.one_side);
+            let side = if attacks {
+                SIDE_ATTACKER
+            } else {
+                SIDE_DEFENDER
+            };
+            Game::War(War::new(war.territory, side))
+        });
+        let visits = self
+            .visits
+            .iter()
+            .map(|mode| Game::Visit(Visit::new(mode, grouped)));
+        let Outings {
+            world_events,
+            elite_chests,
+        } = self.outings;
+        let events = (world_events > 0).then(|| Game::Events(Events::new(world_events)));
+        let chests = (elite_chests > 0).then(|| Game::Chests(ChestRun::new(elite_chests)));
+        matches
+            .chain(visits)
+            .chain(events)
+            .chain(chests)
+            .chain(war)
+            .collect()
     }
 
     /// Bot `seat` of this kit: a group member plays the partner course, when one is given.
@@ -309,14 +456,34 @@ impl Kit {
             .seed
             .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
         brain.fight_with(seat_seed);
-        if let Some((guide, list)) = &self.quests {
-            brain.quest(Quester::new(Arc::clone(guide), list.clone(), seat_seed));
+        if let Some(table) = &self.items {
+            brain.keep(Wardrobe::new(Arc::clone(table), seat_seed));
+        }
+        if let Some((guides, list)) = &self.quests
+            && let Some(guide) = guides.values().next()
+        {
+            let quester = Quester::new(Arc::clone(guide), list.clone(), seat_seed)
+                .in_levels(Arc::clone(guides));
+            let quester = if self.tour {
+                quester.on_tour(self.items.clone())
+            } else {
+                quester
+            };
+            brain.quest(if list.is_empty() {
+                quester.on_its_own()
+            } else {
+                quester
+            });
+        }
+        if let Some(finder) = &self.ways {
+            brain.find_ways(finder.clone(), seat_seed);
         }
         if let Some((game_mode, route)) = &self.dungeon {
             brain.run(
                 Run::new(game_mode, self.pairs.size() > 1, route.clone()).times(self.dungeon_runs),
             );
         }
+        brain.play_games(self.games(seat));
         let build = self.builds.get(seat).cloned();
         LightBot {
             kit: Arc::clone(self),
@@ -326,6 +493,11 @@ impl Kit {
             seat,
             body: Body::new(self.device, self.head.clone()),
             brain,
+            judge: Judge::default(),
+            sight: Sight::default(),
+            connected_ms: 0,
+            now_ms: 0,
+            kept: None,
         }
     }
 }
@@ -340,6 +512,14 @@ pub struct LightBot {
     seat: usize,
     body: Body,
     brain: Brain,
+    judge: Judge,
+    sight: Sight,
+    /// The bot's time at the start of this connection and at its last tick, ms: the clock goes
+    /// on over a new login, for the waits of the bot do.
+    connected_ms: u64,
+    now_ms: u64,
+    /// What the character had when the last connection ended, until it is back in the game.
+    kept: Option<Played>,
 }
 
 /// What one bot did.
@@ -369,12 +549,24 @@ pub struct BotReport {
     pub setup_refused: Option<String>,
     /// The build step task the bot could not carry out, and why.
     pub dress_refused: Option<String>,
+    /// How far it is with each stop of its tour.
+    pub tour: Vec<String>,
+    /// How each of its matches and wars went.
+    pub games: Vec<String>,
     /// Where each of its dungeon runs stands ([`Run::lines`]).
     pub dungeon: Vec<String>,
     /// Why each of its connections ended before it logged in again, in order.
     pub reconnects: Vec<String>,
     /// How each of its quests ended ([`Quester::lines`]).
     pub quests: Vec<String>,
+    /// The results of its actions ([`Judge::lines`]).
+    pub verdicts: Vec<String>,
+    /// What the bot saw of the other bots ([`crate::sight`]).
+    pub sight: Vec<String>,
+    /// Where its walks and the way map did not agree ([`crate::ways::Way::leads`]).
+    pub ways: Vec<String>,
+    /// What play brought the character ([`crate::growth`]).
+    pub growth: Vec<String>,
 }
 
 impl FleetBot for LightBot {
@@ -396,7 +588,9 @@ impl FleetBot for LightBot {
         for received in outcome.messages.drain(..) {
             self.body.receive(client, &received)?;
         }
-        let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        let since_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        let now_ms = self.connected_ms.saturating_add(since_ms);
+        self.now_ms = now_ms;
         // The course starts once the setup is done: no game master line in a measured part.
         if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
             setup.step(&mut self.body, client, now_ms)?;
@@ -416,15 +610,29 @@ impl FleetBot for LightBot {
                 .partner(self.seat, self.brain.partner_calls()),
             now_ms,
         )?;
+        self.sight.look(&self.kit.posts, self.body.world(), now_ms);
+        let back = self.kept.take_if(|_| self.body.world().in_game());
+        self.judge.look(
+            back.into_iter().chain(self.body.take_played()),
+            self.body.world(),
+            now_ms,
+        );
         self.body.tick(client, now_ms)
     }
 
     fn reconnecting(&mut self, why: &str) {
+        self.connected_ms = self.now_ms;
+        self.sight.leave(&self.kit.posts, self.body.world());
+        if self.body.world().in_game() {
+            self.kept = Some(Played::login_again(self.body.world()));
+        }
         self.body = Body::new(self.kit.device, self.kit.head.clone());
+        self.judge.cut();
         self.brain.reconnecting(why);
     }
 
-    fn report(self, outcome: &RepOutcome) -> BotReport {
+    fn report(mut self, outcome: &RepOutcome) -> BotReport {
+        self.sight.leave(&self.kit.posts, self.body.world());
         BotReport {
             error: None,
             registered: outcome.status == Some(REGISTERED),
@@ -446,6 +654,12 @@ impl FleetBot for LightBot {
                 .as_ref()
                 .and_then(Dress::refusal)
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
+            tour: self
+                .brain
+                .quests()
+                .map(Quester::tour_lines)
+                .unwrap_or_default(),
+            games: self.brain.games().iter().map(Game::line).collect(),
             dungeon: self.brain.dungeon().map(Run::lines).unwrap_or_default(),
             reconnects: self.brain.reconnects().to_vec(),
             quests: self
@@ -453,10 +667,24 @@ impl FleetBot for LightBot {
                 .quests()
                 .map(|quester| {
                     let mut lines = quester.lines().to_vec();
+                    lines.extend(quester.gates().leads().map(str::to_owned));
                     lines.extend(quester.in_hand());
                     lines
                 })
                 .unwrap_or_default(),
+            verdicts: self.judge.lines(),
+            sight: self.sight.lines(),
+            ways: self.brain.way_leads(),
+            growth: {
+                let masteries: Vec<&str> = self
+                    .kit
+                    .items
+                    .iter()
+                    .flat_map(|table| &table.weapons)
+                    .map(|mastery| mastery.pool.as_str())
+                    .collect();
+                self.body.world().growth().lines(&masteries)
+            },
         }
     }
 

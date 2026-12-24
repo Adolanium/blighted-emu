@@ -1,0 +1,39 @@
+name = "company_list_members"
+action = "company_list_members"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/company_actions-81cbfca7e2094ee5/company_actions/dtls/ledger.bin"
+connection = "1647169291168:0"
+from_ms = 1782860878665
+to_ms = 1782860878965
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "companies are listed by members; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3635
+record = 17258
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -1,0 +1,57 @@
+name = "house_item_move"
+action = "house_item_move"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/furniture-a53abde9112ed32a/furniture/dtls/ledger.bin"
+connection = "1365231901888:0"
+from_ms = 1782304229829
+to_ms = 1782304230129
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the placement (checked by the gate)",
+]
+note = "a furniture item is moved; recorded inputs: 59 ui_click, 118 housing_confirm, 168 musicnote_chord_1, 344 PlayerActionMapDisabled, 442 selectplayer, 476 housing_context_menu, 553 housing_menu_quickmove"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [59, 118, 168, 344, 442, 476, 553]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3723
+record = 4068
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false

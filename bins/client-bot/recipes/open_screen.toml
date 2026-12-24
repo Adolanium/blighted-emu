@@ -1,0 +1,63 @@
+name = "open_screen"
+action = "open_screen"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_07-f263e48327eca59b/ledger.bin"
+connection = "850221872:0"
+from_ms = 1793195262421
+to_ms = 1793195262839
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back",
+]
+note = "a screen opens (2617, here the map) and closes again (2617, the game view), with no interaction; the bot names the screen of the first 2617; recorded inputs: 14 ForwardNav, 329 map, 344 PlayerActionMapDisabled, 461 toggleMapComponent"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 329, 344, 461]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 348026
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 329, 461]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 348052
+after_frame = 10
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14]
+stretch = false

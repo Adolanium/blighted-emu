@@ -1,0 +1,63 @@
+name = "match_accept"
+action = "match_accept"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3-dca09bb2aac4aa87/ledger.bin"
+connection = "844558944:0"
+from_ms = 1789910480986
+to_ms = 1789910481216
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the match id (checked by the gate)",
+]
+note = "a found match is accepted: 5741 with accept 1 and the 946 of the same millisecond (22 of 22 accepts have one); a decline has 0 and no 946; recorded inputs: 107 rotate_yaw_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 594]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5741
+record = 25145
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 946
+record = 25145
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -1,0 +1,39 @@
+name = "storage_put_class"
+action = "storage_put_class"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0033 - Fishing + Storage or container items + Visiting a house/ledger.bin"
+connection = "2559455539184:0"
+from_ms = 1793676372369
+to_ms = 1793676372669
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the container and the class (checked by the gate)",
+]
+note = "every bag stack of one class goes to the open storage; the interaction stays open before and after; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 452 Player_InteractingStorage, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 452, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2946
+record = 8092
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false

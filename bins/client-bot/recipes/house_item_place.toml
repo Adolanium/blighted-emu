@@ -1,0 +1,48 @@
+name = "house_item_place"
+action = "house_item_place"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0121 - Placing furniture in a house + Visiting a house/ledger.bin"
+connection = "1835029717472:0"
+from_ms = 1793844312036
+to_ms = 1793844312336
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the placement (checked by the gate)",
+]
+note = "a furniture item is placed; recorded inputs: 59 ui_click, 118 housing_confirm, 168 musicnote_chord_1, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 442 selectplayer, 476 housing_context_menu, 553 housing_menu_quickmove, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 118, 168, 171, 344, 442, 476, 553, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3277
+record = 11394
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
