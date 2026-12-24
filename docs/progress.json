@@ -1072,7 +1072,7 @@
               "proof": "tests"
             },
             {
-              "check": "The numbers that no client file and no `Server.pak` file gives (how long a body stays, how wide some mobs are, an expedition's time to beat and its points) stand in one source file, `crates/nw-content/src/measured.rs`, each with its proof (2026-12-23, tests).",
+              "check": "The numbers that no client file and no `Server.pak` file gives (how wide some mobs are, an expedition's time to beat and its points) stand in one source file, `crates/nw-content/src/measured.rs`, each with its proof (2026-12-23, tests).",
               "proof": "tests"
             },
             {
@@ -3613,7 +3613,19 @@
               "proof": "tests"
             },
             {
-              "check": "The mob table is built from the paks: each spawnable creature's looks, vitals, stamina and delayed events come from its own slice, and an elite mob rolls its buffs from the game's buff buckets as it spawns (2026-12-23, tests). Open: a few seen looks are not made, and the minions that a `SpawnSlice` clip brings do not spawn.",
+              "check": "The mob table is built from the paks: each spawnable creature's looks, vitals, stamina and delayed events come from its own slice, and an elite mob rolls its buffs from the game's buff buckets as it spawns (2026-12-23, tests). Open: eight seen vitals rows have no look yet, and the minions that a `SpawnSlice` clip brings do not spawn.",
+              "proof": "tests"
+            },
+            {
+              "check": "The mob table also holds the looks of area spawners, spawner waves and minion rows (2026-12-24, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A weapon ability that changes a shot gives it its own attack or damage row, from the ability tables and the shot's slice (2026-12-24, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "An encounter object that is an encounter of its own shows its card until its mobs are dead (2026-12-24, tests): the monoliths of the first Restless Shores expedition. Open: a monolith's own second wave does not come.",
               "proof": "tests"
             }
           ]
@@ -3997,11 +4009,11 @@
               "proof": "tests"
             },
             {
-              "check": "Retail times per creature.",
+              "check": "A body stays as long as its creature's own slice says (2026-12-24, tests). A creature whose slice gives no time keeps its body until it respawns.",
               "proof": "tests"
             },
             {
-              "check": "Skinned corpses go after 5.5 s.",
+              "check": "A skinned body goes after the time that the creature's slice gives for one (2026-12-24, tests).",
               "proof": "tests"
             },
             {
