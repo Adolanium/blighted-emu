@@ -17,10 +17,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nw_content::dungeon_gates::GateLevel;
+use nw_content::dungeon_gates::{Gate, GateLevel, ObjectScript};
 use nw_content::level_scripts::{
     CONTEXT_OWN_ENTRIES, CONTEXT_TABLE, LevelModule, LevelScripts, ListKind, READ_SETTING,
-    SCRIPT_LISTS,
+    SCRIPT_LISTS, SCRIPT_NUMBERS,
 };
 use nw_content::player_script::TextId;
 use nw_content::town_props::ASSET_ID_LEN;
@@ -156,6 +156,9 @@ pub const DEPLETED: Name = 0xB2B8_78F9;
 pub const LOCKED: Name = 0xEAD2_C891;
 /// `Entity_Disabled`: the state of an entity that is switched off.
 const SWITCHED_OFF: Name = 0x260A_D2A3;
+/// `Entity_Enabled`: the state of one that is switched on (Observed: a fountain of the Cutlass
+/// Keys raid waits for it on its `TriggerReset`, `FUN_1461ee3c0`).
+const SWITCHED_ON: Name = 0xC334_89A7;
 /// `Enc_Completed` and `Enc_Failed`: the states of an encounter that ended.
 pub const ENCOUNTER_COMPLETED: Name = 0x8013_F5E5;
 /// See [`ENCOUNTER_COMPLETED`].
@@ -176,7 +179,16 @@ mod entry {
     /// Switches an entity of the script's slice on (0) or off (1). Observed: the entities the
     /// scripts call it on with 0 have `IsRuntimeActive` 0 in the slices, and a state waits for a
     /// player in such an area right after (`DungeonShatterMtn00`, `FUN_1461f62f0`).
+    ///
+    /// 2 triggers it: a spawner that waits for a trigger spawns (Observed: a pillar of the Cutlass
+    /// Keys raid calls it so on its spawner `OnSwitch`, `FUN_140892a30`).
     pub(super) const SWITCH: i64 = 0x398;
+    /// The same for a child of a spawned object: (object, child, what). Observed: `FUN_140f9bc30`
+    /// triggers the spawner `OnStart` of a pillar.
+    pub(super) const SWITCH_CHILD: i64 = 0x3A0;
+    /// [`SWITCH`] with one number more, whose meaning is Unknown (Observed: `FUN_146b452e0`
+    /// switches the plates of a maze piece on).
+    pub(super) const SWITCH_MORE: i64 = 0x3A8;
     pub(super) const ANY_IN_VOLUME: i64 = 0x3B0;
     pub(super) const SPAWN: i64 = 0x3B8;
     pub(super) const DESPAWN: i64 = 0x3C8;
@@ -251,6 +263,8 @@ const NAME_BYTES: usize = 0x18;
 const SWITCH_ON: u32 = 0;
 /// See [`SWITCH_ON`].
 const SWITCH_OFF: u32 = 1;
+/// See [`entry::SWITCH`].
+const TRIGGER: u32 = 2;
 /// The participant number that names nobody.
 const NOBODY: u32 = u32::MAX;
 /// The most rounds of `OnSpawnReady` and `OnEntityStateChanged` one step runs: an event's
@@ -356,6 +370,10 @@ pub enum LevelEvent {
         /// The stage.
         stage: Name,
     },
+    /// A marker of an object's script came into a volume.
+    MarkerEntered(Name),
+    /// It is no longer in it.
+    MarkerLeft(Name),
 }
 
 /// Something the script does to the level.
@@ -394,6 +412,24 @@ pub enum LevelAction {
         object: Name,
         /// It is on.
         on: bool,
+    },
+    /// An entity of a spawned object is switched on or off.
+    SwitchChild {
+        /// The object.
+        object: Name,
+        /// Its entity.
+        child: Name,
+        /// It is on.
+        on: bool,
+    },
+    /// An entity gets a trigger.
+    Trigger(Name),
+    /// An entity of a spawned object gets one.
+    TriggerChild {
+        /// The object.
+        object: Name,
+        /// Its entity.
+        child: Name,
     },
     /// A participant gets a status effect or loses it.
     Effect {
@@ -606,7 +642,11 @@ impl LevelHost {
             .or_else(object)
             .or_else(|| view.scripts.get(&name))
             .copied()
-            .unwrap_or(if self.is_on(name) { 0 } else { SWITCHED_OFF })
+            .unwrap_or_else(|| match view.switched.get(&name) {
+                Some(true) => SWITCHED_ON,
+                _ if self.is_on(name) => 0,
+                _ => SWITCHED_OFF,
+            })
     }
 
     /// Whether the entity `name` of the level is on.
@@ -856,16 +896,36 @@ fn context_entry(
             write_name(machine, first.memory()?, state)?;
             Returned::integer(first)
         }
-        entry::SWITCH => {
-            let name = name_of(machine, first)?;
+        entry::SWITCH | entry::SWITCH_MORE => {
+            let object = name_of(machine, first)?;
             let on = match number(machine.read(second.memory()?, DWORD)?)? {
                 SWITCH_ON => true,
                 SWITCH_OFF => false,
+                TRIGGER => {
+                    machine.host.actions.push(LevelAction::Trigger(object));
+                    return Ok(nothing);
+                }
                 _ => return Ok(nothing),
             };
-            machine.host.view.switched.insert(name, on);
-            let switch = LevelAction::Switch { object: name, on };
+            machine.host.view.switched.insert(object, on);
+            let switch = LevelAction::Switch { object, on };
             machine.host.actions.push(switch);
+            nothing
+        }
+        entry::SWITCH_CHILD => {
+            let object = name_of(machine, first)?;
+            let child = name_of(machine, second)?;
+            let what = number(machine.read(third.memory()?, DWORD)?)?;
+            let action = match what {
+                SWITCH_ON | SWITCH_OFF => LevelAction::SwitchChild {
+                    object,
+                    child,
+                    on: what == SWITCH_ON,
+                },
+                TRIGGER => LevelAction::TriggerChild { object, child },
+                _ => return Ok(nothing),
+            };
+            machine.host.actions.push(action);
             nothing
         }
         entry::ANY_IN_VOLUME => {
@@ -1131,16 +1191,9 @@ impl<'s> LevelRunner<'s> {
         let folders = level.places.iter().filter(|place| place.script == script);
         let gates = level.gates.iter().filter(|gate| gate.script == script);
         let standing = gates.filter(|gate| gate.stands);
-        let import = |name: &str| {
-            let texts = &scripts.program.texts;
-            let text = texts.iter().position(|text| text.ends_with(name))?;
-            TextId::try_from(text).ok()
-        };
         let host = LevelHost {
             own: lowercase_crc32(own),
             seed,
-            random_device: import(RANDOM_DEVICE),
-            compare: import(MEMORY_COMPARE),
             groups: folders
                 .filter(|folder| !folder.group.is_empty())
                 .map(|folder| {
@@ -1149,6 +1202,68 @@ impl<'s> LevelRunner<'s> {
                 })
                 .collect(),
             ..LevelHost::default()
+        };
+        let mut runner = Self::build(scripts, module, host)?;
+        runner.standing = standing.map(|gate| lowercase_crc32(&gate.name)).collect();
+        runner.fill_lists(module, level)?;
+        Ok(runner)
+    }
+
+    /// A run of `module` of `scripts` on the object `gate` itself, whose slice runs it as
+    /// `script`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when the module does not build.
+    pub fn of_object(
+        scripts: &'s LevelScripts,
+        module: &LevelModule,
+        (gate, script): (&Gate, &ObjectScript),
+        seed: u64,
+    ) -> Result<Self, MachineError> {
+        let host = LevelHost {
+            own: lowercase_crc32(&gate.name),
+            seed,
+            ..LevelHost::default()
+        };
+        let mut runner = Self::build(scripts, module, host)?;
+        for number in SCRIPT_NUMBERS {
+            if number.script != script.script {
+                continue;
+            }
+            if let Some(value) = script.numbers.get(number.field) {
+                let at = runner.data()?.at(number.place);
+                runner.machine.write(at, number.bytes, bits(*value))?;
+            }
+        }
+        Ok(runner)
+    }
+
+    /// The run with the objects `objects`, each in its state, that stand without the script: the
+    /// gatherables of an object, each under its name ([`WHOLE`] for the one on the entity that
+    /// runs the script).
+    #[must_use]
+    pub fn with_objects(mut self, objects: &[(Name, Name)]) -> Self {
+        let states = |(name, state): &(Name, Name)| (*name, BTreeMap::from([(WHOLE, *state)]));
+        self.machine.host.objects.extend(objects.iter().map(states));
+        self
+    }
+
+    /// The instance of `module` of `scripts` with the host `host`.
+    fn build(
+        scripts: &'s LevelScripts,
+        module: &LevelModule,
+        host: LevelHost,
+    ) -> Result<Self, MachineError> {
+        let import = |name: &str| {
+            let texts = &scripts.program.texts;
+            let text = texts.iter().position(|text| text.ends_with(name))?;
+            TextId::try_from(text).ok()
+        };
+        let host = LevelHost {
+            random_device: import(RANDOM_DEVICE),
+            compare: import(MEMORY_COMPARE),
+            ..host
         };
         let mut machine = Machine::new(&scripts.program, host)?;
         let made = program(module.object);
@@ -1171,13 +1286,17 @@ impl<'s> LevelRunner<'s> {
             Value::Bits(0),
         )?;
         machine.host.instance = Some(instance);
-        let mut runner = Self {
+        Ok(Self {
             states: state_names(&mut machine, instance)?,
             machine,
             instance,
-            standing: standing.map(|gate| lowercase_crc32(&gate.name)).collect(),
+            standing: Vec::new(),
             stood: BTreeMap::new(),
-        };
+        })
+    }
+
+    /// Gives the script the lists of its level's slice ([`SCRIPT_LISTS`]).
+    fn fill_lists(&mut self, module: &LevelModule, level: &GateLevel) -> Result<(), MachineError> {
         for list in SCRIPT_LISTS {
             if lowercase_crc32(list.script) != module.name {
                 continue;
@@ -1185,14 +1304,14 @@ impl<'s> LevelRunner<'s> {
             match list.kind {
                 ListKind::Names => {
                     if let Some(names) = level.script_names.get(list.field) {
-                        runner.fill_list(list.place, TEXT_BYTES, names, |runner, at, name| {
+                        self.fill_list(list.place, TEXT_BYTES, names, |runner, at, name| {
                             runner.write_text(at, name)
                         })?;
                     }
                 }
                 ListKind::Slices => {
                     if let Some(slices) = level.script_slices.get(list.field) {
-                        runner.fill_list(list.place, SLICE_BYTES, slices, |runner, at, gate| {
+                        self.fill_list(list.place, SLICE_BYTES, slices, |runner, at, gate| {
                             runner.write_slice(at, &gate.asset)
                         })?;
                     }
@@ -1200,13 +1319,13 @@ impl<'s> LevelRunner<'s> {
                 ListKind::Slice => {
                     let slices = level.script_slices.get(list.field);
                     if let Some(gate) = slices.and_then(|slices| slices.first()) {
-                        let data = runner.data()?;
-                        runner.write_slice(data.at(list.place), &gate.asset)?;
+                        let data = self.data()?;
+                        self.write_slice(data.at(list.place), &gate.asset)?;
                     }
                 }
             }
         }
-        Ok(runner)
+        Ok(())
     }
 
     /// The data of the script.
@@ -1369,10 +1488,10 @@ impl<'s> LevelRunner<'s> {
             let stood = self.stood.insert(volume, is.clone());
             let was = &stood.unwrap_or_default();
             for participant in was.difference(is) {
-                self.volume_event(event_name::VOLUME_EXITED, volume, *participant)?;
+                self.volume_event(event_name::VOLUME_EXITED, volume, Some(*participant))?;
             }
             for participant in is.difference(was) {
-                self.volume_event(event_name::VOLUME_ENTERED, volume, *participant)?;
+                self.volume_event(event_name::VOLUME_ENTERED, volume, Some(*participant))?;
             }
         }
         for (index, now) in view.participants.iter().enumerate() {
@@ -1398,18 +1517,19 @@ impl<'s> LevelRunner<'s> {
         Ok(())
     }
 
+    /// The event `name` of volume `volume`: `participant`, or a marker, goes in or out.
     fn volume_event(
         &mut self,
         name: Name,
         volume: Name,
-        participant: u32,
+        participant: Option<u32>,
     ) -> Result<(), MachineError> {
         self.send(
             name,
             &[
                 (EVENT_SECOND + NAME_CRC, volume),
-                (EVENT_VOLUME_PARTICIPANT, participant),
-                (EVENT_VOLUME_IS_PARTICIPANT, 1),
+                (EVENT_VOLUME_PARTICIPANT, participant.unwrap_or(NOBODY)),
+                (EVENT_VOLUME_IS_PARTICIPANT, participant.is_some().into()),
             ],
         )
     }
@@ -1469,6 +1589,12 @@ impl<'s> LevelRunner<'s> {
                 event_name::STAGE_START,
                 &[(OBJECT, encounter), (EVENT_SECOND + NAME_CRC, stage)],
             ),
+            LevelEvent::MarkerEntered(volume) => {
+                self.volume_event(event_name::VOLUME_ENTERED, volume, None)
+            }
+            LevelEvent::MarkerLeft(volume) => {
+                self.volume_event(event_name::VOLUME_EXITED, volume, None)
+            }
         }
     }
 
@@ -1738,6 +1864,41 @@ mod tests {
                     on,
                 };
                 assert_eq!(machine.host.actions.last(), Some(&switch));
+                let word = if on {
+                    "Entity_Enabled"
+                } else {
+                    "Entity_Disabled"
+                };
+                assert_eq!(state_of(machine, TRIGGER), lowercase_crc32(word));
+            }
+        });
+    }
+
+    #[test]
+    fn a_script_triggers_an_entity_and_switches_those_of_an_object() {
+        with_view(LevelView::default(), |machine| {
+            let (door, plate) = (name(machine, DOOR), name(machine, PLATE));
+            let word = machine.allocate();
+            let order = Value::Address(word);
+            let (object, child) = (DOOR, PLATE);
+            let switch = |on| LevelAction::SwitchChild { object, child, on };
+            for (value, wanted) in [
+                (super::TRIGGER, LevelAction::TriggerChild { object, child }),
+                (SWITCH_ON, switch(true)),
+                (SWITCH_OFF, switch(false)),
+            ] {
+                machine.write(word, DWORD, bits(value)).expect("a word");
+                call(machine, entry::SWITCH_CHILD, [door, plate, order], STILL);
+                assert_eq!(machine.host.actions, [wanted]);
+                machine.host.actions.clear();
+            }
+            machine
+                .write(word, DWORD, bits(super::TRIGGER))
+                .expect("a word");
+            for slot in [entry::SWITCH, entry::SWITCH_MORE] {
+                call(machine, slot, [plate, order, NONE], STILL);
+                assert_eq!(machine.host.actions, [LevelAction::Trigger(PLATE)]);
+                machine.host.actions.clear();
             }
         });
     }

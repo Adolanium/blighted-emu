@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nw_content::dungeon_gates::{GateLevel, ScriptOwner};
+use nw_content::dungeon_gates::{GateLevel, ObjectArea, ScriptOwner};
 use nw_content::level_scripts::LevelScripts;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED};
@@ -27,6 +27,7 @@ use nw_sim_core::slayer_script::levels::{
 
 use super::dungeon_script::DungeonRun;
 use super::level_doors::SLAYER_SCRIPT_TYPE_INDEX;
+use super::level_objects::LevelObjects;
 use super::script_facts::held_status_effects;
 use super::{Body, Player, SimWorld, Vitals};
 
@@ -94,13 +95,7 @@ impl Run {
         };
         let state = self.state.map_or(NO_STATE, |(number, _)| number);
         let first = self.shown.is_empty();
-        let mut now = vec![BundleMember {
-            component,
-            state: MemberState::Recorded {
-                class: SLAYER_SCRIPT_TYPE_INDEX,
-                body: script_state_body(state),
-            },
-        }];
+        let mut now = vec![script_member(component, state)];
         now.extend(self.owner.interact_component.map(|component| BundleMember {
             component,
             state: MemberState::Interact(InteractState {
@@ -123,11 +118,6 @@ impl Run {
     }
 }
 
-/// The scripts of objects that no level script waits for: they give achievements, lock loot and
-/// animate NPCs. The others are the pillars, the fountains and the maze pieces of the Cutlass Keys
-/// raid (Observed: `FUN_140f9bc30` waits until the scripts of two pillars lock them).
-const SIDE_SCRIPTS: [&str; 3] = ["AchievementEvents", "LootLockEvents", "NpcAnimationManager"];
-
 /// The number of a script that has no state yet.
 const NO_STATE: u32 = 0;
 /// The first slot of a script's replicated state, and its child `curScriptStateId`.
@@ -144,12 +134,35 @@ fn script_state_body(state: u32) -> Vec<u8> {
     ]
 }
 
+/// The game modes that go without their scripts, with every gate open, until the players can
+/// throw things: only thrown water takes the infection off the door and out of the room before the
+/// last boss of the Cutlass Keys raid (Observed: the one thing that ends a
+/// `raid_cutlasskeys00_mushroominfection_door` is its volume of filter `AIBossSpellCast`, the
+/// water's projectile is an `AIBossSpell`, and `FUN_140fa1be0` and `FUN_140f9fce0` wait until the
+/// mushrooms are gone).
+pub(super) const NEED_THROWN_ITEMS: [&str; 1] = ["RaidCutlassKeys00"];
+
+/// The replicated state of component `component`, a script in state `state`.
+pub(super) fn script_member(component: u64, state: u32) -> BundleMember {
+    BundleMember {
+        component,
+        state: MemberState::Recorded {
+            class: SLAYER_SCRIPT_TYPE_INDEX,
+            body: script_state_body(state),
+        },
+    }
+}
+
 /// The scripts of one instance: the level's main script, and those that run under it (a puzzle
 /// and its pieces). A script sees the objects and the volumes under its own entity, and the
 /// states of the scripts right under it.
 #[derive(Clone)]
 pub(super) struct ScriptRun {
     runs: Vec<Run>,
+    /// The objects of the level that run scripts of their own.
+    objects: LevelObjects,
+    /// What the objects did in the last step, for the scripts above them.
+    told: Vec<ScriptEvent>,
     watch: EncounterWatch,
     /// The places of the level, by the script they stand under and their name.
     places: BTreeMap<(usize, Name), [f32; 3]>,
@@ -161,18 +174,13 @@ pub(super) struct ScriptRun {
 }
 
 impl ScriptRun {
-    /// The scripts of `level`; `None` when it has none, one does not build, or they wait for the
-    /// script of an object, which does not run here (logged).
+    /// The scripts of `level` and of its objects; `None` when it has none or one does not build
+    /// (logged).
     pub(super) fn new(
         scripts: &'static LevelScripts,
         level: &GateLevel,
         seed: u64,
     ) -> Option<Self> {
-        let mut objects = level.object_scripts.iter();
-        if let Some(script) = objects.find(|own| !SIDE_SCRIPTS.contains(&own.as_str())) {
-            tracing::warn!(level = %level.script_slice, %script, "the script of an object does not run: the level goes without its scripts");
-            return None;
-        }
         let mut runs = Vec::new();
         for (script, owner) in level.scripts.iter().enumerate() {
             let name = &owner.script;
@@ -195,12 +203,15 @@ impl ScriptRun {
                 }
             }
         }
+        let objects = LevelObjects::new(scripts, level, seed)?;
         let places = level.places.iter();
         let places = places
             .map(|place| ((place.script, lowercase_crc32(&place.name)), place.position))
             .collect();
         (!runs.is_empty()).then(|| Self {
             runs,
+            objects,
+            told: Vec::new(),
             places,
             watch: EncounterWatch::default(),
             switched: BTreeMap::new(),
@@ -231,6 +242,8 @@ impl ScriptRun {
         #[allow(clippy::cast_precision_loss, reason = "a tick's length")]
         let seconds = (passed_ms as f32 / MS_PER_S).min(LONGEST_STEP_S);
         let mut actions = Vec::new();
+        self.objects.heard(events);
+        let told = std::mem::take(&mut self.told);
         for script in 0..self.runs.len() {
             let mut view = sight.view_of(script);
             view.switched.clone_from(&self.switched);
@@ -238,8 +251,9 @@ impl ScriptRun {
                 .under(script)
                 .filter_map(|run| Some((run.name, run.state?.1)))
                 .collect();
-            let heard: Vec<LevelEvent> = events
+            let heard: Vec<LevelEvent> = told
                 .iter()
+                .chain(events)
                 .filter(|(of, _)| of.is_none_or(|of| of == script))
                 .map(|(_, event)| *event)
                 .collect();
@@ -263,7 +277,31 @@ impl ScriptRun {
                 }
             }
         }
+        let mut gone = Vec::new();
+        for (script, action) in &actions {
+            let done = self.objects.follow(*script, action, now_ms);
+            gone.extend(done.into_iter().map(|action| (*script, action)));
+        }
+        actions.extend(gone);
+        let step = self.objects.step(&sight.common, seconds, now_ms)?;
+        actions.extend(step.actions);
+        self.told = step.events;
         Ok(actions)
+    }
+
+    /// The balls of the level's objects that take the players' hits now, each with its number.
+    pub(super) fn balls(&self) -> impl Iterator<Item = (usize, &ObjectArea)> {
+        self.objects.balls()
+    }
+
+    /// A player's hit meets ball `number` at `now_ms`; whether it takes hits now.
+    pub(super) fn hit_ball(&mut self, number: usize, now_ms: u64) -> bool {
+        self.objects.hit(number, now_ms)
+    }
+
+    /// The states of the objects' scripts that changed since the last call, each with its gate.
+    pub(super) fn changed_objects(&mut self) -> Vec<(usize, BundleMember)> {
+        self.objects.changed_members()
     }
 
     /// The players of `roster` that `actions` move, each with its new place.
@@ -630,6 +668,8 @@ mod tests {
         const AT: [f32; 3] = [1.0, 2.0, 3.0];
         let run = ScriptRun {
             runs: Vec::new(),
+            objects: LevelObjects::default(),
+            told: Vec::new(),
             watch: EncounterWatch::default(),
             places: [((PIECE, DOOR_AREA), AT)].into(),
             switched: BTreeMap::new(),
@@ -834,6 +874,11 @@ mod local_tests {
                 self.reached = self.at;
             }
             let done = done.expect("a script fails");
+            // The player shoots every ball that takes its hits.
+            let balls: Vec<usize> = self.run.balls().map(|(ball, _)| ball).collect();
+            for ball in balls {
+                self.run.hit_ball(ball, self.now_ms);
+            }
             for (script, action) in &done {
                 match *action {
                     LevelAction::Effect { effect, on, .. } => {
@@ -1245,6 +1290,46 @@ mod local_tests {
         assert!(walk.run.at_last_state(), "state {}", walk.state(0));
     }
 
+    /// The main script of the Cutlass Keys raid goes to its last state with the scripts of its
+    /// pillars, fountains and maze pieces. The players shoot the balls of the pillars, throw water
+    /// at the infection ([`NEED_THROWN_ITEMS`]) and stand on both plates behind it, three on each.
+    #[test]
+    fn the_cutlass_keys_raid_runs_to_its_end() {
+        const RAID: &str = "RaidCutlassKeys00";
+        const INFECTION: &str = "MushroomInfection";
+        const PLATES: [&str; 2] = ["AreaCh03SwitchInfection01", "AreaCh03SwitchInfection02"];
+        const GROUPS: [[u32; 3]; 2] = [[0, 1, 2], [3, 4, 5]];
+        const TURNS: usize = 4;
+        let (_, gates, dungeons) = tables();
+        let level = gates.of_mode(RAID).expect(RAID);
+        let script = dungeons.game_mode(RAID).expect(RAID);
+        let mut walk = Walk::new(level).expect(RAID);
+        let player = walk.sight.common.participants[0].clone();
+        walk.sight.common.participants = vec![player; GROUPS.as_flattened().len()];
+        walk.step(&[]);
+        for _ in 0..TURNS {
+            walk.play((level, script), "", |walk| walk.run.at_last_state());
+            let infected = level.gates.iter().map(|gate| gate.name.as_str());
+            let infected = infected.filter(|name| name.starts_with(INFECTION));
+            let watered = infected.map(|name| LevelEvent::Destroyed(lowercase_crc32(name)));
+            let watered: Vec<ScriptEvent> = watered.map(|event| (Some(0), event)).collect();
+            walk.step(&watered);
+            for (plate, group) in PLATES.iter().zip(GROUPS) {
+                let plate = lowercase_crc32(plate);
+                let mut areas = walk.sight.areas.iter_mut();
+                let area = areas.find(|area| area.name == plate).expect("a plate");
+                area.inside = group.into();
+            }
+            for _ in 0..PATIENCE {
+                walk.step(&[]);
+            }
+            if walk.run.at_last_state() {
+                return;
+            }
+        }
+        panic!("the raid stays in state {}", walk.state(0));
+    }
+
     /// The main script of each solo trial goes to its last state or wins, in a quest run and in a
     /// daily one, with every encounter it spawned done: the run ends. Not in this test: the trials
     /// with an opening puzzle (`the_opening_puzzle_starts_the_trial`) and the daily run of the
@@ -1288,24 +1373,19 @@ mod local_tests {
     }
 
     /// Every script of every level runs with a player that tries each volume, encounter and
-    /// object: none fails, and each main script leaves its first state. The Cutlass Keys raid runs
-    /// without its script, which waits for the scripts of objects. The first state of the
+    /// object: none fails, and each main script leaves its first state. The first state of the
     /// two trials with an opening puzzle ends with the puzzle; the script of the Dunwood dungeon
     /// of this build never leaves its first state (none of its functions goes to another one).
     #[test]
     fn every_level_script_runs() {
-        const OBJECTS_WAIT: [&str; 1] = ["RaidCutlassKeys00"];
         const STAY: [&str; 3] = ["DungeonDunwood02", "TrialSeason04", "TrialSeason04Q05"];
         let (_, gates, dungeons) = tables();
-        let (mut stuck, mut without) = (Vec::new(), Vec::new());
+        let mut stuck = Vec::new();
         for level in gates.levels.iter().filter(|level| !level.gates.is_empty()) {
             if level.scripts.is_empty() {
                 continue;
             }
-            let Some(mut walk) = Walk::new(level) else {
-                without.push(level.scripts[0].script.as_str());
-                continue;
-            };
+            let mut walk = Walk::new(level).expect("the scripts");
             let script = level
                 .game_modes
                 .iter()
@@ -1336,7 +1416,6 @@ mod local_tests {
             }
         }
         assert!(stuck.is_empty(), "{stuck:?}");
-        assert_eq!(without, OBJECTS_WAIT);
     }
 
     /// A walk on the level of game mode `mode` with the place of its script `puzzle` and those

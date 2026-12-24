@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nw_content::Tables;
+use nw_content::dungeon_gates::object_child;
 use nw_content::instances::InstanceCatalog;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
@@ -47,6 +48,7 @@ use nw_world::spawner_slices::SpawnerSlice;
 use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
 use crate::dungeon_gates::listed_encounters;
+use crate::object_scripts::object_encounters;
 use crate::roads::without_azcs;
 
 /// The pak folder of the catacombs gameplay tiles.
@@ -1257,7 +1259,21 @@ pub fn build_level(
                     points,
                 )?;
                 level.encounters.push(encounter);
-            } else if let Some(table) = spawned_script.loot_table() {
+                continue;
+            }
+            for (spawner, path, encounter) in
+                object_encounters(source, &spawned_script, &mut report.missing_slices)?
+            {
+                let place = own_place.then(&spawned_script.placement_of(spawner.id));
+                let named = ScriptEntity {
+                    name: object_child(&entity.name, &spawner.name),
+                    ..spawner.clone()
+                };
+                let of = (&named, path.as_str(), &*encounter, place);
+                let encounter = build_encounter(source, mobs, report, of, points)?;
+                level.encounters.push(encounter);
+            }
+            if let Some(table) = spawned_script.loot_table() {
                 report.chests += 1;
                 level.chests.push(Chest {
                     name: entity.name.clone(),
@@ -2190,15 +2206,10 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         script: &SliceScript,
     ) -> Result<(Vec<(f32, [f32; 3], VitalsVariant)>, Option<f32>), DungeonScriptsBuildError> {
         let mut mobs = Vec::new();
-        let mut lifetime_s: Option<f32> = None;
         for (delay_s, id, event) in script.timed_events() {
             let Some(target) = script.entity(id).filter(|_| event == TriggerEvent::Trigger) else {
                 continue;
             };
-            if target.destroys_slice {
-                lifetime_s = Some(lifetime_s.map_or(delay_s, |known| known.min(delay_s)));
-                continue;
-            }
             let Some(spawned) = target
                 .spawner
                 .as_ref()
@@ -2216,7 +2227,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             }
         }
         mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok((mobs, lifetime_s))
+        Ok((mobs, script.lifetime_s()))
     }
 
     /// The waypoints of the spawner slice at `path`, from the spawner's own place.
@@ -2683,7 +2694,7 @@ pub struct MobSources<'a> {
 }
 
 /// `asset` when it names a pak path.
-fn named(asset: Option<&AssetRef>) -> Option<AssetRef> {
+pub(crate) fn named(asset: Option<&AssetRef>) -> Option<AssetRef> {
     asset.filter(|asset| !asset.path.is_empty()).cloned()
 }
 

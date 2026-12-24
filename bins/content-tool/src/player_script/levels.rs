@@ -30,6 +30,7 @@ use super::{
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{DungeonScriptsBuildError, PakSlices, placed_scripts, read_script};
+use crate::object_scripts::object_script_names;
 
 /// Makes a module object: (object, name literal) (`FUN_14607e4d0`).
 const MODULE_CONSTRUCTOR: u64 = 0x1_4607_E4D0;
@@ -49,7 +50,8 @@ pub struct LevelScriptsReport {
     pub no_module: Vec<u32>,
 }
 
-/// The script names (CRC-32) of the level slices of every instance game mode of `tables`.
+/// The script names (CRC-32) of the level slices of every instance game mode of `tables`, and of
+/// the objects they spawn.
 ///
 /// # Errors
 ///
@@ -69,6 +71,8 @@ pub fn level_script_names(
             .iter()
             .filter_map(|entity| entity.script.as_ref());
         names.extend(scripts.map(|script| lowercase_crc32(&script.name)));
+        let objects = object_script_names(&mut slices, &level, &mut Vec::new())?;
+        names.extend(objects.iter().map(|script| lowercase_crc32(script)));
     }
     Ok(names)
 }

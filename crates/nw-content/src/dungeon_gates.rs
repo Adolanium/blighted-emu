@@ -17,7 +17,7 @@
 //! of its own timelines, delayed events and placement obstructions (the targets of its stages'
 //! entity events).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,111 @@ pub struct Gate {
     /// The vitals row of the creature it is; `None` for an object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creature: Option<String>,
+    /// The script its slice runs on it; `None` without one, or with a [`SIDE_SCRIPTS`] one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Box<ObjectScript>>,
+}
+
+/// The scripts of objects that no level script waits for: they give achievements, lock loot and
+/// animate NPCs. The others are the pillars, the fountains and the maze pieces of the Cutlass Keys
+/// raid (Observed: `FUN_140f9bc30` waits until the scripts of two pillars lock them).
+pub const SIDE_SCRIPTS: [&str; 3] = ["AchievementEvents", "LootLockEvents", "NpcAnimationManager"];
+
+/// The script that the slice of a gate runs on the gate itself, with what it reaches there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectScript {
+    /// The script's name.
+    pub script: String,
+    /// The slice entity that runs it: the script names it as the whole object.
+    pub entity: String,
+    /// The component of its replicated state; `None` when the clients do not get it.
+    pub component: Option<u64>,
+    /// The numbers the slice gives it (`m_scriptData`), by field: the bits of each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub numbers: BTreeMap<String, u32>,
+    /// Its volumes that markers enter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<ObjectArea>,
+    /// Its spawners of markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<ObjectMarker>,
+    /// The names of its spawners of encounters. The level's encounter has the name
+    /// [`object_child`] makes of the gate and the spawner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encounters: Vec<String>,
+    /// The entities that a trigger of another one switches on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<ObjectSwitch>,
+    /// What the players' hits on it meet and trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hits: Option<ObjectHits>,
+}
+
+/// The name of the spawner `child` of the gate `gate` in its level.
+#[must_use]
+pub fn object_child(gate: &str, child: &str) -> String {
+    format!("{gate}/{child}")
+}
+
+/// A round volume of an object, in the world.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectArea {
+    /// The name of its entity.
+    pub name: String,
+    /// Its middle, metres.
+    pub centre: [f32; 3],
+    /// Its radius, metres.
+    pub radius_m: f32,
+}
+
+/// A spawner of an object that spawns a marker: an unseen ball that the volumes for markers
+/// notice, those of other objects too.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectMarker {
+    /// The ball, with the name of the spawner.
+    pub ball: ObjectArea,
+    /// How long the marker stands, seconds; `None` for one that stays.
+    pub seconds: Option<f32>,
+    /// A trigger spawns it (`m_spawnOnTrigger`).
+    pub on_trigger: bool,
+    /// It spawns only while none of its own stands (`m_spawnOnlyOnce`; Observed:
+    /// `FUN_143bf3e40` spawns then only with an empty list of its spawns).
+    pub alone: bool,
+}
+
+/// An entity of an object that a trigger of another entity switches on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectSwitch {
+    /// The entity that gets the trigger.
+    pub trigger: String,
+    /// The entity that comes on.
+    pub entity: String,
+    /// How long after the trigger, seconds.
+    pub delay_s: f32,
+    /// The entity is off at the start.
+    pub off: bool,
+}
+
+/// What the players' hits on an object do.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectHits {
+    /// The entity a hit triggers (`m_onDamageEvents`).
+    pub trigger: String,
+    /// The shortest time between two triggers, seconds (`m_onDamageEventsCooldownSeconds`).
+    pub cooldown_s: f32,
+    /// The balls a hit meets.
+    pub balls: Vec<HitBall>,
+}
+
+/// A ball that takes hits while its entity is on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HitBall {
+    /// The ball, with the name of its entity.
+    pub ball: ObjectArea,
+    /// The entities above it, the nearest first: a switch of one switches it too.
+    pub above: Vec<String>,
+    /// It is off at the start.
+    pub off: bool,
 }
 
 /// The variant that a gathering node shows.
@@ -301,9 +406,6 @@ pub struct GateLevel {
     /// Its scripts, the main one first.
     #[serde(default)]
     pub scripts: Vec<ScriptOwner>,
-    /// The scripts of the objects its spawners spawn, by name.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub object_scripts: BTreeSet<String>,
     /// The named places its scripts can move a player to: its entities that spawn nothing.
     #[serde(default)]
     pub places: Vec<ScriptPlace>,

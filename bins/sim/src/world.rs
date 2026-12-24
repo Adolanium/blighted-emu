@@ -146,6 +146,7 @@ mod layer_switch;
 mod level_boards;
 mod level_doors;
 mod level_flow;
+mod level_objects;
 mod level_scripts;
 mod linked_bosses;
 mod live_stats;

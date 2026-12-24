@@ -49,6 +49,7 @@ use crate::dungeon_scripts::{
     DungeonScriptsBuildError, PakSlices, SliceSource, placed_scripts, position_of, read_script,
 };
 use crate::gatherable_states::{gate_break, gate_parts};
+use crate::object_scripts::{object_encounters, object_script};
 use crate::plant_gatherables::variation_gatherables;
 use crate::slice_events::SliceTimelines;
 
@@ -247,6 +248,16 @@ impl Reader<'_> {
         let acts = spawned.entities.iter().any(|entity| entity.acts);
         let timelines = self.assets.timelines(spawned)?;
         let root = self.assets.slices.root(&slice.path)?;
+        let object = match &root {
+            Some(root) => object_script(
+                &mut self.assets.slices,
+                &mut self.report.missing_slices,
+                (root, spawned),
+                &self.assets.layers,
+                spawns.placed,
+            )?,
+            None => None,
+        };
         let (mut parts, breaks) = root.map_or_else(Default::default, |root| {
             (
                 gate_parts(&root, spawned, &self.assets.layers, spawns.placed),
@@ -272,6 +283,7 @@ impl Reader<'_> {
             breaks,
             variation,
             creature: vitals.filter(|_| acts).map(str::to_owned),
+            object: object.map(Box::new),
             ..spawns.gate()
         }))
     }
@@ -549,15 +561,19 @@ pub fn build_dungeon_gates(
             let Some(spawned) = reader.script(&slice.path)? else {
                 continue;
             };
-            let own = spawned.scripts().into_iter();
-            let own = own.filter_map(|entity| entity.script.as_ref());
-            level.object_scripts.extend(own.map(|own| own.name.clone()));
             if spawned.manager().is_some() {
                 reader.note_encounter(&mut encounter_entities, &slice.path, &spawned)?;
                 continue;
             }
             if spawned.loot_table().is_some() || spawned.variant().is_some() {
                 continue;
+            }
+            for (_, path, encounter) in object_encounters(
+                &mut reader.assets.slices,
+                &spawned,
+                &mut reader.report.missing_slices,
+            )? {
+                reader.note_encounter(&mut encounter_entities, &path, &encounter)?;
             }
             level.gates.extend(reader.gate(&spawns, slice, &spawned)?);
         }

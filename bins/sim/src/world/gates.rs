@@ -31,8 +31,10 @@
 //! A script that runs under the main one (a puzzle's piece) has its state on the level's own
 //! object ([`super::expedition_mode`]); a player's use of that object goes to the nearest piece.
 //!
-//! A level without a script, whose script fails, or whose script waits for an object's own script
-//! ([`super::level_scripts`]): every gate is open and no blocker spawns,
+//! An object can run a script of its own ([`super::level_objects`]).
+//!
+//! A level without a script, whose script fails, or whose script needs what the players cannot do
+//! yet ([`super::level_scripts::NEED_THROWN_ITEMS`]): every gate is open and no blocker spawns,
 //! so a run can never be blocked (Inferred).
 //!
 //! While a gate stands, its slice's solids stand in every player's ground, those of its state
@@ -43,7 +45,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
-use nw_content::dungeon_gates::{Gate, GateBreak, GateLevel, GatePart, TimelineRole};
+use nw_content::dungeon_gates::{Gate, GateBreak, GateLevel, GatePart, ObjectArea, TimelineRole};
 use nw_content::gathering::Gatherables;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::combat::{DamageDealtMsg, DamageItem, HIT_TAG, NEUTRAL_SCALE};
@@ -69,12 +71,12 @@ use super::dungeon_script::DungeonRun;
 use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
 use super::gathering::GATHER_REACH_M;
-use super::level_scripts::{Roster, ScriptEvent, ScriptRun};
+use super::level_scripts::{NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
 use super::{INTERACTION_ACCEPTED, Player, SimWorld, gather_answer};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpawnAi;
-use crate::mobs::{Capsule, HitBox};
+use crate::mobs::{Capsule, HitBox, UPRIGHT};
 
 /// The namespace of the `GdeRef`s of gate entities ("gatesdor").
 const GATE_NAMESPACE: u64 = 0x6761_7465_7364_6f72;
@@ -98,8 +100,11 @@ const ONE_GATHERER: u32 = 1;
 /// volume.
 const STRUCK_GATE_BASE: u64 = 1 << 47;
 const STRUCK_AREA_BASE: u64 = STRUCK_GATE_BASE | (1 << 32);
+/// The numbers of the balls on objects that take hits
+/// ([`nw_content::dungeon_gates::ObjectHits`]) start here.
+const STRUCK_BALL_BASE: u64 = STRUCK_GATE_BASE | (1 << 33);
 /// The end of those numbers.
-const STRUCK_END: u64 = STRUCK_GATE_BASE | (1 << 33);
+const STRUCK_END: u64 = STRUCK_GATE_BASE | (1 << 34);
 /// How near a level spawn of a creature's vitals row is that creature, metres (our engineering
 /// limit for the rounding of the level file).
 const SAME_PLACE_M: f32 = 1.0;
@@ -930,8 +935,8 @@ impl LevelGates {
         }
     }
 
-    /// What the players' attacks from `from` can meet here: the gates that take hits and the
-    /// volumes for attacks, by target number.
+    /// What the players' attacks from `from` can meet here: the gates that take hits, the
+    /// volumes for attacks and the balls of objects, by target number.
     fn struck_places(&self, from: Position) -> Vec<(u64, Position, Capsule)> {
         let gates = (STRUCK_GATE_BASE..).zip(&self.gates);
         gates
@@ -943,6 +948,21 @@ impl LevelGates {
                 let number = STRUCK_AREA_BASE + u64::try_from(*area).ok()?;
                 Some((number, *at, OBJECT_BODY))
             }))
+            .chain(self.balls())
+            .collect()
+    }
+
+    /// The balls of objects that take hits now, as [`Self::struck_places`] gives them.
+    fn balls(&self) -> Vec<(u64, Position, Capsule)> {
+        let GateRules::Scripts(run) = &self.rules else {
+            return Vec::new();
+        };
+        run.balls()
+            .filter_map(|(number, ball)| {
+                let number = STRUCK_BALL_BASE + u64::try_from(number).ok()?;
+                let (floor, body) = ball_body(ball);
+                Some((number, floor, body))
+            })
             .collect()
     }
 
@@ -950,6 +970,11 @@ impl LevelGates {
     /// ([`Self::struck_places`]) at `now_ms`; `None` when it is none. Gives the change of a gate
     /// with its `GdeRef`, and whether it broke.
     fn strike(&mut self, (player, amount): (u64, u32), target: u64, now_ms: u64) -> Option<Struck> {
+        if target >= STRUCK_BALL_BASE {
+            let ball = usize::try_from(target - STRUCK_BALL_BASE).ok()?;
+            let hit = self.scripts()?.hit_ball(ball, now_ms);
+            return hit.then_some(Struck::Volume);
+        }
         if target >= STRUCK_AREA_BASE {
             let area = usize::try_from(target - STRUCK_AREA_BASE).ok()?;
             self.struck.iter().find(|(held, _)| *held == area)?;
@@ -1231,9 +1256,21 @@ const INTERACT_LEFT: InteractState = InteractState {
     has_interactors: Some(0),
 };
 
+/// The lowest point of `ball` and its body as an attack meets it.
+fn ball_body(ball: &ObjectArea) -> (Position, Capsule) {
+    let [x, y, z] = ball.centre;
+    let radius_m = ball.radius_m;
+    let body = Capsule {
+        radius_m,
+        height_m: radius_m + radius_m,
+        half_line_m: UPRIGHT,
+    };
+    (position([x, y, z - radius_m]), body)
+}
+
 /// What an attack met.
 enum Struck {
-    /// A volume a script watches.
+    /// A volume a script watches, or a ball of an object.
     Volume,
     /// A gate that takes hits.
     Gate {
@@ -1268,8 +1305,11 @@ impl SimWorld {
         let Some(level) = game_mode.and_then(|mode| content.dungeon_gates.of_mode(mode)) else {
             return;
         };
+        let mut modes = level.game_modes.iter();
+        let waits = modes.any(|mode| NEED_THROWN_ITEMS.contains(&mode.as_str()));
         let scripts = content
             .level_scripts
+            .filter(|_| !waits)
             .and_then(|scripts| ScriptRun::new(scripts, level, salt));
         let rules = scripts.map_or(GateRules::Open, |run| GateRules::Scripts(Box::new(run)));
         self.spawn_gates(level, rules, salt);
@@ -1456,7 +1496,12 @@ impl SimWorld {
                 Ok(actions) => {
                     self.act_on_run(&actions, &roster);
                     run.follow_script(&actions, scripts.at_last_state());
-                    gates.act(&actions, now_ms)
+                    let mut changes = gates.act(&actions, now_ms);
+                    let states = gates.scripts().map(ScriptRun::changed_objects);
+                    for (gate, state) in states.unwrap_or_default() {
+                        change(&mut changes, gate, vec![state]);
+                    }
+                    changes
                 }
                 Err(error) => {
                     tracing::error!(%error, "the level script failed: every gate opens");
@@ -1522,6 +1567,8 @@ impl SimWorld {
         self.gate_places(centre)
             .into_iter()
             .filter(|(_, at, body)| at.horizontal_distance(centre) <= radius_m + body.radius_m)
+            // The balls hang high above the players.
+            .filter(|(number, at, _)| *number < STRUCK_BALL_BASE || at.z - centre.z <= radius_m)
             .map(|(number, ..)| number)
             .collect()
     }
@@ -2445,5 +2492,18 @@ pub(in crate::world) mod tests {
         );
         world.stop_gates();
         assert_eq!(floor(&mut world), None, "no gate stands after the instance");
+    }
+
+    #[test]
+    fn an_attack_meets_a_ball_around_its_centre() {
+        const RADIUS_M: f32 = 0.5;
+        let ball = ObjectArea {
+            name: String::new(),
+            centre: [1.0, 2.0, 8.0],
+            radius_m: RADIUS_M,
+        };
+        let (floor, body) = ball_body(&ball);
+        assert_eq!(floor, position([1.0, 2.0, 7.5]));
+        assert_eq!((body.radius_m, body.height_m), (RADIUS_M, 1.0));
     }
 }

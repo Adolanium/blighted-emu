@@ -107,6 +107,37 @@ pub const SCRIPT_LISTS: [ScriptList; 20] = [
     list(CUTLASS_RAID, "MushroomInfectionList", 0xE0, ListKind::Names),
 ];
 
+/// A number a slice gives its script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptNumber {
+    /// The script.
+    pub script: &'static str,
+    /// The field of the slice.
+    pub field: &'static str,
+    /// Its place in the script's data.
+    pub place: i64,
+    /// Its bytes.
+    pub bytes: u32,
+}
+
+const fn number(field: &'static str, place: i64, bytes: u32) -> ScriptNumber {
+    ScriptNumber {
+        script: "RaidCutlassKeys00Fountain",
+        field,
+        place,
+        bytes,
+    }
+}
+
+/// The numbers of the scripts' data (Observed: the data class of the fountain registers them in
+/// `FUN_1461eeae0`; no other slice of the build gives a script a number).
+pub const SCRIPT_NUMBERS: [ScriptNumber; 4] = [
+    number("numUses", 0xA8, 4),
+    number("timeReplenishSec", 0xAC, 4),
+    number("initialState", 0xB4, 4),
+    number("isLockable", 0xB8, 1),
+];
+
 /// The script module of a level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LevelModule {

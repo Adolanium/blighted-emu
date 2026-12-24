@@ -44,6 +44,7 @@ pub mod map_tiles;
 pub mod melee_shapes;
 pub mod mob_prefabs;
 pub mod music_charts;
+mod object_scripts;
 pub mod outpost_structures;
 pub mod plant_gatherables;
 pub mod player_abilities;
