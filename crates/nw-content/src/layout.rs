@@ -98,12 +98,6 @@ pub const COLLISION_LEVELS: [&str; COLLISION_LEVEL_COUNT] = joined([
     &TRIAL_LEVELS,
     &PVP_LEVELS,
 ]);
-/// The number of [`BOT_LEVELS`].
-const BOT_LEVEL_COUNT: usize = COLLISION_LEVEL_COUNT - PVP_LEVELS.len();
-/// The levels a bot plays quests in: the tutorial, the open world, the expeditions and the
-/// trial and raid levels.
-pub const BOT_LEVELS: [&str; BOT_LEVEL_COUNT] =
-    joined([&WORLD_COLLISION_LEVELS, &EXPEDITION_LEVELS, &TRIAL_LEVELS]);
 
 /// The `COUNT` levels of `groups`, one group after the other.
 const fn joined<const COUNT: usize, const GROUPS: usize>(
@@ -128,8 +122,8 @@ pub const WATER_LEVELS: [&str; 2] = [TUTORIAL_LEVEL, OPEN_WORLD_LEVEL];
 /// The levels whose road file `roads` builds: the open world, whose tract maps hold the roads.
 pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose doors file `level-doors` builds: the open world. The capitals of the other
-/// [`BOT_LEVELS`] have no door slice (Observed: 0 in 27 levels); their gates are in the level
-/// scripts.
+/// [`COLLISION_LEVELS`] have no door slice (Observed: 0 in the 27 levels but for the
+/// player-versus-player ones); their gates are in the level scripts.
 pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose quest volume file `quest-volumes` builds: every level with a collision
 /// file from its capitals and chunks.
@@ -137,7 +131,8 @@ pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS
 /// The level whose territory area file `territory-areas` builds: the open world, whose
 /// `slices/pois/` slices hold the territory shapes.
 const TERRITORY_AREAS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
-/// The level of the collision file `catacomb-tiles` builds.
+/// The level of the collision file `catacomb-tiles` builds and of the way map file `tile-ways`
+/// builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 /// The level whose world file names the slices of `interaction-animations`.
 const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
@@ -359,6 +354,8 @@ content_files! {
     PLAYER_ATTACKS: BuildFile = "player-attacks", Combat, "player-attacks.json", Scope::Build, Install;
     /// The weapon abilities.
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
+    /// The hit volumes of the creatures (the light client bot).
+    HIT_VOLUMES: BuildFile = "hit-volumes", Combat, "hit-volumes.json", Scope::Build, Install;
     /// What a character can wear and spend its weapon points on (the light client bot).
     PLAYER_BUILDS: BuildFile = "player-builds", Combat, "player-builds.json", Scope::Build, Derived;
     /// The recipes of the client's player Slayer sequences, read out of the game program.
@@ -494,6 +491,8 @@ pub enum Step {
     PlayerAttacks,
     /// `player-abilities`.
     PlayerAbilities,
+    /// `hit-volumes`.
+    HitVolumes,
     /// `player-builds`.
     PlayerBuilds,
     /// `quest-guide`.
@@ -542,6 +541,8 @@ pub enum Step {
     CreatureAnimations,
     /// `catacomb-tiles`.
     CatacombTiles,
+    /// `tile-ways`.
+    TileWays,
     /// `dungeon-scripts`.
     DungeonScripts,
     /// `effect-areas`.
@@ -636,7 +637,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 38] = [
+pub const STEPS: [StepSpec; 40] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -882,27 +883,19 @@ pub const STEPS: [StepSpec; 38] = [
         needs_game_dir: false,
         needs_server_pak: false,
     },
-    StepSpec {
-        step: Step::WayMap,
-        command: "way-map",
-        levels: StepLevels::Named(&BOT_LEVELS),
-        outputs: &[StepFile::Level(WAY_MAP)],
-        inputs: &[
-            StepFile::Level(WORLD),
-            StepFile::Level(COLLISION),
-            StepFile::Level(WATER),
-            StepFile::Level(ROADS),
-            StepFile::Level(LEVEL_DOORS),
-        ],
-        needs_game_dir: false,
-        needs_server_pak: false,
-    },
     install_step(
         Step::CreatureAnimations,
         "creature-animations",
         StepLevels::None,
         &[StepFile::Build(CREATURE_ANIMATIONS)],
         &[StepFile::Build(MOB_PREFABS), StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::HitVolumes,
+        "hit-volumes",
+        StepLevels::None,
+        &[StepFile::Build(HIT_VOLUMES)],
+        &[StepFile::Build(MOB_PREFABS)],
     ),
     install_step(
         Step::CatacombTiles,
@@ -925,7 +918,7 @@ pub const STEPS: [StepSpec; 38] = [
     StepSpec {
         step: Step::QuestGuide,
         command: "quest-guide",
-        levels: StepLevels::Named(&BOT_LEVELS),
+        levels: StepLevels::Named(&COLLISION_LEVELS),
         outputs: &[StepFile::Level(QUEST_GUIDE)],
         inputs: &[
             StepFile::Build(BUNDLE),
@@ -956,6 +949,31 @@ pub const STEPS: [StepSpec; 38] = [
         inputs: &[StepFile::Build(CREATURE_ANIMATIONS)],
         needs_game_dir: true,
         needs_server_pak: true,
+    },
+    StepSpec {
+        step: Step::TileWays,
+        command: "tile-ways",
+        levels: StepLevels::Named(&CATACOMB_TILES_LEVELS),
+        outputs: &[StepFile::Level(WAY_MAP)],
+        inputs: &[StepFile::Build(CATACOMB_TILES), StepFile::Level(COLLISION)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::WayMap,
+        command: "way-map",
+        levels: StepLevels::Named(&COLLISION_LEVELS),
+        outputs: &[StepFile::Level(WAY_MAP)],
+        inputs: &[
+            StepFile::Level(WORLD),
+            StepFile::Level(COLLISION),
+            StepFile::Level(WATER),
+            StepFile::Level(ROADS),
+            StepFile::Level(LEVEL_DOORS),
+            StepFile::Build(EFFECT_AREAS),
+        ],
+        needs_game_dir: false,
+        needs_server_pak: false,
     },
 ];
 

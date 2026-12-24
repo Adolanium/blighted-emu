@@ -30,6 +30,7 @@ pub mod effect_areas;
 pub mod error;
 pub mod extra_members;
 pub mod ftue_entities;
+pub mod hit_volumes;
 pub mod interaction_animations;
 pub mod item_icons;
 pub mod leaderboards;
@@ -63,8 +64,10 @@ pub mod structure_boxes;
 pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
+pub mod tile_ways;
 pub mod water;
 pub mod way_map;
+mod way_pads;
 pub mod world;
 
 #[cfg(all(test, feature = "local-data"))]

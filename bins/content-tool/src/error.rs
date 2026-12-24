@@ -45,6 +45,11 @@ pub enum ToolError {
     /// A catacombs tile does not read, or the tile file cannot be written.
     #[error(transparent)]
     CatacombTiles(#[from] nw_world::catacomb_tiles::CatacombTilesError),
+    /// The collision file of the catacombs level holds none of its tiles.
+    #[error(
+        "the collision file of the catacombs level holds no tile: run `content-tool catacomb-tiles`"
+    )]
+    NoTileSolids,
     /// A way map does not write.
     #[error(transparent)]
     WayMap(#[from] nw_formats::way_map::WayMapError),

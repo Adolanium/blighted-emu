@@ -42,6 +42,7 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
+use content_tool::hit_volumes::write_hit_volumes;
 use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
@@ -79,6 +80,7 @@ use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
+use content_tool::tile_ways::write_tile_ways;
 use content_tool::water::build_level_water;
 use content_tool::way_map::{WayMapReport, write_way_map};
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
@@ -90,10 +92,10 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BOT_LEVELS, BREACH_TIERS, CAMP_SLICES,
-    CATACOMB_LEVEL, CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV,
-    CREATURE_ANIMATIONS, ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS,
-    EFFECT_AREAS, FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL,
+    CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
+    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
+    FTUE_ENTITIES, FileRef, HIT_VOLUMES, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS,
     LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL,
     PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE,
     QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE,
@@ -436,6 +438,9 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Writes the hit volumes of the creatures (`combat/hit-volumes.json`), from the install: what
+    /// a client names when a spread shot hits. Read by the light client bot.
+    HitVolumes,
     /// Writes the player build table (`combat/player-builds.json`): each weapon mastery's tree
     /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
     /// for the light client bot. Needs no game install.
@@ -445,15 +450,19 @@ enum Command {
     /// bot.
     WayMap {
         /// Levels to build.
-        #[arg(default_values = BOT_LEVELS)]
+        #[arg(default_values = COLLISION_LEVELS)]
         levels: Vec<String>,
     },
+    /// Writes the way map file of the catacombs level (`levels/nw_catacomb_00/way-map.bin`): the
+    /// ways in every tile a run is made of, from the tile file and the level's collision file.
+    /// Read by the light client bot.
+    TileWays,
     /// Writes the quest guide of each level (`levels/<level>/quest-guide.json`): each objective's
     /// kind, givers, turn-in and tasks with their places in the level, from the merged bundle,
     /// the level's world and quest volume files and the game paks. Read by the light client bot.
     QuestGuide {
         /// Levels to build.
-        #[arg(default_values = BOT_LEVELS)]
+        #[arg(default_values = COLLISION_LEVELS)]
         levels: Vec<String>,
     },
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
@@ -1023,6 +1032,17 @@ fn run_step(
             print_map_cut(&write_map_cut(layout, context.map_blocks)?);
             vec![FileRef::build(MAP_CUT)]
         }
+        Step::HitVolumes => {
+            let source = GameSource::open(game_dir(context.game_dir)?)?;
+            let report = write_hit_volumes(layout, &source)?;
+            println!(
+                "{}: {} creature slices, {} hit volumes",
+                report.path.display(),
+                report.slices,
+                report.volumes
+            );
+            vec![FileRef::build(HIT_VOLUMES)]
+        }
         Step::PlayerBuilds => {
             let report = write_player_builds(layout, context.remote_gameplay)?;
             println!(
@@ -1046,6 +1066,10 @@ fn run_step(
             for level in levels {
                 print_way_map(&write_way_map(layout, level)?);
             }
+            at_levels(WAY_MAP)
+        }
+        Step::TileWays => {
+            print_way_map(&write_tile_ways(layout)?);
             at_levels(WAY_MAP)
         }
         Step::CreatureAnimations => {
@@ -1228,7 +1252,9 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::TerritoryNames => with_build_levels(Step::TerritoryNames)?,
         Command::MapCut { check: true, .. } => print_map_cut(&check_map_cut(&layout)?),
         Command::MapCut { check: false, .. } => with_build_levels(Step::MapCut)?,
+        Command::HitVolumes => with_build_levels(Step::HitVolumes)?,
         Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
+        Command::TileWays => with_build_levels(Step::TileWays)?,
         Command::WayMap { levels } => at_levels(Step::WayMap, &levels)?,
         Command::QuestGuide { levels } => at_levels(Step::QuestGuide, &levels)?,
         Command::CaptureCheck { ledgers, names } => {
@@ -1583,7 +1609,7 @@ fn print_map_cut(report: &MapCutReport) {
 
 fn print_way_map(report: &WayMapReport) {
     println!(
-        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road, {} water), {} climbs, {} doors",
+        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road, {} water), {} climbs, {} doors, {} jump pads with {} landings",
         report.path.display(),
         report.bytes,
         report.cell_m,
@@ -1592,7 +1618,9 @@ fn print_way_map(report: &WayMapReport) {
         report.roads,
         report.water,
         report.climbs,
-        report.doors
+        report.doors,
+        report.pads,
+        report.landings
     );
 }
 

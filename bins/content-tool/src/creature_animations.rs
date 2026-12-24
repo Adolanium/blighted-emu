@@ -82,7 +82,7 @@ const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 const MM_PER_M: f32 = 1_000.0;
 /// The filter of a creature's hit volume components (Observed: `m_strFilter` `HitVolume` on the
 /// ten volume components of the damned berserker's slice, beside its one `AICharacterCollider`).
-const HIT_VOLUME_FILTER: &str = "HitVolume";
+pub(crate) const HIT_VOLUME_FILTER: &str = "HitVolume";
 /// A hit volume's fields: its name, by name (Observed: the names `Torso`, `Head`,
 /// `Leg_L_Shin`, ... whose lowercase CRC-32 the retail hits name), and its head shot flag.
 const VOLUME_NAME_FIELD: &str = "m_volumeName";
@@ -96,7 +96,7 @@ const VOLUME_BONE_FIELD_CRC: u32 = 0xfe63_f15b;
 /// 0.1 to 0.25 m along one axis on the berserker's limbs, zero on its torso).
 const VOLUME_OFFSET_FIELD_CRC: u32 = 0x0a63_b9da;
 /// The extension of a character definition.
-const CHARACTER_DEFINITION_SUFFIX: &str = ".cdf";
+pub(crate) const CHARACTER_DEFINITION_SUFFIX: &str = ".cdf";
 /// Half of a whole.
 const HALF: f32 = 0.5;
 /// The entity name field, and the name of the entity that holds a skinnable corpse's gatherable
@@ -335,7 +335,7 @@ pub struct SliceHitVolume {
     pub legshot: bool,
 }
 
-fn descendants<'a>(element: &'a Element, found: &mut Vec<&'a Element>) {
+pub(crate) fn descendants<'a>(element: &'a Element, found: &mut Vec<&'a Element>) {
     for child in &element.children {
         found.push(child);
         descendants(child, found);
@@ -347,7 +347,7 @@ fn string_of(element: &Element) -> Option<String> {
 }
 
 /// The hint path of an asset reference value.
-fn asset_hint(value: &[u8]) -> Option<String> {
+pub(crate) fn asset_hint(value: &[u8]) -> Option<String> {
     let length = value.get(ASSET_HINT_LENGTH_AT..ASSET_HINT_AT)?;
     let length = usize::try_from(u64::from_be_bytes(length.try_into().ok()?)).ok()?;
     let hint = value.get(ASSET_HINT_AT..ASSET_HINT_AT.checked_add(length)?)?;
@@ -401,22 +401,20 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
             .filter_map(|element| string_of(element))
             .map(|path| path.to_lowercase())
             .find(|path| path.ends_with(CHARACTER_DEFINITION_SUFFIX)),
-        hit_volumes: slice_hit_volumes(&all),
+        hit_volumes: slice_hit_volumes(&all, HIT_VOLUME_FILTER),
     })
 }
 
 /// The hit volume components among the slice elements `all`: those whose filter is
-/// [`HIT_VOLUME_FILTER`], with a name, a bone and a sphere or capsule shape. A capsule's
+/// `filter`, with a name, a bone and a sphere or capsule shape. A capsule's
 /// `m_height` is its core, as the build's other capsules read ([`crate::collision`]).
-fn slice_hit_volumes(all: &[&Element]) -> Vec<SliceHitVolume> {
+pub(crate) fn slice_hit_volumes(all: &[&Element], filter: &str) -> Vec<SliceHitVolume> {
     let filter_crc = lowercase_crc32(FILTER_FIELD);
     all.iter()
         .filter(|element| {
             element.children.iter().any(|child| {
                 child.name_crc == Some(filter_crc)
-                    && child
-                        .as_string()
-                        .is_ok_and(|filter| filter == HIT_VOLUME_FILTER)
+                    && child.as_string().is_ok_and(|named| named == filter)
             })
         })
         .filter_map(|component| {
@@ -472,7 +470,7 @@ fn mm_of(metres: Vec3) -> [i32; 3] {
 /// `volume` placed on its joint of `skeleton` in the bind pose (**Inferred**: retail places it
 /// on the animated joint), in the creature's root space; `None` when the skeleton has no such
 /// joint.
-fn placed_volume(
+pub(crate) fn placed_volume(
     volume: &SliceHitVolume,
     skeleton: &Skeleton,
 ) -> Option<nw_content::creature_animations::HitVolume> {
@@ -497,7 +495,7 @@ fn placed_volume(
 /// # Errors
 ///
 /// Returns [`ToolError`] when the paks cannot be read.
-fn character_skeletons<'a>(
+pub(crate) fn character_skeletons<'a>(
     source: &GameSource,
     mannequins: impl Iterator<Item = &'a SliceMannequin>,
 ) -> Result<HashMap<String, Skeleton>, ToolError> {
@@ -1396,7 +1394,7 @@ mod tests {
         );
         let mut all = Vec::new();
         descendants(&root, &mut all);
-        let volumes = slice_hit_volumes(&all);
+        let volumes = slice_hit_volumes(&all, HIT_VOLUME_FILTER);
         assert_eq!(
             volumes,
             [
