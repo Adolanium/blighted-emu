@@ -32,7 +32,6 @@ use nw_content::combat::{
 };
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
-use nw_content::respawn_points::respawn_point;
 use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
@@ -2173,11 +2172,7 @@ impl SimWorld {
         } else if let Some((at, _)) = self.leave_key_arena(entity) {
             at
         } else {
-            // A point no capture shows is a capital of the level: an inn or a respawn camp the
-            // player bound (travel study: retail's 1938 named the bound ids).
-            let public = point.and_then(|point| {
-                respawn_point(point).or_else(|| self.content.travel.spawn_point(point))
-            });
+            let public = point.and_then(|point| self.content.travel.spawn_point(point));
             let out_of_reach = !self.instance_sim
                 && public.is_some_and(|[x, y, _]| {
                     died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M
@@ -3926,6 +3921,7 @@ pub(super) mod tests {
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
     use crate::mobs::{VitalsSpawn, mob_entity};
+    use crate::travel_rules::tests::respawn_rules;
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
@@ -3938,7 +3934,6 @@ pub(super) mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
-    use nw_content::respawn_points::nearest_respawn_point;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
@@ -5215,9 +5210,7 @@ pub(super) mod tests {
     /// [`shooter_at`] `x` whose blunderbuss stance's hip fire `edit` changed.
     fn shooter_with_hip_fire(x: f32, edit: impl FnOnce(&mut BasicAttack)) -> SimWorld {
         let mut world = shooter_at(x);
-        let mut stances: Vec<Stance> =
-            serde_json::from_str(crate::combat::test_support::TEST_PLAYER_ATTACKS)
-                .expect("player attack table");
+        let mut stances = crate::combat::test_support::test_stances();
         let blunderbuss = stances
             .iter_mut()
             .find(|stance| stance.tags == BLUNDERBUSS_STANCE)
@@ -8120,6 +8113,10 @@ pub(super) mod tests {
     #[test]
     fn a_mob_kills_a_player_who_then_respawns_at_a_respawn_point_not_where_it_died() {
         let mut world = fight();
+        set_respawn_points(
+            &mut world,
+            &[(NEAR_POINT, NEAR_PLACE), (CHOSEN_POINT, CHOSEN_PLACE)],
+        );
         let mut deaths = Vec::new();
         let mut now = NOW;
         while deaths.is_empty() && now < NOW + 60_000 {
@@ -8144,20 +8141,30 @@ pub(super) mod tests {
         let entity = world.player_by_number(1).expect("player");
         let body = world.world.get::<Body>(entity).expect("body");
         assert_eq!(body.motion.position(), at);
-        let nearest = nearest_respawn_point([MOB_X + 2.0, 0.0, 0.0]);
-        assert_eq!([at.x, at.y, at.z], nearest, "not where it died");
+        assert_eq!([at.x, at.y, at.z], NEAR_PLACE, "not where it died");
         assert!(world.world.get::<Player>(entity).expect("player").moved);
     }
 
-    /// A retail respawn point (FFA_LightningStrikeDeath).
-    const CHOSEN_POINT: u64 = 14_639_843_741_699_618_923;
+    /// Two made-up respawn points: one near the fight, one out of its reach.
+    const NEAR_POINT: u64 = 0x5e5b_0001;
+    const NEAR_PLACE: [f32; 3] = [MOB_X + 200.0, 50.0, 40.0];
+    const CHOSEN_POINT: u64 = 0x5e5b_0002;
+    const CHOSEN_PLACE: [f32; 3] = [MOB_X + 4.0 * RESPAWN_REACH_M, 800.0, 50.0];
+
+    /// Gives the level of `world` the respawn points `points`.
+    fn set_respawn_points(world: &mut SimWorld, points: &[(u64, [f32; 3])]) {
+        let mut content = (*world.content).clone();
+        content.travel = respawn_rules(points);
+        world.content = Arc::new(content);
+    }
 
     #[test]
     fn a_respawn_goes_to_the_point_the_client_chose() {
         /// Where the player died: within the reach of the point.
         const OFF_POINT_M: f32 = RESPAWN_REACH_M - 100.0;
         let mut world = dead_fight();
-        let [x, y, z] = respawn_point(CHOSEN_POINT).expect("point");
+        set_respawn_points(&mut world, &[(CHOSEN_POINT, CHOSEN_PLACE)]);
+        let [x, y, z] = CHOSEN_PLACE;
         let entity = world.player_by_number(1).expect("player");
         let died_at = Position {
             x: x + OFF_POINT_M,
@@ -8174,6 +8181,10 @@ pub(super) mod tests {
     #[test]
     fn a_respawn_point_far_from_the_death_place_is_not_taken() {
         let mut world = dead_fight();
+        set_respawn_points(
+            &mut world,
+            &[(NEAR_POINT, NEAR_PLACE), (CHOSEN_POINT, CHOSEN_PLACE)],
+        );
         let entity = world.player_by_number(1).expect("player");
         let died_at = world
             .world
@@ -8181,7 +8192,7 @@ pub(super) mod tests {
             .expect("body")
             .motion
             .position();
-        let [x, y, _] = respawn_point(CHOSEN_POINT).expect("point");
+        let [x, y, _] = CHOSEN_PLACE;
         assert!(
             died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M,
             "the test's death place is far from the point"
@@ -8191,7 +8202,7 @@ pub(super) mod tests {
             .expect("respawn");
         assert_eq!(
             [at.x, at.y, at.z],
-            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
+            NEAR_PLACE,
             "the point nearest the death instead"
         );
         assert!(
@@ -8201,9 +8212,12 @@ pub(super) mod tests {
     }
 
     /// [`dead_fight`] with player 1 dead at `died_at` on the Windsward beach, its first quest
-    /// `06_GetOffBeach` taken.
+    /// `06_GetOffBeach` taken; the level's one respawn point is an outpost inland.
     fn dead_on_windsward(died_at: Position) -> SimWorld {
+        /// Made up, like the report's: farther from the beach than its watchtower.
+        const INLAND: [f32; 3] = [10_000.0, 3_200.0, 170.0];
         let mut world = dead_fight();
+        set_respawn_points(&mut world, &[(NEAR_POINT, INLAND)]);
         let entity = world.player_by_number(1).expect("player");
         world.place_player(entity, died_at, None, Placement::Stand, NOW);
         world
@@ -8216,20 +8230,12 @@ pub(super) mod tests {
     }
 
     /// A discord report: a new character died by the Windsward wreck, near the beach start
-    /// (9625.99, 2310.47), and came back at the open-world point at (10030.7, 3194.7), 970 m
-    /// away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
+    /// (9625.99, 2310.47), and came back at an open-world point 970 m away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
     /// `StartingBeach` respawn type), which is nearer.
     #[test]
     fn a_new_character_dead_on_its_beach_respawns_at_the_beach_watchtower() {
-        /// The Observed open-world point that the report's player came back at.
-        const ENCLAVE: [f32; 3] = [10030.7, 3194.7, 173.9];
         let died_at = StartBeach::Windsward.start();
         let mut world = dead_on_windsward(died_at);
-        assert_eq!(
-            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
-            ENCLAVE,
-            "the open world alone gives the report's place"
-        );
         let at = world
             .request_respawn(&connection(1), None, NOW + MIN_RESPAWN_MS)
             .expect("respawn");

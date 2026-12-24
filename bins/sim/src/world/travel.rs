@@ -71,7 +71,6 @@ use nw_bus::{
 };
 use nw_content::camps::default_camp;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
-use nw_content::respawn_points::nearest_respawn_point;
 use nw_messages::facet::component as player_component;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::travel::{
@@ -96,6 +95,7 @@ use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
 use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
+use super::bag_gather::{interaction_enabled, interactor_target};
 use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, NO_DEPLOYABLES,
@@ -106,7 +106,6 @@ use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
 use super::siege_structures::GateDoor;
-use super::statics::{interaction_enabled, interactor_target};
 use super::wallet::CoinReason;
 use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
 use nw_world::door_frames::DoorFrame;
@@ -1504,8 +1503,7 @@ impl SimWorld {
     }
 
     /// Player `entity` came into territory `territory`: a town or outpost it was not in before
-    /// gives it the town's fast travel point, and the home points go out again
-    /// ([`crate::retail_home_points`]).
+    /// gives it the town's fast travel point, and the home points go out again.
     pub(super) fn visit_town(&mut self, entity: Entity, territory: u16) {
         if !self.content.travel.is_town(territory) {
             return;
@@ -2410,12 +2408,15 @@ impl SimWorld {
     }
 
     /// The respawn place nearest `died_at` (horizontally) that player `entity` knows: the
-    /// Observed open-world respawn points ([`nearest_respawn_point`]) and its start beach's
+    /// level's own ([`TravelRules::nearest_respawn_point`]) and its start beach's
     /// watchtower while that is one of its home points ([`Self::start_beach_point`]). A discord
     /// report: a new character that died on the Windsward beach came back at the nearest
     /// open-world point, an outpost 970 m away, while its own respawn list held the beach.
     pub(super) fn nearest_known_respawn(&self, entity: Entity, died_at: Position) -> [f32; 3] {
-        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let open_world = self
+            .content
+            .travel
+            .nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
         let distance = |[x, y, _]: [f32; 3]| (x - died_at.x).hypot(y - died_at.y);
         self.start_beach_point(entity)
             .map(StartBeach::home_position)
@@ -2591,14 +2592,10 @@ fn home_state(
             }
         };
     let inn = saved.inn.and_then(|inn| {
-        // An inn's name (`@NN_InnName`) is retail's for its point; the level data does not carry
-        // it ([`crate::retail_home_points::INN_POINTS`]).
         let position = rules.spawn_point(inn)?;
         Some(point(
             inn,
-            crate::retail_home_points::inn_name(position)
-                .map(|name| name.as_bytes().to_vec())
-                .unwrap_or_default(),
+            rules.respawn_name(inn).as_bytes().to_vec(),
             position,
             rules.inn_cooldown_ms.saturating_mul(NS_PER_MS),
             inn_cooldown_end_ns(saved.inn_recalled_ms, rules.inn_cooldown_ms),
@@ -2669,10 +2666,10 @@ fn home_state(
         .into_iter()
         .map(|town| {
             point(
-                town.entity,
+                town.point.entity,
                 TOWN_POINT_NAME.to_vec(),
-                town.position,
-                town.cooldown_ns,
+                town.point.position,
+                town.point.cooldown_ns(),
                 0,
                 home_point_kind::TOWN,
             )
@@ -2739,12 +2736,15 @@ mod tests {
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::travel::LandmarkRef;
     use nw_messages::{InputPosition, InteractionValidatedMsg};
+    use nw_world::metadata::OUTPOST_LANDMARK_TYPE;
+    use nw_world::records::Landmark;
     use nw_world::settlements::settlement_storage;
-    use nw_world::travel_slices::{HousingPlot, Teleporter};
+    use nw_world::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
     use super::*;
     use crate::player_content::PlayerContent;
     use crate::trading_post::{Settlement, Settlements};
+    use crate::travel_rules::tests::respawn_rules;
     use crate::travel_rules::{Furniture, HouseType, TravelLandmark, TravelRules};
     use crate::world::gear::Gear;
     use crate::world::gear::tests::{BACKSTORY, CHARACTER, kits};
@@ -4398,10 +4398,19 @@ mod tests {
     /// its first inn check-in takes the point's place in its home points.
     #[test]
     fn the_beach_watchtower_is_a_respawn_place_until_the_first_inn() {
+        const SHRINE: u64 = 0x5e5b_0001;
+        /// Farther from the start than the watchtower is.
+        const SHRINE_AT: [f32; 3] = [9_900.0, 2_600.0, 60.0];
         let mut world = world();
+        let mut content = (*world.content).clone();
+        content.travel = respawn_rules(&[(SHRINE, SHRINE_AT)]);
+        world.content = Arc::new(content);
         let entity = entity(&mut world);
         let died_at = StartBeach::Windsward.start();
-        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let open_world = world
+            .content
+            .travel
+            .nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
         assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
         world
             .world
@@ -4961,18 +4970,26 @@ mod tests {
     const MOUNTAINHOME: u16 = 40_406;
     const MOUNTAINHOME_ENTITY: u64 = 0x3cb2_f251_16d4_ba5b;
     const MOUNTAINHOME_POINT: [f32; 3] = [9_248.369, 9_066.466, 617.107_24];
+    const OUTPOST_COOLDOWN_S: f32 = 30.0;
     const OUTPOST_COOLDOWN_NS: u64 = 30_000_000_000;
 
     /// Travel rules whose level has the Mountainhome outpost.
     fn town_rules() -> TravelRules {
-        TravelRules::build(
-            Vec::new(),
-            HashMap::new(),
-            HashMap::from([(MOUNTAINHOME_ENTITY, MOUNTAINHOME_POINT)]),
-            None,
-            TravelKeys::default(),
+        TravelRules::default().with_respawn_points(
+            &[RespawnPoint {
+                entity: MOUNTAINHOME_ENTITY,
+                kind: home_point_kind::TOWN,
+                position: MOUNTAINHOME_POINT,
+                cooldown_s: OUTPOST_COOLDOWN_S,
+                ..RespawnPoint::default()
+            }],
+            &[Landmark {
+                landmark_type: OUTPOST_LANDMARK_TYPE,
+                position: MOUNTAINHOME_POINT,
+                territory_ids: vec![MOUNTAINHOME],
+                ..Landmark::default()
+            }],
         )
-        .with_towns()
     }
 
     #[test]

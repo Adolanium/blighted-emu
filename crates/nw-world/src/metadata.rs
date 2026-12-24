@@ -49,6 +49,9 @@ pub const FIELD_LANDMARK_TYPE: u32 = 0x6acb_daed;
 pub const SHRINE_LANDMARK_TYPE: u8 = 27;
 /// The landmark type of a settlement (`eTerritoryLandmarkType`).
 pub const SETTLEMENT_LANDMARK_TYPE: u8 = 1;
+/// The landmark type of a settlement's respawn place (`SettlementRespawn`, client
+/// `FUN_14465e8e0`).
+pub const SETTLEMENT_RESPAWN_LANDMARK_TYPE: u8 = 19;
 /// The landmark type of an outpost (`eTerritoryLandmarkType`).
 pub const OUTPOST_LANDMARK_TYPE: u8 = 22;
 /// Field `landmarkData`: a string.

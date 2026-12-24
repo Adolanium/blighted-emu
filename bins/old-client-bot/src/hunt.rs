@@ -605,8 +605,7 @@ impl FleetBot for HuntBot {
             }
             Some(HuntAction::Respawn) => {
                 if let Some(own) = self.view.own_number() {
-                    let died_at = self.mover.place().map(|at| [at.x, at.y, at.z]);
-                    let (type_index, body) = respawn_request(own, died_at)?;
+                    let (type_index, body) = respawn_request(own)?;
                     client.send_message(INPUT_CHANNEL, true, type_index, body)?;
                 }
             }

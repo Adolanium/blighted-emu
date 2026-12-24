@@ -48,6 +48,7 @@ pub mod structure_boxes;
 pub mod territory_areas;
 pub mod time_of_day;
 pub mod travel_slices;
+pub mod tutorial_level;
 pub mod water;
 pub mod world_file;
 

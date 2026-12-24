@@ -40,7 +40,9 @@ use nw_world::stations::{CraftingStation, StationSlice};
 use nw_world::time_of_day::{
     TimeOfDayPoints, TimedHolder, TimedSlice, TimedSlicePath, points_under,
 };
-use nw_world::travel_slices::{HousingPlot, TeleporterSlice, plot_house_type};
+use nw_world::travel_slices::{
+    HousingPlot, RespawnPoint, SliceRespawnPoint, TeleporterSlice, plot_house_type,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -584,6 +586,7 @@ pub fn run_world(
         .collect();
     let mut stations = HashMap::new();
     let mut plots = HashMap::new();
+    let mut spawned_respawns = HashMap::new();
     let mut slice_tags = HashMap::new();
     let mut instanced_slices = HashMap::new();
     source.for_each_entry(
@@ -603,12 +606,17 @@ pub fn run_world(
             if let Some(house_type) = plot_house_type(&root) {
                 plots.insert(path.to_owned(), house_type);
             }
+            let points = SliceRespawnPoint::of(&root);
+            if !points.is_empty() {
+                spawned_respawns.insert(path.to_owned(), points);
+            }
             Ok::<(), ToolError>(())
         },
     )?;
     let catalog = asset_catalog(source)?;
     let CapitalSlices {
         teleporters,
+        respawn_points,
         spawners,
         interact_tags: capital_tags,
         instanced: instanced_capitals,
@@ -636,6 +644,7 @@ pub fn run_world(
                 Some(teleporters.get(&key)?.at(capital))
             })
             .collect();
+        world.respawn_points = level_respawn_points(world, &respawn_points, &spawned_respawns);
     }
     let known = &known;
     let reports = in_parallel(&built, |(world, skipped)| {
@@ -654,6 +663,8 @@ fn slice_file(slice: &str) -> String {
 struct CapitalSlices {
     /// The teleporter slices.
     teleporters: HashMap<AssetKey, TeleporterSlice>,
+    /// The respawn points of the slices that hold any.
+    respawn_points: HashMap<AssetKey, Vec<SliceRespawnPoint>>,
     /// The spawner slices with waypoints.
     spawners: HashMap<AssetKey, SpawnerSlice>,
     /// The interact tags of the slices that hold any.
@@ -961,6 +972,10 @@ fn capital_slices(
             if let Some(teleporter) = TeleporterSlice::of(&root) {
                 slices.teleporters.insert(keys_by_path[path], teleporter);
             }
+            let points = SliceRespawnPoint::of(&root);
+            if !points.is_empty() {
+                slices.respawn_points.insert(keys_by_path[path], points);
+            }
             if let Some(spawner) = SpawnerSlice::of(&root) {
                 slices.spawners.insert(keys_by_path[path], spawner);
             }
@@ -1118,6 +1133,30 @@ fn instanced_gathers(
         })
     });
     capitals.chain(spawned).collect()
+}
+
+/// The respawn points of `world`: those of its capitals' slices (`capitals`, by slice asset id),
+/// then those of its spawned slices (`spawned`, by pak path).
+fn level_respawn_points(
+    world: &WorldFile,
+    capitals: &HashMap<AssetKey, Vec<SliceRespawnPoint>>,
+    spawned: &HashMap<String, Vec<SliceRespawnPoint>>,
+) -> Vec<RespawnPoint> {
+    let of_capitals = world.capitals.iter().flat_map(|capital| {
+        capital_asset(&capital.slice_asset_id)
+            .and_then(|key| capitals.get(&key))
+            .into_iter()
+            .flatten()
+            .filter_map(|point| point.at_capital(capital))
+    });
+    let of_spawned = world.spawned.iter().flat_map(|slice| {
+        spawned
+            .get(&slice_file(&slice.slice))
+            .into_iter()
+            .flatten()
+            .filter_map(|point| point.at_spawned(slice))
+    });
+    of_capitals.chain(of_spawned).collect()
 }
 
 /// The spawned slices whose `.dynamicslice` is a house plot of `plots` (house type by pak path).

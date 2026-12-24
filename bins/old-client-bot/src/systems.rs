@@ -1884,7 +1884,7 @@ pub(crate) fn respawn_if_dead() -> Act {
         if !sight.dead {
             return Some(Ok(Vec::new()));
         }
-        Some(respawn_request(sight.own, sight.place).map(|call| vec![call]))
+        Some(respawn_request(sight.own).map(|call| vec![call]))
     }))
 }
 

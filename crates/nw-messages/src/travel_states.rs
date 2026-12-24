@@ -441,6 +441,8 @@ pub mod home_point_kind {
     /// a point of this kind in its territory (`HasFastTravelPointInTerritory`,
     /// `FUN_143589fe0`).
     pub const SPIRIT_SHRINE: u32 = 11;
+    /// A camp that stands in the world (`PermanentCamp_T1`).
+    pub const PERMANENT_CAMP: u32 = 12;
 }
 
 /// One home point of the player (`FUN_1434fe010`, `FUN_1434dc760`): a place it may respawn at.
