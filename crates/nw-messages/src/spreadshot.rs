@@ -4,6 +4,7 @@
 //! with 2570 `ActionListComponentClientFacet_OnServerSpreadshotProcessed` and one 2071 per pellet
 //! that hit. Counts are wide prefix integers; every other number is big-endian.
 
+use crate::alc::half_bits;
 use crate::entity_ids::entity_of_facet;
 use crate::facet::FacetHeader;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer};
@@ -17,7 +18,9 @@ const NO_HIT_DISTANCE: u8 = 0xfe;
 /// The hit index bits of a pellet's first byte (0xf: no hit).
 const HIT_INDEX_MASK: u8 = 0x0f;
 /// Bytes of the aim direction (three half floats).
-const DIRECTION_LEN: usize = 6;
+pub const DIRECTION_LEN: usize = 6;
+/// Bytes of a half float.
+const HALF_LEN: usize = 2;
 /// Pellets, hits and times a request may hold; retail shots have 6 or 8 pellets.
 const MAX_ENTRIES: u64 = 64;
 
@@ -28,7 +31,9 @@ pub struct SpreadHit {
     pub raw_id: [u8; RAW_ID_LEN],
     /// The target's facet entity: the first 8 bytes of its raw id, little-endian.
     pub facet_entity: u64,
-    /// A value per hit (Unknown; Inferred: the hit volume).
+    /// The facet target of the hit volume: the facet entity XOR the child that holds the volume,
+    /// plus the id of its component in the target's slice (Observed: 1,644 of 1,735 retail
+    /// targets and volumes of 19 captures).
     pub extra: u64,
 }
 
@@ -55,11 +60,14 @@ pub struct SpreadshotRequestMsg {
     pub origin: [f32; 3],
     /// The aim, three half floats.
     pub direction: [u8; DIRECTION_LEN],
-    /// The pellets: the hit index in the low 4 bits of the first byte, the distance in the second.
+    /// The pellets: the hit index in the low 4 bits of the first byte, 0xff for no target; the
+    /// distance in the second, 255 for the range of the shot (Observed: also of a pellet that a
+    /// wall or the ground stops).
     pub pellets: Vec<[u8; 2]>,
     /// The targets the pellets hit.
     pub hits: Vec<SpreadHit>,
-    /// One time per hit target, µs since 2000-01-01.
+    /// One time per hit target, µs since 2000-01-01: the server clock less the time the shown body
+    /// is late (Observed: 81 ms, the median of 640 hits).
     pub times: Vec<u64>,
 }
 
@@ -76,6 +84,15 @@ impl SpreadshotRequestMsg {
             .iter()
             .filter(|[index_byte, distance]| *distance < NO_HIT_DISTANCE && *index_byte != u8::MAX)
             .filter_map(|[index_byte, _]| self.hits.get(usize::from(index_byte & HIT_INDEX_MASK)))
+    }
+
+    /// The aim bytes of the unit vector `aim`.
+    pub fn aim_bytes(aim: [f32; 3]) -> [u8; DIRECTION_LEN] {
+        let mut bytes = [0; DIRECTION_LEN];
+        for (pair, value) in bytes.chunks_exact_mut(HALF_LEN).zip(aim) {
+            pair.copy_from_slice(&half_bits(value).to_be_bytes());
+        }
+        bytes
     }
 
     /// Writes the part the answer echoes: the aim to the end of the hits.

@@ -425,24 +425,26 @@ pub enum TravelClientMsg {
     },
 }
 
-/// A structure placement (2236; retail `Hive_camping`, 5 camp placements, 73 bytes each).
+/// A structure placement (2236, 73 bytes): a camp, or the structure of an item in a quick slot
+/// (retail: 24 camps, and 11 items in 4 ledgers, `opr_match_4` 1782163711005 ms).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StructurePlacement {
     /// Where it goes, metres.
     pub position: [f32; POSITION_LEN],
     /// Its rotation quaternion (x, y, z, w).
     pub rotation: [f32; ROTATION_LEN],
-    /// The camp skin: the CRC-32 of the lowercase `CampSkinID` (the 742 skin of the session).
+    /// The CRC-32 of the lowercase `CampSkinID` (the 742 skin of the session) or item id.
     pub skin: u32,
-    /// The structure's id (the same 16 bytes in all 5 retail placements; meaning Unknown).
+    /// The entity id of the placing player (`ClientAddEntryMsg::entry_id`).
     pub structure: [u8; RAW_ID_LEN],
     /// The placing player's id (the header's halves swapped in every retail body).
     pub owner: [u8; RAW_ID_LEN],
     /// A number of unknown meaning (`0xffffffff` in every retail body).
     pub socket: u32,
-    /// A number of unknown meaning (50 in every retail body).
+    /// The paperdoll quick slot the item is in (11 of 11 retail items: the slot of the 3895 that
+    /// put it there); 50 for every camp (meaning Unknown).
     pub value: u32,
-    /// A flag of unknown meaning (1 in every retail body).
+    /// A flag of unknown meaning (1 for every camp, 0 for every item).
     pub flag: bool,
 }
 
@@ -891,9 +893,11 @@ pub enum TravelServerMsg {
     PlacementResults {
         /// The header (the player's builder component).
         header: FacetHeader,
-        /// The result (0: placed, every retail body).
-        result: u8,
         /// A number of unknown meaning (0 in every retail body).
+        result: u8,
+        /// 0 when it is placed. After 1 (`nighthaven_defensive_war` 1782155751619 ms) and
+        /// 0x10_0000 (`joining_defending_war_2` 1781983514000 ms) the players sent 2236 again;
+        /// Inferred: why it was refused.
         value: u32,
     },
     /// 5361: the completion of a camp is blocked or not. Observed: `blocked` 1 in all 28

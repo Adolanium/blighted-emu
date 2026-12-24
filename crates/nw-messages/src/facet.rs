@@ -15,6 +15,9 @@ use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, raw_id_of
 
 /// The target-id constant of each component of the player entity (Soul Survivor session).
 pub mod component {
+    /// `PlayerDataBroadcastComponent` (Observed: the target minus the entity of all 200 retail
+    /// war board calls 3206 and 5953 read).
+    pub const PLAYER_DATA_BROADCAST: u64 = 0x0828_cab3_a9f9_36a9;
     /// `TimeComponent`.
     pub const TIME: u64 = 0xd41e_b32c_0f15_4004;
     /// `PlayerComponent`.
@@ -114,6 +117,12 @@ pub mod component {
     /// The component of 6845 (stop spectating): the 6845 targets less the player entity, for 6
     /// retail characters in 13 ledgers.
     pub const SPECTATOR_CAMERA: u64 = 0xcf4c_251a_0ce8_9189;
+    /// `ItemDropComponent`: the 826, 1838 and 3938 targets less the player entity, for 10 retail
+    /// characters.
+    pub const ITEM_DROP: u64 = 0xe39a_2483_dc52_5915;
+    /// `PlayerAppearanceComponent`: the 6420 targets less the player entity, for 2 retail
+    /// characters.
+    pub const PLAYER_APPEARANCE: u64 = 0x7949_7685_a7d3_49fa;
     /// `CraftingComponent` on the child entity [`CRAFTING_CHILD`]: the 1733, 2224, 2997, 2999,
     /// 6024, 6026 and 6188 targets of 31 retail characters in 117 ledgers are (entity XOR
     /// child) + component. [`CRAFTING`] gives the same target for one more character only.

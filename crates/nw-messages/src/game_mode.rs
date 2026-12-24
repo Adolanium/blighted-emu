@@ -190,7 +190,8 @@ pub enum GameModeClientMsg {
         header: FacetHeader,
         /// The random activity type (`7` = random regular expedition).
         activity_type: u8,
-        /// The difficulty (`0` = regular).
+        /// Whether the player is in a group, in spite of its name (`pugfinderactivitylist.luac`
+        /// line 661, `OnRandomButton`: activity type, `IsInGroup()`, join in progress).
         difficulty: u8,
         /// Whether to fill the group with other queued players.
         fill: bool,
@@ -217,9 +218,9 @@ pub enum GameModeClientMsg {
     LeaveGameMode {
         /// The header.
         header: FacetHeader,
-        /// The first 16 bytes (meaning Unknown).
+        /// The raw id of the player's active game mode (3312).
         first: [u8; RAW_ID_LEN],
-        /// The second 16 bytes (meaning Unknown).
+        /// The facet and the second id of that game mode.
         second: [u8; RAW_ID_LEN],
     },
     /// 2385: leave every queue (retail: as the group enters its expedition).

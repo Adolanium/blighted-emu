@@ -203,6 +203,11 @@ pub const fn as_dynamic_raw_id(mut id: [u8; RAW_ID_LEN]) -> [u8; RAW_ID_LEN] {
     id
 }
 
+/// The GDE id `id` in the form of a level entity: bit 0 of its first byte set.
+pub const fn as_level_gde_id(id: u64) -> u64 {
+    id | OFFLINE_BIT as u64
+}
+
 /// The facet entity of the entity with raw id `id`: its first 8 bytes as a little-endian `u64`
 /// (the client's entity id; 1589 row 3 and the 3743 station answers carry it).
 pub fn facet_of_raw_id(id: &[u8; RAW_ID_LEN]) -> u64 {
