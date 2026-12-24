@@ -22,7 +22,9 @@
 //! effect of a weapon with a gem (the default effect is sent).
 
 use bevy_ecs::entity::Entity;
-use nw_content::shot_entities::ShotEntity;
+use nw_content::passive_abilities::Trigger;
+use nw_content::shot_entities::{ShotChange, ShotEntity, ShotSource};
+use nw_content::status_effects::RowKey;
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::{
@@ -36,6 +38,7 @@ use nw_messages::{
 use nw_sim_core::Position;
 
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
+use super::passives::NO_OTHER;
 use super::projectile::{AimLine, muzzle_of};
 use super::{Player, SimWorld};
 
@@ -145,17 +148,26 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
 }
 
 impl SimWorld {
-    /// Spawns the entity of a shot of the damage row `damage_id` that player `shooter` fires
-    /// from `from` along `aim` at `now_ms`; gives its slot key. `None` for a row without an
-    /// entity in the table (a hit scan, a row no retail capture shows).
+    /// Spawns the entity of the shot that `source` of player `shooter` fires from `from` along
+    /// `aim` at `now_ms`, whose hit has damage row `damage_id`; gives its slot key. `None` for a
+    /// shot without an entity in the table (a hit scan). Its state names the damage row and the
+    /// attack that the shooter's abilities put in place of its own.
     pub(super) fn spawn_shot_entity(
         &mut self,
         shooter: Entity,
-        damage_id: &str,
+        (source, damage_id): (ShotSource<'_>, Option<&str>),
         (from, aim): (Position, AimLine),
         now_ms: u64,
     ) -> Option<u64> {
-        let shot: ShotEntity = *self.content.shot_entities.of(damage_id)?;
+        let row = damage_id
+            .and_then(|id| self.combat.data.attack(id))
+            .map(|row| RowKey::of(&row.table, &row.damage_id));
+        let mods = self.passive_hit_mods(shooter, NO_OTHER, &[Trigger::Hit], row, now_ms);
+        let change = ShotChange {
+            attack: mods.attack.as_deref(),
+            damage_row: mods.row.as_deref(),
+        };
+        let shot: ShotEntity = self.content.shot_entities.of(source, change)?;
         let owner = facet_entity(self.world.get::<Player>(shooter)?.number);
         // The shot leaves the middle of the shooter's body ([`AimLine::of`]).
         let muzzle = muzzle_of(from);

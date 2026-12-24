@@ -932,7 +932,7 @@ impl Choices {
 }
 
 /// The call families [`rewritten`] knows.
-const READER_COUNT: usize = 32;
+const READER_COUNT: usize = 31;
 
 /// Every fill holds places, angles and lengths the bot worked out, never a NaN.
 impl Eq for Fill {}
@@ -1010,7 +1010,6 @@ fn rewritten(
         rewritten_as::<MetaAchievementRequest>,
         rewritten_as::<HeaderCall>,
         rewritten_as::<QuestCall>,
-        rewritten_as::<GroupsCall>,
         rewritten_as::<SetBackfillMsg>,
         rewritten_as::<PayUpkeepCostMsg>,
         rewritten_as::<TransmogClientMsg>,
@@ -2212,7 +2211,8 @@ impl ClientCall for (FacetHeader, SocialCall) {
                 )
                 | SocialCall::Guild(
                     GuildCall::Invite { character } | GuildCall::RemoveMember { character },
-                ),
+                )
+                | SocialCall::Groups(GroupsCall::AddFinderMember { character, .. }),
             ) => character.clone_from(value),
             (Fill::GroupInvite(value), SocialCall::Group(GroupCall::Reply { invite, .. })) => {
                 *invite = *value;
@@ -2289,26 +2289,6 @@ impl ClientCall for SetChattingStateRequest {
 
     fn written(&self) -> Result<Vec<u8>, MessageError> {
         Ok(self.encode())
-    }
-}
-
-impl ClientCall for GroupsCall {
-    fn read(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
-        Self::decode(type_index, body)
-    }
-
-    fn written(&self) -> Result<Vec<u8>, MessageError> {
-        self.encode()
-    }
-
-    fn put(&mut self, fill: &Fill) -> bool {
-        match (fill, self) {
-            (Fill::Character(value), Self::AddFinderMember { character, .. }) => {
-                character.clone_from(value);
-            }
-            _ => return false,
-        }
-        true
     }
 }
 

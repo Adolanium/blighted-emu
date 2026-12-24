@@ -3,6 +3,7 @@
 //! client's own compiled script builds, and from which each player gets its own runner.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use nw_content::gameplay_config::KeyStack;
@@ -60,16 +61,30 @@ type Built = Result<RunnerTemplate, PlayerScriptsError>;
 pub struct PlayerScripts {
     tables: Arc<ComponentTables>,
     template: LazyLock<Built, Box<dyn FnOnce() -> Built + Send>>,
+    built: Arc<AtomicBool>,
 }
 
 impl PlayerScripts {
     /// The script made of `source`.
     #[must_use]
     pub fn new(source: ScriptSource) -> Self {
+        let built = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&built);
         Self {
             tables: Arc::clone(&source.tables),
-            template: LazyLock::new(Box::new(move || source.template())),
+            template: LazyLock::new(Box::new(move || {
+                let template = source.template();
+                done.store(template.is_ok(), Ordering::Release);
+                template
+            })),
+            built,
         }
+    }
+
+    /// Whether the template is there already.
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        self.built.load(Ordering::Acquire)
     }
 
     /// The rows the script's components look up.

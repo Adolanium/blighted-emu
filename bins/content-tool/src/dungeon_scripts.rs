@@ -12,11 +12,12 @@
 //! its spawner slice names (`AIVariantProviderComponent`), whose level 0 is the level of the
 //! vitals row (`VitalsLevelVariantData`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::Tables;
-use nw_content::breach_tiers::{BreachTier, BreachTiers};
+use nw_content::dungeon_gates::object_child;
 use nw_content::instances::InstanceCatalog;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
@@ -28,10 +29,11 @@ use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
-    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice,
-    SliceVariant, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
-    Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
+    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice, Spawn,
+    SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective, Target, TargetMob,
+    TargetSlice, TimedMob, TriggerArea,
 };
+use nw_world::effect_areas::prism_mesh;
 use nw_world::level_script::{
     Action, AliasSlice, ArenaParts, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX,
     LevelScriptError, ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner,
@@ -43,7 +45,10 @@ use nw_world::records::{Capital, PatrolPath};
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::spawner_slices::SpawnerSlice;
 
+use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
+use crate::dungeon_gates::listed_encounters;
+use crate::object_scripts::object_encounters;
 use crate::roads::without_azcs;
 
 /// The pak folder of the catacombs gameplay tiles.
@@ -66,9 +71,6 @@ const ROW_DIFFICULTY_MARK: &str = "_DT";
 /// The difficulties of a corrupted breach (Observed: the reward lists name `DT1` to `DT6`).
 const FIRST_DIFFICULTY: u32 = 1;
 const LAST_DIFFICULTY: u32 = 6;
-/// Metres within which a retail map point is a breach place's (the map points of one place lay
-/// within a few metres of its encounter root in the breach ledgers; our margin).
-const TIER_MATCH_M: f32 = 15.0;
 /// The scale of a capital without one.
 const UNIT_SCALE: f32 = 1.0;
 /// The suffix of a metadata file.
@@ -146,9 +148,25 @@ pub enum DungeonScriptsBuildError {
     /// The gates file cannot be written or read back.
     #[error(transparent)]
     Gates(#[from] nw_content::dungeon_gates::DungeonGatesError),
-    /// The breach tiers file cannot be read.
+    /// The territory areas file cannot be read.
     #[error(transparent)]
-    Tiers(#[from] nw_content::breach_tiers::BreachTiersError),
+    Areas(#[from] nw_world::territory_areas::TerritoryAreasError),
+    /// A pak entry of a zone lacks a part.
+    #[error("{path}: the zone has not {part}")]
+    Zone {
+        /// The entry.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A data table does not parse.
+    #[error("{path}: {source}")]
+    Datasheet {
+        /// The entry.
+        path: String,
+        /// Why.
+        source: nw_formats::datasheet::DatasheetError,
+    },
     /// The file read back is not the one written.
     #[error("{0}: the file read back differs from the one written")]
     Reload(PathBuf),
@@ -162,7 +180,16 @@ pub trait SliceSource {
     /// # Errors
     ///
     /// Returns [`DungeonScriptsBuildError`] when the entry cannot be read or decoded.
-    fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError>;
+    fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError>;
+
+    /// The script of the slice at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonScriptsBuildError`] when the entry cannot be read or decoded.
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+        parsed_script(self, path)
+    }
 
     /// The catalog path of each dynamic slice GUID, when the source has an asset catalog.
     ///
@@ -199,10 +226,27 @@ pub trait SliceSource {
     }
 }
 
-/// The pak entries, read once each.
+/// The script of the slice at `path` of `source`, parsed from its root.
+fn parsed_script(
+    source: &mut (impl SliceSource + ?Sized),
+    path: &str,
+) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+    let Some(root) = source.root(path)? else {
+        return Ok(None);
+    };
+    slice_script(&root)
+        .map(|script| Some(Arc::new(script)))
+        .map_err(|source| DungeonScriptsBuildError::Script {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// The pak entries, read and parsed once each.
 pub struct PakSlices<'a> {
     index: &'a PakIndex,
-    read: HashMap<String, Option<Element>>,
+    read: HashMap<String, Option<Arc<Element>>>,
+    scripts: HashMap<String, Option<Arc<SliceScript>>>,
     /// The catalog path of each dynamic slice GUID, read at the first stored path that is no
     /// entry.
     catalog: Option<HashMap<[u8; ASSET_ID_LEN], String>>,
@@ -214,6 +258,7 @@ impl<'a> PakSlices<'a> {
         Self {
             index,
             read: HashMap::new(),
+            scripts: HashMap::new(),
             catalog: None,
         }
     }
@@ -239,16 +284,25 @@ impl<'a> PakSlices<'a> {
 }
 
 impl SliceSource for PakSlices<'_> {
-    fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
+    fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
         if let Some(known) = self.read.get(path) {
             return Ok(known.clone());
         }
         let mut root = None;
         for (entry, bytes) in self.index.read_each(&[path.to_owned()], |_, bytes| bytes) {
-            root = Some(slice_root(&entry, bytes?)?);
+            root = Some(Arc::new(slice_root(&entry, bytes?)?));
         }
         self.read.insert(path.to_owned(), root.clone());
         Ok(root)
+    }
+
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+        if let Some(known) = self.scripts.get(path) {
+            return Ok(known.clone());
+        }
+        let script = parsed_script(self, path)?;
+        self.scripts.insert(path.to_owned(), script.clone());
+        Ok(script)
     }
 
     fn slice_catalog(
@@ -298,10 +352,8 @@ pub struct DungeonScriptsReport {
     pub grouped_encounters: usize,
     /// Mobs of grouped encounters' difficulties that come from a sibling difficulty's row.
     pub sibling_mobs: usize,
-    /// Grouped encounters whose difficulty a retail map point at their place gives.
-    pub observed_difficulties: usize,
-    /// Grouped encounters whose difficulty is their group's or the nearest group's.
-    pub inferred_difficulties: usize,
+    /// Grouped encounters of the open world whose difficulty follows their territory's level.
+    pub level_difficulties: usize,
     /// Encounters with a detection volume of a shape this reader places.
     pub detectors: usize,
     /// Encounters whose detection volume's shape is of a kind not read (they keep its radius).
@@ -333,6 +385,10 @@ const DIRECT_SLICE_PERCENT: u32 = 0;
 const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The separator of a pak path, and the doubled one of a generated capital's slice name.
 const PATH_SEPARATOR: &str = "/";
+/// The collision filter of a volume that only a thrown or cast attack meets (Observed: of the
+/// level scripts' volumes only the `Target1` of each piece of the season 4 trials' opening
+/// puzzle has it).
+const ATTACK_FILTER: &str = "AIBossSpellCast";
 const DOUBLED_SEPARATOR: &str = "//";
 /// The file names of the corrupted breaches' spawn groups start with this (lower case:
 /// `Darkness_SpawnGroup_Minor_Master`, `_Major_Master` and their `_Special_` kinds).
@@ -445,13 +501,26 @@ fn is_capitals_of(path: &str, folder: &str) -> bool {
 }
 
 /// A capital of a level whose slice is a level script.
-struct ScriptCapital {
+pub(crate) struct ScriptCapital {
     /// The pak path of its slice.
-    script: String,
+    pub(crate) script: String,
     /// Its GUID text.
-    guid: String,
+    pub(crate) guid: String,
+    /// Its slice asset id text.
+    pub(crate) asset: String,
     /// Its place.
-    place: Transform,
+    pub(crate) place: Transform,
+}
+
+/// The folders of the levels that have capitals.
+pub(crate) fn capital_levels(index: &PakIndex) -> BTreeSet<String> {
+    let levels = format!("{COATLICUE_DIR}/");
+    index
+        .paths(|path| path.starts_with(&levels) && path.ends_with(CAPITALS_SUFFIX))
+        .iter()
+        .filter_map(|path| path.strip_prefix(&levels)?.split_once(PATH_SEPARATOR))
+        .map(|(folder, _)| folder.to_owned())
+        .collect()
 }
 
 /// The place of every capital of level `folder` whose slice is a level script of `wanted`, as
@@ -468,7 +537,7 @@ pub(crate) fn script_placements(
 }
 
 /// The capitals of level `folder` whose slice is a level script of `wanted`.
-fn script_capitals(
+pub(crate) fn script_capitals(
     index: &PakIndex,
     folder: &str,
     wanted: impl Fn(&str) -> bool,
@@ -487,6 +556,7 @@ fn script_capitals(
                 found.push(ScriptCapital {
                     script,
                     guid: capital.id,
+                    asset: capital.slice_asset_id,
                     place: Transform::placed(
                         capital.position,
                         capital.rotation,
@@ -547,7 +617,7 @@ fn retail_placed_encounter(
         [0.0, 0.0, half_yaw.sin(), half_yaw.cos()],
         UNIT_SCALE,
     );
-    let spawned = (placement.name, placement.slice, &script, placed);
+    let spawned = (placement.name, placement.slice, &*script, placed);
     lone_encounter(source, spawned, mobs, points, report).map(Some)
 }
 
@@ -566,10 +636,7 @@ fn lone_encounter(
     };
     build_encounter(
         source,
-        MobSources {
-            prefabs: None,
-            ..mobs
-        },
+        mobs,
         report,
         (&entity, slice, script, placed),
         points,
@@ -593,7 +660,7 @@ fn arena_encounter(
     let name = script
         .entity(arena.main_entity)
         .map_or("", |root| root.name.as_str());
-    let spawned = (name, capital.script.as_str(), &script, capital.place);
+    let spawned = (name, capital.script.as_str(), &*script, capital.place);
     let encounter = lone_encounter(source, spawned, mobs, points, report)?;
     Ok(Some(Encounter {
         arena: Some(arena),
@@ -755,6 +822,11 @@ fn encounter_points(
 /// `wb_evil_knight_great_axe_firevariant` as `WB_Brute_Cutlass_AdmiralBrute_BerserkerMinion`).
 /// Inferred: the match by name words (no retail capture shows these assets).
 ///
+/// A creature slice with a vitals row of its own that no point of the place names takes a free
+/// point too, when the point's row name holds every word of its own row's: a variant of that row.
+/// Observed: a Reekwater encounter spawns the slice of the row `Skeleton_Archer`, and the level
+/// lists `Skeleton_Archer_DG_Reekwater_00` at its place.
+///
 /// Only a slice that can make a creature takes a point: a slice with neither a creature vitals
 /// component nor a spawner is a place marker (`stag_spawn_loc`, `staff_barrier_spawn_loc`,
 /// `isabella_dynastyshipyard_stage2_mark`, `mammoth_open_world_force_remover`,
@@ -769,16 +841,23 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
         .map(|mob| mob.vitals_id.to_lowercase())
         .collect();
     let place = encounter.position;
-    let free: Vec<(&EncounterPoint, Vec<String>)> = points
+    let here: Vec<&EncounterPoint> = points
         .iter()
         .filter(|point| {
-            let near = point
+            point
                 .position
                 .iter()
                 .zip(place)
-                .all(|(a, b)| (a - b).abs() <= ENCOUNTER_POINT_MATCH_M);
-            near && !named.contains(&point.vitals_id.to_lowercase())
+                .all(|(a, b)| (a - b).abs() <= ENCOUNTER_POINT_MATCH_M)
         })
+        .collect();
+    let near: HashSet<String> = here
+        .iter()
+        .map(|point| point.vitals_id.to_lowercase())
+        .collect();
+    let free: Vec<(&EncounterPoint, Vec<String>)> = here
+        .into_iter()
+        .filter(|point| !named.contains(&point.vitals_id.to_lowercase()))
         .map(|point| (point, name_words(&point.vitals_id)))
         .collect();
     let holders = |word: &String| {
@@ -791,9 +870,11 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
         .iter_mut()
         .flat_map(|target| &mut target.slices)
         .filter(|slice| {
-            slice.mob.is_none()
-                && is_creature(&slice.path)
-                && bodies.can_spawn.contains(&slice.path)
+            let open = slice.mob.as_ref().is_none_or(|mob| {
+                bodies.own_rows.contains(&slice.path)
+                    && !near.contains(&mob.vitals_id.to_lowercase())
+            });
+            open && is_creature(&slice.path) && bodies.can_spawn.contains(&slice.path)
         })
         .collect();
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
@@ -805,7 +886,15 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
             .and_then(|name| name.strip_suffix(DYNAMIC_SLICE_SUFFIX))
             .unwrap_or_default();
         let words = name_words(stem);
+        let own_words = slice
+            .mob
+            .as_ref()
+            .map(|mob| name_words(&mob.vitals_id))
+            .unwrap_or_default();
         for (point_index, (_, point_words)) in free.iter().enumerate() {
+            if !own_words.iter().all(|word| point_words.contains(word)) {
+                continue;
+            }
             let shared: f64 = point_words
                 .iter()
                 .filter(|word| words.contains(word))
@@ -831,6 +920,7 @@ fn assign_creatures(encounter: &mut Encounter, points: &[EncounterPoint], bodies
             vitals_id: point.vitals_id.clone(),
             category_id: String::new(),
             level: point.level,
+            buckets: None,
         });
     }
 }
@@ -883,6 +973,8 @@ pub(crate) struct PlacedScript {
     pub(crate) script: String,
     /// Where a capital of the level places it.
     pub(crate) placement: Transform,
+    /// The GUID text of that capital.
+    pub(crate) capital: String,
     /// The game modes that run it.
     pub(crate) modes: Vec<String>,
 }
@@ -922,15 +1014,16 @@ pub(crate) fn placed_scripts(
     let mut placed = Vec::new();
     for (folder, by_script) in wanted {
         let scripts_here: Vec<String> = by_script.keys().cloned().collect();
-        let placements = script_placements(index, &folder, |script| {
+        let capitals = script_capitals(index, &folder, |script| {
             scripts_here.iter().any(|known| known == script)
         })?;
         for (script, modes) in by_script {
-            match placements.iter().find(|(path, _)| *path == script) {
-                Some((_, placement)) => placed.push(PlacedScript {
+            match capitals.iter().find(|capital| capital.script == script) {
+                Some(capital) => placed.push(PlacedScript {
                     folder: folder.clone(),
                     script,
-                    placement: *placement,
+                    placement: capital.place,
+                    capital: capital.guid.clone(),
                     modes,
                 }),
                 None => skipped.extend(modes),
@@ -984,6 +1077,7 @@ pub fn build_dungeon_scripts(
         }
     }
     let points = encounter_points(index, OPEN_WORLD_LEVEL, &names)?;
+    let difficulties = BreachDifficulties::read(index, &mut slices, layout)?;
     let mut open_world = LevelScript {
         level: OPEN_WORLD_LEVEL.to_owned(),
         ..LevelScript::default()
@@ -997,6 +1091,13 @@ pub fn build_dungeon_scripts(
         if is_darkness_event(&script) {
             for encounter in &mut group.encounters {
                 encounter.difficulty = Some(DARKNESS_EVENT_DIFFICULTY);
+            }
+        }
+        if is_breach_group(&script) {
+            let cap = slices.root(&script)?.as_deref().and_then(difficulty_cap);
+            for encounter in &mut group.encounters {
+                encounter.level_difficulty = difficulties.of(encounter.position, cap);
+                report.level_difficulties += usize::from(encounter.level_difficulty.is_some());
             }
         }
         open_world.encounters.extend(group.encounters);
@@ -1021,8 +1122,7 @@ pub fn build_dungeon_scripts(
             open_world.encounters.push(arena);
         }
     }
-    let tiers = BreachTiers::load(layout)?.tiers;
-    finish_grouped_encounters(&mut open_world.encounters, &tiers, levels, &mut report);
+    fill_grouped_encounters(&mut open_world.encounters, levels, &mut report);
     report.open_world_encounters = open_world.encounters.len();
     scripts
         .game_modes
@@ -1043,12 +1143,9 @@ pub struct MobTables {
     pub levels: HashMap<String, u32>,
     /// The family of each vitals row ([`vitals_families`]).
     pub families: HashMap<String, String>,
-    /// The vitals row of each creature slice asset of the mob prefab file ([`prefab_mobs`]).
-    pub prefabs: HashMap<[u8; ASSET_ID_LEN], String>,
-    /// Every creature slice asset of the mob prefab file with the CRC of each vitals row the
-    /// retail captures showed it with as a mob, objects left out ([`MobSources::seen`],
-    /// [`nw_content::mob_prefabs::MobPrefab::is_object`]).
-    pub seen: HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The asset of each creature slice of the mob prefab file, objects left out
+    /// ([`nw_content::mob_prefabs::MobPrefab::object`]).
+    pub creatures: HashSet<[u8; ASSET_ID_LEN]>,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`crate::plant_gatherables::variation_gatherables`]): a slice's selected variant names
     /// its gatherable before its own controller does.
@@ -1056,31 +1153,28 @@ pub struct MobTables {
 }
 
 impl MobTables {
-    /// The sources of these tables, with the prefab rows of the grouped encounters.
+    /// The sources of these tables.
     pub fn sources(&self) -> MobSources<'_> {
         MobSources {
             levels: &self.levels,
             families: &self.families,
-            prefabs: Some(&self.prefabs),
-            seen: &self.seen,
+            creatures: &self.creatures,
             variants: &self.variants,
         }
     }
 }
 
-/// The mob tables of `tables` and of the mob prefab file of `layout` (empty prefab tables
-/// without the file).
+/// The mob tables of `tables` and of the mob prefab file of `layout` (no creatures without the
+/// file).
 pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
-    let names = vitals_names(tables);
     let table = MobPrefabs::load(layout).unwrap_or_default();
     MobTables {
         levels: vitals_levels(tables),
         families: vitals_families(tables),
-        prefabs: prefab_mobs(&table, &names),
-        seen: table
+        creatures: table
             .iter()
-            .filter(|(_, prefab)| !prefab.is_object())
-            .map(|((vitals, asset), _)| (asset, vitals))
+            .filter(|(_, prefab)| !prefab.object)
+            .map(|((_, asset), _)| asset)
             .collect(),
         variants: crate::plant_gatherables::variation_gatherables(tables)
             .map(|(table, variant, entry)| {
@@ -1091,6 +1185,20 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
             })
             .collect(),
     }
+}
+
+/// The volume of the area `entity` at `place`: its detection shape, else its engine shape, else
+/// its polygon prism.
+pub(crate) fn area_volume(entity: &ScriptEntity, place: Affine) -> Option<Detector> {
+    let own = entity.detection_shape.as_ref();
+    own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place))
+        .or_else(|| {
+            let prism = entity.prism.as_ref();
+            let shape = entity.shape.clone().or_else(|| {
+                prism.and_then(|outline| prism_mesh(&outline.corners, outline.height))
+            })?;
+            Some(Detector { shape, place })
+        })
 }
 
 /// The script of the level script slice `script` placed at `placement`; `None` when the slice
@@ -1114,17 +1222,22 @@ pub fn build_level(
         script_slice: script.to_owned(),
         ..LevelScript::default()
     };
+    let scripts = level_script.scripts();
+    let given = listed_encounters(source, script, &scripts, &mut report.missing_slices)?;
     for entity in &level_script.entities {
-        if entity.trigger_area
-            && let Some(shape) = entity.shape.clone()
-        {
-            level.trigger_areas.push(TriggerArea {
-                name: entity.name.clone(),
-                volume: Detector {
-                    shape,
-                    place: affine_of(&placement.then(&level_script.placement_of(entity.id))),
-                },
-            });
+        if entity.trigger_area || entity.detects {
+            let place = affine_of(&placement.then(&level_script.placement_of(entity.id)));
+            if let Some(volume) = area_volume(entity, place) {
+                level.trigger_areas.push(TriggerArea {
+                    name: entity.name.clone(),
+                    volume,
+                    off: entity.stays_inactive,
+                    script: level_script.script_of(&scripts, entity.id),
+                    struck: entity.detection_filter == ATTACK_FILTER,
+                });
+            } else {
+                report.unread_detectors += 1;
+            }
         }
         let Some(spawner) = entity.spawner.as_ref() else {
             continue;
@@ -1140,16 +1253,27 @@ pub fn build_level(
             if spawned_script.manager().is_some() {
                 let encounter = build_encounter(
                     source,
-                    MobSources {
-                        prefabs: None,
-                        ..mobs
-                    },
+                    mobs,
                     report,
                     (entity, &spawned_path, &spawned_script, own_place),
                     points,
                 )?;
                 level.encounters.push(encounter);
-            } else if let Some(table) = spawned_script.loot_table() {
+                continue;
+            }
+            for (spawner, path, encounter) in
+                object_encounters(source, &spawned_script, &mut report.missing_slices)?
+            {
+                let place = own_place.then(&spawned_script.placement_of(spawner.id));
+                let named = ScriptEntity {
+                    name: object_child(&entity.name, &spawner.name),
+                    ..spawner.clone()
+                };
+                let of = (&named, path.as_str(), &*encounter, place);
+                let encounter = build_encounter(source, mobs, report, of, points)?;
+                level.encounters.push(encounter);
+            }
+            if let Some(table) = spawned_script.loot_table() {
                 report.chests += 1;
                 level.chests.push(Chest {
                     name: entity.name.clone(),
@@ -1184,7 +1308,7 @@ pub fn build_level(
                     // The level's encounter points are no help here: the metadata lists every
                     // difficulty's mob of every breach kind at a group's place, so the mobs of a
                     // grouped encounter come from the mob prefab table
-                    // ([`finish_grouped_encounters`]).
+                    // ([`fill_grouped_encounters`]).
                     let mut encounter = build_encounter(
                         source,
                         mobs,
@@ -1196,6 +1320,20 @@ pub fn build_level(
                     report.grouped_encounters += 1;
                     level.encounters.push(encounter);
                 }
+            }
+        } else if spawner.alias.is_none() {
+            for (slice, spawned_script) in &given {
+                let encounter = build_encounter(
+                    source,
+                    mobs,
+                    report,
+                    (entity, &slice.path, spawned_script, own_place),
+                    points,
+                )?;
+                level.encounters.push(Encounter {
+                    given: Some(slice.guid),
+                    ..encounter
+                });
             }
         }
     }
@@ -1280,19 +1418,12 @@ pub(crate) fn read_script(
     source: &mut impl SliceSource,
     path: &str,
     missing: &mut Vec<String>,
-) -> Result<Option<SliceScript>, DungeonScriptsBuildError> {
-    let Some(root) = source.root(path)? else {
-        if !missing.iter().any(|known| known == path) {
-            missing.push(path.to_owned());
-        }
-        return Ok(None);
-    };
-    slice_script(&root)
-        .map(Some)
-        .map_err(|source| DungeonScriptsBuildError::Script {
-            path: path.to_owned(),
-            source,
-        })
+) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+    let script = source.script(path)?;
+    if script.is_none() && !missing.iter().any(|known| known == path) {
+        missing.push(path.to_owned());
+    }
+    Ok(script)
 }
 
 /// The turn of `place` from `from`'s yaw, degrees counter-clockwise (Observed: the holdout's
@@ -1344,6 +1475,8 @@ struct SliceBodies {
     /// The paths of the target slices that can make a creature: a creature vitals component
     /// ([`SliceScript::has_vitals`]) or a spawner.
     can_spawn: HashSet<String>,
+    /// The paths of the creature slices with a vitals row of their own.
+    own_rows: HashSet<String>,
 }
 
 impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
@@ -1444,6 +1577,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                             cutscene: cutscene.clone(),
                         }
                     }
+                    // only the tutorial has one, and its own table holds it
+                    ObjectiveKind::TimelineFinished { .. } => continue,
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
                     ObjectiveKind::TeamWipe => ObjectiveSpec::TeamWipe,
@@ -1505,12 +1640,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             spawner: None,
             spawn_group: None,
             difficulty: None,
+            level_difficulty: None,
             rewards: None,
             participant_tracker: None,
             map_type: None,
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
             arena: None,
+            given: None,
         })
     }
 
@@ -1594,7 +1731,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if let Some(alias) = alias
             && alias.path.ends_with(ALIAS_SUFFIX)
         {
-            // The creatures of a mixed alias that no capture showed keep their own rows
+            // The creatures of a mixed alias that are no mobs keep their own rows
             // ([`Self::alias_creature_rows`]): the target of the world boss adds
             // (`alias_worldboss_admiralbrute_adds01`) names the same four slices as the adds'
             // area spawner spawns.
@@ -1615,6 +1752,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         vitals_id: variant.vitals_id.clone(),
                         category_id: String::new(),
                         level,
+                        buckets: None,
                     });
                 }
                 target.slices.push(entry);
@@ -1639,13 +1777,20 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             path: self.source.asset_path(slice)?,
             guid: slice.guid,
         };
-        let found = self.mob_of(slice, NESTED_DEPTH)?;
-        let mobs_per_spawn = found.count;
         let script = read_script(
             &mut *self.source,
             &slice.path,
             &mut self.report.missing_slices,
         )?;
+        let kept_hazard = match &script {
+            Some(script) => self.hazard(script)?,
+            None => None,
+        };
+        let found = match kept_hazard {
+            Some(_) => SliceMobs::default(),
+            None => self.mob_of(slice, NESTED_DEPTH)?,
+        };
+        let mobs_per_spawn = found.count;
         if let Some(script) = &script {
             let has_spawner = script
                 .entities
@@ -1697,6 +1842,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         vitals_id: vitals_id.clone(),
                         category_id: String::new(),
                         level: level_of(vitals_id),
+                        buckets: None,
                     },
                 )
             })
@@ -1713,6 +1859,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 vitals_id: variant.vitals_id,
                 category_id: variant.category_id,
                 level,
+                buckets: variant.buckets,
             }
         };
         let mob = found.variant.map(&mut target_mob);
@@ -1774,10 +1921,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         } else {
             self.report.other_slices += 1;
         }
-        let kept_hazard = match (&mob, &script) {
-            (None, Some(script)) => self.hazard(script)?,
-            _ => None,
-        };
         let (mobs_per_spawn, refill, hazard) = match kept_hazard {
             Some((live, refill, hazard)) => (live, Some(refill), Some(hazard)),
             None => (mobs_per_spawn, found.refill, None),
@@ -1785,13 +1928,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         let gatherable = script
             .as_ref()
             .and_then(|script| self.gatherable_of(script));
-        let variant = script
-            .as_ref()
-            .and_then(SliceScript::selected_variant)
-            .map(|(table, id)| SliceVariant {
-                table: table.to_owned(),
-                id: id.to_owned(),
-            });
         Ok(TargetSlice {
             path: slice.path.clone(),
             guid: slice.guid,
@@ -1806,7 +1942,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             alias_mobs,
             spawned_slices,
             gatherable,
-            variant,
             family,
             timed_mobs,
             lifetime_s,
@@ -1923,7 +2058,9 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     .replicated
                     .iter()
                     .find_map(|component| match &component.kind {
-                        ReplicatedKind::Timeline { asset: Some(asset) } => Some(asset.path.clone()),
+                        ReplicatedKind::Timeline {
+                            asset: Some(asset), ..
+                        } => Some(asset.path.clone()),
                         _ => None,
                     })
             else {
@@ -1974,8 +2111,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
 
     /// The hazard object the area spawner of `script` keeps standing, with the spawner's live
     /// count and refill rule ([`HazardObject`]): an area spawner that spawns with its stage and
-    /// keeps its population, whose slice has a creature vitals component but no mob, and that
-    /// slice's own timer removes it; `None` for another slice.
+    /// keeps its population, whose slice has a creature vitals component and a timer of its own
+    /// that removes it (no mob, whatever row it has); `None` for another slice.
     fn hazard(
         &mut self,
         script: &SliceScript,
@@ -1998,9 +2135,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 path: self.source.asset_path(&object)?,
                 guid: object.guid,
             };
-            if self.mob_of(&object, NESTED_DEPTH)?.variant.is_some() {
-                continue;
-            }
             let Some(object_script) = read_script(
                 &mut *self.source,
                 &object.path,
@@ -2074,15 +2208,10 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         script: &SliceScript,
     ) -> Result<(Vec<(f32, [f32; 3], VitalsVariant)>, Option<f32>), DungeonScriptsBuildError> {
         let mut mobs = Vec::new();
-        let mut lifetime_s: Option<f32> = None;
         for (delay_s, id, event) in script.timed_events() {
             let Some(target) = script.entity(id).filter(|_| event == TriggerEvent::Trigger) else {
                 continue;
             };
-            if target.destroys_slice {
-                lifetime_s = Some(lifetime_s.map_or(delay_s, |known| known.min(delay_s)));
-                continue;
-            }
             let Some(spawned) = target
                 .spawner
                 .as_ref()
@@ -2100,7 +2229,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             }
         }
         mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok((mobs, lifetime_s))
+        Ok((mobs, script.lifetime_s()))
     }
 
     /// The waypoints of the spawner slice at `path`, from the spawner's own place.
@@ -2168,23 +2297,19 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(members)
     }
 
-    /// The mob the slice `slice` spawns and how many of it one spawn makes: its creature row
-    /// when the retail captures showed its asset with that row, else its own vitals row (a
-    /// spawner slice's), the mob the retail captures showed for its asset (only with the mob
-    /// prefab table: a grouped encounter's), or the mobs of the slices its spawners and its
-    /// stages spawn, at most `depth` slices down (each open world spawn group spawns its
-    /// encounter slice, which may spawn a nested one). No mob for a slice that leads to none.
-    /// With the table, the mobs of the nested slices of one difficulty each (`_dt<n>`) are kept
-    /// by difficulty.
+    /// The mob the slice `slice` spawns and how many of it one spawn makes: the creature row of a
+    /// creature slice, else its own vitals row (a spawner slice's), or the mobs of the slices its
+    /// spawners and its stages spawn, at most `depth` slices down (each open world spawn group
+    /// spawns its encounter slice, which may spawn a nested one). No mob for a slice that leads to
+    /// none. The mobs of the nested slices of one difficulty each (`_dt<n>`) are kept by
+    /// difficulty.
     ///
     /// Observed for the creature row: `catacombs_ancientguardianheavy_boss` holds the vitals
     /// row `AncientGuardian_Heavy_Boss_Named_DG_Everfall_00` and the creature row
-    /// `AncientGuardian_Heavy_Boss_Catacombs`, and the retail boss had the creature row (mob
-    /// prefab table); a creature row no capture showed is not used, as retail spawns such
-    /// slices with the row of the spawner that spawns them (788 tracked open world slices, for
-    /// example `hercyne_boar` as `FL_Hercyne_Boar_09FL13`) or they are boss attack objects
-    /// without a body that carry the boss's row (`catacombs_dryad_siren_boss_lightning_spear_
-    /// planted`, `catacombs_soulharvester_boss_flight_single`: no position in any capture).
+    /// `AncientGuardian_Heavy_Boss_Catacombs`, and the retail boss had the creature row. A slice
+    /// without a place component or with a place and no damage receiver is no creature: a boss
+    /// attack object that carries the boss's row
+    /// (`catacombs_dryad_siren_boss_lightning_spear_planted`).
     fn mob_of(
         &mut self,
         slice: &AssetRef,
@@ -2195,10 +2320,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         else {
             return Ok(SliceMobs::default());
         };
-        let seen_row = script
+        let creature_row = script
             .creature_vitals()
-            .filter(|row| self.mobs.seen.contains(&(slice.guid, lowercase_crc32(row))));
-        if let Some(vitals_id) = seen_row {
+            .filter(|_| self.mobs.creatures.contains(&slice.guid));
+        if let Some(vitals_id) = creature_row {
+            self.bodies.own_rows.insert(path.clone());
             return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
@@ -2226,13 +2352,6 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 members,
                 boss_phases: spawned.map(|(_, phases)| phases).unwrap_or_default(),
             });
-        }
-        if let Some(vitals_id) = self
-            .mobs
-            .prefabs
-            .and_then(|prefabs| prefabs.get(&slice.guid))
-        {
-            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if depth == 0 {
             return Ok(SliceMobs::default());
@@ -2345,8 +2464,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(found)
     }
 
-    /// The mobs of a spawner's mixed alias `candidates` whose creature slices no capture showed:
-    /// each entry's own creature row with its weight, when the alias has more than one entry,
+    /// The mobs of a spawner's mixed alias `candidates`: each entry's own creature row with its weight, when the alias has more than one entry,
     /// every entry is a creature slice of no difficulty and no two have one row; else `None` (one slice with a
     /// creature row can be a boss's attack object, which is no mob). Observed (game paks, build
     /// 25810808): the area spawner of `admiral_brute_worldboss_addsintro` names no row and
@@ -2369,7 +2487,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 return Ok(None);
             }
             let script = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
-            let Some(row) = script.as_ref().and_then(SliceScript::creature_vitals) else {
+            let Some(row) = script.as_deref().and_then(SliceScript::creature_vitals) else {
                 return Ok(None);
             };
             if rows.iter().any(|(known, _)| known.vitals_id == row) {
@@ -2480,6 +2598,7 @@ impl SliceMobs {
                 vitals_id: vitals_id.to_owned(),
                 category_id: String::new(),
                 level: 0,
+                buckets: None,
             }),
             count: ONE_MOB,
             by_difficulty: slice_difficulty(path)
@@ -2568,20 +2687,16 @@ pub struct MobSources<'a> {
     pub levels: &'a HashMap<String, u32>,
     /// The `Family` of each vitals row, by lower-case id ([`vitals_families`]).
     pub families: &'a HashMap<String, String>,
-    /// The vitals row of each creature slice asset the retail captures showed ([`prefab_mobs`]);
-    /// used for the encounters of an alias spawner only, `None` for the others.
-    pub prefabs: Option<&'a HashMap<[u8; ASSET_ID_LEN], String>>,
-    /// Every creature slice asset the retail captures showed as a mob, with the CRC of each
-    /// vitals row it had ([`MobTables::seen`]): a creature slice spawns with its own creature
-    /// row only when this holds the pair ([`EncounterBuilder::mob_of`]).
-    pub seen: &'a HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The asset of each creature slice that is a mob ([`MobTables::creatures`]): it spawns with
+    /// its own creature row ([`EncounterBuilder::mob_of`]).
+    pub creatures: &'a HashSet<[u8; ASSET_ID_LEN]>,
     /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
     /// ([`MobTables::variants`]).
     pub variants: &'a HashMap<(String, String), String>,
 }
 
 /// `asset` when it names a pak path.
-fn named(asset: Option<&AssetRef>) -> Option<AssetRef> {
+pub(crate) fn named(asset: Option<&AssetRef>) -> Option<AssetRef> {
     asset.filter(|asset| !asset.path.is_empty()).cloned()
 }
 
@@ -2598,39 +2713,12 @@ fn slice_difficulty(path: &str) -> Option<u32> {
         .and_then(|number| number.parse().ok())
 }
 
-/// The vitals row id of the creature slice asset of each mob the retail captures showed (the
-/// mob prefab table's asset seen most often of each row; of two rows with one asset, the lower
-/// CRC).
-fn prefab_mobs(
-    prefabs: &MobPrefabs,
-    names: &HashMap<u32, String>,
-) -> HashMap<[u8; ASSET_ID_LEN], String> {
-    let mut by_asset: BTreeMap<[u8; ASSET_ID_LEN], u32> = BTreeMap::new();
-    for (vitals, asset) in prefabs.default_assets() {
-        by_asset
-            .entry(asset)
-            .and_modify(|known| *known = (*known).min(vitals))
-            .or_insert(vitals);
-    }
-    by_asset
-        .into_iter()
-        .filter_map(|(asset, vitals)| Some((asset, names.get(&vitals)?.clone())))
-        .collect()
-}
-
-/// Gives the grouped encounters (the corrupted breaches) the mobs of the difficulties no capture
-/// showed and their difficulty (their target slices have the mobs the retail captures showed for
-/// their assets, [`EncounterBuilder::mob_of`], Observed):
-///
-/// - a slice or nested slice of a difficulty without a mob takes the row of a sibling
-///   difficulty's with that difficulty's mark (`Corruption_Impaler_DT2` gives
-///   `Corruption_Impaler_DT5` when the vitals table has it; Inferred from the rows' names);
-/// - the difficulty is the number of the retail map point at the encounter's place (Observed,
-///   [`crate::breach_tiers`]); an encounter without one takes the most common difficulty of its
-///   group, a group without one that of the nearest group with one (Inferred).
-fn finish_grouped_encounters(
+/// Gives the grouped encounters (the corrupted breaches) the mobs of the difficulties their
+/// slices name none for: a slice or nested slice of a difficulty without a mob
+/// takes the row of a sibling difficulty's with that difficulty's mark (`Corruption_Impaler_DT2`
+/// gives `Corruption_Impaler_DT5` when the vitals table has it; Inferred from the rows' names).
+fn fill_grouped_encounters(
     encounters: &mut [Encounter],
-    tiers: &[BreachTier],
     levels: &HashMap<String, u32>,
     report: &mut DungeonScriptsReport,
 ) {
@@ -2641,62 +2729,12 @@ fn finish_grouped_encounters(
         for target in &mut encounter.targets {
             fill_sibling_mobs(target, levels, report);
         }
-        encounter.difficulty = observed_difficulty(encounter.position, tiers);
-        if encounter.difficulty.is_some() {
-            report.observed_difficulties += 1;
-        }
-    }
-    let mut by_group: BTreeMap<String, BTreeMap<u32, usize>> = BTreeMap::new();
-    for encounter in encounters.iter() {
-        if let (Some(group), Some(difficulty)) = (&encounter.spawn_group, encounter.difficulty) {
-            *by_group
-                .entry(group.clone())
-                .or_default()
-                .entry(difficulty)
-                .or_default() += 1;
-        }
-    }
-    let group_difficulty: BTreeMap<&String, u32> = by_group
-        .iter()
-        .filter_map(|(group, counts)| {
-            let (difficulty, _) = counts.iter().rev().max_by_key(|(_, seen)| **seen)?;
-            Some((group, *difficulty))
-        })
-        .collect();
-    let known: Vec<([f32; 3], u32)> = encounters
-        .iter()
-        .filter_map(|encounter| {
-            let group = encounter.spawn_group.as_ref()?;
-            Some((encounter.position, *group_difficulty.get(group)?))
-        })
-        .collect();
-    for encounter in encounters
-        .iter_mut()
-        .filter(|encounter| encounter.spawn_group.is_some() && encounter.difficulty.is_none())
-    {
-        let of_group = encounter
-            .spawn_group
-            .as_ref()
-            .and_then(|group| group_difficulty.get(group))
-            .copied();
-        encounter.difficulty = of_group.or_else(|| {
-            known
-                .iter()
-                .min_by(|(a, _), (b, _)| {
-                    distance_2d(*a, encounter.position)
-                        .total_cmp(&distance_2d(*b, encounter.position))
-                })
-                .map(|(_, difficulty)| *difficulty)
-        });
-        if encounter.difficulty.is_some() {
-            report.inferred_difficulties += 1;
-        }
     }
 }
 
 /// Gives the difficulty slices of `target` without a mob, and the missing difficulties of the
 /// nested slices' mobs, a sibling difficulty's row with their mark (see
-/// [`finish_grouped_encounters`]).
+/// [`fill_grouped_encounters`]).
 fn fill_sibling_mobs(
     target: &mut Target,
     levels: &HashMap<String, u32>,
@@ -2755,23 +2793,9 @@ fn sibling_mob(
             vitals_id,
             category_id: String::new(),
             level,
+            buckets: None,
         })
     })
-}
-
-/// The difficulty of the retail map point nearest `place` within [`TIER_MATCH_M`].
-fn observed_difficulty(place: [f32; 3], tiers: &[BreachTier]) -> Option<u32> {
-    tiers
-        .iter()
-        .map(|tier| (distance_2d([tier.x, tier.y, 0.0], place), tier.difficulty))
-        .filter(|(distance, _)| *distance <= TIER_MATCH_M)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, difficulty)| difficulty)
-}
-
-/// The distance of two places on the ground plane.
-fn distance_2d(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// The `EventType` value of `event`.
@@ -2889,6 +2913,7 @@ mod tests {
         let capital = ScriptCapital {
             script: SCRIPT.to_owned(),
             guid: "f6593b66-abc3-7460-7a4d-5afaeb8b2620".to_owned(),
+            asset: String::new(),
             place: Transform::placed(
                 [100.0, 200.0, 50.0],
                 [0.0, 0.0, half_turn.sin(), half_turn.cos()],
@@ -2988,8 +3013,8 @@ mod tests {
     struct Slices(HashMap<String, Element>);
 
     impl SliceSource for Slices {
-        fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
-            Ok(self.0.get(path).cloned())
+        fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
+            Ok(self.0.get(path).cloned().map(Arc::new))
         }
     }
 
@@ -3231,8 +3256,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &points,
@@ -3268,6 +3292,7 @@ mod tests {
                 vitals_id: VITALS.to_owned(),
                 category_id: VITALS.to_owned(),
                 level: LEVEL,
+                buckets: None,
             })
         );
         let ObjectiveSpec::SliceDestroyed { target, required } = &stage.objectives[0].kind else {
@@ -3284,6 +3309,7 @@ mod tests {
                 vitals_id: NAMED_ADD.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             "the creature slice takes the encounter point its spawners do not name"
         );
@@ -3340,8 +3366,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3380,8 +3405,7 @@ mod tests {
             MobSources {
                 levels: &HashMap::new(),
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3400,7 +3424,7 @@ mod tests {
     }
 
     impl SliceSource for MovedSlices {
-        fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
+        fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
             self.slices.root(path)
         }
 
@@ -3440,8 +3464,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3467,8 +3490,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &HashMap::new(),
-                prefabs: None,
-                seen: &HashSet::new(),
+                creatures: &HashSet::new(),
                 variants: &NO_VARIANTS,
             },
             &[],
@@ -3565,12 +3587,7 @@ mod tests {
         }
         let mut source = Slices(slices);
         let levels = HashMap::from(KINDS.map(|(_, vitals, _)| (vitals.to_lowercase(), 75)));
-        let seen: HashSet<([u8; ASSET_ID_LEN], u32)> = KINDS
-            .iter()
-            .map(|(_, vitals, _)| *vitals)
-            .chain(TIERS.iter().map(|(_, vitals)| *vitals))
-            .map(|vitals| ([ALIAS_ENTRY_GUID; ASSET_ID_LEN], lowercase_crc32(vitals)))
-            .collect();
+        let creatures = HashSet::from([[ALIAS_ENTRY_GUID; ASSET_ID_LEN]]);
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -3578,8 +3595,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3610,17 +3626,16 @@ mod tests {
         let tiered = builder.target_slice(&tiered, 0).expect("tiered");
         assert!(tiered.alias_mobs.is_empty(), "mobs by difficulty roll none");
         assert_eq!(tiered.difficulty_mobs.len(), TIERS.len());
-        // No capture showed the creatures (the world boss adds): a mixed alias still gives each
+        // The slices are no mobs: a mixed alias still gives each
         // creature's own row, and an alias by difficulty gives none.
-        let unseen = HashSet::new();
+        let no_creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &unseen,
+                creatures: &no_creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3648,7 +3663,7 @@ mod tests {
         assert!(tiered.alias_mobs.is_empty());
         assert!(
             tiered.mob.is_none(),
-            "an unseen creature by difficulty is no mob"
+            "a slice by difficulty that is no mob gives none"
         );
     }
 
@@ -3703,15 +3718,14 @@ mod tests {
                 ]),
             ),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -3829,14 +3843,13 @@ mod tests {
             CORE_GATHERABLE.to_owned(),
         )]);
         let mut report = DungeonScriptsReport::default();
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &variants,
             },
             &mut report,
@@ -3858,18 +3871,6 @@ mod tests {
             Some(LURE_GATHERABLE),
             "no row of its variant: its own"
         );
-        let lure = AssetRef {
-            path: LURE.to_owned(),
-            guid: [3; ASSET_ID_LEN],
-        };
-        assert_eq!(
-            builder.target_slice(&lure, 0).expect("slice").variant,
-            Some(SliceVariant {
-                table: LURE_TABLE.to_owned(),
-                id: LURE_GATHERABLE.to_owned(),
-            }),
-            "the card names the variant the slice selects"
-        );
     }
 
     /// A creature vitals component naming `vitals`.
@@ -3886,13 +3887,12 @@ mod tests {
         )
     }
 
-    /// A creature row spawns only when the retail captures showed the slice's asset with it,
-    /// and then before the slice's own vitals row (the catacombs' ancient guardian boss holds
+    /// A creature row spawns only when the slice is a mob, and then before the slice's own vitals row (the catacombs' ancient guardian boss holds
     /// `AncientGuardian_Heavy_Boss_Named_DG_Everfall_00` and the retail boss had its creature
     /// row `AncientGuardian_Heavy_Boss_Catacombs`); a boss attack object that carries the
-    /// boss's row and was never seen as a mob spawns none.
+    /// boss's row spawns none.
     #[test]
-    fn a_creature_row_spawns_only_where_the_captures_showed_it() {
+    fn a_creature_row_spawns_only_where_the_slice_is_a_mob() {
         const BOSS: &str = "slices/characters/test_heavy_boss.dynamicslice";
         const SPEAR: &str = "slices/characters/test_siren_spear_planted.dynamicslice";
         const BOSS_GUID: u8 = 9;
@@ -3920,9 +3920,9 @@ mod tests {
             (SPEAR.to_owned(), spear),
         ]));
         let levels = HashMap::new();
-        let seen = HashSet::from([([BOSS_GUID; ASSET_ID_LEN], lowercase_crc32(OWN_ROW))]);
-        let unseen = HashSet::new();
-        let mob = |source: &mut Slices, seen: &HashSet<([u8; ASSET_ID_LEN], u32)>, path, guid| {
+        let creatures = HashSet::from([[BOSS_GUID; ASSET_ID_LEN]]);
+        let no_creatures = HashSet::new();
+        let mob = |source: &mut Slices, creatures: &HashSet<[u8; ASSET_ID_LEN]>, path, guid| {
             let mut report = DungeonScriptsReport::default();
             let families = HashMap::new();
             let mut builder = EncounterBuilder::new(
@@ -3930,8 +3930,7 @@ mod tests {
                 MobSources {
                     levels: &levels,
                     families: &families,
-                    prefabs: None,
-                    seen,
+                    creatures,
                     variants: &NO_VARIANTS,
                 },
                 &mut report,
@@ -3947,15 +3946,15 @@ mod tests {
                 .map(|mob| mob.vitals_id)
         };
         assert_eq!(
-            mob(&mut source, &seen, BOSS, BOSS_GUID).as_deref(),
+            mob(&mut source, &creatures, BOSS, BOSS_GUID).as_deref(),
             Some(OWN_ROW)
         );
         assert_eq!(
-            mob(&mut source, &unseen, BOSS, BOSS_GUID).as_deref(),
+            mob(&mut source, &no_creatures, BOSS, BOSS_GUID).as_deref(),
             Some(VARIANT_ROW),
-            "an unseen creature row leaves the slice's own vitals row"
+            "the creature row of no mob leaves the slice's own vitals row"
         );
-        assert_eq!(mob(&mut source, &seen, SPEAR, SPEAR_GUID), None);
+        assert_eq!(mob(&mut source, &creatures, SPEAR, SPEAR_GUID), None);
     }
 
     /// The world boss point spawner names no row: it spawns the boss's creature slice with that
@@ -4017,15 +4016,14 @@ mod tests {
         ]));
         let levels = HashMap::new();
         let families = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4077,7 +4075,7 @@ mod tests {
         };
         let flight = creature_with_row(FLIGHT_ROW);
         let levels = HashMap::new();
-        let seen = HashSet::from([([FLIGHT_GUID; ASSET_ID_LEN], lowercase_crc32(FLIGHT_ROW))]);
+        let creatures = HashSet::from([[FLIGHT_GUID; ASSET_ID_LEN]]);
         for (on_initialize, spawns) in [(0, false), (1, true)] {
             let mut source = Slices(HashMap::from([
                 (FLIGHTS.to_owned(), spawner(on_initialize)),
@@ -4090,8 +4088,7 @@ mod tests {
                 MobSources {
                     levels: &levels,
                     families: &families,
-                    prefabs: None,
-                    seen: &seen,
+                    creatures: &creatures,
                     variants: &NO_VARIANTS,
                 },
                 &mut report,
@@ -4237,15 +4234,14 @@ mod tests {
             (SPAWNER_SLICE.to_owned(), spawner_slice),
             (DEBRIS.to_owned(), debris),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4358,18 +4354,14 @@ mod tests {
         let families = HashMap::from([(TORNADO_ROW.to_lowercase(), "AngryEarth".to_owned())]);
         // The tornado as the hazard names it and as the point spawner names it (`spawner`'s
         // asset 1).
-        let seen = HashSet::from([
-            ([TORNADO_GUID; ASSET_ID_LEN], lowercase_crc32(TORNADO_ROW)),
-            ([1; ASSET_ID_LEN], lowercase_crc32(TORNADO_ROW)),
-        ]);
+        let creatures = HashSet::from([[TORNADO_GUID; ASSET_ID_LEN], [1; ASSET_ID_LEN]]);
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4440,6 +4432,7 @@ mod tests {
                 .iter()
                 .map(|slice| slice.path.clone())
                 .collect(),
+            own_rows: HashSet::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4486,6 +4479,7 @@ mod tests {
         let points = [point("Elk_Motherwell_Stag"), point("MegaTurkey")];
         let bodies = SliceBodies {
             can_spawn: HashSet::from([stag.path.clone(), turkey.path.clone()]),
+            own_rows: HashSet::new(),
         };
         assign_creatures(&mut encounter, &points, &bodies);
         let rows: Vec<Option<&str>> = encounter.targets[0]
@@ -4500,6 +4494,53 @@ mod tests {
         );
     }
 
+    /// A creature slice with a row of its own takes the level's variant of that row, and keeps
+    /// its own when the level lists it or lists no variant.
+    #[test]
+    fn a_creature_slice_takes_the_level_s_variant_of_its_own_row() {
+        let creature = |row: &str| TargetSlice {
+            path: format!("{CREATURE_DIR}{}.dynamicslice", row.to_lowercase()),
+            mob: Some(TargetMob {
+                vitals_id: row.to_owned(),
+                level: LEVEL,
+                ..TargetMob::default()
+            }),
+            ..TargetSlice::default()
+        };
+        let slices = ["Test_Baroness", "Test_Wolf", "Test_Bear"].map(creature);
+        let paths: HashSet<String> = slices.iter().map(|slice| slice.path.clone()).collect();
+        let mut encounter = Encounter {
+            position: PLACE,
+            targets: vec![Target {
+                name: ALIAS.to_owned(),
+                slices: slices.to_vec(),
+            }],
+            ..Encounter::default()
+        };
+        let points = [
+            "Test_Baroness_Deep",
+            "Test_Wolf",
+            "Test_Wolf_Deep",
+            "Other_Bear",
+        ]
+        .map(|vitals| EncounterPoint {
+            vitals_id: vitals.to_owned(),
+            level: LEVEL,
+            position: PLACE,
+        });
+        let bodies = SliceBodies {
+            can_spawn: paths.clone(),
+            own_rows: paths,
+        };
+        assign_creatures(&mut encounter, &points, &bodies);
+        let rows: Vec<&str> = encounter.targets[0]
+            .slices
+            .iter()
+            .filter_map(|slice| Some(slice.mob.as_ref()?.vitals_id.as_str()))
+            .collect();
+        assert_eq!(rows, ["Test_Baroness_Deep", "Test_Wolf", "Test_Bear"]);
+    }
+
     #[test]
     fn an_old_and_a_new_path_of_one_slice_are_one_target() {
         const STALE: &str = "slices/characters/old_folder_test_add.dynamicslice";
@@ -4508,7 +4549,7 @@ mod tests {
             catalog: HashMap::from([([4; ASSET_ID_LEN], CREATURE.to_owned())]),
         };
         let levels = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -4516,8 +4557,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -4551,8 +4591,7 @@ mod tests {
         let mobs = MobSources {
             levels: &levels,
             families: &HashMap::new(),
-            prefabs: None,
-            seen: &HashSet::new(),
+            creatures: &HashSet::new(),
             variants: &NO_VARIANTS,
         };
         let mut report = DungeonScriptsReport::default();
@@ -4681,45 +4720,6 @@ mod tests {
         assert!(
             sibling_mob(&other, 5, &levels).is_none(),
             "a row without the mark"
-        );
-    }
-
-    #[test]
-    fn a_breach_takes_its_place_s_map_difficulty_else_its_group_s_or_the_nearest() {
-        const GROUP_A: &str = "a#1";
-        const GROUP_B: &str = "b#1";
-        let at = |x: f32, group: &str| Encounter {
-            position: [x, 0.0, 0.0],
-            spawn_group: Some(group.to_owned()),
-            ..Encounter::default()
-        };
-        let mut encounters = vec![
-            at(0.0, GROUP_A),
-            at(100.0, GROUP_A),
-            at(1_000.0, GROUP_B),
-            at(5.0, ""),
-        ];
-        encounters[3].spawn_group = None;
-        let tiers = [BreachTier {
-            x: 3.0,
-            y: 4.0,
-            difficulty: 3,
-            ledgers: 2,
-        }];
-        let mut report = DungeonScriptsReport::default();
-        finish_grouped_encounters(&mut encounters, &tiers, &HashMap::new(), &mut report);
-        let difficulties: Vec<Option<u32>> = encounters
-            .iter()
-            .map(|encounter| encounter.difficulty)
-            .collect();
-        assert_eq!(
-            difficulties,
-            [Some(3), Some(3), Some(3), None],
-            "the map point, its group, the nearest group; none for an encounter of no group"
-        );
-        assert_eq!(
-            (report.observed_difficulties, report.inferred_difficulties),
-            (1, 2)
         );
     }
 
@@ -4972,15 +4972,14 @@ mod tests {
             (TIMELINE.to_owned(), timeline_root),
             (ELEMENTAL.to_owned(), elemental),
         ]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -5066,15 +5065,14 @@ mod tests {
             entity(2, "InstancedLoot", vec![loot]),
         ]);
         let mut source = Slices(HashMap::from([(NURSE.to_owned(), nurse)]));
-        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (levels, families, creatures) = (HashMap::new(), HashMap::new(), HashSet::new());
         let mut report = DungeonScriptsReport::default();
         let mut builder = EncounterBuilder::new(
             &mut source,
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,
@@ -5107,7 +5105,7 @@ mod tests {
             slice(vec![entity(1, "Gatherable", Vec::new())]),
         )]));
         let levels = HashMap::new();
-        let seen = HashSet::new();
+        let creatures = HashSet::new();
         let mut report = DungeonScriptsReport::default();
         let families = HashMap::new();
         let mut builder = EncounterBuilder::new(
@@ -5115,8 +5113,7 @@ mod tests {
             MobSources {
                 levels: &levels,
                 families: &families,
-                prefabs: None,
-                seen: &seen,
+                creatures: &creatures,
                 variants: &NO_VARIANTS,
             },
             &mut report,

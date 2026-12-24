@@ -171,6 +171,22 @@ pub fn make_instance<H: Host>(
     };
     let template = machine.read(module.at(MODULE_TEMPLATE), QWORD)?;
     let name = machine.read(module.at(MODULE_NAME), DWORD)?;
+    instance_of(machine, template, name, ctx, animations)
+}
+
+/// Makes the instance of `template` for `ctx`, with an owner of the script name `name` and
+/// `animations` ([`make_instance`]).
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code, a built-in it calls or the host fails.
+pub(super) fn instance_of<H: Host>(
+    machine: &mut Machine<'_, H>,
+    template: Value,
+    name: Value,
+    ctx: Address,
+    animations: Value,
+) -> Result<Address, MachineError> {
     let owner = machine.allocate().at(OWNER_IN_NODE);
     machine.run(
         OWNER_CONSTRUCTOR,

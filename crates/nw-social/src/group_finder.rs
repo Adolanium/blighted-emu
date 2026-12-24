@@ -7,6 +7,16 @@
 //! directly from `SocialWorld::call`, replicate `GroupFinderGroupDataState` (`1091`) and
 //! `GroupsState` (`1994`) to members/subscribers, and convert confirmed lobbies into real
 //! `SocialGroup`s.
+//!
+//! The leader of a listing invites a player straight into it (`3517`,
+//! [`nw_messages::social::group_calls`]). Observed (`CAP-0050`): the leader gets a `3477` 44 to
+//! 46 ms later, 3 of 3, and in one of them a `5294` with reason 7 some 5 ms after it
+//! (1793933037034 ms); a player gets a `3485` with the listing and an application id that is its
+//! own character id (1793933117577 ms), and its `105` is answered with a `1708`. Inferred: the
+//! `3517` makes the `3485`; the reasons are `eGroupFinderDeclineReason`
+//! ([`DECLINE_REASON_ALREADY_IN_LOBBY`]), told in the order of [`SocialWorld::invite_refusal`];
+//! an invited player that declines (`3245`) gives the leader a `5294` with the reason of its
+//! call.
 
 use std::collections::BTreeSet;
 
@@ -15,7 +25,9 @@ use nw_messages::FullList;
 use nw_messages::lookups::LOBBY_COUNT_SLOTS;
 use nw_messages::social::group_data::GROUP_SIZE;
 use nw_messages::social::group_finder::{
-    GROUP_FINDER_ERROR_INVALID_REQUEST, GROUP_FINDER_ERROR_NOT_FOUND, GroupFinderCall,
+    DECLINE_REASON_ALREADY_IN_LOBBY, DECLINE_REASON_ON_BLOCKED_LIST,
+    DECLINE_REASON_REQUIREMENTS_NOT_MET, GROUP_FINDER_ERROR_INVALID_REQUEST,
+    GROUP_FINDER_ERROR_NOT_FOUND, GROUP_FINDER_ROLE_PENDING, GroupFinderCall,
     GroupFinderGroupDataState, GroupFinderGroupListEntry, GroupFinderGroupMetadata,
     GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush,
 };
@@ -228,13 +240,14 @@ impl SocialWorld {
             GroupFinderCall::ConfirmApplicationInvite {
                 group_id,
                 application_id,
-                ..
+                role,
             } => {
                 if let Ok(app_id) = Uuid::parse_str(&application_id)
                     && self.confirm_group_finder_application_invite(
                         character,
                         Uuid::from_bytes(group_id),
                         app_id,
+                        role,
                     )
                 {
                     metrics::counter!(METRIC_CALLS, RESULT_LABEL => TAKEN).increment(1);
@@ -249,7 +262,7 @@ impl SocialWorld {
             GroupFinderCall::DeclineApplicationInvite {
                 group_id,
                 application_id,
-                ..
+                reason,
             } => {
                 if let Ok(app_id) = Uuid::parse_str(&application_id) {
                     metrics::counter!(METRIC_CALLS, RESULT_LABEL => TAKEN).increment(1);
@@ -257,6 +270,7 @@ impl SocialWorld {
                         character,
                         Uuid::from_bytes(group_id),
                         app_id,
+                        reason,
                     );
                 } else {
                     metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
@@ -459,6 +473,81 @@ impl SocialWorld {
         Ok(app_id)
     }
 
+    /// The leader `leader` invites the player of UUID text `target` straight into its listing
+    /// (`3517`, module doc): `3477` to the leader, then the invite (`3485`) to the player, or a
+    /// `5294` to the leader when the player cannot come. A call of no leader, for a full listing or
+    /// for a player that is not online is refused.
+    pub(crate) fn invite_into_group_finder_lobby(&mut self, leader: Uuid, target: &str) {
+        let lobby = self
+            .group_finder_lobbies
+            .values()
+            .find(|lobby| lobby.creator == leader && lobby.members.len() < GROUP_SIZE);
+        let target = self
+            .known(target)
+            .filter(|target| *target != leader && self.is_online(*target));
+        let (Some(lobby), Some(target)) = (lobby, target) else {
+            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            return;
+        };
+        let (lobby_id, refusal) = (lobby.id, self.invite_refusal(lobby, target));
+        metrics::counter!(METRIC_CALLS, RESULT_LABEL => TAKEN).increment(1);
+        self.push(
+            &[leader],
+            SocialPush::GroupFinder(GroupFinderPush::AddMemberSuccess),
+        );
+        if let Some(reason) = refusal {
+            self.push(
+                &[leader],
+                SocialPush::GroupFinder(GroupFinderPush::InviteDeclined { reason }),
+            );
+            return;
+        }
+        if let Some(lobby) = self.group_finder_lobbies.get_mut(&lobby_id) {
+            // the invite takes the place of the player's application or older invite.
+            lobby.applications.retain(|open| open.applicant != target);
+            lobby.applications.push(GroupFinderApplication {
+                id: target,
+                applicant: target,
+                role: GROUP_FINDER_ROLE_PENDING,
+                gear_score: 0,
+                status: ApplicationStatus::Accepted,
+            });
+        }
+        self.touch_lobby(lobby_id);
+        self.push(
+            &[target],
+            SocialPush::GroupFinder(GroupFinderPush::ApplicationAccepted {
+                group_id: *lobby_id.as_bytes(),
+                application_id: target.hyphenated().to_string(),
+            }),
+        );
+    }
+
+    /// Why `target` cannot come into `lobby`, as an `eGroupFinderDeclineReason`; `None` when it
+    /// can. The service does not know a player's gear score, PvP flag and dungeon runs, so the
+    /// reasons of these are not given.
+    fn invite_refusal(&self, lobby: &GroupFinderLobby, target: Uuid) -> Option<u8> {
+        let person = self.people.get(&target)?;
+        let leader = self.people.get(&lobby.creator)?;
+        // the service's level is from 0, the listing's the one a player reads (Inferred).
+        let level = person
+            .online
+            .as_ref()
+            .map_or(0, |online| online.level.saturating_add(1));
+        if person.blocks.contains(&lobby.creator) || leader.blocks.contains(&target) {
+            Some(DECLINE_REASON_ON_BLOCKED_LIST)
+        } else if self.group_finder_lobby_of(target).is_some()
+            || person.group.is_some()
+            || person.raid.is_some()
+        {
+            Some(DECLINE_REASON_ALREADY_IN_LOBBY)
+        } else if level < lobby.metadata.min_level {
+            Some(DECLINE_REASON_REQUIREMENTS_NOT_MET)
+        } else {
+            None
+        }
+    }
+
     /// Leader accepts `application_id` in `lobby_id` (`3515`) and pushes `3485` to the applicant.
     pub fn accept_group_finder_application(
         &mut self,
@@ -566,12 +655,14 @@ impl SocialWorld {
         }
     }
 
-    /// Applicant confirms an accepted invite (`105`) and joins `lobby_id`.
+    /// Applicant confirms an accepted invite (`105`) and joins `lobby_id` with the role `role`
+    /// of its call.
     pub fn confirm_group_finder_application_invite(
         &mut self,
         applicant: Uuid,
         lobby_id: Uuid,
         application_id: Uuid,
+        role: u8,
     ) -> bool {
         if !self.is_online(applicant) || self.group_finder_lobby_of(applicant).is_some() {
             return false;
@@ -593,7 +684,7 @@ impl SocialWorld {
             let app = lobby.applications.remove(pos);
             lobby.members.push(GroupFinderMember {
                 character: applicant,
-                role: app.role,
+                role,
                 gear_score: app.gear_score,
             });
             true
@@ -604,23 +695,29 @@ impl SocialWorld {
         joined
     }
 
-    /// Applicant declines an accepted invite (`3245`) and receives `3475`.
+    /// Applicant declines an accepted invite (`3245`) and receives `3475`; the leader hears of it
+    /// with the `reason` of the call (`5294`, module doc).
     pub fn decline_group_finder_application_invite(
         &mut self,
         applicant: Uuid,
         lobby_id: Uuid,
         application_id: Uuid,
+        reason: u8,
     ) {
-        let mut changed = false;
+        let mut told = None;
         if let Some(lobby) = self.group_finder_lobbies.get_mut(&lobby_id) {
             let before = lobby.applications.len();
             lobby
                 .applications
                 .retain(|a| !(a.id == application_id && a.applicant == applicant));
-            changed = lobby.applications.len() != before;
+            told = (lobby.applications.len() != before).then_some(lobby.creator);
         }
-        if changed {
+        if let Some(leader) = told {
             self.touch_lobby(lobby_id);
+            self.push(
+                &[leader],
+                SocialPush::GroupFinder(GroupFinderPush::InviteDeclined { reason }),
+            );
         }
         self.push(
             &[applicant],
@@ -996,6 +1093,7 @@ impl SocialWorld {
 #[cfg(test)]
 mod tests {
     use nw_messages::lookups::REQUEST_LOBBY_COUNTS_TYPE_INDEX;
+    use nw_messages::social::group_calls::ADD_FINDER_MEMBER_TYPE_INDEX;
     use nw_messages::social::group_finder::{
         ACCEPT_APPLICATION_TYPE_INDEX, CONFIRM_APPLICATION_INVITE_TYPE_INDEX,
         CONFIRM_CONVERT_TO_GROUP_TYPE_INDEX, CONVERT_TO_GROUP_TYPE_INDEX, CREATE_GROUP_TYPE_INDEX,
@@ -1005,7 +1103,8 @@ mod tests {
 
     use super::*;
     use crate::effects::Effect;
-    use crate::world::tests::{HEADER, NOW_MS, call, character, join, world};
+    use crate::player_raids::tests::grouped;
+    use crate::world::tests::{HEADER, NOW_MS, call, character, join, text, world};
 
     const AMRINE_CRC: u32 = 0x6a64_c798;
 
@@ -1041,6 +1140,136 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Player 1's listing that asks for `min_level`; its id.
+    fn listed(world: &mut SocialWorld, min_level: u32) -> Uuid {
+        let create = GroupFinderCall::CreateGroup {
+            metadata: GroupFinderGroupMetadata {
+                min_level,
+                ..metadata()
+            },
+            role: 4,
+            role_sets: vec![vec![2, 3, 4]],
+        };
+        send(world, 1, create);
+        world
+            .group_finder_lobby_of(character(1))
+            .expect("a listing")
+    }
+
+    /// Player `from` invites player `target` straight into its listing (3517).
+    fn invite(world: &mut SocialWorld, from: u128, target: u128) -> Vec<Effect> {
+        let args = text(&character(target).hyphenated().to_string());
+        call(
+            world,
+            from,
+            "sim-1",
+            ADD_FINDER_MEMBER_TYPE_INDEX,
+            &args,
+            NOW_MS,
+        )
+    }
+
+    #[test]
+    fn a_direct_invite_brings_the_player_into_the_listing() {
+        const TANK: u8 = 2;
+        let (leader, invited) = (character(1), character(2));
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-1");
+        join(&mut world, 2, "Bob", "sim-1");
+        assert!(
+            pushes_for(&invite(&mut world, 1, 2), leader).is_empty(),
+            "no listing"
+        );
+        let lobby = listed(&mut world, 1);
+        let effects = invite(&mut world, 1, 2);
+        assert_eq!(
+            pushes_for(&effects, leader),
+            [GroupFinderPush::AddMemberSuccess]
+        );
+        let application_id = invited.hyphenated().to_string();
+        assert_eq!(
+            pushes_for(&effects, invited),
+            [GroupFinderPush::ApplicationAccepted {
+                group_id: *lobby.as_bytes(),
+                application_id: application_id.clone(),
+            }]
+        );
+        assert_eq!(world.group_finder_lobbies[&lobby].members.len(), 1);
+        let confirm = GroupFinderCall::ConfirmApplicationInvite {
+            group_id: *lobby.as_bytes(),
+            application_id,
+            role: TANK,
+        };
+        assert_eq!(
+            pushes_for(&send(&mut world, 2, confirm), invited),
+            [GroupFinderPush::ConfirmApplicationInviteSuccess]
+        );
+        let member = &world.group_finder_lobbies[&lobby].members[1];
+        assert_eq!((member.character, member.role), (invited, TANK));
+    }
+
+    #[test]
+    fn a_player_that_cannot_come_or_declines_gives_the_leader_the_reason() {
+        const MANUAL_REJECT: u8 = 0;
+        const TOP_LEVEL: u32 = 65;
+        let (leader, invited) = (character(1), character(2));
+        let declined = |world: &mut SocialWorld, reason: u8| {
+            let effects = invite(world, 1, 2);
+            assert_eq!(
+                pushes_for(&effects, leader),
+                [
+                    GroupFinderPush::AddMemberSuccess,
+                    GroupFinderPush::InviteDeclined { reason }
+                ]
+            );
+            assert!(pushes_for(&effects, invited).is_empty());
+        };
+        let two = |min_level: u32| {
+            let mut world = grouped(3, 1);
+            let lobby = listed(&mut world, min_level);
+            (world, lobby)
+        };
+        let (mut world, _) = two(TOP_LEVEL + 1);
+        declined(&mut world, DECLINE_REASON_REQUIREMENTS_NOT_MET);
+
+        let (mut world, _) = two(1);
+        world
+            .people
+            .get_mut(&invited)
+            .expect("a player")
+            .blocks
+            .insert(leader);
+        declined(&mut world, DECLINE_REASON_ON_BLOCKED_LIST);
+
+        let (mut world, _) = two(1);
+        let own = GroupFinderCall::CreateGroup {
+            metadata: metadata(),
+            role: 4,
+            role_sets: Vec::new(),
+        };
+        send(&mut world, 2, own);
+        declined(&mut world, DECLINE_REASON_ALREADY_IN_LOBBY);
+
+        let (mut world, lobby) = two(1);
+        invite(&mut world, 1, 2);
+        let decline = GroupFinderCall::DeclineApplicationInvite {
+            group_id: *lobby.as_bytes(),
+            application_id: invited.hyphenated().to_string(),
+            reason: MANUAL_REJECT,
+        };
+        let effects = send(&mut world, 2, decline);
+        assert_eq!(
+            pushes_for(&effects, leader),
+            [GroupFinderPush::InviteDeclined {
+                reason: MANUAL_REJECT
+            }]
+        );
+        assert!(
+            world.group_finder_lobbies[&lobby].applications.is_empty(),
+            "the invite is gone"
+        );
     }
 
     #[test]

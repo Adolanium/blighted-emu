@@ -135,9 +135,7 @@ use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
 use super::gates::merge_members;
 use super::shot_entity::ProjectileSpawn;
 use super::siege_structures::{NO_INTERACTORS, StructureBody, StructureRun, spawn_members};
-use super::turrets::{
-    ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED, turret_ownership,
-};
+use super::turrets::{ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED};
 use super::war_fight::replace_member;
 use super::{Player, SimWorld, gather_answer, send_now, unix_ns};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -353,10 +351,7 @@ fn completed_member(component: u64) -> BundleMember {
 /// The resting ownership of a level structure (module doc, **Level structures**): no company,
 /// no owner, rule [`LEVEL_PERMISSION_RULE`], raid 0, faction 0.
 pub(super) fn level_ownership() -> OwnershipState {
-    OwnershipState {
-        permission_rule: Some(LEVEL_PERMISSION_RULE),
-        ..turret_ownership(&nw_messages::ClaimOwner::NONE)
-    }
+    OwnershipState::unowned(LEVEL_PERMISSION_RULE)
 }
 
 /// The turn of `structure`: the rotation of its retail place member.
@@ -1360,19 +1355,19 @@ mod tests {
              "template": null, "trigger": facet(TRIGGER), "use_timers": [],
              "drop": {"projectile": {"asset": BARREL_ASSET, "component": 2, "ranged_attack": 531,
                       "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
-                      "spawner_facet": facet(SPAWNER), "pour": {"component": POUR_COMPONENT, "delay_s": 0.3}},
+                      "spawner_facet": facet(SPAWNER), "pour": {"component": POUR_COMPONENT, "delay_s": 0.3, "on_open": true}},
              "area": {"asset": BARREL_AREA_ASSET, "ownership_component": 3, "position_component": 1,
-                      "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                      "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                       "radius_m": 5.0, "once": false,
                       "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
                       "effects": []}},
             {"asset": HORN_ASSET, "slice": "slices/structures/siege/support/support_t2_hornofresilience.dynamicslice",
              "template": null, "trigger": facet(TRIGGER),
-             "use_timers": [{"component": 17, "delay_s": 7.0}, {"component": 18, "delay_s": 7.0},
-                            {"component": 19, "delay_s": 10.0}, {"component": 20, "delay_s": 90.0}],
+             "use_timers": [{"component": 17, "delay_s": 7.0, "on_open": true}, {"component": 18, "delay_s": 7.0, "on_open": true},
+                            {"component": 19, "delay_s": 10.0, "on_open": true}, {"component": 20, "delay_s": 90.0, "on_open": true}],
              "drop": null,
              "area": {"asset": HORN_AREA_ASSET, "ownership_component": 1, "position_component": 2,
-                      "timers": [{"component": 3, "delay_s": 1.0}], "radius_m": 40.0, "once": true, "damage": null,
+                      "timers": [{"component": 3, "delay_s": 1.0, "on_open": true}], "radius_m": 40.0, "once": true, "damage": null,
                       "effects": [HORN_EFFECT]}}
         ])
     }

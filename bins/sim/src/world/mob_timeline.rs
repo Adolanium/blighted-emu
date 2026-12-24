@@ -300,6 +300,8 @@ pub(super) struct TreePose {
     pub(super) tags: [u8; FRAG_TAGS_LEN],
     /// Where it faces, once it turned or moved.
     pub(super) facing: Option<f32>,
+    /// It was summoned and stood up: its spawn fragment is over.
+    pub(super) stood_up: bool,
 }
 
 /// One fragment of a creature: its fragment and action numbers and the last byte of its entry.
@@ -1029,7 +1031,7 @@ impl MobTimeline {
                 .speed_switch
                 .filter(|switch| now_ms >= switch.at_ms)
                 .map_or(entry, |switch| entry.at_speed(switch.speed)),
-            ticks: self.ticks_at(now_ms),
+            ticks: self.shown_ticks(now_ms, Some(animations)),
             tags: match (self.tree_tags, self.alert, self.phase_two) {
                 (Some(tags), _, _) => tags,
                 (None, false, _) => animations.calm_tags,
@@ -1039,6 +1041,16 @@ impl MobTimeline {
         }
     }
 
+    /// [`Self::ticks_at`], for a dead mob at most the last tick of its death
+    /// ([`Animations::death_ticks`]).
+    fn shown_ticks(&self, now_ms: u64, animations: Option<&Animations>) -> u32 {
+        let end = animations
+            .filter(|_| self.fragment == Fragment::Death)
+            .and_then(|animations| animations.death_ticks);
+        let ticks = self.ticks_at(now_ms);
+        end.map_or(ticks, |end| ticks.min(end))
+    }
+
     /// The fragment of a mob in `pose` at `now_ms`.
     fn fragment_at(&self, pose: &MobPose, now_ms: u64) -> Fragment {
         if let Some(tree) = pose.tree {
@@ -1046,7 +1058,7 @@ impl MobTimeline {
                 Fragment::Death
             } else if let Some((reaction, _)) = self.reaction.filter(|(_, until)| now_ms < *until) {
                 reaction
-            } else if now_ms.saturating_sub(self.born_ms) < SPAWN_MS {
+            } else if !tree.stood_up && now_ms.saturating_sub(self.born_ms) < SPAWN_MS {
                 Fragment::Spawn
             } else {
                 tree.entry.map_or(Fragment::Idle, Fragment::Tree)
@@ -1284,18 +1296,21 @@ impl MobTimeline {
         if let Some(switch) = self.speed_switch.as_mut().filter(|_| switching) {
             switch.sent = true;
         }
-        let ticks = self.ticks_at(now_ms);
+        let ticks = self.shown_ticks(now_ms, animations);
         let high_changed = ticks >> u8::BITS != self.ticks >> u8::BITS;
         // A dead mob's states carry the ticks until its death fragment ends, then only the number
         // and time (retail sailor to tick 0x38, legionnaire 0x32; without them the client played
-        // the death again at each state, live 2026-09-18).
+        // the death again at each state, live 2026-09-18). The last tick always goes out: in retail
+        // all five known deaths end on theirs. Without it every other corpse got up and fell again
+        // (live 2026-12-23): a state each two ticks goes past an odd end.
         let scope = animations.and_then(|animations| {
             if changed || switching {
                 Some(StepScope::Changed(
                     self.animation(animations, now_ms, facing_gap),
                 ))
             } else {
-                let playing = !pose.dead || animations.death_ticks.is_none_or(|end| ticks <= end);
+                let playing =
+                    !pose.dead || animations.death_ticks.is_none_or(|end| self.ticks < end);
                 playing.then_some(StepScope::Ticks {
                     ticks,
                     high_changed,
@@ -1480,11 +1495,9 @@ mod tests {
         }
     }
 
-    /// The creature animation rows of the tutorial's creatures and the beach boar (made by
-    /// `content-tool creature-animations` from build 25810808).
+    /// The installed creature animation table.
     fn table() -> CreatureAnimations {
-        CreatureAnimations::parse(include_str!("testdata/creature-animations-tutorial.json"))
-            .expect("fixture")
+        CreatureAnimations::load(&nw_content::layout::repo_layout()).expect("creature animations")
     }
 
     fn creature(retail: &RetailCreature) -> Animations {
@@ -1537,7 +1550,6 @@ mod tests {
             collider_offset_mm: None,
             collider_line_mm: None,
             hit_volumes: Vec::new(),
-            skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,
@@ -1760,10 +1772,20 @@ mod tests {
     }
 
     #[test]
-    fn every_fixture_creature_has_animations() {
+    fn every_creature_with_a_spawn_and_an_idle_has_animations() {
         let table = table();
         let animations = animations_of(&table);
-        assert_eq!(animations.len(), table.len());
+        // turrets, hazards and boss helpers of the game data have no spawn or no idle
+        for (asset, creature) in table.iter() {
+            let stands = [Role::Spawn, Role::Idle]
+                .into_iter()
+                .all(|role| role.by_rule(creature).is_some());
+            assert!(
+                !stands || animations.contains_key(asset),
+                "{}",
+                creature.slice
+            );
+        }
         for retail in &RETAIL_CREATURES {
             assert!(animations.contains_key(&retail.asset));
         }
@@ -2284,15 +2306,19 @@ mod tests {
             "the death fragment's ticks go on"
         );
         let death_ms = u64::from(SAILOR_DEATH_TICKS) * MS_PER_SECOND / TICKS_PER_SECOND;
-        let after = track
-            .advance(
-                later + TICK_MS + death_ms + DEAD_STATE_MS,
-                &dead,
-                Some(&sailor),
-            )
-            .step
-            .expect("due");
-        assert_eq!(after.scope, None, "then only the clock");
+        let mut scope_at = |now_ms: u64| {
+            let step = track.advance(now_ms, &dead, Some(&sailor)).step;
+            step.expect("due").scope
+        };
+        let ended = later + TICK_MS + death_ms + DEAD_STATE_MS;
+        assert!(
+            matches!(
+                scope_at(ended),
+                Some(StepScope::Ticks { ticks, .. }) if ticks == SAILOR_DEATH_TICKS
+            ),
+            "the last tick"
+        );
+        assert_eq!(scope_at(ended + DEAD_STATE_MS), None, "then only the clock");
         track = MobTrack::default();
         let again = track.advance(later, &idle, None);
         assert_eq!(
@@ -2300,6 +2326,37 @@ mod tests {
             (CARD_STATE_ID, true),
             "a forgotten mob starts over"
         );
+    }
+
+    /// The last tick of a death goes out whatever the time of the states: retail's five known
+    /// deaths all end on theirs (dead-mob note), and a corpse whose last tick stays out gets up and
+    /// falls again (live 2026-12-23, wolves).
+    #[test]
+    fn a_dead_mob_s_last_death_tick_always_goes_out() {
+        const FRAMES: u64 = 200;
+        const FRAME_STEPS_MS: [u64; 3] = [33, 34, 50];
+        let sailor = sailor();
+        let dead = MobPose {
+            dead: true,
+            ..pose(1.0, false)
+        };
+        for frame_ms in FRAME_STEPS_MS {
+            for died_ms in 0..DEAD_STATE_MS {
+                let mut track = MobTrack::default();
+                track.advance(START, &pose(1.0, false), Some(&sailor));
+                let sent: Vec<u32> = (0..FRAMES)
+                    .filter_map(|frame| {
+                        let now_ms = START + SPAWN_MS + died_ms + frame * frame_ms;
+                        match track.advance(now_ms, &dead, Some(&sailor)).step?.scope? {
+                            StepScope::Ticks { ticks, .. } => Some(ticks),
+                            StepScope::Changed(_) => None,
+                        }
+                    })
+                    .collect();
+                assert_eq!(sent.last(), Some(&SAILOR_DEATH_TICKS), "{frame_ms} ms");
+                assert!(sent.is_sorted_by(|one, next| one < next), "once: {sent:?}");
+            }
+        }
     }
 
     /// A boar that runs its tree, playing `entry` with the tags `tags`.
@@ -2313,8 +2370,27 @@ mod tests {
                 entry,
                 tags,
                 facing,
+                stood_up: false,
             }),
             ..pose(1.0, true)
+        }
+    }
+
+    /// Retail's called beetle charges 0.6 s after it came (four calls in three ledgers), while our
+    /// spawn fragment still played.
+    #[test]
+    fn a_summoned_mob_that_stood_up_shows_its_action() {
+        const STANDS_UP_MS: u64 = 600;
+        const CHARGE: TreeEntry = TreeEntry {
+            fragment: 23,
+            action: 9,
+            serial: 1,
+        };
+        for (stood_up, shown) in [(false, Fragment::Spawn), (true, Fragment::Tree(CHARGE))] {
+            let mut pose = tree_pose(Some(CHARGE), [0; FRAG_TAGS_LEN], None);
+            pose.tree.as_mut().expect("a tree").stood_up = stood_up;
+            let timeline = MobTimeline::new(START, pose.position);
+            assert_eq!(timeline.fragment_at(&pose, START + STANDS_UP_MS), shown);
         }
     }
 

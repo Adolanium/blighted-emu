@@ -39,10 +39,10 @@ use nw_formats::azcs::{decode_azcs, is_azcs};
 use nw_formats::caf::Caf;
 use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
-    ActionList, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid, Condition,
-    EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase, GridList,
-    MannequinError, Node as XmlNode, StaminaActivities, StatusTest, TagCase, TagChange, parse_tree,
-    same_condition_name,
+    ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
+    Condition, EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase,
+    GridList, MannequinError, Node as XmlNode, StaminaActivities, StatusTest, TagCase, TagChange,
+    parse_tree, same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -57,7 +57,7 @@ use nw_world::stations::OWNERSHIP;
 use crate::creature_animations::{read_databases, read_entries, text_of, weapon_item};
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
-use crate::melee_shapes::root_path_on;
+use crate::melee_shapes::{RootPath, root_path_on};
 use crate::player_attacks::{
     RANGED_ATTACK_DATABASE, RANGED_CLIP, ranged_attack_entries, ranged_attacks, root_motion,
     slice_flight,
@@ -79,7 +79,7 @@ pub const SERVER_PAK_BUILD_DATE: &str = "2024-02-13";
 /// The environment variable that names the Server.pak file of `content-tool`.
 pub const SERVER_PAK_ENV: &str = "NW_SERVER_PAK";
 /// The `CAGE-RangedAttack` parameter that names the projectile slice.
-const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
+pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 /// The folder of the dynamic slices in the asset catalog.
 const SLICES_FOLDER: &str = "slices/";
 /// The column of a damage table's row ids.
@@ -89,13 +89,13 @@ const DAMAGE_ID_COLUMN: &str = "DamageID";
 /// class 16 member, 2 in `corrupted_miner_bomb.dynamicslice`, 1 in
 /// `corrupted_firstmate_anchor_projectile.dynamicslice`, as newchar-retail-2026-09-18 sent them
 /// at 802.637 s and 1247.540 s).
-const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
+pub(crate) const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
     0x56, 0x37, 0x15, 0x8a, 0x9a, 0xe1, 0x41, 0xa7, 0xa5, 0xc0, 0xd0, 0x7a, 0x76, 0x11, 0x6e, 0xaf,
 ];
 /// The projectile component's slice to spawn where it hits.
 const SPAWN_ON_HIT: &str = "m_spawnOnHitAsset";
 /// The projectile component's stay after a hit.
-const STUCK_LIFETIME: &str = "m_stuckLifetime";
+pub(crate) const STUCK_LIFETIME: &str = "m_stuckLifetime";
 /// A damage component's hit (Observed in the grenadier bomb's explosion and the anchor's impact:
 /// `m_damageData` > `m_damageDataTable`, `m_damageDataEntry`; the radius of its `m_shape`).
 const DAMAGE_DATA: &str = "m_damageData";
@@ -1001,20 +1001,86 @@ impl RootClips {
         Ok(Self { clips, roots })
     }
 
-    /// The root motion of `fragment`, of length `length`: the root path of its main animation
-    /// when it moves; `None` for a fragment that loops or whose length is not one time, whose
-    /// main animation is not a read `.caf` (a blend space), or whose clip has no root track.
-    fn motion(&self, fragment: &Fragment, length: &FragmentLength) -> Option<AttackMotion> {
+    /// The root motion of `fragment`, of length `length`: the root paths of its main animation
+    /// and of the ones after it in the layer, each from where the one before ended; `None` for a
+    /// fragment that loops, whose length is not one time or whose root stays, and when the main
+    /// animation is not a read `.caf` (a blend space) or has no root track.
+    ///
+    /// Observed (four retail beetles, `Attack_Scarab_Charge`: a start, a loop and an end): the
+    /// body moves on through all three, 7 to 8 m; the start alone gives 1 m.
+    fn motion(
+        &self,
+        fragment: &Fragment,
+        length: &FragmentLength,
+        lengths: &ClipLengths,
+    ) -> Option<AttackMotion> {
         let FragmentLength::Seconds(length_s) = length else {
             return None;
         };
-        let clip = fragment.main_animation()?;
+        let length_s = f64::from(*length_s);
+        let main = fragment.main_animation()?;
+        let layer = fragment
+            .anim_layers
+            .iter()
+            .position(|layer| layer.iter().any(|clip| std::ptr::eq(clip, main)))?;
+        let timed = timed_layer(fragment, layer, lengths);
+        let clips = timed.anim_layers.first()?;
+        let first = clips.iter().position(|clip| clip.name == main.name)?;
+        let (step_s, mut path) = self.root_path(&clips[first], length_s)?;
+        // Without the clip lengths nobody knows when the later ones start.
+        if !timed.awaits_clip_lengths {
+            for clip in &clips[first + 1..] {
+                if let Some(next) = self.root_path(clip, length_s) {
+                    append_path(&mut path, next, clip.start_s);
+                }
+            }
+        }
+        root_motion((step_s, path))
+    }
+
+    /// The root path of `clip` over a fragment of `length_s`, still from the clip's end on.
+    fn root_path(&self, clip: &AnimClip, length_s: f64) -> Option<(f64, RootPath)> {
         let caf = self.clips.get(&clip.name.to_lowercase())?;
         let skeleton = caf.tracks.keys().find_map(|id| self.roots.get(id))?;
-        root_path_on(skeleton, caf, clip, f64::from(*length_s))
-            .ok()
-            .and_then(root_motion)
+        let (step_s, mut path) = root_path_on(skeleton, caf, clip, length_s).ok()?;
+        if let Some(end_s) = clip.end_s {
+            // the frame at the end counts, whatever the rounding of its time
+            let ended = path.partition_point(|(time_s, _)| *time_s < end_s + step_s / 2.0);
+            let end = path[..ended].last().map_or([0.0; 2], |(_, at)| *at);
+            path[ended..].iter_mut().for_each(|(_, at)| *at = end);
+        }
+        Some((step_s, path))
     }
+}
+
+/// Adds the way of the clip that starts at `start_s` (its path `next`, a step each `step_s`) to
+/// `path`.
+fn append_path(path: &mut RootPath, (step_s, next): (f64, RootPath), start_s: f64) {
+    for (time_s, at) in path.iter_mut().filter(|(time_s, _)| *time_s > start_s) {
+        // A fragment is a few seconds long.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step = (*time_s / step_s).round() as usize;
+        if let Some((_, went)) = next.get(step).or(next.last()) {
+            at[0] += went[0];
+            at[1] += went[1];
+        }
+    }
+}
+
+/// Layer `layer` of `fragment` alone, with its chained clips timed by `lengths`.
+fn timed_layer(fragment: &Fragment, layer: usize, lengths: &ClipLengths) -> Fragment {
+    let mut alone = Fragment {
+        anim_layers: fragment
+            .anim_layers
+            .get(layer)
+            .cloned()
+            .into_iter()
+            .collect(),
+        layer_ends_s: vec![fragment.layer_ends_s.get(layer).copied().flatten()],
+        ..Fragment::default()
+    };
+    alone.time_chained_clips(&|name| lengths.get(&name.to_lowercase()).ok());
+    alone
 }
 
 /// The example clips of a blend space on `DesiredFacing`: the facing (radians) and the length
@@ -1229,15 +1295,10 @@ pub(crate) fn fragment_length(
     fragment: &Fragment,
     lengths: &ClipLengths,
 ) -> Result<FragmentLength, String> {
-    let Some(layer) = fragment.anim_layers.first() else {
+    if fragment.anim_layers.is_empty() {
         return Err("no animation layer".to_owned());
-    };
-    let mut base = Fragment {
-        anim_layers: vec![layer.clone()],
-        layer_ends_s: vec![fragment.layer_ends_s.first().copied().flatten()],
-        ..Fragment::default()
-    };
-    base.time_chained_clips(&|name| lengths.get(&name.to_lowercase()).ok());
+    }
+    let base = timed_layer(fragment, 0, lengths);
     if base.awaits_clip_lengths {
         return Err("a chained clip follows a clip of no known end".to_owned());
     }
@@ -1589,7 +1650,7 @@ pub fn build_ai_data(
         }
     }
 
-    // The main animations of the entries of the actions that the animation's root moves.
+    // The animations of the entries of the actions that the animation's root moves.
     let motion_fragments: HashSet<&str> = lists
         .values()
         .flat_map(|list| &list.actions)
@@ -1607,7 +1668,7 @@ pub fn build_ai_data(
         .values()
         .flat_map(|database| &database.fragments)
         .filter(|fragment| motion_fragments.contains(fragment.name.as_str()))
-        .filter_map(Fragment::main_animation)
+        .flat_map(|fragment| fragment.anim_layers.iter().flatten())
         .map(|clip| clip.name.to_lowercase())
         .collect();
     let roots = RootClips::read(source, game_dir, &root_clip_names)?;
@@ -2441,7 +2502,7 @@ impl CageBuilder<'_> {
                     FragmentLength::Unknown
                 });
                 let root_motion = moves
-                    .then(|| self.roots.motion(procedural, &length))
+                    .then(|| self.roots.motion(procedural, &length, self.lengths))
                     .flatten();
                 variants.push(FragmentVariant {
                     tags: procedural
@@ -2478,7 +2539,7 @@ impl CageBuilder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_ai::classes::{CLASSES, Class};
 
     use super::*;
@@ -2920,7 +2981,10 @@ mod tests {
              <Fragment Tags=\"Armadillo\"><AnimLayer><Blend ExitTime=\"0\"/>\
              <Animation name=\"still\"/></AnimLayer></Fragment>\
              <Fragment Tags=\"Loop\"><AnimLayer><Blend ExitTime=\"0\"/>\
-             <Animation name=\"swing\" flags=\"Loop\"/></AnimLayer></Fragment></Attack_Gore>\
+             <Animation name=\"swing\" flags=\"Loop\"/></AnimLayer></Fragment>\
+             <Fragment Tags=\"Chain\"><AnimLayer><Blend ExitTime=\"0\"/>\
+             <Animation name=\"swing\"/><Blend ExitTime=\"-1\"/>\
+             <Animation name=\"swing\"/></AnimLayer></Fragment></Attack_Gore>\
              <r_R2_F><Fragment Tags=\"\"><AnimLayer><Blend ExitTime=\"0\"/>\
              <Animation name=\"swing\"/></AnimLayer></Fragment></r_R2_F>\
              </FragmentList></AnimDB>",
@@ -2969,6 +3033,9 @@ mod tests {
         );
         assert_eq!(gore.variants[1].root_motion, None, "a root that stays");
         assert_eq!(gore.variants[2].root_motion, None, "a loop");
+        let chained = gore.variants[3].root_motion.as_ref().expect("it moves");
+        let end = chained.offsets.last().expect("an end");
+        assert!((end[1] - 2.0).abs() < 1e-3, "both animations: {end:?}");
         assert!(
             gore.weapon_variants
                 .iter()
@@ -3519,7 +3586,7 @@ mod tests {
 
     /// An asset reference as `m_spawnOnHitAsset` holds it (Observed in
     /// `drowned_miner_bomb.dynamicslice`): the GUID, then at byte 48 the length of the path hint.
-    fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
+    pub(crate) fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
         const HINT_LENGTH_AT: usize = 48;
         let mut value = guid.to_vec();
         value.resize(HINT_LENGTH_AT, 0);

@@ -10,7 +10,8 @@ pub mod ai_data;
 mod ai_replay;
 pub mod ai_trace;
 pub mod alias_spawners;
-pub mod breach_tiers;
+mod body_times;
+mod breach_difficulty;
 pub mod build;
 pub mod camp_slices;
 pub mod capture;
@@ -23,24 +24,31 @@ pub mod combat;
 pub mod content;
 pub mod creature_animations;
 pub mod distribution;
+pub mod dungeon_entrances;
 pub mod dungeon_gates;
 pub mod dungeon_scripts;
 pub mod dungeon_trace;
 pub mod effect_areas;
+pub mod encounter_slices;
 pub mod error;
 pub mod extra_members;
-pub mod ftue_entities;
+mod gatherable_states;
 pub mod hit_volumes;
+pub mod install_build;
 pub mod interaction_animations;
+pub mod invasion_forts;
 pub mod item_icons;
+pub mod judge;
 pub mod leaderboards;
 pub mod level_doors;
 pub mod map_cut;
 pub mod map_tiles;
 pub mod melee_shapes;
-pub mod mob_prefab_slices;
+mod minions;
 pub mod mob_prefabs;
 pub mod music_charts;
+mod object_scripts;
+pub mod outpost_structures;
 pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;
@@ -51,12 +59,17 @@ pub mod quest_guide;
 pub mod quest_volumes;
 pub mod quick_courses;
 pub mod random_encounters;
-pub mod realm_pack;
 pub mod roads;
 pub mod seasonal_spawns;
+pub mod shot_entities;
 pub mod slayer_recipes;
+mod slice_events;
 pub mod slice_meta;
+pub mod slice_spawns;
+pub mod slice_states;
 pub mod source;
+pub mod spawner_buckets;
+pub mod spell_slices;
 pub mod stand_in_trees;
 pub mod station_buildings;
 pub mod store;
@@ -65,6 +78,9 @@ pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
 pub mod tile_ways;
+pub mod town_stations;
+pub mod tutorial_entities;
+pub mod war_forts;
 pub mod water;
 pub mod way_map;
 mod way_pads;
@@ -90,6 +106,7 @@ mod local_data_tests {
     use crate::source::{GameSource, SourceError};
     use crate::world::{LEVELS_PREFIX, run_world};
     use nw_content::client_build::load_client_build;
+    use nw_content::player_attacks::PlayerAttacks;
 
     const TIMELINE_EXTENSION: &str = ".timeline";
     const METADATA_EXTENSION: &str = ".metadata";
@@ -339,7 +356,7 @@ mod local_data_tests {
     }
 
     #[test]
-    fn the_player_attack_table_of_the_paks_is_the_committed_one() {
+    fn the_player_attack_table_of_the_paks_is_the_built_one() {
         let tables = nw_content::ContentBundle::load(&repo_layout())
             .unwrap()
             .tables;
@@ -369,13 +386,9 @@ mod local_data_tests {
             Some("righthandattach")
         );
         let (stances, _) = crate::player_attacks::build_stances(&sources, &rows, &tables);
-        let committed: Vec<nw_content::player_attacks::Stance> = serde_json::from_str(
-            &std::fs::read_to_string(
-                repo_root().join("bins/sim/src/world/testdata/player-attacks-25810808.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stances, committed);
+        assert_eq!(
+            PlayerAttacks::of_stances(stances),
+            PlayerAttacks::load(&repo_layout()).unwrap()
+        );
     }
 }

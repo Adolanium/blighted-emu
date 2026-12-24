@@ -10,6 +10,7 @@
 //! Only `pos10` (slot 0, child 27) is kept as a value. The rest is skipped, and the body keeps
 //! its exact bytes, so a read and write gives the same bytes.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::client_input::{InputPosition, SlayerInput};
@@ -1797,6 +1798,29 @@ impl AlcState {
         )
     }
 
+    /// The state of an awake mob at rest at the origin with `stamina_segments` of its guard
+    /// ([`stamina_segments`]): the body [`Self::mob_first`] and [`Self::mob_spawn_card`] write a
+    /// mob's place, time and animation over. The children of a fresh card
+    /// ([`FRESH_CARD_VALUES`]), the scope time in its four parts, the flags of a mob past its
+    /// card ([`awake_data_bits`]) and the shape cast filter of one.
+    pub fn mob_at_rest(stamina_segments: u8) -> Self {
+        let origin = InputPosition::ORIGIN;
+        let mut children: BTreeMap<usize, Vec<u8>> = FRESH_CARD_VALUES
+            .iter()
+            .map(|(child, bytes)| (*child, bytes.to_vec()))
+            .collect();
+        children.extend(position_children(origin));
+        children.extend(scope_time_children(0, true));
+        children.extend(awake_data_bits());
+        children.extend([
+            (ROTATION_CHILD, rotation_bytes(NORTH)),
+            (SHAPE_CAST_FILTER_CHILD, MOB_SHAPE_CAST_FILTER.to_vec()),
+            (STAMINA_SEGMENTS_CHILD, vec![stamina_segments]),
+            (QUANTIZATION_CHILD, NORMAL_QUANTIZATION_BYTES.to_vec()),
+        ]);
+        Self::of_slot0(children.into_iter().collect(), Some(origin))
+    }
+
     /// The same body as the first state of a mob at `pos`, with the number and clock of `stamp`
     /// and, when known, its facing and animation: a retail first state of a mob, moved to another spawn
     /// point and to this server's clock. Its offset from `pos10` becomes none. A child that the
@@ -2722,11 +2746,18 @@ const FRESH_CARD_VALUES: [(usize, &[u8]); 21] = [
     (42, &[0x10]),
     (43, &[0]),
     (45, &[0]),
-    (46, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
+    (SHAPE_CAST_FILTER_CHILD, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
     (47, &[0]),
 ];
 /// A `frag` of zeros.
 const ZERO_FRAG: [u8; FRAG_LEN] = [0; FRAG_LEN];
+/// `shapeCastFilter` (child 46; [`PLAYER_SHAPE_CAST_FILTER`]).
+const SHAPE_CAST_FILTER_CHILD: usize = 46;
+/// The shape cast filter of a mob past its spawn card, 400,634,847 prefix-coded (Observed on
+/// every retail card of a mob already alive; a fresh card has the player's).
+const MOB_SHAPE_CAST_FILTER: [u8; 5] = [0xf7, 0x7b, 0x26, 0xfc, 0x02];
+/// The facing of a mob at rest: north.
+const NORTH: f32 = 0.0;
 /// The retail child 46 (`shapeCastFilter`: entry 46 of the slot-0 field table of the ALC
 /// constructor `FUN_142a36d50`, where entry 44 is `segmentedStamina`) of every first own ALC
 /// (315 of 315 logins).
@@ -2779,7 +2810,7 @@ const MIGRATION_SLOT0: [(usize, &[u8]); 14] = [
     (DATA_BITS_HIGH_CHILD, &[MIGRATION_DATA_BITS_HIGH]),
     (STAMINA_SEGMENTS_CHILD, &[PLAYER_STAMINA_SEGMENTS]),
     (GRIT_BREAKS_CHILD, &[0]),
-    (46, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
+    (SHAPE_CAST_FILTER_CHILD, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
     (SLAYER_LAYERS_CHILD, &[0]),
     (QUANTIZATION_CHILD, &NORMAL_QUANTIZATION_BYTES),
 ];
@@ -2856,7 +2887,7 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (POSTURE_CHILD, FirstPosture),
     (STAMINA_SEGMENTS_CHILD, Byte(PLAYER_STAMINA_SEGMENTS)),
     (GRIT_BREAKS_CHILD, Byte(0)),
-    (46, Prefixed(PLAYER_SHAPE_CAST_FILTER)),
+    (SHAPE_CAST_FILTER_CHILD, Prefixed(PLAYER_SHAPE_CAST_FILTER)),
     (SLAYER_LAYERS_CHILD, Byte(CARRIED_SLAYER_LAYERS)),
     (48, Prefixed(0)),
     (QUANTIZATION_CHILD, Float(NORMAL_QUANTIZATION)),
@@ -4426,6 +4457,30 @@ mod tests {
             child(&card, DATA_BITS_HIGH_CHILD),
             Some(vec![MOB_DATA_BITS_HIGH])
         );
+    }
+
+    #[test]
+    fn a_mob_at_rest_gives_a_whole_card_and_keeps_its_stamina() {
+        const SEGMENTS: u8 = 10;
+        let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
+        let rest = AlcState::mob_at_rest(SEGMENTS);
+        assert_eq!(
+            AlcState::read(&mut Reader::new(&rest.bytes)).expect("read"),
+            rest
+        );
+        let at = InputPosition::from_metres(467.617, 846.008, 89.42).expect("position");
+        let card = rest.mob_spawn_card(at).expect("a card");
+        for index in 0..=QUANTIZATION_CHILD {
+            let sent = child(&card, index);
+            if index != ROTATION_CHILD
+                && index != POS10_CHILD
+                && index != STAMINA_SEGMENTS_CHILD
+                && child(&fresh, index).is_some()
+            {
+                assert_eq!(sent, child(&fresh, index), "child {index}");
+            }
+        }
+        assert_eq!(child(&card, STAMINA_SEGMENTS_CHILD), Some(vec![SEGMENTS]));
     }
 
     #[test]

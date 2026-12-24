@@ -3904,7 +3904,7 @@ impl SimWorld {
                                 let spawns_object =
                                     encounter.targets.get(spawn.target).is_some_and(|target| {
                                         target.slices.iter().any(|slice| {
-                                            self.encounter_objects.is_kind(&slice.path)
+                                            self.encounter_objects.spawns_object(slice)
                                         })
                                     });
                                 let spawned_at = if spawn.locations.is_empty() {
@@ -5978,6 +5978,9 @@ mod tests {
                             [0.0, 0.0, 1.0, 184.5],
                         ],
                     },
+                    off: false,
+                    script: 0,
+                    struck: false,
                 }],
                 ..LevelScript::default()
             },
@@ -6750,9 +6753,8 @@ mod tests {
         content.gather_rules = GatherRules::build([(
             FIRE.to_owned(),
             GatherRule {
-                required_rank: 0,
                 required_item: Some((WATER_ITEM.to_owned(), WATER_FOR_A_FIRE)),
-                ffa_flag_required: false,
+                ..GatherRule::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -7403,7 +7405,7 @@ mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             lowercase_crc32(TEST_MOB),
             hex::encode(PIG_ASSET)
         );
@@ -7425,7 +7427,6 @@ mod tests {
                     collider_offset_mm: None,
                     collider_line_mm: None,
                     hit_volumes: Vec::new(),
-                    skinnable: true,
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),
                     weapon_animation_database: None,
@@ -7918,8 +7919,7 @@ mod tests {
             TREE.to_owned(),
             nw_content::gathering::GatherRule {
                 required_rank: 1,
-                required_item: None,
-                ffa_flag_required: false,
+                ..Default::default()
             },
         )]);
         world.content = Arc::new(content);

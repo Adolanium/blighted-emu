@@ -7,7 +7,7 @@
 //!
 //! Labels: **Observed**, **Inferred**, **Unknown**.
 //!
-//! - Mob (Observed, the rule of `ftue_entities`): a bundle group whose spawn card names an asset
+//! - Mob (Observed): a bundle group whose spawn card names an asset
 //!   other than the player slice and a `GdeRef`, with a vitals id in the same group. Its lifetime
 //!   is one `(connection context, interest)` slot from that card until the slot is stopped by the
 //!   bundle index block, another mob's card takes the slot, the connection starts again, or the
@@ -19,8 +19,8 @@
 //!   reads, from the payload start; a member of a class that only [`extra_members`] reads is
 //!   passed with it, and the walk goes on in the same group. Where neither reads a member, the
 //!   walk looks for the next group one byte at a time and takes it when its first group is whole
-//!   and ends at a group boundary (the rule of `ftue_entities`, whose walker is private, so this
-//!   module has its own smallest one).
+//!   and ends at a group boundary (this
+//!   module has its own small walker).
 //! - State number (Observed: client text "Absolute portion in delta compression"; own-player
 //!   position note): `idAbs` (child 25) is the high byte, `idRel` (child 0) the low byte; a child
 //!   that a state does not send keeps its last value.
@@ -63,13 +63,12 @@ use std::path::{Path, PathBuf};
 
 use nw_capture::{Decoder, SERVER_TO_CLIENT, ledger_records};
 use nw_content::creature_animations::CreatureRow;
-use nw_content::ftue_entities::{FACET_LEN, GDE_REF_LEN, facet_of};
 use nw_messages::{
     AlcState, BodyCodec, BundleMember, BundlePayload, DEPLETED_GATHERABLE,
     GdeMetadataReplicatedState, InputPosition, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
     LOCAL_PLAYER_INTEREST, MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET,
-    POS_REL_CHILD, REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags, ReplicatedStateBundle,
-    ScopeEntry, Writer, facet_of_raw_id,
+    POS_REL_CHILD, RAW_ID_LEN, REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags,
+    ReplicatedStateBundle, ScopeEntry, Writer, facet_of_raw_id,
 };
 use nw_reflect::decode_type_id;
 use serde::Serialize;
@@ -593,7 +592,7 @@ pub(crate) struct AlcTrack {
 struct LiveMob {
     /// Index in the trace.
     index: usize,
-    gde_ref: [u8; GDE_REF_LEN],
+    gde_ref: [u8; RAW_ID_LEN],
     /// The component of its ALC member, once seen.
     alc_component: Option<u64>,
     alc: AlcTrack,
@@ -604,7 +603,7 @@ struct LiveMob {
 struct LiveGatherable {
     /// Index in the trace.
     index: usize,
-    gde_ref: [u8; GDE_REF_LEN],
+    gde_ref: [u8; RAW_ID_LEN],
 }
 
 /// The walk of one ledger.
@@ -615,7 +614,7 @@ struct Tracer<'a> {
     /// The own player's ALC values, by connection context.
     own: HashMap<u64, AlcTrack>,
     /// Mob index by facet entity, the newest lifetime.
-    facets: HashMap<[u8; FACET_LEN], usize>,
+    facets: HashMap<u64, usize>,
     /// The interest of the group that carries the own mount state, once a ride was sent.
     own_mount_interest: Option<u16>,
     trace: AiTrace,
@@ -751,7 +750,7 @@ impl<'a> Tracer<'a> {
             depleted_ms: None,
             samples: Vec::new(),
         });
-        self.facets.insert(facet_of(&gde_ref), index);
+        self.facets.insert(facet_of_raw_id(&gde_ref), index);
         self.live.insert(
             slot,
             LiveMob {
@@ -893,15 +892,14 @@ impl<'a> Tracer<'a> {
         let Ok(damage) = OnDamageMsg::decode(body) else {
             return;
         };
-        let facet = damage.u64_c.to_be_bytes();
-        let mob = self.facets.get(&facet).copied();
+        let mob = self.facets.get(&damage.u64_c).copied();
         if mob.is_none() {
             self.trace.stats.unknown_attackers += 1;
         }
         self.trace.player_hits.push(PlayerHit {
             time_ms,
             mob,
-            attacker_facet: hex::encode(facet),
+            attacker_facet: hex::encode(damage.u64_c.to_be_bytes()),
             attacker_at: damage.triple.map(f32::from_bits),
             amount: damage.items.iter().map(|item| item.amount).sum(),
         });
@@ -1116,7 +1114,7 @@ pub(crate) mod tests {
     pub(crate) const LOOT_DROP_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x07];
     const MOB_NUMBER: u64 = 0x0102_0304_0506_0708;
     const PLAYER_NUMBER: u64 = 0x1112_1314_1516_1718;
-    const MOB_ASSET: [u8; GDE_REF_LEN] = [0xe3; GDE_REF_LEN];
+    const MOB_ASSET: [u8; RAW_ID_LEN] = [0xe3; RAW_ID_LEN];
     const SUB_ID: u32 = 2;
     pub(crate) const MOB_VITALS_ID: u32 = 0x8869_82c9;
     const HEALTH: u32 = 100;
@@ -1170,7 +1168,6 @@ pub(crate) mod tests {
             collider_offset_mm: None,
             collider_line_mm: None,
             hit_volumes: Vec::new(),
-            skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,

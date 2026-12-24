@@ -22,8 +22,15 @@
 //! its name. A spawner whose lists name a waypoint walks only the listed ones
 //! ([`SpawnerSlice::walked`]).
 
+use std::collections::HashMap;
+
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
+use crate::level_script::{
+    AREA_SPAWNER_TYPE, AssetRef, BUFF_BUCKETS_TYPE, POINT_SPAWNER_TYPE, SliceScript, VitalsVariant,
+    asset, spawner_buckets,
+};
 use crate::records::{Capital, PathMode, PatrolPath, WaypointTask};
 use crate::travel_slices::{AXES, SliceEntities, TRANSLATION_AT, capital_point, descendants};
 
@@ -314,8 +321,10 @@ fn is_vitals_table(table: &str) -> bool {
         || table.starts_with(LEVEL_VARIANT_VITALS_TABLE_PREFIX)
 }
 
-/// What a point spawner slice spawns: the vitals row it gives its mob and the slice it spawns,
-/// by its `m_sliceAsset` or by the entries of its `m_aliasAsset`. Observed:
+/// What a point or area spawner slice spawns: the vitals row it gives its mob and the slice it
+/// spawns, by its `m_sliceAsset` or by the entries of its `m_aliasAsset`. Observed (area):
+/// `worldevent_ai_varlaam_sustain_02.dynamicslice` holds the vitals row and the area spawner on
+/// its entity `AreaSpawner`. Observed (point):
 /// `PointSpawner_0wp_Wander_Lion_Barbary_61` (`pointspawner_0wp_wander_4255020265.dynamicslice`,
 /// the spawner capital of the open world's `Barbary_Lion_61` at 7250.7 8173.0) names the row
 /// `Barbary_Lion_61` and the alias `alias_base_barbary_lion.aliasasset`, whose one entry is
@@ -326,47 +335,68 @@ pub struct SpawnerCreature {
     /// The vitals row its mob takes.
     pub vitals_id: String,
     /// Its `m_sliceAsset`.
-    pub slice: Option<crate::level_script::AssetRef>,
+    pub slice: Option<AssetRef>,
     /// Its `m_aliasAsset`.
-    pub alias: Option<crate::level_script::AssetRef>,
+    pub alias: Option<AssetRef>,
+    /// The buff buckets it gives its mob.
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 impl SpawnerCreature {
-    /// What the point spawner slice whose root element is `root` spawns; `None` for a slice
-    /// without a point spawner component, without a vitals row, or without a slice or alias.
+    /// What the spawner slice whose root element is `root` spawns; `None` for a slice without a
+    /// point or area spawner component, without a vitals row, or without a slice or alias.
     pub fn of(root: &Element) -> Option<Self> {
         let all = descendants(root);
-        let spawner = all
-            .iter()
-            .find(|element| element.type_id == crate::level_script::POINT_SPAWNER_TYPE)?;
+        let spawner = all.iter().find(|element| is_mob_spawner(element))?;
         let vitals_id = all.iter().find_map(|element| {
             let table = element.child(VITALS_TABLE_FIELD)?.as_string().ok()?;
             let row = element.child(VITALS_ROW_FIELD)?.as_string().ok()?;
             (is_vitals_table(table) && !row.is_empty()).then(|| row.to_owned())
         })?;
-        // The references sit in the component's base class (`PrefabSpawnerComponent`); the first
-        // element below it that names a slice or an alias is the spawner's.
-        let (slice_crc, alias_crc) = (
-            lowercase_crc32(SLICE_ASSET_FIELD),
-            lowercase_crc32(ALIAS_ASSET_FIELD),
-        );
-        let reference = |element: &Element, crc| {
-            crate::level_script::asset(element.child(crc))
-                .ok()
-                .flatten()
-        };
-        descendants(spawner).into_iter().find_map(|element| {
-            let slice = reference(element, slice_crc);
-            let alias = reference(element, alias_crc);
-            (slice.is_some() || alias.is_some()).then(|| Self {
-                vitals_id: vitals_id.clone(),
-                slice,
-                alias,
-            })
+        let (slice, alias) = spawned_assets(spawner)?;
+        let buckets = all
+            .iter()
+            .find(|element| element.type_id == BUFF_BUCKETS_TYPE)
+            .and_then(|component| spawner_buckets(component).ok().flatten());
+        Some(Self {
+            vitals_id,
+            slice,
+            alias,
+            buckets,
         })
     }
 
-    /// Every point spawner of the slice whose root element is `root`, each with the vitals row
+    /// What the encounter stages of `script` spawn at the entities that name a vitals row: a
+    /// spawn of a stage's `m_spawnTimeline` takes the row of each of its `m_spawnLocations`.
+    /// Observed: the stage `Wave_02 -  Projectiles` of `enc_worldevent_magicbook.dynamicslice`
+    /// spawns its books at entities with the row `Upyr_Guardian_ELITE`.
+    pub fn of_stages(script: &SliceScript) -> Vec<Self> {
+        let variants: HashMap<u64, &VitalsVariant> = script
+            .entities
+            .iter()
+            .filter_map(|entity| Some((entity.id, entity.variant.as_ref()?)))
+            .filter(|(_, variant)| !variant.vitals_id.is_empty())
+            .collect();
+        script
+            .entities
+            .iter()
+            .filter_map(|entity| entity.stage.as_ref())
+            .flat_map(|stage| &stage.spawns)
+            .filter(|spawn| spawn.slice.is_some() || spawn.alias.is_some())
+            .flat_map(|spawn| spawn.locations.iter().map(move |at| (spawn, at)))
+            .filter_map(|(spawn, at)| {
+                let variant = variants.get(at)?;
+                Some(Self {
+                    vitals_id: variant.vitals_id.clone(),
+                    slice: spawn.slice.clone(),
+                    alias: spawn.alias.clone(),
+                    buckets: variant.buckets.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Every spawner of the slice whose root element is `root`, each with the vitals row
     /// of its own entity ([`Self::of`] of each entity); when no entity holds both, the one of
     /// the whole slice. Observed: the world event slice
     /// `worldevent_ai_edengrove_area01_yeticave_00_spawn01.dynamicslice` holds three point
@@ -385,6 +415,43 @@ impl SpawnerCreature {
         }
     }
 }
+
+/// Whether `element` is a point or an area spawner component.
+fn is_mob_spawner(element: &Element) -> bool {
+    [POINT_SPAWNER_TYPE, AREA_SPAWNER_TYPE].contains(&element.type_id)
+}
+
+/// The slice and the alias that spawner component `spawner` names; `None` when it names neither.
+/// The references sit in the component's base class (`PrefabSpawnerComponent`); the first element
+/// below it that names a slice or an alias is the spawner's.
+fn spawned_assets(spawner: &Element) -> Option<SpawnedAssets> {
+    let (slice_crc, alias_crc) = (
+        lowercase_crc32(SLICE_ASSET_FIELD),
+        lowercase_crc32(ALIAS_ASSET_FIELD),
+    );
+    let reference = |element: &Element, crc| asset(element.child(crc)).ok().flatten();
+    descendants(spawner).into_iter().find_map(|element| {
+        let slice = reference(element, slice_crc);
+        let alias = reference(element, alias_crc);
+        (slice.is_some() || alias.is_some()).then_some((slice, alias))
+    })
+}
+
+/// The slice and the alias of each point or area spawner of the slice whose root element is
+/// `root`, when that slice names no vitals row for them.
+pub fn spawners_without_a_row(root: &Element) -> Vec<SpawnedAssets> {
+    if SpawnerCreature::of(root).is_some() {
+        return Vec::new();
+    }
+    descendants(root)
+        .into_iter()
+        .filter(|element| is_mob_spawner(element))
+        .filter_map(spawned_assets)
+        .collect()
+}
+
+/// The slice and the alias a spawner names.
+pub type SpawnedAssets = (Option<AssetRef>, Option<AssetRef>);
 
 /// A spawner's slice field.
 const SLICE_ASSET_FIELD: &str = "m_sliceAsset";
@@ -459,7 +526,7 @@ mod tests {
         );
         let null_slice = reference(SLICE_ASSET_FIELD, [0; 16], "");
         let spawner = typed(
-            crate::level_script::POINT_SPAWNER_TYPE,
+            POINT_SPAWNER_TYPE,
             vec![Element::with_children(
                 0,
                 vec![null_slice, reference(ALIAS_ASSET_FIELD, ALIAS_GUID, ALIAS)],
@@ -477,6 +544,87 @@ mod tests {
             SpawnerCreature::of(&Element::with_children(0, vec![vitals])),
             None,
             "no point spawner component"
+        );
+    }
+
+    #[test]
+    fn an_area_spawner_names_its_row_and_a_spawner_may_name_none() {
+        const RAT: &str = "slices/characters/rat.dynamicslice";
+        let spawner = |kind| {
+            typed(
+                kind,
+                vec![Element::with_children(
+                    0,
+                    vec![reference(SLICE_ASSET_FIELD, [3; 16], RAT)],
+                )],
+            )
+        };
+        let row = || {
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(VITALS_TABLE_FIELD, VITALS_TABLE.as_bytes().to_vec()),
+                    Element::with_value(VITALS_ROW_FIELD, b"Rat_Baby".to_vec()),
+                ],
+            )
+        };
+        let area = Element::with_children(0, vec![row(), spawner(AREA_SPAWNER_TYPE)]);
+        let creature = SpawnerCreature::of(&area).expect("an area spawner");
+        assert_eq!(creature.vitals_id, "Rat_Baby");
+        assert_eq!(creature.slice.map(|slice| slice.path).as_deref(), Some(RAT));
+        assert!(spawners_without_a_row(&area).is_empty());
+        let bare = Element::with_children(
+            0,
+            vec![spawner(POINT_SPAWNER_TYPE), spawner(POINT_SPAWNER_TYPE)],
+        );
+        assert_eq!(SpawnerCreature::of(&bare), None);
+        let paths: Vec<_> = spawners_without_a_row(&bare)
+            .into_iter()
+            .filter_map(|(slice, _)| Some(slice?.path))
+            .collect();
+        assert_eq!(paths, [RAT, RAT]);
+    }
+
+    #[test]
+    fn a_stage_spawn_takes_the_row_of_each_of_its_places() {
+        use crate::level_script::{EncounterStage, ScriptEntity, SpawnDefinition};
+
+        const WITH_A_ROW: u64 = 1;
+        const WITHOUT: u64 = 2;
+        let book = AssetRef {
+            path: "slices/book.dynamicslice".to_owned(),
+            ..AssetRef::default()
+        };
+        let place = |id, row: &str| ScriptEntity {
+            id,
+            variant: Some(VitalsVariant {
+                vitals_id: row.to_owned(),
+                ..VitalsVariant::default()
+            }),
+            ..ScriptEntity::default()
+        };
+        let stage = ScriptEntity {
+            stage: Some(EncounterStage {
+                spawns: vec![SpawnDefinition {
+                    slice: Some(book.clone()),
+                    locations: vec![WITH_A_ROW, WITHOUT],
+                    ..SpawnDefinition::default()
+                }],
+                ..EncounterStage::default()
+            }),
+            ..ScriptEntity::default()
+        };
+        let script = SliceScript {
+            entities: vec![place(WITH_A_ROW, "Guardian"), place(WITHOUT, ""), stage],
+        };
+        assert_eq!(
+            SpawnerCreature::of_stages(&script),
+            [SpawnerCreature {
+                vitals_id: "Guardian".to_owned(),
+                slice: Some(book),
+                alias: None,
+                buckets: None,
+            }]
         );
     }
 
@@ -505,7 +653,7 @@ mod tests {
                         ],
                     ),
                     typed(
-                        crate::level_script::POINT_SPAWNER_TYPE,
+                        POINT_SPAWNER_TYPE,
                         vec![reference(ALIAS_ASSET_FIELD, [6; 16], ALIAS)],
                     ),
                 ],
@@ -537,7 +685,7 @@ mod tests {
             ],
         );
         let spawner = typed(
-            crate::level_script::POINT_SPAWNER_TYPE,
+            POINT_SPAWNER_TYPE,
             vec![reference(ALIAS_ASSET_FIELD, [7; 16], "alias")],
         );
         let root = Element::with_children(0, vec![vitals, spawner]);
@@ -560,7 +708,7 @@ mod tests {
                 ],
             );
             let spawner = typed(
-                crate::level_script::POINT_SPAWNER_TYPE,
+                POINT_SPAWNER_TYPE,
                 vec![reference(ALIAS_ASSET_FIELD, [4; 16], ALIAS)],
             );
             SpawnerCreature::of(&Element::with_children(0, vec![vitals, spawner]))
@@ -597,7 +745,7 @@ mod tests {
             ],
         );
         let spawner = typed(
-            crate::level_script::POINT_SPAWNER_TYPE,
+            POINT_SPAWNER_TYPE,
             vec![reference(ALIAS_ASSET_FIELD, [5; 16], ALIAS)],
         );
         let found = SpawnerCreature::of(&Element::with_children(0, vec![vitals, spawner]));

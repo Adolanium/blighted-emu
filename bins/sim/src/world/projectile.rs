@@ -39,6 +39,7 @@
 
 use nw_bus::ConnectionRef;
 use nw_content::player_attacks::{Flight, ShotLaunch};
+use nw_content::shot_entities::ShotSource;
 use nw_sim_core::{Ground, Position};
 
 use super::SimWorld;
@@ -125,6 +126,8 @@ impl Shot {
 /// What a shot does to the mobs it hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ShotHit<'a> {
+    /// What fired the shot; it picks the shot's entity.
+    pub(super) source: Option<ShotSource<'a>>,
     /// The `DamageData` row of the hit; `None` for a spell of status effects alone, which hurts
     /// no one.
     pub(super) damage_id: Option<&'a str>,
@@ -141,6 +144,7 @@ impl<'a> ShotHit<'a> {
     /// A hit of the row `damage_id` and nothing more.
     pub(super) const fn plain(damage_id: &'a str) -> Self {
         Self {
+            source: None,
             damage_id: Some(damage_id),
             effects: None,
             headshot: false,
@@ -320,7 +324,7 @@ pub(super) fn muzzle_of(from: Position) -> Position {
 /// the terrain within `range_m`: the walk ([`ground_along_path`]) finds the step under the
 /// terrain, and halving the step before it finds the entry point; `None` when the path stays
 /// above it.
-fn terrain_entry_along(
+pub(super) fn terrain_entry_along(
     ground: &dyn Ground,
     range_m: f32,
     path: impl Fn(f32) -> Position,
@@ -525,7 +529,7 @@ impl SimWorld {
         let direction = (-aim.yaw.sin(), aim.yaw.cos());
         places
             .iter()
-            .map(|(mob, at, body)| match self.mobs.hit_box(*mob) {
+            .map(|(mob, at, body)| match self.hit_box_of(*mob) {
                 Some(hit_box) => (
                     *mob,
                     hit_box.on_line(from, direction),
@@ -618,7 +622,7 @@ impl SimWorld {
     ) -> Option<u64> {
         shot.flight?;
         let shooter = self.by_connection.get(attacker).copied()?;
-        self.spawn_shot_entity(shooter, hit.damage_id?, origin, now_ms)
+        self.spawn_shot_entity(shooter, (hit.source?, hit.damage_id), origin, now_ms)
     }
 
     /// Sends `shot` of `attacker` with the hit `hit` to `target`, which it gets to after

@@ -75,7 +75,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::catacombs::{CatacombLayout, EAST, NORTH, SIDES, SOUTH, WEST, cell_of, turned};
-use nw_content::dungeon_gates::{GateLevel, LevelRules};
+use nw_content::dungeon_gates::GateLevel;
 use nw_content::instances::{CATACOMBS_GAME_MODE, InstanceKind, InstanceMode};
 use nw_messages::facet::NO_GAME_MODE;
 use nw_messages::game_mode_participant::{GameModeParticipantState, PARTICIPANT_FLAGS_LEN};
@@ -550,7 +550,7 @@ pub(super) struct CatacombRun {
     /// tiles stand.
     base_mob_ground: Option<BaseGround>,
     /// The run's secret doors and levers as its gates, with their rules ([`secrets`]).
-    gates: (GateLevel, LevelRules),
+    gates: (GateLevel, Vec<(usize, usize)>),
     /// The run's erosion chests and shrines, start objects to take away at its end
     /// ([`super::afflictions`]).
     erosion_props: Vec<u64>,
@@ -708,9 +708,9 @@ impl CatacombRun {
         self.level
     }
 
-    /// The run's secret doors and levers as the instance's gates, with their rules
+    /// The run's secret doors and levers as the instance's gates, with the door each lever opens
     /// ([`secrets`]).
-    pub(super) fn gates(&self) -> (GateLevel, LevelRules) {
+    pub(super) fn gates(&self) -> (GateLevel, Vec<(usize, usize)>) {
         self.gates.clone()
     }
 
@@ -2548,7 +2548,7 @@ pub(in crate::world) mod tests {
     /// without gate parts stays a plain piece.
     #[test]
     fn a_rooms_secret_door_and_lever_are_the_runs_gates() {
-        use nw_content::dungeon_gates::{GateTimeline, Trigger};
+        use nw_content::dungeon_gates::GateTimeline;
         use nw_world::catacomb_tiles::{PropGate, TileProp};
         let layout = reward_and_boss();
         let mut tiles = tiles(&rules());
@@ -2558,6 +2558,7 @@ pub(in crate::world) mod tests {
                 name: timeline.to_owned(),
                 component: 3,
                 length_s: 3.325,
+                loops: false,
             }],
             interact_component: None,
         };
@@ -2595,15 +2596,11 @@ pub(in crate::world) mod tests {
                 .count()
         };
         assert_eq!((plain(0xd0), plain(0xd1), plain(0xd2)), (0, 0, rooms));
-        let (level, rules) = secret_gates(&spawns.secrets);
+        let (level, levers) = secret_gates(&spawns.secrets);
         assert_eq!(level.gates.len(), 2 * rooms);
-        let door = rules.of_gate("SecretDoorA@0").expect("door rules");
-        assert_eq!(
-            door.rules[0].when,
-            Trigger::SwitchStarted {
-                switch: "SecretLeverA@0".to_owned()
-            }
-        );
+        let (lever, door) = levers[0];
+        assert_eq!(level.gates[lever].name, "SecretLeverA@0");
+        assert_eq!(level.gates[door].name, "SecretDoorA@0");
     }
 
     /// The reward room's power-up spawner places a different power-up at each of its points;
@@ -3374,7 +3371,7 @@ mod retail_room_tests {
     /// (`CATACOMBS5` 1593.9 to 1617.7 s); its falling debris (`Catacombs_Hazard_Debris`, 6.4 s
     /// each without a place, 173 sightings) is a hazard object, no mob: three at a time, each
     /// lives 6.5 s and stuns (`Stunned_Afflict`) in a 1.2 m sphere from 4.0 to 4.6 s, and the
-    /// encounter objects table spawns it with the retail states and no position state.
+    /// encounter objects table spawns it with its slice's states, its place among them.
     #[test]
     fn the_survive_wave_keeps_its_mobs_alive_and_spawns_no_debris_mob() {
         use nw_content::town_props::TownProps;
@@ -3428,8 +3425,8 @@ mod retail_room_tests {
             group
                 .members
                 .iter()
-                .all(|member| member.state.type_index() != POSITION_CLASS),
-            "no position state, as retail"
+                .any(|member| member.state.type_index() == POSITION_CLASS),
+            "its place"
         );
         assert!(
             group

@@ -2,10 +2,6 @@
 //! `content-tool`: builds generated table code, the content bundle and the world files from a
 //! New World install, builds the content folder (`content build`), and checks capture ledgers.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::io::Write;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -19,7 +15,6 @@ use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
 use content_tool::alias_spawners::build_alias_spawners;
-use content_tool::breach_tiers::build_breach_tiers;
 use content_tool::build::run_build;
 use content_tool::camp_slices::build_camp_slices;
 use content_tool::capture::CaptureReport;
@@ -34,31 +29,35 @@ use content_tool::collision::{CollisionError, CollisionReport, PakIndex, build_l
 use content_tool::combat::{CombatCheck, DEFAULT_LEVEL, DEFAULT_NWDB_DIR, check, read_nwdb};
 use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
-    content_status, made_from, migrate, plan_migration, record_pack_files,
+    content_status, made_from, migrate, plan_migration,
 };
 use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
+use content_tool::dungeon_entrances::build_dungeon_entrances;
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
+use content_tool::encounter_slices::build_encounter_slices;
 use content_tool::error::ToolError;
-use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::hit_volumes::write_hit_volumes;
+use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
+use content_tool::invasion_forts::build_invasion_forts;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
+use content_tool::judge::judge;
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
+use content_tool::map_cut::line_objects::{AtLine, LineObjects};
 use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
-use content_tool::mob_prefab_slices::{SliceReport, slice_entries};
-use content_tool::mob_prefabs::{
-    DEFAULT_CAPTURE_ROOTS, LedgerSource, MobPrefabsError, PrefabTable, SourceList,
-    find_ledger_sources, keep_unseen, read_entries, run_workers, scan_ledger, vitals_names,
-    worker_process, write_entries,
-};
+use content_tool::mob_prefabs::{MobPrefabsReport, build_mob_prefabs};
 use content_tool::music_charts::build_music_charts;
+use content_tool::outpost_structures::build_outpost_structures;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
+use content_tool::player_script::levels::{
+    LevelScriptsReport, build_level_scripts, level_script_names,
+};
 use content_tool::player_script::{
     PlayerScriptError, PlayerScriptReport, build_player_script, run_script, write_listing,
     write_run,
@@ -68,12 +67,13 @@ use content_tool::quest_guide::{QuestGuideReport, write_quest_guides};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::random_encounters::build_random_encounters;
-use content_tool::realm_pack::install::{TableOutcome, install_pack};
-use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::seasonal_spawns::build_seasonal_spawns;
+use content_tool::shot_entities::build_shot_entities;
 use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_text};
 use content_tool::source::GameSource;
+use content_tool::spawner_buckets::build_spawner_buckets;
+use content_tool::spell_slices::build_spell_slices;
 use content_tool::station_buildings::build_station_buildings;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
@@ -81,28 +81,33 @@ use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
 use content_tool::tile_ways::write_tile_ways;
+use content_tool::town_stations::build_town_stations;
+use content_tool::tutorial_entities::{TutorialEntitiesReport, build_tutorial_entities};
+use content_tool::war_forts::build_war_forts;
 use content_tool::water::build_level_water;
 use content_tool::way_map::{WayMapReport, write_way_map};
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
 use nw_content::ContentBundle;
-use nw_content::breach_tiers::BreachTiers;
-use nw_content::client_build::load_client_build;
+use nw_content::client_build::load_client_pin;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL,
-    CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
-    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
-    FTUE_ENTITIES, FileRef, HIT_VOLUMES, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS,
-    LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL,
-    PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE,
-    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE,
-    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS,
-    STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER,
-    WATER_LEVELS, WAY_MAP, write_atomic,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
+    CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
+    DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
+    ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, HIT_VOLUMES,
+    INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
+    LEVEL_SCRIPTS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL,
+    OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT,
+    PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
+    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
+    SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS,
+    TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER, WATER_LEVELS, WAY_MAP, write_atomic,
 };
+use nw_content::level_scripts::LevelScripts;
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::player_abilities::PlayerAbilities;
@@ -117,14 +122,21 @@ use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
 
 const DEFAULT_CLIENT_BUILD_CONFIG: &str = "config/client-build.toml";
-/// Where `realm-pack make` writes the pack.
-const DEFAULT_PACK_DIR: &str = "local-data/realm-pack";
-/// The levels whose effect areas `effect-areas` reads by default: the open world, the
-/// catacombs and the dungeon whose sulfur pools hold `Env_SulfurPool_DoT`.
-const DEFAULT_EFFECT_AREA_LEVELS: [&str; 3] = [
+/// The levels whose effect areas `effect-areas` reads by default: every level of the client
+/// whose chunks place some.
+const DEFAULT_EFFECT_AREA_LEVELS: [&str; 12] = [
     OPEN_WORLD_LEVEL,
     CATACOMB_LEVEL,
     "nw_dungeon_brimstonesands_00",
+    TUTORIAL_LEVEL,
+    "nw_battleroyale_01",
+    "nw_battleroyale_02",
+    "nw_dungeon_cutlasskeys_00",
+    "nw_dungeon_edengrove_00",
+    "nw_dungeon_restlessshores_01",
+    "nw_dungeon_shattermtn_00",
+    "nw_opr_004_trench",
+    "nw_opr_005_vertical",
 ];
 /// The team's design files (admin studio spec section 5).
 const DEFAULT_DESIGN_DIR: &str = "content";
@@ -135,14 +147,6 @@ const TYPE_INDEX_FILE: &str = "typeindex.json";
 const TOP_TYPES: usize = 30;
 /// Decode failures printed by `capture-check`.
 const SHOWN_FAILURES: usize = 20;
-/// Failed ledgers and bad archives printed by `mob-prefabs`.
-const SHOWN_MOB_FAILURES: usize = 20;
-/// Classes printed by `mob-prefabs` that cut spawn card groups short.
-const SHOWN_CUT_CLASSES: usize = 10;
-/// Unread spawn cards of each kind printed by `ftue-entities`.
-const SHOWN_UNREAD_CARDS: usize = 20;
-/// Members without a reader left out of spawn groups, printed by `ftue-entities`.
-const SHOWN_SKIPPED_MEMBERS: usize = 20;
 /// What `content status` shows when the manifest has no time for a file.
 const NO_TIME: &str = "-";
 
@@ -257,23 +261,6 @@ enum Command {
         #[arg(long, default_value = DEFAULT_NWDB_DIR)]
         nwdb_dir: PathBuf,
     },
-    /// Builds the mob prefab table from the capture ledgers; each ledger is read by its own
-    /// worker process (run it under a memory limit, for example `ulimit -v 4000000`).
-    MobPrefabs {
-        /// Folders searched for `ledger.bin` files and zip archives that hold them.
-        #[arg(default_values = DEFAULT_CAPTURE_ROOTS)]
-        roots: Vec<PathBuf>,
-        /// Worker processes at a time (default: the number of CPU threads).
-        #[arg(long)]
-        jobs: Option<NonZeroUsize>,
-    },
-    /// Builds the tutorial entity table (static entities, asset entities and the mobs they name)
-    /// from the capture of a new character's tutorial run (run it under a memory limit, for
-    /// example `ulimit -v 4000000`).
-    FtueEntities {
-        /// The `ledger.bin` file.
-        ledger: PathBuf,
-    },
     /// Prints the level entity traffic of a capture ledger (cards, places, deaths, states of
     /// entities that are no mob, objectives, messages) as TSV lines, to put a retail dungeon run
     /// beside the server's dungeon script. Reads no content file.
@@ -313,6 +300,9 @@ enum Command {
     /// Reads the player Slayer script's compiled functions out of the game program
     /// `Bin64/NewWorld.exe`, as programs the server runs.
     PlayerScript,
+    /// Reads the compiled Slayer scripts of the instance levels out of the game program, as
+    /// programs the server runs.
+    LevelScripts,
     /// Writes the player script table as JSON lists, every value in full.
     PlayerScriptListing {
         /// The JSON file to write.
@@ -334,16 +324,20 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_CATACOMB_RUNS)]
         runs: u64,
     },
-    /// Writes the breach tiers file: the difficulty of each corrupted breach place, from the
-    /// world map points of the retail ledgers (read by `dungeon-scripts`).
-    BreachTiers {
-        /// Retail `ledger.bin` files.
-        #[arg(required = true)]
-        ledgers: Vec<PathBuf>,
-    },
     /// Writes the dungeon script file: the encounters and loot containers of every instance
     /// level's script slice, from the game paks and the merged content bundle.
     DungeonScripts,
+    /// Writes the encounter root and object files: the first states of the entity of each
+    /// encounter slice and of each object an encounter, a catacomb tile or a seasonal group
+    /// spawns, from the game paks (reads the dungeon scripts, the catacomb tiles, the seasonal
+    /// spawns and the merged bundle).
+    EncounterSlices,
+    /// Writes the dungeon entrance file: the entrance state component and the first states of each
+    /// instance entrance slice, from the game paks.
+    DungeonEntrances,
+    /// Writes the tutorial's entity table: the entities and creatures of the level, and what makes
+    /// each one come, change and go, from the game paks and the merged content bundle.
+    FtueEntities,
     /// Writes the gates file: the gates, doors, switches and arena blockers of every instance
     /// level's script slice, and the replicated entities of its encounter slices, from the game
     /// paks and the merged content bundle.
@@ -374,6 +368,10 @@ enum Command {
     /// Writes the territory area file of the open world: the polygon on the ground and the
     /// centre of every zone, area and point of interest, from the game paks.
     TerritoryAreas,
+    /// Writes the settlement station file (each craft's place, its slice at each tier and the
+    /// trading posts) and the prop file (house plots, lights and armories of every level), from
+    /// the game paks.
+    TownStations,
     /// Writes the music chart file: the notes of every music sheet, from the game paks.
     MusicCharts,
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
@@ -402,6 +400,27 @@ enum Command {
     /// a spawn group of the open world spawns (the Demon Storm veil), placed in the world, with
     /// its vitals row and its spawner's respawn time, from the game paks.
     StructureBoxes,
+    /// Builds the mob prefab table: for each vitals row and creature slice that shows it, the
+    /// asset, the components and the first states of its spawn card.
+    MobPrefabs,
+    /// Builds the spawner bucket table: the buff buckets that point spawner slices give their mobs
+    SpawnerBuckets,
+    /// Writes the spell slice file: the slice each spell shows, with the component numbers and the
+    /// first states of its entity, from the game paks and the merged content bundle.
+    SpellSlices,
+    /// Writes the shot entity file: the projectile slice, attack and speed of each damage row that
+    /// a player's shot hits with, from the game paks and the merged content bundle.
+    ShotEntities,
+    /// Writes the war fort table (`wars/war-forts.json`): each fort with its points, structures
+    /// and arrivals, and what each siege slice does, from the game paks and the merged content
+    /// bundle.
+    WarForts,
+    /// Makes the invasion fort table: the encounter, the waves, the claim and the objectives of
+    /// each fort, from the game paks and the content bundle.
+    InvasionForts,
+    /// Makes the Outpost Rush structure table: the structure spawners of each map and the first
+    /// members of each structure slice, from the game paks and the content bundle.
+    OutpostStructures,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -468,28 +487,17 @@ enum Command {
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
     /// positions and manifest sizes. Prints a report and fails when it found an error. Writes
     /// nothing.
-    CheckTables {
-        /// A realm pack zip: each of its rows must still be in the folder's tables.
-        #[arg(long, hide = true)]
-        pack: Option<PathBuf>,
-    },
-    /// Makes or installs the realm data pack: the capture-made tables, scrubbed of player data
-    /// (for maintainers).
+    CheckTables,
+    /// Compares the tables of the content folder with those of another one, field by field, and
+    /// writes nothing (for a study of the game's own data).
     #[command(hide = true)]
-    RealmPack {
-        /// What to do.
-        #[command(subcommand)]
-        action: RealmPackAction,
-    },
-    /// Worker of `mob-prefabs`: reads one ledger and prints its tally as JSON.
-    #[command(name = "mob-prefabs-ledger", hide = true)]
-    MobPrefabsLedger {
-        /// The ledger file, or the zip archive that holds it.
+    Judge {
+        /// The other content folder.
         #[arg(long)]
-        ledger: PathBuf,
-        /// The ledger's entry name in the zip archive.
+        recorded: PathBuf,
+        /// The registry name of the only table to compare.
         #[arg(long)]
-        entry: Option<String>,
+        table: Option<String>,
     },
 }
 
@@ -502,7 +510,6 @@ impl Command {
             Self::Codegen { .. }
                 | Self::CaptureCheck { .. }
                 | Self::MapTiles { .. }
-                | Self::MobPrefabsLedger { .. }
                 | Self::CheckTables { .. }
                 | Self::DungeonTrace { .. }
         )
@@ -512,57 +519,21 @@ impl Command {
 #[derive(Subcommand)]
 enum ContentAction {
     /// Builds every content file in registry order. A file that exists, is in the manifest and
-    /// is newer than its inputs is kept. The capture-made files are never built.
+    /// is newer than its inputs is kept.
     Build {
         /// Builds every file again.
         #[arg(long)]
         rebuild: bool,
-        /// Builds only the tables made from the capture-made ones.
-        #[arg(long)]
-        derived: bool,
     },
     /// Prints every content file with its topic, source, state (ok, old, missing) and when it
     /// was made.
     Status,
-    /// Records capture-made files that a tool outside this program wrote (the capture tools of the
-    /// private tools repository) in the manifest as they are now. A step records its own files.
-    Record {
-        /// The registry names of the files (`content status` lists them as `capture`).
-        #[arg(required = true)]
-        files: Vec<String>,
-    },
     /// Moves an old flat content folder (`<table>-<build>.json`, `retail/`) into the layout:
     /// renames only, a merged file equal to its retail file becomes a hard link to it.
     Migrate {
         /// Prints the moves only.
         #[arg(long)]
         dry_run: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum RealmPackAction {
-    /// Scrubs and scans a copy of the pack tables of the content folder and writes
-    /// `realm-data-<build>.zip`, `SHA256SUMS` and `scan-report.txt` (read the report before
-    /// publishing). The content folder is only read.
-    Make {
-        /// Where the pack files go.
-        #[arg(long, default_value = DEFAULT_PACK_DIR)]
-        out_dir: PathBuf,
-        /// The pack version (one up per published pack).
-        #[arg(long)]
-        pack_version: u32,
-        /// The server commit whose loaders read these tables (`git rev-parse HEAD`).
-        #[arg(long)]
-        source_commit: String,
-    },
-    /// Checks a pack zip in full and writes its tables into the content folder.
-    Install {
-        /// The pack zip.
-        zip: PathBuf,
-        /// Replace tables of the folder that differ from the pack's.
-        #[arg(long)]
-        replace: bool,
     },
 }
 
@@ -651,18 +622,13 @@ fn print_design(report: &DesignReport, layout: &ContentLayout) {
     }
 }
 
-/// The install folder, for the commands that read it.
-fn game_dir(game_dir: Option<&Path>) -> Result<&Path, ToolError> {
-    game_dir.ok_or(ToolError::MissingGameDir)
-}
-
 /// What the content steps read besides the content folder.
 #[derive(Clone, Copy)]
 struct StepContext<'a> {
     /// The content folder.
     layout: &'a ContentLayout,
-    /// The install folder, when given.
-    game_dir: Option<&'a Path>,
+    /// The game install.
+    install: &'a GameInstall,
     /// The design files.
     design_dir: &'a Path,
     /// The Server.pak file.
@@ -714,12 +680,15 @@ fn run_step(
 ) -> Result<Vec<FileRef>, ToolError> {
     let layout = context.layout;
     let paks = || {
-        PakIndex::open(game_dir(context.game_dir)?)
+        PakIndex::open(context.install.dir()?)
             .map_err(CollisionError::from)
             .map_err(ToolError::from)
     };
     let source = || {
-        game_dir(context.game_dir).and_then(|dir| GameSource::open(dir).map_err(ToolError::from))
+        context
+            .install
+            .dir()
+            .and_then(|dir| GameSource::open(dir).map_err(ToolError::from))
     };
     let at_levels = |file: LevelFile| -> Vec<FileRef> {
         levels
@@ -826,7 +795,7 @@ fn run_step(
         }
         Step::SlayerRecipes => {
             let out = layout.file(SLAYER_RECIPES);
-            let (rows, report) = build_recipes(game_dir(context.game_dir)?, &source()?)?;
+            let (rows, report) = build_recipes(context.install.dir()?, &source()?)?;
             let text = recipes_text(&rows).map_err(PlayerSlayerError::from)?;
             write_atomic(&out, &text).map_err(|source| PlayerSlayerError::Io {
                 path: out.clone(),
@@ -852,13 +821,22 @@ fn run_step(
         }
         Step::PlayerScript => {
             let out = layout.file(PLAYER_SCRIPT);
-            let (mut table, report) = build_player_script(game_dir(context.game_dir)?)?;
+            let (mut table, report) = build_player_script(context.install.dir()?)?;
             table.host_calls = run_installed_script(&table, layout)?
                 .answered()
                 .map_err(PlayerScriptError::from)?;
             table.write(layout.client_build(), &out)?;
             print_player_script(&report, &out);
             vec![FileRef::build(PLAYER_SCRIPT)]
+        }
+        Step::LevelScripts => {
+            let out = layout.file(LEVEL_SCRIPTS);
+            let tables = ContentBundle::load(layout)?.tables;
+            let names = level_script_names(&paks()?, &tables)?;
+            let (table, report) = build_level_scripts(context.install.dir()?, &names)?;
+            table.write(layout.client_build(), &out)?;
+            print_level_scripts(&table, &report, &out);
+            vec![FileRef::build(LEVEL_SCRIPTS)]
         }
         Step::DungeonGates => {
             let tables = ContentBundle::load(layout)?.tables;
@@ -906,6 +884,18 @@ fn run_step(
                 report.slices
             );
             vec![FileRef::build(CAMP_SLICES)]
+        }
+        Step::TownStations => {
+            let report = build_town_stations(&paks()?, layout)?;
+            println!(
+                "{}: {} station places, {} station slices, {} trading posts",
+                report.stations_path.display(),
+                report.slots,
+                report.slices,
+                report.trading_posts
+            );
+            println!("{}: {:?}", report.props_path.display(), report.props);
+            vec![FileRef::build(TOWN_STATIONS), FileRef::build(TOWN_PROPS)]
         }
         Step::StationBuildings => {
             let report = build_station_buildings(&source()?, layout)?;
@@ -993,6 +983,89 @@ fn run_step(
             );
             vec![FileRef::build(STRUCTURE_BOXES)]
         }
+        Step::MobPrefabs => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_mob_prefabs(&source()?, &paks()?, &tables, layout)?;
+            print_mob_prefabs(&report);
+            vec![FileRef::build(MOB_PREFABS)]
+        }
+        Step::SpawnerBuckets => {
+            let report = build_spawner_buckets(&source()?, layout)?;
+            println!(
+                "{}: {} spawners with buff buckets, {} in place of the row's own ({} slices without \
+                 an asset: {:?})",
+                report.path.display(),
+                report.spawners,
+                report.replacing,
+                report.uncatalogued.len(),
+                report.uncatalogued
+            );
+            vec![FileRef::build(SPAWNER_BUCKETS)]
+        }
+        Step::SpellSlices => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_spell_slices(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} rows of {} slices ({} without a spell component, missing {:?})",
+                report.path.display(),
+                report.rows,
+                report.slices,
+                report.without_spell,
+                report.missing
+            );
+            vec![FileRef::build(SPELL_SLICES)]
+        }
+        Step::ShotEntities => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_shot_entities(&source()?, &paks()?, &tables, layout)?;
+            println!(
+                "{}: {} shots, shared damage rows {:?}, skipped slices {:?}",
+                report.path.display(),
+                report.shots,
+                report.shared,
+                report.skipped
+            );
+            vec![FileRef::build(SHOT_ENTITIES)]
+        }
+        Step::WarForts => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_war_forts(&paks()?, &tables, layout)?;
+            println!(
+                "{}: forts of the territories {:?} with {} structures, {} structure kinds, {} \
+                 turret kinds, {} level droppers",
+                report.path.display(),
+                report.territories,
+                report.structures,
+                report.structure_kinds,
+                report.turret_kinds,
+                report.level_droppers
+            );
+            vec![FileRef::build(WAR_FORTS)]
+        }
+        Step::InvasionForts => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_invasion_forts(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} forts, {} spawns, {} wave groups, {} objective slices",
+                report.path.display(),
+                report.territories.len(),
+                report.spawns,
+                report.groups,
+                report.objectives
+            );
+            vec![FileRef::build(INVASION_FORTS)]
+        }
+        Step::OutpostStructures => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_outpost_structures(&paks()?, &tables, layout)?;
+            println!(
+                "{}: {} slices, spawners {:?}",
+                report.path.display(),
+                report.kinds,
+                report.spawners
+            );
+            vec![FileRef::build(OUTPOST_STRUCTURES)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -1033,8 +1106,7 @@ fn run_step(
             vec![FileRef::build(MAP_CUT)]
         }
         Step::HitVolumes => {
-            let source = GameSource::open(game_dir(context.game_dir)?)?;
-            let report = write_hit_volumes(layout, &source)?;
+            let report = write_hit_volumes(layout, &source()?)?;
             println!(
                 "{}: {} creature slices, {} hit volumes",
                 report.path.display(),
@@ -1056,8 +1128,7 @@ fn run_step(
             vec![FileRef::build(PLAYER_BUILDS)]
         }
         Step::QuestGuide => {
-            let source = GameSource::open(game_dir(context.game_dir)?)?;
-            for report in write_quest_guides(layout, &source, &paks()?, levels)? {
+            for report in write_quest_guides(layout, &source()?, &paks()?, levels)? {
                 print_quest_guide(&report);
             }
             at_levels(QUEST_GUIDE)
@@ -1077,7 +1148,7 @@ fn run_step(
             let tables = ContentBundle::load(layout)?.tables;
             let prefabs = MobPrefabs::load(layout)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
-            let dir = game_dir(context.game_dir)?;
+            let dir = context.install.dir()?;
             let (rows, report) = build_rows(&GameSource::open(dir)?, dir, &prefabs, &tables)?;
             write_rows(&out, &rows)
                 .map_err(content_tool::creature_animations::CreatureAnimationsError::from)?;
@@ -1112,6 +1183,28 @@ fn run_step(
             print_dungeon_scripts(&build_dungeon_scripts(&paks()?, &tables, layout)?);
             vec![FileRef::build(DUNGEON_SCRIPTS)]
         }
+        Step::EncounterSlices => {
+            let tables = ContentBundle::load(layout)?.tables;
+            let report = build_encounter_slices(&paks()?, &tables, layout)?;
+            println!(
+                "{:?}: {:?} rows, missing {:?}",
+                report.paths, report.rows, report.missing
+            );
+            vec![
+                FileRef::build(ENCOUNTER_ROOTS),
+                FileRef::build(ENCOUNTER_OBJECTS),
+            ]
+        }
+        Step::DungeonEntrances => {
+            let report = build_dungeon_entrances(&paks()?, layout)?;
+            println!("{}: {} slices", report.path.display(), report.slices);
+            vec![FileRef::build(DUNGEON_ENTRANCES)]
+        }
+        Step::FtueEntities => {
+            let tables = ContentBundle::load(layout)?.tables;
+            print_tutorial_entities(&build_tutorial_entities(&paks()?, &tables, layout)?);
+            vec![FileRef::build(FTUE_ENTITIES)]
+        }
         Step::EffectAreas => {
             let tables = ContentBundle::load(layout)?.tables;
             print_effect_areas(&build_effect_areas(&paks()?, &tables, levels, layout)?);
@@ -1119,7 +1212,7 @@ fn run_step(
         }
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
-            let dir = game_dir(context.game_dir)?;
+            let dir = context.install.dir()?;
             let (data, report) =
                 build_ai_data(&GameSource::open(dir)?, dir, context.server_pak, &creatures)?;
             let path = data.save(layout)?;
@@ -1159,7 +1252,9 @@ fn run_design_step(
 }
 
 fn run(cli: Cli) -> Result<(), ToolError> {
-    let client_build = load_client_build(&cli.client_build_config)?;
+    let pin = load_client_pin(&cli.client_build_config)?;
+    let client_build = pin.steam_build_id.clone();
+    let install = GameInstall::new(cli.game_dir, pin);
     // A command that reads no content file does not read the manifest either, so a bad one
     // stops only the commands that need it. `check-tables` reads the manifest itself and reports
     // a bad one.
@@ -1174,7 +1269,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
     };
     let context = StepContext {
         layout: &layout,
-        game_dir: cli.game_dir.as_deref(),
+        install: &install,
         design_dir: &cli.design_dir,
         server_pak: &cli.server_pak,
         remote_gameplay: &cli.remote_gameplay,
@@ -1184,7 +1279,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
     let with_build_levels = |step: Step| at_levels(step, &build_levels(spec_of(step)));
     match cli.command {
         Command::Codegen { out_dir } => {
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             let summary = run_codegen(&source, &client_build, &out_dir)?;
             println!(
                 "codegen: {} datasheets, {} table types, {} files written, {} stale files removed",
@@ -1203,6 +1298,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
+        Command::TownStations => with_build_levels(Step::TownStations)?,
         Command::EffectAreas { levels } => at_levels(Step::EffectAreas, &levels)?,
         Command::Design { check } => {
             let mode = if check {
@@ -1219,6 +1315,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::SlayerRecipes => with_build_levels(Step::SlayerRecipes)?,
         Command::PlayerSlayer => with_build_levels(Step::PlayerSlayer)?,
         Command::PlayerScript => with_build_levels(Step::PlayerScript)?,
+        Command::LevelScripts => with_build_levels(Step::LevelScripts)?,
         Command::PlayerScriptListing { out } => {
             let table = PlayerScript::load(&layout)?;
             write_listing(&table, &out)?;
@@ -1234,6 +1331,9 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             print_script_run(&run, &out);
         }
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
+        Command::EncounterSlices => with_build_levels(Step::EncounterSlices)?,
+        Command::DungeonEntrances => with_build_levels(Step::DungeonEntrances)?,
+        Command::FtueEntities => with_build_levels(Step::FtueEntities)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
@@ -1244,6 +1344,13 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
+        Command::MobPrefabs => with_build_levels(Step::MobPrefabs)?,
+        Command::SpawnerBuckets => with_build_levels(Step::SpawnerBuckets)?,
+        Command::SpellSlices => with_build_levels(Step::SpellSlices)?,
+        Command::ShotEntities => with_build_levels(Step::ShotEntities)?,
+        Command::WarForts => with_build_levels(Step::WarForts)?,
+        Command::InvasionForts => with_build_levels(Step::InvasionForts)?,
+        Command::OutpostStructures => with_build_levels(Step::OutpostStructures)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,
@@ -1259,10 +1366,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::QuestGuide { levels } => at_levels(Step::QuestGuide, &levels)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
-                Some(names) => TypeNames::load(
-                    &game_dir(cli.game_dir.as_deref())?.join(TYPE_INDEX_FILE),
-                    &names,
-                )?,
+                Some(names) => TypeNames::load(&install.dir()?.join(TYPE_INDEX_FILE), &names)?,
                 None => TypeNames::default(),
             };
             let report = run_capture_check(&ledgers)?;
@@ -1278,7 +1382,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             y_index,
             formats_only,
         } => {
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             print_map_tiles(&run_map_tiles(
                 &source,
                 &level,
@@ -1291,7 +1395,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             let bundle = ContentBundle::load(&layout)?;
             let catalog = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
             drop(bundle);
-            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            let source = GameSource::open(install.dir()?)?;
             print_item_icons(&run_item_icons(
                 &source,
                 &catalog,
@@ -1309,24 +1413,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 nwdb.unreadable,
             );
         }
-        Command::MobPrefabs { roots, jobs } => {
-            let dir = game_dir(cli.game_dir.as_deref())?;
-            let global_args = [
-                OsString::from("--game-dir"),
-                dir.as_os_str().to_owned(),
-                OsString::from("--client-build-config"),
-                cli.client_build_config.into_os_string(),
-            ];
-            run_mob_prefabs(&roots, &layout, jobs, &global_args, &GameSource::open(dir)?)?;
-            record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY)?;
-        }
-        Command::FtueEntities { ledger } => {
-            let out = layout.file(FTUE_ENTITIES);
-            let scan = content_tool::ftue_entities::scan_ledger(&read_ledger(&ledger)?)?;
-            write_table(&out, &scan.table)?;
-            record(&layout, &[FileRef::build(FTUE_ENTITIES)], MADE_BY)?;
-            print_ftue_entities(&scan, &out);
-        }
         Command::DungeonTrace { ledger } => {
             for line in content_tool::dungeon_trace::dungeon_trace(&read_ledger(&ledger)?) {
                 println!("{line}");
@@ -1340,8 +1426,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         }
         Command::CatacombCheck { game_mode, runs } => {
             let tables = ContentBundle::load(&layout)?.tables;
-            let index =
-                PakIndex::open(game_dir(cli.game_dir.as_deref())?).map_err(CollisionError::from)?;
+            let index = PakIndex::open(install.dir()?).map_err(CollisionError::from)?;
             let report = catacomb_check(&tables, &game_mode, runs, |wanted| {
                 index
                     .paths(|path| wanted.contains(path))
@@ -1350,17 +1435,14 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             })?;
             print_catacombs(&report);
         }
-        Command::BreachTiers { ledgers } => {
-            let tiers = BreachTiers {
-                tiers: build_breach_tiers(&ledgers)?,
-            };
-            let path = tiers.write(&layout)?;
-            record(&layout, &[FileRef::build(BREACH_TIERS)], MADE_BY)?;
-            println!("{}: {} breach places", path.display(), tiers.tiers.len());
+        Command::Judge { recorded, table } => {
+            let recorded = ContentLayout::new(&recorded, &client_build);
+            for report in judge(&layout, &recorded, table.as_deref())? {
+                println!("{report}");
+            }
         }
-        Command::RealmPack { action } => run_realm_pack(action, &layout)?,
-        Command::CheckTables { pack } => {
-            let report = check_tables(&layout, pack.as_deref());
+        Command::CheckTables => {
+            let report = check_tables(&layout);
             for line in report.lines() {
                 println!("{line}");
             }
@@ -1369,21 +1451,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 return Err(ToolError::TableCheck { errors });
             }
         }
-        Command::MobPrefabsLedger { ledger, entry } => {
-            let tally = scan_ledger(
-                &LedgerSource {
-                    path: ledger,
-                    entry,
-                }
-                .read()?,
-            );
-            let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &tally).map_err(MobPrefabsError::from)?;
-            stdout.flush().map_err(|source| MobPrefabsError::Io {
-                path: PathBuf::from("stdout"),
-                source,
-            })?;
-        }
     }
     Ok(())
 }
@@ -1391,16 +1458,15 @@ fn run(cli: Cli) -> Result<(), ToolError> {
 /// `content build`, `content status` and `content migrate`.
 fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), ToolError> {
     let layout = context.layout;
-    let options = |rebuild, derived_only| BuildOptions {
+    let options = |rebuild| BuildOptions {
         rebuild,
-        derived_only,
-        has_game_dir: context.game_dir.is_some(),
+        has_game_dir: context.install.is_given(),
         design_dir: context.design_dir.to_path_buf(),
         server_pak: context.server_pak.to_path_buf(),
     };
     match action {
-        ContentAction::Build { rebuild, derived } => {
-            let options = options(rebuild, derived);
+        ContentAction::Build { rebuild } => {
+            let options = options(rebuild);
             build_content(
                 layout,
                 &options,
@@ -1409,7 +1475,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
             )?;
         }
         ContentAction::Status => {
-            let rows = content_status(layout, &options(false, false))?;
+            let rows = content_status(layout, &options(false))?;
             let key_width = rows.iter().map(|row| row.key.len()).max().unwrap_or(0);
             println!("{}:", layout.build_dir().display());
             for row in rows {
@@ -1421,11 +1487,6 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
                     row.state.label(),
                     row.made_at.as_deref().unwrap_or(NO_TIME)
                 );
-            }
-        }
-        ContentAction::Record { files } => {
-            for file in record_pack_files(layout, &files)? {
-                println!("recorded: {}", file.key());
             }
         }
         ContentAction::Migrate { dry_run } => {
@@ -1451,7 +1512,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
     Ok(())
 }
 
-/// Prints what `content build` did with a step or found of a pack file.
+/// Prints what `content build` did with a step.
 fn print_build_line(line: &BuildLine, server_pak: &Path) {
     let what = line.what;
     match &line.outcome {
@@ -1466,13 +1527,6 @@ fn print_build_line(line: &BuildLine, server_pak: &Path) {
             "{what}: skipped: Server.pak not found. The current game build does not hold it. Log in to Steam with the account that owns the game, download depot {SERVER_PAK_STEAM_DEPOT} of app {SERVER_PAK_STEAM_APP} at manifest {SERVER_PAK_STEAM_MANIFEST} (the build of {SERVER_PAK_BUILD_DATE}), copy its assets/Server.pak to {}, then build again",
             server_pak.display()
         ),
-        BuildOutcome::NoPack(files) => println!(
-            "{what}: skipped, it reads the capture-made {}, not in the content folder",
-            files.join(", ")
-        ),
-        BuildOutcome::PackMissing => {
-            println!("{what}: missing; it is capture-made, no step builds it from the install")
-        }
     }
 }
 
@@ -1605,6 +1659,39 @@ fn print_map_cut(report: &MapCutReport) {
         "  smallest distance from the edge of a settlement to a border: {:.0} m",
         report.nearest_town_edge_m()
     );
+    print_line_objects(&report.objects);
+}
+
+/// Prints the objects with a state that the players of two sims reach.
+fn print_line_objects(objects: &LineObjects) {
+    /// The places that a line names of a kind with many nodes.
+    const PLACES: usize = 4;
+    let place = |at: &AtLine| {
+        format!(
+            "{:.0}, {:.0} ({:.1} m, blocks {}-{})",
+            at.at[0], at.at[1], at.gap_m, at.blocks.0, at.blocks.1
+        )
+    };
+    println!(
+        "  solids with a state near a border: {}",
+        objects.solids.len()
+    );
+    for solid in &objects.solids {
+        println!(
+            "    entity {:016x} at {}{}",
+            solid.entity,
+            place(&solid.at),
+            if solid.timed { ", with a timeline" } else { "" }
+        );
+    }
+    println!(
+        "  gather nodes near a border: {}",
+        objects.nodes.values().map(Vec::len).sum::<usize>()
+    );
+    for (kind, nodes) in &objects.nodes {
+        let places: Vec<String> = nodes.iter().take(PLACES).map(place).collect();
+        println!("    {kind}: {}, {}", nodes.len(), places.join("; "));
+    }
 }
 
 fn print_way_map(report: &WayMapReport) {
@@ -1694,9 +1781,10 @@ fn print_dungeon_scripts(report: &DungeonScriptsReport) {
         report.chests
     );
     println!(
-        "open world spawn groups: {} encounters; {} of alias spawners; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
+        "open world spawn groups: {} encounters; {} of alias spawners; {} of a territory level's difficulty; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
         report.open_world_encounters,
         report.grouped_encounters,
+        report.level_difficulties,
         report.encounters_with_spawner_rules,
         report.encounters_with_schedule,
         report.detectors,
@@ -1896,6 +1984,22 @@ fn print_script_run(run: &ScriptRun, out: &Path) {
     }
 }
 
+fn print_level_scripts(table: &LevelScripts, report: &LevelScriptsReport, out: &Path) {
+    println!(
+        "{}: {} modules, {} functions, {} left out",
+        out.display(),
+        table.modules.len(),
+        report.functions,
+        report.left_out.len()
+    );
+    for line in &report.left_out {
+        println!("  {line}");
+    }
+    if !report.no_module.is_empty() {
+        println!("  no module for the script names {:x?}", report.no_module);
+    }
+}
+
 fn print_player_script(report: &PlayerScriptReport, out: &Path) {
     println!(
         "player-script: {} roots, {} functions, {} built-ins, {} animations, {} data bytes -> {}",
@@ -1942,223 +2046,26 @@ fn print_creature_animations(report: &CreatureAnimationsReport, out: &Path) {
     );
 }
 
-fn run_mob_prefabs(
-    roots: &[PathBuf],
-    layout: &ContentLayout,
-    jobs: Option<NonZeroUsize>,
-    global_args: &[OsString],
-    source: &GameSource,
-) -> Result<(), ToolError> {
-    let out = layout.file(MOB_PREFABS);
-    let list = find_ledger_sources(roots)?;
-    let exe = std::env::current_exe().map_err(|source| MobPrefabsError::Io {
-        path: PathBuf::from("content-tool"),
-        source,
-    })?;
-    let jobs = jobs
-        .or_else(|| std::thread::available_parallelism().ok())
-        .unwrap_or(NonZeroUsize::MIN);
-    let results = run_workers(&list.sources, jobs, |source| {
-        worker_process(&exe, global_args, source)
-    });
-    let mut table = PrefabTable::default();
-    let mut failures = Vec::new();
-    for result in results {
-        match result {
-            Ok(tally) => table.add(tally),
-            Err(error) => failures.push(error.to_string()),
-        }
-    }
-    let tables = ContentBundle::load(layout)?.tables;
-    let mut entries = table.entries(&vitals_names(&tables));
-    let kept = keep_unseen(&mut entries, read_entries(&out)?);
-    let (slice_entries, slice_report) = slice_entries(source, &tables, &entries)?;
-    entries.extend(slice_entries);
-    entries
-        .sort_by(|left, right| (left.vitals_id, &left.asset).cmp(&(right.vitals_id, &right.asset)));
-    write_entries(&out, &entries)?;
-    let assets: HashSet<&str> = entries.iter().map(|entry| entry.asset.as_str()).collect();
-    print_mob_prefabs(&list, &table, &failures);
-    print_slice_report(&slice_report);
+fn print_mob_prefabs(report: &MobPrefabsReport) {
     println!(
-        "kept from the table before, in no ledger now: {}",
-        kept.iter()
-            .map(|entry| entry.vitals_name.as_deref().unwrap_or("?"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!(
-        "entries: {}, distinct assets: {}, with a vitals name: {}, with a death: {} -> {}",
-        entries.len(),
-        assets.len(),
-        entries
-            .iter()
-            .filter(|entry| entry.vitals_name.is_some())
-            .count(),
-        entries
-            .iter()
-            .filter(|entry| !entry.death_members.is_empty())
-            .count(),
-        out.display()
-    );
-    Ok(())
-}
-
-fn print_slice_report(report: &SliceReport) {
-    println!(
-        "slices: {} dynamic slices read, {} creature slices, {} shown by a capture; {} prefabs made from slices, {} vitals ids only slices show",
-        report.slices_read,
-        report.creature_slices,
-        report.captured,
+        "mob prefabs: {} prefabs of {} vitals ids, {} of minion rows alone, from {} creature \
+         slices ({} slices read)",
         report.entries,
-        report.new_vitals_ids
+        report.vitals_ids,
+        report.minions,
+        report.creature_slices,
+        report.slices_read
     );
+    println!("  bodies of the creature slices: {:?}", report.bodies);
     if !report.uncatalogued.is_empty() {
         println!(
-            "creature slices the asset catalog does not name: {}",
+            "  not in the asset catalog: {}",
             report.uncatalogued.join(", ")
         );
     }
-    if !report.unindexed_items.is_empty() {
-        println!(
-            "paperdoll items without an item row, shown as item index 0: {}",
-            report
-                .unindexed_items
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    for item in &report.unindexed_items {
+        println!("  paperdoll item without an item row: {item}");
     }
-    let check = &report.check;
-    println!(
-        "slice path against the captures: default card equal on {} of {} kinds; components equal on {} of {} prefabs",
-        check.card_equal, check.kinds, check.components_equal, check.prefabs
-    );
-    for (class, (retail, equal, missing)) in &check.first_members {
-        println!("  first members of class {class}: {equal} of {retail} equal, {missing} not made");
-    }
-    println!(
-        "  deaths: {} of {} equal, {} came late; draws: {} of {} equal",
-        check.deaths.1, check.deaths.0, check.deaths.2, check.draws.1, check.draws.0
-    );
-    println!(
-        "  paperdoll items: {} of {} equal; ALC template children (child: equal of sent): {}",
-        check.paperdoll_items.1,
-        check.paperdoll_items.0,
-        check
-            .alc_children
-            .iter()
-            .map(|(child, (sent, equal))| format!("{child}: {equal}/{sent}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    for (kind, retail, ours) in &check.paperdoll_differs {
-        println!("  paperdoll items differ: {kind} retail {retail:?} slice path {ours:?}");
-    }
-    for (kind, retail, retail_row, ours) in &check.card_differs {
-        println!(
-            "  card differs: {kind} retail {retail} (slice row {}) slice path {}",
-            retail_row.as_deref().unwrap_or("none"),
-            ours.as_deref().unwrap_or("none")
-        );
-    }
-}
-
-fn print_mob_prefabs(list: &SourceList, table: &PrefabTable, failures: &[String]) {
-    let stats = &table.stats;
-    println!(
-        "mob-prefabs: {} ledgers found, {} merged, {} duplicates, {} failed; {} rar archives not read, {} bad zip archives",
-        list.sources.len(),
-        table.ledgers,
-        table.duplicates,
-        failures.len(),
-        list.rar_archives,
-        list.bad_archives.len()
-    );
-    println!(
-        "bundles {} ({} bad), mob first groups {}, player cards {}, cards without vitals {}, cut card groups {}, deaths {}, resyncs {}, lost payload tails {}, stream failures {}",
-        stats.bundles,
-        stats.bad_bundles,
-        stats.first_groups,
-        stats.player_cards,
-        stats.cards_without_vitals,
-        stats.cut_cards,
-        stats.deaths,
-        stats.resyncs,
-        stats.lost_tails,
-        stats.stream_failures
-    );
-    let mut cut: Vec<(u64, u64)> = stats.cut_classes.iter().map(|(c, n)| (*c, *n)).collect();
-    cut.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-    println!(
-        "classes without a reader that cut card groups (class, groups): {:?}",
-        &cut[..cut.len().min(SHOWN_CUT_CLASSES)]
-    );
-    for failure in failures.iter().take(SHOWN_MOB_FAILURES) {
-        println!("  failed: {failure}");
-    }
-    for (path, reason) in list.bad_archives.iter().take(SHOWN_MOB_FAILURES) {
-        println!("  bad archive: {}: {reason}", path.display());
-    }
-}
-
-fn print_ftue_entities(scan: &FtueScan, out: &Path) {
-    let stats = &scan.stats;
-    let table = &scan.table;
-    println!(
-        "ftue-entities: {} bundles, {} static and {} asset entities, {} mobs ({} mob cards), {} spawns ({} sent again), {} changes ({} sent again), {} static and {} asset cards in unread groups, {} members without a reader left out -> {}",
-        stats.bundles,
-        table.entities.len(),
-        table.asset_entities.len(),
-        table.mobs.len(),
-        stats.mob_cards,
-        stats.spawns,
-        stats.repeated_spawns,
-        stats.changes,
-        stats.repeated_changes,
-        stats.unread_cards.len(),
-        stats.unread_asset_cards.len(),
-        stats.skipped_members.len(),
-        out.display()
-    );
-    for entity in &table.entities {
-        print_timeline(&entity.gde_ref_prefix, &entity.timeline);
-    }
-    for entity in &table.asset_entities {
-        print_timeline(&entity.asset, &entity.timeline);
-    }
-    for mob in &table.mobs {
-        println!(
-            "  mob {} (vitals {:08x}) first card at {} ms",
-            mob.asset, mob.vitals_id, mob.first_card_ms
-        );
-    }
-    for (time_ms, prefix) in stats.unread_cards.iter().take(SHOWN_UNREAD_CARDS) {
-        println!("  unread card at {time_ms} ms: {}", hex::encode(prefix));
-    }
-    for (time_ms, asset) in stats.unread_asset_cards.iter().take(SHOWN_UNREAD_CARDS) {
-        println!(
-            "  unread asset card at {time_ms} ms: {}",
-            hex::encode(asset)
-        );
-    }
-    for (time_ms, class) in stats.skipped_members.iter().take(SHOWN_SKIPPED_MEMBERS) {
-        println!("  member of class {class} without a reader left out at {time_ms} ms");
-    }
-}
-
-fn print_timeline(name: &str, timeline: &Timeline) {
-    println!(
-        "  {name}: spawns at {:?}, {} changes, despawns at {:?}",
-        timeline
-            .spawns
-            .iter()
-            .map(|spawn| (spawn.time_ms, spawn.interest, spawn.members.len()))
-            .collect::<Vec<_>>(),
-        timeline.changes.len(),
-        timeline.despawns
-    );
 }
 
 fn print_map_tiles(report: &MapTilesReport) {
@@ -2201,45 +2108,6 @@ fn print_combat(report: &CombatCheck, unreadable: usize) {
             mismatch.vitals_id, mismatch.level, mismatch.nwdb
         );
     }
-}
-
-fn run_realm_pack(action: RealmPackAction, layout: &ContentLayout) -> Result<(), ToolError> {
-    match action {
-        RealmPackAction::Make {
-            out_dir,
-            pack_version,
-            source_commit,
-        } => {
-            let report = make_pack(layout, &out_dir, pack_version, &source_commit)?;
-            println!(
-                "{}: {} owner, turret and roster states looked at and set to no one, {} player ids zeroed, {} words in the review report (read it before publishing)",
-                report.zip.display(),
-                report.identity_states,
-                report.player_ids,
-                report.review_words
-            );
-        }
-        RealmPackAction::Install { zip, replace } => {
-            let report = install_pack(&zip, layout, replace, MADE_BY)?;
-            for (table, outcome) in &report.tables {
-                println!("{table}: {outcome:?}");
-            }
-            if report
-                .tables
-                .iter()
-                .any(|(_, outcome)| *outcome == TableOutcome::Kept)
-            {
-                println!(
-                    "kept tables differ from the pack's: run again with --replace to take the pack's"
-                );
-            }
-            println!(
-                "{} replicated members of a class with no reader were not checked",
-                report.unknown_class_members
-            );
-        }
-    }
-    Ok(())
 }
 
 fn run_capture_check(ledgers: &[PathBuf]) -> Result<CaptureReport, ToolError> {
@@ -2370,6 +2238,25 @@ fn print_level_summary(
     );
 }
 
+fn print_tutorial_entities(report: &TutorialEntitiesReport) {
+    let level = &report.level;
+    println!(
+        "{}: {} entities, {} creatures, missing {:?}",
+        report.path.display(),
+        level.entities.len(),
+        level.creatures.len(),
+        report.missing
+    );
+}
+
+/// The bytes of the ledger file `path`.
+fn read_ledger(path: &Path) -> Result<Vec<u8>, ToolError> {
+    std::fs::read(path).map_err(|source| ToolError::ContentIo {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -2383,6 +2270,13 @@ mod tests {
             .find(|argument| argument.get_id() == id)
             .cloned()
             .unwrap_or_else(|| panic!("no argument {id}"))
+    }
+
+    #[test]
+    fn effect_areas_are_read_for_the_tutorial_and_no_level_twice() {
+        let levels = std::collections::BTreeSet::from(DEFAULT_EFFECT_AREA_LEVELS);
+        assert_eq!(levels.len(), DEFAULT_EFFECT_AREA_LEVELS.len());
+        assert!(levels.contains(TUTORIAL_LEVEL));
     }
 
     #[test]

@@ -21,13 +21,14 @@ use nw_content::equip_load::PLAYER_CONTAINER;
 use nw_content::gameplay_config::{FastTravelCostKeys, GameplayConfig, TravelKeys};
 use nw_content::starter::StarterKits;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::home_point_kind;
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
 use nw_world::metadata::{OUTPOST_LANDMARK_TYPE, SETTLEMENT_LANDMARK_TYPE, SHRINE_LANDMARK_TYPE};
 use nw_world::records::{Capital, Landmark};
-use nw_world::travel_slices::{HousingPlot, Teleporter, rotate};
-
-use crate::retail_home_points::{FAST_TRAVEL_POINTS, RetailTownPoint, TOWN_POINTS};
+use nw_world::travel_slices::{
+    HousingPlot, RespawnPoint, Teleporter, TownPoint, rotate, town_points,
+};
 
 /// Milliseconds in a second.
 const MS_PER_SECOND: f64 = 1_000.0;
@@ -372,7 +373,7 @@ pub struct TravelLandmark {
 }
 
 /// A spirit shrine's or crow's nest's fast travel point: the home point a player has once it
-/// charted the place ([`crate::retail_home_points`]).
+/// charted the place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShrinePoint {
     /// The entity id of the place's level capital.
@@ -429,7 +430,9 @@ pub struct TravelRules {
     /// `ChartedAchievement` of the place's territory, in entity id order.
     shrine_points: Vec<(String, ShrinePoint)>,
     /// The town and outpost fast travel points of the level, in territory order.
-    town_points: Vec<RetailTownPoint>,
+    town_points: Vec<TownPoint>,
+    /// The respawn points of the level, by entity id.
+    respawn_points: HashMap<u64, RespawnPoint>,
 }
 
 impl Default for TravelRules {
@@ -512,8 +515,8 @@ impl TravelRules {
         rules.camp_territories = camp_territories;
         rules.capital_rotations = by_capital_id(&level.capitals, |capital| capital.rotation);
         rules.territories = territories;
-        rules.shrine_points = shrine_points(tables, &level.landmarks, &rules.capitals);
-        rules = rules.with_towns();
+        rules.shrine_points = shrine_points(tables, &level.landmarks, &level.respawn_points);
+        rules = rules.with_respawn_points(&level.respawn_points, &level.landmarks);
         rules.housing = HousingRules::of(&gameplay.house_level_reqs, &gameplay.fast_travel_costs);
         rules.costs = FastTravelCosts::of(&gameplay.fast_travel_costs);
         rules
@@ -668,18 +671,20 @@ impl TravelRules {
             inn_cooldown_ms: OBSERVED_INN_COOLDOWN_MS,
             shrine_points: Vec::new(),
             town_points: Vec::new(),
+            respawn_points: HashMap::new(),
         }
     }
 
-    /// These rules with the retail town and outpost points ([`TOWN_POINTS`]) whose capital the
-    /// level has.
+    /// These rules with the respawn points `points` of the level whose landmarks are `landmarks`.
     #[must_use]
-    pub fn with_towns(mut self) -> Self {
-        self.town_points = TOWN_POINTS
-            .iter()
-            .filter(|town| self.capitals.contains_key(&town.entity))
-            .copied()
-            .collect();
+    pub fn with_respawn_points(mut self, points: &[RespawnPoint], landmarks: &[Landmark]) -> Self {
+        self.town_points = town_points(points, landmarks);
+        for point in points {
+            // A fort's capital has several: the first is its first in the slice.
+            self.respawn_points
+                .entry(point.entity)
+                .or_insert_with(|| point.clone());
+        }
         self
     }
 
@@ -696,7 +701,7 @@ impl TravelRules {
     }
 
     /// Where a fast travel to the landmark of type `landmark_type` in area `area` arrives, and the
-    /// landmark's territory: a settlement or an outpost at the retail town point of the area,
+    /// landmark's territory: a settlement or an outpost at the town point of the area,
     /// any other landmark at its level position.
     ///
     /// Observed (2026-11-07, the first own position after each 3696 of the retail 3713 of
@@ -712,7 +717,7 @@ impl TravelRules {
             .then(|| self.town_points.iter().find(|town| town.territory == area))
             .flatten();
         Some((
-            town.map_or(landmark.position, |town| town.position),
+            town.map_or(landmark.position, |town| town.point.position),
             landmark.territory,
         ))
     }
@@ -757,21 +762,49 @@ impl TravelRules {
     }
 
     /// The town and outpost fast travel points of the territories `visited`, in their order.
-    pub fn visited_town_points(&self, visited: &[u16]) -> Vec<RetailTownPoint> {
+    pub fn visited_town_points(&self, visited: &[u16]) -> Vec<&TownPoint> {
         visited
             .iter()
             .filter_map(|territory| {
                 self.town_points
                     .iter()
                     .find(|town| town.territory == *territory)
-                    .copied()
             })
             .collect()
     }
 
-    /// The position of the capital of entity id `id` (a respawn point, an inn, a respawn camp).
+    /// The place of entity id `id`: of its respawn point, else of the capital itself.
     pub fn spawn_point(&self, id: u64) -> Option<[f32; 3]> {
-        self.capitals.get(&id).copied()
+        self.respawn_points
+            .get(&id)
+            .map(|point| point.position)
+            .or_else(|| self.capitals.get(&id).copied())
+    }
+
+    /// The name text of the respawn point of entity id `id`; empty for none.
+    pub fn respawn_name(&self, id: u64) -> &str {
+        self.respawn_points
+            .get(&id)
+            .map_or("", |point| point.name.as_str())
+    }
+
+    /// The town, outpost, shrine, crow's nest or permanent camp point nearest `at` across the
+    /// ground; `at` in a level that has none.
+    pub fn nearest_respawn_point(&self, at: [f32; 3]) -> [f32; 3] {
+        let distance = |point: &[f32; 3]| (point[0] - at[0]).hypot(point[1] - at[1]);
+        self.respawn_points
+            .values()
+            .filter(|point| {
+                matches!(
+                    point.kind,
+                    home_point_kind::TOWN
+                        | home_point_kind::SPIRIT_SHRINE
+                        | home_point_kind::PERMANENT_CAMP
+                )
+            })
+            .map(|point| point.position)
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .unwrap_or(at)
     }
 
     /// Where an inn recall to the inn of capital `id` (its innkeeper) lands: in front of it
@@ -866,11 +899,11 @@ fn furniture(tables: &Tables, kits: &StarterKits) -> HashMap<u32, Furniture> {
 type FastTravelChart = (String, bool);
 
 /// The spirit shrine and crow's nest fast travel points of the level with the landmarks
-/// `landmarks` and the capitals `capitals`, with the tables `tables`.
+/// `landmarks` and the respawn points `points`, with the tables `tables`.
 fn shrine_points(
     tables: &Tables,
     landmarks: &[Landmark],
-    capitals: &HashMap<u64, [f32; 3]>,
+    points: &[RespawnPoint],
 ) -> Vec<(String, ShrinePoint)> {
     let charts: HashMap<u32, FastTravelChart> = tables
         .territory_definition
@@ -891,20 +924,19 @@ fn shrine_points(
             ))
         })
         .collect();
-    build_shrine_points(&charts, capitals, landmarks)
+    build_shrine_points(&charts, points, landmarks)
 }
 
-/// Each retail shrine and crow's nest point ([`FAST_TRAVEL_POINTS`]) whose capital `capitals`
-/// holds, by the lowercase chart (`charts`, by territory) of the shrine landmark it lies on, in
+/// Each shrine and crow's nest point among `points`, by the lowercase chart (`charts`, by territory) of the shrine landmark it lies on, in
 /// entity id order.
 fn build_shrine_points(
     charts: &HashMap<u32, FastTravelChart>,
-    capitals: &HashMap<u64, [f32; 3]>,
+    points: &[RespawnPoint],
     landmarks: &[Landmark],
 ) -> Vec<(String, ShrinePoint)> {
-    FAST_TRAVEL_POINTS
+    let mut shrines: Vec<(String, ShrinePoint)> = points
         .iter()
-        .filter(|point| capitals.contains_key(&point.entity))
+        .filter(|point| point.kind == home_point_kind::SPIRIT_SHRINE)
         .filter_map(|point| {
             let (achievement, crows_nest) = landmarks
                 .iter()
@@ -923,7 +955,9 @@ fn build_shrine_points(
                 },
             ))
         })
-        .collect()
+        .collect();
+    shrines.sort_by_key(|(_, point)| point.entity);
+    shrines
 }
 
 /// The distance between `a` and `b`, metres.
@@ -950,7 +984,7 @@ fn by_capital_id<T>(capitals: &[Capital], value: impl Fn(&Capital) -> T) -> Hash
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The MB watchtower capital of the GDE id note and its card id.
@@ -1049,7 +1083,49 @@ mod tests {
     /// The retail Mountainhome outpost (a 30 s cooldown).
     const MOUNTAINHOME: u16 = 40_406;
     const MOUNTAINHOME_ENTITY: u64 = 0x3cb2_f251_16d4_ba5b;
+    const OUTPOST_COOLDOWN_S: f32 = 30.0;
     const OUTPOST_COOLDOWN_NS: u64 = 30_000_000_000;
+    /// Made-up places of the two towns.
+    const EDENGROVE_PLACE: [f32; 3] = [3_000.0, 7_000.0, 120.0];
+    const MOUNTAINHOME_PLACE: [f32; 3] = [9_000.0, 9_000.0, 600.0];
+
+    /// Rules whose level has a shrine respawn point at each of `points` (entity and place).
+    pub(crate) fn respawn_rules(points: &[(u64, [f32; 3])]) -> TravelRules {
+        let points: Vec<RespawnPoint> = points
+            .iter()
+            .map(|(entity, position)| shrine_point(*entity, *position))
+            .collect();
+        TravelRules::default().with_respawn_points(&points, &[])
+    }
+
+    fn shrine_point(entity: u64, position: [f32; 3]) -> RespawnPoint {
+        RespawnPoint {
+            entity,
+            kind: home_point_kind::SPIRIT_SHRINE,
+            position,
+            ..RespawnPoint::default()
+        }
+    }
+
+    /// Rules whose level has the towns `towns`: each its territory, entity, place and cooldown.
+    fn town_rules(rules: TravelRules, towns: &[(u16, u64, [f32; 3], f32)]) -> TravelRules {
+        let points: Vec<RespawnPoint> = towns
+            .iter()
+            .map(|(_, entity, position, cooldown_s)| RespawnPoint {
+                kind: home_point_kind::TOWN,
+                cooldown_s: *cooldown_s,
+                ..shrine_point(*entity, *position)
+            })
+            .collect();
+        let landmarks: Vec<Landmark> = towns
+            .iter()
+            .map(|(territory, _, position, _)| Landmark {
+                landmark_type: SETTLEMENT_LANDMARK_TYPE,
+                ..shrine_landmark(*position, *territory)
+            })
+            .collect();
+        rules.with_respawn_points(&points, &landmarks)
+    }
 
     fn shrine_landmark(position: [f32; 3], territory: u16) -> Landmark {
         Landmark {
@@ -1072,15 +1148,15 @@ mod tests {
                 (CROWS_NEST_CHARTED.to_owned(), true),
             ),
         ]);
-        let capitals = HashMap::from([
-            (SHRINE_ENTITY, SHRINE_POINT),
-            (CROWS_NEST_ENTITY, CROWS_NEST_POINT),
-        ]);
+        let level_points = [
+            shrine_point(SHRINE_ENTITY, SHRINE_POINT),
+            shrine_point(CROWS_NEST_ENTITY, CROWS_NEST_POINT),
+        ];
         let landmarks = [
             shrine_landmark(SHRINE_POINT, SHRINE_TERRITORY),
             shrine_landmark(CROWS_NEST_POINT, CROWS_NEST_TERRITORY),
         ];
-        let points = build_shrine_points(&charts, &capitals, &landmarks);
+        let points = build_shrine_points(&charts, &level_points, &landmarks);
         assert_eq!(
             points,
             [
@@ -1115,17 +1191,21 @@ mod tests {
     }
 
     #[test]
-    fn a_point_off_its_landmark_or_without_its_capital_is_left_out() {
+    fn a_point_off_its_landmark_or_of_another_kind_is_left_out() {
         let charts = HashMap::from([(
             u32::from(SHRINE_TERRITORY),
             (SHRINE_CHARTED.to_owned(), false),
         )]);
         let off = [SHRINE_POINT[0] + 0.5, SHRINE_POINT[1], SHRINE_POINT[2]];
-        let with_capital = HashMap::from([(SHRINE_ENTITY, SHRINE_POINT)]);
+        let shrine = shrine_point(SHRINE_ENTITY, SHRINE_POINT);
+        let town = RespawnPoint {
+            kind: home_point_kind::TOWN,
+            ..shrine.clone()
+        };
         assert!(
             build_shrine_points(
                 &charts,
-                &with_capital,
+                &[shrine],
                 &[shrine_landmark(off, SHRINE_TERRITORY)]
             )
             .is_empty(),
@@ -1134,47 +1214,35 @@ mod tests {
         assert!(
             build_shrine_points(
                 &charts,
-                &HashMap::new(),
+                &[town],
                 &[shrine_landmark(SHRINE_POINT, SHRINE_TERRITORY)]
             )
             .is_empty(),
-            "another level has no capital of the point"
-        );
-    }
-
-    #[test]
-    fn the_retail_points_are_one_per_entity_and_one_per_town() {
-        let entities: HashSet<u64> = FAST_TRAVEL_POINTS
-            .iter()
-            .map(|point| point.entity)
-            .collect();
-        assert_eq!(entities.len(), FAST_TRAVEL_POINTS.len());
-        let towns: HashSet<u16> = TOWN_POINTS.iter().map(|town| town.territory).collect();
-        assert_eq!(towns.len(), TOWN_POINTS.len());
-        assert!(
-            TOWN_POINTS
-                .iter()
-                .all(|town| !entities.contains(&town.entity))
+            "a town is no shrine"
         );
     }
 
     #[test]
     fn a_town_of_the_level_gives_its_retail_point_once_visited() {
-        let rules = TravelRules::build(
-            Vec::new(),
-            HashMap::new(),
-            HashMap::from([(EDENGROVE_ENTITY, SHRINE), (MOUNTAINHOME_ENTITY, SHRINE)]),
-            None,
-            TravelKeys::default(),
-        )
-        .with_towns();
+        let rules = town_rules(
+            TravelRules::default(),
+            &[
+                (EDENGROVE, EDENGROVE_ENTITY, EDENGROVE_PLACE, 0.0),
+                (
+                    MOUNTAINHOME,
+                    MOUNTAINHOME_ENTITY,
+                    MOUNTAINHOME_PLACE,
+                    OUTPOST_COOLDOWN_S,
+                ),
+            ],
+        );
         assert!(rules.is_town(EDENGROVE));
         assert!(rules.is_town(MOUNTAINHOME));
         assert!(!rules.is_town(SHRINE_TERRITORY), "a shrine is no town");
         let points = rules.visited_town_points(&[MOUNTAINHOME, SHRINE_TERRITORY, EDENGROVE]);
         let entities: Vec<(u64, u64)> = points
             .iter()
-            .map(|town| (town.entity, town.cooldown_ns))
+            .map(|town| (town.point.entity, town.point.cooldown_ns()))
             .collect();
         assert_eq!(
             entities,
@@ -1184,8 +1252,33 @@ mod tests {
             ]
         );
         assert!(
-            !TravelRules::default().with_towns().is_town(EDENGROVE),
-            "a level without the town's capital has no town point"
+            !TravelRules::default().is_town(EDENGROVE),
+            "a level without the town has no town point"
+        );
+    }
+
+    #[test]
+    fn a_dead_player_comes_back_at_the_nearest_town_or_shrine_of_the_level() {
+        let rules = town_rules(
+            TravelRules::default(),
+            &[
+                (EDENGROVE, EDENGROVE_ENTITY, EDENGROVE_PLACE, 0.0),
+                (MOUNTAINHOME, MOUNTAINHOME_ENTITY, MOUNTAINHOME_PLACE, 0.0),
+            ],
+        );
+        let [x, y, z] = EDENGROVE_PLACE;
+        assert_eq!(
+            rules.nearest_respawn_point([x + 100.0, y, z]),
+            EDENGROVE_PLACE
+        );
+        assert_eq!(
+            rules.spawn_point(MOUNTAINHOME_ENTITY),
+            Some(MOUNTAINHOME_PLACE)
+        );
+        assert_eq!(
+            TravelRules::default().nearest_respawn_point(SHRINE),
+            SHRINE,
+            "a level with no point leaves it in its place"
         );
     }
 
@@ -1216,10 +1309,6 @@ mod tests {
 
     #[test]
     fn a_town_travel_arrives_at_the_town_point_and_a_shrine_travel_at_the_shrine() {
-        let town_point = TOWN_POINTS
-            .iter()
-            .find(|town| town.territory == EDENGROVE)
-            .expect("the retail point");
         let rules = TravelRules::build(
             vec![
                 TravelLandmark {
@@ -1236,14 +1325,17 @@ mod tests {
                 },
             ],
             HashMap::new(),
-            HashMap::from([(EDENGROVE_ENTITY, SHRINE)]),
+            HashMap::new(),
             None,
             TravelKeys::default(),
-        )
-        .with_towns();
+        );
+        let rules = town_rules(
+            rules,
+            &[(EDENGROVE, EDENGROVE_ENTITY, EDENGROVE_PLACE, 0.0)],
+        );
         assert_eq!(
             rules.arrival(SETTLEMENT_TYPE, EDENGROVE),
-            Some((town_point.position, Some(u32::from(EDENGROVE))))
+            Some((EDENGROVE_PLACE, Some(u32::from(EDENGROVE))))
         );
         assert_eq!(
             rules.arrival(SHRINE_TYPE, EDENGROVE),

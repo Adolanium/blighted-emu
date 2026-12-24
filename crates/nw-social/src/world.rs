@@ -14,11 +14,13 @@ use nw_db::{
 };
 use nw_messages::FacetHeader;
 use nw_messages::platform_account::platform_account;
+use nw_messages::social::group_calls::GroupsCall;
 use nw_messages::social::group_data::{GroupMemberPings, GroupPlace, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
 use uuid::Uuid;
 
+use crate::abandon_votes::AbandonVote;
 use crate::companies::CompanyRules;
 use crate::effects::{Effect, StoreOp};
 use crate::kick_votes::KickVote;
@@ -257,6 +259,11 @@ pub struct SocialWorld {
     pub(crate) kick_votes: HashMap<Uuid, KickVote>,
     /// When each group last started a kick vote, Unix milliseconds.
     pub(crate) kick_vote_starts: HashMap<Uuid, u64>,
+    /// The open votes to leave a match by raid entity id ([`crate::abandon_votes`]).
+    pub(crate) abandon_votes: HashMap<[u8; 16], AbandonVote>,
+    /// When each player that started a vote to leave a match may start its next one, Unix
+    /// milliseconds.
+    pub(crate) next_abandon_votes: HashMap<Uuid, u64>,
     /// The raid id of the next players' raid.
     pub(crate) next_player_raid: u64,
     /// The war declarations the database has now, by ticket ([`crate::war_declaration`]).
@@ -403,6 +410,8 @@ impl SocialWorld {
             raid_vote_starts: HashMap::new(),
             kick_votes: HashMap::new(),
             kick_vote_starts: HashMap::new(),
+            abandon_votes: HashMap::new(),
+            next_abandon_votes: HashMap::new(),
             next_player_raid,
             war_requests: HashMap::new(),
             project_starts: HashMap::new(),
@@ -662,6 +671,15 @@ impl SocialWorld {
             SocialCall::Player(call) => self.player_call(character, header, call, now_ms),
             SocialCall::Group(call) => self.group_call(character, call, now_ms),
             SocialCall::GroupFinder(call) => self.group_finder_call(character, call),
+            SocialCall::Groups(GroupsCall::AddFinderMember {
+                character: target, ..
+            }) => self.invite_into_group_finder_lobby(character, &target),
+            SocialCall::Groups(GroupsCall::StartAbandonVote { .. }) => {
+                self.start_abandon_vote(character, now_ms);
+            }
+            SocialCall::Groups(GroupsCall::CastAbandonVote { leave, .. }) => {
+                self.cast_abandon_vote(character, leave, now_ms);
+            }
             SocialCall::Guild(call) => self.guild_call(character, header, call, now_ms),
             SocialCall::Voice(call) => self.voice_call(character, header, call, now_ms),
             SocialCall::War(call) => self.war_call(character, call),

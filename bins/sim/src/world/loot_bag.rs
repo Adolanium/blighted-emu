@@ -61,12 +61,12 @@ use nw_messages::{
 use nw_sim_core::Position;
 use uuid::Uuid;
 
+use super::bag_gather::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::crafting::{NO_GUILD_ID, NO_PERMISSION_OPTIONS, NO_RAID};
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gear::{BagEntry, ItemReason, MovedStack, unix_ns};
 use super::item_calls::moved_stacks;
 use super::slots::Slot;
-use super::statics::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::ObjectiveRun;
 
@@ -141,7 +141,7 @@ const TUTORIAL_CHEST_RANGE: EntryRange = EntryRange {
 /// The components of a free-for-all drop's group that a loot bag's do not name (Observed, see the
 /// module doc; retail spawn order c6, c8, c0, c1, c5, c2, c7): its ownership, and its delayed
 /// events of life (180 s) and fade. Its container (c2), interact (c3) and loot glow (c6) are the
-/// beach bag's ([`super::statics::filled_bag`]).
+/// beach bag's ([`super::bag_gather::filled_bag`]).
 const CURSED_OWNERSHIP_COMPONENT: u64 = 5;
 const CURSED_LIFE_EVENT_COMPONENT: u64 = 7;
 const CURSED_FADE_EVENT_COMPONENT: u64 = 8;

@@ -38,7 +38,9 @@ pub mod script;
 pub mod seasonal_spawns;
 pub mod settlements;
 pub mod sign_boards;
+pub mod slice_components;
 pub mod slice_data;
+pub mod spawner_buckets;
 pub mod spawner_slices;
 pub mod station_buildings;
 pub mod stations;
@@ -46,6 +48,7 @@ pub mod structure_boxes;
 pub mod territory_areas;
 pub mod time_of_day;
 pub mod travel_slices;
+pub mod tutorial_level;
 pub mod water;
 pub mod world_file;
 

@@ -7,9 +7,11 @@
 //!   with the outpost structures ([`super::super::outpost_rush_structures`]): its ownership takes
 //!   the raid of the team that owns the outpost (0 with no owner), its container (1755) spawns
 //!   empty and its interact (2930) counts the players who have it open.
-//! - One container per shed, seen by every viewer of the shed: `opr_que_and_lost` saw three
-//!   stacks come in from 1592.284 to 1595.086 s with no item call of its own, and a later card of
-//!   the shed (1609.569 s) held them all.
+//! - A shed has a store per team: its storage component has `m_isTeamUniqueStorage` and names a
+//!   container for each team (`m_teamContainerEntities`), and the client opens the one at its
+//!   player's team place (`FUN_142d8c970`). Every viewer sees what goes in: `opr_que_and_lost` saw
+//!   three stacks come in from 1592.284 to 1595.086 s with no item call of its own, and a later
+//!   card of the shed (1609.569 s) held them all.
 //! - The open is kind [`OPEN_STORAGE_KIND`] with the name `Storage` (`OPR_Original_map`
 //!   102.350 s), accepted 46 ms later; the interact shows 1 (102.400 s) until the client's 2473
 //!   (107.217 s, 0 at 107.267 s).
@@ -28,8 +30,8 @@
 //! ownership's permission rule 4 and raid, as the armory); only items of the mode's
 //! `ItemClassesToRemoveOnExit` go in (`OutpostRushOnly`: every stack seen; a store for the match's
 //! items, not a trade of others), and of them only plain stacks (no durability, gear score or
-//! perks of their own); a deposit makes a stack of its own; the contents stay with the shed when
-//! the outpost changes owner; a shed holds at most [`SHED_STACKS`] stacks; the version starts at
+//! perks of their own); a deposit makes a stack of its own; a team's store keeps its contents while
+//! the other team owns the outpost; a store holds at most [`SHED_STACKS`] stacks; the version starts at
 //! [`FIRST_VERSION`] (retail's first seen versions were 24, 39 and 49, after earlier changes).
 
 use crate::world::gear::ItemReason;
@@ -55,9 +57,9 @@ use super::SimWorld;
 pub(super) const SHED_ASSET: [u8; RAW_ID_LEN] = [
     0xa4, 0x27, 0x6e, 0xfd, 0x80, 0x86, 0x5c, 0x7f, 0x95, 0x8b, 0x74, 0x53, 0x9e, 0xf5, 0x4a, 0x4a,
 ];
-/// The most stacks a shed holds (Inferred, module doc).
+/// The most stacks a store of a shed holds (Inferred, module doc).
 pub(super) const SHED_STACKS: usize = 64;
-/// The version of a shed's list at its spawn (Inferred, module doc).
+/// The version of a store's list at its spawn (Inferred, module doc).
 const FIRST_VERSION: u64 = 1;
 /// A move of quantity 0 moves the whole stack (as the item calls' moves).
 const WHOLE_STACK: u32 = 0;
@@ -74,23 +76,30 @@ struct ShedStack {
     instance: [u8; RAW_ID_LEN],
 }
 
+/// What one team has in a shed.
+#[derive(Debug, Clone, PartialEq)]
+struct TeamStore {
+    container_component: u64,
+    stacks: Vec<ShedStack>,
+    version: u64,
+}
+
 /// One shed of the match.
 #[derive(Debug, Clone, PartialEq)]
 struct StorageShed {
     /// Its slot key and `GdeRef`.
     number: u64,
     gde_ref: [u8; RAW_ID_LEN],
-    container_component: u64,
+    /// The store of each team.
+    stores: Vec<TeamStore>,
     interact_component: Option<u64>,
-    stacks: Vec<ShedStack>,
-    version: u64,
     /// The stacks it made so far (each one's instance id).
     made: u32,
     /// The players who have it open, with the interaction they opened it with.
     open_by: Vec<(Entity, u64)>,
 }
 
-impl StorageShed {
+impl TeamStore {
     /// Its container: every stack in its slot (module doc).
     fn container(&self) -> ContainerState {
         let elements = (0_u16..)
@@ -113,6 +122,17 @@ impl StorageShed {
         }
     }
 
+    /// Its container after a change, as its member.
+    fn changed(&mut self) -> BundleMember {
+        self.version = self.version.saturating_add(1);
+        BundleMember {
+            component: self.container_component,
+            state: MemberState::Container(self.container()),
+        }
+    }
+}
+
+impl StorageShed {
     /// A new instance id for its next stack (a made-up id, unique per shed and stack).
     fn next_instance(&mut self) -> [u8; RAW_ID_LEN] {
         self.made = self.made.saturating_add(1);
@@ -176,23 +196,22 @@ impl SimWorld {
             .filter(|structure| structure.asset == SHED_ASSET)
             .filter_map(|structure| {
                 let members = self.stations.members(structure.number)?;
-                let component_of = |wanted: fn(&MemberState) -> bool| {
-                    members
-                        .iter()
-                        .find(|member| wanted(&member.state))
-                        .map(|member| member.component)
-                };
                 Some(StorageShed {
                     number: structure.number,
                     gde_ref: structure.gde_ref,
-                    container_component: component_of(|state| {
-                        matches!(state, MemberState::Container(_))
-                    })?,
-                    interact_component: component_of(|state| {
-                        matches!(state, MemberState::Interact(_))
-                    }),
-                    stacks: Vec::new(),
-                    version: FIRST_VERSION,
+                    stores: members
+                        .iter()
+                        .filter(|member| matches!(member.state, MemberState::Container(_)))
+                        .map(|member| TeamStore {
+                            container_component: member.component,
+                            stacks: Vec::new(),
+                            version: FIRST_VERSION,
+                        })
+                        .collect(),
+                    interact_component: members
+                        .iter()
+                        .find(|member| matches!(member.state, MemberState::Interact(_)))
+                        .map(|member| member.component),
                     made: 0,
                     open_by: Vec::new(),
                 })
@@ -204,19 +223,16 @@ impl SimWorld {
         }
     }
 
-    /// Whether player `entity`'s team owns the outpost of the shed `gde_ref` (its raid).
-    fn owns_shed(&self, entity: Entity, gde_ref: &[u8; RAW_ID_LEN]) -> bool {
-        let owner = self
-            .arena_matches
-            .outpost_rush
-            .as_ref()
-            .and_then(|running| {
-                running.structures.built_raid(
-                    gde_ref,
-                    nw_content::outpost_structures::StructureRole::StorageShed,
-                )
-            });
-        owner.is_some() && self.outpost_rush_raid_of(entity) == owner
+    /// The team of player `entity` when it owns the outpost of the shed `gde_ref` (its raid).
+    fn shed_owner_team(&self, entity: Entity, gde_ref: &[u8; RAW_ID_LEN]) -> Option<usize> {
+        let running = self.arena_matches.outpost_rush.as_ref()?;
+        let owner = running.structures.built_raid(
+            gde_ref,
+            nw_content::outpost_structures::StructureRole::StorageShed,
+        )?;
+        (self.outpost_rush_raid_of(entity)? == owner)
+            .then(|| running.team_of_raid(owner))?
+            .map(usize::from)
     }
 
     /// Sends `members` of shed `index` to its viewers and keeps them in its spawn members.
@@ -258,7 +274,7 @@ impl SimWorld {
         else {
             return false;
         };
-        let owns = self.owns_shed(entity, &request.target);
+        let owns = self.shed_owner_team(entity, &request.target).is_some();
         let status = if owns { USE_ACCEPTED } else { USE_REFUSED };
         self.send_travel(entity, &[gather_answer(number, request, status, name)]);
         if !owns {
@@ -323,10 +339,14 @@ impl SimWorld {
             return true;
         };
         let classes = running.sheds.match_classes.clone();
-        let full = running.sheds.sheds[index].stacks.len() >= SHED_STACKS;
-        if full || !self.owns_shed(entity, container) {
+        let Some(team) = self.shed_owner_team(entity, container).filter(|team| {
+            running.sheds.sheds[index]
+                .stores
+                .get(*team)
+                .is_some_and(|store| store.stacks.len() < SHED_STACKS)
+        }) else {
             return true;
-        }
+        };
         let content = std::sync::Arc::clone(&self.content);
         let moved = self.world.get_mut::<Player>(entity).and_then(|mut player| {
             let gear = player.gear.as_mut()?;
@@ -352,18 +372,15 @@ impl SimWorld {
         };
         let shed = &mut running.sheds.sheds[index];
         let instance = shed.next_instance();
-        shed.stacks.push(ShedStack {
+        let store = &mut shed.stores[team];
+        store.stacks.push(ShedStack {
             item_id: moved.item_id,
             item_index,
             quantity: moved.quantity,
             values: moved.values,
             instance,
         });
-        shed.version = shed.version.saturating_add(1);
-        let member = BundleMember {
-            component: shed.container_component,
-            state: MemberState::Container(shed.container()),
-        };
+        let member = store.changed();
         self.change_shed(index, vec![member]);
         true
     }
@@ -387,17 +404,22 @@ impl SimWorld {
         let Some(index) = running.sheds.open_index(entity, container) else {
             return true;
         };
-        let Some(at) = running.sheds.sheds[index]
-            .stacks
-            .iter()
-            .position(|stack| stack.instance == instance)
-        else {
+        let Some(team) = self.shed_owner_team(entity, container) else {
             return true;
         };
-        if !self.owns_shed(entity, container) {
+        let held = running.sheds.sheds[index]
+            .stores
+            .get(team)
+            .and_then(|store| {
+                let at = store
+                    .stacks
+                    .iter()
+                    .position(|stack| stack.instance == instance)?;
+                Some((at, store.stacks[at].clone()))
+            });
+        let Some((at, stack)) = held else {
             return true;
-        }
-        let stack = running.sheds.sheds[index].stacks[at].clone();
+        };
         let taken = if quantity == WHOLE_STACK {
             stack.quantity
         } else {
@@ -434,17 +456,13 @@ impl SimWorld {
         let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
             return true;
         };
-        let shed = &mut running.sheds.sheds[index];
+        let store = &mut running.sheds.sheds[index].stores[team];
         if taken >= stack.quantity {
-            shed.stacks.remove(at);
+            store.stacks.remove(at);
         } else {
-            shed.stacks[at].quantity -= taken;
+            store.stacks[at].quantity -= taken;
         }
-        shed.version = shed.version.saturating_add(1);
-        let member = BundleMember {
-            component: shed.container_component,
-            state: MemberState::Container(shed.container()),
-        };
+        let member = store.changed();
         self.change_shed(index, vec![member]);
         true
     }
@@ -458,10 +476,12 @@ mod tests {
         StorageShed {
             number: 7,
             gde_ref: [1; RAW_ID_LEN],
-            container_component: 4,
+            stores: vec![TeamStore {
+                container_component: 4,
+                stacks: Vec::new(),
+                version: FIRST_VERSION,
+            }],
             interact_component: Some(5),
-            stacks: Vec::new(),
-            version: FIRST_VERSION,
             made: 0,
             open_by: Vec::new(),
         }
@@ -483,7 +503,7 @@ mod tests {
 
     #[test]
     fn an_empty_shed_sends_a_whole_list_with_no_record() {
-        let state = shed().container();
+        let state = shed().stores[0].container();
         assert_eq!(
             state.items,
             Some(ReplicatedList::Full(FullList {
@@ -499,7 +519,7 @@ mod tests {
         let mut shed = shed();
         for (quantity, item_index) in [(4, 3183), (10, 3184)] {
             let instance = shed.next_instance();
-            shed.stacks.push(ShedStack {
+            shed.stores[0].stacks.push(ShedStack {
                 item_id: String::new(),
                 item_index,
                 quantity,
@@ -507,7 +527,7 @@ mod tests {
                 instance,
             });
         }
-        let Some(ReplicatedList::Full(list)) = shed.container().items else {
+        let Some(ReplicatedList::Full(list)) = shed.stores[0].container().items else {
             panic!("a whole list");
         };
         let slots: Vec<(Option<u16>, u32, u8)> = list
@@ -535,6 +555,8 @@ mod tests {
 
         const STORED: u32 = 25;
         const PART: u32 = 10;
+        /// The team of [`FIRST`].
+        const FIRST_TEAM: usize = 0;
 
         /// The match with outpost A (and its shed) owned by the team of [`FIRST`], and the
         /// shed's `GdeRef`.
@@ -610,7 +632,11 @@ mod tests {
                 STORED,
                 "the test catalog names no class"
             );
-            assert!(running(&world).sheds.sheds[0].stacks.is_empty());
+            assert!(
+                running(&world).sheds.sheds[0].stores[FIRST_TEAM]
+                    .stacks
+                    .is_empty()
+            );
             assert!(!world.outpost_rush_shed_give(first, &[9; RAW_ID_LEN], instance, WHOLE_STACK));
         }
 
@@ -644,17 +670,21 @@ mod tests {
                 })
                 .map(|(_, _, instance, _)| instance)
                 .expect("the wood stack");
-            let version = running(&world).sheds.sheds[0].version;
+            let version = running(&world).sheds.sheds[0].stores[FIRST_TEAM].version;
             assert!(world.outpost_rush_shed_give(first, &gde_ref, instance, WHOLE_STACK));
             assert_eq!(
                 bag_count(&world, first, structure_tests::WOOD),
                 0,
                 "the bag slot empties"
             );
-            let shed = &running(&world).sheds.sheds[0];
-            assert_eq!(shed.stacks.len(), 1);
-            assert_eq!(shed.stacks[0].quantity, STORED);
-            assert_eq!(shed.version, version + 1, "a new full list");
+            let stores = &running(&world).sheds.sheds[0].stores;
+            assert_eq!(stores[FIRST_TEAM].stacks.len(), 1);
+            assert_eq!(stores[FIRST_TEAM].stacks[0].quantity, STORED);
+            assert_eq!(stores[FIRST_TEAM].version, version + 1, "a new full list");
+            assert!(
+                stores[FIRST_TEAM + 1].stacks.is_empty(),
+                "the other team has a store of its own"
+            );
             let outgoing = tick_sent(&mut world, now_ms);
             assert!(
                 messages_to(&outgoing, FIRST).iter().any(|message| matches!(
@@ -684,7 +714,7 @@ mod tests {
                     .expect("the match");
                 let shed = &mut running.sheds.sheds[0];
                 let instance = shed.next_instance();
-                shed.stacks.push(ShedStack {
+                shed.stores[FIRST_TEAM].stacks.push(ShedStack {
                     item_id: structure_tests::WOOD.to_owned(),
                     item_index,
                     quantity: STORED,
@@ -703,16 +733,18 @@ mod tests {
                 "not open for the foe"
             );
             assert!(world.open_outpost_rush_shed(first, FIRST, open(gde_ref), b"Storage"));
-            let version = running(&world).sheds.sheds[0].version;
+            let version = running(&world).sheds.sheds[0].stores[FIRST_TEAM].version;
             assert!(world.outpost_rush_shed_take(first, &gde_ref, instance, PART));
             assert_eq!(bag_count(&world, first, structure_tests::WOOD), PART);
-            let shed = &running(&world).sheds.sheds[0];
-            assert_eq!(shed.stacks[0].quantity, STORED - PART);
-            assert_eq!(shed.version, version + 1);
+            let store = &running(&world).sheds.sheds[0].stores[FIRST_TEAM];
+            assert_eq!(store.stacks[0].quantity, STORED - PART);
+            assert_eq!(store.version, version + 1);
             assert!(world.outpost_rush_shed_take(first, &gde_ref, instance, WHOLE_STACK));
             assert_eq!(bag_count(&world, first, structure_tests::WOOD), STORED);
             assert!(
-                running(&world).sheds.sheds[0].stacks.is_empty(),
+                running(&world).sheds.sheds[0].stores[FIRST_TEAM]
+                    .stacks
+                    .is_empty(),
                 "retail version 40: empty"
             );
         }

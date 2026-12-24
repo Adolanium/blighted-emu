@@ -27,6 +27,13 @@ pub const ABANDON_RESULT_TYPE_INDEX: u64 = 6304;
 /// match closed, `CAP-0029` 1794131846110 ms).
 pub const ABANDON_VOTE_PASSED: u32 = 5;
 
+/// The three calls, routed through `SocialCall::Groups`.
+pub(crate) const CALL_TYPES: [u64; 3] = [
+    ADD_FINDER_MEMBER_TYPE_INDEX,
+    START_ABANDON_VOTE_TYPE_INDEX,
+    CAST_ABANDON_VOTE_TYPE_INDEX,
+];
+
 /// One of the three calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupsCall {
@@ -75,6 +82,24 @@ impl GroupsCall {
             Ok(call)
         });
         Some(call)
+    }
+
+    /// The type index of the call.
+    pub const fn type_index(&self) -> u64 {
+        match self {
+            Self::AddFinderMember { .. } => ADD_FINDER_MEMBER_TYPE_INDEX,
+            Self::StartAbandonVote { .. } => START_ABANDON_VOTE_TYPE_INDEX,
+            Self::CastAbandonVote { .. } => CAST_ABANDON_VOTE_TYPE_INDEX,
+        }
+    }
+
+    /// The header of the call.
+    pub const fn header(&self) -> FacetHeader {
+        match self {
+            Self::AddFinderMember { header, .. }
+            | Self::StartAbandonVote { header }
+            | Self::CastAbandonVote { header, .. } => *header,
+        }
     }
 
     /// The body bytes.
@@ -126,26 +151,53 @@ pub enum AbandonPush {
 }
 
 impl AbandonPush {
+    /// The type index of the message.
+    pub const fn type_index(&self) -> u64 {
+        match self {
+            Self::Started { .. } => ABANDON_VOTE_STARTED_TYPE_INDEX,
+            Self::Result(_) => ABANDON_RESULT_TYPE_INDEX,
+        }
+    }
+
     /// Decodes `body` when `type_index` is one of the two messages; `None` otherwise.
     pub fn decode(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
-        matches!(
-            type_index,
-            ABANDON_VOTE_STARTED_TYPE_INDEX | ABANDON_RESULT_TYPE_INDEX
-        )
-        .then(|| {
-            let mut reader = Reader::new(body);
-            FacetHeader::read(&mut reader)?;
-            let push = if type_index == ABANDON_RESULT_TYPE_INDEX {
-                Self::Result(reader.u32()?)
-            } else {
-                Self::Started {
-                    starter: read_text(&mut reader)?,
-                    end_ns: reader.u64()?,
-                }
-            };
+        let mut reader = Reader::new(body);
+        let header = FacetHeader::read(&mut reader);
+        let push = Self::read(type_index, &mut reader)?;
+        Some(header.and(push).and_then(|push| {
             reader.finish()?;
             Ok(push)
+        }))
+    }
+
+    /// Reads the arguments of the message `type_index`, after its header; `None` for another
+    /// type.
+    pub(crate) fn read(
+        type_index: u64,
+        reader: &mut Reader<'_>,
+    ) -> Option<Result<Self, MessageError>> {
+        Some(match type_index {
+            ABANDON_VOTE_STARTED_TYPE_INDEX => read_text(reader).and_then(|starter| {
+                let end_ns = reader.u64()?;
+                Ok(Self::Started { starter, end_ns })
+            }),
+            ABANDON_RESULT_TYPE_INDEX => reader.u32().map(Self::Result),
+            _ => return None,
         })
+    }
+
+    /// Writes the arguments, after the header.
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+        match self {
+            Self::Started { starter, end_ns } => {
+                write_text(writer, starter)?;
+                writer.u64(*end_ns);
+            }
+            Self::Result(result) => {
+                writer.u32(*result);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -153,6 +205,10 @@ impl AbandonPush {
 mod tests {
     use super::*;
     use crate::gear::tests::hex;
+    use crate::social::{SocialCall, SocialPush};
+
+    /// Bytes of a facet header.
+    const HEADER_LEN: usize = 16;
 
     /// The retail forms (`CAP-0050` 1793933036983 ms, `CAP-0029` 1794131834443 ms, `CAP-0092`
     /// 1794131841886 ms) with a made-up header and character.
@@ -170,6 +226,11 @@ mod tests {
             let call = GroupsCall::decode(type_index, &body)
                 .expect("a call")
                 .expect("reads");
+            assert_eq!(call.type_index(), type_index);
+            assert_eq!(
+                SocialCall::decode(type_index, &body),
+                Some(Ok((call.header(), SocialCall::Groups(call.clone()))))
+            );
             assert_eq!(call.encode(), Ok(body));
         }
         assert!(GroupsCall::decode(0, &[]).is_none());
@@ -201,5 +262,15 @@ mod tests {
             Some(Ok(AbandonPush::Result(ABANDON_VOTE_PASSED)))
         );
         assert!(AbandonPush::decode(0, &[]).is_none());
+        for (type_index, body) in [
+            (ABANDON_VOTE_STARTED_TYPE_INDEX, started),
+            (ABANDON_RESULT_TYPE_INDEX, result),
+        ] {
+            let (_, push) = SocialPush::decode(type_index, &body)
+                .expect("a push")
+                .expect("reads");
+            assert_eq!(push.type_index(), type_index);
+            assert_eq!(push.encode_args(), Ok(body[HEADER_LEN..].to_vec()));
+        }
     }
 }

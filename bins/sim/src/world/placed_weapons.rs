@@ -232,7 +232,7 @@ impl SimWorld {
         ownership: OwnershipState,
     ) -> Option<TurretRun> {
         let template = kind.template.as_ref()?;
-        let spot = Spot::of_place(template, placement.position, placement.rotation, side)?;
+        let spot = Spot::of_place(placement.position, placement.rotation, side);
         let gde_ref = self.next_built_ref(fight);
         let structure = built_structure(kind, template, spot, gde_ref);
         self.place_unbuilt_turret(structure, turret.clone(), ownership, fight.running())
@@ -588,7 +588,7 @@ mod tests {
         let forts = WarForts::parse(&table).expect("table");
         let kind = forts.structure_kinds().next().expect("kind");
         let template = kind.template.as_ref().expect("template");
-        let spot = Spot::of_place(template, PLACE, ROTATION, SIDE_ATTACKER).expect("spot");
+        let spot = Spot::of_place(PLACE, ROTATION, SIDE_ATTACKER);
         let structure = built_structure(kind, template, spot, [1; RAW_ID_LEN]);
         assert!(
             structure

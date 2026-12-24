@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The structures of the Outpost Rush outposts (game mode helper B10, findings
 //! `2026-11-13-outpost-rush-structures.md`): for each map the structure spawners of its layout
-//! slice, for each structure slice the members retail sent of it, and the blueprint values of the
+//! slice, for each structure slice the first members of it, and the blueprint values of the
 //! `OR_*` rows.
 //!
 //! Observed (client slices, `oprdoors` over `outpostrush_layout_004_trench`,
@@ -11,16 +11,14 @@
 //! `AIObjectiveManager<X>`; none spawns on its own (`m_spawnOnInitialize` off): the game mode
 //! spawns them. Each tier of a structure is its own slice (`or_commandpost_t1`, `_t2`, `_t3`).
 //!
-//! The table file is mined from the retail captures (no tracked file holds capture data;
-//! `blighted-emu-tools/scratch-work/oprstructures/mine.py`): per slice the first group retail
-//! sent of it as a foundation (buildable state 4, or the first group of a slice with no buildable
-//! state) and the first built one (state 5), each member's encoded bytes without the card, the
-//! place and the ownership. A slice no capture showed has no template.
+//! `content-tool outpost-structures` makes the table file: per slice the first states of its
+//! components as a foundation (buildable state 4, or the slice as it stands when it has no
+//! buildable state) and built (state 5), without the card, the place and the ownership.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Tables;
 use crate::layout::{ContentLayout, OUTPOST_STRUCTURES};
@@ -29,6 +27,8 @@ use crate::layout::{ContentLayout, OUTPOST_STRUCTURES};
 pub const ASSET_LEN: usize = 16;
 /// The outposts of a map: A, B and C.
 pub const OUTPOSTS: usize = 3;
+/// The letters of the outposts in the spawners' names.
+const OUTPOST_LETTERS: [char; OUTPOSTS] = ['A', 'B', 'C'];
 /// The prefix of the Outpost Rush blueprint rows.
 const BLUEPRINT_PREFIX: &str = "OR_";
 /// The number of status slots before the first defensive structure and before the first gate
@@ -58,16 +58,10 @@ pub enum OutpostStructuresError {
     /// The file is not the table.
     #[error("outpost structures table: {0}")]
     Json(#[from] serde_json::Error),
-    /// A hex field does not read.
-    #[error("outpost structures table: {0}")]
-    Hex(#[from] hex::FromHexError),
-    /// An asset id has the wrong length.
-    #[error("outpost structures table: an asset id of {0} bytes")]
-    AssetLen(usize),
 }
 
 /// The part a structure plays in its outpost (the spawner's name).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructureRole {
     /// `Armory<X>`: the armory shop.
@@ -87,6 +81,32 @@ pub enum StructureRole {
 }
 
 impl StructureRole {
+    /// The roles by what their spawners' names start with, before the outpost's letter.
+    const PREFIXES: [(&'static str, Self); 7] = [
+        ("Armory", Self::Armory),
+        ("CommandPost", Self::CommandPost),
+        ("DefensiveStructure", Self::DefensiveStructure),
+        ("Gate", Self::Gate),
+        ("ProtectionWard", Self::ProtectionWard),
+        ("StorageShed", Self::StorageShed),
+        ("AIObjectiveManager", Self::AiObjectiveManager),
+    ];
+
+    /// The part, the outpost and the number of the spawner named `name` (`GateA1`: a gate of
+    /// outpost 0, number 1; one with no number is number 1); `None` for another spawner.
+    pub fn of_spawner(name: &str) -> Option<(Self, u8, u8)> {
+        let (rest, role) = Self::PREFIXES
+            .iter()
+            .find_map(|(prefix, role)| Some((name.strip_prefix(prefix)?, *role)))?;
+        let letter = rest.chars().next()?;
+        let outpost = OUTPOST_LETTERS.iter().position(|one| *one == letter)?;
+        let number = match &rest[letter.len_utf8()..] {
+            "" => 1,
+            digits => digits.parse().ok()?,
+        };
+        Some((role, u8::try_from(outpost).ok()?, number))
+    }
+
     /// The status slot of the structure `number` (1 to 4 for defensive structures and gates) of
     /// this role in an outpost's structure status (three bits a slot; module doc); `None` for a
     /// number past four.
@@ -106,8 +126,8 @@ impl StructureRole {
     }
 }
 
-/// The members retail sent of a structure slice in one state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The members of a structure slice in one state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Template {
     /// The component of its card.
     pub card_component: u64,
@@ -115,14 +135,16 @@ pub struct Template {
     pub place_component: u64,
     /// The component of its ownership, when it has one.
     pub ownership_component: Option<u64>,
-    /// Every other member, each as one bundle member's bytes, as retail sent it.
+    /// Every other member, each as one bundle member's bytes.
+    #[serde(with = "crate::hex_list")]
     pub members: Vec<Vec<u8>>,
 }
 
 /// One structure slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructureSlice {
     /// Its asset id.
+    #[serde(with = "hex::serde")]
     pub asset: [u8; ASSET_LEN],
     /// Its pak path.
     pub slice: String,
@@ -130,19 +152,14 @@ pub struct StructureSlice {
     pub blueprint: Option<String>,
     /// Its tier (1 for a slice of one tier).
     pub tier: u8,
-    /// The members of its foundation.
-    pub foundation: Option<Template>,
-    /// The members of its built state.
+    /// The members of its foundation, or of the slice itself when nobody builds it.
+    pub foundation: Template,
+    /// The members of its built state; `None` for a slice that nobody builds.
     pub built: Option<Template>,
-    /// Its templates are another slice's (Inferred: no capture shows this slice; the miner gives
-    /// it the templates of the captured slice whose replicated components it shares, B14:
-    /// `or_outpost_gate_sol_t2`/`_t3` those of `or_outpost_gate_t2`/`_t3`, `or_armory_t2`/`_t3`
-    /// those of `or_armory_t1`).
-    pub template_inferred: bool,
 }
 
 /// One structure spawner of a layout slice.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructureSpawner {
     /// The spawner's name (`GateA1`, ...).
     pub name: String,
@@ -153,6 +170,7 @@ pub struct StructureSpawner {
     /// Its number among the defensive structures or gates of its outpost (1 for the others).
     pub number: u8,
     /// The slice it spawns (the first tier).
+    #[serde(with = "hex::serde")]
     pub asset: [u8; ASSET_LEN],
     /// Its place in the layout slice, metres.
     pub place: [f32; 3],
@@ -161,7 +179,7 @@ pub struct StructureSpawner {
 }
 
 /// The structures of one map.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructureMap {
     /// The map's level folder.
     pub folder: String,
@@ -170,74 +188,12 @@ pub struct StructureMap {
 }
 
 /// The table.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OutpostStructures {
-    slices: Vec<StructureSlice>,
-    maps: Vec<StructureMap>,
-}
-
-#[derive(Deserialize)]
-struct TableFile {
-    kinds: Vec<SliceRow>,
-    maps: Vec<MapRow>,
-}
-
-#[derive(Deserialize)]
-struct SliceRow {
-    asset: String,
-    slice: String,
-    blueprint: Option<String>,
-    tier: u8,
-    foundation: Option<TemplateRow>,
-    built: Option<TemplateRow>,
-    #[serde(default)]
-    template_inferred: bool,
-}
-
-#[derive(Deserialize)]
-struct TemplateRow {
-    card_component: u64,
-    place_component: u64,
-    ownership_component: Option<u64>,
-    members: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct MapRow {
-    folder: String,
-    spawners: Vec<SpawnerRow>,
-}
-
-#[derive(Deserialize)]
-struct SpawnerRow {
-    name: String,
-    outpost: u8,
-    role: StructureRole,
-    number: u8,
-    asset: String,
-    place: [f32; 3],
-    yaw: f32,
-}
-
-fn asset_of(text: &str) -> Result<[u8; ASSET_LEN], OutpostStructuresError> {
-    let bytes = hex::decode(text)?;
-    let len = bytes.len();
-    bytes
-        .try_into()
-        .map_err(|_| OutpostStructuresError::AssetLen(len))
-}
-
-fn template_of(row: TemplateRow) -> Result<Template, OutpostStructuresError> {
-    Ok(Template {
-        card_component: row.card_component,
-        place_component: row.place_component,
-        ownership_component: row.ownership_component,
-        members: row
-            .members
-            .iter()
-            .map(hex::decode)
-            .collect::<Result<_, _>>()?,
-    })
+    /// The structure slices.
+    pub kinds: Vec<StructureSlice>,
+    /// The maps.
+    pub maps: Vec<StructureMap>,
 }
 
 impl OutpostStructures {
@@ -259,52 +215,12 @@ impl OutpostStructures {
     ///
     /// Returns [`OutpostStructuresError`] when the text is not the table.
     pub fn parse(text: &str) -> Result<Self, OutpostStructuresError> {
-        let file: TableFile = serde_json::from_str(text)?;
-        let slices = file
-            .kinds
-            .into_iter()
-            .map(|row| {
-                Ok(StructureSlice {
-                    asset: asset_of(&row.asset)?,
-                    slice: row.slice,
-                    blueprint: row.blueprint,
-                    tier: row.tier,
-                    foundation: row.foundation.map(template_of).transpose()?,
-                    built: row.built.map(template_of).transpose()?,
-                    template_inferred: row.template_inferred,
-                })
-            })
-            .collect::<Result<_, OutpostStructuresError>>()?;
-        let maps = file
-            .maps
-            .into_iter()
-            .map(|map| {
-                Ok(StructureMap {
-                    folder: map.folder,
-                    spawners: map
-                        .spawners
-                        .into_iter()
-                        .map(|row| {
-                            Ok(StructureSpawner {
-                                name: row.name,
-                                outpost: row.outpost,
-                                role: row.role,
-                                number: row.number,
-                                asset: asset_of(&row.asset)?,
-                                place: row.place,
-                                yaw: row.yaw,
-                            })
-                        })
-                        .collect::<Result<_, OutpostStructuresError>>()?,
-                })
-            })
-            .collect::<Result<_, OutpostStructuresError>>()?;
-        Ok(Self { slices, maps })
+        Ok(serde_json::from_str(text)?)
     }
 
     /// The slice of asset `asset`.
     pub fn slice(&self, asset: &[u8; ASSET_LEN]) -> Option<&StructureSlice> {
-        self.slices.iter().find(|slice| &slice.asset == asset)
+        self.kinds.iter().find(|slice| &slice.asset == asset)
     }
 
     /// The structures of the map in level folder `folder`.
@@ -321,7 +237,7 @@ impl OutpostStructures {
         let slice = self.slice(asset)?;
         let family = tier_family(slice.blueprint.as_deref()?, slice.tier)?;
         let wanted = format!("{family}{}", slice.tier + 1);
-        self.slices.iter().find(|next| {
+        self.kinds.iter().find(|next| {
             next.blueprint
                 .as_deref()
                 .is_some_and(|blueprint| blueprint.eq_ignore_ascii_case(&wanted))
@@ -330,12 +246,12 @@ impl OutpostStructures {
 
     /// The number of structure slices.
     pub fn len(&self) -> usize {
-        self.slices.len()
+        self.kinds.len()
     }
 
     /// Whether the table has no slice.
     pub fn is_empty(&self) -> bool {
-        self.slices.is_empty()
+        self.kinds.is_empty()
     }
 }
 
@@ -402,44 +318,65 @@ impl OutpostBlueprints {
 mod tests {
     use super::*;
 
-    const TABLE: &str = r#"{"kinds": [
-        {"asset": "acd041b7225f5076a4fdcd59d9934084", "slice": "slices/outpostrush/structures/or_commandpost_t1.dynamicslice",
-         "blueprint": "OR_CommandPost_T1", "tier": 1,
-         "foundation": {"card_component": 0, "place_component": 6, "ownership_component": 3, "members": ["0a0b"]},
-         "built": null},
-        {"asset": "b8cc8695516f5a7c94337190beeb6ccc", "slice": "slices/outpostrush/structures/or_commandpost_t2.dynamicslice",
-         "blueprint": "OR_CommandPost_T2", "tier": 2, "foundation": null, "built": null,
-         "template_inferred": true},
-        {"asset": "a4276efd80865c7f958b74539ef54a4a", "slice": "slices/outpostrush/structures/or_storage.dynamicslice",
-         "blueprint": null, "tier": 1, "foundation": null, "built": null}],
-      "maps": [{"folder": "nw_opr_005_vertical", "spawners": [
-        {"name": "CommandPostA", "outpost": 0, "role": "command_post", "number": 1,
-         "asset": "acd041b7225f5076a4fdcd59d9934084", "place": [-58.476, 64.192, 107.155], "yaw": 0.5}]}]}"#;
+    const FIRST: [u8; ASSET_LEN] = [0xa1; ASSET_LEN];
+    const SECOND: [u8; ASSET_LEN] = [0xa2; ASSET_LEN];
+
+    fn table() -> OutpostStructures {
+        let template = Template {
+            card_component: 0,
+            place_component: 6,
+            ownership_component: Some(3),
+            members: vec![vec![0x0a, 0x0b]],
+        };
+        let tier = |tier: u8, asset| StructureSlice {
+            asset,
+            slice: format!("slices/outpostrush/structures/or_commandpost_t{tier}.dynamicslice"),
+            blueprint: Some(format!("OR_CommandPost_T{tier}")),
+            tier,
+            foundation: template.clone(),
+            built: Some(template.clone()),
+        };
+        OutpostStructures {
+            kinds: vec![tier(1, FIRST), tier(2, SECOND)],
+            maps: vec![StructureMap {
+                folder: "nw_opr_005_vertical".to_owned(),
+                spawners: vec![StructureSpawner {
+                    name: "CommandPostA".to_owned(),
+                    outpost: 0,
+                    role: StructureRole::CommandPost,
+                    number: 1,
+                    asset: FIRST,
+                    place: [1.0, 2.0, 3.0],
+                    yaw: 0.5,
+                }],
+            }],
+        }
+    }
 
     #[test]
-    fn the_table_reads_and_a_tier_leads_to_the_next() {
-        let table = OutpostStructures::parse(TABLE).expect("table");
-        let first = [
-            0xac, 0xd0, 0x41, 0xb7, 0x22, 0x5f, 0x50, 0x76, 0xa4, 0xfd, 0xcd, 0x59, 0xd9, 0x93,
-            0x40, 0x84,
-        ];
-        let template = table
-            .slice(&first)
-            .and_then(|slice| slice.foundation.as_ref())
-            .expect("template");
-        assert_eq!(template.members, vec![vec![0x0a, 0x0b]]);
-        assert_eq!(template.ownership_component, Some(3));
-        assert!(
-            !table.slice(&first).expect("tier 1").template_inferred,
-            "captured"
-        );
-        let next = table.next_tier(&first).expect("tier 2");
+    fn the_table_reads_back_and_a_tier_leads_to_the_next() {
+        let table = table();
+        let text = serde_json::to_string(&table).expect("text");
+        assert!(text.contains(r#""members":["0a0b"]"#));
+        assert_eq!(OutpostStructures::parse(&text).expect("table"), table);
+        assert!(OutpostStructures::parse(&text.replace("a1a1a1", "a1a1")).is_err());
+        let next = table.next_tier(&FIRST).expect("tier 2");
         assert_eq!(next.blueprint.as_deref(), Some("OR_CommandPost_T2"));
-        assert!(next.template_inferred, "the miner's mark");
-        assert!(table.next_tier(&next.asset).is_none());
-        let map = table.map("NW_OPR_005_Vertical").expect("map");
-        assert_eq!(map.spawners[0].role, StructureRole::CommandPost);
-        assert!(OutpostStructures::parse(&TABLE.replace("acd041b7", "acd0")).is_err());
+        assert!(table.next_tier(&SECOND).is_none());
+        assert!(table.map("NW_OPR_005_Vertical").is_some());
+    }
+
+    #[test]
+    fn a_spawners_name_gives_its_part_its_outpost_and_its_number() {
+        let of = StructureRole::of_spawner;
+        assert_eq!(of("GateB2"), Some((StructureRole::Gate, 1, 2)));
+        assert_eq!(of("ArmoryC"), Some((StructureRole::Armory, 2, 1)));
+        assert_eq!(
+            of("AIObjectiveManagerA"),
+            Some((StructureRole::AiObjectiveManager, 0, 1))
+        );
+        assert_eq!(of("GateD1"), None);
+        assert_eq!(of("AzothPortalA"), None);
     }
 
     #[test]
@@ -492,43 +429,11 @@ mod tests {
             );
         }
         let gate = table
-            .slices
+            .kinds
             .iter()
             .find(|slice| slice.blueprint.as_deref() == Some("OR_Outpost_Gate_T1"))
             .expect("gate");
         let second = table.next_tier(&gate.asset).expect("t2");
         assert!(table.next_tier(&second.asset).is_some());
-    }
-
-    /// The installed table (local data): every upgrade tier has a template, those no capture
-    /// shows marked inferred (B14), so no upgrade is refused for want of one.
-    #[test]
-    #[ignore = "needs local-data/content"]
-    fn every_upgrade_tier_of_the_installed_table_has_a_template() {
-        let table = OutpostStructures::load(&crate::layout::repo_layout()).expect("table");
-        let mut inferred = Vec::new();
-        for slice in &table.slices {
-            let Some(next) = table.next_tier(&slice.asset) else {
-                continue;
-            };
-            assert!(
-                next.foundation.is_some() || next.built.is_some(),
-                "{} has no template",
-                next.slice
-            );
-            if next.template_inferred {
-                inferred.push(next.slice.rsplit('/').next().unwrap_or_default().to_owned());
-            }
-        }
-        inferred.sort();
-        assert_eq!(
-            inferred,
-            [
-                "or_armory_t2.dynamicslice",
-                "or_armory_t3.dynamicslice",
-                "or_outpost_gate_sol_t2.dynamicslice",
-                "or_outpost_gate_sol_t3.dynamicslice",
-            ]
-        );
     }
 }

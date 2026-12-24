@@ -6,7 +6,7 @@ use std::sync::Arc;
 use nw_bus::{BusId, Hit};
 use nw_content::combat::CombatData;
 
-use crate::mob_ai::MobAi;
+use crate::mob_ai::{MobAi, SpawnAi};
 use crate::mobs::VitalsSpawn;
 use crate::player_scripts::PlayerScripts;
 
@@ -143,6 +143,10 @@ impl AttackOutcome {
     }
 }
 
+/// A vitals spawn of the level that no sim stands at its start, with its design overrides: a
+/// gate of the level script is this creature ([`nw_content::dungeon_gates::Gate::creature`]).
+pub type ScriptSpawn = (VitalsSpawn, Option<SpawnAi>);
+
 /// What combat needs from the configuration and the datasheets.
 #[derive(Debug, Clone)]
 pub struct CombatSettings {
@@ -150,6 +154,8 @@ pub struct CombatSettings {
     pub data: Arc<CombatData>,
     /// The vitals spawns of the level.
     pub spawns: Arc<[VitalsSpawn]>,
+    /// The level spawns that an instance's level script makes itself ([`ScriptSpawn`]).
+    pub script_spawns: Arc<[ScriptSpawn]>,
     /// The mob AI: the trees and slices of the game's own data.
     pub ai: Arc<MobAi>,
     /// The script of every player.
@@ -199,7 +205,7 @@ pub mod test_support {
     };
     use nw_content::gameplay_config::KeyStack;
     use nw_content::player_abilities::PlayerAbilities;
-    use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
+    use nw_content::player_attacks::{AttackKind, PlayerAttacks, Stance, stance_key};
     use nw_content::player_slayer::PlayerSlayer;
 
     use crate::player_content::TUTORIAL_SWORD;
@@ -223,14 +229,18 @@ pub mod test_support {
     pub const TEST_RANGED_ITEM: &str = "Test_Mob_Crossbow";
     /// The weapon row of [`TEST_RANGED_ITEM`].
     const TEST_RANGED_WEAPON: &str = "Test_Mob_CrossbowT1";
-    /// The player attack table of the retail paks (`content-tool player-attacks`, build
-    /// 25810808).
-    pub const TEST_PLAYER_ATTACKS: &str =
-        include_str!("world/testdata/player-attacks-25810808.json");
-
-    /// The retail player attack table.
+    /// The installed player attack table.
     pub fn test_player_attacks() -> PlayerAttacks {
-        PlayerAttacks::parse(TEST_PLAYER_ATTACKS).expect("player attack table")
+        PlayerAttacks::load(&nw_content::layout::repo_layout()).expect("player attack table")
+    }
+
+    /// The stances of the installed player attack table.
+    pub fn test_stances() -> Vec<Stance> {
+        let attacks = test_player_attacks();
+        attacks
+            .stances()
+            .map(|(_, stance)| stance.clone())
+            .collect()
     }
 
     /// The installed tables of the player's script, read once for all tests.
@@ -399,9 +409,7 @@ pub mod test_support {
     /// A row of coefficient 1 in `table` for the damage row of every basic attack of the retail
     /// stances.
     fn test_attack_rows(table: &str) -> Vec<AttackRow> {
-        let stances: Vec<nw_content::player_attacks::Stance> =
-            serde_json::from_str(TEST_PLAYER_ATTACKS).expect("player attack table");
-        let mut ids: Vec<String> = stances
+        let mut ids: Vec<String> = test_stances()
             .iter()
             .flat_map(|stance| {
                 [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]

@@ -299,6 +299,34 @@ impl EntityStates {
         }
     }
 
+    /// The states of the same entity parts, each healthy, for one more world on the level: what
+    /// a harvest turns in one world stays in that world.
+    #[must_use]
+    pub fn fresh(&self) -> Self {
+        self.with_depleted(|_| false)
+    }
+
+    /// The states of the same entity parts, each as it is now, for one player of the world: what
+    /// turns for that player alone stays in its own.
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        self.with_depleted(|depleted| depleted.load(Ordering::Relaxed))
+    }
+
+    /// The same entity parts, each depleted as `depleted` says of its flag here.
+    fn with_depleted(&self, depleted: impl Fn(&AtomicBool) -> bool) -> Self {
+        Self {
+            parts: self.parts.clone(),
+            depleted: self
+                .depleted
+                .iter()
+                .map(|part| AtomicBool::new(depleted(part)))
+                .collect(),
+            areas: self.areas.clone(),
+            timelines: self.timelines.clone(),
+        }
+    }
+
     /// The places in `parts` of the parts of `entity`.
     fn slots_of(&self, entity: u64) -> std::ops::Range<usize> {
         let start = self.parts.partition_point(|(id, _)| *id < entity);
@@ -320,6 +348,15 @@ impl EntityStates {
                 SliceState::Healthy
             }
         })
+    }
+
+    /// The box of the bodies of each part that a timeline turns (a cannon's wall).
+    pub fn timed_areas(&self) -> impl Iterator<Item = &Bounds> {
+        self.parts
+            .iter()
+            .zip(&self.areas)
+            .filter(|((_, part), _)| *part != HARVEST_PART)
+            .map(|(_, area)| area)
     }
 
     /// Puts every part of level entity `entity` (by its GDE id) in `state`: the box of the parts
@@ -583,8 +620,8 @@ pub struct WorldTriangles {
 #[derive(Debug, Clone, Default)]
 pub struct CollisionIndex {
     shapes: Arc<Shapes>,
-    bodies: Vec<PlacedBody>,
-    grid: BoxGrid,
+    bodies: Arc<Vec<PlacedBody>>,
+    grid: Arc<BoxGrid>,
     states: Arc<EntityStates>,
 }
 
@@ -746,9 +783,19 @@ impl CollisionIndex {
         let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
         Self {
             shapes,
-            bodies,
-            grid,
+            bodies: Arc::new(bodies),
+            grid: Arc::new(grid),
             states,
+        }
+    }
+
+    /// The same bodies, shared and not copied, that stand by `states` ([`EntityStates::fresh`]
+    /// of this index's own).
+    #[must_use]
+    pub fn with_entity_states(&self, states: Arc<EntityStates>) -> Self {
+        Self {
+            states,
+            ..self.clone()
         }
     }
 
@@ -894,11 +941,16 @@ impl CollisionIndex {
     /// crack between floor pieces (no floor at all right under the feet), the highest floor
     /// [`SEAM_REACH_M`] to a side and at most [`SEAM_DROP_M`] under the feet.
     pub fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
-        let floor_under = |x, y| self.floor_body_at(x, y, z).map(|(floor, _)| floor);
-        floor_under(x, y).or_else(|| {
+        let under = self.floor_body_at(x, y, z).map(|(floor, _)| floor);
+        under.or_else(|| {
+            let lowest = z - SEAM_DROP_M - FACE_TOLERANCE_M;
+            if !self.has_seam_side([x, y, z], lowest) {
+                return None;
+            }
             SEAM_STEPS
                 .iter()
-                .filter_map(|(dx, dy)| floor_under(x + dx, y + dy))
+                .filter_map(|(dx, dy)| self.floor_body_over([x + dx, y + dy, z], lowest))
+                .map(|(floor, _)| floor)
                 .filter(|floor| z - floor <= SEAM_DROP_M)
                 .reduce(f32::max)
         })
@@ -908,6 +960,39 @@ impl CollisionIndex {
     /// rule) and the body whose top it is, by its index among the bodies the index was made
     /// from (the census of the walk map tools names the body under or over a retail mob's feet).
     pub fn floor_body_at(&self, x: f32, y: f32, z: f32) -> Option<(f32, u32)> {
+        self.floor_body_over([x, y, z], f32::NEG_INFINITY)
+    }
+
+    /// Whether a body reaches the heights from `lowest` to the floor search's top within
+    /// [`SEAM_REACH_M`] of the feet: without one no [`SEAM_STEPS`] place has a floor.
+    fn has_seam_side(&self, [x, y, z]: Vec3, lowest: f32) -> bool {
+        let grid = &self.grid;
+        if grid.columns == 0 || grid.rows == 0 {
+            return false;
+        }
+        let [west, east] = [x - SEAM_REACH_M, x + SEAM_REACH_M];
+        let [south, north] = [y - SEAM_REACH_M, y + SEAM_REACH_M];
+        let (first_column, last_column) = grid.cell_range(west, east, grid.origin[0], grid.columns);
+        let (first_row, last_row) = grid.cell_range(south, north, grid.origin[1], grid.rows);
+        (first_row..=last_row).any(|row| {
+            (first_column..=last_column).any(|column| {
+                grid.bodies_in(column, row).iter().any(|&index| {
+                    self.standing(index).is_some_and(|placed| {
+                        let Bounds { min, max } = &placed.bounds;
+                        max[UP] >= lowest
+                            && min[UP] <= z + FLOOR_SEARCH_ABOVE_M
+                            && east >= min[0]
+                            && west <= max[0]
+                            && north >= min[1]
+                            && south <= max[1]
+                    })
+                })
+            })
+        })
+    }
+
+    /// [`Self::floor_body_at`] that looks no deeper than the height `lowest`.
+    fn floor_body_over(&self, [x, y, z]: Vec3, lowest: f32) -> Option<(f32, u32)> {
         let (column, row) = self.grid.cell_of(x, y)?;
         let top = z + FLOOR_SEARCH_ABOVE_M;
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
@@ -922,11 +1007,12 @@ impl CollisionIndex {
                 || y < bounds.min[1]
                 || y > bounds.max[1]
                 || bounds.min[UP] > top
+                || bounds.max[UP] < lowest
                 || best.is_some_and(|(floor, _)| bounds.max[UP] <= floor)
             {
                 continue;
             }
-            let length = top - bounds.min[UP];
+            let length = top - bounds.min[UP].max(lowest);
             let reach = best.map_or(length, |(floor, _)| top - floor);
             let origin = [x, y, top];
             let down = [0.0, 0.0, -1.0];
@@ -2688,6 +2774,14 @@ mod tests {
         assert_eq!(states.set(CANNON, SliceState::Depleted), None, "no change");
         assert_eq!(floors(&level), [false, true]);
         assert_eq!(floors(&mobs), [false, true]);
+        let other_layer = level.with_entity_states(Arc::new(states.fresh()));
+        assert_eq!(floors(&other_layer), [true, false], "a world of its own");
+        let own = Arc::new(states.copied());
+        let one_player = level.with_entity_states(Arc::clone(&own));
+        assert_eq!(floors(&one_player), [false, true], "as the level is now");
+        own.set(CANNON, SliceState::Healthy);
+        assert_eq!(floors(&one_player), [true, false]);
+        assert_eq!(floors(&level), [false, true], "the level keeps its own");
         assert!(level.raycast([10.0, -5.0, 1.0], [10.0, 5.0, 1.0]).is_none());
         assert!(!level.contains([10.0, 0.0, 1.0]));
         states.set(CANNON, SliceState::Healthy);

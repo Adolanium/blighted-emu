@@ -1798,23 +1798,25 @@ pub(super) mod tests {
         world
     }
 
-    /// A table of one storage shed (container 4, interact 5) at outpost A and one standing
+    /// A table of one storage shed (a container per team and an interact) at outpost A and one standing
     /// tier 1 Protection Ward at outpost C of the map in `folder`.
     pub(in crate::world) fn shed_and_ward_table(
         folder: &str,
     ) -> nw_content::outpost_structures::OutpostStructures {
         use nw_messages::{BundleMember, ContainerState, InteractState};
         let encoded = |member: BundleMember| hex::encode(member.encode().expect("encode"));
-        let container = encoded(BundleMember {
-            component: SHED_CONTAINER_COMPONENT,
-            state: MemberState::Container(ContainerState {
-                bonus_max_encumbrance: Some(0),
-                was_emptied: Some(false),
-                ..ContainerState::default()
-            }),
+        let [container, other_container] = SHED_CONTAINER_COMPONENTS.map(|component| {
+            encoded(BundleMember {
+                component,
+                state: MemberState::Container(ContainerState {
+                    bonus_max_encumbrance: Some(0),
+                    was_emptied: Some(false),
+                    ..ContainerState::default()
+                }),
+            })
         });
         let interact = encoded(BundleMember {
-            component: SHED_CONTAINER_COMPONENT + 1,
+            component: SHED_INTERACT_COMPONENT,
             state: MemberState::Interact(InteractState {
                 enabled: None,
                 has_interactors: Some(0),
@@ -1824,11 +1826,11 @@ pub(super) mod tests {
         let text = format!(
             r#"{{"kinds": [
             {{"asset": "{shed}", "slice": "slices/outpostrush/structures/or_storage.dynamicslice",
-             "blueprint": null, "tier": 0, "foundation": null, "built":
+             "blueprint": null, "tier": 1, "built": null, "foundation":
              {{"card_component": 0, "place_component": 1, "ownership_component": 2,
-               "members": ["{container}", "{interact}"]}}}},
+               "members": ["{container}", "{other_container}", "{interact}"]}}}},
             {{"asset": "{WARD_ASSET}", "slice": "slices/outpostrush/structures/or_protection_ward.dynamicslice",
-             "blueprint": null, "tier": 1, "foundation": null, "built":
+             "blueprint": null, "tier": 1, "built": null, "foundation":
              {{"card_component": 0, "place_component": 1, "ownership_component": 2, "members": []}}}}],
             "maps": [{{"folder": "{folder}", "spawners": [
               {{"name": "StorageShedA", "outpost": 0, "role": "storage_shed", "number": 1,
@@ -1839,8 +1841,9 @@ pub(super) mod tests {
         nw_content::outpost_structures::OutpostStructures::parse(&text).expect("table")
     }
 
-    /// The container component of the test shed.
-    pub(in crate::world) const SHED_CONTAINER_COMPONENT: u64 = 4;
+    /// The container components of the test shed, one per team, and its interact's.
+    const SHED_CONTAINER_COMPONENTS: [u64; 2] = [3, 4];
+    const SHED_INTERACT_COMPONENT: u64 = 5;
     /// The slice asset of the test ward (Observed: `or_protection_ward`, `opr_match_4`).
     const WARD_ASSET: &str = "646ec6cf1b715b1492f95bf1cb130647";
 

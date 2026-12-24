@@ -221,7 +221,7 @@ impl SimWorld {
             return ended;
         }
         let (vitals, level, spot) = (run.vitals, run.level, run.spot);
-        match self.spawn_gm(vitals, level, spot, ONE, None) {
+        match self.spawn_held(vitals, None, level, spot, ONE, None) {
             Ok(spawned) => {
                 if let Some(running) = self.arena_matches.outpost_rush.as_mut()
                     && let Some(run) = running.baroness.as_mut()

@@ -3,7 +3,6 @@
 
 use nw_common::config::ConfigError;
 use nw_content::ContainerError;
-use nw_content::breach_tiers::BreachTiersError;
 use nw_content::combat::CombatDataError;
 use nw_content::fill::FillError;
 use nw_design::DesignRunError;
@@ -18,7 +17,6 @@ use crate::combat::NwdbError;
 use crate::creature_animations::CreatureAnimationsError;
 use crate::dungeon_scripts::DungeonScriptsBuildError;
 use crate::effect_areas::EffectAreasBuildError;
-use crate::ftue_entities::FtueEntitiesError;
 use crate::level_doors::LevelDoorsBuildError;
 use crate::map_tiles::MapTilesError;
 use crate::mob_prefabs::MobPrefabsError;
@@ -26,6 +24,7 @@ use crate::quest_volumes::QuestVolumesBuildError;
 use crate::roads::RoadsError;
 use crate::source::SourceError;
 use crate::territory_areas::TerritoryAreasBuildError;
+use crate::tutorial_entities::TutorialEntitiesError;
 use crate::water::WaterError;
 use crate::world::WorldBuildError;
 use nw_capture::CaptureError;
@@ -56,6 +55,9 @@ pub enum ToolError {
     /// The town station table does not read.
     #[error(transparent)]
     TownStations(#[from] nw_content::town_stations::TownStationsError),
+    /// The dungeon script file cannot be read or written.
+    #[error(transparent)]
+    DungeonScriptFile(#[from] nw_world::dungeon_scripts::DungeonScriptsError),
     /// Reading the install failed.
     #[error(transparent)]
     Source(#[from] SourceError),
@@ -111,18 +113,51 @@ pub enum ToolError {
     /// The territory area file cannot be built.
     #[error(transparent)]
     TerritoryAreas(#[from] TerritoryAreasBuildError),
-    /// The breach tiers file cannot be made.
+    /// A pak entry cannot be read.
     #[error(transparent)]
-    BreachTiers(#[from] BreachTiersError),
-    /// The realm data pack cannot be made or installed.
+    Pak(#[from] nw_formats::pak::PakError),
+    /// The territory area file cannot be read.
     #[error(transparent)]
-    RealmPack(#[from] crate::realm_pack::PackError),
+    TerritoryAreaFile(#[from] nw_world::territory_areas::TerritoryAreasError),
+    /// The game paks hold no such entry.
+    #[error("the game paks have no {0}")]
+    MissingEntry(String),
+    /// No territory polygon holds a settlement.
+    #[error("no territory holds the settlement at {x}, {y}")]
+    SettlementTerritory {
+        /// East, m.
+        x: f32,
+        /// North, m.
+        y: f32,
+    },
+    /// A slice of a settlement lacks a part.
+    #[error("{path} has no {part}")]
+    SettlementSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A siege slice lacks a part.
+    #[error("{path} has no {part}")]
+    SiegeSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A component state cannot be written.
+    #[error(transparent)]
+    State(#[from] nw_messages::MessageError),
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),
     /// The alias spawner file cannot be written.
     #[error(transparent)]
     AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// The spawner bucket file.
+    #[error(transparent)]
+    SpawnerBuckets(#[from] nw_world::spawner_buckets::SpawnerBucketsError),
     /// A settlement station slice does not read.
     #[error("{path}: {source}")]
     StationSlice {
@@ -206,12 +241,15 @@ pub enum ToolError {
     /// The player script table cannot be read, written or listed.
     #[error(transparent)]
     PlayerScript(#[from] crate::player_script::PlayerScriptError),
+    /// The level script table cannot be written.
+    #[error(transparent)]
+    LevelScriptsTable(#[from] nw_content::level_scripts::LevelScriptsError),
     /// The player script table file cannot be read.
     #[error(transparent)]
     PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
-    FtueEntities(#[from] FtueEntitiesError),
+    TutorialEntities(#[from] TutorialEntitiesError),
     /// The AI data build failed.
     #[error(transparent)]
     AiData(#[from] AiDataError),
@@ -230,6 +268,9 @@ pub enum ToolError {
     /// The command reads the game install, and none was given.
     #[error("this command reads the game install: set NW_GAME_DIR or pass --game-dir")]
     MissingGameDir,
+    /// The install is not the pinned build.
+    #[error(transparent)]
+    InstallBuild(#[from] crate::install_build::InstallBuildError),
     /// A step of `content build` reads the game install, its files are missing, and no install
     /// was given.
     #[error(
@@ -264,19 +305,6 @@ pub enum ToolError {
         /// The layout path that is taken.
         path: std::path::PathBuf,
     },
-    /// `content record` names a file that is no pack file of the registry.
-    #[error("content record: {name} is no pack file (a step records its own files)")]
-    NotAPackFile {
-        /// The name given.
-        name: String,
-    },
-    /// `content record` names a pack file that is not in the content folder.
-    #[error("content record: {path} does not exist; nothing was recorded")]
-    PackFileMissing {
-        /// The layout path of the file.
-        path: std::path::PathBuf,
-    },
-
     /// The capture check found decode failures.
     #[error("capture check found {count} decode failures")]
     CaptureFailures {

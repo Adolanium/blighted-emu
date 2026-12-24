@@ -2213,8 +2213,7 @@ impl Player {
         self.traveling = None;
         self.defending = None;
         self.mover.halt();
-        let died_at = self.own_place().map(|at| [at.x, at.y, at.z]);
-        let (type_index, body) = respawn_request(own, died_at)?;
+        let (type_index, body) = respawn_request(own)?;
         Ok(client.send_message(INPUT_CHANNEL, true, type_index, body)?)
     }
 

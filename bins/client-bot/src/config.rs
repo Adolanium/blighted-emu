@@ -403,6 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dungeon_vote_needs_a_group_and_goes_with_one_run() {
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        fleet.dungeon = Some("DungeonAmrine".to_owned());
+        fleet.dungeon_file = Some(PathBuf::from("dungeon-scripts.json"));
+        fleet.dungeon_walk = Some(PathBuf::from("walk"));
+        fleet.dungeon_vote = true;
+        fleet.dungeon_runs = one_run();
+        fleet.group_size = ALONE;
+        assert!(fleet.dungeon_run().is_err(), "a vote needs a group");
+        fleet.group_size = ALONE + 1;
+        assert!(fleet.dungeon_run().is_ok());
+        fleet.dungeon_runs = one_run() + 1;
+        assert!(fleet.dungeon_run().is_err(), "the next vote comes too soon");
+        fleet.dungeon_vote = false;
+        assert!(fleet.dungeon_run().is_ok(), "runs with no vote repeat");
+    }
+
+    #[test]
     fn quests_come_from_a_guide_and_a_list_or_a_kind() {
         let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
             .expect("the example loads")

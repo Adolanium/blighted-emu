@@ -278,7 +278,7 @@ impl SimWorld {
         card.blocking = self.mobs.blocking(entity);
         card.blocking_changed = kept.blocking != card.blocking;
         kept.blocking = card.blocking;
-        card.guard = self.mobs.guard(entity);
+        card.row = self.mobs.card_vitals(state.vitals_id);
         card.affiliations = self
             .outpost_rush_summon_team(entity)
             .map(members::summon_affiliations);
@@ -390,6 +390,7 @@ fn tree_pose(
             creature.tag_state(&[], &tag_names)
         }),
         facing: mind.turned().then_some(mind.yaw()),
+        stood_up: mobs.stood_up(entity),
     })
 }
 

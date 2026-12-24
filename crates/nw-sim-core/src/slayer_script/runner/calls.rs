@@ -163,6 +163,7 @@ pub(in crate::slayer_script) const STANDING: PlayerBody = PlayerBody {
     moved_velocity: [0.0, 0.0, 0.0],
     water_height_m: None,
     yaw: 0.0,
+    rotation: None,
 };
 
 /// A state or a sequence of the script, by its number.

@@ -2,7 +2,7 @@
 //! The status effect areas of the level and of the open spell areas' slices
 //! ([`nw_world::effect_areas`]; findings `2026-11-13-catacomb-erosion.md` section C10): the
 //! `ApplyBlight`, `ApplyCurse`, `Env_SulfurPool_DoT` and `Fatigue` volumes of the level's chunks
-//! and the Fulgoris gas and spew pools, and the open world jump pads' `GM_JumpPad_*` volumes.
+//! and the Fulgoris gas and spew pools, and the jump pads' `GM_JumpPad_*` volumes.
 //! Each gives its effects to the living players in its volume; the affliction runtime
 //! ([`super::afflictions`]) then ticks their meters, and the player's script scales a jump by a
 //! held jump pad effect ([`nw_sim_core::slayer_script::HeldStatusEffect`]).

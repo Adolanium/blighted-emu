@@ -47,8 +47,7 @@ fn with_flags(slots: Option<UpperSlots>, marker: Option<u64>) -> Option<UpperSlo
 /// How many own states carry one slayer change (Observed: retail sent a follow-up in the state
 /// that started it and the next one, 15c1 and 15c2 at 206528 to 206577 ms).
 const ECHO_STATES: u8 = 2;
-/// A slayer state number on the wire is the client's own number plus this (the fragment state
-/// table counts states as the client does, `nw_content::fragment_states`).
+/// A slayer state number on the wire is the client's own number plus this.
 const CLIENT_STATE_OFFSET: u64 = 1;
 /// The Slayer layers the script runner plays: the first slot's (0) and the upper slots' (1 to 3).
 const SCRIPT_LAYERS: usize = 4;
@@ -56,24 +55,24 @@ const SCRIPT_LAYERS: usize = 4;
 const BODY_LAYER: usize = 0;
 
 /// The wire states of the first slot that the remote view and the weapon accuracy read: the
-/// layer 0 states of `combat/fragment-states.json` plus [`CLIENT_STATE_OFFSET`].
-mod body_state {
+/// client's layer 0 states plus [`CLIENT_STATE_OFFSET`].
+pub(super) mod body_state {
     /// `Sprint_Start`, `Sprint` and the sprint turns (`13=1a`).
-    pub(super) const SPRINT: u64 = 0x1a;
+    pub(in crate::world) const SPRINT: u64 = 0x1a;
     /// `Strafe` (the `Nav` moves) and `Nav_Stop` (`13=1b`).
-    pub(super) const NAV: u64 = 0x1b;
+    pub(in crate::world) const NAV: u64 = 0x1b;
     /// `Idle`, `Turn_InPlace` and `Idle_PostureTransition` (`13=1f`).
-    pub(super) const IDLE: u64 = 0x1f;
+    pub(in crate::world) const IDLE: u64 = 0x1f;
     /// `JumpV2`, `Jump_Standing` and `Jump_Strafe` (`13=0e`).
-    pub(super) const JUMP: u64 = 0x0e;
+    pub(in crate::world) const JUMP: u64 = 0x0e;
     /// `Dodge_Roll`, its load kinds and `Dodge_Stunlock` (`13=07`).
-    pub(super) const DODGE: u64 = 0x07;
+    pub(in crate::world) const DODGE: u64 = 0x07;
     /// The `Ability_*` fragments (`13=08`).
-    pub(super) const ABILITY: u64 = 0x08;
+    pub(in crate::world) const ABILITY: u64 = 0x08;
     /// The emotes and `Gather` (`13=09`).
-    pub(super) const EMOTE: u64 = 0x09;
+    pub(in crate::world) const EMOTE: u64 = 0x09;
     /// The `Attack_*` fragments (`13=0a`).
-    pub(super) const ATTACK: u64 = 0x0a;
+    pub(in crate::world) const ATTACK: u64 = 0x0a;
 }
 
 /// The upper layer whose rest starts again with the body ([`UPPER_REST_RESTART_BODY_STATES`]):

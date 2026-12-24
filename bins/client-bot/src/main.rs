@@ -314,7 +314,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         )
         .await;
         let (after, took) = (ProcessUse::now(), started.elapsed());
-        let mut checks = run.sims.checks(run.unread_metrics, &settings.metrics_urls);
+        let mut checks = run.sim_checks(&settings.metrics_urls);
         for board in &config.fleet.leaderboards {
             checks.extend(read_board(&http, &settings.game_url, board).await);
         }

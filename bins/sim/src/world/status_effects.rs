@@ -188,7 +188,7 @@ pub(super) struct OwnRecord {
 }
 
 impl OwnRecord {
-    /// The first record without an effect of `duration_ms`: the client counts its whole records,
+    /// The record in which an effect of `duration_ms` is over: the client counts its whole records,
     /// rounded (`FUN_142a29f30`, half up). `None` for a time past the span a number can tell.
     fn end_of(self, duration_ms: u64) -> Option<u16> {
         let records = (duration_ms * self.per_second + MS_PER_SECOND / 2) / MS_PER_SECOND;
@@ -221,11 +221,19 @@ struct Held {
     hit_amount: f64,
     /// The cast that applied it last.
     cast: Option<CastOf>,
-    /// The input record from which it is over ([`Application::record`]).
+    /// The input record in which it is over ([`Application::record`]).
     ends_record: Option<u16>,
     hits_taken: u32,
     /// What a save and a handoff keep of it: set for a used consumable's effect.
     kept: Option<Kept>,
+}
+
+impl Held {
+    /// Whether it is over in the input record `counter` of the script that put it on.
+    fn is_over_in(&self, counter: u16) -> bool {
+        self.ends_record
+            .is_some_and(|end| counter.wrapping_sub(end) < RECORDS_AHEAD)
+    }
 }
 
 /// What a save and a handoff keep of a used consumable's or a spent token's effect (world
@@ -1196,14 +1204,19 @@ impl StatusEffects {
         changes
     }
 
-    /// Ends the effects the holder's script put on that are over at its input record `counter` of
-    /// server time `now_ms`. The client ends them by the number of the record too
-    /// (`FUN_142a28a50`), so the pace of the records changes nothing.
+    /// Whether held effect `crc`, which the holder's script put on, is over in its input record
+    /// `counter`. The client ends it by the number of the record too (`FUN_142a28a50`), so the pace
+    /// of the records changes nothing.
+    pub(super) fn is_over_in(&self, crc: u32, counter: u16) -> bool {
+        self.index(crc)
+            .is_some_and(|index| self.held[index].is_over_in(counter))
+    }
+
+    /// Ends the effects that are over in the holder's input record `counter` of server time
+    /// `now_ms`, after its script ran it: the client's script ends them in its own update
+    /// (`FUN_144036cd0`), and the record's keys still tell of them (`FUN_142a2e1a0`).
     pub(super) fn end_by_record(&mut self, rules: &StatusEffectRules, counter: u16, now_ms: u64) {
-        let follow_ups = self.take_ended(rules, |held| {
-            held.ends_record
-                .is_some_and(|end| counter.wrapping_sub(end) < RECORDS_AHEAD)
-        });
+        let follow_ups = self.take_ended(rules, |held| held.is_over_in(counter));
         self.add_follow_ups(rules, follow_ups, now_ms);
     }
 
@@ -2195,6 +2208,7 @@ impl SimWorld {
     /// The status effects of every player and mob at `now_ms`: deaths and new lives, the
     /// equip-load effects, the changes over time and the ends, then the owners' states.
     pub(super) fn tick_status_effects(&mut self, now_ms: u64) {
+        self.buff_new_mobs();
         self.add_mutation_effects();
         self.tick_standing(now_ms);
         let server_ms = self.server_ms;
@@ -2916,9 +2930,9 @@ mod tests {
     }
 
     /// The client traces of 2026-12-23: the script put `Sprint_Delay_Timer` (0.85 s) on in records
-    /// 1178 and 7384 of the first, 12367 and 15824 of the second, and the client was free in the
-    /// 26th record after each. The world's clock runs ahead of the records, and theirs is not
-    /// even. At 20 records a second the client counts 17 (`FUN_142a29f30`).
+    /// 1178 and 7384 of the first, 12367 and 15824 of the second, and it is over in the 26th
+    /// record after each. The world's clock runs ahead of the records, and theirs is not even. At
+    /// 20 records a second the client counts 17 (`FUN_142a29f30`).
     #[test]
     fn the_script_s_sprint_delay_ends_by_its_records() {
         const DELAY_MS: u64 = 850;
@@ -2951,8 +2965,10 @@ mod tests {
                 held.tick(&rules, record_ms + RECORD_LAG_MS, MAX_HEALTH);
                 assert!(held.holds(sprint), "record {counter} + {after}");
             }
-            held.end_by_record(&rules, counter.wrapping_add(records), START_MS + DELAY_MS);
-            assert!(!held.holds(sprint), "free in record {counter} + {records}");
+            let last = counter.wrapping_add(records);
+            assert!(held.is_over_in(sprint, last));
+            held.end_by_record(&rules, last, START_MS + DELAY_MS);
+            assert!(!held.holds(sprint), "over in record {counter} + {records}");
         }
 
         let mut held = put_on(1178, 30);

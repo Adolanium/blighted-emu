@@ -23,6 +23,7 @@ use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_items::ComboRule;
+use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
@@ -1152,7 +1153,10 @@ impl SimWorld {
         let entity = self.shot_entity_of(
             &caster.connection,
             &shot,
-            &ShotHit::plain(spell.damage_row.as_deref().unwrap_or_default()),
+            &ShotHit {
+                source: Some(ShotSource::Spell(&spell.id)),
+                ..ShotHit::plain(spell.damage_row.as_deref().unwrap_or_default())
+            },
             (caster.from, aim),
             now_ms,
         );
@@ -1178,6 +1182,7 @@ impl SimWorld {
                 flight_s,
             }) => {
                 let hit = ShotHit {
+                    source: None,
                     damage_id: enemy_row,
                     effects,
                     headshot: meets_head(&shot, (caster.from, aim), mob, &places),
@@ -1193,6 +1198,7 @@ impl SimWorld {
             }
             Some(ShotEnd::Level { stop, flight_s }) => {
                 let hit = ShotHit {
+                    source: None,
                     damage_id: enemy_row,
                     effects,
                     headshot: false,
@@ -1245,7 +1251,9 @@ impl SimWorld {
         let heal_base = self.spell_heal_base(caster.entity);
         for inner in &inner {
             self.open_spell_area(
-                SpellArea::new(caster, inner, at, opens_ms, heal_base).held_by(holder),
+                SpellArea::new(caster, inner, at, opens_ms, heal_base)
+                    .cast_by(spell)
+                    .held_by(holder),
             );
         }
     }
@@ -1365,7 +1373,9 @@ impl SimWorld {
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
         for inner in spell.inner_spells() {
-            self.open_spell_area(SpellArea::new(caster, &inner, at, now_ms, heal_base));
+            self.open_spell_area(
+                SpellArea::new(caster, &inner, at, now_ms, heal_base).cast_by(spell),
+            );
         }
     }
 
@@ -3075,12 +3085,12 @@ mod tests {
     /// and the entity gone its stuck lifetime and one second after the hit.
     #[test]
     fn a_shot_spawns_its_projectile_entity_and_shows_its_hit() {
-        const SHOTS: &str = r#"{"source": "test", "shots": [
+        const SHOTS: &str = r#"{"shots": [
             {"damage_row": "BowAttack_Hipshot", "row_index": 178,
              "asset": "62020140260a501ba88c5f0f781b76e4", "component": 1,
              "position_component": null, "ranged_attack": 250, "weapon_effect": true,
-             "base_speed_mps": 100.0, "flying_lifetime_s": 10.0, "stuck_lifetime_s": 8.0,
-             "seen": 1}]}"#;
+             "base_speed_mps": 100.0, "flying_lifetime_s": 10.0, "stuck_lifetime_s": 8.0}]}"#;
+        const ATTACK: u64 = 250;
         const ROW: &str = "BowAttack_Hipshot";
         const NEAR_M: f32 = 1.0;
         const ANCHOR_MS: u64 = 66;
@@ -3097,12 +3107,22 @@ mod tests {
             pitch: 0.0,
         };
         assert_eq!(
-            world.spawn_shot_entity(caster, "No_Such_Row", (from, north), NOW),
+            world.spawn_shot_entity(
+                caster,
+                (ShotSource::Clip("No_Such_Row", ATTACK), None),
+                (from, north),
+                NOW
+            ),
             None,
             "a row without an entity"
         );
         let number = world
-            .spawn_shot_entity(caster, ROW, (from, north), NOW)
+            .spawn_shot_entity(
+                caster,
+                (ShotSource::Clip(ROW, ATTACK), Some(ROW)),
+                (from, north),
+                NOW,
+            )
             .expect("the arrow");
         assert_eq!(
             world

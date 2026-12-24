@@ -465,6 +465,8 @@ pub(super) struct Territories {
     points: Vec<ProjectPoints>,
     /// The darkness and the upgrades, as last read ([`super::invasions`]).
     dominion: super::invasions::Dominion,
+    /// Whether [`Self::dominion`] was read once.
+    dominion_read: bool,
     /// The control points ([`super::control_points`]).
     control: ControlPointStore,
 }
@@ -640,9 +642,22 @@ impl Territories {
         Ok(())
     }
 
+    /// The level of `territory`; `None` before the first read of the upgrades.
+    pub(super) fn level(&self, territory: u16) -> Option<u32> {
+        self.dominion_read
+            .then(|| u32::from(self.dominion.progression(territory).level))
+    }
+
     /// The darkness and the upgrades as last read ([`super::invasions`]).
     pub(super) const fn dominion(&self) -> &super::invasions::Dominion {
         &self.dominion
+    }
+
+    /// The darkness and the upgrades are read as `dominion`.
+    #[cfg(test)]
+    pub(super) fn set_dominion(&mut self, dominion: super::invasions::Dominion) {
+        self.dominion_read = true;
+        self.dominion = dominion;
     }
 
     /// The owner of the claim of `territory`; `None` when no company owns it.
@@ -729,13 +744,14 @@ impl Territories {
         mut done: TerritoryDone,
     ) -> Option<(ConnectionRef, &'static str)> {
         self.running = self.running.saturating_sub(1);
-        if let Some(dominion) = done.job.dominion.take()
-            && dominion != self.dominion
-        {
-            // The claims show the tiers and the projects, the planning boards the projects.
-            self.dominion = dominion;
-            self.version += 1;
-            self.upkeep_version += 1;
+        if let Some(dominion) = done.job.dominion.take() {
+            self.dominion_read = true;
+            if dominion != self.dominion {
+                // The claims show the tiers and the projects, the planning boards the projects.
+                self.dominion = dominion;
+                self.version += 1;
+                self.upkeep_version += 1;
+            }
         }
         match done.owners {
             Ok(read) => {

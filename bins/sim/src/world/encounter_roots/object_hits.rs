@@ -36,7 +36,7 @@ use crate::world::attack::{Pace, SpreadReach, amount_of};
 
 /// The body a hit meets on a start object that takes the players' hits (Own rule: a barrel is
 /// about 1 m wide and 1.2 m high; its slice's collision shape is not read).
-const OBJECT_BODY: Capsule = Capsule {
+pub(in crate::world) const OBJECT_BODY: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.2,
     half_line_m: crate::mobs::UPRIGHT,
@@ -137,8 +137,8 @@ impl SimWorld {
     }
 
     /// The pellets of the spread shot `request` of the player of `shooter` that name a start
-    /// object that takes the players' hits, within `range_m` of the shooter: each such object
-    /// takes one hit of the shot's row `damage_id` (module doc).
+    /// object that takes the players' hits, within `range_m` of the shooter, or a gate that does
+    /// ([`super::super::gates`]): each such object takes one hit of the shot's row `damage_id` (module doc).
     pub(in crate::world) fn pellets_on_objects(
         &mut self,
         shooter: &ConnectionRef,
@@ -152,6 +152,11 @@ impl SimWorld {
             .filter(|(_, at)| reach.meets(&*self.ground, *at, OBJECT_BODY))
             .map(|(number, _)| number)
             .collect();
+        objects.extend(
+            request
+                .pellet_hits()
+                .filter_map(|hit| self.gate_target_of(hit.facet_entity)),
+        );
         objects.sort_unstable();
         objects.dedup();
         objects

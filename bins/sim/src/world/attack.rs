@@ -32,7 +32,7 @@ use nw_content::combat::{
 };
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{AttackHit, AttackKind, BasicAttack, Stance};
-use nw_content::respawn_points::respawn_point;
+use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
@@ -64,7 +64,7 @@ use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
 use super::status_effects::Application;
-use super::turrets::point_on;
+use super::turrets::{HeldHit, point_on};
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
@@ -924,7 +924,8 @@ impl SimWorld {
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
     /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
     /// other side ([`SimWorld::structure_places`]), and the PvP camps
-    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes. A mob with a hit box (a damageable
+    /// ([`SimWorld::camp_places`]) and pylons ([`SimWorld::pylon_places`]) of its PvP foes, and
+    /// what an instance's level script lets it hit ([`SimWorld::gate_places`]). A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
@@ -940,6 +941,7 @@ impl SimWorld {
                     (*at, *body) = hit_box.stand_in(from);
                 }
             }
+            places.extend(self.gate_places(from));
         }
         places.extend(self.foe_places(entity));
         places.extend(self.structure_places(entity));
@@ -1245,6 +1247,9 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
+            return outcome;
+        }
+        if let Some(outcome) = self.gate_hit(attacker, number, target, damage_id, now_ms) {
             return outcome;
         }
         if let Some(outcome) = self.quest_object_hit(entity, number, target, now_ms) {
@@ -2167,11 +2172,7 @@ impl SimWorld {
         } else if let Some((at, _)) = self.leave_key_arena(entity) {
             at
         } else {
-            // A point no capture shows is a capital of the level: an inn or a respawn camp the
-            // player bound (travel study: retail's 1938 named the bound ids).
-            let public = point.and_then(|point| {
-                respawn_point(point).or_else(|| self.content.travel.spawn_point(point))
-            });
+            let public = point.and_then(|point| self.content.travel.spawn_point(point));
             let out_of_reach = !self.instance_sim
                 && public.is_some_and(|[x, y, _]| {
                     died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M
@@ -2432,7 +2433,8 @@ impl SimWorld {
     /// (`AICharacterCollider_*` filters block the player's, `default.collisionfilters`), and in
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
-    /// swings along the client's view swept the air behind the mob.
+    /// swings along the client's view swept the air behind the mob. Each body stands where the
+    /// player's client shows the mob ([`super::mob_trail::MobTrails::shown`]).
     pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<(u64, CharacterBody)> {
         // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
         // `at` from the place grid (not every awake mob).
@@ -2444,6 +2446,7 @@ impl SimWorld {
         living.extend(self.mobs.living_awake_near(at));
         living
             .into_iter()
+            .map(|(mob, place)| (mob, self.mob_trails.shown(mob).unwrap_or(place)))
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
                 let body = self
@@ -2537,9 +2540,18 @@ impl SimWorld {
             .as_ref()
             .filter(|(spell, _)| !spell.status_effects.is_empty())
             .map(|(spell, caster)| (spell.status_effects.as_slice(), caster.number));
+        let damage_row = swing.attack.damage_row.as_str();
+        let source = match swing.attack.spell.as_deref() {
+            Some(spell) => Some(ShotSource::Spell(&spell.id)),
+            None => swing
+                .attack
+                .ranged_attack
+                .map(|attack| ShotSource::Clip(damage_row, attack)),
+        };
         let hit = ShotHit {
+            source,
             effects,
-            ..ShotHit::plain(swing.attack.damage_row.as_str())
+            ..ShotHit::plain(damage_row)
         };
         let (outcomes, end) = self.cast(
             &swing.attacker,
@@ -3642,6 +3654,10 @@ impl SimWorld {
                     self.mob_hit_on_object(&intent, move_hit, now_ms);
                     return None;
                 }
+                if let Some(held) = self.war_structure(intent.target) {
+                    self.mob_hit_on_structure(&intent, move_hit, held);
+                    return None;
+                }
                 let defender = self.player_by_number(intent.target);
                 let (amount, style, at) = self.mob_intent_hit(&intent, move_hit, defender)?;
                 if waits_since_ms.is_none() {
@@ -3823,6 +3839,29 @@ impl SimWorld {
         }
     }
 
+    /// The hit of `intent` on the fort structure `held` it targets (an invasion mob's objective,
+    /// [`super::invasions`]): its row's hit with no armor, as a player's weapon hit on it. It
+    /// lands as a hit on a defended object does ([`Self::mob_hit_on_object`]).
+    fn mob_hit_on_structure(
+        &mut self,
+        intent: &MobAttackIntent,
+        move_hit: Option<MoveHit>,
+        held: HeldHit,
+    ) {
+        let style = self.mob_hit_style(intent, move_hit, None);
+        let Some((amount, _)) = self.mob_hit_through(intent, &style, NO_ARMOR_SHARE) else {
+            return;
+        };
+        self.hurt_held(held, amount, intent.mob);
+        tracing::debug!(
+            mob = intent.mob,
+            structure = intent.target,
+            amount,
+            health = self.structure_health(intent.target),
+            "mob hit a fort structure"
+        );
+    }
+
     /// Lands a mob's hit of `amount` in `style` on the player `target`: on a player of this sim
     /// it takes the block and dodge ([`SimWorld::defend`]) and its row's status effects; a hit
     /// on a player ghost goes to its sim.
@@ -3884,6 +3923,7 @@ pub(super) mod tests {
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
     use crate::mobs::{VitalsSpawn, mob_entity};
+    use crate::travel_rules::tests::respawn_rules;
     use crate::world::duel::tests::{statuses, winner};
     use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
@@ -3896,7 +3936,6 @@ pub(super) mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
-    use nw_content::respawn_points::nearest_respawn_point;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
@@ -4180,9 +4219,6 @@ pub(super) mod tests {
     const SHIELD_GUARD: MobGuard = MobGuard {
         stamina_max: 50.0,
         stamina_initial: 50.0,
-        row_stamina_max: 50.0,
-        row_stamina_initial: 50.0,
-        tick_rate: 2.0,
         regen_per_s: 2.0,
         mitigation: 1.0,
         beast: false,
@@ -4196,14 +4232,40 @@ pub(super) mod tests {
         // player who fights it.
         const HIT: u32 = 100;
         const HITS_AFTER_BLOCK: u32 = 3;
-        // The retail look of `CK_Undead_Pistoleer_10WS08_Gold` (prefab table, build 25810808),
-        // on the test mob's vitals row: its states go the prefab way, with its recorded vitals.
-        let mut prefab: serde_json::Value =
-            serde_json::from_str(include_str!("testdata/gold-pistoleer-prefab.json"))
-                .expect("prefab json");
-        prefab[0]["vitals_id"] = serde_json::Value::from(
-            nw_formats::objectstream::lowercase_crc32(crate::combat::test_support::TEST_MOB),
-        );
+        const RECEIVER_COMPONENT: u64 = 3;
+        const ALC_COMPONENT: u64 = 6;
+        const VITALS_COMPONENT: u64 = 10;
+        // A look with a damage receiver on the test mob's vitals row: its states go the prefab
+        // way.
+        let first = |component: u64, state: &nw_messages::MemberState| {
+            serde_json::json!({
+                "component": component,
+                "class": state.type_index(),
+                "body": hex::encode(state.body().expect("a body")),
+            })
+        };
+        let prefab = serde_json::json!([{
+            "vitals_id": nw_formats::objectstream::lowercase_crc32(
+                crate::combat::test_support::TEST_MOB,
+            ),
+            "vitals_name": null,
+            "asset": hex::encode([7; 16]),
+            "sub_id": 2,
+            "alc_component": ALC_COMPONENT,
+            "vitals_component": VITALS_COMPONENT,
+            "first_members": [
+                first(
+                    RECEIVER_COMPONENT,
+                    &nw_messages::MemberState::DamageReceiver(Default::default()),
+                ),
+                first(
+                    ALC_COMPONENT,
+                    &nw_messages::MemberState::Alc(nw_messages::AlcState::mob_at_rest(0)),
+                ),
+            ],
+            "death_members": [],
+            "drawn_members": [],
+        }]);
         let prefabs =
             nw_content::mob_prefabs::MobPrefabs::parse(&prefab.to_string()).expect("prefab table");
         let (mob_looks, _) = crate::player_content::MobLooks::of(&prefabs);
@@ -4448,9 +4510,6 @@ pub(super) mod tests {
         const PISTOLEER_GUARD: MobGuard = MobGuard {
             stamina_max: 50.0,
             stamina_initial: 50.0,
-            row_stamina_max: 50.0,
-            row_stamina_initial: 50.0,
-            tick_rate: 2.0,
             regen_per_s: 2.0,
             mitigation: 1.0,
             beast: false,
@@ -5153,9 +5212,7 @@ pub(super) mod tests {
     /// [`shooter_at`] `x` whose blunderbuss stance's hip fire `edit` changed.
     fn shooter_with_hip_fire(x: f32, edit: impl FnOnce(&mut BasicAttack)) -> SimWorld {
         let mut world = shooter_at(x);
-        let mut stances: Vec<Stance> =
-            serde_json::from_str(crate::combat::test_support::TEST_PLAYER_ATTACKS)
-                .expect("player attack table");
+        let mut stances = crate::combat::test_support::test_stances();
         let blunderbuss = stances
             .iter_mut()
             .find(|stance| stance.tags == BLUNDERBUSS_STANCE)
@@ -7628,6 +7685,33 @@ pub(super) mod tests {
         assert!(behind > front, "behind {behind}, front {front}");
     }
 
+    /// A mob that lunges stops the player's body where the client still shows the mob, and not
+    /// where it went since (client trace of 2026-12-23, record 7976: 0.66 m off).
+    #[test]
+    fn a_player_s_body_meets_a_mob_where_its_client_shows_it() {
+        const LUNGE_M: f32 = 1.0;
+        const TICK_MS: u64 = 33;
+        let mut world = awake_fight_at(MOB_X + 2.0);
+        let mob = mob_entity(0);
+        let now = world.mobs.get(mob).expect("the mob").position;
+        let before = Position {
+            x: now.x + LUNGE_M,
+            ..now
+        };
+        let mut met = |trail: &[Position]| {
+            world.mob_trails = Default::default();
+            for (at, tick) in trail.iter().zip(0..) {
+                world
+                    .mob_trails
+                    .record(NOW + tick * TICK_MS, std::iter::once((mob, *at)));
+            }
+            let (_, body) = world.character_bodies_near(now)[0];
+            body.x
+        };
+        assert!((met(&[before, now]) - before.x).abs() < f32::EPSILON);
+        assert!((met(&[now; 10]) - now.x).abs() < f32::EPSILON, "it came");
+    }
+
     #[test]
     fn flagged_players_of_one_faction_are_no_foes() {
         const PLAYER_2: u64 = 2;
@@ -8058,6 +8142,10 @@ pub(super) mod tests {
     #[test]
     fn a_mob_kills_a_player_who_then_respawns_at_a_respawn_point_not_where_it_died() {
         let mut world = fight();
+        set_respawn_points(
+            &mut world,
+            &[(NEAR_POINT, NEAR_PLACE), (CHOSEN_POINT, CHOSEN_PLACE)],
+        );
         let mut deaths = Vec::new();
         let mut now = NOW;
         while deaths.is_empty() && now < NOW + 60_000 {
@@ -8082,20 +8170,30 @@ pub(super) mod tests {
         let entity = world.player_by_number(1).expect("player");
         let body = world.world.get::<Body>(entity).expect("body");
         assert_eq!(body.motion.position(), at);
-        let nearest = nearest_respawn_point([MOB_X + 2.0, 0.0, 0.0]);
-        assert_eq!([at.x, at.y, at.z], nearest, "not where it died");
+        assert_eq!([at.x, at.y, at.z], NEAR_PLACE, "not where it died");
         assert!(world.world.get::<Player>(entity).expect("player").moved);
     }
 
-    /// A retail respawn point (FFA_LightningStrikeDeath).
-    const CHOSEN_POINT: u64 = 14_639_843_741_699_618_923;
+    /// Two made-up respawn points: one near the fight, one out of its reach.
+    const NEAR_POINT: u64 = 0x5e5b_0001;
+    const NEAR_PLACE: [f32; 3] = [MOB_X + 200.0, 50.0, 40.0];
+    const CHOSEN_POINT: u64 = 0x5e5b_0002;
+    const CHOSEN_PLACE: [f32; 3] = [MOB_X + 4.0 * RESPAWN_REACH_M, 800.0, 50.0];
+
+    /// Gives the level of `world` the respawn points `points`.
+    fn set_respawn_points(world: &mut SimWorld, points: &[(u64, [f32; 3])]) {
+        let mut content = (*world.content).clone();
+        content.travel = respawn_rules(points);
+        world.content = Arc::new(content);
+    }
 
     #[test]
     fn a_respawn_goes_to_the_point_the_client_chose() {
         /// Where the player died: within the reach of the point.
         const OFF_POINT_M: f32 = RESPAWN_REACH_M - 100.0;
         let mut world = dead_fight();
-        let [x, y, z] = respawn_point(CHOSEN_POINT).expect("point");
+        set_respawn_points(&mut world, &[(CHOSEN_POINT, CHOSEN_PLACE)]);
+        let [x, y, z] = CHOSEN_PLACE;
         let entity = world.player_by_number(1).expect("player");
         let died_at = Position {
             x: x + OFF_POINT_M,
@@ -8112,6 +8210,10 @@ pub(super) mod tests {
     #[test]
     fn a_respawn_point_far_from_the_death_place_is_not_taken() {
         let mut world = dead_fight();
+        set_respawn_points(
+            &mut world,
+            &[(NEAR_POINT, NEAR_PLACE), (CHOSEN_POINT, CHOSEN_PLACE)],
+        );
         let entity = world.player_by_number(1).expect("player");
         let died_at = world
             .world
@@ -8119,7 +8221,7 @@ pub(super) mod tests {
             .expect("body")
             .motion
             .position();
-        let [x, y, _] = respawn_point(CHOSEN_POINT).expect("point");
+        let [x, y, _] = CHOSEN_PLACE;
         assert!(
             died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M,
             "the test's death place is far from the point"
@@ -8129,7 +8231,7 @@ pub(super) mod tests {
             .expect("respawn");
         assert_eq!(
             [at.x, at.y, at.z],
-            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
+            NEAR_PLACE,
             "the point nearest the death instead"
         );
         assert!(
@@ -8139,9 +8241,12 @@ pub(super) mod tests {
     }
 
     /// [`dead_fight`] with player 1 dead at `died_at` on the Windsward beach, its first quest
-    /// `06_GetOffBeach` taken.
+    /// `06_GetOffBeach` taken; the level's one respawn point is an outpost inland.
     fn dead_on_windsward(died_at: Position) -> SimWorld {
+        /// Made up, like the report's: farther from the beach than its watchtower.
+        const INLAND: [f32; 3] = [10_000.0, 3_200.0, 170.0];
         let mut world = dead_fight();
+        set_respawn_points(&mut world, &[(NEAR_POINT, INLAND)]);
         let entity = world.player_by_number(1).expect("player");
         world.place_player(entity, died_at, None, Placement::Stand, NOW);
         world
@@ -8154,20 +8259,12 @@ pub(super) mod tests {
     }
 
     /// A discord report: a new character died by the Windsward wreck, near the beach start
-    /// (9625.99, 2310.47), and came back at the open-world point at (10030.7, 3194.7), 970 m
-    /// away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
+    /// (9625.99, 2310.47), and came back at an open-world point 970 m away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
     /// `StartingBeach` respawn type), which is nearer.
     #[test]
     fn a_new_character_dead_on_its_beach_respawns_at_the_beach_watchtower() {
-        /// The Observed open-world point that the report's player came back at.
-        const ENCLAVE: [f32; 3] = [10030.7, 3194.7, 173.9];
         let died_at = StartBeach::Windsward.start();
         let mut world = dead_on_windsward(died_at);
-        assert_eq!(
-            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
-            ENCLAVE,
-            "the open world alone gives the report's place"
-        );
         let at = world
             .request_respawn(&connection(1), None, NOW + MIN_RESPAWN_MS)
             .expect("respawn");

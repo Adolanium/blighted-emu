@@ -20,6 +20,7 @@ use nw_content::generated::Tables;
 use nw_content::mounts::MountSurface;
 use nw_content::status_effects::{JumpModifier, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::abilities::stacked;
@@ -388,7 +389,7 @@ const US_PER_S: f64 = 1_000_000.0;
 
 /// The raycast state of the spell's place of the newest ability (the client enum of
 /// `ActionConditionSpellSpawnLocationState`, registered by `FUN_142c6aed0`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum SpellPlace {
     /// The raycast found no place (`RaycastFailed`).
@@ -883,8 +884,34 @@ pub struct Components {
     steps: Vec<StepEvent>,
 }
 
+/// The part of [`Components`] that lasts from record to record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct KeptComponents {
+    spell_place: SpellPlace,
+    shown_ray: u32,
+    mount_rows: MountRows,
+}
+
+impl Components {
+    /// What lasts from record to record.
+    pub(super) fn kept(&self) -> KeptComponents {
+        KeptComponents {
+            spell_place: self.spell_place,
+            shown_ray: self.shown_ray,
+            mount_rows: self.mount_rows.clone(),
+        }
+    }
+
+    /// Goes on with `kept`.
+    pub(super) fn keep(&mut self, kept: KeptComponents) {
+        self.spell_place = kept.spell_place;
+        self.shown_ray = kept.shown_ray;
+        self.mount_rows = kept.mount_rows;
+    }
+}
+
 /// The components of a player the server writes its values to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentObjects {
     /// The `ReactionTrackingComponent`.
     reactions: Address,

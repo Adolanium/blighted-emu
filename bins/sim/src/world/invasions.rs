@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Territory invasions (invasion study 2026-11-12, plan
-//! `local-data/notes/2026-11-12-big-systems-plan.md` item 6; the forts from
-//! [`nw_content::war_forts`], the encounter and the waves from [`nw_content::invasion_forts`]).
+//! Territory invasions. The forts are [`nw_content::war_forts`]; the encounter, the waves, the
+//! claim and the objectives of the mobs are [`nw_content::invasion_forts`].
 //!
 //! An invasion is a war of no attacking company ([`nw_db::TerritoryWar::is_invasion`]): the
 //! war code runs its war data, sign-up, roster, raid, instance, respawn and leave
@@ -22,25 +21,26 @@
 //! at 1485.049 s, the loading screen 3951 at once; the own groups state then names the
 //! defender side's raid with raid type 2 and no opposing raid (`invasion` 62.077 s).
 //!
-//! **Waves** (Observed in the three invasions): the fort's invasion encounter entity (a level
-//! entity of the fort with the defender's ownership) holds the manager and nine stages; at the
-//! start the manager, the defense stage and the first wave run; the waves start at
-//! [`WAVE_SCHEDULE_MS`] after the start, but a wave starts only once the mobs of the wave before
-//! it are dead (territory 16: wave 4 at +535.8 s, as the last mob of wave 3 died, and wave 8 at
-//! +1309.6 s); a wave's stage completes when the next one starts. Each wave's mobs come at their
-//! retail times after the wave's start, at their retail places, of their vitals and at the fort's
-//! mob level ([`nw_content::invasion_forts::WaveSpawn`]); each walks the retail lane of its
-//! place, then on to the fort's claim position ([`lane_path`]; Inferred past the lane: the
-//! captures show a lane as far as its mob lived).
+//! **Waves**: the fort's encounter (an entity of the fort slice, owned by the defender) holds the
+//! manager and nine stages; at the start the manager, the defense stage `Setup` and the first
+//! wave run. A wave is due when the lengths of the waves before it have passed
+//! ([`nw_content::invasion_forts::InvasionWave::length_s`]), but it starts only once the mobs of the wave before it are dead
+//! (Observed: a wave due at +510 s started at +535.8 s, as the last mob before it died); a wave's
+//! stage completes when the next one starts. Each row of a wave's timeline brings one wave group
+//! (an alias picks one by weight), whose mobs come in the group's area a moment later, each at
+//! the level of its own vitals row.
 //!
-//! **Defense** (Observed, 4103 child 2 of `invasion`): six fort structures at 100 % fell to 86 %
-//! in the last waves; the fort's turrets and siege structures are the war fort's
-//! ([`super::turrets`], [`super::siege_structures`]). Inferred: a siege mob (the cow launcher
-//! grunts and bombers) within [`SIEGE_REACH_M`] of a structure takes [`SIEGE_DAMAGE_PER_S`]
-//! percent of its health a second. The invasion is lost when the corrupted hold the fort's
-//! claim position: a living invasion mob within [`CAPTURE_RADIUS_M`] of it and no living player
-//! for [`CLAIM_HOLD_MS`] (Inferred: neither lost retail invasion broke a structure, so the loss
-//! is not the walls'; retail's rule is Unknown). An invasion whose time runs out is won
+//! **Objectives** ([`assign_goals`]): each siege slice says what it is to the mobs and how many
+//! may attack and guard it (`InvasionObjectiveComponent`), each spawner says the lanes it is in,
+//! and each mob slice lists the kinds it goes for (`Objective_priorities`). Inferred from these
+//! three: a mob takes the first kind of its list that has a standing objective in its lane with
+//! a free place, the nearest one of that kind, an attacker's place before a guard's; it keeps
+//! the place while the objective stands. Its tree walks to the place and strikes
+//! ([`crate::mob_ai::TreeMind::set_attack_objective`]). No client file holds a path of a lane.
+//!
+//! **Defense**: the claim stands with the fort's structures ([`super::siege_structures`]) and
+//! may be hurt from the start. The invasion is lost when it breaks: `Setup` fails with it
+//! (`m_failureCondition`, `m_trackedSlice`). An invasion whose time runs out is won
 //! ([`super::wars`]: the defender wins at the end; Observed: the won invasion ended at its
 //! start + 1,500 s).
 //!
@@ -55,8 +55,13 @@
 //! beside the eight waves, as the encounter entity holds), so its corruption areas within the
 //! fort's frame open at the start and close at the end ([`DEFENSE_STAGE`]).
 //!
+//! **Points and rewards**: every player in the instance gets the points of a wave as it starts,
+//! and each player a kill credits gets the points of the mob (`InvasionContribution`). At the
+//! end the fort slice gives each player the event of the points it has
+//! ([`InvasionFort::reward`]).
+//!
 //! **End** (Observed): at the end the pre-raid status 715 with [`PRE_RAID_ENDED`] and the 245
-//! ([`super::war_fight`]); every player of the instance gets the fort's reward event and
+//! ([`super::war_fight`]); every player of the instance gets its reward event and
 //! [`BATTLE_TOKEN_EVENT`] (both after the won invasion of `invasion` and the lost ones of
 //! `Reekwater_Invasion` and `Playthrough_Part_21`); at a win every stage and the manager go
 //! back to 1 at once, at a loss the manager, the defense stage and the running wave go to 4 and
@@ -66,42 +71,49 @@
 //! upgrade with a chance of one in [`LOWER_CHANCE_IN`]. The mobs left go at the cleanup
 //! (Inferred).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::f32::consts::TAU;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
 // The pre-raid status at the invite (a place on the roster) and at the end (module doc).
 use nw_bus::ConnectionRef;
-use nw_content::invasion_forts::{FortWall, InvasionFort, WaveSpawn};
+use nw_content::invasion_forts::{
+    InvasionFort, InvasionForts, ObjectiveKind, ObjectiveRule, WaveGroup,
+};
+use nw_content::war_forts::UNNAMED;
 use nw_db::{
     DbError, InvasionScheduled, PgPool, TerritoryDarkness, TerritoryUpgrade, TerritoryWar,
     UPGRADE_TIER_MAX, lose_invasion, schedule_invasion, set_darkness, set_territory_upgrade,
     territory_darkness, territory_upgrades,
 };
-use nw_messages::keyed_list::KeyedList;
+use nw_messages::entity_ids::phased_gde_ref;
 use nw_messages::social::GroupPush;
 use nw_messages::social::groups::{
     PRE_RAID_SELECTED as PRE_RAID_INVITED, PRE_RAID_WAR_ENDED as PRE_RAID_ENDED,
 };
-use nw_messages::war_states::{FortStructure, NO_SIDE_KEY, WarSide};
+use nw_messages::war_states::{NO_SIDE_KEY, WarSide};
 use nw_messages::{BundleMember, ClaimProgression, MemberState, ProgressionTier};
 use nw_sim_core::Position;
-use nw_world::records::{PathMode, PatrolPath, VitalsSpawn};
+use nw_sim_core::combat::{Dice, weighted};
+use nw_world::records::VitalsSpawn;
 use uuid::Uuid;
 
-use super::attack::Vitals;
 use super::crafting::Station;
-use super::dungeon_script::CORPSE_MS;
-use super::encounter_roots::{
-    History, MANAGER_CLASS, STAGE_CLASS, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED,
-    STATUS_SUCCEEDED, manager_body, recorded,
-};
+use super::encounter_roots::recorded;
 use super::gates::merge_members;
+use super::instances::InstanceRun;
 use super::town_projects::ProjectSlots;
-use super::war_fight::{CAPTURE_RADIUS_M, point_ownership, side_numbers};
+use super::war_fight::{WarFight, point_ownership, side_numbers};
 use super::wars::WarAnswer;
-use super::{Body, Player, SimWorld};
-use crate::mob_ai::script_mob_ai;
+use super::{Player, SimWorld};
+use crate::login::OPEN_WORLD_PHASE_ID;
+use crate::mob_ai::{ObjectivePlace, SpawnAi};
+use nw_messages::encounter_state::{
+    History, MANAGER_CLASS, STAGE_CLASS, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED,
+    STATUS_SUCCEEDED, manager_body,
+};
 use nw_protocol::gm_text::DONE;
 
 /// The fort slice stage that runs from the invasion's start to its end (module text).
@@ -120,7 +132,7 @@ const NO_OWNER: &str = "That territory has no owner.";
 const AT_WAR: &str = "That territory has a war or an invasion already.";
 const NO_INVASION: &str = "That territory has no invasion without a result.";
 const NOT_STORED: &str = "The database did not take the change.";
-const NO_INVASION_FORT: &str = "No capture shows an invasion of that fort.";
+const NO_INVASION_FORT: &str = "That territory has no fort to invade.";
 
 /// Milliseconds per minute.
 const MS_PER_MINUTE: u64 = 60_000;
@@ -136,38 +148,20 @@ pub(super) const UPGRADE_IDS: [u8; 19] = [
     11, 12, 13, 14, 15, 16, 17, 8, 7, 0, 5, 4, 6, 9, 1, 3, 2, 20, 21,
 ];
 
-/// The game event every player of the instance gets at the end with the fort's reward event
-/// (Observed: `War_Battle_Token_Gen` in the three invasion ledgers).
+/// The game event every player of the instance gets at the end with its reward event
+/// (Observed: `War_Battle_Token_Gen` after three invasions).
 pub(super) const BATTLE_TOKEN_EVENT: &str = "War_Battle_Token_Gen";
-
-/// When each wave is due, ms after the start (Observed: the wave starts of territories 2 and 5).
-pub(super) const WAVE_SCHEDULE_MS: [u64; 8] = [
-    0, 170_000, 340_000, 510_000, 700_000, 890_000, 1_080_000, 1_290_000,
-];
 
 /// How long after a loss the encounter is cleaned up (Observed: `Reekwater_Invasion` 956.522 s
 /// to 966.588 s).
 pub(super) const CLEANUP_AFTER_LOSS_MS: u64 = 10_000;
 
-/// How often the waves, the siege and the claim are checked (Inferred: as the war's capture
+/// How often the waves, the objectives and the claim are checked (Inferred: as the war's capture
 /// tick).
 const INVASION_TICK_MS: u64 = 1_000;
 
 /// Milliseconds per second.
-const MS_PER_SECOND: f32 = 1000.0;
-
-/// [`INVASION_TICK_MS`] in seconds.
-#[allow(clippy::cast_precision_loss, reason = "the tick is a second")]
-const TICK_SECONDS: f32 = INVASION_TICK_MS as f32 / MS_PER_SECOND;
-
-/// How near a siege mob hits a structure, m (Inferred).
-pub(super) const SIEGE_REACH_M: f32 = 30.0;
-
-/// The health percent a siege mob takes from a structure each second (Inferred).
-pub(super) const SIEGE_DAMAGE_PER_S: f32 = 1.0;
-
-/// How long the corrupted hold the claim position before the invasion is lost (Inferred).
-pub(super) const CLAIM_HOLD_MS: u64 = 10_000;
+const MS_PER_SECOND: u32 = 1_000;
 
 /// A raised upgrade is lowered at a loss with a chance of one in this (Inferred, module doc).
 pub(super) const LOWER_CHANCE_IN: u32 = 3;
@@ -214,7 +208,7 @@ impl Dominion {
         }
     }
 
-    fn of(darkness: Vec<TerritoryDarkness>, upgrades: Vec<TerritoryUpgrade>) -> Self {
+    pub(super) fn of(darkness: Vec<TerritoryDarkness>, upgrades: Vec<TerritoryUpgrade>) -> Self {
         Self {
             darkness: darkness
                 .into_iter()
@@ -407,77 +401,251 @@ impl InvasionJob {
     }
 }
 
-/// The way invasion mob `spawn` walks from its place (offsets from it, [`PatrolPath`]): its lane,
-/// then the claim position `claim` unless the lane ends within [`CAPTURE_RADIUS_M`] of it
-/// (module doc).
-pub(super) fn lane_path(spawn: &WaveSpawn, claim: [f32; 3]) -> PatrolPath {
-    let [x, y, z] = spawn.place;
-    let offset = |[px, py, pz]: [f32; 3]| [px - x, py - y, pz - z];
-    let position = |[px, py, pz]: [f32; 3]| Position {
-        x: px,
-        y: py,
-        z: pz,
-    };
-    let end = spawn.path.last().copied().unwrap_or(spawn.place);
-    let at_claim = position(end).horizontal_distance(position(claim)) <= CAPTURE_RADIUS_M;
-    let mut points: Vec<[f32; 3]> = spawn.path.iter().copied().map(offset).collect();
-    if !at_claim {
-        points.push(offset(claim));
-    }
-    PatrolPath {
-        points,
-        waits_ms: Vec::new(),
-        mode: PathMode::Once,
-        tasks: Vec::new(),
-    }
+/// When wave `index` of `fort` is due, Unix ms, for an invasion that started at `starts_ms`.
+pub(super) fn wave_due_ms(fort: &InvasionFort, starts_ms: u64, index: usize) -> Option<u64> {
+    let before_s: u32 = fort
+        .waves
+        .get(..index)?
+        .iter()
+        .map(|wave| wave.length_s)
+        .sum();
+    (index < fort.waves.len()).then(|| starts_ms.saturating_add(ms_of(before_s)))
 }
 
-/// When wave `index` is due, Unix ms, for an invasion that started at `starts_ms`.
-pub(super) fn wave_due_ms(starts_ms: u64, index: usize) -> Option<u64> {
-    WAVE_SCHEDULE_MS
-        .get(index)
-        .map(|after| starts_ms.saturating_add(*after))
+fn ms_of(seconds: u32) -> u64 {
+    u64::from(seconds) * u64::from(MS_PER_SECOND)
 }
 
-/// Whether wave `next` starts at Unix ms `now_ms` (module doc): it is due, and the running wave
+/// Whether a wave due at `due_ms` starts at Unix ms `now_ms` (module doc): the running wave
 /// spawned all its mobs and they died.
-pub(super) fn next_wave_starts(starts_ms: u64, next: usize, now_ms: u64, cleared: bool) -> bool {
-    cleared && wave_due_ms(starts_ms, next).is_some_and(|due| now_ms >= due)
+pub(super) fn next_wave_starts(due_ms: Option<u64>, now_ms: u64, cleared: bool) -> bool {
+    cleared && due_ms.is_some_and(|due| now_ms >= due)
 }
 
-/// The health of a structure at `health` percent after `seconds` with `siege_mobs` siege mobs in
-/// reach.
-pub(super) fn sieged_health(health: f32, siege_mobs: usize, seconds: f32) -> f32 {
-    #[allow(clippy::cast_precision_loss, reason = "a few hundred mobs at most")]
-    let mobs = siege_mobs as f32;
-    (health - mobs * SIEGE_DAMAGE_PER_S * seconds).max(0.0)
-}
-
-/// The claim hold after a check at Unix ms `now_ms`: since when the corrupted hold the claim
-/// position (`None`: they do not), and whether they held it [`CLAIM_HOLD_MS`].
-pub(super) fn claim_hold(
-    held_since_ms: Option<u64>,
-    corrupted_in: bool,
-    defenders_in: bool,
-    now_ms: u64,
-) -> (Option<u64>, bool) {
-    if !corrupted_in || defenders_in {
-        return (None, false);
+/// `offset` metres in the frame of an entity at `place` facing `yaw`, as a level place.
+fn placed_at(place: Position, yaw: f32, [x, y, z]: [f32; 3]) -> Position {
+    let (sin, cos) = yaw.sin_cos();
+    Position {
+        x: place.x + x * cos - y * sin,
+        y: place.y + x * sin + y * cos,
+        z: place.z + z,
     }
-    let since = held_since_ms.unwrap_or(now_ms);
-    (Some(since), now_ms.saturating_sub(since) >= CLAIM_HOLD_MS)
+}
+
+/// A place within `radius_m` of `[x, y, z]`, every part of the circle as likely.
+fn scattered([x, y, z]: [f32; 3], radius_m: f32, dice: &mut Dice) -> [f32; 3] {
+    #[allow(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
+    let mut fraction = || dice.fraction() as f32;
+    let (sin, cos) = (fraction() * TAU).sin_cos();
+    let out = radius_m * fraction().sqrt();
+    [x + out * cos, y + out * sin, z]
+}
+
+/// What names an objective: the slot key of a structure, or the index of a fallback place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ObjectiveKey {
+    Structure(u64),
+    Fallback(usize),
+}
+
+/// An objective that stands.
+#[derive(Debug, Clone, PartialEq)]
+struct Objective<'a> {
+    key: ObjectiveKey,
+    rule: &'a ObjectiveRule,
+    place: Position,
+    yaw: f32,
+    lanes: u8,
+}
+
+impl Objective<'_> {
+    /// The place of its attacker `slot`; its own place when its slice names none.
+    fn attack_place(&self, slot: usize) -> Position {
+        self.rule
+            .attack_offsets
+            .iter()
+            .cycle()
+            .nth(slot)
+            .map_or(self.place, |offset| {
+                placed_at(self.place, self.yaw, *offset)
+            })
+    }
+
+    /// A place for a guard.
+    fn guard_place(&self, dice: &mut Dice) -> Position {
+        let Some(area) = self.rule.guard_box else {
+            return self.place;
+        };
+        #[allow(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
+        let mut across = |half: f32| (dice.fraction() as f32).mul_add(2.0, -1.0) * half;
+        let [x, y, _] = area.center;
+        let [east, north] = area.half;
+        let offset = [x + across(east), y + across(north), 0.0];
+        placed_at(self.place, self.yaw, offset)
+    }
+}
+
+/// What a wave mob goes for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Goal {
+    objective: ObjectiveKey,
+    /// Its attacker's slot; `None` for a guard.
+    slot: Option<usize>,
+    place: ObjectivePlace,
+}
+
+/// A mob that wants an objective.
+#[derive(Debug, Clone, PartialEq)]
+struct Seeker<'a> {
+    at: Position,
+    lanes: u8,
+    priorities: &'a [ObjectiveKind],
+    goal: Option<Goal>,
+}
+
+/// The goal of each of `seekers` with the standing `objectives` (module doc, **Objectives**).
+fn assign_goals(
+    seekers: &[Seeker<'_>],
+    objectives: &[Objective<'_>],
+    dice: &mut Dice,
+) -> Vec<Option<Goal>> {
+    let stands = |goal: &Goal| objectives.iter().any(|one| one.key == goal.objective);
+    let mut goals: Vec<Option<Goal>> = seekers
+        .iter()
+        .map(|seeker| {
+            seeker
+                .goal
+                .filter(|goal| goal.slot.is_some() && stands(goal))
+        })
+        .collect();
+    let mut attackers: HashMap<ObjectiveKey, Vec<usize>> = HashMap::new();
+    let mut guards: HashMap<ObjectiveKey, u32> = HashMap::new();
+    for goal in goals.iter().flatten() {
+        attackers
+            .entry(goal.objective)
+            .or_default()
+            .extend(goal.slot);
+    }
+    for (seeker, goal) in seekers.iter().zip(&mut goals) {
+        if goal.is_some() {
+            continue;
+        }
+        let held = seeker.goal.filter(stands);
+        *goal = seeker.priorities.iter().find_map(|kind| {
+            let distance = |one: &&Objective<'_>| {
+                let holds = held.is_some_and(|held| held.objective == one.key);
+                (!holds, one.place.horizontal_distance(seeker.at))
+            };
+            let nearest = |open: &dyn Fn(&Objective<'_>) -> bool| {
+                objectives
+                    .iter()
+                    .filter(|one| one.rule.kind == *kind && one.lanes & seeker.lanes != 0)
+                    .filter(|one| open(one))
+                    .min_by(|a, b| {
+                        let ((a_far, a_m), (b_far, b_m)) = (distance(a), distance(b));
+                        a_far.cmp(&b_far).then(a_m.total_cmp(&b_m))
+                    })
+            };
+            let free_slot = |one: &Objective<'_>| {
+                let taken = attackers.get(&one.key);
+                (0..one.rule.attackers as usize)
+                    .find(|slot| taken.is_none_or(|taken| !taken.contains(slot)))
+            };
+            if let Some(one) = nearest(&|one| free_slot(one).is_some()) {
+                return Some(Goal {
+                    objective: one.key,
+                    slot: free_slot(one),
+                    place: ObjectivePlace {
+                        stand: one.attack_place(free_slot(one)?),
+                        root: one.place,
+                    },
+                });
+            }
+            let one = nearest(&|one| {
+                guards.get(&one.key).copied().unwrap_or_default() < one.rule.guards
+            })?;
+            held.filter(|held| held.objective == one.key).or_else(|| {
+                Some(Goal {
+                    objective: one.key,
+                    slot: None,
+                    place: ObjectivePlace {
+                        stand: one.guard_place(dice),
+                        root: one.place,
+                    },
+                })
+            })
+        });
+        match goal {
+            Some(Goal {
+                objective,
+                slot: Some(slot),
+                ..
+            }) => attackers.entry(*objective).or_default().push(*slot),
+            Some(goal) => *guards.entry(goal.objective).or_default() += 1,
+            None => {}
+        }
+    }
+    goals
+}
+
+/// The objectives of `run` that stand in `fight`.
+fn standing_objectives<'a>(
+    run: &InvasionRun,
+    fight: &WarFight,
+    forts: &'a InvasionForts,
+) -> Vec<Objective<'a>> {
+    let structures = fight
+        .turrets
+        .iter()
+        .map(|run| &run.body)
+        .chain(fight.structures.iter().map(|run| &run.body))
+        .filter(|body| body.stands() && !body.broken)
+        .filter_map(|body| {
+            Some(Objective {
+                key: ObjectiveKey::Structure(body.number),
+                rule: forts.objective(&body.structure.asset)?,
+                place: body.place(),
+                yaw: body.structure.yaw,
+                lanes: body.structure.lanes,
+            })
+        });
+    let fallbacks = run
+        .fort
+        .fallbacks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fallback)| {
+            let [x, y, z] = fallback.place;
+            Some(Objective {
+                key: ObjectiveKey::Fallback(index),
+                rule: forts.objective(&fallback.asset)?,
+                place: Position { x, y, z },
+                yaw: fallback.yaw,
+                lanes: fallback.lanes,
+            })
+        });
+    structures.chain(fallbacks).collect()
 }
 
 /// A mob of a wave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct WaveMob {
     entity: u64,
     wave: usize,
-    siege: bool,
-    /// When its health was first seen at nothing, Unix ms; `None` while it lives.
-    died_ms: Option<u64>,
-    /// Its body went for good ([`InvasionRun::buried`]).
-    buried: bool,
+    lanes: u8,
+    priorities: Vec<ObjectiveKind>,
+    /// The points of its death.
+    points: u32,
+    goal: Option<Goal>,
+}
+
+/// A wave group that came and whose mobs come at `at_ms`, Unix ms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ComingGroup {
+    at_ms: u64,
+    group: usize,
+    place: [f32; 3],
+    lanes: u8,
 }
 
 /// How an invasion ended here.
@@ -493,8 +661,8 @@ struct Ended {
 pub(crate) struct InvasionRun {
     war: Uuid,
     fort: InvasionFort,
-    /// The claim position: the encounter entity's place and the corrupted's goal.
-    claim: [f32; 3],
+    /// The slice of its claim.
+    claim: [u8; nw_messages::RAW_ID_LEN],
     /// The slot key of the encounter entity, once it spawned.
     entity: Option<u64>,
     manager: u32,
@@ -505,24 +673,20 @@ pub(crate) struct InvasionRun {
     wave: Option<(usize, u64)>,
     /// The next spawn of the running wave.
     next_spawn: usize,
+    /// The groups of the running wave whose mobs are still to come.
+    coming: Vec<ComingGroup>,
     mobs: Vec<WaveMob>,
-    /// The fort's structures and their health, percent.
-    walls: Vec<(FortWall, f32)>,
-    walls_version: u64,
-    held_since_ms: Option<u64>,
+    /// The contribution points of each character.
+    points: HashMap<Uuid, u32>,
     ended: Option<Ended>,
     next_tick_ms: u64,
 }
 
 impl InvasionRun {
-    /// The run of invasion `war` at `fort`, whose claim position is `claim`.
-    pub(super) fn new(war: Uuid, fort: InvasionFort, claim: [f32; 3]) -> Self {
+    /// The run of invasion `war` at `fort`.
+    pub(super) fn new(war: Uuid, fort: InvasionFort) -> Self {
         let waves = vec![History::default(); fort.waves.len()];
-        let walls = fort
-            .walls
-            .iter()
-            .map(|wall| (*wall, f32::from(wall.health)))
-            .collect();
+        let claim = fort.claim_structure().map_or(UNNAMED, |claim| claim.asset);
         Self {
             war,
             fort,
@@ -534,10 +698,9 @@ impl InvasionRun {
             started: false,
             wave: None,
             next_spawn: 0,
+            coming: Vec::new(),
             mobs: Vec::new(),
-            walls,
-            walls_version: 1,
-            held_since_ms: None,
+            points: HashMap::new(),
             ended: None,
             next_tick_ms: 0,
         }
@@ -546,54 +709,24 @@ impl InvasionRun {
     /// The manager and stage members as they are now.
     fn state_members(&self) -> Vec<BundleMember> {
         let encounter = &self.fort.encounter;
-        let manager_component = encounter
-            .members
-            .iter()
-            .filter_map(|bytes| BundleMember::read_from(bytes).ok())
-            .find(|(member, _)| member.state.type_index() == MANAGER_CLASS)
-            .map(|(member, _)| member.component);
-        manager_component
-            .map(|component| recorded(component, MANAGER_CLASS, manager_body(self.manager)))
-            .into_iter()
-            .chain(std::iter::once(recorded(
-                encounter.defense_component,
-                STAGE_CLASS,
-                self.defense.body(),
-            )))
-            .chain(
-                self.fort
-                    .waves
-                    .iter()
-                    .zip(&self.waves)
-                    .map(|(wave, history)| recorded(wave.component, STAGE_CLASS, history.body())),
-            )
-            .collect()
-    }
-
-    /// The dead wave mobs (`health` gives each mob's health, `None` for one that is gone) whose
-    /// bodies stood [`CORPSE_MS`] at Unix ms `now_ms`: they go for good, as an encounter's dead
-    /// mobs do. A wave mob is a GM mob of the sim, and a dead GM mob respawns after the mob
-    /// respawn time; a respawned mob of a wave kept that wave from its end (live 2026-11-23:
-    /// mob 17179922627 died at 08:34:36Z and stood again at 29,680 health at 08:37:15Z, the
-    /// wave's Brute had no health at 08:37:09Z and 545,000 at 08:39:35Z; no wave after the first
-    /// started in 25 minutes). Retail's next wave waits for the last mob of the wave before it
-    /// (module doc), so its mobs stay dead.
-    fn buried(&mut self, health: impl Fn(u64) -> Option<u32>, now_ms: u64) -> Vec<u64> {
-        let mut gone = Vec::new();
-        for mob in self.mobs.iter_mut().filter(|mob| !mob.buried) {
-            match health(mob.entity) {
-                None => mob.buried = true,
-                Some(0) => {
-                    let died = *mob.died_ms.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(died) >= CORPSE_MS {
-                        mob.buried = true;
-                        gone.push(mob.entity);
-                    }
-                }
-                Some(_) => mob.died_ms = None,
-            }
-        }
-        gone
+        std::iter::once(recorded(
+            encounter.manager_component,
+            MANAGER_CLASS,
+            manager_body(self.manager),
+        ))
+        .chain(std::iter::once(recorded(
+            encounter.defense_component,
+            STAGE_CLASS,
+            self.defense.body(),
+        )))
+        .chain(
+            self.fort
+                .waves
+                .iter()
+                .zip(&self.waves)
+                .map(|(wave, history)| recorded(wave.component, STAGE_CLASS, history.body())),
+        )
+        .collect()
     }
 
     /// The wave's mobs that live (`alive` says which do).
@@ -628,40 +761,13 @@ impl InvasionRun {
             history.set(STATUS_NOT_STARTED);
         }
     }
-
-    /// The 4103 structures child as it is now.
-    fn walls_state(&self) -> KeyedList<u64, FortStructure> {
-        let walls = self
-            .walls
-            .iter()
-            .map(|(wall, health)| {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "the health is 0 to 100"
-                )]
-                let percent = health.round() as u8;
-                (
-                    wall.key,
-                    FortStructure {
-                        place: wall.place,
-                        kind: wall.kind,
-                        health: percent,
-                        flag: wall.flag,
-                    },
-                )
-            })
-            .collect();
-        KeyedList::full(self.walls_version, walls)
-    }
 }
 
 impl SimWorld {
-    /// Where the siege data entity of the invasion fort of `territory` stands: its claim position
-    /// (Inferred: a war fort's claim point stands at its territory's claim position, Observed in
-    /// the six war forts).
+    /// Where the siege data entity of the invasion fort of `territory` stands: at its claim.
     pub(super) fn invasion_place(&self, territory: u16) -> Option<[f32; 3]> {
-        nw_messages::land_claim::claim_position(territory)
+        let fort = self.content.invasion_forts.fort(territory)?;
+        Some(fort.claim.place)
     }
 
     /// Player `entity` got the raid invite of `war`: an invasion's comes with the pre-raid status
@@ -763,13 +869,10 @@ impl SimWorld {
         };
         if self.invasion.as_ref().is_none_or(|run| run.war != war_id) {
             let content = Arc::clone(&self.content);
-            let (Some(fort), Some(claim)) = (
-                content.invasion_forts.fort(territory),
-                self.invasion_place(territory),
-            ) else {
+            let Some(fort) = content.invasion_forts.fort(territory) else {
                 return;
             };
-            self.invasion = Some(InvasionRun::new(war_id, fort.clone(), claim));
+            self.invasion = Some(InvasionRun::new(war_id, fort.clone()));
         }
         let Some(mut run) = self.invasion.take() else {
             return;
@@ -807,47 +910,50 @@ impl SimWorld {
         }
         run.next_tick_ms = now_ms.saturating_add(INVASION_TICK_MS);
         self.spawn_due(run, now_ms);
-        let gone = run.buried(|entity| self.mobs.health(entity), now_ms);
-        self.remove_gm(&gone);
         self.advance_wave(run, war.starts_ms, now_ms);
-        self.siege_walls(run);
-        if self.claim_lost(run, now_ms) {
+        self.send_wave_mobs(run);
+        if self.claim_broken(run) {
             let lowered = self.invasion_lowered(war.territory);
             self.wars.lose_invasion(war.war, now_ms, lowered);
             self.end_invasion(run, false, now_ms);
         }
     }
 
-    /// The encounter entity spawns at the claim position with the defender's ownership.
+    /// The encounter shows with the defender's ownership. It is an entity of the fort slice, so
+    /// its `GdeRef` is its own id with the instance's phase.
     fn spawn_invasion_entity(&mut self, run: &mut InvasionRun, war: &TerritoryWar) {
         let encounter = &run.fort.encounter;
-        let owner = self.territories.owner(war.territory).cloned();
+        let phase = self
+            .instance_run
+            .as_ref()
+            .map_or(OPEN_WORLD_PHASE_ID, InstanceRun::phase);
+        let gde_ref = phased_gde_ref(encounter.capital, phase);
         let (_, defender_number) = side_numbers(war);
+        let ownership = self
+            .territories
+            .owner(war.territory)
+            .map(|owner| BundleMember {
+                component: encounter.ownership_component,
+                state: MemberState::Ownership(point_ownership(owner, defender_number)),
+            });
         let members: Vec<BundleMember> = std::iter::once(BundleMember {
             component: encounter.card_component,
             state: MemberState::GdeMetadata(nw_messages::GdeMetadataReplicatedState {
                 asset: None,
-                gde_ref: Some(encounter.gde_ref),
+                gde_ref: Some(gde_ref),
             }),
         })
+        .chain(ownership)
         .chain(
             encounter
                 .members
                 .iter()
                 .filter_map(|bytes| BundleMember::read_from(bytes).ok())
-                .filter_map(|(member, _)| match &member.state {
-                    MemberState::Ownership(_) => owner.as_ref().map(|owner| BundleMember {
-                        component: member.component,
-                        state: MemberState::Ownership(point_ownership(owner, defender_number)),
-                    }),
-                    _ => Some(member),
-                }),
+                .map(|(member, _)| member),
         )
+        .chain(run.state_members())
         .collect();
-        let mut members = members;
-        merge_members(&mut members, &run.state_members());
-        let [x, y, z] = run.claim;
-        let gde_ref = encounter.gde_ref;
+        let [x, y, z] = run.fort.place;
         run.entity = Some(self.stations.place_camp(|_| Station {
             gde_ref,
             position: Position { x, y, z },
@@ -855,7 +961,6 @@ impl SimWorld {
             name: Vec::new(),
             members,
         }));
-        self.change_invasion_walls(run);
     }
 
     /// The encounter's states change: its viewers get them.
@@ -871,32 +976,6 @@ impl SimWorld {
         );
     }
 
-    /// The siege data entity shows the fort's structures as they are now.
-    fn change_invasion_walls(&mut self, run: &mut InvasionRun) {
-        let Some(siege) = self
-            .war_fight()
-            .and_then(super::war_fight::WarFight::siege_entity)
-        else {
-            return;
-        };
-        run.walls_version += 1;
-        let walls = run.walls_state();
-        let mut changed = Vec::new();
-        self.stations.change_camp(
-            siege,
-            |members| {
-                for member in members.iter_mut() {
-                    if let MemberState::SiegeWarfareData(state) = &mut member.state {
-                        state.structures = Some(walls.clone());
-                        changed.push(member.clone());
-                    }
-                }
-            },
-            Vec::new(),
-        );
-        self.stations.change_camp(siege, |_| {}, changed);
-    }
-
     /// The start: the manager, the defense stage and the first wave run.
     fn start_invasion(&mut self, run: &mut InvasionRun, starts_ms: u64) {
         run.started = true;
@@ -906,6 +985,7 @@ impl SimWorld {
             first.set(STATUS_IN_PROGRESS);
             run.wave = Some((0, starts_ms));
             run.next_spawn = 0;
+            self.give_wave_points(run, 0);
         }
         self.change_invasion_stages(run);
         let content = Arc::clone(&self.content);
@@ -915,40 +995,180 @@ impl SimWorld {
         tracing::info!(war = %run.war, territory = run.fort.territory, "invasion started");
     }
 
-    /// The running wave's mobs that are due spawn, walking to the claim position; a siege
-    /// mob shows its cow launcher slice ([`WaveSpawn::slice`]).
+    /// Every character in the instance gets the points of the start of wave `index`.
+    fn give_wave_points(&self, run: &mut InvasionRun, index: usize) {
+        let points = run.fort.waves.get(index).map_or(0, |wave| wave.points);
+        for entity in self.by_connection.values() {
+            if let Some(player) = self.world.get::<Player>(*entity) {
+                *run.points.entry(player.character).or_default() += points;
+            }
+        }
+    }
+
+    /// Mob `mob` died, credited to the players `credited`: a wave mob gives each its points.
+    pub(super) fn invasion_mob_killed(&mut self, mob: u64, credited: &[Entity]) {
+        let Some(run) = &mut self.invasion else {
+            return;
+        };
+        let Some(points) = run
+            .mobs
+            .iter()
+            .find(|wave_mob| wave_mob.entity == mob)
+            .map(|wave_mob| wave_mob.points)
+        else {
+            return;
+        };
+        for entity in credited {
+            if let Some(player) = self.world.get::<Player>(*entity) {
+                *run.points.entry(player.character).or_default() += points;
+            }
+        }
+    }
+
+    /// The groups of the running wave that are due come, and the mobs of those that came.
     fn spawn_due(&mut self, run: &mut InvasionRun, now_ms: u64) {
         let Some((index, started_ms)) = run.wave else {
             return;
         };
-        let Some(wave) = run.fort.waves.get(index) else {
-            return;
-        };
-        let level = run.fort.mob_level;
-        while let Some(spawn) = wave.spawns.get(run.next_spawn) {
-            if now_ms < started_ms.saturating_add(spawn.after_ms) {
+        let content = Arc::clone(&self.content);
+        let forts = &content.invasion_forts;
+        let spawns = run
+            .fort
+            .waves
+            .get(index)
+            .map_or(&[][..], |wave| &wave.spawns);
+        while let Some(spawn) = spawns.get(run.next_spawn) {
+            let at_ms = started_ms.saturating_add(ms_of(spawn.after_s));
+            if now_ms < at_ms {
                 break;
             }
             run.next_spawn += 1;
-            let [x, y, z] = spawn.place;
-            let path = lane_path(spawn, run.claim);
-            let ai = script_mob_ai(&path, Position { x, y, z }, self.mobs.ai());
+            let dice = &mut self.dice;
+            let choice = weighted(
+                |total| dice.below(total),
+                &spawn.choices,
+                |choice| choice.percent,
+            );
+            if let Some(choice) = choice
+                && let Some(group) = forts.group(choice.group)
+            {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a delay of some seconds"
+                )]
+                let delay_ms = Duration::from_secs_f32(group.delay_s.max(0.0)).as_millis() as u64;
+                run.coming.push(ComingGroup {
+                    at_ms: at_ms.saturating_add(delay_ms),
+                    group: choice.group,
+                    place: spawn.place,
+                    lanes: spawn.lanes,
+                });
+            }
+        }
+        let (due, coming): (Vec<_>, Vec<_>) = std::mem::take(&mut run.coming)
+            .into_iter()
+            .partition(|group| now_ms >= group.at_ms);
+        run.coming = coming;
+        for come in due {
+            if let Some(group) = forts.group(come.group) {
+                self.spawn_group(run, (index, come), group);
+            }
+        }
+    }
+
+    /// The mobs of `group` of wave `wave` come.
+    fn spawn_group(
+        &mut self,
+        run: &mut InvasionRun,
+        (wave, come): (usize, ComingGroup),
+        group: &WaveGroup,
+    ) {
+        let spawns = group
+            .spawns
+            .iter()
+            .flat_map(|spawn| (0..spawn.count).map(move |_| spawn));
+        for spawn in spawns {
+            let dice = &mut self.dice;
+            let pick = weighted(|total| dice.below(total), &spawn.choices, |mob| mob.percent);
+            let Some(mob) = pick else { continue };
             let vitals = VitalsSpawn {
-                vitals_id: spawn.vitals,
-                level,
-                position: spawn.place,
+                vitals_id: mob.vitals,
+                level: mob.level,
+                position: scattered(come.place, group.radius_m, &mut self.dice),
                 ..VitalsSpawn::default()
             };
-            match self.mobs.spawn_gm(vitals, Some(ai), spawn.slice()) {
-                Some(entity) => run.mobs.push(WaveMob {
-                    entity,
-                    wave: index,
-                    siege: spawn.siege,
-                    died_ms: None,
-                    buried: false,
-                }),
-                None => tracing::warn!(vitals = spawn.vitals, level, "invasion mob not spawned"),
+            // With an AI of its own it never sleeps, however far the players are.
+            let ai = Some(SpawnAi::default());
+            match self.mobs.spawn_gm(vitals, ai, Some(mob.asset)) {
+                Some(entity) => {
+                    self.mobs.hold_gm(entity);
+                    run.mobs.push(WaveMob {
+                        entity,
+                        wave,
+                        lanes: come.lanes,
+                        priorities: mob.priorities.clone(),
+                        points: mob.points,
+                        goal: None,
+                    });
+                }
+                None => tracing::warn!(
+                    vitals = mob.vitals,
+                    level = mob.level,
+                    "invasion mob not spawned"
+                ),
             }
+        }
+    }
+
+    /// Each living wave mob gets its goal ([`assign_goals`]), and its tree the place of it.
+    fn send_wave_mobs(&mut self, run: &mut InvasionRun) {
+        let content = Arc::clone(&self.content);
+        let Some(objectives) = self
+            .war_fight()
+            .map(|fight| standing_objectives(run, fight, &content.invasion_forts))
+        else {
+            return;
+        };
+        let living: Vec<(usize, Position)> = run
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, mob)| self.invasion_mob_alive(mob.entity))
+            .filter_map(|(index, mob)| Some((index, self.mobs.places(mob.entity)?.0)))
+            .collect();
+        let seekers: Vec<Seeker<'_>> = living
+            .iter()
+            .map(|(index, at)| {
+                let mob = &run.mobs[*index];
+                Seeker {
+                    at: *at,
+                    lanes: mob.lanes,
+                    priorities: &mob.priorities,
+                    goal: mob.goal,
+                }
+            })
+            .collect();
+        let goals = assign_goals(&seekers, &objectives, &mut self.dice);
+        for ((index, _), goal) in living.into_iter().zip(goals) {
+            let mob = &mut run.mobs[index];
+            mob.goal = goal;
+            let Some(mind) = self.mobs.tree_mut(mob.entity) else {
+                continue;
+            };
+            let attacked = goal.and_then(|goal| match goal {
+                Goal {
+                    objective: ObjectiveKey::Structure(number),
+                    slot: Some(_),
+                    place,
+                } => Some((number, place)),
+                _ => None,
+            });
+            let guarded = goal
+                .filter(|goal| goal.slot.is_none())
+                .map(|goal| goal.place);
+            mind.set_attack_objective(attacked);
+            mind.set_guard_objective(guarded);
         }
     }
 
@@ -966,77 +1186,34 @@ impl SimWorld {
         if next >= run.waves.len() {
             return;
         }
-        let all_spawned = run
-            .fort
-            .waves
-            .get(index)
-            .is_none_or(|wave| run.next_spawn >= wave.spawns.len());
+        let all_spawned = run.coming.is_empty()
+            && run
+                .fort
+                .waves
+                .get(index)
+                .is_none_or(|wave| run.next_spawn >= wave.spawns.len());
         let cleared =
             all_spawned && run.living(index, |entity| self.invasion_mob_alive(entity)) == 0;
-        if !next_wave_starts(starts_ms, next, now_ms, cleared) {
+        if !next_wave_starts(wave_due_ms(&run.fort, starts_ms, next), now_ms, cleared) {
             return;
         }
         run.waves[index].set(STATUS_SUCCEEDED);
         run.waves[next].set(STATUS_IN_PROGRESS);
         run.wave = Some((next, now_ms));
         run.next_spawn = 0;
+        self.give_wave_points(run, next);
         self.change_invasion_stages(run);
         tracing::info!(war = %run.war, wave = next + 1, "invasion wave started");
     }
 
-    /// The living siege mobs hit the structures in reach (module doc).
-    fn siege_walls(&mut self, run: &mut InvasionRun) {
-        let siege_places: Vec<Position> = run
-            .mobs
-            .iter()
-            .filter(|mob| mob.siege && self.invasion_mob_alive(mob.entity))
-            .filter_map(|mob| self.mobs.places(mob.entity).map(|(at, _)| at))
-            .collect();
-        let mut changed = false;
-        let seconds = TICK_SECONDS;
-        for (wall, health) in &mut run.walls {
-            let [x, y, z] = wall.place;
-            let place = Position { x, y, z };
-            let near = siege_places
+    /// Whether the claim of the fort is broken.
+    fn claim_broken(&self, run: &InvasionRun) -> bool {
+        self.war_fight().is_some_and(|fight| {
+            fight
+                .structures
                 .iter()
-                .filter(|at| at.horizontal_distance(place) <= SIEGE_REACH_M)
-                .count();
-            if near == 0 || *health <= 0.0 {
-                continue;
-            }
-            let before = health.round();
-            *health = sieged_health(*health, near, seconds);
-            changed |= (health.round() - before).abs() > f32::EPSILON;
-        }
-        if changed {
-            self.change_invasion_walls(run);
-        }
-    }
-
-    /// Whether the corrupted held the claim position long enough (module doc).
-    fn claim_lost(&mut self, run: &mut InvasionRun, now_ms: u64) -> bool {
-        let [x, y, z] = run.claim;
-        let claim = Position { x, y, z };
-        let corrupted_in = run.mobs.iter().any(|mob| {
-            self.invasion_mob_alive(mob.entity)
-                && self
-                    .mobs
-                    .places(mob.entity)
-                    .is_some_and(|(at, _)| at.horizontal_distance(claim) <= CAPTURE_RADIUS_M)
-        });
-        let defenders_in = self.by_connection.values().any(|entity| {
-            let alive = self
-                .world
-                .get::<Vitals>(*entity)
-                .is_some_and(|vitals| vitals.dead_since_ms.is_none());
-            alive
-                && self.world.get::<Body>(*entity).is_some_and(|body| {
-                    body.motion.position().horizontal_distance(claim) <= CAPTURE_RADIUS_M
-                })
-        });
-        let (held, lost) = claim_hold(run.held_since_ms, corrupted_in, defenders_in, now_ms);
-        run.held_since_ms = held;
-        lost
+                .any(|one| one.body.broken && one.body.structure.asset == run.claim)
+        })
     }
 
     /// The invasion ended here: the stages, the 715 and the rewards (module doc).
@@ -1051,12 +1228,15 @@ impl SimWorld {
         if won {
             self.remove_invasion_mobs(run);
         }
-        let players: Vec<(Entity, u64)> = self
+        let players: Vec<(Entity, u64, Uuid)> = self
             .by_connection
             .values()
-            .filter_map(|entity| Some((*entity, self.world.get::<Player>(*entity)?.number)))
+            .filter_map(|entity| {
+                let player = self.world.get::<Player>(*entity)?;
+                Some((*entity, player.number, player.character))
+            })
             .collect();
-        for (entity, number) in players {
+        for (entity, number, character) in players {
             self.send_group_push(
                 entity,
                 number,
@@ -1065,7 +1245,10 @@ impl SimWorld {
                     raid: *run.war.as_bytes(),
                 },
             );
-            self.fire_game_event(number, &run.fort.reward_event, now_ms);
+            let points = run.points.get(&character).copied().unwrap_or_default();
+            if let Some(event) = run.fort.reward(won, points) {
+                self.fire_game_event(number, event, now_ms);
+            }
             self.fire_game_event(number, BATTLE_TOKEN_EVENT, now_ms);
         }
         tracing::info!(war = %run.war, won, "invasion ended");
@@ -1089,11 +1272,19 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::invasion_forts::{
+        ContributionReward, GroupMob, GroupSpawn, GuardBox, InvasionEncounter, InvasionWave,
+        TableFile,
+    };
+    use nw_content::war_forts::rows::StructureRow;
+    use nw_content::war_forts::{SIDE_DEFENDER, WarForts};
+
     use super::*;
+    use crate::player_content::PlayerContent;
+    use crate::world::siege_structures::tests::start_war;
+    use crate::world::turrets::tests::{TABLE, war_world_against};
 
     const STARTS_MS: u64 = 1_781_463_600_000;
-    /// The full health of a structure, percent.
-    const FULL_HEALTH: f32 = 100.0;
     const TERRITORY: u16 = 16;
 
     fn dominion() -> Dominion {
@@ -1196,132 +1387,177 @@ mod tests {
 
     #[test]
     fn a_wave_starts_when_due_and_the_wave_before_is_cleared() {
-        assert_eq!(wave_due_ms(STARTS_MS, 1), Some(STARTS_MS + 170_000));
-        assert_eq!(wave_due_ms(STARTS_MS, WAVE_SCHEDULE_MS.len()), None);
-        assert!(!next_wave_starts(STARTS_MS, 1, STARTS_MS + 169_999, true));
-        assert!(next_wave_starts(STARTS_MS, 1, STARTS_MS + 170_000, true));
-        // Observed, territory 16: wave 4 due at +510 s waited for wave 3's last mob (+535.8 s).
-        assert!(!next_wave_starts(STARTS_MS, 3, STARTS_MS + 520_000, false));
-        assert!(next_wave_starts(STARTS_MS, 3, STARTS_MS + 535_800, true));
+        let fort = fort();
+        assert_eq!(wave_due_ms(&fort, STARTS_MS, 0), Some(STARTS_MS));
+        let due = wave_due_ms(&fort, STARTS_MS, 1);
+        assert_eq!(due, Some(STARTS_MS + 170_000));
+        assert_eq!(wave_due_ms(&fort, STARTS_MS, fort.waves.len()), None);
+        assert!(!next_wave_starts(due, STARTS_MS + 169_999, true));
+        assert!(next_wave_starts(due, STARTS_MS + 170_000, true));
+        assert!(!next_wave_starts(due, STARTS_MS + 180_000, false));
+        assert!(!next_wave_starts(None, STARTS_MS + 180_000, true));
     }
 
-    #[test]
-    fn a_dead_wave_mob_goes_after_its_corpse_time_and_a_living_one_stays() {
-        const DEAD: u64 = 1;
-        const ALIVE: u64 = 2;
-        const GONE: u64 = 3;
-        let mut run = InvasionRun::new(Uuid::nil(), fort(), [0.0; 3]);
-        for entity in [DEAD, ALIVE, GONE] {
-            run.mobs.push(WaveMob {
-                entity,
-                wave: 0,
-                siege: false,
-                died_ms: None,
-                buried: false,
-            });
+    /// The lanes of the test objectives.
+    const LANE_A: u8 = 1;
+    const LANE_B: u8 = 2;
+    const FEW_M: f32 = 0.001;
+
+    fn at(x: f32, y: f32) -> Position {
+        Position { x, y, z: 0.0 }
+    }
+
+    fn rule(kind: ObjectiveKind, attackers: u32, guards: u32) -> ObjectiveRule {
+        ObjectiveRule {
+            asset: [0; nw_messages::RAW_ID_LEN],
+            kind,
+            attackers,
+            guards,
+            attack_offsets: vec![[-1.0, -2.0, 0.0], [1.0, -2.0, 0.0]],
+            guard_box: Some(GuardBox {
+                center: [0.0, -10.0, 1.0],
+                half: [2.0, 3.0],
+            }),
         }
-        let health = |entity| match entity {
-            DEAD => Some(0),
-            ALIVE => Some(100),
-            _ => None,
-        };
+    }
+
+    fn objective(rule: &ObjectiveRule, number: u64, place: Position, lanes: u8) -> Objective<'_> {
+        Objective {
+            key: ObjectiveKey::Structure(number),
+            rule,
+            place,
+            yaw: 0.0,
+            lanes,
+        }
+    }
+
+    fn seeker(at: Position, lanes: u8, priorities: &[ObjectiveKind]) -> Seeker<'_> {
+        Seeker {
+            at,
+            lanes,
+            priorities,
+            goal: None,
+        }
+    }
+
+    fn aims(goals: &[Option<Goal>]) -> Vec<Option<(ObjectiveKey, Option<usize>)>> {
+        goals
+            .iter()
+            .map(|goal| goal.map(|goal| (goal.objective, goal.slot)))
+            .collect()
+    }
+
+    #[test]
+    fn a_mob_takes_the_nearest_objective_of_the_first_kind_of_its_lane() {
+        let (gate, claim) = (
+            rule(ObjectiveKind::Gate, 1, 1),
+            rule(ObjectiveKind::Claim, 1, 1),
+        );
+        let near = objective(&gate, 1, at(10.0, 0.0), LANE_A);
+        let far = objective(&gate, 2, at(50.0, 0.0), LANE_A);
+        let other_lane = objective(&gate, 3, at(1.0, 0.0), LANE_B);
+        let last = objective(&claim, 4, at(2.0, 0.0), LANE_A | LANE_B);
+        let order = [ObjectiveKind::Gate, ObjectiveKind::Claim];
+        let seekers = [
+            seeker(at(0.0, 0.0), LANE_A, &order),
+            seeker(at(0.0, 0.0), LANE_B, &[ObjectiveKind::Claim]),
+            seeker(at(0.0, 0.0), LANE_A, &[ObjectiveKind::Station]),
+        ];
+        let objectives = [far, near, other_lane, last];
+        let goals = assign_goals(&seekers, &objectives, &mut Dice::new(1));
+        assert_eq!(
+            aims(&goals),
+            [
+                Some((ObjectiveKey::Structure(1), Some(0))),
+                Some((ObjectiveKey::Structure(4), Some(0))),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn the_places_of_an_objective_fill_and_a_guard_takes_a_free_attackers_place() {
+        let gate = rule(ObjectiveKind::Gate, 2, 1);
+        let objectives = [objective(&gate, 1, at(100.0, 100.0), LANE_A)];
+        let order = [ObjectiveKind::Gate];
+        let mut seekers = vec![seeker(at(0.0, 0.0), LANE_A, &order); 4];
+        let mut dice = Dice::new(1);
+        let goals = assign_goals(&seekers, &objectives, &mut dice);
+        let key = ObjectiveKey::Structure(1);
+        assert_eq!(
+            aims(&goals),
+            [
+                Some((key, Some(0))),
+                Some((key, Some(1))),
+                Some((key, None)),
+                None
+            ]
+        );
+        let first = goals[0].expect("goal").place.stand;
+        assert!(first.horizontal_distance(at(99.0, 98.0)) < FEW_M);
+        let guard = goals[2].expect("goal").place.stand;
+        assert!((98.0..=102.0).contains(&guard.x) && (87.0..=93.0).contains(&guard.y));
+        for (seeker, goal) in seekers.iter_mut().zip(goals) {
+            seeker.goal = goal;
+        }
+        assert_eq!(
+            assign_goals(&seekers, &objectives, &mut dice),
+            seekers.iter().map(|seeker| seeker.goal).collect::<Vec<_>>(),
+            "each keeps its place"
+        );
+        seekers.remove(0);
+        let goals = assign_goals(&seekers, &objectives, &mut dice);
+        assert_eq!(
+            aims(&goals),
+            [
+                Some((key, Some(1))),
+                Some((key, Some(0))),
+                Some((key, None))
+            ],
+            "the guard attacks, the one with no place guards"
+        );
+        assert_eq!(
+            aims(&assign_goals(&seekers, &[], &mut dice)),
+            [None, None, None],
+            "a fallen objective is let go"
+        );
+    }
+
+    #[test]
+    fn a_place_of_an_entity_turns_with_it() {
+        let turned = placed_at(at(10.0, 10.0), std::f32::consts::FRAC_PI_2, [0.0, 2.0, 0.0]);
         assert!(
-            run.buried(health, STARTS_MS).is_empty(),
-            "a body stands first"
-        );
-        assert!(run.buried(health, STARTS_MS + CORPSE_MS - 1).is_empty());
-        assert_eq!(run.buried(health, STARTS_MS + CORPSE_MS), [DEAD]);
-        assert!(
-            run.buried(health, STARTS_MS + 2 * CORPSE_MS).is_empty(),
-            "a buried mob goes once"
-        );
-        assert_eq!(
-            run.living(0, |entity| health(entity).is_some_and(|h| h > 0)),
-            1
+            turned.horizontal_distance(at(8.0, 10.0)) < FEW_M,
+            "north turns west"
         );
     }
 
     #[test]
-    fn siege_mobs_wear_a_structure_down_to_nothing() {
-        assert!((sieged_health(FULL_HEALTH, 2, 1.0) - 98.0).abs() < f32::EPSILON);
-        assert!((sieged_health(FULL_HEALTH, 0, 1.0) - FULL_HEALTH).abs() < f32::EPSILON);
-        assert!(sieged_health(1.0, 3, 1.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn a_mob_walks_its_lane_then_on_to_the_claim() {
-        let claim = [100.0, 0.0, 10.0];
-        let spawn = WaveSpawn {
-            after_ms: 0,
-            vitals: 1,
-            place: [0.0, 0.0, 10.0],
-            siege: false,
-            path: vec![[10.0, 0.0, 10.0], [20.0, 5.0, 11.0]],
-        };
-        let path = lane_path(&spawn, claim);
-        assert_eq!(
-            path.points,
-            vec![[10.0, 0.0, 0.0], [20.0, 5.0, 1.0], [100.0, 0.0, 0.0]],
-            "the lane as offsets from the place, then the claim"
-        );
-        assert_eq!(path.mode, PathMode::Once);
-        let ending = WaveSpawn {
-            path: vec![[95.0, 1.0, 10.0]],
-            ..spawn.clone()
-        };
-        assert_eq!(
-            lane_path(&ending, claim).points,
-            vec![[95.0, 1.0, 0.0]],
-            "a lane that ends at the claim"
-        );
-        let no_lane = WaveSpawn {
-            path: Vec::new(),
-            ..spawn
-        };
-        assert_eq!(
-            lane_path(&no_lane, claim).points,
-            vec![[100.0, 0.0, 0.0]],
-            "no lane: straight to the claim"
-        );
-    }
-
-    #[test]
-    fn the_claim_is_lost_when_the_corrupted_hold_it_alone_long_enough() {
-        let now = STARTS_MS;
-        assert_eq!(claim_hold(None, true, false, now), (Some(now), false));
-        assert_eq!(
-            claim_hold(Some(now), true, false, now + CLAIM_HOLD_MS - 1),
-            (Some(now), false)
-        );
-        assert_eq!(
-            claim_hold(Some(now), true, false, now + CLAIM_HOLD_MS),
-            (Some(now), true)
-        );
-        assert_eq!(
-            claim_hold(Some(now), true, true, now + CLAIM_HOLD_MS),
-            (None, false)
-        );
-        assert_eq!(
-            claim_hold(Some(now), false, false, now + CLAIM_HOLD_MS),
-            (None, false)
-        );
+    fn a_group_comes_inside_its_area() {
+        let mut dice = Dice::new(7);
+        for _ in 0..100 {
+            let [x, y, z] = scattered([5.0, 5.0, 2.0], 8.0, &mut dice);
+            assert!(at(x, y).horizontal_distance(at(5.0, 5.0)) <= 8.0);
+            assert!((z - 2.0).abs() < f32::EPSILON);
+        }
     }
 
     fn fort() -> InvasionFort {
-        let table = r#"{"forts": [{
-            "territory": 16,
-            "encounter": {"gde_ref": "1b36e3993bd273d89a2e1f6aa2b56ebd", "card_component": 0,
-                          "defense_component": 7, "members": []},
-            "structures": [{"key": 7, "place": [5805.5, 7387.5, 71.1], "kind": 4, "health": 100, "flag": 5}],
-            "mob_level": 63, "reward_event": "Invasion_T4",
-            "waves": [
-              {"component": 6, "start_after_ms": 0, "spawns": []},
-              {"component": 8, "start_after_ms": 170000, "spawns": []}]}]}"#;
-        nw_content::invasion_forts::InvasionForts::parse(table)
-            .expect("table")
-            .fort(TERRITORY)
-            .expect("fort")
-            .clone()
+        let wave = |component| InvasionWave {
+            component,
+            length_s: 170,
+            ..InvasionWave::default()
+        };
+        InvasionFort {
+            territory: TERRITORY,
+            encounter: InvasionEncounter {
+                manager_component: 3,
+                defense_component: 7,
+                ..InvasionEncounter::default()
+            },
+            waves: vec![wave(6), wave(8)],
+            ..InvasionFort::default()
+        }
     }
 
     fn statuses(run: &InvasionRun) -> (u32, u32, Vec<u32>) {
@@ -1334,7 +1570,7 @@ mod tests {
 
     #[test]
     fn a_win_sets_every_stage_back_and_a_loss_fails_the_defense_and_the_running_wave() {
-        let mut run = InvasionRun::new(Uuid::from_u128(1), fort(), [0.0; 3]);
+        let mut run = InvasionRun::new(Uuid::from_u128(1), fort());
         assert_eq!(
             statuses(&run),
             (STATUS_NOT_STARTED, STATUS_NOT_STARTED, vec![1, 1])
@@ -1367,23 +1603,141 @@ mod tests {
     }
 
     #[test]
-    fn the_stage_members_name_the_defense_and_each_wave_and_the_walls_keep_their_keys() {
-        let mut run = InvasionRun::new(Uuid::from_u128(1), fort(), [0.0; 3]);
+    fn the_stage_members_name_the_manager_the_defense_and_each_wave() {
+        let run = InvasionRun::new(Uuid::from_u128(1), fort());
         let components: Vec<u64> = run
             .state_members()
             .iter()
             .map(|member| member.component)
             .collect();
-        assert_eq!(
-            components,
-            vec![7, 6, 8],
-            "no manager member in the table: none sent"
-        );
-        run.walls[0].1 = 86.4;
-        let KeyedList::Full(list) = run.walls_state() else {
-            panic!("a full list");
+        assert_eq!(components, vec![3, 7, 6, 8]);
+    }
+
+    /// The number of the claim in the siege data, and the health its test vitals member gives.
+    const CLAIM_MAJOR: u32 = 4;
+    const CLAIM_HEALTH: u32 = 252_000;
+    const WAVE_POINTS: u32 = 5;
+
+    /// A world that runs the invasion of the turret tests' fort, with a claim of made-up place.
+    fn invasion_world() -> SimWorld {
+        let claim = StructureRow {
+            asset: "a658fcb950ed5621bcbb5faccce6055e".to_owned(),
+            place: [13_656.0, 6_298.0, 50.0],
+            ownership_component: Some(14),
+            major: Some(CLAIM_MAJOR),
+            lanes: LANE_A,
+            members: [
+                "010f01ff4876180000000000000b9790c0aeb6012a0000000000000000ff004876180000003f800000530000328038de01d860",
+                "03ba1801070500000102010b5369656765537570706c79573a918000000000008400ffffffff00000033000000000000",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..StructureRow::default()
         };
-        assert_eq!(list.elements[0].0, 7);
-        assert_eq!(list.elements[0].1.health, 86);
+        let mut fort = InvasionFort {
+            territory: 11,
+            claim,
+            won: vec![ContributionReward::default()],
+            ..fort()
+        };
+        fort.waves[0].points = WAVE_POINTS;
+        let table = serde_json::to_string(&TableFile {
+            forts: vec![fort],
+            ..TableFile::default()
+        })
+        .expect("json");
+        let forts = WarForts::parse(TABLE).expect("forts");
+        let (world, _) =
+            war_world_against(Uuid::nil(), forts, SIDE_DEFENDER, |content| PlayerContent {
+                invasion_forts: InvasionForts::parse(&table).expect("table"),
+                ..content
+            });
+        world
+    }
+
+    /// Live 2026-11-23: the dead mobs of the first wave came back by the mobs' respawn time, and
+    /// no wave after it started in 25 minutes.
+    #[test]
+    fn a_dead_wave_mob_stays_dead_with_its_body_and_the_next_wave_starts() {
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
+        let mut world = invasion_world();
+        let mut run = InvasionRun::new(Uuid::nil(), fort());
+        let group = WaveGroup {
+            spawns: vec![GroupSpawn {
+                count: 1,
+                choices: vec![GroupMob {
+                    vitals: nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                    level: TEST_LEVEL,
+                    percent: 100,
+                    ..GroupMob::default()
+                }],
+            }],
+            ..WaveGroup::default()
+        };
+        let come = ComingGroup {
+            at_ms: STARTS_MS,
+            group: 0,
+            place: [0.0, 0.0, 50.0],
+            lanes: LANE_A,
+        };
+        run.wave = Some((0, STARTS_MS));
+        world.spawn_group(&mut run, (0, come), &group);
+        let mob = run.mobs[0].entity;
+        let next_wave_ms = STARTS_MS + 170_000;
+        world.advance_wave(&mut run, STARTS_MS, next_wave_ms);
+        assert_eq!(run.wave, Some((0, STARTS_MS)), "its mob lives");
+        world.mobs.get_mut(mob).expect("mob").health.take(u32::MAX);
+        world.mobs.died(mob, world.last_now_ms);
+        world.tick_mobs(world.last_now_ms + world.combat.mob_respawn_ms);
+        assert_eq!(world.mobs.health(mob), Some(0), "it stays dead");
+        assert!(world.mobs.corpses().any(|(dead, _)| dead == mob));
+        world.advance_wave(&mut run, STARTS_MS, next_wave_ms);
+        assert_eq!(run.wave, Some((1, next_wave_ms)));
+        world.remove_invasion_mobs(&mut run);
+        assert_eq!(world.mobs.health(mob), None, "the cleanup takes the body");
+    }
+
+    fn claim_body(world: &SimWorld) -> (u64, bool) {
+        let fight = world.war_fight().expect("fight");
+        let claim = fight
+            .structures
+            .iter()
+            .find(|run| run.body.structure.major == Some(CLAIM_MAJOR))
+            .expect("the claim stands");
+        (claim.body.number, claim.body.broken)
+    }
+
+    #[test]
+    fn an_invasion_is_lost_when_the_mobs_break_the_claim() {
+        const A_MOB: u64 = 9;
+        let mut world = invasion_world();
+        let fight = world.war_fight().expect("fight");
+        assert_eq!(
+            fight.standing_points().count(),
+            0,
+            "an invasion takes no point"
+        );
+        let (number, _) = claim_body(&world);
+        let held = world.war_structure(number).expect("a structure");
+        world.hurt_held(held, CLAIM_HEALTH, A_MOB);
+        assert!(!claim_body(&world).1, "no harm before the start");
+        start_war(&mut world);
+        world.tick_invasion();
+        let run = world.invasion.as_ref().expect("a run");
+        assert!(run.started && run.ended.is_none());
+        assert_eq!(
+            run.points.values().copied().collect::<Vec<_>>(),
+            [WAVE_POINTS],
+            "the first wave's points"
+        );
+        world.hurt_held(held, CLAIM_HEALTH, A_MOB);
+        assert!(claim_body(&world).1);
+        if let Some(run) = &mut world.invasion {
+            run.next_tick_ms = 0;
+        }
+        world.tick_invasion();
+        let run = world.invasion.as_ref().expect("a run");
+        assert!(run.ended.is_some_and(|ended| !ended.won));
+        assert_eq!(run.manager, STATUS_FAILED);
     }
 }

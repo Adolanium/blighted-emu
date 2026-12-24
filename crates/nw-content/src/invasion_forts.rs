@@ -1,40 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The forts of the territory invasions (invasion study 2026-11-12, plan
-//! `local-data/notes/2026-11-12-big-systems-plan.md` item 6): for each fort a retail invasion
-//! capture shows, the invasion encounter entity, its waves with their mobs, the mob level, the
-//! fort's structures and the reward event.
+//! The forts of the territory invasions, from the fort slices of the client (`content-tool
+//! invasion-forts`): the encounter of each fort, its waves, the claim the mobs must break, the
+//! objectives of the mobs and the rewards.
 //!
-//! Observed (the `invasionforts` bin of the capture tools over `invasion` (territory 16, won),
-//! `Reekwater_Invasion` (territory 5, lost) and `Playthrough_Part_21` (territory 2, lost)):
-//!
-//! - The invasion runs one level entity of the fort (a card with a `GdeRef` and no asset, the
-//!   defender company's ownership) that holds the encounter manager (6786) and nine encounter
-//!   stages (2133): one defense stage that runs from the start to the end, and eight waves
-//!   ([`InvasionFort::waves`]); each wave runs from its start to the next wave's start.
-//! - The mobs of a wave are the corrupted the player saw, each with the time of its first sight
-//!   after its wave's start, its vitals id and its first place ([`WaveSpawn`]); the siege mobs
-//!   are the grunts and bombers with the cow launcher slice. The first sight is when the player
-//!   saw the mob, not when it spawned (a mob the player did not see is not in the table).
-//! - The fort's structures (4103 child 2, six entries of kinds 4 to 9) and the reward event the
-//!   player got at the end (`Invasion_T4` at territory 16, `Invasion_T3` at 5 and 2).
-//! - The lanes (the `invasionlanes` bin over the same ledgers): every invasion mob's positions
-//!   over time, the mobs put together by their first place (within 8 m: 69 places at territory
-//!   16, 81 at 5, 55 at 2); a place's lane is the track of its mob that walked the longest way
-//!   (up to 415 m), cut to points 4 m apart at least ([`WaveSpawn::path`]; 975 of 978 spawns of
-//!   territory 5 and 1,316 of 1,320 of territory 2 have one). Inferred: the retail lanes are
-//!   server data no capture holds, and the longest walk of a place is the most of its lane the
-//!   captures show (a mob that met a player fought it on the way).
-//!
-//! The table file is mined from the captures (no tracked file holds capture data): a fort that
-//! no invasion capture shows has no entry, and gets no invasion.
+//! A fort slice (`siege_fort_*`) holds one encounter: the stage `Setup`, which runs from the start
+//! to the end and spawns the claim and the fallback places, and the stages `Stage_1` to `Stage_8`,
+//! the waves. Each wave has a length (`m_timeLimit`) and a timeline of wave groups
+//! (`m_spawnTimeline`). `Setup` fails when `invasion_claim` is destroyed (`m_failureCondition`,
+//! `m_trackedSlice`): that loses the invasion.
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, INVASION_FORTS};
+use crate::war_forts::rows::StructureRow;
+use crate::war_forts::{FortStructure, WarFortsError};
 
-/// The length of a `GdeRef`.
+/// The length of an asset id and of a `GdeRef`.
 const ID_LEN: usize = 16;
 
 /// A bad table file.
@@ -51,14 +34,9 @@ pub enum InvasionFortsError {
     /// The file is not the table.
     #[error("invasion forts table: {0}")]
     Json(#[from] serde_json::Error),
-    /// A hex field does not read.
-    #[error("invasion forts table: territory {territory}: {source}")]
-    Hex {
-        /// The fort's territory.
-        territory: u16,
-        /// Why.
-        source: hex::FromHexError,
-    },
+    /// The claim of a fort does not read.
+    #[error("invasion forts table: {0}")]
+    Claim(#[from] WarFortsError),
     /// A fort lacks a part every invasion needs.
     #[error("invasion forts table: territory {territory}: {what}")]
     Missing {
@@ -69,163 +47,238 @@ pub enum InvasionFortsError {
     },
 }
 
-#[derive(Deserialize)]
-struct TableFile {
-    forts: Vec<FortRow>,
+/// The table as its file holds it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableFile {
+    /// The forts.
+    pub forts: Vec<InvasionFort>,
+    /// The wave groups that the waves name by index.
+    pub groups: Vec<WaveGroup>,
+    /// What each siege slice is to the mobs.
+    pub objectives: Vec<ObjectiveRule>,
 }
 
-#[derive(Deserialize)]
-struct FortRow {
-    territory: u16,
-    encounter: EncounterRow,
-    #[serde(default)]
-    structures: Option<Vec<StructureRow>>,
-    mob_level: Option<u32>,
-    reward_event: Option<String>,
-    waves: Vec<WaveRow>,
+/// What an objective is (`InvasionObjectiveType` of the client's enum list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectiveKind {
+    /// 0: a fort gate.
+    Gate,
+    /// 1: the claim.
+    Claim,
+    /// 2: a turret, a dropper or a horn.
+    Hardpoint,
+    /// 3: a fallback place.
+    Fallback,
+    /// 4: a supply generator or an armory.
+    Station,
 }
 
-#[derive(Deserialize)]
-struct EncounterRow {
-    gde_ref: String,
-    card_component: u64,
-    defense_component: Option<u64>,
-    members: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct StructureRow {
-    key: u64,
-    place: [f32; 3],
-    kind: u32,
-    health: u8,
-    flag: u8,
-}
-
-#[derive(Deserialize)]
-struct WaveRow {
-    component: u64,
-    start_after_ms: u64,
-    spawns: Vec<SpawnRow>,
-}
-
-#[derive(Deserialize)]
-struct SpawnRow {
-    after_ms: u64,
-    vitals: u32,
-    place: [f32; 3],
-    siege: bool,
-    #[serde(default)]
-    path: Vec<[f32; 3]>,
-}
-
-/// The invasion encounter entity of a fort.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvasionEncounter {
-    /// Its card's `GdeRef` (a level entity: the card has no asset).
-    pub gde_ref: [u8; ID_LEN],
-    /// The component of its card.
-    pub card_component: u64,
-    /// The component of its defense stage.
-    pub defense_component: u64,
-    /// Every other member of its first state (ownership, manager, stages, delayed events), each
-    /// as one bundle member's bytes, as retail sent it.
-    pub members: Vec<Vec<u8>>,
-}
-
-/// A major structure of a fort (the 4103 child 2 entry).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FortWall {
-    /// Its key in the siege data.
-    pub key: u64,
-    /// Its place.
-    pub place: [f32; 3],
-    /// Its kind (Observed: 4 to 9).
-    pub kind: u32,
-    /// Its health in percent at the start (Observed: 100).
-    pub health: u8,
-    /// Its byte (Observed: 5).
-    pub flag: u8,
-}
-
-/// One mob of a wave.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WaveSpawn {
-    /// Milliseconds from its wave's start.
-    pub after_ms: u64,
-    /// Its vitals id (the CRC-32 of the lowercase `VitalsData` row id).
-    pub vitals: u32,
-    /// Where it was first seen.
-    pub place: [f32; 3],
-    /// It carries a cow launcher: a siege mob.
-    pub siege: bool,
-    /// Its lane after [`Self::place`]: the world positions it walks through, in order (module
-    /// doc); empty when no retail mob of its place walked.
-    pub path: Vec<[f32; 3]>,
-}
-
-/// The vitals id of `Invasion_Grunt` (the CRC-32 of the lowercase row id).
-const INVASION_GRUNT_VITALS: u32 = 0x8b24_1eb8;
-/// The vitals id of `Invasion_Bomber`.
-const INVASION_BOMBER_VITALS: u32 = 0xaeeb_87b9;
-/// `slices/characters/invasion/invasion_grunt_cowlauncher.dynamicslice`.
-const GRUNT_COW_LAUNCHER_SLICE: [u8; ID_LEN] = [
-    0x31, 0x2c, 0xc0, 0x27, 0xe5, 0x7a, 0x5b, 0x7a, 0x94, 0x84, 0xd5, 0x4b, 0x0a, 0x1e, 0x28, 0xb4,
-];
-/// `slices/characters/invasion/invasion_bomber_cowlauncher.dynamicslice`.
-const BOMBER_COW_LAUNCHER_SLICE: [u8; ID_LEN] = [
-    0xb8, 0xad, 0x52, 0xae, 0xd8, 0xd5, 0x52, 0x12, 0x81, 0xa3, 0x75, 0x28, 0xdc, 0xdf, 0x71, 0xd1,
-];
-
-impl WaveSpawn {
-    /// The slice asset it shows when that is not its vitals id's most seen look: the cow
-    /// launcher slice of a siege grunt or bomber.
-    ///
-    /// Observed (mob prefab table, build 25810808, from the invasion ledgers): the siege mobs
-    /// share the vitals of the plain grunt (`Invasion_Grunt`, 37 siege spawns in the fort
-    /// table) and bomber (`Invasion_Bomber`, 37) and show their own slice; no other vitals id
-    /// carries a cow launcher.
-    pub const fn slice(&self) -> Option<[u8; ID_LEN]> {
-        match (self.siege, self.vitals) {
-            (true, INVASION_GRUNT_VITALS) => Some(GRUNT_COW_LAUNCHER_SLICE),
-            (true, INVASION_BOMBER_VITALS) => Some(BOMBER_COW_LAUNCHER_SLICE),
-            _ => None,
-        }
+impl ObjectiveKind {
+    /// The kind of enum value `value`.
+    pub const fn of(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::Gate,
+            1 => Self::Claim,
+            2 => Self::Hardpoint,
+            3 => Self::Fallback,
+            4 => Self::Station,
+            _ => return None,
+        })
     }
 }
 
+/// The box around an objective that its guards stand in (`m_shapeComponentEntity`), in the
+/// objective's own frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuardBox {
+    /// Its centre, metres.
+    pub center: [f32; 3],
+    /// Half its size along the objective's east and north, metres.
+    pub half: [f32; 2],
+}
+
+/// The `InvasionObjectiveComponent` of a slice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveRule {
+    /// The slice.
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ID_LEN],
+    /// What it is (`type`).
+    pub kind: ObjectiveKind,
+    /// How many mobs attack it at once (`m_attackerCount`).
+    pub attackers: u32,
+    /// How many mobs guard it at once (`m_guardCount`).
+    pub guards: u32,
+    /// Where the attackers stand (`m_offsets`, `m_userType` 0), in its own frame, metres.
+    pub attack_offsets: Vec<[f32; 3]>,
+    /// Where the guards stand; `None` for its own place.
+    pub guard_box: Option<GuardBox>,
+}
+
+/// The invasion encounter of a fort: an entity of the fort slice that the client has, so its card
+/// names no asset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvasionEncounter {
+    /// The entity id of the fort's capital, the first half of its `GdeRef`.
+    pub capital: u64,
+    /// The component of its card.
+    pub card_component: u64,
+    /// The component of its ownership.
+    pub ownership_component: u64,
+    /// The component of its encounter manager.
+    pub manager_component: u64,
+    /// The component of its defense stage, `Setup`.
+    pub defense_component: u64,
+    /// Every other member of its first state, each as one bundle member's bytes.
+    #[serde(with = "crate::hex_list")]
+    pub members: Vec<Vec<u8>>,
+}
+
+/// One wave group that a row of a timeline may spawn, with its weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChoice {
+    /// Its index in [`InvasionForts::group`].
+    pub group: usize,
+    /// Its weight in its alias (`Percent`); 100 for a group the row names itself.
+    pub percent: u32,
+}
+
+/// One row of a wave's timeline.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaveSpawn {
+    /// Seconds from its wave's start (`m_spawnDelay`).
+    pub after_s: u32,
+    /// The groups it picks one of.
+    pub choices: Vec<GroupChoice>,
+    /// Where the group comes, metres.
+    pub place: [f32; 3],
+    /// The lanes of that place, bit 0 for lane A.
+    pub lanes: u8,
+}
+
 /// One wave of an invasion.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InvasionWave {
-    /// The component of its stage on the encounter entity.
+    /// The component of its stage on the encounter.
     pub component: u64,
-    /// When it started in the capture, milliseconds from the invasion's start.
-    pub start_after_ms: u64,
-    /// Its mobs, by time.
+    /// How long it runs before the next one is due, seconds (`m_timeLimit`).
+    pub length_s: u32,
+    /// The contribution points every player gets as it starts (`Wave_Started:<n>` of
+    /// `InvasionContribution`).
+    pub points: u32,
+    /// Its spawns, by time.
     pub spawns: Vec<WaveSpawn>,
 }
 
+/// One kind of mob that a spawner of a wave group may spawn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroupMob {
+    /// Its slice.
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ID_LEN],
+    /// Its vitals id (the CRC-32 of the lower-case vitals row).
+    pub vitals: u32,
+    /// The `Level` of its vitals row.
+    pub level: u32,
+    /// Its weight in the spawner's alias (`Percent`); 100 for a mob the spawner names itself.
+    pub percent: u32,
+    /// The kinds of objective it goes for, first one first (`Objective_priorities`).
+    pub priorities: Vec<ObjectiveKind>,
+    /// The contribution points of its death (`Spawn_Killed` of `InvasionContribution`).
+    pub points: u32,
+}
+
+/// One spawner of a wave group.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroupSpawn {
+    /// How many mobs it spawns (`m_liveCount`).
+    pub count: u32,
+    /// The mobs it picks each one of.
+    pub choices: Vec<GroupMob>,
+}
+
+/// A wave group slice (`invasion_ai_*wave_*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaveGroup {
+    /// Its pak path.
+    pub slice: String,
+    /// Seconds from its spawn to its mobs (the delayed event that turns its spawners on).
+    pub delay_s: f32,
+    /// Its mobs come within this of its place, metres (the cylinder of its `SpawnArea`).
+    pub radius_m: f32,
+    /// Its spawners.
+    pub spawns: Vec<GroupSpawn>,
+}
+
+/// A place the mobs fall back to when nothing else is left for them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FallbackPlace {
+    /// Its slice, whose rule is its [`ObjectiveRule`].
+    #[serde(with = "hex::serde")]
+    pub asset: [u8; ID_LEN],
+    /// Its place, metres.
+    pub place: [f32; 3],
+    /// Its facing, radians.
+    pub yaw: f32,
+    /// Its lanes, bit 0 for lane A.
+    pub lanes: u8,
+}
+
+/// The game event of a player whose contribution reached a sum.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContributionReward {
+    /// `m_requiredContribution`.
+    pub points: u32,
+    /// The game event.
+    pub event: String,
+}
+
 /// The invasion of one fort.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InvasionFort {
     /// The territory id.
     pub territory: u16,
-    /// Its encounter entity.
+    /// Where its encounter stands, metres.
+    pub place: [f32; 3],
+    /// Its encounter.
     pub encounter: InvasionEncounter,
-    /// Its structures.
-    pub walls: Vec<FortWall>,
-    /// The level of its mobs.
-    pub mob_level: u32,
-    /// The game event every player of the instance gets at the end.
-    pub reward_event: String,
+    /// The claim that the mobs must break.
+    pub claim: StructureRow,
+    /// The fallback places.
+    pub fallbacks: Vec<FallbackPlace>,
     /// Its waves, in order.
     pub waves: Vec<InvasionWave>,
+    /// What a player gets after a won invasion, by points (`m_successRewards`).
+    pub won: Vec<ContributionReward>,
+    /// What a player gets after a lost one (`m_failureRewards`).
+    pub lost: Vec<ContributionReward>,
+}
+
+impl InvasionFort {
+    /// The game event of a player with `points` at the end: the last reward whose points it has.
+    pub fn reward(&self, won: bool, points: u32) -> Option<&str> {
+        let rewards = if won { &self.won } else { &self.lost };
+        rewards
+            .iter()
+            .filter(|reward| reward.points <= points)
+            .max_by_key(|reward| reward.points)
+            .map(|reward| reward.event.as_str())
+    }
+
+    /// The claim as a structure of the fort.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WarFortsError`] when a hex field does not read.
+    pub fn claim_structure(&self) -> Result<FortStructure, WarFortsError> {
+        FortStructure::of_row(self.territory, self.claim.clone())
+    }
 }
 
 /// The invasion forts, by territory.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InvasionForts {
-    forts: Vec<InvasionFort>,
+    table: TableFile,
 }
 
 impl InvasionForts {
@@ -245,199 +298,181 @@ impl InvasionForts {
     ///
     /// # Errors
     ///
-    /// Returns [`InvasionFortsError`] when the text is not the table, or a fort lacks its
-    /// defense stage, its mob level, its reward event or its waves.
+    /// Returns [`InvasionFortsError`] when the text is not the table, a fort has no wave, its
+    /// claim does not read or a wave names a group that is not there.
     pub fn parse(text: &str) -> Result<Self, InvasionFortsError> {
-        let file: TableFile = serde_json::from_str(text)?;
-        let forts = file
-            .forts
-            .into_iter()
-            .map(fort_of)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { forts })
+        let mut table: TableFile = serde_json::from_str(text)?;
+        for fort in &mut table.forts {
+            let territory = fort.territory;
+            let missing = |what| InvasionFortsError::Missing { territory, what };
+            if fort.waves.is_empty() {
+                return Err(missing("its waves"));
+            }
+            fort.claim_structure()?;
+            for wave in &mut fort.waves {
+                wave.spawns.sort_by_key(|spawn| spawn.after_s);
+                let known = |choice: &GroupChoice| choice.group < table.groups.len();
+                if !wave
+                    .spawns
+                    .iter()
+                    .all(|spawn| !spawn.choices.is_empty() && spawn.choices.iter().all(known))
+                {
+                    return Err(missing("a wave group"));
+                }
+            }
+        }
+        Ok(Self { table })
     }
 
     /// The invasion of the fort of `territory`.
     pub fn fort(&self, territory: u16) -> Option<&InvasionFort> {
-        self.forts.iter().find(|fort| fort.territory == territory)
+        self.table
+            .forts
+            .iter()
+            .find(|fort| fort.territory == territory)
+    }
+
+    /// The wave group at `index` ([`GroupChoice::group`]).
+    pub fn group(&self, index: usize) -> Option<&WaveGroup> {
+        self.table.groups.get(index)
+    }
+
+    /// The vitals ids of every mob a wave may bring, each once.
+    pub fn mob_vitals(&self) -> Vec<u32> {
+        let mut vitals: Vec<u32> = self
+            .table
+            .groups
+            .iter()
+            .flat_map(|group| &group.spawns)
+            .flat_map(|spawn| &spawn.choices)
+            .map(|mob| mob.vitals)
+            .collect();
+        vitals.sort_unstable();
+        vitals.dedup();
+        vitals
+    }
+
+    /// What the slice `asset` is to the mobs; `None` for one they pass by.
+    pub fn objective(&self, asset: &[u8; ID_LEN]) -> Option<&ObjectiveRule> {
+        self.table
+            .objectives
+            .iter()
+            .find(|rule| &rule.asset == asset)
     }
 
     /// The territories that have an invasion.
     pub fn territories(&self) -> impl Iterator<Item = u16> + '_ {
-        self.forts.iter().map(|fort| fort.territory)
+        self.table.forts.iter().map(|fort| fort.territory)
     }
 
     /// How many forts the table holds.
     pub fn len(&self) -> usize {
-        self.forts.len()
+        self.table.forts.len()
     }
 
     /// Whether the table has no fort.
     pub fn is_empty(&self) -> bool {
-        self.forts.is_empty()
+        self.table.forts.is_empty()
     }
-}
-
-fn fort_of(row: FortRow) -> Result<InvasionFort, InvasionFortsError> {
-    let territory = row.territory;
-    let missing = |what| InvasionFortsError::Missing { territory, what };
-    let hex = |text: &str| {
-        hex::decode(text).map_err(|source| InvasionFortsError::Hex { territory, source })
-    };
-    let gde_ref: [u8; ID_LEN] = hex(&row.encounter.gde_ref)?
-        .try_into()
-        .map_err(|_| missing("a 16-byte encounter id"))?;
-    if row.waves.is_empty() {
-        return Err(missing("its waves"));
-    }
-    let mut waves: Vec<InvasionWave> = row
-        .waves
-        .into_iter()
-        .map(|wave| {
-            let mut spawns: Vec<WaveSpawn> = wave
-                .spawns
-                .into_iter()
-                .map(|spawn| WaveSpawn {
-                    after_ms: spawn.after_ms,
-                    vitals: spawn.vitals,
-                    place: spawn.place,
-                    siege: spawn.siege,
-                    path: spawn.path,
-                })
-                .collect();
-            spawns.sort_by_key(|spawn| spawn.after_ms);
-            InvasionWave {
-                component: wave.component,
-                start_after_ms: wave.start_after_ms,
-                spawns,
-            }
-        })
-        .collect();
-    waves.sort_by_key(|wave| wave.start_after_ms);
-    Ok(InvasionFort {
-        territory,
-        encounter: InvasionEncounter {
-            gde_ref,
-            card_component: row.encounter.card_component,
-            defense_component: row
-                .encounter
-                .defense_component
-                .ok_or_else(|| missing("its defense stage"))?,
-            members: row
-                .encounter
-                .members
-                .iter()
-                .map(|member| hex(member))
-                .collect::<Result<Vec<_>, _>>()?,
-        },
-        walls: row
-            .structures
-            .unwrap_or_default()
-            .into_iter()
-            .map(|wall| FortWall {
-                key: wall.key,
-                place: wall.place,
-                kind: wall.kind,
-                health: wall.health,
-                flag: wall.flag,
-            })
-            .collect(),
-        mob_level: row.mob_level.ok_or_else(|| missing("its mob level"))?,
-        reward_event: row
-            .reward_event
-            .ok_or_else(|| missing("its reward event"))?,
-        waves,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TABLE: &str = r#"{"forts": [{
-        "territory": 16,
-        "encounter": {"gde_ref": "1b36e3993bd273d89a2e1f6aa2b56ebd", "card_component": 0,
-                      "defense_component": 7, "members": ["0203"]},
-        "structures": [{"key": 7, "place": [5805.5, 7387.5, 71.1], "kind": 4, "health": 100, "flag": 5}],
-        "mob_level": 65, "reward_event": "Invasion_T4",
-        "waves": [
-          {"component": 8, "start_after_ms": 170027, "spawns": [
-            {"after_ms": 9000, "vitals": 2334400185, "place": [5805.0, 7283.0, 71.0], "siege": false}]},
-          {"component": 6, "start_after_ms": 0, "spawns": [
-            {"after_ms": 8000, "vitals": 2334400185, "place": [5805.0, 7283.0, 71.0], "siege": false},
-            {"after_ms": 4100, "vitals": 2934671289, "place": [5801.0, 7281.0, 71.0], "siege": true,
-             "path": [[5806.0, 7290.0, 71.0], [5807.0, 7297.0, 71.0]]}]}]}]}"#;
+    const ASSET: [u8; ID_LEN] = [7; ID_LEN];
 
-    #[test]
-    fn the_table_reads_with_its_waves_and_spawns_in_time_order() {
-        let forts = InvasionForts::parse(TABLE).expect("table");
-        let fort = forts.fort(16).expect("fort");
-        assert_eq!(fort.encounter.defense_component, 7);
-        assert_eq!(fort.encounter.members, vec![vec![2, 3]]);
-        assert_eq!(fort.walls.len(), 1);
-        assert_eq!(
-            (fort.mob_level, fort.reward_event.as_str()),
-            (65, "Invasion_T4")
-        );
-        let starts: Vec<u64> = fort.waves.iter().map(|wave| wave.start_after_ms).collect();
-        assert_eq!(starts, vec![0, 170_027]);
-        let firsts: Vec<u64> = fort.waves[0]
-            .spawns
-            .iter()
-            .map(|spawn| spawn.after_ms)
-            .collect();
-        assert_eq!(firsts, vec![4100, 8000]);
-        assert!(fort.waves[0].spawns[0].siege);
-        assert_eq!(
-            fort.waves[0].spawns[0].path,
-            vec![[5806.0, 7290.0, 71.0], [5807.0, 7297.0, 71.0]],
-            "its lane in order"
-        );
-        assert!(
-            fort.waves[0].spawns[1].path.is_empty(),
-            "a spawn without a lane"
-        );
-        assert_eq!(forts.territories().collect::<Vec<_>>(), vec![16]);
-        assert!(forts.fort(5).is_none());
-    }
-
-    #[test]
-    fn a_fort_without_its_defense_stage_or_waves_is_refused() {
-        let no_defense = TABLE.replace(r#""defense_component": 7"#, r#""defense_component": null"#);
-        assert!(matches!(
-            InvasionForts::parse(&no_defense),
-            Err(InvasionFortsError::Missing { territory: 16, .. })
-        ));
-        let no_reward = TABLE.replace(
-            r#""reward_event": "Invasion_T4""#,
-            r#""reward_event": null"#,
-        );
-        assert!(InvasionForts::parse(&no_reward).is_err());
-    }
-
-    #[test]
-    fn a_siege_grunt_or_bomber_shows_its_cow_launcher_slice() {
-        let spawn = |vitals, siege| WaveSpawn {
-            after_ms: 0,
-            vitals,
-            place: [0.0; 3],
-            siege,
-            path: Vec::new(),
+    fn table() -> TableFile {
+        let reward = |points, event: &str| ContributionReward {
+            points,
+            event: event.to_owned(),
         };
+        let spawn = |after_s| WaveSpawn {
+            after_s,
+            choices: vec![GroupChoice {
+                group: 0,
+                percent: 100,
+            }],
+            ..WaveSpawn::default()
+        };
+        TableFile {
+            forts: vec![InvasionFort {
+                territory: 16,
+                claim: StructureRow {
+                    asset: hex::encode(ASSET),
+                    ..StructureRow::default()
+                },
+                waves: vec![InvasionWave {
+                    spawns: vec![spawn(20), spawn(4)],
+                    ..InvasionWave::default()
+                }],
+                won: vec![reward(0, "Low"), reward(50, "High")],
+                lost: vec![reward(0, "Lost")],
+                ..InvasionFort::default()
+            }],
+            groups: vec![WaveGroup {
+                spawns: [9, 3, 9]
+                    .map(|vitals| GroupSpawn {
+                        count: 1,
+                        choices: vec![GroupMob {
+                            vitals,
+                            ..GroupMob::default()
+                        }],
+                    })
+                    .to_vec(),
+                ..WaveGroup::default()
+            }],
+            objectives: vec![ObjectiveRule {
+                asset: ASSET,
+                kind: ObjectiveKind::Claim,
+                attackers: 2,
+                guards: 1,
+                attack_offsets: vec![[0.0, -1.5, 0.0]],
+                guard_box: None,
+            }],
+        }
+    }
+
+    fn parsed(table: &TableFile) -> Result<InvasionForts, InvasionFortsError> {
+        InvasionForts::parse(&serde_json::to_string(table).expect("json"))
+    }
+
+    #[test]
+    fn the_table_reads_with_its_spawns_in_time_order_and_its_objectives_by_slice() {
+        let forts = parsed(&table()).expect("table");
+        let fort = forts.fort(16).expect("fort");
+        let times: Vec<u32> = fort.waves[0].spawns.iter().map(|row| row.after_s).collect();
+        assert_eq!(times, [4, 20]);
+        assert_eq!(fort.claim_structure().expect("claim").asset, ASSET);
         assert_eq!(
-            spawn(INVASION_GRUNT_VITALS, true).slice(),
-            Some(GRUNT_COW_LAUNCHER_SLICE)
+            forts.objective(&ASSET).map(|rule| rule.kind),
+            Some(ObjectiveKind::Claim)
         );
-        assert_eq!(
-            spawn(INVASION_BOMBER_VITALS, true).slice(),
-            Some(BOMBER_COW_LAUNCHER_SLICE)
-        );
-        assert_eq!(
-            spawn(INVASION_GRUNT_VITALS, false).slice(),
-            None,
-            "plain look"
-        );
-        assert_eq!(spawn(INVASION_BOMBER_VITALS, false).slice(), None);
-        assert_eq!(spawn(1, true).slice(), None, "no other cow launcher slice");
+        assert!(forts.objective(&[0; ID_LEN]).is_none());
+        assert_eq!(forts.territories().collect::<Vec<_>>(), [16]);
+        assert!(forts.fort(5).is_none());
+        assert_eq!(forts.mob_vitals(), [3, 9]);
+    }
+
+    #[test]
+    fn a_fort_with_no_wave_or_an_unknown_group_is_refused() {
+        let mut empty = table();
+        empty.forts[0].waves.clear();
+        let mut unknown = table();
+        unknown.groups.clear();
+        for bad in [empty, unknown] {
+            assert!(matches!(
+                parsed(&bad),
+                Err(InvasionFortsError::Missing { territory: 16, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn the_reward_is_the_highest_the_points_reach() {
+        let fort = &table().forts[0];
+        assert_eq!(fort.reward(true, 49), Some("Low"));
+        assert_eq!(fort.reward(true, 50), Some("High"));
+        assert_eq!(fort.reward(false, 50), Some("Lost"));
     }
 }

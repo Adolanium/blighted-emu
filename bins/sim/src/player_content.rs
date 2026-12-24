@@ -5,6 +5,7 @@
 use nw_bus::MISSION_BOARD_ID_LEN;
 use nw_content::attribute_bonuses::AttributeBonuses;
 use nw_content::attribute_damage::AttributeDamage;
+use nw_content::buff_buckets::BuffBuckets;
 use nw_content::camps::CampRules;
 use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
@@ -67,18 +68,17 @@ use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::sign_boards::SignBoard;
+use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
+use nw_world::tutorial_level::TutorialLevel;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::achievements::AchievementIndexes;
-use nw_content::ftue_entities::FtueLevel;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs, PrefabKey, PrefabMember, PrefabPlace};
 use nw_content::starter::StarterKits;
-use nw_messages::{
-    AlcState, AssetId, BundleMember, MemberState, PositionInTheWorldReplicatedState, VitalsState,
-};
+use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
@@ -736,14 +736,13 @@ pub struct MobLook {
     pub place: PrefabPlace,
     /// The component of its vitals state.
     pub vitals_component: u64,
-    /// Its retail first `ALCReplicatedState`, moved to each spawn point; `None` when the table
+    /// The component of its status effects state, when it shows effects.
+    pub effects_component: Option<u64>,
+    /// Its first `ALCReplicatedState`, moved to each spawn point; `None` when the table
     /// has none.
     pub alc: Option<AlcState>,
-    /// Its retail first vitals state, with each mob's health written in; `None` when the table
-    /// has none.
+    /// The vitals state of an object; `None` for a mob, whose vitals the sim writes.
     pub vitals: Option<VitalsState>,
-    /// Its retail first position state (a mob that stands), with each mob's place written in.
-    pub position: Option<PositionInTheWorldReplicatedState>,
     /// Its other states when it comes into view.
     pub first: Vec<BundleMember>,
     /// Its other states when it dies.
@@ -751,16 +750,21 @@ pub struct MobLook {
     /// The paperdoll states that draw its weapon right after a fresh spawn (retail sailor 1:
     /// with its first states, 102 to 136 ms after its card).
     pub drawn: Vec<BundleMember>,
-    /// Whether retail showed it as an object, not a mob
-    /// ([`nw_content::mob_prefabs::MobPrefab::is_object`]).
+    /// Whether it is an object, not a mob ([`nw_content::mob_prefabs::MobPrefab::object`]).
     pub object: bool,
+    /// How long its body stands after its death, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::body_s`]).
+    pub body_s: Option<f32>,
+    /// How long its body stands after it is skinned, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::skinned_body_s`]).
+    pub skinned_body_s: Option<f32>,
 }
 
 /// The look of every mob prefab, by vitals id and slice asset.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobLooks {
     by_key: HashMap<PrefabKey, MobLook>,
-    /// The asset of each vitals id's most seen prefab.
+    /// The asset of each vitals id's default prefab.
     default_asset: HashMap<u32, [u8; ASSET_ID_LEN]>,
     /// For a vitals id without a prefab of its own, the prefab of the creature slice its
     /// spawners spawn ([`MobLooks::with_spawned_slices`]).
@@ -794,21 +798,15 @@ impl MobLooks {
         let by_key: HashMap<PrefabKey, MobLook> = prefabs
             .iter()
             .map(|(key, prefab)| {
-                // The ALC and vitals states of the first group are taken apart: each mob gets
-                // them with its own place and health.
+                // The ALC and vitals states of the first group are taken apart: a mob gets its
+                // ALC with its own place.
                 let mut alc = None;
                 let mut vitals = None;
-                let mut position = None;
                 let mut first = Vec::new();
                 for member in members(&prefab.first_members) {
                     match member.state {
                         MemberState::Alc(state) => alc = Some(state),
                         MemberState::Vitals(state) => vitals = Some(state),
-                        MemberState::Position(state)
-                            if prefab.place == PrefabPlace::Position(member.component) =>
-                        {
-                            position = Some(state);
-                        }
                         state => first.push(BundleMember {
                             component: member.component,
                             state,
@@ -822,13 +820,15 @@ impl MobLooks {
                     },
                     place: prefab.place,
                     vitals_component: prefab.vitals_component,
+                    effects_component: prefab.effects_component,
                     alc,
                     vitals,
-                    position,
                     first,
                     death: members(&prefab.death_members),
                     drawn: members(&prefab.drawn_members),
-                    object: prefab.is_object(),
+                    object: prefab.object,
+                    body_s: prefab.body_s,
+                    skinned_body_s: prefab.skinned_body_s,
                 };
                 (key, look)
             })
@@ -904,7 +904,7 @@ impl MobLooks {
     }
 
     /// The look of vitals id `vitals_id` with slice asset `asset`; without an asset, or when the
-    /// table has no prefab of it, the vitals id's most seen look, else the look of its
+    /// table has no prefab of it, the vitals id's default look, else the look of its
     /// spawners' slice ([`MobLooks::with_spawned_slices`]), else a look of slice `asset` of
     /// another vitals id, with its own vitals written in at its card. Observed (data): the
     /// spawner of `Totem_Pirate_Cursed_59` spawns `totem_pirate_cursed.dynamicslice`, a slice
@@ -941,8 +941,8 @@ impl MobLooks {
     /// These looks with the creature slices `spawned` (vitals id, slice asset) that the level's
     /// spawners spawn ([`nw_content::creature_animations::CreatureAnimations::spawned`]): a
     /// vitals id without a prefab of its own shows a prefab of its slice (the one of the lowest
-    /// vitals id), with its own vitals written in at its card. Observed: the capture-made table
-    /// holds no `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`; retail sent
+    /// vitals id), with its own vitals written in at its card. Observed: a look table
+    /// without `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`: retail sent
     /// that slice (asset `0b7ea009...`) as the card of `Barbary_Lion_60`, `_62`, `_63` and `_66`,
     /// each with its own vitals id. Without a look the sim sent the lion as a bare place (no
     /// vitals, no death), which neither a client nor the bot could see die (bot ledger
@@ -1154,9 +1154,8 @@ pub struct PlayerContent {
     pub tutorial_quest: Option<Arc<ObjectiveTree>>,
     /// Every quest; the first open-world quest is one of them.
     pub quests: QuestBook,
-    /// The tutorial level's entities: its static entities, its asset entities and the retail
-    /// causes of their groups.
-    pub tutorial_level: FtueLevel,
+    /// The tutorial level: its entities, what they do and the creatures they spawn.
+    pub tutorial_level: Arc<TutorialLevel>,
     /// The gatherables.
     pub gatherables: Gatherables,
     /// The gatherable points of the sim's level, by gatherable: a gather needs one in reach.
@@ -1188,9 +1187,6 @@ pub struct PlayerContent {
     pub instanced_gathers: InstancedGathers,
     /// The interact tags of the level's objects, for `TaskInteract`.
     pub interact_tags: InteractTags,
-    /// The row of each variant in its variation table: a start object's card names its slice's
-    /// variant by it ([`nw_content::variation_rows`]).
-    pub variation_rows: nw_content::variation_rows::VariationRows,
     /// The NPC ids of each talk name: a talk request names its NPC by the name the NPC's
     /// variants share ([`nw_content::npc_talk_names`]).
     pub npc_talk_names: nw_content::npc_talk_names::NpcTalkNames,
@@ -1222,6 +1218,10 @@ pub struct PlayerContent {
     /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
     /// looks; none until the sim loads their file.
     pub spawn_looks: Arc<SpawnLooks>,
+    /// The buff buckets of the sim level's spawns ([`crate::mobs::Mobs::set_spawn_buckets`]).
+    pub spawn_buckets: Arc<SpawnBuckets>,
+    /// The buff buckets of the vitals rows and spawners.
+    pub buff_buckets: BuffBuckets,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
     pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
@@ -1261,10 +1261,6 @@ pub struct PlayerContent {
     /// The solids of the level's deferred slices, the settlement stations' among them; empty
     /// until the sim sets them from the level collision.
     pub slice_solids: SliceSolids,
-    /// The states of the level entities whose solids stand in one state only, shared with the
-    /// players' and the mobs' collision ([`crate::world`]'s `set_entity_state`); none until the
-    /// sim sets them from the level collision.
-    pub entity_states: Arc<nw_world::collision_index::EntityStates>,
     /// The root groups of the open world's encounter slices, in the town props table form;
     /// empty until the sim loads their file.
     pub encounter_roots: nw_content::town_props::TownProps,
@@ -1315,8 +1311,9 @@ pub struct PlayerContent {
     pub shot_entities: nw_content::shot_entities::ShotEntities,
     /// The gates of each instance level ([`nw_content::dungeon_gates`]).
     pub dungeon_gates: nw_content::dungeon_gates::DungeonGates,
-    /// The mined rules that open and close them.
-    pub dungeon_gate_rules: nw_content::dungeon_gates::GateRules,
+    /// The scripts of the instance levels, which open and close them; `None` outside an
+    /// instance sim.
+    pub level_scripts: Option<&'static nw_content::level_scripts::LevelScripts>,
     /// The loot value of a player's level by its experience.
     pub player_loot_levels: PlayerLootLevels,
     /// The point-of-interest tags of each territory, for go-to and exit tasks.
@@ -1354,7 +1351,7 @@ pub struct PlayerContent {
     pub progression: Progression,
     /// The player titles and what earns each.
     pub titles: TitleRules,
-    /// The solids of the tutorial's asset entities; empty until the sim sets them from the
+    /// The solids of the tutorial's entities; empty until the sim sets them from the
     /// level collision.
     pub asset_solids: AssetSolids,
     /// The fishing rules and the level's fishing hotspots.
@@ -2107,7 +2104,7 @@ impl PlayerContent {
         tables: &Tables,
         mob_looks: MobLooks,
         creature_animations: CreatureAnimations,
-        tutorial_level: FtueLevel,
+        tutorial_level: TutorialLevel,
         level: &WorldFile,
         gameplay: GameplayConfig,
         resets: ResetClock,
@@ -2162,7 +2159,7 @@ impl PlayerContent {
             kill_types: KillTypes::from_tables(tables),
             tutorial_quest: ObjectiveTree::build(&rows, TUTORIAL_QUEST_ROOT).map(Arc::new),
             quests: QuestBook::from_tables(tables, rows),
-            tutorial_level,
+            tutorial_level: Arc::new(tutorial_level),
             gatherables,
             gather_points: PlacedPoints::of(
                 level_gatherables
@@ -2206,7 +2203,6 @@ impl PlayerContent {
                     .map(|slice| (slice.id, slice.variant.as_str())),
             ),
             interact_tags: level_interact_tags(tables, level),
-            variation_rows: nw_content::variation_rows::VariationRows::from_tables(tables),
             npc_talk_names: nw_content::npc_talk_names::NpcTalkNames::from_tables(tables),
             interaction_animations: nw_world::interaction_animations::ObjectAnimations::default(),
             instanced_gathers: level_instanced_gathers(level),
@@ -2218,6 +2214,8 @@ impl PlayerContent {
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
             spawn_looks: Arc::default(),
+            spawn_buckets: Arc::default(),
+            buff_buckets: BuffBuckets::from_tables(tables),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
@@ -2234,7 +2232,6 @@ impl PlayerContent {
             town_stations: nw_content::town_stations::TownStations::default(),
             station_buildings: nw_world::station_buildings::StationBuildings::default(),
             slice_solids: SliceSolids::default(),
-            entity_states: Arc::default(),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
             entrance_entities: Vec::new(),
@@ -2262,7 +2259,7 @@ impl PlayerContent {
             ability_instances: nw_content::ability_instances::AbilityInstanceTable::default(),
             shot_entities: nw_content::shot_entities::ShotEntities::default(),
             dungeon_gates: nw_content::dungeon_gates::DungeonGates::default(),
-            dungeon_gate_rules: nw_content::dungeon_gates::GateRules::default(),
+            level_scripts: None,
             player_loot_levels: PlayerLootLevels::from_tables(tables),
             poi_tags: PoiTags::from_tables(tables),
             upkeep_costs: nw_content::territory_upkeep::UpkeepCosts::from_tables(tables),
@@ -2456,7 +2453,7 @@ mod tests {
             "{:?}",
             totem.place
         );
-        assert!(totem.alc.is_none() && totem.position.is_some());
+        assert!(totem.alc.is_none());
         assert_eq!(
             hex::encode(totem.asset.id),
             "dfca856db79554028007299f865ece4c"
@@ -3075,7 +3072,7 @@ mod tests {
                 "first_members":[{{"component":6,"class":12,"body":"010104"}},
                                  {{"component":3,"class":1528,"body":"01"}}],
                 "death_members":[{{"component":20,"class":3139,"body":"010201"}}],
-                "seen":1}}]"#
+                "drawn_members":[]}}]"#
         );
         let prefabs = MobPrefabs::parse(&text).expect("table");
         let (looks, skipped) = MobLooks::of(&prefabs);
@@ -3095,12 +3092,12 @@ mod tests {
             0xc05f_c957_8487_5559_afe8_74a7_8f95_fb64_u128.to_be_bytes();
         const SIGNIFIER: [u8; ASSET_ID_LEN] =
             0x87a3_35e7_6b86_50d5_a465_fe08_10bd_a5df_u128.to_be_bytes();
-        let row = |asset: [u8; ASSET_ID_LEN], sub_id: u32, seen: u32| {
+        let row = |asset: [u8; ASSET_ID_LEN], sub_id: u32, spawners: u32| {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{LEGIONNAIRE},"vitals_name":null,"asset":"{asset}",
                     "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":{seen}}}"#
+                    "first_members":[],"death_members":[],"drawn_members":[],"spawners":{spawners}}}"#
             )
         };
         let text = format!("[{},{}]", row(DOOR, 1, 2), row(SIGNIFIER, 2, 3));
@@ -3108,7 +3105,11 @@ mod tests {
         let sub_id = |asset| looks.look(LEGIONNAIRE, asset).map(|look| look.asset.sub_id);
         assert_eq!(sub_id(Some(DOOR)), Some(1));
         assert_eq!(sub_id(Some(SIGNIFIER)), Some(2));
-        assert_eq!(sub_id(None), Some(2), "the most seen look without an asset");
+        assert_eq!(
+            sub_id(None),
+            Some(2),
+            "the most spawned look without an asset"
+        );
         assert_eq!(
             sub_id(Some([0; ASSET_ID_LEN])),
             Some(2),
@@ -3116,8 +3117,7 @@ mod tests {
         );
     }
 
-    /// A kind no capture showed has the prefab the content tool made from its creature slice
-    /// (`seen` 0): its ALC is the tool's template, its vitals state is the sim's own, and it is
+    /// A kind's look has the ALC of its slice at rest and no vitals state (the sim writes it), and it is
     /// no kind without a look.
     #[test]
     fn a_kind_only_its_slice_shows_has_a_look() {
@@ -3132,7 +3132,7 @@ mod tests {
                 "alc_component":4,"vitals_component":5,
                 "first_members":[{{"component":4,"class":11,"body":"{ALC_TEMPLATE}"}},
                                  {{"component":8,"class":3139,"body":"{DELAYED_EVENT}"}}],
-                "death_members":[],"seen":0,"spawned":true}}]"#
+                "death_members":[],"drawn_members":[],"spawners":1}}]"#
         );
         let (looks, skipped) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
         assert_eq!(skipped, 0);
@@ -3167,7 +3167,7 @@ mod tests {
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
                     "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":1}}"#
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
         let text = format!("[{},{}]", row(lion_62, LION, 2), row(base, WOLF, 3));
@@ -3220,7 +3220,7 @@ mod tests {
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
                     "sub_id":2,"alc_component":5,"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":1}}"#
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
         let text = format!("[{},{}]", row(totem_60, TOTEM), row(wolf, WOLF));
@@ -3240,7 +3240,7 @@ mod tests {
 
     #[test]
     fn an_object_stands_only_on_a_slice_of_its_own() {
-        // `Structure_LaserBeam` prefabs all stand and were never hurt: objects. Made-up asset
+        // `Structure_LaserBeam` prefabs all stand and take no hits: objects. Made-up asset
         // bytes.
         let crc = nw_formats::objectstream::lowercase_crc32;
         let (beam, wolf, stranger) = (
@@ -3256,12 +3256,12 @@ mod tests {
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
                     "sub_id":2,{place},"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":1}}"#
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
         let text = format!(
             "[{},{}]",
-            row(beam, BEAM, r#""position_component":3"#),
+            row(beam, BEAM, r#""object":true,"position_component":3"#),
             row(wolf, WOLF, r#""alc_component":5"#)
         );
         let (looks, _) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));

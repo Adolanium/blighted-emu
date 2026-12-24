@@ -312,6 +312,10 @@
           "proof": "tests",
           "checks": [
             {
+              "check": "A player's own movement goes on over a map border as it was (2026-12-23, tests): the running script, its horse and its speed travel with the player. Before, the script started again on the new sim, and the client was pulled back by up to 3.3 m (live 2026-12-23).",
+              "proof": "tests"
+            },
+            {
               "check": "1,000 bots cross cell borders.",
               "proof": "bots"
             },
@@ -505,6 +509,10 @@
           "name": "Layers and the map cut",
           "proof": "tests",
           "checks": [
+            {
+              "check": "A gather object near a border has one state on both sides, and one state per layer (2026-12-23, tests): one player at a time uses it, and it goes and comes back for everyone at once. `content-tool map-cut` lists the real objects that stand near a border.",
+              "proof": "tests"
+            },
             {
               "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border. On the real map (2026-12-22): 16 blocks, and no border nearer than 300 m to a settlement.",
               "proof": "tests"
@@ -1004,7 +1012,7 @@
           "proof": "tests",
           "checks": [
             {
-              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, capture, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
+              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
               "proof": "tests"
             },
             {
@@ -1058,6 +1066,18 @@
             {
               "check": "A pak opens at byte 0 and reads only its directory, not its whole body; the pinned retail paks open.",
               "proof": "tests"
+            },
+            {
+              "check": "Every table the servers read is built from the host's own client install and their own `Server.pak` (2026-12-23, tests): `just content` in an empty content folder makes every file, and a local test does this build and fails when a file is absent or empty. No step needs a file from another person.",
+              "proof": "tests"
+            },
+            {
+              "check": "The numbers that no client file and no `Server.pak` file gives (how wide some mobs are, an expedition's time to beat and its points) stand in one source file, `crates/nw-content/src/measured.rs`, each with its proof (2026-12-23, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Live check of a server that runs on tables built only from the install: the tutorial, one breach, one invasion, one war, one expedition and one Outpost Rush match.",
+              "proof": "none"
             }
           ]
         }
@@ -1978,6 +1998,38 @@
             },
             {
               "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Not proved on a real ticket: no capture or log holds one.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player on foot steps onto an object only where the client finds a step-up (2026-12-23, tests). Before, a runner who touched a wall with a low rim was put 0.48 m up on it, while the client slid along it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player on foot goes up an edge of up to 0.4 m bit by bit as it walks or jumps against it, and slides along a higher one until its step-up animation starts (2026-12-24, tests). The height is read from the client's records of the live test. Before, the server put the body up to 0.65 m higher in one input record, and stopped it at a low edge in a jump.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player who hangs at a wall's edge does not slow the server (2026-12-24, tests only): the fall speed grew for as long as the player ran against the wall, and the work with it. It now stops at the client's 100 m/s. Two bots hung there in the tutorial until the server lost its players.",
+              "proof": "tests"
+            },
+            {
+              "check": "A step-up starts on a rock face that leans back, up to 30 degrees from upright (2026-12-24, tests; the client's own limits). Before, the server found no step-up there, slid down the rock or jumped, and the player's jump animation broke.",
+              "proof": "tests"
+            },
+            {
+              "check": "An attack's lunge ends at the attack's own distance from its target (2026-12-24, tests). Before, the server stopped it 1.2 m too early and pulled the player back.",
+              "proof": "tests"
+            },
+            {
+              "check": "The angle test of a sprint's turn with a drawn weapon uses the client's own rough arithmetic and rotation (2026-12-24, tests of the arithmetic). Not proven: a change from a diagonal to the other side is at the limit of that test. The server can still turn there when the client does not, which pulls the player back by about 1 m.",
+              "proof": "tests"
+            },
+            {
+              "check": "After an attack's sprint delay the sprint starts in the same input record as on the client (2026-12-24, tests). Before, the server started it one record early.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's body meets a mob where the client still shows the mob, 0.2 s after its place on the server (2026-12-23, tests). The time is our own choice from the client's records of the live test. Before, a mob that lunged pulled the player by up to 0.66 m.",
               "proof": "tests"
             }
           ]
@@ -3266,6 +3318,10 @@
             {
               "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
               "proof": "tests"
+            },
+            {
+              "check": "The respawn points, town points, shrine points and inn names come from the level's own objects (2026-12-23, tests). Before, they were three lists in the server's code. A dead player whose client names no point comes back at the nearest town, outpost, shrine or permanent camp.",
+              "proof": "tests"
             }
           ]
         },
@@ -3350,8 +3406,8 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all cursed chests stand at their 35 spawn group places (Cursed Stash and Cursed Hoard): the groups are read, but the encounter objects table has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`, so the sim spawns none and logs a warning for each group (PC stack, 2026-12-12).",
-              "proof": "none"
+              "check": "Free-for-all cursed chests stand at their 35 spawn group places (Cursed Stash and Cursed Hoard). Their two objects are in the encounter objects table since it is built from the paks (2026-12-23, tests). A live check is open.",
+              "proof": "tests"
             },
             {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
@@ -3421,7 +3477,7 @@
               "proof": "none"
             },
             {
-              "check": "Corrupted breaches run through the encounter runner: each breach spawn group runs one of its breaches at one of its points at a time, at the difficulty its place shows on the retail world map, with that difficulty's mobs, and picks again after its respawn time.",
+              "check": "Corrupted breaches run through the encounter runner: each breach spawn group runs one of its breaches at one of its points at a time, with its difficulty's mobs, and picks again after its respawn time. The server computes the difficulty from the territory's level and the game's own difficulty table (2026-12-23, tests); before, it was read from a list of seen places.",
               "proof": "tests"
             },
             {
@@ -3429,8 +3485,8 @@
               "proof": "tests"
             },
             {
-              "check": "Breach monoliths and hives, and every breach of difficulty 5 or 6, do not start yet: their carapace, membrane, pylon or core has no retail entity table.",
-              "proof": "none"
+              "check": "Breach monoliths and hives, and breaches of difficulty 5 and up, have their membranes, pylons and cores in the encounter objects table since it is built from the paks (2026-12-23, tests). A live check is open.",
+              "proof": "tests"
             },
             {
               "check": "Breaches on the world map (map data state) and the contribution state are not sent.",
@@ -3555,6 +3611,22 @@
             {
               "check": "One row per point spawner place on the open world (2026-12-19, tests): the level lists 64 spawns of another row beside a point spawner's own row on its place (a hound beside a coyote, an avalancher beside a frost fiend), so two mobs stood on one point. Retail showed the spawner's own row alone at 17 of the 18 such places a player passed. The alias spawner file now lists every spawner that names its row, and the sim drops the other row there. Needs a `content-tool alias-spawners` rerun.",
               "proof": "tests"
+            },
+            {
+              "check": "The mob table is built from the paks: each spawnable creature's looks, vitals, stamina and delayed events come from its own slice, and an elite mob rolls its buffs from the game's buff buckets as it spawns (2026-12-23, tests). Open: eight seen vitals rows have no look yet, and the minions that a `SpawnSlice` clip brings do not spawn.",
+              "proof": "tests"
+            },
+            {
+              "check": "The mob table also holds the looks of area spawners, spawner waves and minion rows (2026-12-24, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A weapon ability that changes a shot gives it its own attack or damage row, from the ability tables and the shot's slice (2026-12-24, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "An encounter object that is an encounter of its own shows its card until its mobs are dead (2026-12-24, tests): the monoliths of the first Restless Shores expedition. Open: a monolith's own second wave does not come.",
+              "proof": "tests"
             }
           ]
         },
@@ -3588,6 +3660,10 @@
             },
             {
               "check": "A mob keeps a player it fights until its leash ends the chase (tests only, 2026-11-12): the 30 m (33 yd) combat vision no longer drops the target. Retail mobs still ran at players 40 m (44 yd) away and turned home near their 70 m (77 yd) leash.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob starts a shot, or a spell aimed at its target, only at a target inside its combat vision, for most mobs 30 m (2026-12-23, tests). This is what the longest hits in the retail recordings show. Before, a pistoleer hit a rider 97.6 m away (live 2026-12-23).",
               "proof": "tests"
             },
             {
@@ -3833,6 +3909,10 @@
             {
               "check": "Mob steps stop at the players' bodies (2026-12-12, tests): a mob's move, strafe and root motion stop where its body meets a near player's body at its height, not only its target's. Live 2026-12-12 swordsmen strafed to 0.30 m of the player's middle and most fight pull-backs put the player back into the swordsman; retail keeps the player outside (p1 0.34 m beyond the body).",
               "proof": "tests"
+            },
+            {
+              "check": "A withered swarmancer calls one beetle with each of its command attacks, as in the Lost Legacy trial (2026-12-23, tests): it comes 1.5 m beside the swarmancer, takes no hits while it stands up, charges once and is gone. The times are the ones of the retail recordings. Before, no beetle came.",
+              "proof": "tests"
             }
           ]
         },
@@ -3925,11 +4005,15 @@
           "proof": "tests",
           "checks": [
             {
-              "check": "Retail times per creature.",
+              "check": "A dead mob stays down (2026-12-23, tests): the server always sends the last moment of the death animation once. Before, about every other corpse of some kinds (seen live on wolves) missed it, got up and fell again.",
               "proof": "tests"
             },
             {
-              "check": "Skinned corpses go after 5.5 s.",
+              "check": "A body stays as long as its creature's own slice says (2026-12-24, tests). The slice can say so by a death, a death's door or a ruin event, through event lists and timelines. When it says nothing: a structure that players build stays until its respawn, the bodies retail kept stay too, and any other goes after 6 s (Inferred). A mob of an encounter script still goes 7 s after its death at the latest.",
+              "proof": "tests"
+            },
+            {
+              "check": "A skinned body goes after the time that the creature's slice gives for one (2026-12-24, tests).",
               "proof": "tests"
             },
             {
@@ -3961,6 +4045,10 @@
             },
             {
               "check": "The seven tutorial trigger boxes that retail completed a quarter turn off also count in that quarter-turned box (tests only, 2026-11-17): the captain's cutscene starts at the foot of the cave's slope as on retail (three retail runs), not halfway to the pool.",
+              "proof": "tests"
+            },
+            {
+              "check": "The tutorial's level objects run by the rules of their own slices (2026-12-23, tests): what a player sees near them, the triggers, the delayed events, the chests and the captain's bag. Before, the server played back a list of seen object states. A live check is open.",
               "proof": "tests"
             }
           ]
@@ -4285,7 +4373,15 @@
               "proof": "tests"
             },
             {
-              "check": "After the cannons fire, a player walks into the cave through the north wall's gap and out through the south wall's gap; a wall that comes back on a player moves the player out of it",
+              "check": "The Fire Cannon of a cave wall shoots a cannonball that the players near it see (2026-12-24, tests). The start of the timeline, the shot, the ball's state and the place where it hits are checked against retail recordings of four cannons. For the two other cannons on the map the ball's way comes from the game's files alone. Not done: whether the ball hurts a player is not known, so it hurts nobody.",
+              "proof": "tests"
+            },
+            {
+              "check": "After the cannons fire, a player walks into the cave through the north wall's gap and out through the south wall's gap. Played live on 2026-12-23 with a map border through the cave: the two cannons were fired on two different sims, and no wall held the player. An earlier run that day failed there, because the second sim never heard of the shot.",
+              "proof": "live"
+            },
+            {
+              "check": "The cave works standing, crouched and crawling; a wall that comes back on a player moves the player out of it; a player who arrives inside a solid is moved out; a second player sees the same wall and can use the cannon after it grows back.",
               "proof": "tests"
             },
             {
@@ -5565,6 +5661,10 @@
             {
               "check": "A dismount does not end a quick course, and a course starts only within 180 m of its Start node (2026-12-17, tests). Bug (live 2026-12-17, Dogma Tour): a mob knocked the rider off the mount mid course; the server ended the course and started it again at the next mount, 1,180 m past the Start, so the finish did nothing. In two retail rides the rider got off mid course, mounted again and still finished; in 72 retail course starts the course went active at most 171 m before the Start hit. Only the course's time ends it now, and hits count while the player rides. Whether retail counts a hit on foot is Unknown. Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "A horse jumps, dashes and goes over low fences, curbs, crates and rocks as the client's own horse does (2026-12-23, tests against the client's records). Before, the server's horse jumped 1.0 m high in place of 1.8 m, stood before a low solid that the client went over (up to 1.1 m apart), and began and ended its dash a record early (0.11 m apart). Not done: at an edge under 0.4 m the client's horse loses a part of its speed for a moment, the server's does not.",
+              "proof": "tests"
             }
           ]
         },
@@ -5841,7 +5941,7 @@
               "proof": "none"
             },
             {
-              "check": "Expedition gates work as retail (tests only, 2026-11-11): each gate, door, light bridge, portal stone and arena blocker of a level is its own network entity (card, position, gatherable state, timelines). A gate opens and closes with its state (4 closed, 8 open) and the matching timeline in the same tick. The rules of 28 levels are mined from retail runs (a door opens at its encounter's success or its switch; the boss door closes at the fight's start and opens with the portal stone at the kill). On a level with no mined rule every gate is open, so a run cannot block.",
+              "check": "Expedition gates work by the level's own rules (2026-12-23, tests): each gate, door, light bridge, portal stone and arena blocker is its own network entity, and the server runs the game's compiled level scripts and the state rules of each object, so a gate opens and closes for the reason the script gives. A level without a script has its gates open. A live check is open.",
               "proof": "tests"
             },
             {
@@ -5857,7 +5957,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: the expedition tasks that wait for no trigger area (encounter ends, interactions and events the client does not get), the gatherables of the score (what retail counts as one is not in the ledgers), and the rules of a gate mined from more than one retail run can disagree (the pressure plates of two levels).",
+              "check": "Open: the gatherables of the score (what retail counts as one is not in the ledgers).",
               "proof": "none"
             },
             {
@@ -5917,7 +6017,19 @@
               "proof": "tests"
             },
             {
-              "check": "Not made: 89 task steps show the client no event of their own (they end with the next task), and some task objects of five expeditions have no server entity yet.",
+              "check": "The level's own script now drives a run (2026-12-24, tests): its tasks, when each fight comes, the flags and effects of the players, script teleports, what a player carries, and the end of the run. A test player goes through all 12 expeditions (normal and mutated), the solo trials and the Monarch's Bluffs raid to the end. A live check is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "The Cutlass Keys raid's 12 objects run their own scripts (2026-12-24, tests): two glyph pillars whose orbs the players shoot, seven fountains, three maze pieces. A test group goes through the whole raid to its end. The test takes the infection away itself, where players throw water.",
+              "proof": "tests"
+            },
+            {
+              "check": "A looped timeline of a gate or an expedition object stays on until a change stops it (2026-12-24, tests): the ancient console and the six glyphs of The Ennead, two gear gates, a trap of the Monarch's Bluffs raid, and the pillars and maze pieces of the Cutlass Keys raid. Before, it stopped after its first lap.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not made: players cannot throw things, such as the cleansing water of the Cutlass Keys raid. Only that water takes the infection off a door before the last boss, so a live raid still goes without its level script, with every gate open.",
               "proof": "none"
             },
             {
@@ -6733,7 +6845,7 @@
               "proof": "tests"
             },
             {
-              "check": "The fort's invasion encounter runs its defense stage and eight waves with the mobs, places and times of the retail captures; a wave starts on its schedule once the wave before it is dead.",
+              "check": "The fort's invasion encounter runs its defense stage and eight waves with the mobs, places and times of its own encounter slice (2026-12-23, tests); a wave starts on its schedule once the wave before it is dead.",
               "proof": "tests"
             },
             {
@@ -6749,7 +6861,7 @@
               "proof": "tests"
             },
             {
-              "check": "The invasion mobs walk the lanes of the retail captures (per spawn place, the longest walk its mobs made), then on to the claim point.",
+              "check": "The invasion mobs go for the fort's objectives as the fort's own slices say (2026-12-23, tests): each spawner has its lanes, each objective has its kind and its lanes, and a mob takes the first kind of its list that still stands in its lane, then the claim point. No client file holds a path of a lane.",
               "proof": "tests"
             },
             {
@@ -6879,6 +6991,10 @@
             {
               "check": "The war and race chat lines seen in the game client.",
               "proof": "none"
+            },
+            {
+              "check": "War forts, invasion forts and Outpost Rush structures are built from the forts' own slices (2026-12-23, tests): places, tiers, health, gates, turrets, spawn groups and wave starts. The structures a fort shows follow the upgrades of its territory.",
+              "proof": "tests"
             }
           ]
         },
@@ -7175,7 +7291,9 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the Fire Cannon walls (2026-12-21):** rebuild the level collision of every level (`content-tool collision`, collision file version 8), then the sim. Fire both cannons of A Most Mysterious Tablet: the walls should open about 2.5 s after the fire. Walk in through the north wall and out through the south wall. Stand in a gap until about 30 s after the fire: the player should be moved to the point beside the wall just before it closes, never held in it. Chop a tree: its stump should block the player as on retail.",
+    "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
+    "**The rest of the Fire Cannon cave (2026-12-23):** one player went in and out live. Still to play: go in and out standing, crouched and prone. Stand in a gap until the wall comes back: the player should be moved to the point beside it, never held in it. A second player on the other side of the wall should see the same wall and should be able to use the cannon after it grows back. Chop a tree: its stump should block the player as on retail.",
+    "**Live test of the play fixes of 2026-12-23:** ride a horse over a map border at full speed: no pull back. Ride away from a pistoleer: its shots should stop soon after 30 m. Kill some wolves: the bodies should stay down. Open the layer list: one player should read as one player.",
     "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool world` (world file version 11) and `content-tool design`, then `content-tool mob-prefabs` (with the captures), `content-tool creature-animations` and `content-tool ai-data` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors, the Season 2 sulfur elemental waves, the laser beams of the Holdout chamber and of Everfall, and the falling axes and fire pits of the catacombs.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
@@ -7325,6 +7443,8 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**All content from your own install (2026-12-23, tests only):** `just content` now builds every table the servers read from the host's own client and their own `Server.pak`. The servers compute what was a list of seen values before: breach difficulty, the state of gates and level objects, the waves of an invasion, the upgrades of a fort, town props by station tier, elite mob buffs and the tutorial's objects. The test samples that came from recordings are gone from the tree.",
+    "**Fixes from a live play (2026-12-23):** the Fire Cannon cave walls now have one state on both sides of a map border; a player's movement goes on unchanged over a border; a stop in the game's own movement script now stops the body at once on the server too; mobs no longer shoot at targets far outside their sight; dead mobs stay down; long waits of the server when many inputs come at once are split between players. The cave was played live once, in and out; the rest has tests only.",
     "**Fire Cannon walls and other state solids (2026-12-21):** the walls of A Most Mysterious Tablet now open on the server after the cannon fires, so a player can walk into and out of the cave, and they close again when the cannon grows back. A wall that comes back on a player moves the player out instead of holding it. The same rule now holds for every level solid that belongs to one state of its object (gather nodes, doors, barriers, swap slices), for players and mobs. A player set down inside a solid (a respawn, a login, a script move) now lands on the nearest free place. The walls now open and close at the cannon timeline's own times, and a player in the gap goes to the cannon's own teleport point. Tree, mineral and plant stumps of the game's variant rows now stand after a harvest. The mobs' walk map no longer lets a mob stand deep inside a closed wall. Tests only; not played live yet.",
     "**Mob looks from slices (2026-12-20):** a mob kind that no capture showed now gets its spawn card and members from its creature slice in the game data, so the client can show it. The rule matches retail cards on most captured kinds. Tests only; not seen live yet.",
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
@@ -7724,6 +7844,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-21",
-  "lastCommit": "68c0bd7c"
+  "updated": "2026-12-24",
+  "lastCommit": "dfad613e"
 }

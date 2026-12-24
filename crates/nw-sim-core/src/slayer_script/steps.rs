@@ -558,6 +558,8 @@ pub enum StepAction {
         /// The seconds.
         delay_s: f32,
     },
+    /// The mount starts to dash (true) or stops.
+    MountDash(bool),
     /// The loadout window opens (true) or closes.
     ShowLoadout(bool),
     /// The player takes its instrument in the hands.

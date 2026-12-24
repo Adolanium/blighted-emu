@@ -126,6 +126,13 @@ pub struct InputPosition {
 }
 
 impl InputPosition {
+    /// The world's origin, at the lowest height.
+    pub const ORIGIN: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z_raw: 0,
+    };
+
     /// A position from metres; the height is clamped to the encoded range. `None` when a value
     /// is not finite.
     pub fn from_metres(x: f32, y: f32, z: f32) -> Option<Self> {

@@ -25,7 +25,8 @@
 //! A GM mob (admin studio spec section 8.2) is spawned by a game master at any point: every player
 //! sees and fights it, and it respawns at its spawn until the GM removes it. It sleeps and wakes
 //! as a world mob does; one with design overrides of its own (a script mob with waypoints) stays
-//! awake.
+//! awake. One that a script, a boss fight, a match or an invasion wave holds ([`Mobs::hold_gm`])
+//! does not respawn.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -33,7 +34,8 @@ use std::sync::Arc;
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
+use nw_content::buff_buckets::SpawnerBuckets;
+use nw_content::combat::{CardVitals, CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_messages::vitals::NO_CATEGORY_ID;
@@ -44,6 +46,7 @@ use nw_sim_core::{
 };
 use nw_world::alias_spawners::SpawnLooks;
 pub use nw_world::records::VitalsSpawn;
+use nw_world::spawner_buckets::SpawnBuckets;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
@@ -807,8 +810,17 @@ pub struct Mobs {
     /// The design overrides of the GM mobs that have any, by spawn index.
     gm_ai: BTreeMap<u32, SpawnAi>,
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
-    /// grunt), by spawn index; the others show their vitals id's most seen look.
+    /// grunt), by spawn index; the others show their vitals id's default look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The buff buckets the spawners of the GM mobs give them, by spawn index
+    /// ([`Mobs::set_gm_buckets`]).
+    gm_buckets: BTreeMap<u32, SpawnerBuckets>,
+    /// The GM mobs that stay dead, by spawn index ([`Mobs::hold_gm`]).
+    gm_held: BTreeSet<u32>,
+    /// The buff buckets the spawners of the world spawns give their mobs.
+    spawn_buckets: Arc<SpawnBuckets>,
+    /// Mobs made since the last [`Mobs::take_made`].
+    made: Vec<u64>,
     /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
     spawn_looks: Arc<SpawnLooks>,
     /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
@@ -883,6 +895,12 @@ pub struct Invulnerable {
     /// The client shows "Immune" on its hits.
     pub display_immune: bool,
 }
+
+/// How a mob that stands up shows it: its `Invulnerability` clip has `ShowImmuneOnHit` false, and
+/// the retail beetles sent `invulnerability` alone.
+const STANDS_UP: Invulnerable = Invulnerable {
+    display_immune: false,
+};
 
 /// Metres between mobs spawned together (a GM command, a tree's summon), on a ring around the
 /// point.
@@ -1049,6 +1067,10 @@ struct Summoned {
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
+    /// Until when it stands up; `None` once it stands.
+    stands_up_until_ms: Option<u64>,
+    /// It stood up after it was summoned.
+    stood_up: bool,
 }
 
 /// What every mind reads in a tick.
@@ -1171,6 +1193,10 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            gm_buckets: BTreeMap::new(),
+            gm_held: BTreeSet::new(),
+            spawn_buckets: Arc::default(),
+            made: Vec::new(),
             spawn_looks: Arc::default(),
             rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
@@ -1279,6 +1305,13 @@ impl Mobs {
         }
     }
 
+    /// Whether mob `entity` was summoned and its stand-up is over.
+    pub fn stood_up(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.stood_up)
+    }
+
     /// How mob `entity` shows that it takes no hits; `None` while it takes them.
     pub fn invulnerable(&self, entity: u64) -> Option<Invulnerable> {
         self.invulnerable.get(&spawn_index(entity)?).copied()
@@ -1330,6 +1363,39 @@ impl Mobs {
         std::mem::take(&mut self.left)
     }
 
+    /// The mobs made since the last call (first spawns and respawns), by entity number: each
+    /// rolls its buff buckets.
+    pub fn take_made(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// Lets the new mob `mob` of index `index` live.
+    fn enter(&mut self, index: u32, mob: Mob) {
+        self.live.insert(index, mob);
+        self.made.push(mob_entity(index));
+    }
+
+    /// Gives the world spawns the buff buckets of their spawners.
+    pub fn set_spawn_buckets(&mut self, buckets: Arc<SpawnBuckets>) {
+        self.spawn_buckets = buckets;
+    }
+
+    /// Gives GM mob `entity` the buff buckets of its spawner, for each of its lives.
+    pub fn set_gm_buckets(&mut self, entity: u64, buckets: SpawnerBuckets) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_buckets.insert(index, buckets);
+        }
+    }
+
+    /// The buff buckets the spawner of mob `entity` gives it.
+    pub fn spawner_buckets(&self, entity: u64) -> Option<&SpawnerBuckets> {
+        let index = spawn_index(entity)?;
+        self.gm_buckets.get(&index).or_else(|| {
+            let spawn = self.spawns.get(index as usize)?;
+            self.spawn_buckets.get(spawn)
+        })
+    }
+
     /// The mobs that respawned since the last call, by entity number: each is a new spawn with a
     /// new id and card, as on retail (GDE id note).
     pub fn take_respawned(&mut self) -> Vec<u64> {
@@ -1355,7 +1421,7 @@ impl Mobs {
     }
 
     /// The archetype of a mob of `spawn` shown with slice asset `asset` (else its vitals id's
-    /// most seen look).
+    /// default look).
     fn archetype(&self, spawn: &VitalsSpawn, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<u32> {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
@@ -1366,6 +1432,17 @@ impl Mobs {
         let kind = self.data.mob_type(vitals_id).ok_or(Unmade::NoMobType)?;
         let level = self.data.level(level).ok_or(Unmade::NoLevelRow)?;
         Ok((kind, level))
+    }
+
+    /// The full health of a thing of vitals id `vitals_id` at level `level`, or `None` without
+    /// its rows.
+    pub fn full_health_of(&self, vitals_id: u32, level: u32) -> Option<u32> {
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        Some(mob_max_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+        ))
     }
 
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
@@ -1401,7 +1478,7 @@ impl Mobs {
         spawn: &VitalsSpawn,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<Mob> {
-        let (kind, level) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
+        let (kind, _) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
         let at = position_of(spawn);
         let overrides = self
             .overrides
@@ -1433,11 +1510,7 @@ impl Mobs {
             });
         Some(Mob {
             position: at,
-            health: Health::full(mob_max_health(
-                level.base_max_health,
-                kind.health_mod,
-                kind.category_health_mod,
-            )),
+            health: Health::full(self.full_health_of(spawn.vitals_id, spawn.level)?),
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
             mind,
             dead_since_ms: None,
@@ -1474,7 +1547,7 @@ impl Mobs {
         }
         let swing_gap_ms = pace.map_or(0, |pace| pace.swing_gap_ms.0);
         self.extra.next = self.extra.after(index);
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.personal.insert(
             index,
@@ -1590,7 +1663,7 @@ impl Mobs {
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
-        self.live.insert(index, mob);
+        self.enter(index, mob);
         self.wake_index(index);
         self.gm.insert(index, spawn);
         Some(mob_entity(index))
@@ -1613,6 +1686,25 @@ impl Mobs {
         None
     }
 
+    /// GM mob `entity` is a script's, a boss fight's, a match's or an invasion wave's: once dead
+    /// it stays dead. Without this its respawn time brought it back while its holder still
+    /// counted on its death (live 2026-11-23: mob 17179922627 of an invasion died at 08:34:36Z
+    /// and stood again at 29,680 health at 08:37:15Z, the wave's Brute had no health at
+    /// 08:37:09Z and 545,000 at 08:39:35Z; no wave after the first started in 25 minutes).
+    pub fn hold_gm(&mut self, entity: u64) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_held.insert(index);
+        }
+    }
+
+    /// The held mobs ([`Mobs::hold_gm`]) whose body went ([`Mobs::bury`]).
+    pub fn held_buried(&self) -> impl Iterator<Item = u64> + '_ {
+        self.gm_held
+            .iter()
+            .filter(|index| self.live.get(index).is_some_and(|mob| mob.buried))
+            .map(|index| mob_entity(*index))
+    }
+
     /// Removes the GM mob `entity`; `false` when it is not one.
     pub fn remove_gm(&mut self, entity: u64) -> bool {
         let Some(index) = spawn_index(entity).filter(|index| self.gm.remove(index).is_some())
@@ -1621,6 +1713,8 @@ impl Mobs {
         };
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
+        self.gm_buckets.remove(&index);
+        self.gm_held.remove(&index);
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
@@ -2062,8 +2156,9 @@ impl Mobs {
     /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
     /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
     /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
-    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets).
-    fn summon(&mut self, owner: u32, summon: Summon) {
+    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
+    /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
+    fn summon(&mut self, owner: u32, summon: Summon, now_ms: u64) {
         let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset) else {
             tracing::debug!(
                 owner = mob_entity(owner),
@@ -2096,15 +2191,48 @@ impl Mobs {
                 return;
             };
             self.extra.next = self.extra.after(index);
-            self.live.insert(index, mob);
+            let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
+            if stands_up_ms.is_some() {
+                self.invulnerable.insert(index, STANDS_UP);
+            }
+            self.enter(index, mob);
             self.wake_index(index);
             self.summoned.insert(
                 index,
                 Summoned {
                     spawn,
                     asset: summon.asset,
+                    stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
+                    stood_up: false,
                 },
             );
+        }
+    }
+
+    /// The summoned mobs whose stand-up is over by `now_ms` go on, and those that kill themselves
+    /// go.
+    fn age_summoned(&mut self, now_ms: u64) {
+        let mut gone = Vec::new();
+        for (index, summoned) in &mut self.summoned {
+            if summoned
+                .stands_up_until_ms
+                .take_if(|until| *until <= now_ms)
+                .is_some()
+            {
+                self.invulnerable.remove(index);
+                summoned.stood_up = true;
+            }
+            if self
+                .live
+                .get(index)
+                .and_then(Mob::tree)
+                .is_some_and(|mind| mind.kills_itself(&self.ai, now_ms))
+            {
+                gone.push(*index);
+            }
+        }
+        for index in gone {
+            self.unsummon(index);
         }
     }
 
@@ -2113,6 +2241,7 @@ impl Mobs {
         if self.summoned.remove(&index).is_some() {
             self.live.remove(&index);
             self.awake.remove(&index);
+            self.invulnerable.remove(&index);
             self.left.push(mob_entity(index));
         }
     }
@@ -2134,7 +2263,7 @@ impl Mobs {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
-                        self.live.insert(index, mob);
+                        self.enter(index, mob);
                         if self.patrols(index) {
                             self.wake_index(index);
                         }
@@ -2237,7 +2366,7 @@ impl Mobs {
                     y,
                     "time of day spawn came"
                 );
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -2273,6 +2402,7 @@ impl Mobs {
         }
         let mut clock = PartClock::new();
         self.respawn_due(now_ms);
+        self.age_summoned(now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
@@ -2285,6 +2415,13 @@ impl Mobs {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
             for (index, mob) in self.live.awake_mut() {
                 if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
+                    continue;
+                }
+                if self
+                    .summoned
+                    .get(index)
+                    .is_some_and(|summoned| summoned.stands_up_until_ms.is_some())
+                {
                     continue;
                 }
                 // A stunned paced mob waits as a frozen one (a tree mob's own step holds it,
@@ -2346,7 +2483,7 @@ impl Mobs {
                 self.encounter_events.push((mob_entity(step.index), name));
             }
             for summon in step.summons {
-                self.summon(step.index, summon);
+                self.summon(step.index, summon.on_the_floor(ground), now_ms);
             }
             let mob = mob_entity(step.index);
             self.triggers
@@ -2464,8 +2601,9 @@ impl Mobs {
         std::mem::take(&mut self.casts)
     }
 
-    /// Respawns the dead world and GM mobs whose respawn time came; on a sim whose world mobs do
-    /// not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
+    /// Respawns the dead world and GM mobs whose respawn time came, but no held one
+    /// ([`Mobs::hold_gm`]); on a sim whose world mobs do not respawn
+    /// ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
     fn respawn_due(&mut self, now_ms: u64) {
         let due: Vec<u32> = self
             .live
@@ -2473,6 +2611,7 @@ impl Mobs {
             .filter(|(index, mob)| {
                 !self.personal.contains_key(index)
                     && !self.summoned.contains_key(index)
+                    && !self.gm_held.contains(index)
                     && (self.world_mobs_respawn || self.gm.contains_key(index))
                     && mob.dead_since_ms.is_some_and(|since| {
                         now_ms.saturating_sub(since) >= self.respawn_ms_of(**index)
@@ -2486,7 +2625,7 @@ impl Mobs {
             };
             if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
-                self.live.insert(index, mob);
+                self.enter(index, mob);
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -2603,7 +2742,7 @@ impl Mobs {
         let look = self.asset(mob_entity(index));
         if let Some(mob) = self.make(index, &spawn, look) {
             tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
-            self.live.insert(index, mob);
+            self.enter(index, mob);
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
             self.unsummon(index);
@@ -2856,6 +2995,14 @@ impl Mobs {
     /// Whether mob `entity` has its block up (its tree's mind, as of its last step).
     pub fn blocking(&self, entity: u64) -> bool {
         self.tree(entity).is_some_and(TreeMind::blocking)
+    }
+
+    /// The cells of vitals row `vitals_id` that a first vitals state carries.
+    pub fn card_vitals(&self, vitals_id: u32) -> CardVitals {
+        self.data
+            .mob_type(vitals_id)
+            .unwrap_or(&MobType::PLAIN)
+            .card_vitals
     }
 
     /// The guard of mob `entity`, when it can block.
@@ -3666,6 +3813,7 @@ mod tests {
                 count: ADDS,
                 at: None,
             },
+            0,
         );
         assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
         mobs.summon(
@@ -3675,6 +3823,7 @@ mod tests {
                 count: ADDS,
                 at: None,
             },
+            0,
         );
         let adds: Vec<u64> = mobs
             .live_entities()
@@ -4200,7 +4349,15 @@ mod tests {
 
     /// One test mob at [`SPAWN_X`] whose slice has the visions `ambient` and `combat`.
     fn mob_with_vision(ambient: nw_ai::data::Vision, combat: Option<nw_ai::data::Vision>) -> Mobs {
-        let mut data = crate::mob_ai::test_support::test_ai_data();
+        mob_of_data(crate::mob_ai::test_support::test_ai_data(), ambient, combat)
+    }
+
+    /// [`mob_with_vision`] with the AI data `data`.
+    fn mob_of_data(
+        mut data: nw_ai::data::AiData,
+        ambient: nw_ai::data::Vision,
+        combat: Option<nw_ai::data::Vision>,
+    ) -> Mobs {
         data.archetypes[0].ambient_vision = Some(ambient);
         data.archetypes[0].combat_vision = combat;
         let ai = crate::mob_ai::MobAi::new(
@@ -4286,6 +4443,44 @@ mod tests {
             "the player is past the combat vision"
         );
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "kept");
+    }
+
+    #[test]
+    fn a_mob_shoots_only_at_a_player_inside_its_combat_vision() {
+        // Retail: a damned pistoleer (combat vision 30 m) hit a rider 34.7 m away and never
+        // again up to 100 m; live 2026-12-23 22:08:49 our undead pistoleer hit one 97.6 m away.
+        // The player stands in the test attack's reach; only the vision changes.
+        const CLOSE_M: f32 = 2.0;
+        const RUN_MS: u64 = 5_000;
+        const SHORT_VISION: nw_ai::data::Vision = nw_ai::data::Vision {
+            distance_m: 1.0,
+            ..COMMON_COMBAT
+        };
+        let shots = |clip: &str, vision: nw_ai::data::Vision| {
+            let mut data = crate::mob_ai::test_support::test_ai_data();
+            let damage = data.intern("CAGE-Damage");
+            let kind = data.intern(clip);
+            let name = data.intern("RangedAttackName");
+            let attack = data.intern(crate::mob_ai::test_support::TEST_RANGED_ATTACK);
+            for window in data
+                .cage_actions
+                .iter_mut()
+                .flat_map(|action| &mut action.variants)
+                .flat_map(|variant| &mut variant.windows)
+                .filter(|window| window.kind == damage)
+            {
+                window.kind = kind;
+                window.params.push((name, attack));
+            }
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(vision));
+            run(&mut mobs, &[player_seen_at(0.0, CLOSE_M)], 0, RUN_MS).len()
+        };
+        assert!(
+            shots("CAGE-RangedAttack", COMMON_COMBAT) > 0,
+            "in its vision"
+        );
+        assert_eq!(shots("CAGE-RangedAttack", SHORT_VISION), 0, "past it");
+        assert!(shots("CAGE-Damage", SHORT_VISION) > 0, "a blow needs none");
     }
 
     #[test]
@@ -5171,6 +5366,8 @@ mod tests {
 /// `content-tool ai-data` first).
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
+    mod called_beetle;
+
     use std::time::{Duration, Instant};
 
     use nw_ai::AiData;
@@ -5181,7 +5378,7 @@ mod retail_tests {
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
-    use crate::mob_ai::{AiRates, LookAssets};
+    use crate::mob_ai::{AiRates, LookAssets, ObjectivePlace};
 
     /// The slice assets of the beach boar, the tutorial's swarmer and the risen (their
     /// creature animation rows).
@@ -5303,7 +5500,13 @@ mod retail_tests {
         );
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
-        combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let slice_vitals = kinds
+            .iter()
+            .map(|(id, asset)| (*asset, lowercase_crc32(id)))
+            .collect();
+        combat.ai = Arc::new(
+            MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(slice_vitals),
+        );
         let mut mobs = Mobs::new(spawns.into(), &combat);
         mobs.set_ai(design_ai);
         mobs.set_cells(every);
@@ -5323,7 +5526,7 @@ mod retail_tests {
     /// Retail: the invasion siege grunt shares `Invasion_Grunt`'s vitals but shows
     /// `invasion_grunt_cowlauncher.dynamicslice` (mob prefab table, build 25810808): a GM mob
     /// spawned with that slice shows it on its card and runs the slice's tree; one spawned
-    /// without shows the vitals id's most seen look.
+    /// without shows the vitals id's default look.
     #[test]
     fn a_gm_mob_shows_its_own_slice_and_runs_its_tree() {
         const ID: &str = "Invasion_Grunt";
@@ -5455,7 +5658,7 @@ mod retail_tests {
         };
         mobs.tree_mut(mob_entity(0))
             .expect("a tree")
-            .set_attack_objective(Some((OBJECTIVE, objective)));
+            .set_attack_objective(Some((OBJECTIVE, ObjectivePlace::at(objective))));
         let watcher = player_at(SPAWN_X - WATCHER_M);
         let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
         for now in (0..RUN_MS).step_by(TICK_MS as usize) {
@@ -5484,6 +5687,53 @@ mod retail_tests {
             fragments.iter().any(|fragment| fragment == STRUCTURE_ROW),
             "{fragments:?}"
         );
+    }
+
+    /// Each kind of invasion mob crosses the way from a wave's place to a fort structure with no
+    /// player near and strikes it (the wave places of the fort slices are up to 130 m from the
+    /// claim).
+    #[test]
+    fn the_retail_invasion_mobs_cross_their_lane_and_strike_the_structure() {
+        const MOBS: [(&str, &str); 4] = [
+            ("Invasion_Grunt", GRUNT),
+            ("Invasion_Sniper", SNIPER),
+            ("Invasion_Brute", BRUTE),
+            ("Invasion_Bomber", BOMBER),
+        ];
+        const GRUNT: &str = "1d607a8e69625e18a309ad9500e85138";
+        const SNIPER: &str = "936368471f2d589baf1fd1183bb716a9";
+        const BRUTE: &str = "865b3626b83c54c49a78767ddd7f94b7";
+        const BOMBER: &str = "5f24f91f8a5b5d1e84bde2f404d2bc33";
+        const STRUCTURE: u64 = 1 << 44;
+        const LANE_M: f32 = 130.0;
+        const RUN_MS: u64 = 120_000;
+        for (id, slice) in MOBS {
+            let mut mobs = retail_mobs(Vec::new(), &[(id, asset(slice))]);
+            let mob = mobs
+                .spawn_gm(
+                    spawn_at(SPAWN_X, id, TEST_LEVEL),
+                    Some(SpawnAi::default()),
+                    Some(asset(slice)),
+                )
+                .expect("a mob");
+            let (spawn, _) = mobs.places(mob).expect("its place");
+            let place = Position {
+                x: spawn.x + LANE_M,
+                ..spawn
+            };
+            mobs.tree_mut(mob)
+                .expect("a tree")
+                .set_attack_objective(Some((STRUCTURE, ObjectivePlace::at(place))));
+            let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+            for now in (0..RUN_MS).step_by(TICK_MS as usize) {
+                strikes.extend(mobs.tick(&[], now, &Flat, 1));
+                played(&mobs, mob, &mut serial, &mut fragments);
+            }
+            let first = strikes.first().unwrap_or_else(|| {
+                panic!("{id}: no strike at {:?}: {fragments:?}", mobs.places(mob))
+            });
+            assert_eq!(first.target, STRUCTURE, "{id}");
+        }
     }
 
     #[test]
@@ -8617,7 +8867,7 @@ mod retail_tests {
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
     /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
-    /// Observed 2026-12-07: with the kinds' wider bodies (`walk_map_kinds.tsv`), a ghost's point
+    /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
     #[ignore = "minutes: hundreds of real patrol mobs, twice"]

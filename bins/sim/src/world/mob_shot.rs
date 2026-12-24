@@ -57,7 +57,8 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::ProjectileState;
 use nw_messages::{
-    BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, WorldPosition,
+    BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, Rotation,
+    WorldPosition,
 };
 use nw_sim_core::Position;
 
@@ -195,7 +196,7 @@ fn whole_ms(seconds: f32) -> u64 {
 
 /// The ownership of a mob's projectile or impact on `component`: no one's, as retail's
 /// (`RETAIL_OWNERSHIP` of the tests).
-fn ownership_member(component: u64) -> BundleMember {
+pub(super) fn ownership_member(component: u64) -> BundleMember {
     BundleMember {
         component,
         state: MemberState::Ownership(unowned(PERMISSION_RULE, "")),
@@ -223,22 +224,23 @@ pub(super) struct AreaImpact<'a> {
     pub delayed_events: &'a [DelayedEvent],
 }
 
-/// The states of the impact entity of `impact` at `at`, turned to `yaw` when it has a turn: its
+/// The states of the impact entity of `impact` at `at`, turned by `turn` when it has a turn: its
 /// ownership, its position and its delayed events, not yet run (Observed:
 /// `corrupted_miner_bomb_explosion`'s delayed event `01 03 4500 00`, 5 s not completed,
 /// newchar-retail-2026-09-18 803.988 s).
-/// Inferred: a shot's impact is turned along the shot (retail's turn is not decoded).
+/// Observed: a Fire Cannon's impact is turned along the ball's flight at its end
+/// ([`super::gathering::wall_cannon`]). Inferred: a mob shot's impact is turned to its yaw.
 fn impact_members(
     impact: &AreaImpact<'_>,
     at: WorldPosition,
-    yaw: Option<f32>,
+    turn: Option<Rotation>,
 ) -> Vec<BundleMember> {
     let ownership = impact.ownership_component.map(ownership_member);
     let position = impact.position_component.map(|component| BundleMember {
         component,
         state: MemberState::Position(PositionInTheWorldReplicatedState {
             position: Some(at),
-            rotation: yaw.map(yaw_rotation),
+            rotation: turn,
             scale: None,
         }),
     });
@@ -562,20 +564,21 @@ impl SimWorld {
             position_component: impact.position_component,
             delayed_events: &impact.delayed_events,
         };
-        self.land_area_impact(shot.mob, (shot.aim, Some(yaw)), &area, spared, now_ms)
+        let place = (shot.aim, Some(yaw_rotation(yaw)));
+        self.land_area_impact(shot.mob, place, &area, spared, now_ms)
     }
 
-    /// The area impact `impact` of mob `mob` at `at`, turned to `yaw` when it has a turn, at
+    /// The area impact `impact` of mob `mob` at `at`, turned by `turn` when it has a turn, at
     /// `now_ms`: its entity spawns and its row hits each player within its radius but `spared`.
     pub(super) fn land_area_impact(
         &mut self,
         mob: u64,
-        (at, yaw): (Position, Option<f32>),
+        (at, turn): (Position, Option<Rotation>),
         impact: &AreaImpact<'_>,
         spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
-        self.spawn_area_impact(impact, (at, yaw), now_ms);
+        self.spawn_area_impact(impact, (at, turn), now_ms);
         let inside: Vec<u64> = self
             .players_within(at, impact.radius_m)
             .into_iter()
@@ -590,16 +593,16 @@ impl SimWorld {
             .collect()
     }
 
-    /// The entity of the area impact `impact` at `at`, turned to `yaw` when it has a turn,
+    /// The entity of the area impact `impact` at `at`, turned by `turn` when it has a turn,
     /// spawned at `now_ms`.
     pub(super) fn spawn_area_impact(
         &mut self,
         impact: &AreaImpact<'_>,
-        (at, yaw): (Position, Option<f32>),
+        (at, turn): (Position, Option<Rotation>),
         now_ms: u64,
     ) {
         if let Some(place) = WorldPosition::from_metres(at.x, at.y, at.z) {
-            let members = impact_members(impact, place, yaw);
+            let members = impact_members(impact, place, turn);
             self.spawn_impact_entity(
                 impact.asset,
                 members,

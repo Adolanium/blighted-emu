@@ -86,6 +86,6 @@ new Ghidra run is not needed.
 ## 6. Consequence
 
 The sim sends the bag's `c2/1755` fill and the take group itself
-(`bins/sim/src/world/statics.rs`: `bag_loot`, `bag_emptied`, `interactor_cleared`; driven from
+(`bins/sim/src/world/bag_gather.rs`: `bag_loot`, `bag_emptied`, `interactor_cleared`; driven from
 `Order::ShowIsland` and the `TakeAllItems` arm of `facet_message`). The bodies are
 byte-verified against the capture; the perk slots stay 0 (section 4).

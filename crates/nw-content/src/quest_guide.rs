@@ -24,7 +24,7 @@
 //! - What each step can be done with, and where the items it needs come from
 //!   ([`crate::quest_sources`]).
 //! - The gates, levers, locks and pressure plates of the level scripts that the level places, with
-//!   what opens each one as retail captures show it ([`crate::dungeon_gates::GateRules`]), and the
+//!   what opens each one as retail captures show it ([`crate::gate_openers`]), and the
 //!   gatherables a player works them with.
 //! - Each game mode ([`InstanceCatalog`]), with the entrance of the level that opens it
 //!   ([`entrance_mode`]).

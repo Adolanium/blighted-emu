@@ -218,12 +218,9 @@ impl SimTotals {
     }
 
     /// The checks of the sim metrics: ticks, refused moves of living players, and every page
-    /// read. None with no page asked: a run without metrics says nothing of the sims.
-    pub fn checks(&self, unread_metrics: usize, metrics_urls: &[String]) -> Vec<Check> {
-        if metrics_urls.is_empty() {
-            return Vec::new();
-        }
-        vec![
+    /// read.
+    pub fn checks(&self, unread_metrics: usize, metrics_urls: &[String]) -> [Check; 3] {
+        [
             Check {
                 name: TICKS_FAST,
                 passed: p99(self.ticks_within_tick, self.ticks),
@@ -234,7 +231,7 @@ impl SimTotals {
             },
             Check {
                 name: METRICS_READ,
-                passed: unread_metrics == 0,
+                passed: !metrics_urls.is_empty() && unread_metrics == 0,
             },
         ]
     }
@@ -259,6 +256,17 @@ pub struct FleetRun<R> {
     pub sims: SimTotals,
     /// Metrics pages that could not be read, before and after the run.
     pub unread_metrics: usize,
+}
+
+impl<R> FleetRun<R> {
+    /// The checks of the sims, read from `metrics_urls`; none with no page asked, for a run
+    /// without metrics says nothing of the sims.
+    pub fn sim_checks(&self, metrics_urls: &[String]) -> Vec<Check> {
+        if metrics_urls.is_empty() {
+            return Vec::new();
+        }
+        self.sims.checks(self.unread_metrics, metrics_urls).into()
+    }
 }
 
 /// How many bots stopped with each error, by error text.
@@ -598,12 +606,15 @@ mod tests {
 
     #[test]
     fn a_run_with_no_metrics_page_has_no_check_of_the_sims() {
-        let totals = SimTotals::default();
-        assert!(totals.checks(0, &[]).is_empty());
+        let run = |unread_metrics| FleetRun::<()> {
+            unread_metrics,
+            ..FleetRun::default()
+        };
+        assert!(run(0).sim_checks(&[]).is_empty());
         let urls = ["http://127.0.0.1:1/metrics".to_owned()];
         let read = |unread| {
-            totals
-                .checks(unread, &urls)
+            run(unread)
+                .sim_checks(&urls)
                 .into_iter()
                 .find(|check| check.name == METRICS_READ)
                 .map(|check| check.passed)

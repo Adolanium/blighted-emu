@@ -131,6 +131,16 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
     }
 }
 
+/// The raid of the expedition or catacombs run `instance` (module doc).
+pub(super) fn run_raid_spec(instance: Uuid) -> RaidSpec {
+    raid_spec(
+        instance,
+        RAID_ID_BASE,
+        RAID_TYPE_GAME_MODE,
+        NO_OPPOSING_RAID,
+    )
+}
+
 impl SimWorld {
     /// The inputs for the social service since the last call: the raid joins, leaves and
     /// invites, and the game masters' companies ([`super::gm_chat`]).
@@ -220,10 +230,10 @@ impl SimWorld {
             else {
                 continue;
             };
-            let Some([x, y, z]) = fort.arrival(side) else {
+            let Some(place) = self.war_arrival(fort, side) else {
                 continue;
             };
-            self.invite_to_war_raid(entity, war, target.clone(), Position { x, y, z });
+            self.invite_to_war_raid(entity, war, target.clone(), place);
         }
     }
 
@@ -343,7 +353,7 @@ impl SimWorld {
         if !runs_raid {
             return;
         }
-        let spec = raid_spec(id, RAID_ID_BASE, RAID_TYPE_GAME_MODE, NO_OPPOSING_RAID);
+        let spec = run_raid_spec(id);
         let last_group = u8::try_from(spec.groups.len().saturating_sub(1)).unwrap_or(u8::MAX);
         let seated = self.raids.run_groups.len() / GROUP_SIZE;
         let next = u8::try_from(seated).unwrap_or(u8::MAX).min(last_group);
@@ -571,7 +581,10 @@ mod tests {
         "arrivals": [{"side": 1, "position": [6001.5, 5291.0, 56.6]}],
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
-        "points": []}]}"#;
+        "points": [{"number": 4, "asset": "33333333333333333333333333333333",
+          "gde_ref": "44444444444444444444444444444444", "facet": {"xor": "0000000000000000", "component": "0000000000000001"},
+          "place": [5902.5, 5428.1, 57.7], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
+          "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#;
 
     #[test]
     fn a_player_placed_after_the_instance_opened_gets_its_invite_at_the_next_read() {
@@ -698,12 +711,7 @@ mod tests {
     #[test]
     fn run_players_join_the_instance_raid_five_to_a_group() {
         let (mut world, instance) = run_world();
-        let spec = raid_spec(
-            instance,
-            RAID_ID_BASE,
-            RAID_TYPE_GAME_MODE,
-            NO_OPPOSING_RAID,
-        );
+        let spec = run_raid_spec(instance);
         let joins: Vec<(RaidSpec, u8)> = world
             .take_social_inputs()
             .into_iter()

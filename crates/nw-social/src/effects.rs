@@ -149,6 +149,14 @@ pub enum Effect {
         /// The answer.
         answer: RaidInviteAnswer,
     },
+    /// Tell a sim with members of a match's raid that they voted to leave the match: the sim
+    /// that runs it closes it.
+    RunAbandoned {
+        /// The sim.
+        sim: BusId,
+        /// The raid entity's id.
+        raid: [u8; 16],
+    },
 }
 
 /// One change to store.

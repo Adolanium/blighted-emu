@@ -17,7 +17,7 @@ pub const WORLD_MAGIC: [u8; 4] = *b"NWWF";
 pub const WORLD_FORMAT_VERSION: u16 = 1;
 /// Version of the record types. Raise it when any type in `records` changes; the golden test
 /// in this module fails until it is raised.
-pub const WORLD_SCHEMA_VERSION: u32 = 12;
+pub const WORLD_SCHEMA_VERSION: u32 = 13;
 /// Header fields of the world file.
 pub const WORLD_CONTAINER: ContainerSpec = ContainerSpec {
     magic: WORLD_MAGIC,
@@ -78,7 +78,7 @@ mod tests {
     use crate::slice_data::{GUID_LEN, SpawnedSlice};
     use crate::stations::{CraftingStation, StationGridSide, StationSlice};
     use crate::time_of_day::{TimeOfDay, TimeOfDayPoints, TimedPoint, TimedSlicePath};
-    use crate::travel_slices::{HousingPlot, Teleporter};
+    use crate::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
     const BUILD: &str = "22469132";
     /// A spawned slice id with every byte set.
@@ -108,7 +108,8 @@ mod tests {
         0, 1, 0, 1, 1, 135, 128, 128, 128, 8, 1, 0, 1, 0, 1, 1, 1, 113, 1, 0, 1, 0, 1, 2, 0, 1,
         103, 128, 1, 1, 0, 0, 160, 66, 1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 129, 1,
         1, 0, 0, 200, 66, 1, 1, 104, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 129,
-        129, 129, 129, 129, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
+        129, 129, 129, 129, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 135, 131, 134, 140, 152,
+        176, 224, 192, 129, 1, 11, 1, 110, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 192, 63,
     ];
 
     /// One record of every kind. Every integer is 128 or more and every optional field is set,
@@ -299,6 +300,13 @@ mod tests {
                 slice: "h".to_owned(),
                 asset: [0x81; GUID_LEN],
                 position,
+            }],
+            respawn_points: vec![RespawnPoint {
+                entity: SPAWNED_ID,
+                kind: 11,
+                name: "n".to_owned(),
+                position,
+                cooldown_s: 1.5,
             }],
         }
     }

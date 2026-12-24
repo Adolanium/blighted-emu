@@ -13,7 +13,7 @@
 use super::MachineError;
 use super::components;
 use super::machine::{Arguments, Machine, Returned};
-use super::player::{PlayerHost, PlayerObjects};
+use super::player::{BODY_VELOCITY, PlayerHost, PlayerObjects};
 use super::steps::low_dword;
 use super::value::{Address, BYTE, DWORD, Value};
 use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
@@ -59,7 +59,7 @@ const GRAVITY_OFF: i64 = 0xb24;
 const GRAVITY_SHARE: i64 = 0xb1c;
 /// The kept velocity in the world, m/s, and its brake for each world axis, m/s² (the entries
 /// `0x640` to `0x670`).
-const KEPT: i64 = 0x1590;
+pub(super) const KEPT: i64 = 0x1590;
 const KEPT_BRAKE: i64 = 0x15a0;
 
 /// The interface's entry `0x358` (`FUN_144843190`): keeps the time of the last turn, which the
@@ -144,8 +144,13 @@ impl ClipFit {
 pub struct ScriptMotion {
     /// The body's yaw after the script's turns, rad, counter-clockwise seen from above.
     pub yaw_rad: f32,
+    /// Its rotation after them ([`Rotation`]).
+    pub rotation: Rotation,
     /// The velocity in the world the keys ask for, m/s; `None`: no key motion runs.
     pub asked_mps: Option<[f32; 3]>,
+    /// The velocity along the ground the body brakes from when nothing moves it, m/s: its own one
+    /// of the last record, or none after the script's stop (ctx `0x928`, `FUN_144836ff0`).
+    pub velocity_mps: [f32; 2],
     /// The velocity in the world that adds to every other motion, m/s: what the script added
     /// and the kept velocity after its brake.
     pub added_mps: [f32; 3],
@@ -166,9 +171,23 @@ pub struct ClipStep {
     pub turn_rad: f32,
 }
 
+/// The z and w of the quaternion of a body that stands upright. The client's next record starts
+/// from the same bits (`FUN_142a2fbf0` copies `+0x470`), and an angle test of the script at its
+/// very limit goes by them.
+pub type Rotation = [f32; 2];
+
+/// The rotation of a body that faces `yaw_rad`.
+#[must_use]
+pub fn rotation_of(yaw_rad: f32) -> Rotation {
+    let (sin, cos) = (yaw_rad / 2.0).sin_cos();
+    [sin, cos]
+}
+
 /// How the body goes in one record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyStep {
+    /// Its rotation after the step ([`Rotation`]).
+    pub rotation: Rotation,
     /// Its whole move and its yaw.
     pub step: ScriptedStep,
     /// The velocity in the world of its own motion, m/s: the clip's root, the keys or the brake,
@@ -179,13 +198,13 @@ pub struct BodyStep {
 }
 
 impl ScriptMotion {
-    /// The body's step of a record of `frame_s` seconds, of a body whose own motion went at
-    /// `velocity_mps` ([`BodyStep::own_mps`]), with the step `clip` of the clip of [`Self::clip`]'s layer. The client's frame joins it
+    /// The body's step of a record of `frame_s` seconds with the step `clip` of the clip of
+    /// [`Self::clip`]'s layer. The client's frame joins it
     /// (`FUN_14483ed60`, `FUN_142a29f70`): the clip's root, scaled per axis and turned by the
     /// body's yaw, moves the body in place of the keys; with neither, the body's own velocity
     /// brakes at [`REST_BRAKE_MPS2`]; the added velocity comes on top.
     #[must_use]
-    pub fn body_step(&self, clip: ClipStep, velocity_mps: [f32; 2], frame_s: f32) -> BodyStep {
+    pub fn body_step(&self, clip: ClipStep, frame_s: f32) -> BodyStep {
         let [added_x, added_y, added_z] = self.added_mps;
         let [pushed_x, pushed_y, pushed_z] = self.added_m;
         let own_lift_m = match (self.clip, self.asked_mps) {
@@ -218,13 +237,18 @@ impl ScriptMotion {
             ),
             (None, Some([x, y, _])) => ([x * frame_s, y * frame_s], 0.0),
             (None, None) => {
-                let [x, y] = velocity_mps;
+                let [x, y] = self.velocity_mps;
                 let [x, y, _] = braked([x, y, 0.0, 0.0], REST_BRAKE_MPS2, frame_s);
                 ([x * frame_s, y * frame_s], 0.0)
             }
         };
         let per_s = if frame_s > 0.0 { 1.0 / frame_s } else { 0.0 };
         BodyStep {
+            rotation: if turn_rad == 0.0 {
+                self.rotation
+            } else {
+                rotation_of(self.yaw_rad + turn_rad)
+            },
             step: ScriptedStep {
                 move_m: [
                     move_m[0] + fit_m[0] + added_x * frame_s + pushed_x,
@@ -255,7 +279,7 @@ pub(super) fn make(host: &mut PlayerHost, objects: &PlayerObjects) -> Result<(),
     host.fill(alc.at(GRAVITY_SHARE), DWORD, Value::of_float(ALL_GRAVITY))
 }
 
-/// Clears what the last record asked and turns the body to `yaw_rad`, as the client's frame
+/// Clears what the last record asked and turns the body to `rotation`, as the client's frame
 /// starts.
 ///
 /// # Errors
@@ -264,10 +288,9 @@ pub(super) fn make(host: &mut PlayerHost, objects: &PlayerObjects) -> Result<(),
 pub(super) fn reset(
     host: &mut PlayerHost,
     objects: &PlayerObjects,
-    yaw_rad: f32,
+    [sin, cos]: Rotation,
 ) -> Result<(), MachineError> {
     let PlayerObjects { alc, body, .. } = objects;
-    let (sin, cos) = (yaw_rad / 2.0).sin_cos();
     fill_floats(host, body.at(BODY_ROTATION), [0.0, 0.0, sin, cos])?;
     fill_floats(host, body.at(BODY_ASKED), [0.0; 4])?;
     host.fill(body.at(BODY_ASKED_ON), BYTE, Value::Bits(0))?;
@@ -292,16 +315,15 @@ pub(super) fn take_motion(
 ) -> Result<ScriptMotion, MachineError> {
     let PlayerObjects { alc, body, .. } = *objects;
     let [_, _, sin, cos] = read_floats(machine, body.at(BODY_ROTATION))?;
-    let asked = is_on(machine, body.at(BODY_ASKED_ON))?;
+    let [velocity_x, velocity_y, ..] = read_floats(machine, body.at(BODY_VELOCITY))?;
     let asked_mps = read_floats(machine, body.at(BODY_ASKED))?;
     let added = read_floats(machine, body.at(BODY_ADDED))?;
     let [push_x, push_y, push_z, _] = read_floats(machine, body.at(BODY_ADDED_MOVE))?;
-    let kept = braked(
-        read_floats(machine, alc.at(KEPT))?,
-        read_floats(machine, alc.at(KEPT_BRAKE))?,
-        frame_s,
-    );
-    let [x, y, z] = kept;
+    let kept = read_floats(machine, alc.at(KEPT))?;
+    // the client adds a kept velocity by the body's `FUN_142a22e90`, which sets the same mark
+    let asked =
+        is_on(machine, body.at(BODY_ASKED_ON))? || length([kept[0], kept[1], kept[2]]) > 0.0;
+    let [x, y, z] = braked(kept, read_floats(machine, alc.at(KEPT_BRAKE))?, frame_s);
     fill_floats(&mut machine.host, alc.at(KEPT), [x, y, z, 0.0])?;
     let clip = if is_on(machine, alc.at(CLIP_ON))? {
         let [right, forward, up, _] = read_floats(machine, alc.at(CLIP_SCALE))?;
@@ -321,7 +343,9 @@ pub(super) fn take_motion(
     };
     Ok(ScriptMotion {
         yaw_rad: 2.0 * sin.atan2(cos),
+        rotation: [sin, cos],
         asked_mps: asked.then_some([asked_mps[0], asked_mps[1], asked_mps[2]]),
+        velocity_mps: [velocity_x, velocity_y],
         added_mps: [added[0] + x, added[1] + y, added[2] + z],
         added_m: [push_x, push_y, push_z],
         clip,
@@ -446,7 +470,9 @@ mod tests {
     const FRAME_S: f32 = 0.1;
     const REST: ScriptMotion = ScriptMotion {
         yaw_rad: std::f32::consts::FRAC_PI_2,
+        rotation: [std::f32::consts::FRAC_1_SQRT_2; 2],
         asked_mps: None,
+        velocity_mps: [0.0; 2],
         added_mps: [0.0; 3],
         added_m: [0.0; 3],
         clip: None,
@@ -483,7 +509,7 @@ mod tests {
         };
         // Yaw a quarter turn counter-clockwise faces down x.
         near(
-            motion.body_step(clip, [0.0; 2], FRAME_S).step,
+            motion.body_step(clip, FRAME_S).step,
             [-1.0, 0.0],
             REST.yaw_rad + 0.1,
         );
@@ -502,6 +528,7 @@ mod tests {
         };
         let motion = ScriptMotion {
             yaw_rad: 2.914,
+            rotation: rotation_of(2.914),
             clip: Some(ClipScale {
                 scale: [1.0; 3],
                 turn_share: 1.0,
@@ -513,7 +540,7 @@ mod tests {
             }),
             ..REST
         };
-        let step = motion.body_step(clip, [0.0; 2], 1.0 / 30.0).step;
+        let step = motion.body_step(clip, 1.0 / 30.0).step;
         let [x, y] = step.move_m;
         for (ours, client) in [x, y, step.lift_m].into_iter().zip(CLIENT_M) {
             assert!((ours - client).abs() < CLOSE_M, "{step:?}");
@@ -539,7 +566,7 @@ mod tests {
                 }),
                 ..REST
             };
-            motion.body_step(clip, [0.0; 2], FRAME_S)
+            motion.body_step(clip, FRAME_S)
         };
         let plain = step(ClipFit::NONE);
         for (fit, forward_m, lift_m) in [
@@ -585,9 +612,7 @@ mod tests {
             added_mps: [0.0, 2.0, 0.0],
             ..REST
         };
-        let step = motion
-            .body_step(ClipStep::default(), [0.0; 2], FRAME_S)
-            .step;
+        let step = motion.body_step(ClipStep::default(), FRAME_S).step;
         near(step, [0.3, 0.2], REST.yaw_rad);
     }
 
@@ -598,21 +623,35 @@ mod tests {
             added_m: [0.5, 0.0, 0.0],
             ..REST
         };
-        let went = motion.body_step(ClipStep::default(), [0.0; 2], FRAME_S);
+        let went = motion.body_step(ClipStep::default(), FRAME_S);
         near(went.step, [0.5, 0.0], REST.yaw_rad);
         assert_eq!(went.own_mps, [0.0; 3], "the next record does not keep it");
+    }
+
+    /// a body that nothing turns keeps the very bits of its rotation, also when its length is not
+    /// quite 1 (`FUN_142a2fbf0`): the angle test of the sprint turn goes by them at its limit
+    #[test]
+    fn a_body_that_does_not_turn_keeps_the_bits_of_its_rotation() {
+        const KEPT: Rotation = [0.6, 0.800_000_4];
+        let motion = ScriptMotion {
+            yaw_rad: 2.0 * KEPT[0].atan2(KEPT[1]),
+            rotation: KEPT,
+            ..REST
+        };
+        let went = motion.body_step(ClipStep::default(), FRAME_S);
+        assert_eq!(went.rotation.map(f32::to_bits), KEPT.map(f32::to_bits));
     }
 
     /// A body for which nothing asks a velocity brakes at 20 m/s².
     #[test]
     fn a_body_with_no_motion_brakes() {
-        let step = REST
-            .body_step(ClipStep::default(), [5.0, 0.0], FRAME_S)
-            .step;
-        near(step, [0.3, 0.0], REST.yaw_rad);
-        let step = REST
-            .body_step(ClipStep::default(), [1.0, 0.0], FRAME_S)
-            .step;
-        near(step, [0.0, 0.0], REST.yaw_rad);
+        for (speed_mps, went_m) in [(5.0, 0.3), (1.0, 0.0)] {
+            let motion = ScriptMotion {
+                velocity_mps: [speed_mps, 0.0],
+                ..REST
+            };
+            let step = motion.body_step(ClipStep::default(), FRAME_S).step;
+            near(step, [went_m, 0.0], REST.yaw_rad);
+        }
     }
 }

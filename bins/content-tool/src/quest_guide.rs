@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use nw_content::ContentBundle;
 use nw_content::Tables;
-use nw_content::dungeon_gates::{DungeonGates, GateAction, GateRules, LevelRules, Trigger};
+use nw_content::dungeon_gates::{DungeonGates, Gate};
+use nw_content::gate_openers::{Opener, openers_of};
 use nw_content::gathering::CyclicGatherables;
 use nw_content::instances::InstanceCatalog;
 use nw_content::interact_tags::variant_tags;
@@ -26,7 +27,7 @@ use nw_formats::quest_guide::{
     GuideObject, GuideService, GuideStation, QuestGuide, ServiceKind, TaskKind,
 };
 use nw_messages::client_input::TOWN_BOARD_NAME;
-use nw_messages::{BundleMember, DEPLETED_GATHERABLE, MemberState};
+use nw_messages::{BundleMember, MemberState};
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
 use nw_world::collision::Geometry;
@@ -58,8 +59,23 @@ const STORAGE_SLICE: &str = "settlement_storage_geo_master";
 /// The name that the use of a storage carries (retail `12a_msq_03_vaulttutorial` 56.562 s).
 const STORAGE_NAME: &str = "@ui_global_storage";
 
-/// The part of the slice path of a pressure plate without its word breaks, lower case.
-const PLATE_PART: &str = "pressureplate";
+/// The parts of the slice path of what opens, bars or works a way (lower case). Inferred: the 64
+/// such slice kinds of the retail captures all have one, and the chests, the ore and the
+/// creatures of the gates file have none.
+const GATE_PARTS: [&str; 12] = [
+    "interactobject",
+    "gate",
+    "door",
+    "wall",
+    "fog",
+    "bridge",
+    "blocker",
+    "seal",
+    "portalstone",
+    "switch",
+    "pressureplate",
+    "rubble",
+];
 
 /// What `quest-guide` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,10 +143,7 @@ pub fn write_quest_guides(
     // The modes without a placed script are in the report of `dungeon-gates`.
     let scripts = placed_scripts(paks, &bundle.tables, &mut Vec::new())?;
     let mut slices = PakSlices::new(paks);
-    let known = KnownGates {
-        gates: DungeonGates::load(layout).map_err(DungeonScriptsBuildError::from)?,
-        rules: GateRules::load(layout).map_err(DungeonScriptsBuildError::from)?,
-    };
+    let known = DungeonGates::load(layout).map_err(DungeonScriptsBuildError::from)?;
     let types: HashMap<String, &str> = bundle
         .tables
         .objective_tasks
@@ -205,12 +218,6 @@ pub fn write_quest_guides(
         reports.push(report(path, &guide, &types));
     }
     Ok(reports)
-}
-
-/// The gates files of a content folder.
-struct KnownGates {
-    gates: DungeonGates,
-    rules: GateRules,
 }
 
 /// The guide's record of the trigger area `area`; `None` for a shape that no engine shape
@@ -301,7 +308,7 @@ fn add_events(scripts: &DungeonScripts, level: &str, records: &mut LevelRecords)
 fn add_script_objects(
     slices: &mut PakSlices<'_>,
     placed: &PlacedScript,
-    known: &KnownGates,
+    known: &DungeonGates,
     records: &mut LevelRecords,
 ) -> Result<(), DungeonScriptsBuildError> {
     let mut missing = Vec::new();
@@ -358,10 +365,9 @@ fn add_script_objects(
 fn script_gates(
     placed: &PlacedScript,
     script: &SliceScript,
-    known: &KnownGates,
+    known: &DungeonGates,
     gatherables: &HashMap<u64, String>,
 ) -> Vec<GuideGate> {
-    let rules = known.rules.of_level(&placed.script);
     let place_of = |name: &str| {
         let entity = script.entities.iter().find(|entity| entity.name == name)?;
         Some(position_of(
@@ -369,60 +375,54 @@ fn script_gates(
         ))
     };
     known
-        .gates
         .levels
         .iter()
         .filter(|level| level.script_slice == placed.script && level.level == placed.folder)
         .flat_map(|level| &level.gates)
-        .filter(|gate| gate.gatherable_component.is_some())
+        .filter(|gate| is_gate(gate))
         .map(|gate| GuideGate {
             name: gate.name.clone(),
             place: gate.position,
             work: match gatherables.get(&gate.entity) {
                 Some(gatherable) => GateWork::Gather(gatherable.clone()),
-                None if is_plate(&gate.slice) => GateWork::Step,
+                None if is_plate(gate) => GateWork::Step,
                 None => GateWork::None,
             },
-            opened_by: rules.map_or_else(Vec::new, |rules| openers(rules, &gate.name, place_of)),
+            opened_by: openers(&placed.script, &gate.name, place_of),
         })
         .collect()
 }
 
-/// Whether the slice at `path` is a pressure plate.
-fn is_plate(path: &str) -> bool {
-    path.to_lowercase().replace('_', "").contains(PLATE_PART)
+/// Whether a player steps on `gate` to work it.
+fn is_plate(gate: &Gate) -> bool {
+    gate.parts.iter().any(|part| part.plate_radius_m.is_some())
 }
 
-/// What opens the gate `name` by the retail `rules` of its level, each opener once; `place_of`
-/// gives the place of an encounter by its name.
+/// Whether `gate` has a gatherable state and opens, bars or works a way: the gates file also
+/// holds the chests, the gathering nodes and the creatures that a level script names.
+fn is_gate(gate: &Gate) -> bool {
+    let path = gate.slice.to_lowercase();
+    is_plate(gate)
+        || (!gate.parts.is_empty()
+            && gate.variation.is_none()
+            && gate.creature.is_none()
+            && GATE_PARTS.iter().any(|part| path.contains(part)))
+}
+
+/// What opened the gate `name` of the level script `script` on retail; `place_of` gives the place
+/// of an encounter by its name.
 fn openers(
-    rules: &LevelRules,
+    script: &str,
     name: &str,
     place_of: impl Fn(&str) -> Option<[f32; 3]>,
 ) -> Vec<GateOpener> {
-    let mut openers = Vec::new();
-    let opening = rules
-        .of_gate(name)
-        .into_iter()
-        .flat_map(|gate| &gate.rules)
-        .filter(|rule| match &rule.then {
-            GateAction::Set { state, .. } => *state == DEPLETED_GATHERABLE,
-            GateAction::Remove => true,
-            GateAction::Spawn => false,
-        });
-    for rule in opening {
-        let opener = match &rule.when {
-            Trigger::SwitchUsed { switch } | Trigger::SwitchStarted { switch } => {
-                Some(GateOpener::Gate(switch.clone()))
-            }
-            Trigger::EncounterSucceeded { encounter }
-            | Trigger::EncounterStarted { encounter }
-            | Trigger::EncounterEngaged { encounter }
-            | Trigger::StageStarted { encounter, .. } => place_of(encounter).map(GateOpener::Fight),
-        };
-        openers.extend(opener.filter(|opener| !openers.contains(opener)));
-    }
-    openers
+    openers_of(script, name)
+        .iter()
+        .filter_map(|opener| match opener {
+            Opener::Gate(gate) => Some(GateOpener::Gate((*gate).to_owned())),
+            Opener::Fight(encounter) => place_of(encounter).map(GateOpener::Fight),
+        })
+        .collect()
 }
 
 /// The mob types that the levels of the game modes of `tables` spawn, each once per mode; a level
@@ -852,7 +852,9 @@ fn kind_name(kind: &TaskKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::dungeon_gates::{GatePart, GateVariation};
     use nw_formats::quest_guide::{AreaSwitch, GuideObjective, GuideTask};
+    use nw_messages::HEALTHY_GATHERABLE;
 
     use super::*;
 
@@ -868,50 +870,61 @@ mod tests {
         }
     }
 
-    /// Amrine's vestibule door opens by its pylon and by the fight in front of it, and closes at
-    /// another fight.
-    #[test]
-    fn a_gate_names_what_opens_it_and_not_what_closes_it() {
-        const FIGHT: [f32; 3] = [1.0, 2.0, 3.0];
-        let rules: LevelRules = serde_json::from_str(
-            r#"{"script_slice": "s", "ledgers": [], "gates": [{
-                "gate": "VestibuleEntranceDoor",
-                "entry": {"present": {"state": 4}},
-                "rules": [
-                    {"when": {"switch_used": {"switch": "Pylon"}},
-                     "then": {"set": {"state": 8, "timeline": null}}},
-                    {"when": {"switch_started": {"switch": "Pylon"}},
-                     "then": {"set": {"state": 8, "timeline": null}}},
-                    {"when": {"encounter_succeeded": {"encounter": "Vestibule"}},
-                     "then": {"set": {"state": 8, "timeline": null}}},
-                    {"when": {"encounter_started": {"encounter": "Boss"}},
-                     "then": {"set": {"state": 4, "timeline": null}}}
-                ]
-            }]}"#,
-        )
-        .expect("rules");
-        let place_of = |name: &str| (name == "Vestibule").then_some(FIGHT);
-        assert_eq!(
-            openers(&rules, "VestibuleEntranceDoor", place_of),
-            [
-                GateOpener::Gate("Pylon".to_owned()),
-                GateOpener::Fight(FIGHT)
-            ]
-        );
-        assert!(openers(&rules, "OtherDoor", place_of).is_empty());
+    /// A gate of the slice `slice` with one gatherable part, a plate of `plate_radius_m`.
+    fn gate(slice: &str, plate_radius_m: Option<f32>) -> Gate {
+        Gate {
+            slice: format!("slices/dungeon/{slice}.dynamicslice"),
+            parts: vec![GatePart {
+                name: String::new(),
+                position: [0.0; 3],
+                component: 0,
+                gatherable: None,
+                first: HEALTHY_GATHERABLE,
+                plays: Vec::new(),
+                stops: Vec::new(),
+                use_plays: Vec::new(),
+                plate_radius_m,
+            }],
+            ..Gate::default()
+        }
     }
 
     #[test]
-    fn a_pressure_plate_is_known_by_its_slice() {
-        assert!(is_plate(
-            "slices/dungeon/interactobject_pressure_plate_overgrown2.dynamicslice"
-        ));
-        assert!(is_plate(
-            "slices/dungeon/Dungeon_Reekwater_PressurePlate_No_Glyph.dynamicslice"
-        ));
-        assert!(!is_plate(
-            "slices/dungeon/interactobject_gate_wooden_triggered.dynamicslice"
-        ));
+    fn a_chest_and_an_ore_vein_are_no_gates() {
+        const GATE: &str = "InteractObject_Gate_Ancient";
+        assert!(is_gate(&gate(GATE, None)) && !is_plate(&gate(GATE, None)));
+        let blocker = Gate {
+            parts: Vec::new(),
+            ..gate(GATE, None)
+        };
+        assert!(!is_gate(&blocker), "no gatherable state");
+        assert!(!is_gate(&gate("treasure_chest_00", None)));
+        let vein = Gate {
+            variation: Some(GateVariation {
+                component: 0,
+                row: 0,
+            }),
+            ..gate(GATE, None)
+        };
+        assert!(!is_gate(&vein));
+        let pillar = gate("sandwormarena_pillar", Some(1.0));
+        assert!(is_gate(&pillar) && is_plate(&pillar));
+    }
+
+    /// Amrine's glyph door opens by its plate and by the fight in front of it.
+    #[test]
+    fn a_gate_names_its_lever_and_the_place_of_its_fight() {
+        const AMRINE: &str = "slices/dungeon/levelscripts/amrinedungeon.dynamicslice";
+        const FIGHT: [f32; 3] = [1.0, 2.0, 3.0];
+        let place_of = |name: &str| (name == "EncounterVestibule").then_some(FIGHT);
+        assert_eq!(
+            openers(AMRINE, "VestibuleGlyphDoor", place_of),
+            [
+                GateOpener::Gate("PressureGlyphVestibule".to_owned()),
+                GateOpener::Fight(FIGHT)
+            ]
+        );
+        assert!(openers(AMRINE, "OtherDoor", place_of).is_empty());
     }
 
     /// The tutorial's door: the sphere of 11 m of its `Trigger`, at the entity's turn and scale.

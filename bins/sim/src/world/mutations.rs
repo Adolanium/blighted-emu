@@ -25,8 +25,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
+use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceMode;
-use nw_content::mutations::{AppliedEffect, MutationCatalog, MutationContext, MutationWeek};
+use nw_content::mutations::{MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,
@@ -96,7 +97,7 @@ impl InstanceMutation {
     clippy::cast_sign_loss,
     reason = "clamped to the u32 range first"
 )]
-fn scaled(value: u32, factor: f64) -> u32 {
+pub(super) fn scaled(value: u32, factor: f64) -> u32 {
     (f64::from(value) * factor)
         .round()
         .clamp(1.0, f64::from(u32::MAX)) as u32
@@ -301,6 +302,19 @@ impl SimWorld {
             mutation
                 .effects
                 .extend(change.effects.into_iter().map(|effect| (entity, effect)));
+        }
+    }
+
+    /// Keeps mob `entity` mutated at its new maximum health `max` ([`Self::mutate_mob`]);
+    /// nothing for a mob that is not mutated yet.
+    pub(super) fn keep_mutated(&mut self, entity: u64, max: u32) {
+        if let Some(known) = self
+            .instance_run
+            .as_mut()
+            .and_then(|run| run.mutation_mut())
+            .and_then(|mutation| mutation.mutated.get_mut(&entity))
+        {
+            *known = max;
         }
     }
 

@@ -34,6 +34,7 @@ pub mod day_phase;
 pub mod door;
 pub mod dungeon_entrance_state;
 pub mod economy;
+pub mod encounter_state;
 pub mod entitlement_state;
 pub mod entity_ids;
 pub mod entity_slots;
@@ -101,6 +102,7 @@ pub mod titles;
 pub mod travel;
 pub mod travel_states;
 pub mod turrets;
+pub mod variation_state;
 pub mod vitals;
 pub mod war;
 pub mod war_roster;
@@ -179,8 +181,9 @@ pub use components::{
     CurrencyState, DAMAGE_RECEIVER_TYPE_INDEX, DELAYED_EVENT_TYPE_INDEX, DEPLETED_GATHERABLE,
     DamageReceiverState, DelayedEventState, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GatherableControllerState, HEALTHY_GATHERABLE, INTERACT_TYPE_INDEX, InteractCooldown,
-    InteractCooldownState, InteractState, LOOK_TARGETING_TYPE_INDEX, LookTargetingState,
-    MANA_TYPE_INDEX, ManaState, PlayerBlock, STAMINA_TYPE_INDEX, StaminaState, boss_phase_change,
+    InteractCooldownState, InteractState, LOCKED_GATHERABLE, LOOK_TARGETING_TYPE_INDEX,
+    LookTargetingState, MANA_TYPE_INDEX, ManaState, PlayerBlock, STAMINA_TYPE_INDEX, StaminaState,
+    boss_phase_change,
 };
 pub use connected::{
     Block1415acc30, CALENDAR_CONNECTED_MSG_TYPE_INDEX, CalendarConnectedMsg, ConnectedBody,

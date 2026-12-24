@@ -60,10 +60,11 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS, TOWN_STATIONS};
+use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS};
 use nw_content::town_props::{TownProps, TownPropsError};
 use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
@@ -95,13 +96,14 @@ use nw_world::level_script::{
 use nw_world::records::WorldFile;
 use nw_world::settlements::TRADING_POST_BUILDING;
 use nw_world::slice_data::{distribution_gde_id, spawned_gde_id};
+use nw_world::station_buildings::{StationBuildings, StationBuildingsError};
 use nw_world::water::WaterMap;
 
 use crate::distribution::{
     DISTRIBUTION_FILE, DistributionError, parse_distribution, region_cell, region_origin,
 };
-use crate::level_doors::SLAYER_SCRIPT_TYPE;
 use crate::slice_meta::{SliceMeta, SliceMetaError, SliceVariant, parse_slice_meta};
+use nw_world::level_script::SLAYER_SCRIPT_TYPE;
 
 use crate::world::{LEVELS_PREFIX, in_parallel};
 
@@ -388,6 +390,9 @@ pub enum CollisionError {
     /// The town stations table cannot be read.
     #[error(transparent)]
     TownStations(#[from] TownStationsError),
+    /// The station buildings table cannot be read.
+    #[error(transparent)]
+    StationBuildings(#[from] StationBuildingsError),
     /// A timeline asset cannot be read.
     #[error("{path}: {source}")]
     Timeline {
@@ -407,8 +412,33 @@ pub enum CollisionError {
 
 /// Every pak entry by path.
 pub struct PakIndex {
-    paks: Vec<PathBuf>,
+    paks: Vec<IndexedPak>,
     entries: HashMap<String, (usize, PakEntry)>,
+}
+
+/// One pak of a [`PakIndex`].
+struct IndexedPak {
+    path: PathBuf,
+    /// The open pak that no worker reads now: an open reads the pak's whole entry list, so a
+    /// read of one entry after the other keeps it.
+    idle: Mutex<Option<PakArchive<File>>>,
+}
+
+impl IndexedPak {
+    /// Its idle open pak, else a new one.
+    fn take(&self) -> Result<PakArchive<File>, PakError> {
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        idle.map_or_else(|| PakArchive::open(&self.path), Ok)
+    }
+
+    /// Keeps `archive` for the next read.
+    fn give_back(&self, archive: PakArchive<File>) {
+        *self.idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(archive);
+    }
 }
 
 /// Entries read by one worker from one pak (our choice: few central-directory reads, many
@@ -431,7 +461,19 @@ impl PakIndex {
                 entries.entry(entry.path.clone()).or_insert((index, entry));
             }
         }
+        let paks = paks
+            .into_iter()
+            .map(|path| IndexedPak {
+                path,
+                idle: Mutex::default(),
+            })
+            .collect();
         Ok(Self { paks, entries })
+    }
+
+    /// Whether `path` is an entry.
+    pub fn has(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
     }
 
     /// The paths of the entries that pass `select`.
@@ -469,17 +511,21 @@ impl PakIndex {
             })
             .collect();
         in_parallel(&work, |(pak, entries)| {
-            let archive = PakArchive::open(&self.paks[*pak]);
-            match archive {
-                Ok(mut archive) => entries
-                    .iter()
-                    .map(|entry| {
-                        let read = archive
-                            .read(entry, &KrakenDecompressor)
-                            .map(|bytes| visit(&entry.path, bytes));
-                        (entry.path.clone(), read)
-                    })
-                    .collect::<Vec<_>>(),
+            let pak = &self.paks[*pak];
+            match pak.take() {
+                Ok(mut archive) => {
+                    let read = entries
+                        .iter()
+                        .map(|entry| {
+                            let read = archive
+                                .read(entry, &KrakenDecompressor)
+                                .map(|bytes| visit(&entry.path, bytes));
+                            (entry.path.clone(), read)
+                        })
+                        .collect::<Vec<_>>();
+                    pak.give_back(archive);
+                    read
+                }
                 Err(error) => {
                     let message = error.to_string();
                     entries
@@ -488,7 +534,7 @@ impl PakIndex {
                             (
                                 entry.path.clone(),
                                 Err(PakError::Io {
-                                    path: self.paks[*pak].clone(),
+                                    path: pak.path.clone(),
                                     source: std::io::Error::other(message.clone()),
                                 }),
                             )
@@ -502,13 +548,27 @@ impl PakIndex {
         .collect()
     }
 
+    /// The asset ids of the dynamic slices in folder `folder` and below, by path
+    /// ([`slice_assets_in`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the asset catalog cannot be read.
+    pub fn slice_assets(&self, folder: &str) -> Result<HashMap<String, AssetKey>, CollisionError> {
+        Ok(slice_assets_in(&self.read(ASSET_CATALOG_ENTRY)?, folder)?)
+    }
+
     /// Reads one entry.
     fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
         let (pak, entry) = self
             .entries
             .get(path)
             .ok_or_else(|| CollisionError::Missing(path.to_owned()))?;
-        Ok(PakArchive::open(&self.paks[*pak])?.read(entry, &KrakenDecompressor)?)
+        let pak = &self.paks[*pak];
+        let mut archive = pak.take()?;
+        let read = archive.read(entry, &KrakenDecompressor);
+        pak.give_back(archive);
+        Ok(read?)
     }
 }
 
@@ -2159,56 +2219,64 @@ fn level_collision(
     Ok((collision, origins, report))
 }
 
-/// The slices the sim of `level` spawns itself by a card with a place state: each is a deferred
-/// slice of the level's collision at the origin of its own frame, and the sim moves and turns
-/// its solids to the place its card sends, as the client places the slice it shows. The open
-/// world's ([`open_world_card_slices`]) come from the layout's town props and town stations
-/// tables; a table the layout does not hold adds none, as the sim then spawns none of its
-/// cards.
+/// The slices the sim of `level` spawns itself by a card with a place state ([`card_slices`]),
+/// from the tables of `layout`: each is a deferred slice of the level's collision at the origin
+/// of its own frame, and the sim moves and turns its solids to the place its card sends, as the
+/// client places the slice it shows. Only the open world has settlements.
 ///
 /// # Errors
 ///
-/// Returns [`CollisionError`] when a table the layout holds cannot be read.
+/// Returns [`CollisionError`] when a table cannot be read.
 fn server_placed_slices(
     level: &str,
     layout: &ContentLayout,
 ) -> Result<Vec<AssetKey>, CollisionError> {
+    let props = TownProps::load(layout, TOWN_PROPS)?.of_level(level);
     if level != OPEN_WORLD_LEVEL {
-        return Ok(Vec::new());
+        return Ok(card_slices(
+            &props,
+            &TownStations::default(),
+            &StationBuildings::default(),
+        ));
     }
-    let props = if layout.file(TOWN_PROPS).exists() {
-        TownProps::load(layout, TOWN_PROPS)?
-    } else {
-        TownProps::default()
-    };
-    let stations = if layout.file(TOWN_STATIONS).exists() {
-        TownStations::load(layout)?
-    } else {
-        TownStations::default()
-    };
-    Ok(open_world_card_slices(&props, &stations))
+    Ok(card_slices(
+        &props,
+        &TownStations::load(layout)?,
+        &StationBuildings::load(layout)?,
+    ))
 }
 
-/// The slices of the open world's cards whose solids the sim places at the card's place: the
-/// trading post building ([`TRADING_POST_BUILDING`]), every town prop of `props` (station
-/// buildings, lights, fireplaces, armories, house plots) and every settlement station slice of
-/// `stations` (each tier), once each, in order.
+/// The slices of the cards whose solids the sim places at the card's place, once each, in
+/// order: every town prop of `props` (lights, fireplaces, armories, house plots), the trading
+/// post building ([`TRADING_POST_BUILDING`]) when `stations` has a trading post, every
+/// settlement station slice of `stations` (each tier) and every building of `buildings`.
 ///
 /// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
 /// trading post building's floors at the place and turn its card sent, not on the level's
 /// `settlement_trading_post_master` slice on that point. A town prop and a station slot come
-/// to the client the same way, as a card of their slice with a place state (retail cards of the
-/// town props and town stations tables); the level places neither slice at their places.
-fn open_world_card_slices(props: &TownProps, stations: &TownStations) -> Vec<AssetKey> {
-    let cards = std::iter::once(TRADING_POST_BUILDING.id)
-        .chain(props.iter().map(|prop| prop.asset))
+/// to the client the same way, as a card of their slice with a place state; the level places
+/// neither slice at their places.
+fn card_slices(
+    props: &TownProps,
+    stations: &TownStations,
+    buildings: &StationBuildings,
+) -> Vec<AssetKey> {
+    let trading_post = stations
+        .trading_posts()
+        .first()
+        .map(|_| TRADING_POST_BUILDING.id);
+    let cards = props
+        .iter()
+        .map(|prop| prop.asset)
+        .chain(trading_post)
         .chain(
             stations
                 .slots()
                 .iter()
                 .flat_map(|slot| stations.slices_of(slot.upgrade))
                 .map(|slice| slice.asset),
-        );
+        )
+        .chain(buildings.buildings.iter().map(|building| building.asset));
     let mut seen = HashSet::new();
     cards
         .filter(|asset| seen.insert(*asset))
@@ -3446,7 +3514,7 @@ fn layer_turns(
                 .filter_map(|clip| match clip.action {
                     ClipAction::Activate => Some((clip.start_s, true)),
                     ClipAction::Deactivate => Some((clip.start_s, false)),
-                    ClipAction::Other => None,
+                    ClipAction::Trigger { .. } | ClipAction::Other => None,
                 })
                 .collect()
         })
@@ -3811,56 +3879,57 @@ mod tests {
         ])
     }
 
-    /// The open world's collision keeps the slice of every card the sim spawns (the trading post
-    /// building, each town prop, each station slice of every tier) once, as a deferred slice at
-    /// the origin of its own frame; no other level has one.
+    /// A level's collision keeps the slice of every card the sim spawns (the trading post
+    /// building, each prop, each station slice of every tier, each station building) once, as a
+    /// deferred slice at the origin of its own frame.
     #[test]
-    fn the_open_world_keeps_each_card_slice_once_at_its_own_origin() {
-        /// Two props of one slice (two lanterns) and one of another (a station building).
+    fn a_level_keeps_each_card_slice_once_at_its_own_origin() {
+        use nw_world::station_buildings::StationBuilding;
+        /// Two props of one slice (two lanterns) and one of another.
         const PROPS: &str = r#"{"props": [
             {"asset": "11111111111111111111111111111111", "members": []},
             {"asset": "11111111111111111111111111111111", "members": []},
             {"asset": "22222222222222222222222222222222", "members": []}
         ]}"#;
-        /// One smelter slot and its type-3 and type-4 slices.
+        /// A trading post, and one smelter slot with its type-3 and type-4 slices.
         const STATIONS: &str = r#"{"slots": [
-            {"territory": 6, "upgrade": 9, "place": "020d01034611c11f45284f5b164443f4ee", "alt": false}
+            {"territory": 6, "upgrade": 9, "place": "00", "alt": false}
           ], "slices": [
             {"upgrade": 9, "station_type": "Smelting3", "name": "@SmeltingT2_MasterName",
              "alt": false, "asset": "33333333333333333333333333333333", "members": []},
             {"upgrade": 9, "station_type": "Smelting4", "name": "@SmeltingT3_MasterName",
              "alt": false, "asset": "44444444444444444444444444444444", "members": []}
-        ]}"#;
+          ], "trading_posts": [{"territory": 6, "place": "00", "building": "00"}]}"#;
         let props = TownProps::parse(PROPS).expect("props");
         let stations = TownStations::parse(STATIONS).expect("stations");
-        let slices = open_world_card_slices(&props, &stations);
+        let buildings = StationBuildings::of([StationBuilding {
+            asset: [0x55; GUID_LEN],
+            ..StationBuilding::default()
+        }]);
+        let slices = card_slices(&props, &stations, &buildings);
         let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
         assert_eq!(
             slices,
             [
-                building,
                 ([0x11; GUID_LEN], SLICE_SUB_ID),
                 ([0x22; GUID_LEN], SLICE_SUB_ID),
+                building,
                 ([0x33; GUID_LEN], SLICE_SUB_ID),
                 ([0x44; GUID_LEN], SLICE_SUB_ID),
+                ([0x55; GUID_LEN], SLICE_SUB_ID),
             ]
         );
         let pending: Vec<Pending> = at_own_origins(&slices).collect();
         assert_eq!(pending.len(), slices.len());
-        assert_eq!(pending[0].slice, building);
-        assert_eq!(pending[0].place, IDENTITY_AFFINE);
+        assert_eq!(pending[2].slice, building);
+        assert_eq!(pending[2].place, IDENTITY_AFFINE);
         assert_eq!(pending[4].deferred, Some(4));
-        assert_eq!(own_origins(&slices)[0], (building, [0.0; AXES]));
-        let layout = ContentLayout::new("no-content", "0");
-        assert!(
-            server_placed_slices(nw_content::layout::TUTORIAL_LEVEL, &layout)
-                .expect("no tables read")
-                .is_empty()
-        );
+        assert_eq!(own_origins(&slices)[2], (building, [0.0; AXES]));
+        let none = TownStations::default();
         assert_eq!(
-            server_placed_slices(OPEN_WORLD_LEVEL, &layout).expect("no tables"),
-            [building],
-            "a layout without the tables: the trading post building only"
+            card_slices(&props, &none, &StationBuildings::default()).len(),
+            2,
+            "a level without settlements: its props only"
         );
     }
 

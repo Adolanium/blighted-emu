@@ -26,8 +26,8 @@
 //! the root's components 5 to 10 in the slice's stream order (Cleanup, Interact, Setup, Holdout,
 //! Get Out, Subwave): at 180.442 s Setup is done and Interact runs; the glyph is gathered at
 //! 242.566 s (3746); at 245.585 s Interact is done and Holdout and Subwave run; at 245.635 s the
-//! solid door is gone and the one-way door spawns: variation `01 02 02 aa`, position, gatherable
-//! controller 4 and door `Closed` on components 1, 2, 3 and 7, at (8550.913, 4278.253), turned
+//! solid door is gone and the one-way door spawns: variation `01 02 02 aa` (an older build's
+//! row), position, gatherable controller 4 and door `Closed` on components 1, 2, 3 and 7, at (8550.913, 4278.253), turned
 //! 90 degrees clockwise from the encounter; at 305.600 s Holdout and Subwave are done and Get
 //! Out runs. The door's slot stopped at 378.650 s, 10 s after the end the stage times give (the
 //! spawner's respawn, [`super::dungeon_script`]).
@@ -49,9 +49,12 @@
 mod tests {
     use std::collections::HashMap;
 
+    use nw_content::ContentBundle;
     use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, repo_layout};
     use nw_content::town_props::TownProps;
+    use nw_content::variation_rows::VariationRows;
     use nw_messages::position::{PositionInTheWorldReplicatedState, RotationComponent};
+    use nw_messages::variation_state::variation_body;
     use nw_messages::{BundleGroup, MemberState};
     use nw_sim_core::Position;
     use nw_world::dungeon_scripts::{
@@ -64,9 +67,9 @@ mod tests {
     };
     use crate::world::encounter_roots::{
         ENCOUNTER_OBJECT_ENTITY_BASE, ENCOUNTER_ROOT_ENTITY_BASE, EncounterObjects, EncounterRoots,
-        STATUS_IN_PROGRESS, STATUS_SUCCEEDED,
     };
     use crate::world::slots::Slot;
+    use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_SUCCEEDED};
 
     /// The holdout's encounter slice.
     const HOLDOUT_SLICE: &str =
@@ -82,9 +85,15 @@ mod tests {
     const SOLID_DOOR: &str = "8a2a7910e55f59829aa7ed0e20395355";
     const DOOR_ANIM: &str = "6ab34715226a58ceb7e3f58ceb6c4871";
     const ONE_WAY_DOOR: &str = "3c3da2f604a75c39a2a16e0fdd1add89";
-    /// The retail one-way door (245.635 s): its variation, gatherable controller and door
-    /// members, its place and the rotation's z.
-    const RETAIL_VARIATION: &str = "010e010202aa";
+    /// The variation table of the one-way door and its variant in it. The recorded card names row
+    /// 682, the row of an older build; this build's table has two more rows before it
+    /// ([`nw_content::variation_rows`]).
+    const DOOR_VARIATION_TABLE: &str = "Gatherable_Quest";
+    const DOOR_VARIANT: &str = "Holdout_OnewayDoor";
+    /// The variation's member head: component 1, class 14.
+    const DOOR_VARIATION_HEAD: &str = "010e";
+    /// The retail one-way door (245.635 s): its gatherable controller and door members, its
+    /// place and the rotation's z.
     const RETAIL_GATHERABLE: &str = "030c010104";
     const RETAIL_DOOR: &str = "079a24010101";
     /// The one-way door's components (Observed): variation, position, gatherable, door.
@@ -487,8 +496,8 @@ mod tests {
             self.objects.spawn(slice, at, yaw_deg)
         }
 
-        fn is_start_object(&self, slice: &str) -> bool {
-            self.objects.is_kind(slice)
+        fn is_defended_object(&self, slice: &str) -> bool {
+            self.objects.is_defended(slice)
         }
 
         fn remove(&mut self, entity: u64) {
@@ -771,7 +780,14 @@ mod tests {
         assert_eq!(doors.len(), 1, "the one-way door spawns");
         let (door, group) = &doors[0];
         assert!(*door >= ENCOUNTER_OBJECT_ENTITY_BASE);
-        assert_eq!(hex_of(group, DOOR_VARIATION_COMPONENT), RETAIL_VARIATION);
+        let bundle = ContentBundle::load(&layout).expect("bundle");
+        let row = VariationRows::from_tables(&bundle.tables)
+            .row(DOOR_VARIATION_TABLE, DOOR_VARIANT)
+            .expect("the door's variant");
+        assert_eq!(
+            hex_of(group, DOOR_VARIATION_COMPONENT),
+            format!("{DOOR_VARIATION_HEAD}{}", hex::encode(variation_body(row)))
+        );
         assert_eq!(hex_of(group, DOOR_GATHERABLE_COMPONENT), RETAIL_GATHERABLE);
         assert_eq!(hex_of(group, DOOR_COMPONENT), RETAIL_DOOR);
         let (x, y, z_raw, turn) = place_of(group, DOOR_POSITION_COMPONENT);

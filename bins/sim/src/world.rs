@@ -65,9 +65,9 @@ use nw_sim_core::slayer_script::homing::Target;
 use nw_sim_core::{
     AmongCharacters, CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround,
     MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid,
-    StartBeach, TrackedBody, at_tutorial_exit,
+    StartBeach, StatedGround, TrackedBody, at_tutorial_exit,
 };
-use nw_world::collision_index::CollisionIndex;
+use nw_world::collision_index::{CollisionIndex, EntityStates};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -79,8 +79,8 @@ mod afflictions;
 mod afk;
 mod anti_cheat;
 mod arena_match;
-mod asset_script;
 mod attack;
+mod bag_gather;
 mod barber;
 mod block_handover;
 mod boss_phases;
@@ -133,6 +133,7 @@ mod hit_shape;
 mod housing_states;
 mod ice_pylons;
 mod influence;
+mod input_cut;
 mod input_throttle;
 pub(crate) mod instances;
 mod invasions;
@@ -142,10 +143,11 @@ mod kill_rewards;
 pub(crate) mod land_claims;
 mod layer;
 mod layer_switch;
-mod level_assets;
 mod level_boards;
 mod level_doors;
 mod level_flow;
+mod level_objects;
+mod level_scripts;
 mod linked_bosses;
 mod live_stats;
 pub mod locked_doors;
@@ -153,6 +155,7 @@ mod loot_bag;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
 mod mob_shot;
@@ -199,6 +202,7 @@ mod script_events;
 mod script_facts;
 mod script_slices;
 mod script_step;
+mod script_travel;
 mod scripts;
 mod seasonal_spawns;
 mod seasons;
@@ -217,7 +221,6 @@ mod staff;
 mod stamina;
 mod standing;
 mod stated_solids;
-mod statics;
 mod status_effects;
 mod storage_search;
 pub(crate) mod store_purchase;
@@ -234,6 +237,8 @@ pub mod transmog;
 mod travel;
 mod trial_scripts;
 mod turrets;
+mod tutorial_flow;
+mod tutorial_view;
 mod walked_floor;
 mod wallet;
 mod war_fight;
@@ -242,13 +247,15 @@ mod wars;
 mod world_event_doors;
 pub(crate) mod world_map;
 
-use asset_script::Step;
+use bag_gather::{
+    GatherCounters, bag_emptied, bag_loot, chest_gather_ended, chest_gather_started,
+    interactor_target,
+};
 use combat_status::CombatTimer;
-use encounter::{BAG_PREFIX, Order, Shove, Tutorial};
+use encounter::{Order, Shove, Tutorial};
 pub(crate) use gathering::DepletedNode;
 use gathering::{GATHERABLE_ENTITY_BASE, KeptGathers, Nodes, OpenGather};
 use gear::{Gear, HandMove, ItemReason, unix_ns};
-use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
 use members::{
     CARD_REFRESH_BUNDLES, EntityKind, MobCard, OwnCard, OwnClock, OwnPlaces, OwnTeleport, OwnTick,
@@ -263,10 +270,8 @@ pub(crate) use quest_walk::{Outcome, QuestWalk};
 use replica::{RemoteCandidate, Replica, ReplicaSource};
 use slots::Slots;
 use stamina::Stamina;
-use statics::{
-    GatherCounters, STATIC_ENTITY_BASE, StaticViews, bag_emptied, bag_loot, chest_gather_ended,
-    chest_gather_started, facet_of, interactor_target,
-};
+use tutorial_flow::{LevelStep, PlayerAt};
+use tutorial_view::{TUTORIAL_ENTITY_BASE, TutorialView};
 
 pub use attack::{Blow, INPUT_RECORD_MS};
 pub use gathering::GATHER_REACH_M;
@@ -291,7 +296,6 @@ use crate::tail_trace::{
     BundleEntity, BundlePart, EntityClock, InputPart, JoinSite, PartClock, PlayGroup, input_part,
 };
 use crate::tick_pool::map_parts;
-use nw_content::ftue_entities::{self, FACET_LEN, FtueLevel};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::progression::Progression;
 use nw_content::store::EntitlementIndexes;
@@ -686,6 +690,12 @@ pub struct WorldSettings {
 }
 
 impl WorldSettings {
+    /// How far over a sim line a player of this sim sees, m: it walks the hand-off margin past the
+    /// line and sees its interest radius from there.
+    pub(crate) fn shared_radius_m(&self) -> f32 {
+        self.interest_radius_m + self.handoff_margin_m
+    }
+
     /// The threads for `items` pieces of work when `per_thread` of them are worth a thread.
     fn threads_for(&self, items: usize, per_thread: usize) -> usize {
         self.tick_threads.min(items / per_thread).max(1)
@@ -1093,6 +1103,9 @@ struct Player {
     input_counter: Option<u16>,
     /// The server time its input records may still move its body by ([`InputTime`]).
     input_time: InputTime,
+    /// The newest record of the player's first input here, when it is run in parts
+    /// ([`SimWorld::older_inputs`]).
+    first_input_to: Option<u16>,
     /// Its body moved since the server last gave its client the body's place ([`StopSync`]).
     stop_sync: StopSync,
     /// The client's time of that record on the sim's clock ([`input_clock_after`]).
@@ -1434,13 +1447,13 @@ struct Player {
     /// Its name tag was set since its login: from then on its cards carry the name tag
     /// ([`Player::name_tag`]).
     name_tag_set: bool,
-    /// The tutorial's static level entities it sees.
-    statics: StaticViews,
-    /// The tutorial's asset entities it sees.
-    assets: AssetViews,
-    /// The solids of the asset entities it sees ([`crate::asset_solids`]): its ground stands on
+    /// The tutorial's entities it sees.
+    tutorial_view: TutorialView,
+    /// The solids of the tutorial's entities it sees ([`crate::asset_solids`]): its ground stands on
     /// them over the level's.
     solids: Option<Arc<CollisionIndex>>,
+    /// The level as it stands for this player alone, once an entity turned for it only.
+    own_level: Option<stated_solids::OwnLevel>,
     /// Its travel state: what a save keeps and the travel that runs.
     travel: travel::TravelState,
     /// Its expeditions, raids and trials ([`instances`]).
@@ -1609,6 +1622,12 @@ pub struct SimWorld {
     /// The mobs' ground: the solids of their `AI` filter and the navigation marks (the players'
     /// ground until [`Self::set_mob_ground`]).
     mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// The states that the stated solids of both grounds stand by
+    /// ([`Self::set_entity_states`]); none until then.
+    entity_states: Arc<EntityStates>,
+    /// The ground that a player's own is made from ([`stated_solids::OwnLevel`]); `None` where
+    /// the level has no stated solids.
+    stated_ground: Option<Arc<dyn StatedGround + Send + Sync>>,
     /// The floor the players walked on: where a server push may go.
     walked_floor: walked_floor::WalkedFloor,
     /// What the viewers were last sent of each player ([`replica`]).
@@ -1804,6 +1823,8 @@ pub struct SimWorld {
     ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
+    /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
+    cannon_balls: Vec<gathering::wall_cannon::FlyingBall>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
     /// The arena match of this instance sim ([`arena_match`]).
@@ -1978,8 +1999,8 @@ impl SimWorld {
         let mut stations = crafting::Stations::build(
             &content.stations,
             &content.structure_costs,
+            content.town_stations.trading_posts(),
             &content.town_props,
-            &content.station_buildings,
         );
         let claim_entities = claim_entities::ClaimEntities::place(
             &mut stations,
@@ -1988,15 +2009,10 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
-        // No player and no walk map cell is there yet: only the level collision takes it.
-        for capital in level_doors::depleted_capitals(&content.level_doors) {
-            content
-                .entity_states
-                .set(capital, nw_world::collision::SliceState::Depleted);
-        }
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
+        mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -2074,6 +2090,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
             live_shots: Vec::new(),
+            cannon_balls: Vec::new(),
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
@@ -2119,6 +2136,8 @@ impl SimWorld {
             settings,
             ids,
             mob_ground: Arc::clone(&ground),
+            entity_states: Arc::default(),
+            stated_ground: None,
             ground,
             me,
             cells: None,
@@ -2138,6 +2157,21 @@ impl SimWorld {
     /// The mobs' ground (`run::LoadedLevel::mob_ground`); set before the first cells.
     pub fn set_mob_ground(&mut self, ground: Arc<dyn Ground + Send + Sync>) {
         self.mob_ground = ground;
+    }
+
+    /// The states of this world's own that the stated solids of its grounds stand by, with the
+    /// level's depleted doors open, and the players' ground `ground` that stands by them; set
+    /// before the first player and walk map cell.
+    pub fn set_entity_states(
+        &mut self,
+        states: Arc<EntityStates>,
+        ground: Option<Arc<dyn StatedGround + Send + Sync>>,
+    ) {
+        for capital in level_doors::depleted_capitals(&self.content.level_doors) {
+            states.set(capital, nw_world::collision::SliceState::Depleted);
+        }
+        self.entity_states = states;
+        self.stated_ground = ground;
     }
 
     /// The mobs' way searches run off the tick, on `threads` threads of this world's own, over the
@@ -2325,6 +2359,7 @@ impl SimWorld {
             slots: Slots::new(),
         };
         self.spawn(arrival, motion, replication, now_ms, admit.handoffs, now_ms);
+        self.prepare_script(admit.entity);
         self.arena_arrived(admit.entity);
         self.transmog_arrived(admit.entity, admit.login);
         if admit.login {
@@ -2508,7 +2543,11 @@ impl SimWorld {
         );
         if !enters && let Some(motion) = &offer.motion {
             self.go_on_after_handoff(offer.entity, motion, arrival_position, now_ms);
+            if let Some(entity) = self.player_by_number(offer.entity) {
+                self.free_arrival(entity, now_ms);
+            }
         }
+        self.prepare_script(offer.entity);
         self.arena_arrived(offer.entity);
         self.transmog_arrived(offer.entity, false);
         if enters {
@@ -2567,6 +2606,11 @@ impl SimWorld {
             player
                 .slayer
                 .go_on_from(motion.runner.clone(), motion.counter);
+            if let Some(script) = &motion.script {
+                player
+                    .script
+                    .go_on_from(script, &self.combat.scripts, number);
+            }
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
                 player.own_spawned_ms = Some(own.spawn_ms);
@@ -2875,13 +2919,14 @@ impl SimWorld {
         let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
         player.encumbered = encumbered;
+        let level_ground = player.level_ground(&self.ground);
         let with_solids = player
             .solids
             .clone()
-            .map(|solids| LevelGround::new(&*self.ground, solids));
+            .map(|solids| LevelGround::new(&*level_ground, solids));
         let level: &dyn Ground = match &with_solids {
             Some(ground) => ground,
-            None => &*self.ground,
+            None => &*level_ground,
         };
         // The mobs' capsules stop the body as the client's ([`Self::character_bodies_near`]).
         let ground = AmongCharacters {
@@ -2928,8 +2973,7 @@ impl SimWorld {
         let mut clock_ahead = None;
         for (record, seen) in records.iter().zip(views).rev() {
             // A drawn weapon with the pad's strafe camera on strafes the stick as the keys
-            // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`;
-            // the body faces the camera with a drawn weapon, `nw_sim_core::Character::set_faces_camera`);
+            // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`);
             // with the setting off, the unchanged client's, the stick runs where it points.
             let strafes = weapon.is_some_and(|weapon| weapon.drawn)
                 && stick_strafes(player.slayer.settings());
@@ -2971,7 +3015,10 @@ impl SimWorld {
                     frame_s = input.dt_s,
                     "input record past the server's time"
                 );
-                if !first_input {
+                let of_first_input = player
+                    .first_input_to
+                    .is_some_and(|newest| !attack::counter_is_newer(counter, newest));
+                if !first_input && !of_first_input {
                     clock_ahead = Some((counter, input.dt_s));
                 }
             }
@@ -3213,11 +3260,12 @@ impl SimWorld {
         at: Position,
         look: impl FnOnce(&dyn Ground, Position, f32) -> T,
     ) -> Option<T> {
-        let solids = self.world.get::<Player>(entity)?.solids.clone();
+        let player = self.world.get::<Player>(entity)?;
+        let ground = player.level_ground(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
-        Some(match solids {
-            Some(solids) => look(&LevelGround::new(&*self.ground, solids), at, sea_level_m),
-            None => look(&*self.ground, at, sea_level_m),
+        Some(match player.solids.clone() {
+            Some(solids) => look(&LevelGround::new(&*ground, solids), at, sea_level_m),
+            None => look(&*ground, at, sea_level_m),
         })
     }
 
@@ -3243,7 +3291,12 @@ impl SimWorld {
             Placement::Stand => to,
             Placement::Drop => self
                 .over_player_ground_at(entity, to, |ground, at, sea_level_m| {
-                    nw_sim_core::out_of_solid(ground, at, sea_level_m)
+                    nw_sim_core::out_of_solid(
+                        ground,
+                        at,
+                        nw_sim_core::CapsuleShape::Default,
+                        sea_level_m,
+                    )
                 })
                 .flatten()
                 .unwrap_or(to),
@@ -3541,6 +3594,7 @@ impl SimWorld {
         for entity in self.mobs.take_respawned() {
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
+            self.mob_effects.remove(&entity);
         }
         for entity in self.mobs.take_slept() {
             self.mob_timelines.forget(entity);
@@ -3889,19 +3943,13 @@ impl SimWorld {
         let Some(quest) = self.content.tutorial_quest.clone() else {
             return;
         };
-        let (mut tutorial, orders) = Tutorial::start(
-            number,
-            quest,
-            &self.content.tutorial_level,
-            &mut self.mobs,
-            now_ms,
-        );
-        // The expansion is in the player's first achievement state.
-        if let Some(bit) = self.achievement_rules.expansion() {
-            tutorial.achievement(bit, now_ms);
-        }
+        let (tutorial, orders) =
+            Tutorial::start(number, quest, &self.content.tutorial_level, now_ms);
         if let Some(old) = self.tutorials.insert(number, tutorial) {
             old.end(&mut self.mobs);
+        }
+        if let Some(entity) = self.player_by_number(number) {
+            self.close_own_level(entity);
         }
         self.carry_out(number, orders, now_ms);
     }
@@ -3923,8 +3971,13 @@ impl SimWorld {
                 continue;
             };
             tutorial.player_alive(alive);
+            let player_at = PlayerAt {
+                position,
+                view_m: self.settings.interest_radius_m,
+                server_ms: self.server_ms,
+            };
             let mut orders =
-                tutorial.tick(&mut self.mobs, &self.content.kill_types, position, now_ms);
+                tutorial.tick(&mut self.mobs, &self.content.kill_types, player_at, now_ms);
             // Items the player already holds meet the item tasks that start later.
             let carried = self
                 .player_by_number(number)
@@ -3932,7 +3985,7 @@ impl SimWorld {
                 .and_then(|player| player.gear.as_ref().map(Gear::carried))
                 .unwrap_or_default();
             if let Some(tutorial) = self.tutorials.get_mut(&number) {
-                orders.extend(tutorial.sync_held(&held_items(&carried), &mut self.mobs, now_ms));
+                orders.extend(tutorial.sync_held(&held_items(&carried), now_ms));
             }
             self.carry_out(number, orders, now_ms);
             self.update_quest_tracker(number);
@@ -4625,7 +4678,7 @@ impl SimWorld {
                         run.script()
                             .trigger_areas
                             .iter()
-                            .filter(|area| area.volume.contains(at))
+                            .filter(|area| !area.struck && area.volume.contains(at))
                             .map(|area| area.name.as_str()),
                     );
                 }
@@ -4796,7 +4849,6 @@ impl SimWorld {
         let mut pending = orders;
         while !pending.is_empty() {
             let mut gained = Vec::new();
-            let mut set_bits = Vec::new();
             for order in pending.drain(..) {
                 if self.mob_order(entity, number, &order, now_ms) {
                     continue;
@@ -4805,29 +4857,45 @@ impl SimWorld {
                     self.place_player(entity, position, Some(facing), Placement::Drop, now_ms);
                     continue;
                 }
+                if let Order::Cast { mob, spell, cast } = order {
+                    self.show_tutorial_cast(entity, (mob, spell), cast);
+                    continue;
+                }
                 let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                     return;
                 };
                 match order {
                     Order::Achievement(id) => {
                         player.flow.set_achievement(&self.achievement_rules, &id);
-                        set_bits.extend(self.achievement_rules.bit(&id));
                     }
-                    Order::Asset(asset, step) => {
-                        tracing::debug!(player = number, asset, ?step, "level asset");
+                    Order::Level(step) => {
+                        let view = &mut player.tutorial_view;
                         match step {
-                            Step::Show => {
-                                player.assets.show(asset, asset_gde_ref(number, asset));
+                            LevelStep::Show(index, states) => {
+                                let entities = &self.content.tutorial_level.entities;
+                                view.show((number, index), entities[index].card, states);
                             }
-                            Step::Cast(cast) => {
-                                let gde_ref = spell_gde_ref(number, asset, cast.number);
-                                player.assets.cast(asset, gde_ref, cast);
-                            }
-                            Step::Change(change) => player.assets.change(asset, change),
-                            Step::Hide => player.assets.hide(asset),
+                            LevelStep::Change(index, members) => view.change(index, members),
+                            LevelStep::Hide(index) => view.hide(index),
+                            LevelStep::Creature { .. } | LevelStep::MovePlayer(..) => {}
                         }
-                        player.solids = self.content.asset_solids.shown(player.assets.indices());
+                        player.solids = self
+                            .content
+                            .asset_solids
+                            .shown(player.tutorial_view.indices());
                     }
+                    Order::FillBag(index) => {
+                        // Retail sends the bag's container contents ~300 ms after its card;
+                        // the client refuses a take-all on an empty container.
+                        let items = player
+                            .backstory
+                            .as_deref()
+                            .map(|backstory| self.content.kits.bag(backstory))
+                            .unwrap_or_default();
+                        let loot = bag_loot(player.character, items);
+                        player.tutorial_view.change(index, loot);
+                    }
+                    Order::EndCast(cast) => player.tutorial_view.hide_cast(cast),
                     Order::RemoveItem(id, count) => {
                         if let Some(gear) = player.gear.as_mut() {
                             remove_quest_item(gear, &id, count, unix_ns(self.server_ms));
@@ -4859,31 +4927,6 @@ impl SimWorld {
                             tracing::warn!(player = number, item = %id, "tutorial item not given");
                         }
                     }
-                    Order::ShowIsland => {
-                        let statics = &self.content.tutorial_level.statics;
-                        player.statics.show_island(statics);
-                        // Retail sends the bag's container contents ~300 ms after its card;
-                        // the client refuses a take-all on an empty container.
-                        let items = player
-                            .backstory
-                            .as_deref()
-                            .map(|backstory| self.content.kits.bag(backstory))
-                            .unwrap_or_default();
-                        let loot = bag_loot(player.character, items);
-                        player.statics.queue(statics, &BAG_PREFIX, loot);
-                    }
-                    Order::StaticChange(prefix, change) => {
-                        player.statics.change(
-                            &self.content.tutorial_level.statics,
-                            &prefix,
-                            change,
-                        );
-                    }
-                    Order::HideStatic(prefix) => {
-                        player
-                            .statics
-                            .hide(&self.content.tutorial_level.statics, &prefix);
-                    }
                     Order::AcceptGather(request) => {
                         let accept = gather_answer(
                             number,
@@ -4896,7 +4939,7 @@ impl SimWorld {
                             chest_gather_started(request.target_entity, &mut player.gathers);
                         player.extra_members.extend(started);
                     }
-                    Order::EndGather(request) => {
+                    Order::EndGather(request, at) => {
                         let end = gather_end(number, request);
                         send_now(&mut self.combat_messages, &player.connection, &end);
                         let ended = chest_gather_ended(request.target_entity, &mut player.gathers);
@@ -4908,7 +4951,7 @@ impl SimWorld {
                         let version = player.list_version;
                         let tracked = player.loot.track_opened(
                             request.target,
-                            encounter::CHEST_AT,
+                            at,
                             self.server_ms,
                             self.server_ms.saturating_add(encounter::CHEST_LOCKOUT_MS),
                             version,
@@ -4942,6 +4985,7 @@ impl SimWorld {
                         send_now(&mut self.combat_messages, &player.connection, &[blow]);
                     }
                     Order::MoveTo(..)
+                    | Order::Cast { .. }
                     | Order::PlayMove { .. }
                     | Order::Swing { .. }
                     | Order::Shove { .. } => {}
@@ -4950,9 +4994,6 @@ impl SimWorld {
             let Some(tutorial) = self.tutorials.get_mut(&number) else {
                 break;
             };
-            for bit in set_bits {
-                tutorial.achievement(bit, now_ms);
-            }
             for (id, quantity) in &gained {
                 pending.extend(tutorial.event(
                     Event::ItemGained {
@@ -5053,6 +5094,7 @@ impl SimWorld {
         self.cancel_camp_build(entity, interaction);
         self.rest_interaction_ended(entity, interaction);
         self.turret_interaction_ended(entity, interaction);
+        self.gate_interaction_ended(entity, interaction);
         self.outpost_rush_shed_closed(entity, Some(interaction));
         self.leave_station(entity, interaction);
         self.close_container(entity);
@@ -5183,6 +5225,10 @@ impl SimWorld {
             .of_interaction(request.target_entity, request.gatherable);
         player.open_interaction = (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
         self.mount_interaction(entity, now_ms);
+        // An object of an instance's level script can have any kind (its NPCs are talked to).
+        if self.gate_interaction(entity, number, request, name) {
+            return;
+        }
         match request.kind {
             TALK_KIND => self.talk(entity, number, request, name, now_ms),
             TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
@@ -5627,10 +5673,20 @@ impl SimWorld {
         let Some(run) = self.tutorials.get_mut(&number) else {
             return Ok(());
         };
-        run.client_message(&message, now_ms);
+        let passed = match &message {
+            ClientFacetMsg::TriggerAreaPassthrough { entity, .. } => {
+                Some(nw_messages::facet_of_raw_id(entity))
+            }
+            _ => None,
+        };
         let mobs = &mut self.mobs;
         let orders = match message {
-            ClientFacetMsg::QteCompleted { .. } => run.lesson_done(mobs, now_ms),
+            ClientFacetMsg::QteCompleted { sequence, .. } => {
+                run.lesson_done(sequence, mobs, now_ms)
+            }
+            ClientFacetMsg::TriggerAreaPassthrough { entity, .. } => {
+                run.passed(&entity, mobs, now_ms)
+            }
             ClientFacetMsg::CinematicStarted { cinematic, .. } => {
                 run.event(Event::CinematicStarted(cinematic), mobs, now_ms)
             }
@@ -5646,23 +5702,20 @@ impl SimWorld {
             ClientFacetMsg::EquipItem { .. } => equipped
                 .map(|item| run.event(Event::Equipped(&item), mobs, now_ms))
                 .unwrap_or_default(),
-            ClientFacetMsg::TakeAllItems { container, .. } if run.take_bag(&container, now_ms) => {
+            ClientFacetMsg::TakeAllItems { container, .. } => {
+                let Some((bag, facet, goes)) = run.take_bag(&container, mobs, now_ms) else {
+                    return Ok(());
+                };
                 let items = backstory
                     .as_deref()
                     .map(|backstory| self.content.kits.bag(backstory))
                     .unwrap_or_default();
-                player.statics.queue(
-                    &self.content.tutorial_level.statics,
-                    &BAG_PREFIX,
-                    bag_emptied(items.len()),
-                );
-                player
-                    .extra_members
-                    .push(interactor_target(facet_of(&BAG_PREFIX)));
-                let mut orders: Vec<Order> = items
+                player.tutorial_view.change(bag, bag_emptied(items.len()));
+                player.extra_members.push(interactor_target(facet));
+                let given = items
                     .iter()
-                    .map(|item| Order::GiveItem(item.item_id.clone(), 1))
-                    .collect();
+                    .map(|item| Order::GiveItem(item.item_id.clone(), 1));
+                let mut orders: Vec<Order> = goes.into_iter().chain(given).collect();
                 let item_ids: Vec<&str> = items.iter().map(|item| item.item_id.as_str()).collect();
                 orders.extend(run.event(Event::ContainerLooted { items: &item_ids }, mobs, now_ms));
                 orders
@@ -5670,6 +5723,9 @@ impl SimWorld {
             _ => Vec::new(),
         };
         self.carry_out(number, orders, now_ms);
+        if let Some(passed) = passed {
+            self.entity_passed(entity, passed, now_ms);
+        }
         Ok(())
     }
 
@@ -5695,11 +5751,17 @@ impl SimWorld {
             if starts.len() == most {
                 break;
             }
-            // A dead player stays until its respawn: the next sim could not revive it.
+            // A dead player stays until its respawn: the next sim could not revive it. One that
+            // gathers or homes stays until that ends: the next sim does not know of it.
             if player.frozen
                 || now_ms < player.no_handoff_before_ms
                 || vitals.health.is_dead()
                 || travel::moved_by_server(&player)
+                || player.script.homes()
+                || self
+                    .open_gathers
+                    .iter()
+                    .any(|gather| gather.ends_for(player.number))
             {
                 continue;
             }
@@ -5713,9 +5775,13 @@ impl SimWorld {
             };
             player.frozen = true;
             let carried = quests_of(quests, now_ms, &player);
+            let mut offer = handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode);
+            if let Some(motion) = &mut offer.motion {
+                motion.script = player.script.carried(&self.combat.scripts, player.number);
+            }
             starts.push(HandoffStart {
                 target: target.clone(),
-                offer: handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode),
+                offer,
             });
         }
         starts
@@ -6222,7 +6288,6 @@ impl SimWorld {
             positions,
             cards,
             mob_looks: &content.mob_looks,
-            level: &content.tutorial_level,
             nodes: &self.nodes,
             encounter_roots: &self.encounter_roots,
             encounter_objects: &self.encounter_objects,
@@ -6322,7 +6387,7 @@ impl SimWorld {
         }
         abilities.restore_cooldowns(
             &arrival.progression.ability_cooldowns,
-            (self.last_now_ms, self.server_ms),
+            (self.server_ms_at, self.server_ms),
         );
         let arrival_masteries = tradeskill::arrival_masteries(
             &arrival.progression.masteries,
@@ -6406,6 +6471,7 @@ impl SimWorld {
                     },
                     input_counter: None,
                     input_time: InputTime::default(),
+                    first_input_to: None,
                     stop_sync: StopSync::default(),
                     script: script_step::PlayerScript::default(),
                     input_clock_ms: None,
@@ -6638,9 +6704,9 @@ impl SimWorld {
                     ended_gather: None,
                     name_tag_gather: None,
                     name_tag_set: false,
-                    statics: StaticViews::default(),
-                    assets: AssetViews::default(),
+                    tutorial_view: TutorialView::default(),
                     solids: None,
+                    own_level: None,
                     arena: instances::ArenaPlayer::of(arrival.progression.arena.clone()),
                     season,
                     war: wars::WarView::default(),
@@ -6913,17 +6979,10 @@ impl SimWorld {
     /// How far a push of player `entity` from `from` toward `to` goes: over the floor the
     /// players walked, to the first wall of its ground (the level's and the solids it sees).
     fn push_reach(&self, entity: Entity, from: Position, to: Position) -> Position {
-        let solids = self
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone());
-        match solids {
-            Some(solids) => {
-                self.walked_floor
-                    .reach(from, to, &LevelGround::new(&*self.ground, solids))
-            }
-            None => self.walked_floor.reach(from, to, &*self.ground),
-        }
+        self.over_player_ground_at(entity, from, |ground, from, _| {
+            self.walked_floor.reach(from, to, ground)
+        })
+        .unwrap_or(from)
     }
 }
 
@@ -6934,8 +6993,6 @@ struct Neighbourhood<'a> {
     positions: HashMap<u64, Position>,
     cards: HashMap<u64, MobCard>,
     mob_looks: &'a MobLooks,
-    /// The tutorial level's static and asset entities.
-    level: &'a FtueLevel,
     /// The open world's gather nodes.
     nodes: &'a Nodes,
     /// The open world's encounter roots.
@@ -7047,8 +7104,7 @@ impl Neighbourhood<'_> {
                     .collect()
             };
             if !positions_only() && vitals.spawned && !hold_world {
-                numbers.extend(player.statics.numbers());
-                numbers.extend(player.assets.numbers());
+                numbers.extend(player.tutorial_view.numbers());
                 numbers.extend(self.nodes.numbers_near(own_position, self.view_radius_m));
                 numbers.extend(
                     self.encounter_roots
@@ -7773,17 +7829,6 @@ impl Neighbourhood<'_> {
                 });
             }
             parts.bundle(BundlePart::Own);
-            let statics_ids = player.flow.phase_id().map(|phase_id| {
-                let player_gde_ref = raw_id_of_entity(own);
-                let mut player_facet = [0; FACET_LEN];
-                player_facet.copy_from_slice(&player_gde_ref[..FACET_LEN]);
-                player_facet.reverse();
-                ftue_entities::SessionIds {
-                    player_gde_ref,
-                    player_facet,
-                    phase_id,
-                }
-            });
             let mut kinds = EntityClock::new();
             for number in numbers {
                 if (music::PERFORMANCE_ENTITY_BASE..crafting::STATION_ENTITY_BASE).contains(&number)
@@ -7849,7 +7894,7 @@ impl Neighbourhood<'_> {
                     }
                     continue;
                 }
-                if (GATHERABLE_ENTITY_BASE..STATIC_ENTITY_BASE).contains(&number) {
+                if (GATHERABLE_ENTITY_BASE..TUTORIAL_ENTITY_BASE).contains(&number) {
                     kinds.at(BundleEntity::Nodes);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
@@ -7916,18 +7961,14 @@ impl Neighbourhood<'_> {
                     }));
                     continue;
                 }
-                if number >= STATIC_ENTITY_BASE {
-                    kinds.at(BundleEntity::Statics);
-                    let (Some(ids), Some(slot)) = (statics_ids, player.slots.slot(number)) else {
+                if number >= TUTORIAL_ENTITY_BASE {
+                    kinds.at(BundleEntity::Tutorial);
+                    let (Some(phase), Some(slot)) =
+                        (player.flow.phase_id(), player.slots.slot(number))
+                    else {
                         continue;
                     };
-                    groups.extend(if number >= ASSET_ENTITY_BASE {
-                        player.assets.group(number, slot, self.level, &ids)
-                    } else {
-                        player
-                            .statics
-                            .group(number, slot, &self.level.statics, &ids)
-                    });
+                    groups.extend(player.tutorial_view.group(number, slot, phase));
                     continue;
                 }
                 let seen = match (self.cards.get(&number), self.positions.get(&number)) {
@@ -8170,6 +8211,7 @@ fn handoff_offer(
             counter: player.input_counter,
             body: player.tracked.carried(),
             runner: player.slayer.carried(),
+            script: None,
             mount: player.mount.carried_motion(),
             own: player.own_spawned_ms.map(|spawn_ms| OwnStream {
                 spawn_ms,
@@ -8542,6 +8584,22 @@ pub(crate) mod tests {
             position: [x, 10.0, 50.0],
             ..VitalsSpawn::default()
         }
+    }
+
+    /// The look of vitals id `vitals_id` alone, whose body stands `body_s` after its death and
+    /// `skinned_body_s` after it is skinned.
+    pub(super) fn looks_with_body(
+        vitals_id: u32,
+        body_s: f32,
+        skinned_body_s: f32,
+    ) -> crate::player_content::MobLooks {
+        let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&format!(
+            r#"[{{"vitals_id":{vitals_id},"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
+                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "drawn_members":[],"body_s":{body_s},"skinned_body_s":{skinned_body_s}}}]"#
+        ))
+        .expect("table");
+        crate::player_content::MobLooks::of(&prefabs).0
     }
 
     /// A world of `sim-a` with the test mob spawns `spawns`.
@@ -9209,7 +9267,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB)
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -10396,6 +10454,7 @@ pub(crate) mod tests {
                     INTRO_UNLOCK_BIT,
                 )]),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -10525,6 +10584,7 @@ pub(crate) mod tests {
             Arc::new(PlayerContent {
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -10532,19 +10592,16 @@ pub(crate) mod tests {
         let who = connection(1);
         // The player stands at the chest it opens: the looted entry stays listed within the
         // loot container's 80 m (finding D11, retail newchar 2026-09-18 216.86 s to 282.33 s).
-        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
-        admit.position = Point::from(encounter::CHEST_AT);
+        let mut admit = admit_at(1, tutorial_flow::tests::CHEST_AT[0], true);
+        admit.position = Point::from(Position::of_point(tutorial_flow::tests::CHEST_AT));
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let spawn_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, spawn_at);
         world.heard_from(&who);
         let pressed_at = spawn_at + 33;
-        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
-        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
-            .copy_from_slice(&encounter::CHEST_PREFIX);
         let request = InteractionRequest {
-            target,
-            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            target: encounter::tests::named(tutorial_flow::tests::CHEST_ID),
+            target_entity: tutorial_flow::tests::CHEST_ID,
             interaction: 7,
             kind: 14,
             gatherable: None,
@@ -10714,23 +10771,21 @@ pub(crate) mod tests {
             Arc::new(PlayerContent {
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
         world.set_table(&table(&["sim-a"])).expect("table");
         let who = connection(1);
-        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
-        admit.position = Point::from(encounter::CHEST_AT);
+        let mut admit = admit_at(1, tutorial_flow::tests::CHEST_AT[0], true);
+        admit.position = Point::from(Position::of_point(tutorial_flow::tests::CHEST_AT));
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let spawn_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, spawn_at);
         world.heard_from(&who);
-        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
-        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
-            .copy_from_slice(&encounter::CHEST_PREFIX);
         let request = InteractionRequest {
-            target,
-            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            target: encounter::tests::named(tutorial_flow::tests::CHEST_ID),
+            target_entity: tutorial_flow::tests::CHEST_ID,
             interaction: 7,
             kind: 14,
             gatherable: None,
@@ -11261,8 +11316,14 @@ pub(crate) mod tests {
         const CRAFT_MS: u64 = 1_057;
         const TICK_MS: u64 = 33;
         const SKIN_MS: u64 = 7_500;
+        const SKINNED_BODY_MS: u64 = 5_500;
+        const SKINNED_BODY_S: f32 = 5.5;
+        const BODY_S: f32 = 305.6;
         const LETHAL: u32 = 100_000;
         let mut world = beach_world();
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(lowercase_crc32(TEST_MOB), BODY_S, SKINNED_BODY_S);
+        world.content = Arc::new(content);
         let who = connection(1);
         let entity = world.by_connection[&who];
         let mut now = NOW + OWN_CARD_DELAY_MS;
@@ -11523,11 +11584,7 @@ pub(crate) mod tests {
         assert_eq!(holds(&world, PORK), 1, "the quest drop");
         let shown = |world: &SimWorld| world.mobs.corpses().any(|(mob, _)| mob == boar);
         assert!(shown(&world), "a skinned corpse stays a while");
-        step(
-            &mut world,
-            &mut now,
-            nw_content::corpse_times::SKINNED_CORPSE_MS,
-        );
+        step(&mut world, &mut now, SKINNED_BODY_MS);
         assert!(!shown(&world), "then it goes");
 
         // The Light Ration at the campfire, then the turn-in at Aelstrom.
@@ -11980,7 +12037,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             encounter::tests::sailor_vitals()
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -11997,6 +12054,7 @@ pub(crate) mod tests {
                 mob_looks,
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -12024,7 +12082,7 @@ pub(crate) mod tests {
             sailor_cards(&output.messages, &owner).is_empty(),
             "the first sailor comes later, as on retail"
         );
-        let card_at = NOW + encounter::FIRST_SAILOR_DELAY_MS;
+        let card_at = NOW + tutorial_flow::tests::FIRST_SAILOR_MS;
         let output = tick(&mut world, card_at + 33);
         let first = sailor_cards(&output.messages, &owner);
         assert_eq!(first.len(), 1, "the owner sees its waiting sailor");
@@ -12050,7 +12108,7 @@ pub(crate) mod tests {
                 &owner,
                 ClientFacetMsg::QteCompleted {
                     header,
-                    sequence: 0,
+                    sequence: tutorial_flow::tests::LESSON,
                 },
                 card_at,
             )
@@ -12059,7 +12117,7 @@ pub(crate) mod tests {
         let max = sailor.health.max();
         sailor.health.take(max);
         let mut seen = Vec::new();
-        let last_step = 5 + encounter::LAST_SAILOR_DELAY_MS / 33;
+        let last_step = 5 + tutorial_flow::tests::LAST_SAILOR_MS / 33;
         for step in 2..last_step {
             let output = tick(&mut world, card_at + 33 * step);
             seen.extend(sailor_cards(&output.messages, &owner));
@@ -13943,7 +14001,7 @@ pub(crate) mod tests {
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,
                 "first_members":[{{"component":5,"class":{},"body":"{body}"}}],
-                "death_members":[],"seen":1}}]"#,
+                "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB),
             nw_messages::ALC_TYPE_INDEX
         );
@@ -14509,6 +14567,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// The wire value of the first slot's state `state`.
+    fn wire_state(state: u64) -> Vec<u8> {
+        vec![u8::try_from(state).expect("a one byte state")]
+    }
+
     /// [`runner_world`] over the combat data `data` (its weapon and stance rows).
     fn runner_world_over(data: nw_content::combat::CombatData) -> SimWorld {
         let combat = crate::config::tests::committed().combat_settings(
@@ -14522,22 +14585,18 @@ pub(crate) mod tests {
 
     #[test]
     fn the_script_runner_gives_the_own_state_the_client_s_stand_then_its_sprint_start() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
         const RECORDS: u16 = 30;
         const FRAME_MS: u64 = 33;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
         // With the weapon away, the first record of a move key starts `Nav_Start` and then, in
         // the next resolve pass, `Sprint_Start` over it, as the client plays (live try
         // 2026-12-03, record 869).
-        let (idle, moving) = (wire_state("Idle"), wire_state("Sprint_Start"));
+        let (idle, moving) = (
+            wire_state(slayer::body_state::IDLE),
+            wire_state(slayer::body_state::SPRINT),
+        );
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
         let a = connection(1);
@@ -14588,7 +14647,6 @@ pub(crate) mod tests {
     /// keyboard (forward key) and with the pad (left stick), the weapon away: the sprint's stop.
     #[test]
     fn a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14601,13 +14659,10 @@ pub(crate) mod tests {
         /// The offset of an `IfFragmentDone` with no `ExitOffsetSeconds`. Observed (client build
         /// 25810808): the test's maker `FUN_142c120c0` sets 0.2 s.
         const UNNAMED_EXIT_OFFSET_MS: u64 = 200;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (stop, idle) = (wire_state("Nav_Stop"), wire_state("Idle"));
+        let (stop, idle) = (
+            wire_state(slayer::body_state::NAV),
+            wire_state(slayer::body_state::IDLE),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             join(&mut world, 1, 0.0);
@@ -14671,7 +14726,6 @@ pub(crate) mod tests {
     /// `Sprint_Start` to `Idle` and held the body still. With the keyboard and with the pad.
     #[test]
     fn a_short_run_let_go_in_its_sprint_start_stops_with_the_stop_and_slides() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14682,13 +14736,10 @@ pub(crate) mod tests {
         const FRAME_MS: u64 = 33;
         /// The least slide after the release: the client's own went on 0.26 m and more.
         const LEAST_SLIDE_M: f32 = 0.1;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
+        let (start, stop) = (
+            wire_state(slayer::body_state::SPRINT),
+            wire_state(slayer::body_state::NAV),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             // inside the level: at x 0 a step west leaves it
@@ -16203,7 +16254,7 @@ pub(crate) mod tests {
 
         let request = InteractionRequest {
             target: bag,
-            target_entity: statics::facet_of(&bag[..8].try_into().expect("prefix")),
+            target_entity: nw_messages::facet_of_raw_id(&bag),
             interaction: INTERACTION,
             kind: LOOT_KIND,
             gatherable: None,
@@ -18848,8 +18899,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_shown_fog_wall_stops_a_push_and_a_hidden_one_does_not() {
-        use nw_content::ftue_entities::AssetEntity;
         use nw_world::collision::{Body, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::tutorial_level::{EntityCard, TutorialEntity, TutorialLevel};
         /// The fog wall 3 m east of the start, 0.5 m thick and 10 m long, 4 m high.
         const WALL_EAST_M: f32 = 3.0;
         let start = TUTORIAL_START_ON_SHIP;
@@ -18875,19 +18926,28 @@ pub(crate) mod tests {
             ..LevelCollision::default()
         };
         let mut content = PlayerContent::default();
-        content.tutorial_level.assets = vec![AssetEntity {
-            asset: [7; 16],
-            asset_sub_id: 2,
-            retail_gde_ref: [0; 16],
-            position: Some(wall),
-            spawns: Vec::new(),
-            changes: Vec::new(),
-            despawns: Vec::new(),
-        }];
+        let card = EntityCard::Asset {
+            id: [7; 16],
+            sub_id: 2,
+        };
+        content.tutorial_level = Arc::new(TutorialLevel {
+            entities: vec![TutorialEntity {
+                slice: "fogwall.dynamicslice".to_owned(),
+                card,
+                position: wall,
+                stands: false,
+                sent: true,
+                aoi_radius_m: None,
+                states: Vec::new(),
+                cues: Vec::new(),
+                encounter: None,
+            }],
+            creatures: Vec::new(),
+        });
         content.asset_solids = crate::asset_solids::AssetSolids::of(
             &collision,
             &Arc::new(CollisionIndex::new(collision.clone())),
-            &content.tutorial_level.assets,
+            &content.tutorial_level.entities,
         );
         let mut world = tutorial_world_with(ship_ground(), Arc::new(content));
         let entity = world.player_by_number(1).expect("player");
@@ -18903,13 +18963,119 @@ pub(crate) mod tests {
             x: start.x + 2.0 * WALL_EAST_M,
             ..start
         };
-        world.carry_out(1, vec![Order::Asset(0, Step::Show)], NOW);
+        world.carry_out(1, vec![Order::Level(LevelStep::Show(0, Vec::new()))], NOW);
         let stopped = world.push_reach(entity, start, to);
         assert!(stopped.x < wall[0], "the wall stops it: {stopped:?}");
-        world.carry_out(1, vec![Order::Asset(0, Step::Hide)], NOW);
+        world.carry_out(1, vec![Order::Level(LevelStep::Hide(0))], NOW);
         assert!(
             (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3,
             "no wall once hidden"
+        );
+    }
+
+    /// The temple door (entity `07b34072012c80ab`): a player that passed its trigger area walks
+    /// through its wall from 3.85 s on (retail newchar 2026-09-18: inside the wall's space 4.26 s
+    /// after the message 560), and the wall stays for the other players of the level.
+    #[test]
+    fn a_passed_door_opens_for_its_player_alone() {
+        use nw_world::collision::{
+            Body, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, SliceState, SolidsTurn,
+            Stands, StateTimeline, StatedBody, TimedSolids,
+        };
+        const DOOR: [u8; nw_messages::RAW_ID_LEN] = [
+            0x07, 0xb3, 0x40, 0x72, 0x01, 0x2c, 0x80, 0xab, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        /// When the door's timeline turns its wall off, s.
+        const OPEN_S: f32 = 3.85;
+        /// From the message to the open wall: the timeline's clock and [`OPEN_S`], ms.
+        const OPEN_MS: u64 = 33 + 3_850;
+        /// The wall 3 m east of the start, 0.5 m thick, 10 m long and 4 m high.
+        const WALL_EAST_M: f32 = 3.0;
+        const WALL_HALF_EXTENTS_M: [f32; 3] = [0.25, 5.0, 2.0];
+        const FLOOR_STEP_M: f32 = 0.25;
+        let start = TUTORIAL_START_ON_SHIP;
+        let door = nw_messages::facet_of_raw_id(&DOOR);
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = start.x + WALL_EAST_M;
+        place[1][3] = start.y;
+        place[2][3] = start.z + WALL_HALF_EXTENTS_M[2];
+        let index = Arc::new(CollisionIndex::new(LevelCollision {
+            level: TUTORIAL_LEVEL.folder.to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: WALL_HALF_EXTENTS_M,
+            }],
+            bodies: vec![Body { geometry: 0, place }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: door,
+                    state: SliceState::Healthy,
+                },
+            }],
+            timelines: vec![StateTimeline {
+                entity: door,
+                solids: vec![TimedSolids {
+                    bodies: vec![BodySource::Level(0)],
+                    turns: vec![SolidsTurn {
+                        at_s: OPEN_S,
+                        stands: false,
+                    }],
+                }],
+                teleports: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        }));
+        let ground = Arc::new(LevelGround::new(FlatGround(start.z), Arc::clone(&index)));
+        let content = PlayerContent {
+            tutorial_quest: Some(encounter::tests::tree()),
+            ..PlayerContent::default()
+        };
+        let mut world = tutorial_world_with(
+            Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
+            Arc::new(content),
+        );
+        world.set_entity_states(Arc::clone(index.entity_states()), Some(ground));
+        let mut other = admit_at(2, TUTORIAL_START.x, true);
+        other.position = Point::from(TUTORIAL_START);
+        world.admit(&other, NOW, SERVER_TIME).expect("admit");
+        let to = Position {
+            x: start.x + 2.0 * WALL_EAST_M,
+            ..start
+        };
+        let mut floor = start;
+        while floor.x <= to.x {
+            world.walked_floor.walked(floor);
+            floor.x += FLOOR_STEP_M;
+        }
+        let goes_through = |world: &SimWorld, number: u64| {
+            let entity = world.by_connection[&connection(number)];
+            (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3
+        };
+        let pass = |world: &mut SimWorld, at_ms: u64| {
+            let message = ClientFacetMsg::TriggerAreaPassthrough {
+                header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                entity: DOOR,
+                entity_facet: door,
+                extra: 0,
+            };
+            world
+                .facet_message(&connection(1), message, at_ms)
+                .expect("passed");
+        };
+        assert!(!goes_through(&world, 1), "the wall stands at first");
+        pass(&mut world, NOW);
+        world.timeline_steps_due(NOW + OPEN_MS - 1);
+        assert!(!goes_through(&world, 1), "closed until its time");
+        // a second pass does not start the timeline again.
+        pass(&mut world, NOW + OPEN_MS - 1);
+        world.timeline_steps_due(NOW + OPEN_MS);
+        assert!(goes_through(&world, 1), "open for the player that passed");
+        assert!(!goes_through(&world, 2), "closed for the other player");
+        let entity = world.player_by_number(1).expect("player");
+        world.close_own_level(entity);
+        assert!(
+            !goes_through(&world, 1),
+            "closed when its tutorial starts anew"
         );
     }
 
@@ -18920,8 +19086,9 @@ pub(crate) mod tests {
         /// The step of a place in retail's own state, m.
         const PLACE_STEP_M: f32 = 1.0 / 64.0;
         let mut world = tutorial_world_on(Arc::new(FlatGround(WATER_SEABED_M)));
-        let water = encounter::WATER_AT;
-        world.carry_out(1, vec![Order::MoveTo(water, encounter::WATER_FACING)], NOW);
+        let water = Position::of_point(tutorial_flow::tests::WATER_AT);
+        let facing = tutorial_flow::tests::WATER_YAW;
+        world.carry_out(1, vec![Order::MoveTo(water, facing)], NOW);
         assert_eq!(body_of_first(&world), water);
         let swim = nw_sim_core::character::swim_floor(OCEAN_LEVEL_M);
         let mut shown: std::collections::VecDeque<Position> =

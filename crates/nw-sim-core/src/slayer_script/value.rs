@@ -3,6 +3,8 @@
 //! [`nw_content::player_script::Node::Op`].
 
 use nw_content::player_script::{Condition, FlagKind, TextId};
+use safe_arch::{get_f32_from_m128_s, reciprocal_m128_s, reciprocal_sqrt_m128_s, set_m128_s};
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::library::Library;
@@ -18,7 +20,7 @@ const FLOAT_BYTES: u32 = 4;
 const SIGN_BIT_32: u32 = 31;
 
 /// Where an address points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Region {
     /// An object of the host.
     Object(ObjectId),
@@ -35,7 +37,7 @@ pub enum Region {
 }
 
 /// An address: a region and an offset in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Address {
     /// The region.
     pub region: Region,
@@ -55,7 +57,7 @@ impl Address {
 }
 
 /// Code the script can call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Code {
     /// A function of the program, by address.
     Function(u64),
@@ -67,7 +69,7 @@ pub enum Code {
 }
 
 /// The flags an instruction left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Flags {
     /// The result is 0 (or the compared values are equal).
     pub zero: bool,
@@ -157,7 +159,7 @@ impl Flags {
 }
 
 /// A value: bits, an address, code, flags, or a value the function only keeps for its caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Value {
     /// Up to 128 bits (an integer, float bits, or a vector).
     Bits(u128),
@@ -206,7 +208,7 @@ fn marks_of(bits: u128) -> Option<i64> {
 
 /// The lanes of a [`Value::Lanes`]: each is bits or a half of one of at most two qword values
 /// that hold no bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Lanes {
     wholes: [Whole; WHOLES],
     lanes: [Lane; FLOAT_LANES],
@@ -216,7 +218,7 @@ pub struct Lanes {
 const WHOLES: usize = 2;
 
 /// A 32-bit lane of a [`Value::Lanes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Lane {
     /// 32 bits.
     Bits(u32),
@@ -227,7 +229,7 @@ enum Lane {
 }
 
 /// A qword value that holds no bits, whose halves the lanes of a vector hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Whole {
     /// An address.
     Address(Address),
@@ -804,7 +806,7 @@ pub enum Instruction {
     LessPacked,
     /// Four floats sqrt(a).
     SquareRootPacked,
-    /// Four floats 1 / sqrt(a).
+    /// Four floats 1 / sqrt(a), as roughly as the processor gives them.
     ReciprocalSquareRootPacked,
     /// Four 32-bit integers of a as floats.
     IntegersToFloats,
@@ -910,7 +912,7 @@ pub enum Instruction {
     DoublesToFloats,
     /// The sign bits of the two doubles of a.
     DoubleSignMask,
-    /// a with its low float 1 / sqrt of the low float of b.
+    /// a with its low float 1 / sqrt of the low float of b, as roughly as the processor gives it.
     ReciprocalSquareRootScalar,
     /// The smaller of each float of a and b.
     MinimumPacked,
@@ -1247,6 +1249,15 @@ impl Instruction {
                         first.offset.wrapping_sub(second.offset) as u128 & mask(size),
                     ));
                 }
+                // The low four bytes of two ends of one list give its byte count (Observed:
+                // `FUN_1461eae70` counts its list of flags so).
+                (Value::LowAddress(first), Value::LowAddress(second))
+                    if self == Self::Sub && size == DWORD && first.region == second.region =>
+                {
+                    return Ok(Value::Bits(
+                        first.offset.wrapping_sub(second.offset) as u128 & mask(size),
+                    ));
+                }
                 (Value::Address(first), Value::Address(second)) if self == Self::Sub => {
                     return Ok(Value::Difference(first, second));
                 }
@@ -1354,7 +1365,7 @@ impl Instruction {
             }
             Self::SquareRootPacked => of_lanes(lanes(bits(0)?).map(f32::sqrt)),
             Self::ReciprocalSquareRootPacked => {
-                of_lanes(lanes(bits(0)?).map(|value| value.sqrt().recip()))
+                of_lanes(lanes(bits(0)?).map(rough_reciprocal_square_root))
             }
             Self::IntegersToFloats => {
                 of_lanes(lanes(bits(0)?).map(|value| value.to_bits() as i32 as f32))
@@ -1439,7 +1450,7 @@ impl Instruction {
                     u128::BITS - 1 - value.leading_zeros()
                 })
             }
-            Self::ReciprocalPacked => of_lanes(lanes(bits(0)?).map(f32::recip)),
+            Self::ReciprocalPacked => of_lanes(lanes(bits(0)?).map(rough_reciprocal)),
             // The qword moves keep each half whole, so a pointer stays a pointer.
             Self::UnpackLowHalves | Self::MoveLowToHigh | Self::UnpackHighHalves => {
                 let half = i64::from(self == Self::UnpackHighHalves);
@@ -1605,7 +1616,9 @@ impl Instruction {
                 let half_width = QWORD * BITS_PER_BYTE;
                 (value >> (half_width - 1) & 1) | (value >> (2 * half_width - 1) & 1) << 1
             }
-            Self::ReciprocalSquareRootScalar => scalar(bits(0)?, bits(1)?, |_, b| b.sqrt().recip()),
+            Self::ReciprocalSquareRootScalar => {
+                scalar(bits(0)?, bits(1)?, |_, b| rough_reciprocal_square_root(b))
+            }
             // minps and maxps give the second value when either is not a number or both are 0.
             Self::MinimumPacked => packed(bits(0)?, bits(1)?, |a, b| if a < b { a } else { b }),
             Self::MaximumPacked => packed(bits(0)?, bits(1)?, |a, b| if a > b { a } else { b }),
@@ -1688,6 +1701,18 @@ fn packed(first: u128, second: u128, operation: impl Fn(f32, f32) -> f32) -> u12
     of_lanes(std::array::from_fn(|number| {
         operation(first[number], second[number])
     }))
+}
+
+/// 1 / sqrt(`value`) as the client's program gets it: `rsqrtss` and `rsqrtps` answer from a table
+/// of the processor, up to 1.5 / 4096 off, and the script compares angles that are nearer than that
+fn rough_reciprocal_square_root(value: f32) -> f32 {
+    get_f32_from_m128_s(reciprocal_sqrt_m128_s(set_m128_s(value)))
+}
+
+/// 1 / `value` as the client's program gets it (`rcpps`), as rough as
+/// [`rough_reciprocal_square_root`]
+fn rough_reciprocal(value: f32) -> f32 {
+    get_f32_from_m128_s(reciprocal_m128_s(set_m128_s(value)))
 }
 
 #[cfg(test)]
@@ -1822,6 +1847,23 @@ mod tests {
         let mixed = apply(Instruction::Xor, stretched, node(2, 0x40)).unwrap();
         let unmarked = apply(Instruction::And, mixed, Value::Bits(UNMARK)).unwrap();
         assert_eq!(apply(Instruction::Xor, unmarked, stretched), Ok(other));
+    }
+
+    /// Observed: `FUN_1461eae70` counts the flags of a list by the low halves of its two ends.
+    #[test]
+    fn the_low_halves_of_two_ends_of_a_list_give_its_count() {
+        const COUNT: i64 = 10;
+        let low = |region, offset| {
+            Value::Address(Address { region, offset })
+                .part(0, DWORD)
+                .unwrap()
+        };
+        let list = Region::Heap(3);
+        let less = |end, start| Instruction::Sub.apply(DWORD, [Some(end), Some(start), None]);
+        let (start, end) = (low(list, 0), low(list, COUNT));
+        assert_eq!(less(end, start), Ok(Value::Bits(COUNT as u128)));
+        let other = low(Region::Heap(4), 0);
+        assert!(less(end, other).is_err(), "the ends of two lists");
     }
 
     #[test]
@@ -1990,8 +2032,23 @@ mod tests {
         );
         assert_eq!(
             Instruction::ReciprocalPacked.apply(16, [floats([2.0, 4.0, 0.5, -1.0]), None, None]),
-            Ok(floats([0.5, 0.25, 2.0, -1.0]).unwrap())
+            Ok(floats([2.0, 4.0, 0.5, -1.0].map(rough_reciprocal)).unwrap())
         );
+    }
+
+    /// the client's root and reciprocal are the processor's rough ones: near the exact one, and
+    /// not it. the angle test of a sprint's turn (`FUN_14489a7f0`) goes by their last bits at its
+    /// limit, where a steady diagonal sprint is (client trace of 2026-12-24, record 3506)
+    #[test]
+    fn the_rough_answers_are_the_processor_s() {
+        const MOST_ERROR: f32 = 1.5 / 4096.0;
+        const SPEED_SQUARED: f32 = 30.25;
+        let root = rough_reciprocal_square_root(SPEED_SQUARED) * SPEED_SQUARED.sqrt();
+        let whole = rough_reciprocal(3.0) * 3.0;
+        for rough in [root, whole] {
+            assert!((rough - 1.0).abs() <= MOST_ERROR, "{rough}");
+            assert!((rough - 1.0).abs() > f32::EPSILON, "{rough} is exact");
+        }
     }
 
     #[test]
@@ -2080,7 +2137,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(lanes(root.bits().unwrap())[..2], [0.5, 3.0]);
+        let rough = rough_reciprocal_square_root(4.0);
+        assert_eq!(lanes(root.bits().unwrap())[..2], [rough, 3.0]);
     }
 
     #[test]

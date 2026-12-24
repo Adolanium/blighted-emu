@@ -275,8 +275,9 @@ impl SocialWorld {
         }
     }
 
-    /// Ends the convert-to-raid votes (module doc: no deny converts) and the kick votes
-    /// ([`crate::kick_votes`]) whose time ran out at Unix ms `now_ms`; the effects of the ends.
+    /// Ends the convert-to-raid votes (module doc: no deny converts), the kick votes
+    /// ([`crate::kick_votes`]) and the votes to leave a match ([`crate::abandon_votes`]) whose
+    /// time ran out at Unix ms `now_ms`; the effects of the ends.
     pub fn end_due_votes(&mut self, now_ms: u64) -> Vec<Effect> {
         let due: Vec<Uuid> = self
             .raid_votes
@@ -288,6 +289,7 @@ impl SocialWorld {
             self.settle_raid_vote(group, true);
         }
         self.end_due_kick_votes(now_ms);
+        self.end_due_abandon_votes(now_ms);
         self.refresh_views(now_ms);
         std::mem::take(&mut self.out)
     }
@@ -772,7 +774,7 @@ pub(crate) mod tests {
         assert_eq!(members.len(), usize::try_from(MEMBERS).expect("members"));
     }
 
-    fn groups_state(effects: &[Effect], to: Uuid) -> Option<GroupsState> {
+    pub(crate) fn groups_state(effects: &[Effect], to: Uuid) -> Option<GroupsState> {
         effects.iter().rev().find_map(|effect| match effect {
             Effect::OwnState { delivery, .. }
                 if delivery.character == to && delivery.kind == SocialStateKind::Groups =>

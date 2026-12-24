@@ -6,6 +6,7 @@
 //! come out ([`RunnerStep`]).
 
 pub mod calls;
+mod carry;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -77,6 +78,12 @@ impl RunnerTemplate {
             stack_config,
             tables,
         })
+    }
+
+    /// The script table it runs.
+    #[must_use]
+    pub const fn script(&self) -> &'static PlayerScript {
+        self.machine.script
     }
 
     /// The runner of the player whose main entity is `entity`, with `body` and `gear`.
@@ -184,7 +191,11 @@ impl PlayerRunner {
             machine, objects, ..
         } = self;
         set_body(&mut machine.host, objects, &facts.body)?;
-        motion::reset(&mut machine.host, objects, facts.body.yaw)?;
+        let rotation = facts
+            .body
+            .rotation
+            .unwrap_or_else(|| motion::rotation_of(facts.body.yaw));
+        motion::reset(&mut machine.host, objects, rotation)?;
         set_gear(machine, objects, facts.gear)?;
         set_builder(&mut machine.host, objects, facts.builder)?;
         set_state(&mut machine.host, &objects.components, facts.state)?;
@@ -330,13 +341,10 @@ mod local_data_tests {
     fn moved(body: &PlayerBody, fall_mps: f32, step: &RunnerStep) -> (PlayerBody, f32) {
         let motion = &step.motion;
         let BodyStep {
+            rotation,
             step: along,
             own_mps,
-        } = motion.body_step(
-            step.clip_step,
-            [body.velocity[0], body.velocity[1]],
-            FRAME_S,
-        );
+        } = motion.body_step(step.clip_step, FRAME_S);
         let fall_mps = if along.gravity > 0.0 && body.place[2] > 0.0 {
             fall_mps + along.gravity * FALL_GRAVITY_MPS2 * FRAME_S
         } else {
@@ -360,6 +368,7 @@ mod local_data_tests {
             output_velocity: [went[0], went[1], 0.0],
             moved_velocity: went,
             yaw: along.yaw,
+            rotation: Some(rotation),
             ..*body
         };
         (body, fall_mps)
@@ -399,16 +408,22 @@ mod local_data_tests {
         locked_on: Option<InputPosition>,
         /// The round trip of its network.
         round_trip: Duration,
+        /// The record before which it changes the sim.
+        next_sim_at: Option<u16>,
     }
 
-    /// The effects a player of a scene holds, with the record each ends before.
+    /// The effects a player of a scene holds, with the record in which each is over.
     struct HeldEffects(Vec<(HeldStatusEffect, Option<u64>)>);
 
     impl HeldEffects {
         /// Those the player holds in the record `counter`.
         fn at(&mut self, counter: u16) -> Vec<HeldStatusEffect> {
+            let counter = u64::from(counter);
             self.0
-                .retain(|(_, ends)| ends.is_none_or(|ends| u64::from(counter) < ends));
+                .retain(|(_, ends)| ends.is_none_or(|ends| counter <= ends));
+            for (effect, ends) in &mut self.0 {
+                effect.over = *ends == Some(counter);
+            }
             self.0.iter().map(|(effect, _)| effect.clone()).collect()
         }
 
@@ -420,7 +435,7 @@ mod local_data_tests {
                 }
                 let ends = rule
                     .duration_ms
-                    .map(|ms| u64::from(counter) + 1 + ms * RECORDS_PER_S / MS_PER_S);
+                    .map(|ms| u64::from(counter) + (ms * RECORDS_PER_S + MS_PER_S / 2) / MS_PER_S);
                 match self.0.iter_mut().find(|(held, _)| held.id == rule.crc) {
                     Some((held, until)) => {
                         held.stacks = (held.stacks + 1).min(rule.stack_max.max(1));
@@ -433,6 +448,7 @@ mod local_data_tests {
                             categories: categories.map(|name| lowercase_crc32(name)).collect(),
                             stacks: 1,
                             jump: rule.jump,
+                            over: false,
                         };
                         self.0.push((effect, ends));
                     }
@@ -481,6 +497,7 @@ mod local_data_tests {
                 effects: None,
                 spell_says: None,
                 round_trip: Duration::ZERO,
+                next_sim_at: None,
             }
         }
     }
@@ -591,6 +608,12 @@ mod local_data_tests {
                         .on(&mut runner, 0.0)
                         .map_err(|error| format!("record {counter} (start): {error}"))?;
                 }
+                if scene.next_sim_at == Some(counter) {
+                    runner = template
+                        .pack(&runner)
+                        .and_then(|packed| template.unpack(PLAYER_ENTITY, &packed))
+                        .map_err(|error| format!("record {counter} (next sim): {error}"))?;
+                }
                 let step = runner
                     .step(&record, FRAME_S, facts)
                     .map_err(|error| format!("record {counter} ({held:?}): {error}"))?;
@@ -677,6 +700,35 @@ mod local_data_tests {
             let body = record.step.layers[0];
             assert_eq!(body.state, Some(IDLE_STATE), "record {number}");
             assert_eq!(body.sequence, Some(IDLE), "record {number}");
+        }
+    }
+
+    /// Live 2026-12-23 22:10:26: a rider changed the sim, its runner started anew there, and the
+    /// client moved 3.3 m back.
+    #[test]
+    fn a_runner_goes_on_unchanged_on_the_next_sim() {
+        const RUNS: u16 = 40;
+        const CHANGES: [u16; 3] = [2, 12, 31];
+        let keys: [(u16, &[ClientKey]); 3] = [REST, (RUNS, &[ClientKey::Forward]), REST];
+        let scene = |next_sim_at| Scene {
+            gear: gear(MAIN_HAND_1),
+            next_sim_at,
+            ..Scene::default()
+        };
+        let steps = |next_sim_at| -> Vec<RunnerStep> {
+            play_scene(template(), &scene(next_sim_at), &keys)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .into_iter()
+                .map(|record| record.step)
+                .collect()
+        };
+        let stayed = steps(None);
+        for change in CHANGES {
+            assert_eq!(
+                steps(Some(change)),
+                stayed,
+                "changed before record {change}"
+            );
         }
     }
 
@@ -990,6 +1042,7 @@ mod local_data_tests {
                     categories: vec![category],
                     stacks: 1,
                     jump: Some(JumpModifier { kind, scalar }),
+                    over: false,
                 }],
                 ..Scene::default()
             };

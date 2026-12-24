@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned};
 use super::value::{Address, Code, DWORD, QWORD, Region, Value};
@@ -151,7 +153,7 @@ const HASH_NUMBER: u64 = 0x1_414a_1220;
 const HASH_FACTOR: u64 = 0xde5f_b9d2_6304_58e9;
 
 /// A library function of the program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Library {
     /// [`AT_EXIT`].
     AtExit,
@@ -233,7 +235,7 @@ pub enum Library {
 }
 
 /// A runtime function of one single.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OfSingle {
     /// [`ARC_COSINE`].
     ArcCosine,
@@ -260,7 +262,7 @@ impl OfSingle {
 }
 
 /// A runtime function of two singles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OfTwoSingles {
     /// [`ARC_TANGENT_OF_TWO`].
     Angle,
@@ -297,7 +299,7 @@ fn number_of(address: Address) -> u64 {
 
 /// The environment: its object, made the first time the code asks for it, and its variables,
 /// by name CRC: the holder of each.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Environment {
     object: Option<Address>,
     holders: BTreeMap<u32, Address>,
@@ -760,7 +762,7 @@ mod tests {
         PlayerScript {
             texts: Vec::new(),
             functions: Vec::new(),
-            data: Vec::new(),
+            data: std::sync::Arc::default(),
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),

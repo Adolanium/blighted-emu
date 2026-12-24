@@ -6,10 +6,11 @@ mod cover;
 use std::sync::Arc;
 
 use nw_content::player_script::{Node, NodeId, Operation, Piece, PlayerScript};
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::library::{Environment, Library};
-use super::memory::{Heap, Pieces, ProgramPages, Spans};
+use super::memory::{Heap, HeapChanges, Pieces, ProgramPages, Spans};
 use super::plan::{Exit, Inputs, Place, Plan, PlannedBlock, Plans, REGISTER_ARGUMENTS, Step};
 pub use cover::{Cover, CoverRun};
 
@@ -137,7 +138,7 @@ pub trait Host: Clone {
 /// the same memory, so one machine made once (a template) can start many players.
 #[derive(Clone)]
 pub struct Machine<'s, H> {
-    script: &'s PlayerScript,
+    pub(super) script: &'s PlayerScript,
     plans: Arc<Plans<'s>>,
     /// The host.
     pub host: H,
@@ -165,6 +166,17 @@ pub struct Machine<'s, H> {
     forced: bool,
     /// The blocks it may still run.
     blocks_left: u64,
+}
+
+/// What a machine between two runs holds past the one it was cloned from, without its host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct MachineChanges {
+    program: Vec<((u32, i64), Pieces)>,
+    heap: HeapChanges,
+    thread: Pieces,
+    next_frame: u32,
+    exit_functions: Vec<Value>,
+    environment: Environment,
 }
 
 /// What a running function holds.
@@ -234,7 +246,7 @@ impl<'s, H: Host> Machine<'s, H> {
             blocks_left: u64::MAX,
         };
         let mut held = Spans::default();
-        for data in &script.data {
+        for data in script.data.iter() {
             let start = data.address as i64;
             let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
             held.add(start, count);
@@ -275,6 +287,32 @@ impl<'s, H: Host> Machine<'s, H> {
     pub fn share(&mut self) {
         self.heap.share();
         self.program.share();
+    }
+
+    /// What this machine holds past `template`, which it was cloned from.
+    pub(super) fn changes(&self, template: &Self) -> MachineChanges {
+        MachineChanges {
+            program: self.program.changes(),
+            heap: self.heap.changes(&template.heap),
+            thread: self.thread.clone(),
+            next_frame: self.next_frame,
+            exit_functions: self.exit_functions.clone(),
+            environment: self.environment.clone(),
+        }
+    }
+
+    /// Puts `changes` on this fresh clone of a template; `false`, and nothing changed, when they
+    /// come from another template.
+    pub(super) fn apply(&mut self, changes: MachineChanges) -> bool {
+        if !self.heap.apply(changes.heap) {
+            return false;
+        }
+        self.program.apply(changes.program);
+        self.thread = changes.thread;
+        self.next_frame = changes.next_frame;
+        self.exit_functions = changes.exit_functions;
+        self.environment = changes.environment;
+        true
     }
 
     /// Frees the heap memory at `address` (its start).
@@ -1002,11 +1040,14 @@ impl<'s, H: Host> Machine<'s, H> {
                 .floats
                 .get(usize::from(*number).wrapping_sub(1))
                 .ok_or(MachineError::NoArgument(*number))?,
-            Node::StackArg(number) => *run
+            // one the caller did not give has no value: `FUN_1461ddc10` takes no stack argument and
+            // passes the place of the first on as the end of a list
+            Node::StackArg(number) => run
                 .arguments
                 .stack
                 .get(usize::from(number.wrapping_sub(FIRST_STACK_ARGUMENT)))
-                .ok_or(MachineError::NoArgument(*number))?,
+                .copied()
+                .unwrap_or(Value::Unset),
             Node::Saved(_) | Node::SavedSpill(_) => Value::Kept,
             Node::Const(value) => Value::Bits(*value),
             Node::Text(text) => Value::Address(Address {

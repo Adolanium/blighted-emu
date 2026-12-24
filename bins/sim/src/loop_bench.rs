@@ -7,7 +7,6 @@
 //! the same camps, so two builds compare.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nw_bus::{CellTable, ConnectionRef};
@@ -141,13 +140,11 @@ pub fn run(config_path: &Path, load: &BenchLoad) -> Result<(), RunError> {
     crate::tick_pool::start(config.tick_threads()).map_err(RunError::TickPool)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     report_memory("the level")?;
-    let mob_ground = level.mob_walk_ground(config.mob_walk_map);
     let layers = load.layers.max(1);
     let path_threads = pool_threads(config.tick_threads(), layers as usize);
     let make_layer = |number: u32| -> Result<SimWorld, RunError> {
-        let mut world = offline_world(&config, &level)?;
         // The mobs walk and search their ways as on a live sim.
-        world.set_mob_ground(Arc::clone(&mob_ground) as _);
+        let mut world = offline_world(&config, &level, config.mob_walk_map)?;
         world
             .search_paths_off_tick(path_threads)
             .map_err(RunError::Runtime)?;

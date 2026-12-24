@@ -39,6 +39,9 @@
 //! (16 bytes), its sub id and type, then the hint path as a big-endian `u64` length at byte 48
 //! and the text (Observed: 9,821 of 9,821 references of the dungeon slices).
 
+use std::collections::HashSet;
+
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::dungeon_gates::GateTimeline;
 use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_crc32};
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,19 @@ use crate::collision::Geometry;
 use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
+use crate::travel_slices::descendants;
+
+/// The component that runs a Slayer script on its entity (its replicated state is
+/// `SlayerScriptReplicatedState`).
+pub const SLAYER_SCRIPT_TYPE: [u8; UUID_SIZE] = [
+    0x3D, 0x93, 0x96, 0x17, 0x3F, 0x24, 0x41, 0xDC, 0xA0, 0x5F, 0x2F, 0x29, 0x8E, 0x8F, 0x4C, 0xB8,
+];
+
+/// The one that runs the main script of a level: its base class is [`SLAYER_SCRIPT_TYPE`]
+/// (Observed: the script root of every level script slice holds one).
+pub const LEVEL_SLAYER_SCRIPT_TYPE: [u8; UUID_SIZE] = [
+    0x8F, 0x2A, 0x37, 0xF1, 0x40, 0xB4, 0x43, 0xCF, 0xAC, 0x1C, 0xFE, 0x4E, 0x77, 0x24, 0x86, 0x9D,
+];
 
 /// `{418D3A41-A6F7-47BD-8F7D-33AE499CC523}` `ParticipantTrackerComponent` (the class name is in
 /// `NewWorld.exe`, `FUN_1427282c0`; its server facet's fields in `FUN_142732050`). Observed: the
@@ -124,6 +140,17 @@ const HEALTH_PERCENT_NAME: u32 = 0xf467_82de;
 pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
     0x8b, 0x86, 0xf1, 0xed, 0x3c, 0xa0, 0x4e, 0x28, 0xb8, 0x16, 0x4f, 0x5b, 0xa3, 0x26, 0x7c, 0x13,
 ];
+/// `{CE314F18-FE45-4683-BA5F-C045A19DFAEA}` `BuffBucketsProviderComponent` (client
+/// `FUN_143bc4120`).
+pub const BUFF_BUCKETS_TYPE: [u8; UUID_SIZE] = [
+    0xce, 0x31, 0x4f, 0x18, 0xfe, 0x45, 0x46, 0x83, 0xba, 0x5f, 0xc0, 0x45, 0xa1, 0x9d, 0xfa, 0xea,
+];
+/// The bucket list of a [`BUFF_BUCKETS_TYPE`] component.
+const BUFF_BUCKET_LIST: &str = "m_buffBucketEditorData";
+/// The bucket id of an entry of that list.
+const BUFF_BUCKET_ID: &str = "m_buffBucketId";
+/// Its flag that the buckets of the vitals row do not count.
+const OVERRIDE_BUCKETS: &str = "m_overrideDefaultBuckets";
 /// `{41BC3BB3-EF30-41E4-B751-12C4EAB97C0E}` `DetectionVolumeComponent`.
 pub const DETECTION_VOLUME_TYPE: [u8; UUID_SIZE] = [
     0x41, 0xbc, 0x3b, 0xb3, 0xef, 0x30, 0x41, 0xe4, 0xb7, 0x51, 0x12, 0xc4, 0xea, 0xb9, 0x7c, 0x0e,
@@ -189,6 +216,17 @@ pub const QUERY_SHAPE_BOX_TYPE: [u8; UUID_SIZE] = [
 /// (Observed: the `Collision` entity of `worldevent_destr_starterbeach_cave_veil_00`, the Demon
 /// Storm veil).
 pub const DAMAGEABLE_STRUCTURE_FILTER: &str = "DamageableStructure";
+/// The same for a structure that the players alone hit (Observed: the ice blocks of the ice
+/// dungeons, `icechunk_smallblocker_damageable`).
+pub const PLAYER_DAMAGEABLE_STRUCTURE_FILTER: &str = "PlayerOnly_DamageableStructure";
+/// The same for a structure that the creatures alone hit (Observed: the pillars of the season 4
+/// trial, `s04_02_dojo_breakable_pillar_damageable`).
+pub const AI_DAMAGEABLE_STRUCTURE_FILTER: &str = "AIDamageableStructure";
+/// `{709B11EA-FD56-4FEF-B841-7CEA549368E6}` `QueryShapeCylinder`: `m_radius`, `m_height` up from
+/// its origin.
+pub const QUERY_SHAPE_CYLINDER_TYPE: [u8; UUID_SIZE] = [
+    0x70, 0x9b, 0x11, 0xea, 0xfd, 0x56, 0x4f, 0xef, 0xb8, 0x41, 0x7c, 0xea, 0x54, 0x93, 0x68, 0xe6,
+];
 /// The full size field of [`BOX_SHAPE_TYPE`] (`Dimensions`).
 pub const SHAPE_DIMENSIONS_NAME: u32 = 0xe27d_8ba5;
 /// The radius field of the engine's round shapes (`Radius`).
@@ -356,6 +394,14 @@ pub const ACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
 pub const DEACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
     0xad, 0xc0, 0x76, 0x0a, 0x6d, 0x9b, 0x43, 0x29, 0xaf, 0xc4, 0x9c, 0xa1, 0x17, 0x03, 0x43, 0x4b,
 ];
+/// `{0D3B86F8-458D-4045-8CE6-24A8D4A83859}` (`FUN_145ce37a0`; its name is Unknown, not in the
+/// client's class texts): a clip that triggers the entity its layer binds at its start. Inferred
+/// from its use: it binds a [`DESTROY_GDE_TYPE`] entity at the end of the death timelines.
+pub const TRIGGER_CLIP_TYPE: [u8; UUID_SIZE] = [
+    0x0d, 0x3b, 0x86, 0xf8, 0x45, 0x8d, 0x40, 0x45, 0x8c, 0xe6, 0x24, 0xa8, 0xd4, 0xa8, 0x38, 0x59,
+];
+/// How deep under its clip entry a trigger clip's `ApplyToAllChildren` lies.
+const CLIP_CHILDREN_DEPTH: usize = 2;
 /// Objective classes (`m_objectives` entries).
 pub mod objective_type {
     use super::UUID_SIZE;
@@ -391,6 +437,13 @@ pub mod objective_type {
     pub const CUTSCENE_FINISHED: [u8; UUID_SIZE] = [
         0x5e, 0x59, 0xbf, 0xfb, 0x6a, 0xf1, 0x43, 0x30, 0xa6, 0x4a, 0xb8, 0xb5, 0xf8, 0xc3, 0x5c,
         0x9f,
+    ];
+    /// `{4A7D8017-5062-4056-967E-BF66BE3A96BD}` (type id `FUN_142721040`, class name Unknown): a
+    /// timeline ends. Observed in `ftue_v2_enc_boatwreck`'s `Wave_01`, whose `m_timelineIdStr`
+    /// `QTE_Sequence_Jay` is the name the client's `QteCompleted` call sends as a CRC.
+    pub const TIMELINE_FINISHED: [u8; UUID_SIZE] = [
+        0x4a, 0x7d, 0x80, 0x17, 0x50, 0x62, 0x40, 0x56, 0x96, 0x7e, 0xbf, 0x66, 0xbe, 0x3a, 0x96,
+        0xbd,
     ];
     /// `{CDDD161A-9A85-4B81-9F7F-18845C6560C9}` `InvasionWaveObjective`.
     pub const INVASION_WAVE: [u8; UUID_SIZE] = [
@@ -498,10 +551,20 @@ pub struct Spawner {
     pub slice: Option<AssetRef>,
     /// `m_aliasAsset`.
     pub alias: Option<AssetRef>,
+    /// `m_sliceVariant`: the row of the slice's variation table the spawn shows.
+    pub variant: Option<String>,
     /// `m_spawnOnInitialize`.
     pub on_initialize: bool,
     /// `m_spawnOnTrigger`.
     pub on_trigger: bool,
+    /// `m_isClientAuthoratative` (the client's spelling): each client spawns the slice itself
+    /// (Inferred from the name).
+    pub client_spawned: bool,
+    /// `m_persistPrefab`: the server keeps the spawn, also when the client has the spawner's own
+    /// slice as a part of its level. Observed (build 25810808): it is set on the house plots of
+    /// the settlements' slices, which the server sends, and clear on the lamps of the same
+    /// slices, which it does not.
+    pub persists: bool,
     /// `m_locations`: the entities an area spawner spawns at (empty for other spawners).
     pub locations: Vec<u64>,
     /// `m_destroySpawnsOnDeactivate` of the entity's [`SPAWNER_SETTINGS_TYPE`] component (client
@@ -553,6 +616,8 @@ pub struct VitalsVariant {
     pub category_id: String,
     /// `m_vitalsLevel`; 0 takes the level of the vitals row.
     pub level: u32,
+    /// The buff buckets its spawner gives its mob; `None` for a spawner without some.
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 /// An encounter's activation (`EncounterManagerComponent`).
@@ -626,6 +691,11 @@ pub enum ObjectiveKind {
     CutsceneFinished {
         /// `m_cutsceneName`.
         cutscene: String,
+    },
+    /// [`objective_type::TIMELINE_FINISHED`]: the players' timeline `timeline` ends.
+    TimelineFinished {
+        /// `m_timelineIdStr`.
+        timeline: String,
     },
     /// `WaitForParentObjective`.
     WaitForParent,
@@ -769,6 +839,70 @@ impl Transform {
     pub fn yaw_degrees(&self) -> f64 {
         self.basis[1][0].atan2(self.basis[0][0]).to_degrees()
     }
+
+    /// The length of each axis: its scale.
+    pub fn scale(&self) -> [f64; 3] {
+        std::array::from_fn(|column| {
+            (0..self.basis.len())
+                .map(|row| self.basis[row][column].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+    }
+
+    /// The transform that undoes it; `None` when an axis has no length. Its axes must stand
+    /// square to each other, as every placement's do.
+    pub fn inverse(&self) -> Option<Self> {
+        let scale = self.scale();
+        if scale.iter().any(|length| *length <= 0.0) {
+            return None;
+        }
+        let basis: Basis = std::array::from_fn(|row| {
+            std::array::from_fn(|column| self.basis[column][row] / scale[row].powi(2))
+        });
+        Some(Self {
+            basis,
+            translation: crate::slice_data::apply(&basis, &self.translation).map(|value| -value),
+        })
+    }
+
+    /// Its turn as a quaternion x, y, z, w with w not negative; `None` when an axis has no
+    /// length.
+    pub fn quaternion(&self) -> Option<[f64; 4]> {
+        let scale = self.scale();
+        if scale.iter().any(|length| *length <= 0.0) {
+            return None;
+        }
+        let turn = |row: usize, column: usize| self.basis[row][column] / scale[column];
+        let trace = turn(0, 0) + turn(1, 1) + turn(2, 2);
+        let mut parts = [0.0; 4];
+        if trace > 0.0 {
+            let double = 2.0 * (1.0 + trace).sqrt();
+            parts[0] = (turn(2, 1) - turn(1, 2)) / double;
+            parts[1] = (turn(0, 2) - turn(2, 0)) / double;
+            parts[2] = (turn(1, 0) - turn(0, 1)) / double;
+            parts[3] = double / 4.0;
+        } else {
+            let largest = (1..3).fold(0, |best, axis| {
+                if turn(axis, axis) > turn(best, best) {
+                    axis
+                } else {
+                    best
+                }
+            });
+            let (next, last) = ((largest + 1) % 3, (largest + 2) % 3);
+            let double =
+                2.0 * (1.0 + turn(largest, largest) - turn(next, next) - turn(last, last)).sqrt();
+            parts[largest] = double / 4.0;
+            parts[next] = (turn(next, largest) + turn(largest, next)) / double;
+            parts[last] = (turn(last, largest) + turn(largest, last)) / double;
+            parts[3] = (turn(last, next) - turn(next, last)) / double;
+        }
+        if parts[3] < 0.0 {
+            parts = parts.map(|part| -part);
+        }
+        Some(parts)
+    }
 }
 
 /// What a replicated component of an entity is.
@@ -782,6 +916,8 @@ pub enum ReplicatedKind {
     Timeline {
         /// The asset (`None` when the component names none).
         asset: Option<AssetRef>,
+        /// It starts again at its end (`LOOP`).
+        loops: bool,
     },
     /// A delayed event: after its delay it sends its event to its entity.
     DelayedEvent {
@@ -815,6 +951,16 @@ pub struct ReplicatedComponent {
     pub index: u32,
 }
 
+/// The Slayer script of an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityScript {
+    /// The script's name (`m_scriptName`).
+    pub name: String,
+    /// The component number of its replicated state; `None` when the clients do not get it
+    /// (`m_replicateToClient`).
+    pub component: Option<u32>,
+}
+
 /// One entity of a script slice with the components this reader keeps.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptEntity {
@@ -842,10 +988,18 @@ pub struct ScriptEntity {
     pub arena: Option<ArenaParts>,
     /// The radius of its detection volume's sphere, metres.
     pub detection_radius_m: Option<f32>,
+    /// It has a detection component: a volume of its own shape or of its engine shape.
+    pub detects: bool,
     /// Its detection volume's first query shape (`m_shape`) and that volume's offset.
     pub detection_shape: Option<(Element, [f32; 3])>,
     /// The shape of its engine shape component, centred on it ([`engine_shape`]).
     pub shape: Option<Geometry>,
+    /// It holds a behaviour tree: it is a creature that acts.
+    pub acts: bool,
+    /// The collision filter of its detection component (`m_strFilter`); empty without one.
+    pub detection_filter: String,
+    /// The Slayer script it runs ([`SLAYER_SCRIPT_TYPE`], [`LEVEL_SLAYER_SCRIPT_TYPE`]).
+    pub script: Option<EntityScript>,
     /// It holds a [`TRIGGER_AREA_TYPE`] component.
     pub trigger_area: bool,
     /// Its loot container's loot table (`m_lootTableId`).
@@ -892,6 +1046,9 @@ pub struct ScriptEntity {
     pub variation: Option<(String, String)>,
     /// Its `IsRuntimeActive` is false: it does not activate as the level loads.
     pub inactive_at_load: bool,
+    /// It is inactive at load, and nothing in its slice activates it: no event of a component
+    /// and no layer of a timeline.
+    pub stays_inactive: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
     /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
@@ -965,18 +1122,22 @@ pub struct RandomizerRules {
 
 impl ScriptEntity {
     /// Whether its spawner spawns only when something triggers it: `m_spawnOnTrigger` without
-    /// `m_spawnOnInitialize` (a point or prefab spawner) or `m_spawnOnEnable` (an area spawner).
+    /// `m_spawnOnInitialize` (a point or prefab spawner) or `m_spawnOnEnable` (an area spawner),
+    /// or an entity that is off and stays off ([`Self::stays_inactive`]).
     /// Observed: the soul harvester's `catacombs_soulharvester_boss_flightspawner` area
     /// spawners (`m_spawnOnEnable` 0, `m_spawnOnTrigger` 1) spawn the boss's flights only during
     /// its attack (`catacombshigh` 468.9 s, five flights for 1 s), and the lightning hazard's
     /// `Single_*` point spawners (`m_spawnOnInitialize` 0, `m_spawnOnTrigger` 1) never showed a
-    /// spawn in the four retail hazard runs (`CATACOMBS3` 449.6 s, `CATACOMBS5` 823.6 s).
+    /// spawn in the four retail hazard runs (`CATACOMBS3` 449.6 s, `CATACOMBS5` 823.6 s), nor did
+    /// its tornado area spawner, which stays off. The wolf wave of `werewolf_attackwave_varlaam`
+    /// has its spawners off too, but delayed events activate them.
     pub fn waits_for_trigger(&self) -> bool {
         let Some(spawner) = &self.spawner else {
             return false;
         };
         let spawns_when_enabled = self.rules.is_some_and(|rules| rules.spawn_on_enable);
-        spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled
+        self.stays_inactive
+            || (spawner.on_trigger && !spawner.on_initialize && !spawns_when_enabled)
     }
 }
 
@@ -1019,6 +1180,18 @@ impl SliceScript {
             })
     }
 
+    /// How long the slice stands: the first of its own events that triggers a [`DESTROY_GDE_TYPE`]
+    /// entity; `None` for one that stays.
+    pub fn lifetime_s(&self) -> Option<f32> {
+        self.timed_events()
+            .filter(|(_, id, event)| {
+                *event == TriggerEvent::Trigger
+                    && self.entity(*id).is_some_and(|entity| entity.destroys_slice)
+            })
+            .map(|(delay_s, _, _)| delay_s)
+            .min_by(f32::total_cmp)
+    }
+
     /// The transform of entity `id` relative to the slice's placement: its `m_worldTM` when it
     /// has one (see the module text), else its local transform after its parents' (a parent
     /// chain longer than the slice is cut).
@@ -1039,6 +1212,75 @@ impl SliceScript {
             .iter()
             .rev()
             .fold(Transform::default(), |placed, local| placed.then(local))
+    }
+
+    /// The transform of entity `id` relative to the spawner that spawns the slice: the spawner's
+    /// transform takes the place of the slice's root entity (the first with no parent), so the
+    /// root's own transform is undone.
+    ///
+    /// Observed (build 25810808): the light post of the wrecked galleon of `ebonscale00dungeon`
+    /// has a root that is moved and turned, and its lamps stand where this rule puts them.
+    pub fn spawned_placement_of(&self, id: u64) -> Transform {
+        let own = self.placement_of(id);
+        self.entities
+            .iter()
+            .find(|entity| entity.parent.is_none())
+            .and_then(|root| self.placement_of(root.id).inverse())
+            .map_or(own, |undone| undone.then(&own))
+    }
+
+    /// The nearest entity that runs a script at or above `entity`.
+    fn script_owner<'a>(&'a self, entity: Option<&'a ScriptEntity>) -> Option<&'a ScriptEntity> {
+        let mut at = entity;
+        // A parent chain longer than the slice is a loop.
+        for _ in 0..self.entities.len() {
+            let entity = at?;
+            if entity.script.is_some() {
+                return Some(entity);
+            }
+            at = entity.parent.and_then(|parent| self.entity(parent));
+        }
+        None
+    }
+
+    /// The script above the one `entity` runs.
+    fn script_above(&self, entity: &ScriptEntity) -> Option<&ScriptEntity> {
+        self.script_owner(entity.parent.and_then(|parent| self.entity(parent)))
+    }
+
+    /// The entities that run a script, each after the one above it: the first is the slice's
+    /// main script.
+    pub fn scripts(&self) -> Vec<&ScriptEntity> {
+        let mut scripts: Vec<&ScriptEntity> = self
+            .entities
+            .iter()
+            .filter(|entity| entity.script.is_some())
+            .collect();
+        scripts.sort_by_key(|entity| {
+            let above =
+                std::iter::successors(self.script_above(entity), |at| self.script_above(at));
+            above.take(self.entities.len()).count()
+        });
+        scripts
+    }
+
+    /// The place in `scripts` ([`Self::scripts`]) of the script that owns entity `id`: the
+    /// nearest at or above it, else the main one.
+    pub fn script_of(&self, scripts: &[&ScriptEntity], id: u64) -> usize {
+        self.script_owner(self.entity(id))
+            .and_then(|owner| scripts.iter().position(|script| script.id == owner.id))
+            .unwrap_or_default()
+    }
+
+    /// The place in `scripts` of the script above the one at `index`; `None` for the main one.
+    pub fn script_parent(&self, scripts: &[&ScriptEntity], index: usize) -> Option<usize> {
+        let above = scripts.get(index).filter(|_| index > 0)?;
+        let owner = self.script_above(above);
+        Some(
+            owner
+                .and_then(|owner| scripts.iter().position(|script| script.id == owner.id))
+                .unwrap_or_default(),
+        )
     }
 
     /// The entity with the encounter manager, when the slice is an encounter.
@@ -1117,7 +1359,7 @@ impl SliceScript {
             .iter()
             .flat_map(|entity| &entity.replicated)
             .filter_map(|component| match &component.kind {
-                ReplicatedKind::Timeline { asset } => asset.as_ref(),
+                ReplicatedKind::Timeline { asset, .. } => asset.as_ref(),
                 _ => None,
             })
     }
@@ -1134,10 +1376,11 @@ impl SliceScript {
                     .map(move |component| (owner, component))
             })
             .filter_map(|(owner, component)| match &component.kind {
-                ReplicatedKind::Timeline { asset } => Some(GateTimeline {
+                ReplicatedKind::Timeline { asset, loops } => Some(GateTimeline {
                     name: owner.name.clone(),
                     component: u64::from(component.index),
                     length_s: asset.as_ref().map_or(0.0, |asset| length_of(&asset.path)),
+                    loops: *loops,
                 }),
                 _ => None,
             })
@@ -1244,8 +1487,11 @@ struct Names {
     base_class: u32,
     slice_asset: u32,
     alias_asset: u32,
+    slice_variant: u32,
     on_initialize: u32,
     on_trigger: u32,
+    client_spawned: u32,
+    persists: u32,
     destroy_spawns_on_deactivate: u32,
     add_status_effects: u32,
     effect_id: u32,
@@ -1260,6 +1506,7 @@ struct Names {
     child_optional: u32,
     user_wave: u32,
     spawn_timeline: u32,
+    loops: u32,
     spawn_delay: u32,
     count: u32,
     spawn_locations: u32,
@@ -1276,6 +1523,7 @@ struct Names {
     tracked_phase: u32,
     event_id: u32,
     cutscene_name: u32,
+    timeline_id: u32,
     target_entity: u32,
     on_activated: u32,
     on_deactivated: u32,
@@ -1305,14 +1553,20 @@ struct Names {
     max_spawn_count: u32,
     spawn_on_startup: u32,
     gathering_start_event: u32,
+    apply_to_all_children: u32,
     schedule_id: u32,
     value: u32,
     invert: u32,
     rigid_configuration: u32,
     collision_shape: u32,
     collision_filter: u32,
+    script_name: u32,
+    behavior_trees: u32,
+    script_to_client: u32,
     shape_centre: u32,
     half_box: u32,
+    query_radius: u32,
+    query_height: u32,
 }
 
 impl Names {
@@ -1331,8 +1585,11 @@ impl Names {
             base_class: lowercase_crc32("BaseClass1"),
             slice_asset: lowercase_crc32("m_sliceAsset"),
             alias_asset: lowercase_crc32("m_aliasAsset"),
+            slice_variant: lowercase_crc32("m_sliceVariant"),
             on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             on_trigger: lowercase_crc32("m_spawnOnTrigger"),
+            client_spawned: lowercase_crc32("m_isClientAuthoratative"),
+            persists: lowercase_crc32("m_persistPrefab"),
             destroy_spawns_on_deactivate: lowercase_crc32("m_destroySpawnsOnDeactivate"),
             add_status_effects: lowercase_crc32("m_addStatusEffects"),
             effect_id: lowercase_crc32("m_effectId"),
@@ -1347,6 +1604,7 @@ impl Names {
             child_optional: lowercase_crc32("m_childStagesOptional"),
             user_wave: lowercase_crc32("m_userWave"),
             spawn_timeline: lowercase_crc32("m_spawnTimeline"),
+            loops: lowercase_crc32("LOOP"),
             spawn_delay: lowercase_crc32("m_spawnDelay"),
             count: lowercase_crc32("m_count"),
             spawn_locations: lowercase_crc32("m_spawnLocations"),
@@ -1363,6 +1621,7 @@ impl Names {
             tracked_phase: lowercase_crc32("m_trackedPhase"),
             event_id: lowercase_crc32("m_eventId"),
             cutscene_name: lowercase_crc32("m_cutsceneName"),
+            timeline_id: lowercase_crc32("m_timelineIdStr"),
             target_entity: lowercase_crc32("m_targetEntityId"),
             on_activated: lowercase_crc32("m_completeOnActivated"),
             on_deactivated: lowercase_crc32("m_completeOnDeactivated"),
@@ -1392,14 +1651,20 @@ impl Names {
             max_spawn_count: lowercase_crc32("m_maxSpawnCount"),
             spawn_on_startup: lowercase_crc32("m_spawnOnStartup"),
             gathering_start_event: lowercase_crc32("m_gatheringStartEvent"),
+            apply_to_all_children: lowercase_crc32("ApplyToAllChildren"),
             schedule_id: lowercase_crc32("m_scheduleId"),
             value: lowercase_crc32("Value"),
             invert: lowercase_crc32("m_invert"),
             rigid_configuration: lowercase_crc32("m_configuration"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             collision_filter: lowercase_crc32("m_strFilter"),
+            script_name: lowercase_crc32("m_scriptName"),
+            behavior_trees: lowercase_crc32("m_behaviorTreeAssets"),
+            script_to_client: lowercase_crc32("m_replicateToClient"),
             shape_centre: lowercase_crc32("m_center"),
             half_box: lowercase_crc32("m_box"),
+            query_radius: lowercase_crc32("m_radius"),
+            query_height: lowercase_crc32("m_height"),
         }
     }
 }
@@ -1501,7 +1766,9 @@ pub fn engine_shape(component: &Element) -> Result<Option<Geometry>, LevelScript
 }
 
 /// The hit box of the rigid body `component`: its configuration's own query box when its
-/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`]; `None` for another filter or shape.
+/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`] or
+/// [`PLAYER_DAMAGEABLE_STRUCTURE_FILTER`], the box around it for a cylinder; `None` for another
+/// filter or shape.
 fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, LevelScriptError> {
     let Some(config) = component.child(names.rigid_configuration) else {
         return Ok(None);
@@ -1509,30 +1776,47 @@ fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, L
     let filter = config
         .child(names.collision_filter)
         .map_or(Ok(""), Element::as_string)?;
-    if filter != DAMAGEABLE_STRUCTURE_FILTER {
+    if ![
+        DAMAGEABLE_STRUCTURE_FILTER,
+        PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
+    ]
+    .contains(&filter)
+    {
         return Ok(None);
     }
     let Some(shape) = config
         .child(names.collision_shape)
         .and_then(|shapes| shapes.children.first())
-        .filter(|shape| shape.type_id == QUERY_SHAPE_BOX_TYPE)
     else {
         return Ok(None);
     };
-    let Some(half_extents) = shape
-        .child(names.half_box)
-        .map(Element::as_vec3)
-        .transpose()?
-    else {
+    let float = |name| shape.child(name).map(Element::as_f32).transpose();
+    let half_extents = match shape.type_id {
+        QUERY_SHAPE_BOX_TYPE => shape
+            .child(names.half_box)
+            .map(Element::as_vec3)
+            .transpose()?,
+        QUERY_SHAPE_CYLINDER_TYPE => float(names.query_radius)?
+            .zip(float(names.query_height)?)
+            .map(|(radius, height)| [radius, radius, height * HALF]),
+        _ => None,
+    };
+    let Some(half_extents) = half_extents else {
         return Ok(None);
     };
-    let centre = config
+    // A cylinder stands on its origin.
+    let lift = if shape.type_id == QUERY_SHAPE_CYLINDER_TYPE {
+        half_extents[2]
+    } else {
+        0.0
+    };
+    let [x, y, z] = config
         .child(names.shape_centre)
         .map(Element::as_vec3)
         .transpose()?
         .unwrap_or_default();
     Ok(Some(DamageBox {
-        centre,
+        centre: [x, y, z + lift],
         half_extents,
     }))
 }
@@ -1561,6 +1845,22 @@ fn flag(element: &Element, name_crc: u32) -> Result<bool, LevelScriptError> {
     find(element, name_crc, FIELD_DEPTH)
         .map_or(Ok(false), Element::as_bool)
         .map_err(LevelScriptError::from)
+}
+
+/// The buckets of the [`BUFF_BUCKETS_TYPE`] component `component`; `None` when it changes nothing
+/// (an empty list that does not replace the row's own).
+pub(crate) fn spawner_buckets(
+    component: &Element,
+) -> Result<Option<SpawnerBuckets>, LevelScriptError> {
+    let ids = find(component, lowercase_crc32(BUFF_BUCKET_LIST), FIELD_DEPTH)
+        .map(|list| list.children.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| text(entry, lowercase_crc32(BUFF_BUCKET_ID), FIELD_DEPTH))
+        .filter(|id| !id.as_ref().is_ok_and(String::is_empty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let replaces_own = flag(component, lowercase_crc32(OVERRIDE_BUCKETS))?;
+    Ok((replaces_own || !ids.is_empty()).then_some(SpawnerBuckets { ids, replaces_own }))
 }
 
 fn number(element: &Element, name_crc: u32) -> Result<u32, LevelScriptError> {
@@ -1742,6 +2042,9 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
         },
         objective_type::CUTSCENE_FINISHED => ObjectiveKind::CutsceneFinished {
             cutscene: text(class, names.cutscene_name, FIELD_DEPTH)?,
+        },
+        objective_type::TIMELINE_FINISHED => ObjectiveKind::TimelineFinished {
+            timeline: text(class, names.timeline_id, FIELD_DEPTH)?,
         },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
@@ -1959,8 +2262,16 @@ fn spawner(component: &Element, names: &Names) -> Result<Spawner, LevelScriptErr
     Ok(Spawner {
         slice: asset(find(component, names.slice_asset, FIELD_DEPTH))?,
         alias: asset(find(component, names.alias_asset, FIELD_DEPTH))?,
+        // Observed (build 25810808): the spawners of some `coatgen` slices with no spawned slice
+        // hold eight bytes of no text here (`pointspawner_1wp_stand_808346501`).
+        variant: find(component, names.slice_variant, FIELD_DEPTH)
+            .and_then(|variant| variant.as_string().ok())
+            .filter(|variant| !variant.is_empty())
+            .map(str::to_owned),
         on_initialize: flag(component, names.on_initialize)?,
         on_trigger: flag(component, names.on_trigger)?,
+        client_spawned: flag(component, names.client_spawned)?,
+        persists: flag(component, names.persists)?,
         locations: references(find(component, names.locations, FIELD_DEPTH), names)?,
         destroys_spawns_on_deactivate: false,
     })
@@ -1977,6 +2288,7 @@ fn replicated(
         GATHERABLE_CONTROLLER_TYPE => ReplicatedKind::Gatherable,
         TIMELINE_TYPE => ReplicatedKind::Timeline {
             asset: asset(find(component, TIMELINE_ASSET_NAME, FIELD_DEPTH))?,
+            loops: flag(component, names.loops)?,
         },
         DELAYED_EVENT_TYPE => ReplicatedKind::DelayedEvent {
             delay_s: find(component, DELAY_NAME, FIELD_DEPTH).map_or(Ok(0.0), Element::as_f32)?,
@@ -2027,6 +2339,11 @@ pub enum ClipAction {
     Activate,
     /// [`DEACTIVATE_CLIP_TYPE`]: the entity is off while the clip plays.
     Deactivate,
+    /// [`TRIGGER_CLIP_TYPE`]: the entity gets a trigger as the clip starts.
+    Trigger {
+        /// The entity's children get it too (`ApplyToAllChildren`).
+        to_children: bool,
+    },
     /// Any other clip (an animation, an effect, an event).
     Other,
 }
@@ -2086,6 +2403,12 @@ pub fn timeline_asset_layers(root: &Element) -> Result<Vec<TimelineLayer>, Level
             let action = match clip.children.first().map(|kind| kind.type_id) {
                 Some(ACTIVATE_CLIP_TYPE) => ClipAction::Activate,
                 Some(DEACTIVATE_CLIP_TYPE) => ClipAction::Deactivate,
+                Some(TRIGGER_CLIP_TYPE) => ClipAction::Trigger {
+                    to_children: find(clip, names.apply_to_all_children, CLIP_CHILDREN_DEPTH)
+                        .map(Element::as_bool)
+                        .transpose()?
+                        .unwrap_or_default(),
+                },
                 _ => ClipAction::Other,
             };
             clips.push(TimelineClip {
@@ -2121,6 +2444,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         ..ScriptEntity::default()
     };
     let mut destroys_spawns_on_deactivate = false;
+    let mut buckets = None;
     for component in element
         .child(names.components)
         .map(|list| list.children.as_slice())
@@ -2157,6 +2481,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             read.boss_phases = boss_phases(data)?;
         }
         read.destroys_slice |= component.type_id == DESTROY_GDE_TYPE;
+        read.acts |= component
+            .child(names.behavior_trees)
+            .is_some_and(|trees| !trees.children.is_empty());
         read.trigger_area |= component.type_id == TRIGGER_AREA_TYPE;
         match component.type_id {
             ENCOUNTER_MANAGER_TYPE => read.manager = Some(manager(component, names)?),
@@ -2196,11 +2523,13 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                 read.creature_vitals = (!vitals.is_empty()).then_some(vitals);
                 read.has_vitals = true;
             }
+            BUFF_BUCKETS_TYPE => buckets = spawner_buckets(component)?,
             VARIANT_PROVIDER_TYPE => {
                 read.variant = Some(VitalsVariant {
                     vitals_id: text(component, names.vitals_row, FIELD_DEPTH)?,
                     category_id: text(component, names.category_row, FIELD_DEPTH)?,
                     level: number(component, names.vitals_level)?,
+                    buckets: None,
                 });
             }
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
@@ -2220,7 +2549,19 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
                 });
             }
+            SLAYER_SCRIPT_TYPE | LEVEL_SLAYER_SCRIPT_TYPE => {
+                let name = text(component, names.script_name, FIELD_DEPTH)?;
+                let index = find(component, REPLICA_INDEX_NAME, FIELD_DEPTH)
+                    .map_or(Ok(0), Element::as_u32)?;
+                let replicated = flag(component, names.script_to_client)? && index > 0;
+                read.script = (!name.is_empty()).then_some(EntityScript {
+                    name,
+                    component: replicated.then_some(index),
+                });
+            }
             DETECTION_VOLUME_TYPE => {
+                read.detects = true;
+                read.detection_filter = text(component, names.collision_filter, FIELD_DEPTH)?;
                 read.detection_radius_m = component
                     .child(names.shape)
                     .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
@@ -2296,6 +2637,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
     if let Some(spawner) = read.spawner.as_mut() {
         spawner.destroys_spawns_on_deactivate = destroys_spawns_on_deactivate;
     }
+    if let Some(variant) = read.variant.as_mut() {
+        variant.buckets = buckets;
+    }
     Ok(read)
 }
 
@@ -2316,13 +2660,27 @@ pub fn slice_script(root: &Element) -> Result<SliceScript, LevelScriptError> {
                 .find_map(|component| component.child(names.entities))
         })
         .ok_or(LevelScriptError::NoEntities)?;
-    Ok(SliceScript {
-        entities: entities
-            .children
+    let mut entities: Vec<ScriptEntity> = entities
+        .children
+        .iter()
+        .map(|element| entity(element, &names))
+        .collect::<Result<_, _>>()?;
+    let mut activated = HashSet::new();
+    for data in descendants(root) {
+        if let Some((id, TriggerEvent::Activate)) = entity_event(data, &names)? {
+            activated.insert(id);
+        }
+    }
+    activated.extend(
+        entities
             .iter()
-            .map(|element| entity(element, &names))
-            .collect::<Result<_, _>>()?,
-    })
+            .flat_map(|entity| &entity.timeline_layers)
+            .map(|(_, id)| *id),
+    );
+    for entity in &mut entities {
+        entity.stays_inactive = entity.inactive_at_load && !activated.contains(&entity.id);
+    }
+    Ok(SliceScript { entities })
 }
 
 /// One slice of an alias asset with its weight (`Percent`).
@@ -2364,6 +2722,79 @@ pub fn alias_slices(root: &Element) -> Result<Vec<AliasSlice>, LevelScriptError>
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// How far a computed value may be from the expected one.
+    const PLACE_TOLERANCE: f64 = 1e-6;
+
+    fn same_place(a: &Transform, b: &Transform) -> bool {
+        a.basis
+            .iter()
+            .flatten()
+            .chain(&a.translation)
+            .zip(b.basis.iter().flatten().chain(&b.translation))
+            .all(|(a, b)| (a - b).abs() < PLACE_TOLERANCE)
+    }
+
+    #[test]
+    fn a_place_and_its_inverse_undo_each_other() {
+        let place = Transform::placed([5.0, -3.0, 2.0], [0.5, 0.5, 0.5, 0.5], 2.0);
+        let undone = place.inverse().expect("inverse");
+        assert!(same_place(&place.then(&undone), &Transform::default()));
+        assert!(same_place(&undone.then(&place), &Transform::default()));
+        assert!(
+            Transform::placed([0.0; 3], [0.0, 0.0, 0.0, 1.0], 0.0)
+                .inverse()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_turn_reads_back_as_its_quaternion() {
+        for turn in [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.6, 0.8],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.1, 0.7, 0.1, 0.7],
+        ] {
+            let read = Transform::placed([1.0; 3], turn, 3.0)
+                .quaternion()
+                .expect("a turn");
+            for (read, given) in read.iter().zip(turn) {
+                assert!(
+                    (read - f64::from(given)).abs() < PLACE_TOLERANCE,
+                    "{turn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spawned_slice_loses_the_place_of_its_root() {
+        let root = Transform::placed([10.0, 0.0, 0.0], [0.0, 0.0, 0.6, 0.8], 1.0);
+        let child = Transform::placed([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 1.0);
+        let script = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: 1,
+                    local: root,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: 2,
+                    parent: Some(1),
+                    local: child,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert!(same_place(
+            &script.spawned_placement_of(1),
+            &Transform::default()
+        ));
+        assert!(same_place(&script.spawned_placement_of(2), &child));
+    }
 
     const ENCOUNTER: u64 = 0xa6;
     const WAVE: u64 = 0x8e;
@@ -2423,6 +2854,49 @@ pub(crate) mod tests {
             .map(|entity| entity.inactive_at_load)
             .collect();
         assert_eq!(inactive, [true, false, false]);
+    }
+
+    /// An inactive spawner stays off unless an event of its slice activates it.
+    #[test]
+    fn an_inactive_spawner_spawns_when_an_event_activates_it() {
+        const ACTIVATED: u64 = 2;
+        let inactive = |id: u64| {
+            let mut off = entity(
+                id,
+                "Spawner",
+                vec![named(
+                    "element",
+                    vec![
+                        asset_value("m_sliceAsset", [1; GUID_LEN], "slices/wolf.dynamicslice"),
+                        value("m_spawnOnInitialize", &[1]),
+                    ],
+                )],
+            );
+            off.children.push(value("IsRuntimeActive", &[0]));
+            off
+        };
+        let event = named(
+            "m_eventData",
+            vec![
+                named("m_entityRef", vec![id_holder("EntityId", ACTIVATED)]),
+                value("m_type", &2_u32.to_be_bytes()),
+            ],
+        );
+        let root = entity(
+            1,
+            "Root",
+            vec![typed(named("element", vec![event]), DELAYED_EVENT_TYPE)],
+        );
+
+        let script =
+            slice_script(&slice(vec![root, inactive(ACTIVATED), inactive(3)])).expect("script");
+
+        let waits: Vec<bool> = script
+            .entities
+            .iter()
+            .map(ScriptEntity::waits_for_trigger)
+            .collect();
+        assert_eq!(waits, [false, false, true]);
     }
 
     /// The Starstone `AreaMutatorStart` holds a box of `Dimensions` 3 x 20 x 20 under its
@@ -2513,7 +2987,11 @@ pub(crate) mod tests {
                                     vec![typed(
                                         named(
                                             "element",
-                                            vec![value("m_box", &floats(&[1.6, 2.5, 4.0]))],
+                                            vec![
+                                                value("m_box", &floats(&[1.6, 2.5, 4.0])),
+                                                value("m_radius", &floats(&[0.8])),
+                                                value("m_height", &floats(&[2.0])),
+                                            ],
                                         ),
                                         shape_type,
                                     )],
@@ -2539,9 +3017,22 @@ pub(crate) mod tests {
                 half_extents: [1.6, 2.5, 4.0],
             })
         );
+        let ice = body(
+            PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
+            QUERY_SHAPE_CYLINDER_TYPE,
+        );
+        let script = slice_script(&slice(vec![entity(1, "Ice", vec![ice])])).expect("script");
+        assert_eq!(
+            script.entities[0].damage_box,
+            Some(DamageBox {
+                centre: [-1.6, 0.5, 5.0],
+                half_extents: [0.8, 0.8, 1.0],
+            })
+        );
         for other in [
             body("Structure", QUERY_SHAPE_BOX_TYPE),
             body(DAMAGEABLE_STRUCTURE_FILTER, BOX_SHAPE_TYPE),
+            body(AI_DAMAGEABLE_STRUCTURE_FILTER, QUERY_SHAPE_BOX_TYPE),
         ] {
             let script =
                 slice_script(&slice(vec![entity(1, "Collision", vec![other])])).expect("script");
@@ -3518,7 +4009,7 @@ pub(crate) mod tests {
         assert_eq!(replicated[0].index, OPEN_INDEX);
         assert!(matches!(
             &replicated[0].kind,
-            ReplicatedKind::Timeline { asset: Some(asset) }
+            ReplicatedKind::Timeline { asset: Some(asset), .. }
                 if asset.path == "timelines/gate/gate_open.timeline"
         ));
         assert_eq!(
@@ -3550,6 +4041,22 @@ pub(crate) mod tests {
 
     #[test]
     fn a_spawner_slice_names_its_vitals_and_a_chest_its_loot_table() {
+        let buckets = typed(
+            named(
+                "element",
+                vec![named(
+                    "m_serverFacetPtr",
+                    vec![
+                        named(
+                            BUFF_BUCKET_LIST,
+                            vec![named("element", vec![value(BUFF_BUCKET_ID, b"TestBuffs")])],
+                        ),
+                        value(OVERRIDE_BUCKETS, &[1]),
+                    ],
+                )],
+            ),
+            BUFF_BUCKETS_TYPE,
+        );
         let variant = typed(
             named(
                 "element",
@@ -3574,18 +4081,50 @@ pub(crate) mod tests {
             ),
             GATHERABLE_CONTROLLER_TYPE,
         );
-        let script =
-            slice_script(&slice(vec![entity(1, "Spawner", vec![variant, chest])])).expect("script");
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "Spawner",
+            vec![buckets, variant, chest],
+        )]))
+        .expect("script");
         assert_eq!(
             script.variant(),
             Some(&VitalsVariant {
                 vitals_id: VITALS.to_owned(),
                 category_id: VITALS.to_owned(),
                 level: 0,
+                buckets: Some(SpawnerBuckets {
+                    ids: vec!["TestBuffs".to_owned()],
+                    replaces_own: true,
+                }),
             })
         );
         assert_eq!(script.loot_table(), Some(LOOT));
         assert!(script.manager().is_none());
+    }
+
+    #[test]
+    fn an_empty_bucket_list_counts_only_when_it_replaces_the_row_s_own() {
+        let component = |replaces: u8| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        named(BUFF_BUCKET_LIST, Vec::new()),
+                        value(OVERRIDE_BUCKETS, &[replaces]),
+                    ],
+                ),
+                BUFF_BUCKETS_TYPE,
+            )
+        };
+        assert_eq!(spawner_buckets(&component(0)), Ok(None));
+        assert_eq!(
+            spawner_buckets(&component(1)),
+            Ok(Some(SpawnerBuckets {
+                ids: Vec::new(),
+                replaces_own: true,
+            }))
+        );
     }
 
     #[test]
@@ -3816,6 +4355,7 @@ pub(crate) mod tests {
         const OTHER_LAYER: [u8; UUID_SIZE] = [0x85; UUID_SIZE];
         const STARTS: [f32; 2] = [3.172, 15.403];
         const OTHER_START: f32 = 10.108;
+        const TRIGGER_START: f32 = 12.5;
         let randomizer = typed(
             named(
                 "element",
@@ -3920,6 +4460,10 @@ pub(crate) mod tests {
                 )],
             );
             action.type_id = kind;
+            let to_children = lowercase_crc32("ApplyToAllChildren");
+            action
+                .children
+                .push(Element::with_value(to_children, vec![1]));
             named("element", vec![action])
         };
         let layer = |id: [u8; UUID_SIZE], clips: &[(f32, [u8; UUID_SIZE])]| {
@@ -3950,7 +4494,13 @@ pub(crate) mod tests {
                             (STARTS[1], ACTIVATE_CLIP_TYPE),
                         ],
                     ),
-                    layer(OTHER_LAYER, &[(OTHER_START, [0; UUID_SIZE])]),
+                    layer(
+                        OTHER_LAYER,
+                        &[
+                            (OTHER_START, [0; UUID_SIZE]),
+                            (TRIGGER_START, TRIGGER_CLIP_TYPE),
+                        ],
+                    ),
                 ],
             )],
         );
@@ -3971,7 +4521,10 @@ pub(crate) mod tests {
                 },
                 TimelineLayer {
                     id: OTHER_LAYER,
-                    clips: vec![clip_of(OTHER_START, ClipAction::Other)],
+                    clips: vec![
+                        clip_of(OTHER_START, ClipAction::Other),
+                        clip_of(TRIGGER_START, ClipAction::Trigger { to_children: true }),
+                    ],
                 },
             ],
             "each layer's clips, in order, with what they do"
@@ -3985,6 +4538,69 @@ pub(crate) mod tests {
             (CLIP_END_NAME, "endtime"),
         ] {
             assert_eq!(crc, lowercase_crc32(name), "{name}");
+        }
+    }
+
+    /// A level slice's main script, a puzzle under it and the puzzle's piece, in a file order
+    /// that is not theirs.
+    #[test]
+    fn a_script_stands_under_the_nearest_script_above_its_entity() {
+        let script = |id, name: &str, parent| ScriptEntity {
+            id,
+            name: name.to_owned(),
+            parent,
+            script: Some(EntityScript {
+                name: name.to_owned(),
+                component: None,
+            }),
+            ..ScriptEntity::default()
+        };
+        let plain = |id, parent| ScriptEntity {
+            id,
+            parent,
+            ..ScriptEntity::default()
+        };
+        let slice = SliceScript {
+            entities: vec![
+                script(4, "Piece", Some(3)),
+                script(2, "Puzzle", Some(1)),
+                plain(3, Some(2)),
+                script(1, "Main", None),
+                plain(5, Some(1)),
+            ],
+        };
+        let scripts = slice.scripts();
+        let names: Vec<&str> = scripts.iter().map(|entity| entity.name.as_str()).collect();
+        assert_eq!(names, ["Main", "Puzzle", "Piece"]);
+        assert_eq!([3, 4, 5].map(|id| slice.script_of(&scripts, id)), [1, 2, 0]);
+        let parents = [0, 1, 2].map(|index| slice.script_parent(&scripts, index));
+        assert_eq!(parents, [None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn both_script_components_give_the_script_of_their_entity() {
+        const COMPONENT: u32 = 7;
+        for class in [SLAYER_SCRIPT_TYPE, LEVEL_SLAYER_SCRIPT_TYPE] {
+            let component = typed(
+                named(
+                    "element",
+                    vec![
+                        value("m_replicationIndex", &COMPONENT.to_be_bytes()),
+                        value("m_scriptName", b"TestScript"),
+                        value("m_replicateToClient", &[1]),
+                    ],
+                ),
+                class,
+            );
+            let script =
+                slice_script(&slice(vec![entity(1, "Root", vec![component])])).expect("script");
+            assert_eq!(
+                script.entities[0].script,
+                Some(EntityScript {
+                    name: "TestScript".to_owned(),
+                    component: Some(COMPONENT),
+                })
+            );
         }
     }
 }

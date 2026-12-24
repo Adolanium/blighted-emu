@@ -16,9 +16,8 @@ use nw_formats::skeleton::Skeleton;
 
 use crate::collision::SliceEntities;
 use crate::creature_animations::{
-    AssetId, CHARACTER_DEFINITION_SUFFIX, CreatureAnimationsError, HIT_VOLUME_FILTER,
-    SliceHitVolume, asset_hint, character_skeletons, descendants, placed_volume, read_entries,
-    slice_hit_volumes, slice_mannequins,
+    AssetId, CreatureAnimationsError, HIT_VOLUME_FILTER, SliceHitVolume, character_skeletons,
+    descendants, placed_volume, read_entries, slice_hit_volumes, slice_mannequins,
 };
 use crate::error::ToolError;
 use crate::source::GameSource;
@@ -50,17 +49,15 @@ pub fn write_hit_volumes(
 ) -> Result<HitVolumesReport, ToolError> {
     let prefabs = MobPrefabs::load(layout).map_err(CreatureAnimationsError::from)?;
     let assets: HashSet<AssetId> = prefabs.iter().map(|((_, asset), _)| asset).collect();
-    let (slices, mut mannequins) = slice_mannequins(source, &assets)?;
+    let (slices, mannequins) = slice_mannequins(source, &assets)?;
     let bytes = read_entries(source, &slices.values().cloned().collect())?;
     let mut entities = HashMap::new();
-    for (asset, mannequin) in &mut mannequins {
+    for asset in mannequins.keys() {
         let path = &slices[asset];
         let Some(bytes) = bytes.get(path) else {
             continue;
         };
-        let read = SliceEntities::read(path, bytes)?;
-        mannequin.character = shown_character(&read);
-        entities.insert(*asset, read);
+        entities.insert(*asset, SliceEntities::read(path, bytes)?);
     }
     let skeletons = character_skeletons(source, mannequins.values())?;
     let mut table = HitVolumes::default();
@@ -82,20 +79,6 @@ pub fn write_hit_volumes(
         path,
         slices: table.slices.len(),
         volumes: table.slices.values().map(Vec::len).sum(),
-    })
-}
-
-/// The character definition that the slice `entities` shows: the one an asset reference names. A
-/// character path in plain text beside it may be that of the creature's template (Observed: the
-/// text of `desert_scorpion_medium_nogatherable` names the boar, its asset reference the
-/// scorpion).
-fn shown_character(entities: &SliceEntities) -> Option<String> {
-    entities.components().find_map(|(_, component)| {
-        let mut all = Vec::new();
-        descendants(component, &mut all);
-        all.iter()
-            .filter_map(|element| asset_hint(&element.value))
-            .find(|hint| hint.ends_with(CHARACTER_DEFINITION_SUFFIX))
     })
 }
 
@@ -136,11 +119,6 @@ mod tests {
 
     const ID: u64 = 0x21;
     const COMPONENT: u64 = 0x31;
-    const BOAR: &str = "objects/boar.cdf";
-    const SCORPION: &str = "objects/Scorpion.cdf";
-    /// Where an asset reference holds the length of its path.
-    const HINT_LENGTH_AT: usize = 48;
-
     fn list(name: &str, children: Vec<Element>) -> Element {
         Element::with_children(lowercase_crc32(name), children)
     }
@@ -149,28 +127,12 @@ mod tests {
         Element::with_value(lowercase_crc32(name), value.to_vec())
     }
 
-    fn reference(path: &str) -> Element {
-        let mut bytes = vec![0; HINT_LENGTH_AT];
-        bytes.extend((path.len() as u64).to_be_bytes());
-        bytes.extend(path.as_bytes());
-        value("asset", &bytes)
-    }
-
     /// A slice of one entity with the components `components`.
     fn slice(components: Vec<Element>) -> SliceEntities {
         let id = list("id", vec![value("id", &ID.to_be_bytes())]);
         let entity = list("element", vec![id, list("Components", components)]);
         let holder = list("element", vec![list("Entities", vec![entity])]);
         SliceEntities::of(list("", vec![list("Components", vec![holder])]))
-    }
-
-    #[test]
-    fn a_slice_shows_the_character_of_its_asset_reference() {
-        let text = || list("element", vec![value("template", BOAR.as_bytes())]);
-        let shown = list("element", vec![reference(SCORPION)]);
-        let named = shown_character(&slice(vec![text(), shown]));
-        assert_eq!(named, Some(SCORPION.to_lowercase()));
-        assert_eq!(shown_character(&slice(vec![text()])), None);
     }
 
     #[test]

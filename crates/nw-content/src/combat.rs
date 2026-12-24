@@ -125,6 +125,49 @@ pub struct CategoryMods {
     pub stamina: f64,
 }
 
+/// The vitals row cells that the first vitals state of a mob carries (Observed on the first
+/// states of 3,792 retail prefabs of build 25810808).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CardVitals {
+    /// `HealthBaseTickRate`: the state's `HealthTickRate` is its binary16 (0, or 500 as
+    /// `0x5fd0`).
+    pub health_tick_rate: f32,
+    /// Its stamina; `None` for a row of `StaminaBaseMax` 0, whose mobs send none.
+    pub stamina: Option<CardStamina>,
+}
+
+/// The stamina of a [`CardVitals`]: the row's cells without the category mod (Observed, all
+/// 1,194 distinct ledgers, 2026-11-13: the cards of `Evil_Knight_Heavy_Named_DG_GreatCleave_00`,
+/// 250 x `Dungeon+` 6, send 250 of 250 while their child 44 shows a guard of 1,500;
+/// `FL_DG_FirstLight_01_Chameleon`, 500 x `Dungeon-` 2, sends 500 with 200 segments of 5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardStamina {
+    /// `StaminaInitial`.
+    pub initial: f32,
+    /// `StaminaBaseMax`.
+    pub max: f32,
+    /// `StaminaBaseTickRate` (Observed: `0x4000`, 2, on the damned pistoleer's card, vitals id
+    /// `0501e946`, beside a stamina of 50 of 50; the player's 40 is `0x5100`).
+    pub tick_rate: f32,
+}
+
+impl CardVitals {
+    /// The cells of `row`.
+    fn of(row: &VitalsBaseData) -> Self {
+        // Cells of a few thousand at most.
+        let cell = |value: Option<i64>| value.unwrap_or_default() as f32;
+        let max = cell(row.stamina_base_max);
+        Self {
+            health_tick_rate: cell(row.health_base_tick_rate),
+            stamina: (max > 0.0).then(|| CardStamina {
+                initial: cell(row.stamina_initial),
+                max,
+                tick_rate: cell(row.stamina_base_tick_rate),
+            }),
+        }
+    }
+}
+
 /// A mob type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobType {
@@ -142,6 +185,8 @@ pub struct MobType {
     pub creature_type: Option<String>,
     /// Its guard, for a type that can block.
     pub guard: Option<MobGuard>,
+    /// What its first vitals state carries of its row.
+    pub card_vitals: CardVitals,
     /// Its `CharacterScale`: the size of its model against the slice's own ([`PLAIN_SCALE`]
     /// without one). 5,620 of the 7,408 rows of build 25810808 set another size (0.15 to 1.9).
     pub scale: f32,
@@ -165,6 +210,10 @@ impl MobType {
         category_damage_mod: PLAIN_MOD,
         creature_type: None,
         guard: None,
+        card_vitals: CardVitals {
+            health_tick_rate: 0.0,
+            stamina: None,
+        },
         scale: PLAIN_SCALE,
         difficulty_tier: None,
         taken_by_type: Vec::new(),
@@ -244,19 +293,6 @@ pub struct MobGuard {
     pub stamina_max: f32,
     /// `StaminaInitial` times the same mod (the same cards started at 40 segments).
     pub stamina_initial: f32,
-    /// `StaminaBaseMax` without the category mod: the `StaminaMax` of the mob's first vitals
-    /// state (Observed, all 1,194 distinct ledgers, 2026-11-13: the cards of
-    /// `Evil_Knight_Heavy_Named_DG_GreatCleave_00`, 250 x `Dungeon+` 6, send 250 of 250 while
-    /// their child 44 shows a guard of 1,500; `FL_DG_FirstLight_01_Chameleon`, 500 x `Dungeon-` 2,
-    /// sends 500 with 200 segments of 5; `Trial_Quest_Seraphim_Boss_Mute_Seraph`, 1,500 x
-    /// `SoloBoss` 1, sends 1,500).
-    pub row_stamina_max: f32,
-    /// `StaminaInitial` without the category mod: the `StaminaAmount` of the same first state.
-    pub row_stamina_initial: f32,
-    /// `StaminaBaseTickRate`: the first vitals state of the mob carries it as `StaminaTickRate`
-    /// (Observed: a binary16 of it; retail `0x4000` (2) on the damned pistoleer's card, vitals id
-    /// `0501e946`, beside `StaminaAmount` and `StaminaMax` 50; the player's 40 is `0x5100`).
-    pub tick_rate: f32,
     /// Stamina back per second with no status effect: `StaminaBaseTickRate` per
     /// `StaminaTickDelay` seconds, a delay of 0 counting as 1 (Observed: the mob's ALC child 44,
     /// its stamina in segments of 5, rose one segment every 2.5 s with no hit between in the
@@ -389,9 +425,6 @@ impl MobGuard {
         (stamina_max > MIN_GUARD_STAMINA).then(|| Self {
             stamina_max,
             stamina_initial,
-            row_stamina_max: stamina_max,
-            row_stamina_initial: stamina_initial,
-            tick_rate: tick_rate as f32,
             regen_per_s: tick_rate as f32 / delay,
             // `BlockDamageMitigation` is 0 or 1 in every row.
             mitigation: (mitigation as f32).clamp(0.0, 1.0),
@@ -1045,6 +1078,7 @@ impl CombatSource {
                             .map(|guard| {
                                 guard.in_vitals_categories(row.vitals_categories.as_deref())
                             }),
+                            card_vitals: CardVitals::of(row),
                             // A model size of about 1: f32 holds it.
                             scale: row
                                 .character_scale
@@ -2261,6 +2295,7 @@ mod tests {
             category_damage_mod: 1.0,
             creature_type: Some("Beast".to_owned()),
             guard: None,
+            card_vitals: CardVitals::default(),
             scale: PLAIN_SCALE,
             difficulty_tier: None,
             taken_by_type: Vec::new(),
@@ -2277,10 +2312,6 @@ mod tests {
             guard.regen_per_s
         );
         assert!((guard.mitigation - 1.0).abs() < f32::EPSILON);
-        assert!(
-            (guard.tick_rate - 2.0).abs() < f32::EPSILON,
-            "its card's tick rate"
-        );
         assert_eq!(MobGuard::of((1, 0, 0, 0), 0), None);
         assert!(guard.blocks());
     }
@@ -2410,11 +2441,6 @@ mod tests {
         assert!((dungeon.stamina_max - DUNGEON_GUARD_MAX).abs() < f32::EPSILON);
         assert!((dungeon.stamina_initial - DUNGEON_GUARD_MAX).abs() < f32::EPSILON);
         assert!((dungeon.regen_per_s - guard.regen_per_s).abs() < f32::EPSILON);
-        assert_eq!(
-            (dungeon.row_stamina_max, dungeon.row_stamina_initial),
-            (guard.stamina_max, guard.stamina_initial),
-            "the first vitals state sends the row's cells"
-        );
         let mut source = source();
         source.base_types = vec![(
             "Knight_20".to_owned(),

@@ -62,6 +62,16 @@ impl TimelineState {
         Self::of(version, STOPPED, length_s)
     }
 
+    /// The timeline goes on at `version`: playing from `play_head_s`.
+    pub fn resumed(version: u64, play_head_s: f32) -> Self {
+        Self::of(version, PLAYING, play_head_s)
+    }
+
+    /// The timeline paused at `version`: stopped at `play_head_s`.
+    pub fn paused(version: u64, play_head_s: f32) -> Self {
+        Self::of(version, STOPPED, play_head_s)
+    }
+
     /// The timeline never played at `version`: stopped at 0 (retail
     /// `010300010401000001040100000000`, a closed Amrine gate's open timeline at its spawn).
     pub fn unplayed(version: u64) -> Self {

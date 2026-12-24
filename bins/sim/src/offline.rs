@@ -120,7 +120,7 @@ impl OfflineSim {
     pub fn open(config_path: &Path, unix_ms: u64) -> Result<Self, RunError> {
         let config = load_sim_config(config_path)?;
         let level = load_level(&config, &nw_content::layout::content_dir())?;
-        Self::of(offline_world(&config, &level)?, unix_ms)
+        Self::of(offline_world(&config, &level, false)?, unix_ms)
     }
 
     /// `world` (an offline world, [`offline_world`]) for an offline client, whose clock starts

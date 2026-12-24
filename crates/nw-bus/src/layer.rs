@@ -199,8 +199,8 @@ pub struct BlockHandover {
     pub version: u64,
     /// The mobs that are not as a new spawn is.
     pub mobs: Vec<HandoverMob>,
-    /// The empty gather nodes.
-    pub nodes: Vec<HandoverNode>,
+    /// The gather nodes that left their default state.
+    pub nodes: Vec<SharedNode>,
     /// The loot bags that wait for their owners.
     pub bags: Vec<HandoverBag>,
 }
@@ -233,17 +233,52 @@ pub struct DeadMob {
     pub skinned_for_ms: Option<u64>,
 }
 
-/// One empty gather node of a [`BlockHandover`].
+/// What a sim tells the sims beside it on its layer: how the gather nodes near them stand now. A
+/// node that players of two sims reach has one state for both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeNews {
+    /// The sim that tells.
+    pub from: BusId,
+    /// Its layer.
+    pub layer: LayerId,
+    /// The nodes.
+    pub nodes: Vec<SharedNode>,
+}
+
+/// A gather node that left its default state, as one sim tells another.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct HandoverNode {
+pub struct SharedNode {
     /// Its id (`GdeRef`).
     pub gde_ref: [u8; RAW_ID_LEN],
     /// The level gatherable point it stands at.
     pub point: u32,
     /// Where its first gatherer stood.
     pub position: Point,
-    /// When it grows back, Unix ms.
-    pub respawn_at_unix_ms: u64,
+    /// The version of its states, which its clients got last.
+    pub version: u32,
+    /// How it stands.
+    pub state: SharedNodeState,
+}
+
+/// How a [`SharedNode`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SharedNodeState {
+    /// Harvested.
+    Empty {
+        /// When, Unix ms; `None` when the sim does not know (a depletion kept over a restart).
+        harvested_at_unix_ms: Option<u64>,
+        /// When it grows back, Unix ms.
+        respawn_at_unix_ms: u64,
+    },
+    /// Grown.
+    Grown {
+        /// How many players of the sim that tells gather it.
+        gatherers: u32,
+        /// Since when the first of them does, Unix ms (0 without one).
+        since_unix_ms: u64,
+        /// The work a stopped gather left on it, ms.
+        work_left_ms: Option<u64>,
+    },
 }
 
 /// One loot bag of a [`BlockHandover`].

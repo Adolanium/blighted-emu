@@ -20,7 +20,8 @@ use nw_content::layout::ContentLayout;
 use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::{
-    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex, RestTops,
+    CollisionIndex, EntityStates, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex,
+    RestTops,
 };
 use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
@@ -127,6 +128,16 @@ impl<T: Ground> LevelGround<T> {
         }
     }
 
+    /// The same ground whose stated solids stand by `states`
+    /// ([`CollisionIndex::with_entity_states`]).
+    #[must_use]
+    pub fn with_entity_states(self, states: Arc<EntityStates>) -> Self {
+        Self {
+            collision: Arc::new(self.collision.with_entity_states(states)),
+            ..self
+        }
+    }
+
     /// The terrain.
     pub const fn terrain(&self) -> &T {
         &self.terrain
@@ -135,6 +146,20 @@ impl<T: Ground> LevelGround<T> {
     /// The structures.
     pub fn collision(&self) -> &CollisionIndex {
         &self.collision
+    }
+}
+
+/// A level's ground that can stand by other states of its stated solids: the ground of one
+/// player for whom an entity of the level turned alone.
+pub trait StatedGround: Ground {
+    /// The same ground, shared and not copied, whose stated solids stand by `states`
+    /// ([`LevelGround::with_entity_states`]).
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync>;
+}
+
+impl<T: Ground + Clone + Send + Sync + 'static> StatedGround for LevelGround<T> {
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync> {
+        Arc::new(self.clone().with_entity_states(states))
     }
 }
 

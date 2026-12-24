@@ -210,7 +210,7 @@ impl SimWorld {
             .filter(|grid| grid.columns() == table.columns && grid.rows() == table.rows)
             .ok_or(TableError::WrongSize)?;
         let layer = self.settings.layer.unwrap_or(LayerId::FIRST);
-        let radius_m = self.settings.interest_radius_m;
+        let radius_m = self.settings.shared_radius_m();
         let next = Cells::of(table, layer, &self.me, grid, radius_m)?;
         if let Some(next) = &next {
             self.blocks_change(next, table.version);
@@ -220,6 +220,11 @@ impl SimWorld {
         self.mob_changes.add(self.mobs.set_cells(|position| {
             cells.is_some_and(|cells| cells.owners.owner_at(position) == Some(cells.me))
         }));
+        // A new neighbour knows nothing of the nodes near it, and one that is gone gathers none.
+        self.nodes.forget_sims(|sim| {
+            cells.is_some_and(|cells| cells.sims.iter().any(|slot| slot.id == *sim))
+        });
+        self.nodes.tell_again();
         if self.cells.is_none() {
             self.drop_foreign_gm();
             let everyone: Vec<ConnectionRef> = self.by_connection.keys().cloned().collect();

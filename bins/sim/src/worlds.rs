@@ -2,8 +2,9 @@
 //! The worlds of a sim process: one for each layer it runs ([`SimConfig::worlds`]).
 //!
 //! Each world has its own loop on a thread of its own, its own id on the bus and its own state;
-//! to the director it is one more sim. What does not change is there once and shared: the level,
-//! the content, the walk map, the database pools, the bus connection and the kept tick threads.
+//! to the director it is one more sim. What does not change is there once and shared: the level's
+//! solids, the content, the database pools, the bus connection and the kept tick threads. The
+//! states that a harvest puts the solids in, and the walk map over them, are each world's own.
 //!
 //! A world that ends with an error or a panic takes no other with it: it starts again after
 //! [`RESTART_PAUSE`], and the director brings its players to another layer. In a process with one
@@ -14,7 +15,8 @@ use std::time::Duration;
 
 use nw_bus::Bus;
 use nw_common::logging::PLAY_TARGET;
-use nw_sim_core::Ground;
+use nw_sim_core::{Ground, StatedGround};
+use nw_world::collision_index::EntityStates;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -33,6 +35,19 @@ const RESTART_PAUSE: Duration = Duration::from_secs(5);
 /// only one.
 const LOOP_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// What one world stands on ([`crate::run::LoadedLevel::world_ground`]).
+pub struct WorldGround {
+    /// The players' ground of the level.
+    pub ground: Arc<dyn Ground + Send + Sync>,
+    /// The mobs' ground of the level.
+    pub mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// The states that the stated solids of both grounds stand by.
+    pub entity_states: Arc<EntityStates>,
+    /// The players' ground as one player's own is made from it; `None` for a ground without
+    /// stated solids.
+    pub stated_ground: Option<Arc<dyn StatedGround + Send + Sync>>,
+}
+
 /// What the worlds of a process share.
 pub struct Shared {
     /// The database pools.
@@ -43,10 +58,8 @@ pub struct Shared {
     pub page: MetricsPage,
     /// The loop settings: each world takes them with its own name, layer, dice and trace file.
     pub settings: LoopSettings,
-    /// The ground of the level.
-    pub ground: Arc<dyn Ground + Send + Sync>,
-    /// The mobs' ground of the level.
-    pub mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// Makes the ground of a world each time one starts.
+    pub ground: Box<dyn Fn() -> WorldGround + Send + Sync>,
 }
 
 impl Shared {
@@ -141,8 +154,7 @@ async fn run_world(
             let served = scope.enter(|| {
                 runtime.block_on(serve(
                     shared.settings_of(&config),
-                    Arc::clone(&shared.ground),
-                    Arc::clone(&shared.mob_ground),
+                    (shared.ground)(),
                     shared.bus.clone(),
                     shared.databases.clone(),
                     told_to_stop(stop),

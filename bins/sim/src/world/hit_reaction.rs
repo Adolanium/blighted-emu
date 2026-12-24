@@ -576,18 +576,12 @@ pub(super) mod test_support {
     /// The great sword's stance (its retail `MannequinTag`).
     pub(crate) const GREATSWORD_STANCE: &str = "2H_Melee,GreatSword";
 
-    /// The stances of the retail player attack table (`player-attacks-25810808.json`).
-    fn retail_stances() -> Vec<Stance> {
-        serde_json::from_str(crate::combat::test_support::TEST_PLAYER_ATTACKS)
-            .expect("player attack table")
-    }
-
     /// The great sword's stance of the retail table: its reaction rows are the guard break,
     /// the held block, the reactions of each power level and side, and the shakes (the
     /// sequences Observed in newchar 2026-09-18, [`super::super::slayer`] `upper_reaction`).
     pub(crate) fn greatsword() -> Stance {
         let key = stance_key(GREATSWORD_STANCE);
-        retail_stances()
+        crate::combat::test_support::test_stances()
             .into_iter()
             .find(|stance| stance_key(&stance.tags) == key)
             .expect("the great sword stance")
@@ -596,7 +590,7 @@ pub(super) mod test_support {
     /// `data` with the great sword's reaction rows in every stance of the retail attack table.
     pub(crate) fn with_reactions(data: CombatData) -> CombatData {
         let rows = greatsword().reactions;
-        let stances = retail_stances()
+        let stances = crate::combat::test_support::test_stances()
             .into_iter()
             .map(|stance| Stance {
                 reactions: rows.clone(),

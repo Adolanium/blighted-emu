@@ -371,6 +371,7 @@ impl SimWorld {
                 | StepAction::PayMana { .. }
                 | StepAction::PayStamina { .. }
                 | StepAction::MountStamina { .. }
+                | StepAction::MountDash(_)
                 | StepAction::AddCharge(_)
                 | StepAction::GainCharge(_)
                 | StepAction::ChargeOverTime { .. }
@@ -490,7 +491,7 @@ impl SimWorld {
             if met.contains(target) || touched.iter().any(|(other, _)| other == target) {
                 continue;
             }
-            let hit_box = self.mobs.hit_box(*target);
+            let hit_box = self.hit_box_of(*target);
             let Some(shape) = swept.iter().find(|shape| {
                 bodies_overlap(batch.at, PLAYER_CAPSULE, *at, *body)
                     || hit_box.as_ref().map_or_else(

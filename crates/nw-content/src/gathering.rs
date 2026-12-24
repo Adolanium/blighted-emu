@@ -488,6 +488,29 @@ pub struct GatherRule {
     /// (client `gatheringtooladditionalinfo.luac`): the interact card of such a gatherable shows
     /// `@ui_gather_ffa_required` to a player whose `FFAFlag` is not `eFfaFlag_On`.
     pub ffa_flag_required: bool,
+    /// What it does with the gatherer's status effects.
+    pub effects: GatherEffects,
+}
+
+/// The status effects a gather asks for, takes and gives, each by the CRC-32 of its lowercase
+/// `StatusID` (`Dungeon_FirstLight_OrbGateKey_Get` gives the `Dungeon_OrbGateKey` that
+/// `Dungeon_FirstLight_OrbGateKey_Deposit` asks for and takes). Observed: the client reads the
+/// three columns in `FUN_14440e3e0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatherEffects {
+    /// `RequiredStatusEffect`: only a player who holds it may gather.
+    pub required: Option<u32>,
+    /// `ConsumedStatusEffect`: the end of the gather takes it.
+    pub consumed: Option<u32>,
+    /// `AddedStatusEffect`: the end of the gather gives it.
+    pub added: Option<u32>,
+}
+
+/// The status effect a cell names; none for an empty one.
+fn effect_of(cell: Option<&str>) -> Option<u32> {
+    cell.map(str::trim)
+        .filter(|effect| !effect.is_empty())
+        .map(lowercase_crc32)
 }
 
 /// The item a gather asks for: `ItemRestrictionId` (`quantity` of it, at least one), unless the
@@ -511,7 +534,8 @@ pub struct GatherRules {
 }
 
 impl GatherRules {
-    /// The rules of `tables`: the gatherables with a required rank, item or free-for-all flag.
+    /// The rules of `tables`: the gatherables with a required rank, item, free-for-all flag or
+    /// status effect.
     pub fn from_tables(tables: &Tables) -> Self {
         Self::build(
             tables
@@ -534,6 +558,11 @@ impl GatherRules {
                             required_rank: count(row.required_tradeskill_level),
                             required_item,
                             ffa_flag_required: row.is_ffa_restricted.unwrap_or(false),
+                            effects: GatherEffects {
+                                required: effect_of(row.required_status_effect.as_deref()),
+                                consumed: effect_of(row.consumed_status_effect.as_deref()),
+                                added: effect_of(row.added_status_effect.as_deref()),
+                            },
                         },
                     )
                 }),
@@ -1388,9 +1417,8 @@ mod tests {
             (
                 "0402_GruelBarrel".to_owned(),
                 GatherRule {
-                    required_rank: 0,
                     required_item: Some(("0402_0401_BileSoakedMeat".to_owned(), 1)),
-                    ffa_flag_required: false,
+                    ..GatherRule::default()
                 },
             ),
             ("FlintSmall".to_owned(), GatherRule::default()),
