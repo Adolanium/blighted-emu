@@ -2028,7 +2028,6 @@ mod capture_check {
 
     use super::*;
     use crate::ai_trace::{read_creatures, trace_ledger};
-    use crate::ftue_entities::read_ledger;
 
     /// The retail capture of a new character's tutorial and beach (2026-09-18).
     const LEDGER: &str = "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin";
@@ -2168,7 +2167,7 @@ mod capture_check {
         let creatures = read_creatures(&repo_layout().file(CREATURE_ANIMATIONS))
             .expect("run `content-tool creature-animations` first");
         let trace = trace_ledger(
-            &read_ledger(&repo().join(LEDGER)).expect("ledger"),
+            &std::fs::read(repo().join(LEDGER)).expect("ledger"),
             &creatures,
         );
         let entries: BTreeSet<(&str, &str, u16, String, String)> = trace

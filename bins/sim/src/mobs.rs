@@ -8725,7 +8725,7 @@ mod retail_tests {
     ///
     /// A point counts as reached at the point or where the mob goes for it: the place of the map
     /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
-    /// Observed 2026-12-07: with the kinds' wider bodies (`walk_map_kinds.tsv`), a ghost's point
+    /// Observed 2026-12-07: with the kinds' wider bodies ([`nw_content::measured::MOB_BODY_RADII`]), a ghost's point
     /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
     #[ignore = "minutes: hundreds of real patrol mobs, twice"]

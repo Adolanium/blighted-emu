@@ -62,7 +62,7 @@
 //!   0, 1 or 2 in all 26 ends). The score is `0b688bb2` with the sign flag `376e740b`.
 //! - A mutated run scores its kills (Observed: runs 16, 20 and 34; no normal run changes
 //!   `f963dc0c` or `4f6a27d3`): a normal kill the script's points
-//!   ([`ExpeditionScript::kill_points`], Empyrean 24, Tempest 20) up to its kills for bonus (85 and 100; later kills
+//!   ([`nw_content::measured::ExpeditionRun::kill_points`], Empyrean 24, Tempest 20) up to its kills for bonus (85 and 100; later kills
 //!   count `f963dc0c` with 0), the last one sets `6974d92c` and the multiplier +1; a named kill
 //!   500 up to 12 (`namedEnemiesKilled` `4f6a27d3`), the 12th sets `d15dc70a` and the multiplier
 //!   +1 (Empyrean 151.752 s: the named fire knight's death, 4f6a27d3 1, +500). A death -500
@@ -77,7 +77,7 @@
 //!   door at once.
 //! - `gatherablesCollected` (`8f3d2f0e`, its lower-case CRC) counts the resource nodes any
 //!   player of the run gathered, in normal and mutated runs, and each adds the expedition's
-//!   points ([`ExpeditionScript::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
+//!   points ([`nw_content::measured::ExpeditionRun::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
 //!   Empyrean 400; Dynasty, Barnacles, Savage 350; Tempest 225; Starstone none). Each rise came
 //!   0.00 to 0.04 s after a `slices/gatherables/master_*` node went depleted (the Depths 90.603
 //!   and 513.603 s, its rises 90.635 and 513.635 s; 14 runs, scratch `batch-e/E2/gathertie.py`),
@@ -579,7 +579,9 @@ impl ExpeditionMode {
 
 /// The time to beat of an expedition with the script values `script`, seconds.
 fn time_to_beat_s(script: Option<&ExpeditionScript>) -> u64 {
-    script.map_or(DEFAULT_TIME_TO_BEAT_S, |script| script.time_to_beat_s)
+    script.map_or(DEFAULT_TIME_TO_BEAT_S, |script| {
+        script.measured.time_to_beat_s
+    })
 }
 
 /// The values of the first state of an expedition with the script values `script` (module
@@ -1149,7 +1151,7 @@ impl SimWorld {
         count(&mut expedition.score);
         let kills_for_bonus = expedition
             .script
-            .map_or(u64::MAX, |script| script.kills_for_bonus);
+            .map_or(u64::MAX, |script| script.measured.kills_for_bonus);
         let score = &expedition.score;
         let mut changes = expedition.score_values().to_vec();
         changes.extend([
@@ -1387,8 +1389,8 @@ impl SimWorld {
             } else {
                 (
                     expedition.score.kills,
-                    script.kill_points,
-                    script.kills_for_bonus,
+                    script.measured.kill_points,
+                    script.measured.kills_for_bonus,
                 )
             })
         }) else {
@@ -1414,7 +1416,7 @@ impl SimWorld {
         let Some(points) = self
             .expedition()
             .and_then(|expedition| expedition.script)
-            .map(|script| script.gatherable_points)
+            .map(|script| script.measured.gatherable_points)
             .filter(|points| *points > 0)
         else {
             return;
@@ -1670,6 +1672,7 @@ impl SimWorld {
             return;
         };
         expedition.victory_due_ms = script
+            .measured
             .victory_delay_ms
             .map(|delay_ms| now_ms.saturating_add(delay_ms));
         if !script.scored {
@@ -1678,7 +1681,7 @@ impl SimWorld {
         }
         let start_s = *expedition.score.start_s.get_or_insert(unix_s);
         let run_s = i64::try_from(unix_s.saturating_sub(start_s)).unwrap_or(i64::MAX);
-        let to_beat = i64::try_from(script.time_to_beat_s).unwrap_or(i64::MAX);
+        let to_beat = i64::try_from(script.measured.time_to_beat_s).unwrap_or(i64::MAX);
         let score = &mut expedition.score;
         score.points = score
             .points
@@ -3224,18 +3227,24 @@ pub(super) mod tests {
         let mut world = opened_mutated();
         arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
         let script = expedition_script(CUTLASS_KEYS).expect("Barnacles");
-        for _ in 1..script.kills_for_bonus {
+        for _ in 1..script.measured.kills_for_bonus {
             world.score_expedition_kill(false);
         }
         assert_eq!(value_of(&world, KILL_BONUS), 0);
         world.score_expedition_kill(false);
-        assert_eq!(value_of(&world, NORMAL_KILLS), script.kills_for_bonus);
+        assert_eq!(
+            value_of(&world, NORMAL_KILLS),
+            script.measured.kills_for_bonus
+        );
         assert_eq!(value_of(&world, KILL_BONUS), BONUS_MET);
         assert_eq!(value_of(&world, MULTIPLIER), FIRST_MULTIPLIER + 1);
-        let kills = script.kill_points * script.kills_for_bonus;
+        let kills = script.measured.kill_points * script.measured.kills_for_bonus;
         assert_eq!(value_of(&world, SCORE), kills);
         world.score_expedition_kill(false);
-        assert_eq!(value_of(&world, NORMAL_KILLS), script.kills_for_bonus + 1);
+        assert_eq!(
+            value_of(&world, NORMAL_KILLS),
+            script.measured.kills_for_bonus + 1
+        );
         assert_eq!(
             value_of(&world, SCORE),
             kills,
@@ -3299,6 +3308,7 @@ pub(super) mod tests {
         arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
         let points = expedition_script(CUTLASS_KEYS)
             .expect("Barnacles")
+            .measured
             .gatherable_points;
         const NODES: u64 = 11;
         for _ in 0..NODES {

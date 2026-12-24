@@ -15,13 +15,13 @@
 //!
 //! **Observed** (retail expedition ledgers): the run's end (the end time and the final score)
 //! leaves the script state at [`ExpeditionScript::end_done`] (24 runs), and one more state follows
-//! after [`ExpeditionScript::victory_delay_ms`] (the shortest of each expedition's runs); a mutated
+//! after [`ExpeditionRun::victory_delay_ms`] (the shortest of each expedition's runs); a mutated
 //! run's normal kill points and kills for bonus are the score's rise at each `f963dc0c` step and
 //! the count that set `6974d92c` (Empyrean run 16, Tempest runs 20 and 34). The client's script
 //! data holds other values (`pointsPerEnemy` 50, Starstone 20; `enemyMultBonus` 60, Starstone 100;
 //! the time to beat 2400 for all but four): the server's own data differs, so the ledgers rule.
 //! **Inferred**: the ten expeditions with no mutated capture score a normal kill as Tempest does
-//! ([`TEMPEST_KILL_POINTS`], [`TEMPEST_KILLS_FOR_BONUS`]), the values the client's Starstone data
+//! ([`nw_content::measured`]), the values the client's Starstone data
 //! holds too.
 //!
 //! **Observed** (the script state steps of 29 ledgers beside the times a player's place entered
@@ -59,9 +59,15 @@
 //! beside each rise of `gatherablesCollected`, `8f3d2f0e`): every rise comes 0.00 to 0.04 s
 //! after a resource node (`slices/gatherables/master_alchemy`, `_minerals`, `_plants`,
 //! `_tree`) went to its depleted state (8), by any player; no chest, switch or door counts. The
-//! score rises by [`ExpeditionScript::gatherable_points`] at each one (`pointsPerGatherable`;
+//! score rises by [`ExpeditionRun::gatherable_points`] at each one (`pointsPerGatherable`;
 //! the eleventh in run 18 too: no cap at the client's `numGatherablesForScore` 10, and no
 //! multiplier change).
+
+use nw_content::measured::{
+    AMRINE_EXCAVATION_RUN, BARNACLES_AND_BLACK_POWDER_RUN, DEPTHS_RUN, DYNASTY_SHIPYARD_RUN,
+    EMPYREAN_FORGE_RUN, ENNEAD_RUN, ExpeditionRun, GARDEN_OF_GENESIS_RUN, GLACIAL_TARN_RUN,
+    LAZARUS_INSTRUMENTALITY_RUN, SAVAGE_DIVIDE_RUN, STARSTONE_BARROWS_RUN, TEMPESTS_HEART_RUN,
+};
 
 /// A task that ends when a player stands in a trigger area of the level script
 /// ([`nw_world::dungeon_scripts::LevelScript::trigger_area`]).
@@ -158,29 +164,19 @@ pub(super) struct ScriptObjective {
 pub(super) struct ExpeditionScript {
     /// The game mode id.
     pub(super) game_mode: &'static str,
-    /// `timeToBeat`, seconds (Observed: the first state of every retail run).
-    pub(super) time_to_beat_s: u64,
+    /// The numbers of its run that no client file gives.
+    pub(super) measured: ExpeditionRun,
     /// The index of the objective's root task (Observed: the client's objective call).
     pub(super) root_index: u8,
     /// The tasks in the script's order: index and localization key (Observed: the client).
     pub(super) tasks: &'static [(u8, &'static str)],
     /// How many tasks are done when the run ends (Observed: the script state at the end time).
     pub(super) end_done: u8,
-    /// The delay of the next task after the end, ms; `None`: no task follows (Observed: Amrine,
-    /// whose four runs end at its last task but one).
-    pub(super) victory_delay_ms: Option<u64>,
-    /// The points of a mutated run's normal kill (module text).
-    pub(super) kill_points: u64,
-    /// The normal kills of a mutated run that score; the last sets the kill bonus (module text).
-    pub(super) kills_for_bonus: u64,
     /// The tasks that end when a player stands in a trigger area (module text).
     pub(super) area_tasks: &'static [AreaTask],
     /// The tasks that end at an encounter's success or start or an object's use, by their
     /// done counts (module text).
     pub(super) event_tasks: &'static [EventTask],
-    /// The points of a gathered resource node, `pointsPerGatherable` (module text); 0 for a
-    /// script that counts none.
-    pub(super) gatherable_points: u64,
     /// The script keeps the run's score and times (Observed: Amrine sent no value change in 4
     /// runs, every other expedition did).
     pub(super) scored: bool,
@@ -198,19 +194,12 @@ impl ExpeditionScript {
     }
 }
 
-/// The points of a Tempest's Heart normal kill in a mutated run (Observed: +20 at each scoring
-/// `f963dc0c` step of runs 20 and 34).
-const TEMPEST_KILL_POINTS: u64 = 20;
-/// Tempest's Heart's normal kills that score (Observed: the 100th set `6974d92c`, run 20
-/// 8181.399 s; the 101st to 117th scored 0).
-const TEMPEST_KILLS_FOR_BONUS: u64 = 100;
-
 /// The script values of the twelve expeditions of build 25810808.
 pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     // Amrine Excavation.
     ExpeditionScript {
         game_mode: "DungeonAmrine",
-        time_to_beat_s: 1_200,
+        measured: AMRINE_EXCAVATION_RUN,
         root_index: 16,
         tasks: &[
             (1, "@dungeon_amrine_task_explore"),
@@ -229,10 +218,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (15, "@dungeon_amrine_task_simons_discovery"),
         ],
         end_done: 13,
-        victory_delay_ms: None,
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[],
         event_tasks: &[
             used(3, "interactobject_azothscipt_prototype_02"),
@@ -244,14 +229,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             stage_succeeded(11, "dg_enc_windsward_00_boss", 3),
             succeeded(12, "dg_enc_windsward_00_boss"),
         ],
-        // Observed: no value change in 4 runs (the script keeps no score).
-        gatherable_points: 0,
         scored: false,
     },
     // The Starstone Barrows.
     ExpeditionScript {
         game_mode: "DungeonShatteredObelisk",
-        time_to_beat_s: 2_400,
+        measured: STARSTONE_BARROWS_RUN,
         root_index: 27,
         tasks: &[
             (1, "@dungeon_everfall_task_explore"),
@@ -282,10 +265,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (26, "@dungeon_everfall_task_complete"),
         ],
         end_done: 24,
-        victory_delay_ms: Some(1_020),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 0,
@@ -323,14 +302,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(19, "dungeon_everfall_00_azoth_shrine"),
             succeeded(23, "dg_enc_everfall_00_ancientheavyboss"),
         ],
-        // Observed: no rise in runs 3 and 30 (19 and 36 node gathers).
-        gatherable_points: 0,
         scored: true,
     },
     // The Depths.
     ExpeditionScript {
         game_mode: "DungeonRestlessShores01",
-        time_to_beat_s: 2_400,
+        measured: DEPTHS_RUN,
         root_index: 27,
         tasks: &[
             (2, "@dungeon_restlessshores01_task_break_in"),
@@ -360,10 +337,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (26, "@dungeon_restlessshores01_task_return_shores"),
         ],
         end_done: 23,
-        victory_delay_ms: Some(4_950),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 0,
@@ -412,14 +385,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(20, "interactobject_minormonolith"),
             succeeded(22, "dg_enc_restlessshores_01_boss_00"),
         ],
-        // Observed: +400 a gather (runs 4, 31, 45).
-        gatherable_points: 400,
         scored: true,
     },
     // Dynasty Shipyard.
     ExpeditionScript {
         game_mode: "DungeonEbonscale00",
-        time_to_beat_s: 2_400,
+        measured: DYNASTY_SHIPYARD_RUN,
         root_index: 18,
         tasks: &[
             (1, "@dungeon_ebonscale00_task_enter_cave"),
@@ -441,10 +412,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (17, "@dungeon_ebonscale00_task_leave_dungeon"),
         ],
         end_done: 15,
-        victory_delay_ms: Some(7_020),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 0,
@@ -478,14 +445,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(12, "dg_enc_ebonscale_00_barracks"),
             succeeded(14, "dg_enc_ebonscale_00_empress"),
         ],
-        // Observed: +350 a gather (runs 6, 39).
-        gatherable_points: 350,
         scored: true,
     },
     // Garden of Genesis.
     ExpeditionScript {
         game_mode: "DungeonEdengrove00",
-        time_to_beat_s: 1_800,
+        measured: GARDEN_OF_GENESIS_RUN,
         root_index: 21,
         tasks: &[
             (1, "@dungeon_edengrove00_task_find_source"),
@@ -510,10 +475,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (20, "@dungeon_edengrove00_task_use_portalstone"),
         ],
         end_done: 18,
-        victory_delay_ms: Some(5_020),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 0,
@@ -535,14 +496,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(15, "dg_enc_edengrove_00_fulgda"),
             succeeded(17, "dg_enc_edengrove_00_nagaangryearth"),
         ],
-        // Observed: +400 a gather (runs 7, 32, 41).
-        gatherable_points: 400,
         scored: true,
     },
     // Lazarus Instrumentality.
     ExpeditionScript {
         game_mode: "DungeonReekwater00",
-        time_to_beat_s: 2_100,
+        measured: LAZARUS_INSTRUMENTALITY_RUN,
         root_index: 25,
         tasks: &[
             (1, "@dungeon_reekwater_task_entry_01"),
@@ -571,10 +530,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (24, "@dungeon_reekwater_task_complete"),
         ],
         end_done: 22,
-        victory_delay_ms: Some(9_000),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 0,
@@ -609,14 +564,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(20, "dungeon_reekwater_ancient_device"),
             succeeded(21, "dg_enc_reekwater_00_torso_boss"),
         ],
-        // Observed: +400 a gather (runs 8, 33, 42).
-        gatherable_points: 400,
         scored: true,
     },
     // Barnacles and Black Powder.
     ExpeditionScript {
         game_mode: "DungeonCutlassKeys00",
-        time_to_beat_s: 2_700,
+        measured: BARNACLES_AND_BLACK_POWDER_RUN,
         root_index: 30,
         tasks: &[
             (1, "@dungeon_cutlasskeys00_task_explore"),
@@ -650,10 +603,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (29, "@dungeon_cutlasskeys00_task_complete"),
         ],
         end_done: 27,
-        victory_delay_ms: Some(9_510),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[],
         event_tasks: &[
             succeeded(0, "dg_enc_cutlasskeys_00_entry"),
@@ -674,14 +623,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(24, "dungeon_cutlasskeys00_spring"),
             succeeded(26, "dg_enc_cutlasskeys_00_dryadsiren"),
         ],
-        // Observed: +350 a gather (run 13).
-        gatherable_points: 350,
         scored: true,
     },
     // Empyrean Forge.
     ExpeditionScript {
         game_mode: "DungeonGreatCleave01",
-        time_to_beat_s: 2_400,
+        measured: EMPYREAN_FORGE_RUN,
         root_index: 22,
         tasks: &[
             (1, "@dungeon_greatcleave01_task_explore"),
@@ -706,10 +653,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (21, "@dungeon_greatcleave01_task_exit_dungeon"),
         ],
         end_done: 19,
-        victory_delay_ms: Some(5_030),
-        // Observed: +24 a kill, the 85th kill's bonus, the 86th to 97th 0 (run 16).
-        kill_points: 24,
-        kills_for_bonus: 85,
         area_tasks: &[],
         event_tasks: &[
             used(2, "interactobject_switch_azothseal"),
@@ -723,14 +666,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(16, "dg_enc_greatcleave_01_ghostsendless"),
             succeeded(18, "dg_enc_greatcleave_01_evil_knight_fire_champion"),
         ],
-        // Observed: +400 a gather (runs 17, 26).
-        gatherable_points: 400,
         scored: true,
     },
     // Tempest's Heart.
     ExpeditionScript {
         game_mode: "DungeonShatterMtn00",
-        time_to_beat_s: 3_600,
+        measured: TEMPESTS_HEART_RUN,
         root_index: 35,
         tasks: &[
             (1, "@dungeon_shattermtn00_task_explore_entry"),
@@ -772,9 +713,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (34, "@dungeon_shattermtn00_task_dungeon_complete"),
         ],
         end_done: 32,
-        victory_delay_ms: Some(1_030),
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 11,
@@ -813,14 +751,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(28, "dg_enc_shattermtn_00_nagacorrupted"),
             succeeded(31, "dg_enc_shattermtn_00_isabella_throne"),
         ],
-        // Observed: +225 a gather (runs 12, 34, 37).
-        gatherable_points: 225,
         scored: true,
     },
     // The Ennead.
     ExpeditionScript {
         game_mode: "DungeonBrimstoneSands00",
-        time_to_beat_s: 3_300,
+        measured: ENNEAD_RUN,
         root_index: 11,
         tasks: &[
             (1, "@dungeon_brimstone_task_defeat_shai"),
@@ -835,10 +771,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (10, "@dungeon_brimstone_task_exit_expedition"),
         ],
         end_done: 8,
-        victory_delay_ms: Some(4_970),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[],
         event_tasks: &[
             succeeded(0, "dg_brimstone_00_plazaencounterslice"),
@@ -847,14 +779,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(5, "dg_brimstone_00_crassusencounter"),
             succeeded(7, "dg_brimstone_00_goliathsencounter"),
         ],
-        // Observed: +400 a gather (run 27).
-        gatherable_points: 400,
         scored: true,
     },
     // Savage Divide.
     ExpeditionScript {
         game_mode: "DungeonFirstLight01",
-        time_to_beat_s: 2_700,
+        measured: SAVAGE_DIVIDE_RUN,
         root_index: 25,
         tasks: &[
             (1, "@dungeon_firstlight01_task_explore"),
@@ -883,10 +813,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (24, "@dungeon_firstlight01_task_exit"),
         ],
         end_done: 22,
-        victory_delay_ms: Some(1_540),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[
             AreaTask {
                 done: 4,
@@ -912,14 +838,12 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             succeeded(20, "dg_enc_firstlight_01_pre_mammoth"),
             succeeded(21, "dg_enc_firstlight_01_mammoth_boss"),
         ],
-        // Observed: +350 a gather (runs 18, 36).
-        gatherable_points: 350,
         scored: true,
     },
     // Glacial Tarn.
     ExpeditionScript {
         game_mode: "DungeonGreatCleave00",
-        time_to_beat_s: 2_400,
+        measured: GLACIAL_TARN_RUN,
         root_index: 19,
         tasks: &[
             (1, "@dungeon_greatcleave00_task_explore"),
@@ -942,10 +866,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             (18, "@dungeon_greatcleave00_task_exit_dungeon"),
         ],
         end_done: 16,
-        victory_delay_ms: Some(1_530),
-        // Inferred (module text).
-        kill_points: TEMPEST_KILL_POINTS,
-        kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
         area_tasks: &[],
         event_tasks: &[
             used(3, "interactobject_switch_azothseal_locked"),
@@ -955,8 +875,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(8, "interactobject_switch_azothseal_locked"),
             succeeded(15, "dg_greatcleave_00_icetorsoencounter"),
         ],
-        // Observed: +400 a gather (run 19).
-        gatherable_points: 400,
         scored: true,
     },
 ];
@@ -1010,8 +928,8 @@ mod tests {
                     .iter()
                     .all(|(index, _)| *index < script.root_index)
             );
-            let after =
-                usize::from(script.end_done) + usize::from(script.victory_delay_ms.is_some());
+            let after = usize::from(script.end_done)
+                + usize::from(script.measured.victory_delay_ms.is_some());
             assert!(after <= script.tasks.len(), "{}", script.game_mode);
         }
         assert!(
@@ -1137,7 +1055,12 @@ mod tests {
     /// in Starstone (runs 3 and 30) and Amrine.
     #[test]
     fn the_gatherable_points_are_the_retail_ones() {
-        let points = |mode: &str| expedition_script(mode).expect("script").gatherable_points;
+        let points = |mode: &str| {
+            expedition_script(mode)
+                .expect("script")
+                .measured
+                .gatherable_points
+        };
         assert_eq!(points("DungeonRestlessShores01"), 400);
         assert_eq!(points("DungeonFirstLight01"), 350);
         assert_eq!(points("DungeonShatterMtn00"), 225);
@@ -1151,7 +1074,7 @@ mod tests {
     fn the_mutated_kill_scores_are_the_retail_ones() {
         let score = |mode: &str| {
             let script = expedition_script(mode).expect("script");
-            (script.kill_points, script.kills_for_bonus)
+            (script.measured.kill_points, script.measured.kills_for_bonus)
         };
         assert_eq!(score("DungeonGreatCleave01"), (24, 85));
         assert_eq!(score("DungeonShatterMtn00"), (20, 100));

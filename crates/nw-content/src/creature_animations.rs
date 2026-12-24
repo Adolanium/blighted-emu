@@ -136,8 +136,8 @@ pub struct CreatureRow {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hit_volumes: Vec<HitVolume>,
     /// Its corpse can be skinned: it stays until it is skinned, then
-    /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
-    /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
+    /// [`crate::measured::SKINNED_CORPSE_MS`]; else it goes after its corpse time
+    /// ([`crate::measured::corpse_ms`]). `false` in a table from before this field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skinnable: bool,
     /// The gatherable its skinnable corpse is (`m_gatherableEntryId` of its slice's gatherable

@@ -45,13 +45,13 @@
 //! work, and its end locks the object for its gatherer alone until its loot tracker entry's reset
 //! ([`SimWorld::lock_of`]); the object stays for every other player. A gather of any other
 //! object counts its node's gatherers, and its end sets the count back to 0
-//! ([`super::statics::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
+//! ([`super::bag_gather::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
 //! gathers"): 2,584 of 2,584 retail gathers of instanced objects sent 0, 795 of 795 of shared ones
 //! sent 1.
 //!
 //! The node of a group gatherable (`NumRequiredToGather` above one) takes several gatherers, and
 //! its work goes on only while enough of them gather it ([`GroupWork`]); each gatherer's own
-//! state gets the node's new count when one comes or goes ([`super::statics::gatherers_changed`]).
+//! state gets the node's new count when one comes or goes ([`super::bag_gather::gatherers_changed`]).
 //!
 //! A stopped gather keeps its work done when its gatherable keeps it
 //! ([`nw_content::gathering::Gatherables::keeps_progress`]: `ResetGatherTimeOnEndInteraction` 0
@@ -72,9 +72,9 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::HandoverNode;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
-use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
+use nw_content::measured::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
@@ -94,6 +94,10 @@ use nw_sim_core::Position;
 use nw_sim_core::slayer_script::components::{GatheringWork, InteractionPlace};
 
 use super::abilities::held_abilities;
+use super::bag_gather::{
+    GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
+    water_gather_ended,
+};
 use super::crafting::unowned;
 use super::gates::timeline_member;
 use super::gear::ItemReason;
@@ -102,10 +106,6 @@ use super::passives::EventCause;
 use super::quest_objects::gain_experience;
 use super::slots::Slot;
 use super::stated_solids::NodeTurn;
-use super::statics::{
-    GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
-    water_gather_ended,
-};
 use super::tradeskill::EventScale;
 use super::{Body, Player, SimWorld, gather_answer, gather_interrupted, send_now};
 use crate::mobs::spawn_index;
@@ -1543,7 +1543,7 @@ impl SimWorld {
         self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
-    /// The corpses whose time came at `now_ms` go (`nw_content::corpse_times`): a
+    /// The corpses whose time came at `now_ms` go (`nw_content::measured`): a
     /// skinned one [`SKINNED_CORPSE_MS`] after its skinning, one that can be skinned stays until
     /// then, any other after its creature's corpse time.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
