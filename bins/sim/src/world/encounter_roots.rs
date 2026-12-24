@@ -1513,6 +1513,16 @@ impl EncounterObjects {
             })
     }
 
+    /// Whether slice `slice` is an object that runs an encounter of its own: its card has a
+    /// manager.
+    pub(super) fn is_encounter(&self, slice: &str) -> bool {
+        self.kinds.get(slice).is_some_and(|kind| {
+            kind.members.iter().any(|member| {
+                matches!(member.state, MemberState::Recorded { class, .. } if class == MANAGER_CLASS)
+            })
+        })
+    }
+
     /// Makes slice `slice` a start object that shows as the retail object look `look` (its card,
     /// first states, vitals and position state: [`MobLook::object`]). Retail shows such a slice
     /// (the siren boss's tornado `dryad_siren_spawn_tornado_phase2`, asset `853ffa7c...`) with

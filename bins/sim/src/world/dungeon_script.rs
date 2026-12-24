@@ -204,6 +204,11 @@ pub(super) trait ScriptHost {
     fn is_defended_object(&self, _slice: &str) -> bool {
         false
     }
+    /// Whether slice `slice` is a start object that runs an encounter of its own: its card
+    /// stands beside the mobs it spawns ([`NestedEncounter`]).
+    fn is_encounter_object(&self, _slice: &str) -> bool {
+        false
+    }
     /// Removes encounter mob or start object `entity`.
     fn remove(&mut self, entity: u64);
     /// Gives status effects `effects`, from `source`, to the living players within `radius_m`
@@ -523,6 +528,17 @@ struct GatherClock {
     next: usize,
 }
 
+/// The card of a mob target slice that runs an encounter of its own. Observed: a wave of the
+/// corrupted priest's encounter spawns `dg_enc_restlessshores_01_corruptedpriest_monolith`,
+/// whose root holds an encounter manager and the entities a client plays by itself (`Beam`,
+/// `Audio_Monolith_Beam`). Inferred: the card goes with the last mob of its slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NestedEncounter {
+    object: u64,
+    /// The target, the slice and the stage of its mobs ([`EncounterMob`]).
+    place: (usize, usize, usize),
+}
+
 /// The run of one encounter.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct EncounterRun {
@@ -531,6 +547,8 @@ struct EncounterRun {
     top: usize,
     stages: Vec<StageRun>,
     mobs: Vec<EncounterMob>,
+    /// The standing cards of its mob slices that run an encounter of their own.
+    nested: Vec<NestedEncounter>,
     /// The comebacks of its area spawners' dead mobs not made yet.
     refills: Vec<Refill>,
     /// The mobs its slice spawns' delayed events make later.
@@ -1983,6 +2001,7 @@ fn tick_encounter(
         })
     });
     bury(run, host, now_ms);
+    nested_due(run, host);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
     hazard_areas_due(run, host, now_ms);
@@ -2256,6 +2275,9 @@ fn reset(run: &mut EncounterRun, host: &mut impl ScriptHost) {
         host.remove(mob.entity);
         mob.gone = true;
     }
+    for nested in &run.nested {
+        host.remove(nested.object);
+    }
     for area in &run.hazard_areas {
         host.end_effects(&area.given, &area.effects, area.object);
     }
@@ -2332,6 +2354,20 @@ fn bury(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
             Some(_) => {}
         }
     }
+}
+
+/// Takes away the nested encounter cards of `run` with no living mob left.
+fn nested_due(run: &mut EncounterRun, host: &mut impl ScriptHost) {
+    let mobs = &run.mobs;
+    run.nested.retain(|nested| {
+        let stands = mobs.iter().any(|mob| {
+            !mob.gone && mob.died_ms.is_none() && (mob.target, mob.slice, mob.stage) == nested.place
+        });
+        if !stands {
+            host.remove(nested.object);
+        }
+        stands
+    });
 }
 
 fn start_stage(
@@ -2739,6 +2775,15 @@ fn spawn_one(
         };
         let at = at_of(number);
         spawn_nested_objects(host, &target.slices[slice], at, yaw_of(number));
+        let own = &target.slices[slice];
+        if host.is_encounter_object(&own.path)
+            && let Some(object) = host.spawn_object((&own.path, Some(own.guid)), at, yaw_of(number))
+        {
+            run.nested.push(NestedEncounter {
+                object,
+                place: (spawn.target, slice, stage),
+            });
+        }
         let members = &target.slices[slice].members;
         if !members.is_empty() {
             // A spawner slice of mixed mobs makes each point spawner's mob at its own place.
@@ -3851,6 +3896,10 @@ impl ScriptHost for SimHost<'_> {
         self.world.encounter_objects.is_defended(slice)
     }
 
+    fn is_encounter_object(&self, slice: &str) -> bool {
+        self.world.encounter_objects.is_encounter(slice)
+    }
+
     fn remove(&mut self, entity: u64) {
         if self.world.remove_encounter_turret(entity) {
             return;
@@ -4445,6 +4494,8 @@ mod tests {
     const LAKESIDE_CART: &str = "io_preddieuencounter_lakeside_cart";
     /// The storm priest's swarmer portal, a nested object ([`NESTED_OBJECTS`]).
     const CHAPLAIN_PORTAL: &str = "damned_cultist_chaplain_portal";
+    /// A mob slice that runs an encounter of its own ([`NestedEncounter`]).
+    const NESTED_ENCOUNTER: &str = "corruptedpriest_monolith";
     /// The start object of `WorldEvent_Enc_99B_MSQ_YonasRetreat` (`The Gates of Great Cleave`).
     const YONAS_RETREAT_OBJECT: &str = "io_99b_msq_05_yonasretreatprox";
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
@@ -4506,6 +4557,7 @@ mod tests {
                 LAKESIDE_CART,
                 CHAPLAIN_PORTAL,
                 YONAS_RETREAT_OBJECT,
+                NESTED_ENCOUNTER,
             ]
             .iter()
             .any(|part| slice.contains(part));
@@ -4516,6 +4568,9 @@ mod tests {
                 self.object_yaws.push(yaw_deg);
                 self.next
             })
+        }
+        fn is_encounter_object(&self, slice: &str) -> bool {
+            slice.contains(NESTED_ENCOUNTER)
         }
         fn remove(&mut self, entity: u64) {
             self.health.remove(&entity);
@@ -6178,6 +6233,27 @@ mod tests {
             left + grace_ms + cleanup_ms + 1,
         ));
         assert!(outcomes.contains(&ScriptOutcome::EncounterDone(0)));
+    }
+
+    #[test]
+    fn a_mob_slice_with_its_own_encounter_shows_a_card_until_its_mobs_are_dead() {
+        const CARD: u64 = 1;
+        let path = format!("slices/dg_enc_{NESTED_ENCOUNTER}.dynamicslice");
+        let mut encounter = boss_encounter();
+        encounter.targets[BOSS].slices[0].path.clone_from(&path);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(
+            host.spawned,
+            [(path, PLACE), (BOSS_VITALS.to_owned(), PLACE)]
+        );
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert!(host.removed.is_empty(), "its mob lives");
+        host.kill(BOSS_VITALS);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3);
+        assert_eq!(host.removed, [CARD]);
     }
 
     #[test]

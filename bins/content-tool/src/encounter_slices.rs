@@ -8,7 +8,9 @@
 //!   the live states over them.
 //! - **Objects.** One row for each slice that a target, a tile slot or a seasonal group names
 //!   and for each slice that these spawn, when it has a place component and no ALC (a slice
-//!   with one is a mob, `mob-prefabs`). An object that is itself an encounter which activates
+//!   with one is a mob, `mob-prefabs`). A target slice that only spawns a mob is no object; one
+//!   that runs an encounter of its own is (Observed: `dg_enc_restlessshores_01_corruptedpriest_`
+//!   `monolith`, whose root holds the manager, the place and the client's beam). An object that is itself an encounter which activates
 //!   at once runs its first stage (Observed: the four `enc_worldevent_brazier_off_to_on`
 //!   slices).
 //!
@@ -247,11 +249,12 @@ fn root_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
 }
 
 /// The first members of a spawned object; `None` for a slice without a place, for a mob and for
-/// a mob's spawner (a mob target without vitals of its own).
+/// a mob's spawner (a mob target without vitals or an encounter of its own).
 fn object_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
     let components = replicated_components(&slice.root);
     let has = |class| components.iter().any(|component| component.class == class);
-    if !has(POSITION) || has(ALC) || (rows.mobs.contains(&slice.path) && !has(VITALS)) {
+    let spawns_a_mob = rows.mobs.contains(&slice.path) && !has(VITALS) && !has(ENCOUNTER_MANAGER);
+    if !has(POSITION) || has(ALC) || spawns_a_mob {
         return None;
     }
     let running = slice.script.entities.iter().find_map(|entity| {
@@ -449,5 +452,10 @@ mod tests {
             ..rows(&[])
         };
         assert_eq!(object_members(&placed, &spawner_rows), None);
+        let nested = read(
+            vec![place(), component(ENCOUNTER_MANAGER, 2, Vec::new())],
+            Vec::new(),
+        );
+        assert!(object_members(&nested, &spawner_rows).is_some());
     }
 }
