@@ -39,7 +39,7 @@ use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::sign_boards::TOWN_BOARD_SLICE;
 
-use crate::collision::{PakIndex, ReportedArea, level_quest_volumes};
+use crate::collision::{PakIndex, ReportedArea, level_quest_volumes, slice_areas};
 use crate::dungeon_scripts::{
     DungeonScriptsBuildError, PakSlices, PlacedScript, SliceSource, placed_scripts, position_of,
     read_script,
@@ -153,6 +153,15 @@ pub fn write_quest_guides(
             (course, CoursePath { nodes, on_foot })
         })
         .collect();
+    let slice_areas: BTreeMap<String, Vec<GuideArea>> = slice_areas(paks)?
+        .iter()
+        .map(|((guid, _), areas)| {
+            (
+                hex::encode(guid),
+                areas.iter().filter_map(guide_area).collect(),
+            )
+        })
+        .collect();
     let mut reports = Vec::with_capacity(levels.len());
     for level in levels {
         let world = WorldFile::load(layout, level)?;
@@ -172,6 +181,7 @@ pub fn write_quest_guides(
                 .iter()
                 .filter_map(guide_area)
                 .collect(),
+            slice_areas: slice_areas.clone(),
             mode_spawns: if is_open_world {
                 mode_spawns(layout, &bundle.tables)?
             } else {
@@ -666,6 +676,7 @@ fn level_records(
         objects: level_objects(world, tables),
         gates: Vec::new(),
         areas: Vec::new(),
+        slice_areas: BTreeMap::new(),
         events: Vec::new(),
         event_objects: BTreeMap::new(),
         courses: HashMap::new(),

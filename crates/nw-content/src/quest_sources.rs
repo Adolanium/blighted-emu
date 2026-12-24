@@ -85,8 +85,8 @@ pub(crate) struct SourceIndex<'a> {
     /// The gatherables that weapon hits break, by lowercase id.
     struck: HashMap<String, Vec<String>>,
     cyclics: CyclicGatherables,
-    /// The gatherables that have a gather point or an object in the level.
-    placed: HashSet<u32>,
+    /// How many gather points and objects of the level each gatherable has that has any.
+    placed: HashMap<u32, usize>,
     /// The gatherables that the objects of the level are, by variant and by place.
     object_gatherables: HashMap<u32, Vec<&'a LevelObject>>,
     recipes: Recipes,
@@ -98,8 +98,8 @@ pub(crate) struct SourceIndex<'a> {
     /// The NPCs of each shop, by the lowercase progression of the shop.
     sellers: HashMap<String, Vec<GuideNpc>>,
     kits: StarterKits,
-    /// Where each item that is worn goes, by lowercase id.
-    worn: BTreeMap<String, GearSlot>,
+    /// Where each item that is worn goes and its `Tier`, by lowercase id.
+    worn: BTreeMap<String, (GearSlot, i64)>,
 }
 
 impl<'a> SourceIndex<'a> {
@@ -142,12 +142,13 @@ impl<'a> SourceIndex<'a> {
                     .push(object);
             }
         }
-        let placed = level
-            .gather_points
+        let mut placed: HashMap<u32, usize> = object_gatherables
             .iter()
-            .map(|point| point.gatherable)
-            .chain(object_gatherables.keys().copied())
+            .map(|(gatherable, objects)| (*gatherable, objects.len()))
             .collect();
+        for point in &level.gather_points {
+            *placed.entry(point.gatherable).or_default() += 1;
+        }
         let names = tables
             .gatherable_data
             .iter()
@@ -167,7 +168,8 @@ impl<'a> SourceIndex<'a> {
                     .as_deref()?
                     .split(ITEM_CLASS_SEPARATOR)
                     .find_map(GearSlot::of_class)?;
-                Some((row.item_id.to_lowercase(), slot))
+                let tier = row.tier.unwrap_or(i64::MAX);
+                Some((row.item_id.to_lowercase(), (slot, tier)))
             })
             .collect();
         Self {
@@ -196,7 +198,7 @@ impl<'a> SourceIndex<'a> {
     /// The placed gatherable of CRC-32 `crc`.
     fn placed(&self, crc: u32) -> Option<&Gatherable> {
         self.placed
-            .contains(&crc)
+            .contains_key(&crc)
             .then(|| self.gatherables.get(crc))
             .flatten()
     }
@@ -337,7 +339,7 @@ impl<'a> SourceIndex<'a> {
     pub(crate) fn of_event(&self, event: &str) -> Vec<GuideSource> {
         let mut gathers: Vec<&Gatherable> = self
             .placed
-            .iter()
+            .keys()
             .filter_map(|crc| self.gatherables.get(*crc))
             .filter(|gatherable| {
                 gatherable
@@ -386,7 +388,7 @@ impl<'a> SourceIndex<'a> {
                     recipe: recipe.id.clone(),
                 });
                 let mut gathers: Vec<GuideSource> = Vec::new();
-                for crc in &self.placed {
+                for crc in self.placed.keys() {
                     let granting = self.gatherables.get(*crc).filter(|gatherable| {
                         gatherable
                             .game_event
@@ -487,12 +489,13 @@ impl<'a> SourceIndex<'a> {
 
     /// What gives item `item` anywhere in the level.
     fn of_item(&self, item: &str) -> Vec<GuideSource> {
-        let mut gathers: Vec<(bool, u32, &Gatherable)> = Vec::new();
+        let mut gathers: Vec<(bool, u32, usize, &Gatherable)> = Vec::new();
         let mut remains: Vec<(u32, &Gatherable)> = Vec::new();
         for gatherable in self.gatherables.iter() {
             let crc = lowercase_crc32(&gatherable.id);
             let skinned = gatherable.tradeskill.as_deref() == Some(SKINNING);
-            if !skinned && !self.placed.contains(&crc) {
+            let places = self.placed.get(&crc).copied().unwrap_or_default();
+            if !skinned && places == 0 {
                 continue;
             }
             let rewarded = gatherable
@@ -516,15 +519,15 @@ impl<'a> SourceIndex<'a> {
             } else {
                 let rule = self.rules.of(crc);
                 let free = rule.required_rank == 0 && rule.required_item.is_none();
-                gathers.push((free, hits, gatherable));
+                gathers.push((free, hits, places, gatherable));
             }
         }
-        gathers.sort_by(|a, b| (b.0, b.1, &a.2.id).cmp(&(a.0, a.1, &b.2.id)));
+        gathers.sort_by(|a, b| (b.0, b.1, b.2, &a.3.id).cmp(&(a.0, a.1, a.2, &b.3.id)));
         remains.sort_by(|a, b| (b.0, &a.1.id).cmp(&(a.0, &b.1.id)));
         let mut sources: Vec<GuideSource> = gathers
             .into_iter()
             .take(MAX_SOURCES_OF_KIND)
-            .map(|(_, _, gatherable)| GuideSource::Gather {
+            .map(|(_, _, _, gatherable)| GuideSource::Gather {
                 gatherable: gatherable.id.clone(),
                 tag: None,
             })
@@ -663,11 +666,12 @@ impl<'a> SourceIndex<'a> {
         })
     }
 
-    /// The tool of each use that `use_of` names for a slot: the item a player would craft first,
-    /// and the client item index of every tool of the use.
+    /// The tool of each use that `use_of` names for a slot: the item a player would craft first
+    /// (the one of the lowest tier when none is crafted), and the client item index of every tool
+    /// of the use.
     fn tools_of(&self, use_of: impl Fn(GearSlot) -> Option<&'static str>) -> Vec<GuideTool> {
         let mut of_skill: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (item, slot) in &self.worn {
+        for (item, (slot, _)) in &self.worn {
             if let Some(tradeskill) = use_of(*slot) {
                 of_skill.entry(tradeskill).or_default().push(item);
             }
@@ -681,10 +685,17 @@ impl<'a> SourceIndex<'a> {
                     .iter()
                     .filter(|recipe| known.contains(recipe.item.to_lowercase().as_str()))
                     .filter(|recipe| self.makeable(recipe))
-                    .min_by_key(|recipe| self.craft_order(recipe))?;
+                    .min_by_key(|recipe| self.craft_order(recipe))
+                    .map(|recipe| recipe.item.as_str());
+                let lowest = || {
+                    items
+                        .iter()
+                        .copied()
+                        .min_by_key(|item| self.worn.get(*item).map(|(_, tier)| *tier))
+                };
                 Some(GuideTool {
                     tradeskill: tradeskill.to_owned(),
-                    item: first.item.clone(),
+                    item: first.or_else(lowest)?.to_owned(),
                     indexes: items
                         .iter()
                         .filter_map(|item| Some(self.kits.item(item)?.item_index))
@@ -741,7 +752,7 @@ impl<'a> SourceIndex<'a> {
             name: self.names.get(&crc).cloned(),
             tradeskill: gatherable.tradeskill.clone(),
             required_rank: rule.required_rank,
-            tool: gatherable.tool_required,
+            tool: gatherable.tool_tradeskill().map(str::to_owned),
             gather_ms: gatherable.gather_ms,
             needs: rule.required_item,
             strike: self.struck.contains_key(&gatherable.id.to_lowercase()),
@@ -830,7 +841,7 @@ impl<'a> SourceIndex<'a> {
     ) -> Vec<GuideGatherable> {
         let ids: Vec<&str> = self
             .placed
-            .iter()
+            .keys()
             .filter_map(|crc| self.gatherables.get(*crc))
             .filter(|gatherable| gatherable.loot_container)
             .map(|gatherable| gatherable.id.as_str())

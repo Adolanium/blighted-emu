@@ -34,10 +34,10 @@ use std::path::Path;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{
-    FactionNeed, FishStep, GateWork, GuideArea, GuideEvent, GuideGates, GuideHouse, GuideLandmark,
-    GuideMission, GuideMode, GuideNote, GuideNpc, GuideObject, GuideObjective, GuideService,
-    GuideSheet, GuideSong, GuideSource, GuideStation, GuideStep, GuideTask, GuideTool, QuestGuide,
-    ServiceKind, TaskKind,
+    AreaSwitch, FactionNeed, FishStep, GateWork, GuideArea, GuideEvent, GuideGates, GuideHouse,
+    GuideLandmark, GuideMission, GuideMode, GuideNote, GuideNpc, GuideObject, GuideObjective,
+    GuideService, GuideSheet, GuideSong, GuideSource, GuideStation, GuideStep, GuideTask,
+    GuideTool, QuestGuide, ServiceKind, TaskKind,
 };
 
 use crate::Tables;
@@ -171,6 +171,8 @@ pub struct LevelRecords {
     pub gates: Vec<GuideGates>,
     /// The trigger areas whose entry the client tells the server.
     pub areas: Vec<GuideArea>,
+    /// The same areas of the slices that a script may spawn, by the slice asset in hex.
+    pub slice_areas: BTreeMap<String, Vec<GuideArea>>,
     /// The events of the level's world map.
     pub events: Vec<GuideEvent>,
     /// The gatherable of each object that a fight spawns, by its slice asset in hex.
@@ -412,12 +414,20 @@ fn step_of(row: &NPAData) -> Option<GuideStep> {
     })
 }
 
+impl LevelRecords {
+    /// What turns the trigger areas of the level and of the slices a script may spawn on and off.
+    fn area_switches(&self) -> impl Iterator<Item = &AreaSwitch> {
+        self.areas
+            .iter()
+            .chain(self.slice_areas.values().flatten())
+            .flat_map(|area| &area.switches)
+    }
+}
+
 /// The step of each unsaved achievement that a switch of the areas of `level` names.
 fn unsaved_steps(tables: &Tables, level: &LevelRecords) -> BTreeMap<String, GuideStep> {
     let needed: BTreeSet<&str> = level
-        .areas
-        .iter()
-        .flat_map(|area| &area.switches)
+        .area_switches()
         .flat_map(|switch| achievement_ids(&switch.needed))
         .filter(|id| id.starts_with(UNSAVED_MARK))
         .collect();
@@ -701,13 +711,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .iter()
         .flat_map(|objective| [&objective.required_achievement, &objective.achievement])
         .flatten()
-        .chain(
-            level
-                .areas
-                .iter()
-                .flat_map(|area| &area.switches)
-                .map(|switch| &switch.needed),
-        )
+        .chain(level.area_switches().map(|switch| &switch.needed))
         .flat_map(|cell| achievement_ids(cell))
         .filter_map(|id| Some((id.to_lowercase(), indexes.index(id)?)))
         .collect();
@@ -734,10 +738,13 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         events: level.events.clone(),
         event_objects: level.event_objects.clone(),
         modes: game_modes(tables, level),
+        track_rewards: track_rewards(tables),
+        track_points: track_points(tables),
         achievements,
         unsaved: unsaved_steps(tables, level),
         objectives,
         areas: level.areas.clone(),
+        slice_areas: level.slice_areas.clone(),
     }
 }
 
@@ -899,21 +906,63 @@ fn game_modes(tables: &Tables, level: &LevelRecords) -> Vec<GuideMode> {
             doors.entry(&mode.id).or_insert(object);
         }
     }
+    let queues: HashMap<&str, [Option<u32>; 2]> = tables
+        .game_mode_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| {
+            let least = [row.matchmaking_min_level, row.matchmaking_min_gs]
+                .map(|cell| cell.and_then(|value| u32::try_from(value).ok()));
+            (row.game_mode_id.as_str(), least)
+        })
+        .collect();
     let mut modes: Vec<GuideMode> = catalog
         .modes()
-        .map(|mode| GuideMode {
-            id: mode.id.clone(),
-            required_level: mode.required_level,
-            entry_achievement: mode.entry_achievement.clone(),
-            capacity: mode.capacity,
-            min_group: mode.min_group,
-            remote_entry: mode.remote_entry,
-            matched: mode.kind.is_matched(),
-            door: doors.get(mode.id.as_str()).copied().cloned(),
+        .map(|mode| {
+            let [queue_level, queue_gear_score] =
+                queues.get(mode.id.as_str()).copied().unwrap_or_default();
+            GuideMode {
+                id: mode.id.clone(),
+                required_level: mode.required_level,
+                entry_achievement: mode.entry_achievement.clone(),
+                queue_level,
+                queue_gear_score,
+                capacity: mode.capacity,
+                min_group: mode.min_group,
+                remote_entry: mode.remote_entry,
+                matched: mode.kind.is_matched(),
+                door: doors.get(mode.id.as_str()).copied().cloned(),
+            }
         })
         .collect();
     modes.sort_by(|left, right| left.id.cmp(&right.id));
     modes
+}
+
+/// The price of each reward of the reward tracks of `tables`, by its id.
+fn track_rewards(tables: &Tables) -> BTreeMap<String, u32> {
+    tables
+        .reward_track_item_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let cost = u32::try_from(row.buy_categorical_progression_cost).ok()?;
+            Some((row.reward_id.clone(), cost))
+        })
+        .collect()
+}
+
+/// The points that end the player-against-player track of each rank of `tables`.
+fn track_points(tables: &Tables) -> BTreeMap<u16, u64> {
+    tables
+        .pv_p_rank_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let rank = u16::try_from(row.level).ok()?;
+            Some((rank, u64::try_from(row.maximum_influence).ok()?))
+        })
+        .collect()
 }
 
 /// The faction that the `RequiredFaction` cell `cell` asks for: a name, or `!` and a name.
@@ -1035,6 +1084,7 @@ fn objective(
             .and_then(|level| u32::try_from(level).ok()),
         required_achievement: owned(row.required_achievement_id.as_ref()),
         required_faction: filled(row.required_faction.as_ref()).and_then(faction_need),
+        can_be_abandoned: row.can_be_abandoned,
         achievement: owned(row.achievement_id.as_ref()),
         next: owned(row.objective_reward.as_ref()),
         givers: index
@@ -1506,7 +1556,7 @@ pub fn write(guide: &QuestGuide, path: &Path) -> Result<(), ServiceTableError> {
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::quest_guide::{AreaShape, AreaSwitch};
+    use nw_formats::quest_guide::AreaShape;
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
 
@@ -1922,6 +1972,37 @@ mod tests {
         };
         let expected = BTreeMap::from([(TRIAL_DONE.to_lowercase(), step)]);
         assert_eq!(from_tables(&tables, &level).unsaved, expected);
+    }
+
+    #[test]
+    fn the_reward_track_has_its_prices_and_the_points_of_each_rank() {
+        let rank = |level: i64, points: i64| {
+            row(json!({
+                "border_tier": 0, "influence_cost": 0, "level": level,
+                "maximum_influence": points, "required_level": 0, "skip_stage1_salt": 0,
+                "skip_stage2_salt": 0, "skip_stage3_salt": 0, "stage1_xp": 0, "stage2_xp": 0,
+                "stage3_xp": 0
+            }))
+        };
+        let reward = |id: &str, cost: i64| {
+            row(json!({
+                "buy_categorical_progression_cost": cost, "categorical_progression_id": "PvP",
+                "quantity": 1, "reward_id": id
+            }))
+        };
+        let tables = Tables {
+            pv_p_rank_data: table(vec![rank(1, 1_500), rank(2, 2_500), rank(-1, 7)]),
+            reward_track_item_data: table(vec![reward("Coat", 300), reward("Broken", -1)]),
+            ..Tables::default()
+        };
+        assert_eq!(
+            track_points(&tables),
+            BTreeMap::from([(1, 1_500), (2, 2_500)])
+        );
+        assert_eq!(
+            track_rewards(&tables),
+            BTreeMap::from([("Coat".to_owned(), 300)])
+        );
     }
 
     #[test]

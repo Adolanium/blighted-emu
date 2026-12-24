@@ -132,6 +132,16 @@ const ACTION_TAGS: [(&str, &str); 20] = [
     ("MiningGleamite", "Mining_Gleamite"),
     ("Kicking", "Kicking"),
 ];
+/// The tradeskill of the tool of each `GatheringType` (Observed: the rows with a tradeskill and
+/// `ToolRequired` pair them this way, 608 of 610).
+const TOOL_ACTIONS: [(&str, &str); 6] = [
+    ("Chopping", "Logging"),
+    ("Cutting", "Harvesting"),
+    ("Dressing", SKINNING),
+    ("Mining", "Mining"),
+    ("AzothStaff", "AzothStaff"),
+    ("Fishing", "Fishing"),
+];
 /// The client's number of each `Restriction` (the enum `GatheringRestriction`, which
 /// `FUN_14337b050` registers), by its name.
 const RESTRICTIONS: [(&str, u8); 7] = [
@@ -170,6 +180,22 @@ impl Gatherable {
         self.gathering_type
             .as_deref()
             .is_none_or(|kind| kind == BY_HAND)
+    }
+
+    /// The tradeskill whose tool takes it: its `GatheringType` names the tool's action (a quest's
+    /// seam has `Mining` there and no tradeskill), else its own tradeskill does. `None` for one
+    /// that needs no tool.
+    #[must_use]
+    pub fn tool_tradeskill(&self) -> Option<&str> {
+        if !self.tool_required {
+            return None;
+        }
+        let kind = self.gathering_type.as_deref().unwrap_or(BY_HAND);
+        TOOL_ACTIONS
+            .iter()
+            .find(|(action, _)| action.eq_ignore_ascii_case(kind))
+            .map(|(_, tradeskill)| *tradeskill)
+            .or(self.tradeskill.as_deref())
     }
 
     /// It is a corpse to skin (`Tradeskill` Skinning).
@@ -1145,6 +1171,29 @@ mod tests {
             action: None,
             fragment: None,
         }
+    }
+
+    /// Rows of `javelindata_gatherables` and `_questgatherables`.
+    #[test]
+    fn the_gathering_type_names_the_tool_of_a_node_without_a_tradeskill() {
+        let node = |tool_required, tradeskill, gathering_type: &str| Gatherable {
+            tool_required,
+            gathering_type: Some(gathering_type.to_owned()),
+            ..gatherable_of("node", Some(tradeskill))
+        };
+        assert_eq!(
+            node(true, NO_TRADESKILL, "Mining").tool_tradeskill(),
+            Some("Mining")
+        );
+        assert_eq!(
+            node(true, "Logging", "Chopping").tool_tradeskill(),
+            Some("Logging")
+        );
+        assert_eq!(
+            node(true, "Mining", BY_HAND).tool_tradeskill(),
+            Some("Mining")
+        );
+        assert_eq!(node(false, "Fishing", "Fishing").tool_tradeskill(), None);
     }
 
     /// Rows of `javelindata_variations_gatherables_trees` and `_minerals`.

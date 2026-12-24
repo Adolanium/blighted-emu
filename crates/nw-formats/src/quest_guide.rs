@@ -84,6 +84,14 @@ pub struct QuestGuide {
     /// The game modes a player can enter, by `GameModeID`.
     #[serde(default)]
     pub modes: Vec<GuideMode>,
+    /// The price of each reward of the reward tracks (`BuyCategoricalProgressionCost`), by
+    /// `RewardId`.
+    #[serde(default)]
+    pub track_rewards: BTreeMap<String, u32>,
+    /// The points (`MaximumInfluence`) that end the player-against-player track of each rank, by
+    /// `Level`.
+    #[serde(default)]
+    pub track_points: BTreeMap<u16, u64>,
     /// The bit (`AchievementIndex`) of each achievement that an objective needs or gives or that
     /// turns a trigger area on, by the lowercase `AchievementID`.
     #[serde(default)]
@@ -95,6 +103,10 @@ pub struct QuestGuide {
     /// The trigger areas whose entry the client tells the server (560).
     #[serde(default)]
     pub areas: Vec<GuideArea>,
+    /// The same areas of the slices that a script may spawn, by the slice asset of its card in
+    /// hex. Their places are in the slice, and their id is 0: the spawned entity gives both.
+    #[serde(default)]
+    pub slice_areas: BTreeMap<String, Vec<GuideArea>>,
 }
 
 /// A task of an objective whose end the client takes for an achievement (`ObjectiveFlow`
@@ -111,7 +123,9 @@ pub struct GuideStep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GuideArea {
     /// The GDE id of the level entity that holds it. The message names it by a raw id whose
-    /// first 8 bytes are this id, little-endian.
+    /// first 8 bytes are this id, little-endian. 0 in a chunk of the level: the client makes the
+    /// id of its entity (Observed: the Karburg cinematic has another one in each of 4 retail
+    /// captures, and no server message there holds it).
     pub id: u64,
     /// The XOR of the ids of the slice's top entity and of the entity that holds the area.
     pub child: u64,
@@ -180,6 +194,24 @@ impl GuideArea {
     /// The facet target of the component that sends the message.
     pub const fn target(&self) -> u64 {
         (self.id ^ self.child).wrapping_add(self.component)
+    }
+
+    /// This area of a slice, once a script spawned the slice as the entity `id` at `place`,
+    /// turned by `yaw`.
+    #[must_use]
+    pub fn spawned(&self, id: u64, place: [f32; 3], yaw: f32) -> Self {
+        let (sin, cos) = yaw.sin_cos();
+        let [east, north, up] = self.place;
+        Self {
+            id,
+            place: [
+                place[0] + east * cos - north * sin,
+                place[1] + east * sin + north * cos,
+                place[2] + up,
+            ],
+            yaw: self.yaw + yaw,
+            ..self.clone()
+        }
     }
 
     /// Whether `point` (east, north and height, m) is in the area.
@@ -436,9 +468,9 @@ pub struct GuideGatherable {
     /// `RequiredTradeskillLevel`.
     #[serde(default)]
     pub required_rank: u32,
-    /// Whether it needs the tool of its tradeskill (`Restriction` `ToolRequired`).
-    #[serde(default)]
-    pub tool: bool,
+    /// The tradeskill whose tool it needs (`Restriction` `ToolRequired`, `GatheringType`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     /// `BaseGatherTime`, ms.
     #[serde(default)]
     pub gather_ms: u64,
@@ -579,7 +611,8 @@ pub struct GuideIngredient {
 pub struct GuideTool {
     /// `Tradeskill`; the item class of an instrument (`InstrumentFlute`).
     pub tradeskill: String,
-    /// The `ItemID` of the tool a new character can craft.
+    /// The `ItemID` of the tool a new character can craft; the one of the lowest tier when no
+    /// recipe makes any (the azoth staff: the story gives it).
     pub item: String,
     /// The client item indexes of every tool of the tradeskill.
     pub indexes: Vec<u32>,
@@ -686,6 +719,12 @@ pub struct GuideMode {
     /// `EntryAchievementConditional`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_achievement: Option<String>,
+    /// `MatchmakingMinLevel`, zero-based: the queue takes a character of a level above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_level: Option<u32>,
+    /// `MatchmakingMinGS`: the least gear score the queue takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_gear_score: Option<u32>,
     /// `TeamCapacity`: 1 for a solo trial.
     pub capacity: u32,
     /// `MinGroupSize`.
@@ -730,6 +769,9 @@ pub struct GuideObjective {
     /// `RequiredFaction`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_faction: Option<FactionNeed>,
+    /// `CanBeAbandoned`: whether the player can give it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_be_abandoned: Option<bool>,
     /// `AchievementId`: what its end gives.
     pub achievement: Option<String>,
     /// `ObjectiveReward`: the objective its end starts.
@@ -1018,6 +1060,7 @@ mod tests {
                 id: "01_Intro".to_owned(),
                 kind: "MainStoryQuest".to_owned(),
                 required_level: Some(1),
+                can_be_abandoned: Some(false),
                 achievement: Some("Intro_Done".to_owned()),
                 givers: vec!["01_Grace".to_owned()],
                 turn_in: Some("01_Grace".to_owned()),

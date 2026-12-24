@@ -833,19 +833,10 @@ pub(crate) fn transform_of(element: &Element) -> Option<Affine> {
 
 /// The entities of a slice root (`AZ::Entity` > `Components` > `SliceComponent` > `Entities`).
 fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
-    let mut entities = Vec::new();
-    let lists = root
-        .child(names.components)
-        .into_iter()
-        .flat_map(|components| &components.children)
-        .filter_map(|component| component.child(names.entities));
-    for list in lists {
-        for entity in &list.children {
+    entity_elements(root, names)
+        .map(|entity| {
             let mut read = SliceEntity {
-                id: entity
-                    .child(names.id)
-                    .and_then(|id| id.child(names.id))
-                    .and_then(|id| id.as_u64().ok()),
+                id: entity_id(entity, names),
                 name: entity
                     .child(names.entity_name)
                     .and_then(|name| name.as_string().ok())
@@ -857,16 +848,92 @@ fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
                     == Some(false),
                 ..SliceEntity::default()
             };
-            let components = entity
-                .child(names.components)
-                .map_or(&[][..], |list| list.children.as_slice());
-            for component in components {
+            for component in components_of(entity, names) {
                 read_component(component, names, &mut read);
             }
-            entities.push(read);
+            read
+        })
+        .collect()
+}
+
+/// The entity elements of a slice root, in order.
+fn entity_elements<'a>(root: &'a Element, names: &Names) -> impl Iterator<Item = &'a Element> {
+    let entities = names.entities;
+    root.child(names.components)
+        .into_iter()
+        .flat_map(|components| &components.children)
+        .filter_map(move |component| component.child(entities))
+        .flat_map(|list| &list.children)
+}
+
+/// The id of the entity element `entity`.
+fn entity_id(entity: &Element, names: &Names) -> Option<u64> {
+    entity
+        .child(names.id)
+        .and_then(|id| id.child(names.id))
+        .and_then(|id| id.as_u64().ok())
+}
+
+/// The components of the entity element `entity`.
+fn components_of<'a>(entity: &'a Element, names: &Names) -> &'a [Element] {
+    entity
+        .child(names.components)
+        .map_or(&[][..], |list| list.children.as_slice())
+}
+
+/// The entities of one slice, for a reader of its components.
+pub(crate) struct SliceEntities {
+    root: Element,
+    names: Names,
+}
+
+impl SliceEntities {
+    /// The entities of the slice file `bytes` of `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the slice does not read.
+    pub(crate) fn read(path: &str, bytes: &[u8]) -> Result<Self, CollisionError> {
+        Ok(Self {
+            root: stream_of(path, bytes)?,
+            names: Names::new(),
+        })
+    }
+
+    /// The entities of the slice element `root`.
+    #[cfg(test)]
+    pub(crate) fn of(root: Element) -> Self {
+        Self {
+            root,
+            names: Names::new(),
         }
     }
-    entities
+
+    /// The id of the slice's top entity; `None` when it has no single one.
+    pub(crate) fn top(&self) -> Option<u64> {
+        top_entity(&slice_entities(&self.root, &self.names))?.id
+    }
+
+    /// Each component with the id of its entity, in order.
+    pub(crate) fn components(&self) -> impl Iterator<Item = (u64, &Element)> {
+        entity_elements(&self.root, &self.names)
+            .filter_map(|entity| Some((entity_id(entity, &self.names)?, entity)))
+            .flat_map(|(id, entity)| {
+                components_of(entity, &self.names)
+                    .iter()
+                    .map(move |component| (id, component))
+            })
+    }
+
+    /// The id of `component`, as the slice stores it.
+    pub(crate) fn id_of(&self, component: &Element) -> Option<u64> {
+        component_id(component, &self.names)
+    }
+}
+
+/// The id of the component element `component`.
+fn component_id(component: &Element, names: &Names) -> Option<u64> {
+    descendant(component, names.id).and_then(|id| id.as_u64().ok())
 }
 
 /// Reads the parts of `component` this build uses into `entity`.
@@ -907,7 +974,7 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .unwrap_or_default();
         }
         types::REPORTED_AREA => {
-            entity.reported_area = descendant(component, names.id).and_then(|id| id.as_u64().ok());
+            entity.reported_area = component_id(component, names);
             entity.turned_off = entities_turned_off(component, names);
         }
         SLAYER_SCRIPT_TYPE => entity.switches = achievement_switches(component),
@@ -2251,11 +2318,31 @@ struct AreaRead {
     once: bool,
 }
 
+/// The entity of an area that the level gives no entity: that of a chunk, or of a slice that
+/// stands in no level.
+const NO_LEVEL_ENTITY: u64 = 0;
+
+impl AreaRead {
+    /// This area in the slice of the level entity `entity`, at `place`.
+    fn reported(self, entity: u64, place: Affine) -> ReportedArea {
+        ReportedArea {
+            entity,
+            child: self.child,
+            component: self.component,
+            place,
+            shape: self.shape,
+            asleep: self.asleep,
+            switches: self.switches,
+            once: self.once,
+        }
+    }
+}
+
 /// A trigger area of a level that the client reports to the server (560) when the player enters
 /// it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReportedArea {
-    /// The GDE id of the level entity whose slice holds the area.
+    /// The GDE id of the level entity whose slice holds the area; [`NO_LEVEL_ENTITY`] without one.
     pub entity: u64,
     /// The XOR of the id of the slice's top entity and of the entity that holds the area.
     pub child: u64,
@@ -2271,6 +2358,37 @@ pub struct ReportedArea {
     pub switches: Vec<AreaSwitch>,
     /// It works only once: its `TriggerOnce`, or the entry turns its own entity off.
     pub once: bool,
+}
+
+/// The reported trigger areas of every slice of the game that holds one, by the slice's asset,
+/// each in its slice's own space and with no level entity.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when the asset catalog or a slice cannot be read.
+pub fn slice_areas(
+    index: &PakIndex,
+) -> Result<BTreeMap<AssetKey, Vec<ReportedArea>>, CollisionError> {
+    let assets = slice_assets_in(&index.read(ASSET_CATALOG_ENTRY)?, SLICES_FOLDER)?;
+    let assets: HashMap<String, AssetKey> = assets
+        .into_iter()
+        .map(|(path, asset)| (path.to_lowercase(), asset))
+        .collect();
+    let names = Names::new();
+    let paths = index.paths(|path| assets.contains_key(path));
+    let mut found = BTreeMap::new();
+    for (path, areas) in index.read_each(&paths, |path, bytes| {
+        stream_of(path, &bytes).map(|root| slice_volumes(&root, &names).areas)
+    }) {
+        let areas: Vec<ReportedArea> = areas??
+            .into_iter()
+            .map(|(place, area)| area.reported(NO_LEVEL_ENTITY, place))
+            .collect();
+        if !areas.is_empty() {
+            found.insert(assets[&path], areas);
+        }
+    }
+    Ok(found)
 }
 
 /// The first query shape of a `DetectionVolumeComponent`.
@@ -2418,19 +2536,12 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
                     None => found.unread.push(tag.clone()),
                 }
             }
-            if let Some(entity) = entity {
-                let areas = read.areas.iter().map(|(in_slice, area)| ReportedArea {
-                    entity,
-                    child: area.child,
-                    component: area.component,
-                    place: compose(&place, in_slice),
-                    shape: area.shape.clone(),
-                    asleep: area.asleep,
-                    switches: area.switches.clone(),
-                    once: area.once,
-                });
-                found.areas.extend(areas);
-            }
+            let entity = entity.unwrap_or(NO_LEVEL_ENTITY);
+            found.areas.extend(
+                read.areas.iter().map(|(in_slice, area)| {
+                    area.clone().reported(entity, compose(&place, in_slice))
+                }),
+            );
             if depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
