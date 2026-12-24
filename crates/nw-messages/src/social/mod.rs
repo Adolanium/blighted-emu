@@ -15,6 +15,7 @@
 //! its own header in front ([`push_envelope`]).
 
 pub mod chat;
+pub mod group_calls;
 pub mod group_data;
 pub mod group_finder;
 pub mod groups;

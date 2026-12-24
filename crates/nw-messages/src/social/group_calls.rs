@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Three calls on the player's `GroupsComponent` that no other list holds: the leader of a listed
+//! group adds a new member to the listing (3517, answer 3477), and the vote to leave a match: a
+//! player starts it (6305, every player gets 6303), the others answer it (6291).
+
+use crate::facet::FacetHeader;
+use crate::social::text::{read_text, write_text};
+use crate::wire::{MessageError, Reader, Writer};
+
+/// Inferred name: `GroupsComponentServerFacet_RequestAddMemberToGroupFinderGroup`.
+pub const ADD_FINDER_MEMBER_TYPE_INDEX: u64 = 3517;
+/// The answer to 3517, the header alone (3 of 3, 44 to 46 ms, `CAP-0050` 1793933036983 ms).
+pub const ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX: u64 = 3477;
+/// The `RequestStartAbandonGameMode` of `socialmenu.luac`.
+pub const START_ABANDON_VOTE_TYPE_INDEX: u64 = 6305;
+/// The `RequestCastAbandonVote` of `socialscreen.luac`.
+pub const CAST_ABANDON_VOTE_TYPE_INDEX: u64 = 6291;
+/// A vote to leave the match started: the header, the character id text of the player who started
+/// it, and 8 bytes (Inferred: its end).
+pub const ABANDON_VOTE_STARTED_TYPE_INDEX: u64 = 6303;
+
+/// One of the three calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupsCall {
+    /// 3517: a member of the group comes into the listing.
+    AddFinderMember {
+        /// The header.
+        header: FacetHeader,
+        /// The member's character id as UUID text.
+        character: String,
+    },
+    /// 6305: a vote to leave the match starts.
+    StartAbandonVote {
+        /// The header.
+        header: FacetHeader,
+    },
+    /// 6291: the vote of a player.
+    CastAbandonVote {
+        /// The header.
+        header: FacetHeader,
+        /// Whether the player wants to leave.
+        leave: bool,
+    },
+}
+
+impl GroupsCall {
+    /// Decodes `body` when `type_index` is one of the three calls; `None` otherwise.
+    pub fn decode(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        let mut reader = Reader::new(body);
+        let read: fn(FacetHeader, &mut Reader<'_>) -> Result<Self, MessageError> = match type_index
+        {
+            ADD_FINDER_MEMBER_TYPE_INDEX => |header, reader| {
+                let character = read_text(reader)?;
+                Ok(Self::AddFinderMember { header, character })
+            },
+            START_ABANDON_VOTE_TYPE_INDEX => |header, _| Ok(Self::StartAbandonVote { header }),
+            CAST_ABANDON_VOTE_TYPE_INDEX => |header, reader| {
+                let leave = reader.boolean()?;
+                Ok(Self::CastAbandonVote { header, leave })
+            },
+            _ => return None,
+        };
+        let call = FacetHeader::read(&mut reader).and_then(|header| {
+            let call = read(header, &mut reader)?;
+            reader.finish()?;
+            Ok(call)
+        });
+        Some(call)
+    }
+
+    /// The body bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError::CountTooLarge`] for a character id that is too long.
+    pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        match self {
+            Self::AddFinderMember { header, character } => {
+                header.write(&mut writer);
+                write_text(&mut writer, character)?;
+            }
+            Self::StartAbandonVote { header } => header.write(&mut writer),
+            Self::CastAbandonVote { header, leave } => {
+                header.write(&mut writer);
+                writer.boolean(*leave);
+            }
+        }
+        Ok(writer.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gear::tests::hex;
+
+    /// The retail forms (`CAP-0050` 1793933036983 ms, `CAP-0029` 1794131834443 ms, `CAP-0092`
+    /// 1794131841886 ms) with a made-up header and character.
+    #[test]
+    fn the_three_calls_read_and_write_back() {
+        const HEADER: &str = "0102030405060708090a0b0c0d0e0f10";
+        const CHARACTER: &str =
+            "2431313131313131312d323232322d333333332d343434342d353535353535353535353535";
+        for (type_index, args) in [
+            (ADD_FINDER_MEMBER_TYPE_INDEX, CHARACTER),
+            (START_ABANDON_VOTE_TYPE_INDEX, ""),
+            (CAST_ABANDON_VOTE_TYPE_INDEX, "01"),
+        ] {
+            let body = hex(&format!("{HEADER}{args}"));
+            let call = GroupsCall::decode(type_index, &body)
+                .expect("a call")
+                .expect("reads");
+            assert_eq!(call.encode(), Ok(body));
+        }
+        assert!(GroupsCall::decode(0, &[]).is_none());
+    }
+}
