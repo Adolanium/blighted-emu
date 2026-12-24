@@ -4009,7 +4009,7 @@
               "proof": "tests"
             },
             {
-              "check": "A body stays as long as its creature's own slice says (2026-12-24, tests). A creature whose slice gives no time keeps its body until it respawns.",
+              "check": "A body stays as long as its creature's own slice says (2026-12-24, tests). The slice can say so by a death, a death's door or a ruin event, through event lists and timelines. When it says nothing: a structure that players build stays until its respawn, the bodies retail kept stay too, and any other goes after 6 s (Inferred). A mob of an encounter script still goes 7 s after its death at the latest.",
               "proof": "tests"
             },
             {
