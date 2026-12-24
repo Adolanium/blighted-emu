@@ -149,6 +149,20 @@ impl<T: Ground> LevelGround<T> {
     }
 }
 
+/// A level's ground that can stand by other states of its stated solids: the ground of one
+/// player for whom an entity of the level turned alone.
+pub trait StatedGround: Ground {
+    /// The same ground, shared and not copied, whose stated solids stand by `states`
+    /// ([`LevelGround::with_entity_states`]).
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync>;
+}
+
+impl<T: Ground + Clone + Send + Sync + 'static> StatedGround for LevelGround<T> {
+    fn over_states(&self, states: Arc<EntityStates>) -> Arc<dyn Ground + Send + Sync> {
+        Arc::new(self.clone().with_entity_states(states))
+    }
+}
+
 impl<T: Ground> Ground for LevelGround<T> {
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         self.terrain.height_at(x, y)

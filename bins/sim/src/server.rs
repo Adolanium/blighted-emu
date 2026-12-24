@@ -740,7 +740,9 @@ pub async fn serve(
         releases: Vec::new(),
     };
     state.world.set_mob_ai(mob_ai);
-    state.world.set_entity_states(ground.entity_states);
+    state
+        .world
+        .set_entity_states(ground.entity_states, ground.stated_ground);
     state.world.set_mob_ground(ground.mob_ground);
     if let Err(error) = state
         .world
@@ -4192,6 +4194,7 @@ mod tests {
                     ground: Arc::new(NoGround),
                     mob_ground: Arc::new(NoGround),
                     entity_states: Arc::default(),
+                    stated_ground: None,
                 },
                 bus.clone(),
                 Databases {

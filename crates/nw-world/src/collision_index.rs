@@ -303,9 +303,25 @@ impl EntityStates {
     /// a harvest turns in one world stays in that world.
     #[must_use]
     pub fn fresh(&self) -> Self {
+        self.with_depleted(|_| false)
+    }
+
+    /// The states of the same entity parts, each as it is now, for one player of the world: what
+    /// turns for that player alone stays in its own.
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        self.with_depleted(|depleted| depleted.load(Ordering::Relaxed))
+    }
+
+    /// The same entity parts, each depleted as `depleted` says of its flag here.
+    fn with_depleted(&self, depleted: impl Fn(&AtomicBool) -> bool) -> Self {
         Self {
             parts: self.parts.clone(),
-            depleted: self.parts.iter().map(|_| AtomicBool::new(false)).collect(),
+            depleted: self
+                .depleted
+                .iter()
+                .map(|part| AtomicBool::new(depleted(part)))
+                .collect(),
             areas: self.areas.clone(),
             timelines: self.timelines.clone(),
         }
@@ -2721,6 +2737,12 @@ mod tests {
         assert_eq!(floors(&mobs), [false, true]);
         let other_layer = level.with_entity_states(Arc::new(states.fresh()));
         assert_eq!(floors(&other_layer), [true, false], "a world of its own");
+        let own = Arc::new(states.copied());
+        let one_player = level.with_entity_states(Arc::clone(&own));
+        assert_eq!(floors(&one_player), [false, true], "as the level is now");
+        own.set(CANNON, SliceState::Healthy);
+        assert_eq!(floors(&one_player), [true, false]);
+        assert_eq!(floors(&level), [false, true], "the level keeps its own");
         assert!(level.raycast([10.0, -5.0, 1.0], [10.0, 5.0, 1.0]).is_none());
         assert!(!level.contains([10.0, 0.0, 1.0]));
         states.set(CANNON, SliceState::Healthy);

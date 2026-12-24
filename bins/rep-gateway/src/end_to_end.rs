@@ -583,6 +583,7 @@ fn no_ground() -> WorldGround {
         ground: Arc::new(NoGround),
         mob_ground: Arc::new(NoGround),
         entity_states: Arc::default(),
+        stated_ground: None,
     }
 }
 

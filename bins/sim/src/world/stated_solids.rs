@@ -13,12 +13,20 @@
 //!
 //! A body that a solid comes back on with no teleport volume around it is not held in it: it
 //! goes to the nearest place where it stands ([`nw_sim_core::out_of_solid`]).
+//!
+//! An entity whose trigger area a player of the tutorial passed plays its timeline for that
+//! player alone ([`OwnLevel`]), as each has its own copy of that level. Observed (the temple
+//! door, retail newchar 2026-09-18, 1792695875244 ms): the player is inside the space of the
+//! door's wall 4.26 s after its message 560; the door's timeline turns the wall off at 3.85 s
+//! and never on again.
+
+use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_sim_core::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
-use nw_sim_core::{CapsuleShape, Ground, Position, is_deep_in_solid, out_of_solid};
-use nw_world::collision::{SliceState, SolidsTurn};
-use nw_world::collision_index::{Bounds, HARVEST_PART};
+use nw_sim_core::{CapsuleShape, Ground, Position, StatedGround, is_deep_in_solid, out_of_solid};
+use nw_world::collision::{SliceState, SolidsTurn, StateTimeline};
+use nw_world::collision_index::{Bounds, EntityStates, HARVEST_PART};
 
 use super::dungeon_script::seconds_to_ms;
 use super::gathering::wall_cannon::TIMELINE_CLOCK_MS;
@@ -39,7 +47,49 @@ pub(super) enum NodeTurn {
     GrewBack,
 }
 
-/// What the timeline of a harvested entity still has to do, by when.
+/// The level as it stands for one player: the world's, but with the entities turned that turned
+/// for that player alone. A turn for all goes to it too.
+pub(super) struct OwnLevel {
+    states: Arc<EntityStates>,
+    /// The level's ground that stands by `states`.
+    ground: Arc<dyn Ground + Send + Sync>,
+    /// The level entities whose timelines played or play for the player.
+    passed: Vec<u64>,
+}
+
+impl OwnLevel {
+    /// The level `ground` with its entities in the states `states` as they are now.
+    fn of(ground: &dyn StatedGround, states: &EntityStates) -> Self {
+        let states = Arc::new(states.copied());
+        Self {
+            ground: ground.over_states(Arc::clone(&states)),
+            states,
+            passed: Vec::new(),
+        }
+    }
+}
+
+impl Player {
+    /// The level's ground under this player's body: its own once an entity turned for it alone
+    /// ([`OwnLevel`]), else the world's `ground`.
+    pub(super) fn level_ground(
+        &self,
+        ground: &Arc<dyn Ground + Send + Sync>,
+    ) -> Arc<dyn Ground + Send + Sync> {
+        Arc::clone(self.own_level.as_ref().map_or(ground, |own| &own.ground))
+    }
+}
+
+/// For whom an entity's timeline turns its solids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnsFor {
+    /// For every player and mob of the world.
+    All,
+    /// For this player alone ([`OwnLevel`]).
+    One(Entity),
+}
+
+/// What the timeline of an entity that turned still has to do, by when.
 #[derive(Debug, Default)]
 pub(super) struct TimelineSteps {
     steps: Vec<TimelineStep>,
@@ -52,6 +102,8 @@ struct TimelineStep {
     at_ms: u64,
     /// The level entity whose timeline it is.
     entity: u64,
+    /// For whom it plays.
+    whose: TurnsFor,
     action: StepAction,
 }
 
@@ -95,53 +147,13 @@ impl SimWorld {
         let timeline = self.entity_states.timeline_of(entity).cloned();
         match turn {
             NodeTurn::Harvested { ago_ms } => {
-                self.timeline_steps
-                    .steps
-                    .retain(|step| step.entity != entity);
+                self.drop_steps_for_all(entity);
                 let Some(timeline) = timeline else {
                     self.set_entity_state(entity, SliceState::Depleted, now_ms);
                     return;
                 };
                 self.set_entity_part(entity, HARVEST_PART, SliceState::Depleted, now_ms);
-                let past = |seconds: f32| TIMELINE_CLOCK_MS + seconds_to_ms(seconds) <= ago_ms;
-                let after = |seconds: f32| {
-                    now_ms
-                        .saturating_add(TIMELINE_CLOCK_MS)
-                        .saturating_add(seconds_to_ms(seconds))
-                        .saturating_sub(ago_ms)
-                };
-                for (part, solids) in (HARVEST_PART + 1..).zip(&timeline.solids) {
-                    let (gone, next): (Vec<&SolidsTurn>, Vec<&SolidsTurn>) =
-                        solids.turns.iter().partition(|turn| past(turn.at_s));
-                    let state = gone
-                        .last()
-                        .map_or(SliceState::Healthy, |turn| state_of_turn(**turn));
-                    self.set_entity_part(entity, part, state, now_ms);
-                    for turn in next {
-                        self.timeline_steps.steps.push(TimelineStep {
-                            at_ms: after(turn.at_s),
-                            entity,
-                            action: StepAction::Solids {
-                                part,
-                                state: state_of_turn(*turn),
-                            },
-                        });
-                    }
-                }
-                for (index, teleport) in timeline.teleports.iter().enumerate() {
-                    if past(teleport.on_s[1]) {
-                        continue;
-                    }
-                    self.timeline_steps.steps.push(TimelineStep {
-                        at_ms: after(teleport.on_s[0]),
-                        entity,
-                        action: StepAction::Teleport {
-                            index,
-                            until_ms: after(teleport.on_s[1]),
-                        },
-                    });
-                }
-                self.timeline_steps_due(now_ms);
+                self.play_timeline(&timeline, TurnsFor::All, ago_ms, now_ms);
             }
             NodeTurn::Restored => {
                 self.set_entity_part(entity, HARVEST_PART, SliceState::Depleted, now_ms);
@@ -153,12 +165,103 @@ impl SimWorld {
                 }
             }
             NodeTurn::GrewBack => {
-                self.timeline_steps
-                    .steps
-                    .retain(|step| step.entity != entity);
+                self.drop_steps_for_all(entity);
                 self.set_entity_state(entity, SliceState::Healthy, now_ms);
             }
         }
+    }
+
+    /// Drops what the timeline of level entity `entity` still owed the world.
+    fn drop_steps_for_all(&mut self, entity: u64) {
+        self.timeline_steps
+            .steps
+            .retain(|step| step.entity != entity || step.whose != TurnsFor::All);
+    }
+
+    /// Player `player` passed the trigger area of level entity `entity` at `now_ms` (message
+    /// 560): the entity's timeline plays for it alone, once ([`OwnLevel`]). Nothing for an
+    /// entity whose timeline turns no solid.
+    pub(super) fn entity_passed(&mut self, player: Entity, entity: u64, now_ms: u64) {
+        let Some(timeline) = self.entity_states.timeline_of(entity).cloned() else {
+            return;
+        };
+        let Some(ground) = self.stated_ground.as_deref() else {
+            return;
+        };
+        let Some(mut passing) = self.world.get_mut::<Player>(player) else {
+            return;
+        };
+        let own = passing
+            .own_level
+            .get_or_insert_with(|| OwnLevel::of(ground, &self.entity_states));
+        if own.passed.contains(&entity) {
+            return;
+        }
+        own.passed.push(entity);
+        self.play_timeline(&timeline, TurnsFor::One(player), 0, now_ms);
+    }
+
+    /// The level stands for player `player` as for all again: its tutorial starts anew.
+    pub(super) fn close_own_level(&mut self, player: Entity) {
+        self.timeline_steps
+            .steps
+            .retain(|step| step.whose != TurnsFor::One(player));
+        if let Some(mut player) = self.world.get_mut::<Player>(player) {
+            player.own_level = None;
+        }
+    }
+
+    /// The timeline `timeline` plays for `whose` since `ago_ms` before `now_ms`: its solids go
+    /// where it has them by now, and its next turns and teleports are owed.
+    fn play_timeline(
+        &mut self,
+        timeline: &StateTimeline,
+        whose: TurnsFor,
+        ago_ms: u64,
+        now_ms: u64,
+    ) {
+        let entity = timeline.entity;
+        let past = |seconds: f32| TIMELINE_CLOCK_MS + seconds_to_ms(seconds) <= ago_ms;
+        let after = |seconds: f32| {
+            now_ms
+                .saturating_add(TIMELINE_CLOCK_MS)
+                .saturating_add(seconds_to_ms(seconds))
+                .saturating_sub(ago_ms)
+        };
+        for (part, solids) in (HARVEST_PART + 1..).zip(&timeline.solids) {
+            let (gone, next): (Vec<&SolidsTurn>, Vec<&SolidsTurn>) =
+                solids.turns.iter().partition(|turn| past(turn.at_s));
+            let state = gone
+                .last()
+                .map_or(SliceState::Healthy, |turn| state_of_turn(**turn));
+            self.turn_part(entity, part, state, whose, now_ms);
+            for turn in next {
+                self.timeline_steps.steps.push(TimelineStep {
+                    at_ms: after(turn.at_s),
+                    entity,
+                    whose,
+                    action: StepAction::Solids {
+                        part,
+                        state: state_of_turn(*turn),
+                    },
+                });
+            }
+        }
+        for (index, teleport) in timeline.teleports.iter().enumerate() {
+            if past(teleport.on_s[1]) {
+                continue;
+            }
+            self.timeline_steps.steps.push(TimelineStep {
+                at_ms: after(teleport.on_s[0]),
+                entity,
+                whose,
+                action: StepAction::Teleport {
+                    index,
+                    until_ms: after(teleport.on_s[1]),
+                },
+            });
+        }
+        self.timeline_steps_due(now_ms);
     }
 
     /// The timeline steps due at `now_ms` run, oldest first: a solids step once, a teleport on
@@ -176,18 +279,18 @@ impl SimWorld {
         for step in due {
             match step.action {
                 StepAction::Solids { part, state } => {
-                    self.set_entity_part(step.entity, part, state, now_ms);
+                    self.turn_part(step.entity, part, state, step.whose, now_ms);
                 }
                 StepAction::Teleport { index, .. } => {
-                    self.teleport_gap(step.entity, index, now_ms);
+                    self.teleport_gap(step.entity, index, step.whose, now_ms);
                 }
             }
         }
     }
 
-    /// The players in teleport volume `index` of entity `entity`'s timeline go to its point at
-    /// `now_ms`, and fall from it to the floor ([`Placement::Drop`]).
-    fn teleport_gap(&mut self, entity: u64, index: usize, now_ms: u64) {
+    /// The players of `whose` in teleport volume `index` of entity `entity`'s timeline go to its
+    /// point at `now_ms`, and fall from it to the floor ([`Placement::Drop`]).
+    fn teleport_gap(&mut self, entity: u64, index: usize, whose: TurnsFor, now_ms: u64) {
         let Some(teleport) = self
             .entity_states
             .timeline_of(entity)
@@ -200,9 +303,10 @@ impl SimWorld {
             .world
             .query::<(Entity, &Body, &Player)>()
             .iter(&self.world)
-            .filter(|(_, body, _)| {
+            .filter(|(player, body, _)| {
                 let at = body.motion.position();
-                teleport.volume.contains([at.x, at.y, at.z])
+                (whose == TurnsFor::All || whose == TurnsFor::One(*player))
+                    && teleport.volume.contains([at.x, at.y, at.z])
             })
             .map(|(entity, ..)| entity)
             .collect();
@@ -217,7 +321,47 @@ impl SimWorld {
     /// solid of the entity changes.
     pub(super) fn set_entity_state(&mut self, entity: u64, state: SliceState, now_ms: u64) {
         if let Some(area) = self.entity_states.set(entity, state) {
+            self.turn_own_levels(|own| own.set(entity, state));
             self.solids_turned(area, now_ms);
+        }
+    }
+
+    /// `turn` goes to the states of each player's own level too ([`OwnLevel`]).
+    fn turn_own_levels(&mut self, turn: impl Fn(&EntityStates) -> Option<Bounds>) {
+        for player in self.world.query::<&Player>().iter(&self.world) {
+            if let Some(own) = &player.own_level {
+                turn(&own.states);
+            }
+        }
+    }
+
+    /// Part `part` of level entity `entity`'s stated solids is in `state` at `now_ms` for
+    /// `whose`: for all as [`Self::set_entity_part`]; for one player in its own level, and out
+    /// of a solid that stands again round it ([`Self::free_player`]).
+    fn turn_part(
+        &mut self,
+        entity: u64,
+        part: u16,
+        state: SliceState,
+        whose: TurnsFor,
+        now_ms: u64,
+    ) {
+        let TurnsFor::One(player) = whose else {
+            self.set_entity_part(entity, part, state, now_ms);
+            return;
+        };
+        let turned = self
+            .world
+            .get::<Player>(player)
+            .and_then(|player| player.own_level.as_ref())
+            .and_then(|own| own.states.set_part(entity, part, state));
+        let inside = turned.is_some_and(|area| {
+            self.world
+                .get::<Body>(player)
+                .is_some_and(|body| body_reaches(body.motion.position(), &area))
+        });
+        if inside {
+            self.free_player(player, now_ms);
         }
     }
 
@@ -225,6 +369,7 @@ impl SimWorld {
     /// `now_ms`, as [`Self::set_entity_state`].
     fn set_entity_part(&mut self, entity: u64, part: u16, state: SliceState, now_ms: u64) {
         if let Some(area) = self.entity_states.set_part(entity, part, state) {
+            self.turn_own_levels(|own| own.set_part(entity, part, state));
             self.solids_turned(area, now_ms);
         }
     }

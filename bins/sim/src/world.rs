@@ -65,7 +65,7 @@ use nw_sim_core::slayer_script::homing::Target;
 use nw_sim_core::{
     AmongCharacters, CellBounds, Dice, Footing, Ground, GroundCheck, Health, Interest, LevelGround,
     MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid,
-    StartBeach, TrackedBody, at_tutorial_exit,
+    StartBeach, StatedGround, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::{CollisionIndex, EntityStates};
 use thiserror::Error;
@@ -1452,6 +1452,8 @@ struct Player {
     /// The solids of the tutorial's entities it sees ([`crate::asset_solids`]): its ground stands on
     /// them over the level's.
     solids: Option<Arc<CollisionIndex>>,
+    /// The level as it stands for this player alone, once an entity turned for it only.
+    own_level: Option<stated_solids::OwnLevel>,
     /// Its travel state: what a save keeps and the travel that runs.
     travel: travel::TravelState,
     /// Its expeditions, raids and trials ([`instances`]).
@@ -1623,6 +1625,9 @@ pub struct SimWorld {
     /// The states that the stated solids of both grounds stand by
     /// ([`Self::set_entity_states`]); none until then.
     entity_states: Arc<EntityStates>,
+    /// The ground that a player's own is made from ([`stated_solids::OwnLevel`]); `None` where
+    /// the level has no stated solids.
+    stated_ground: Option<Arc<dyn StatedGround + Send + Sync>>,
     /// The floor the players walked on: where a server push may go.
     walked_floor: walked_floor::WalkedFloor,
     /// What the viewers were last sent of each player ([`replica`]).
@@ -2132,6 +2137,7 @@ impl SimWorld {
             ids,
             mob_ground: Arc::clone(&ground),
             entity_states: Arc::default(),
+            stated_ground: None,
             ground,
             me,
             cells: None,
@@ -2154,12 +2160,18 @@ impl SimWorld {
     }
 
     /// The states of this world's own that the stated solids of its grounds stand by, with the
-    /// level's depleted doors open; set before the first player and walk map cell.
-    pub fn set_entity_states(&mut self, states: Arc<EntityStates>) {
+    /// level's depleted doors open, and the players' ground `ground` that stands by them; set
+    /// before the first player and walk map cell.
+    pub fn set_entity_states(
+        &mut self,
+        states: Arc<EntityStates>,
+        ground: Option<Arc<dyn StatedGround + Send + Sync>>,
+    ) {
         for capital in level_doors::depleted_capitals(&self.content.level_doors) {
             states.set(capital, nw_world::collision::SliceState::Depleted);
         }
         self.entity_states = states;
+        self.stated_ground = ground;
     }
 
     /// The mobs' way searches run off the tick, on `threads` threads of this world's own, over the
@@ -2907,13 +2919,14 @@ impl SimWorld {
         let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
         player.encumbered = encumbered;
+        let level_ground = player.level_ground(&self.ground);
         let with_solids = player
             .solids
             .clone()
-            .map(|solids| LevelGround::new(&*self.ground, solids));
+            .map(|solids| LevelGround::new(&*level_ground, solids));
         let level: &dyn Ground = match &with_solids {
             Some(ground) => ground,
-            None => &*self.ground,
+            None => &*level_ground,
         };
         // The mobs' capsules stop the body as the client's ([`Self::character_bodies_near`]).
         let ground = AmongCharacters {
@@ -3247,11 +3260,12 @@ impl SimWorld {
         at: Position,
         look: impl FnOnce(&dyn Ground, Position, f32) -> T,
     ) -> Option<T> {
-        let solids = self.world.get::<Player>(entity)?.solids.clone();
+        let player = self.world.get::<Player>(entity)?;
+        let ground = player.level_ground(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
-        Some(match solids {
-            Some(solids) => look(&LevelGround::new(&*self.ground, solids), at, sea_level_m),
-            None => look(&*self.ground, at, sea_level_m),
+        Some(match player.solids.clone() {
+            Some(solids) => look(&LevelGround::new(&*ground, solids), at, sea_level_m),
+            None => look(&*ground, at, sea_level_m),
         })
     }
 
@@ -3933,6 +3947,9 @@ impl SimWorld {
             Tutorial::start(number, quest, &self.content.tutorial_level, now_ms);
         if let Some(old) = self.tutorials.insert(number, tutorial) {
             old.end(&mut self.mobs);
+        }
+        if let Some(entity) = self.player_by_number(number) {
+            self.close_own_level(entity);
         }
         self.carry_out(number, orders, now_ms);
     }
@@ -5656,6 +5673,12 @@ impl SimWorld {
         let Some(run) = self.tutorials.get_mut(&number) else {
             return Ok(());
         };
+        let passed = match &message {
+            ClientFacetMsg::TriggerAreaPassthrough { entity, .. } => {
+                Some(nw_messages::facet_of_raw_id(entity))
+            }
+            _ => None,
+        };
         let mobs = &mut self.mobs;
         let orders = match message {
             ClientFacetMsg::QteCompleted { sequence, .. } => {
@@ -5700,6 +5723,9 @@ impl SimWorld {
             _ => Vec::new(),
         };
         self.carry_out(number, orders, now_ms);
+        if let Some(passed) = passed {
+            self.entity_passed(entity, passed, now_ms);
+        }
         Ok(())
     }
 
@@ -6680,6 +6706,7 @@ impl SimWorld {
                     name_tag_set: false,
                     tutorial_view: TutorialView::default(),
                     solids: None,
+                    own_level: None,
                     arena: instances::ArenaPlayer::of(arrival.progression.arena.clone()),
                     season,
                     war: wars::WarView::default(),
@@ -6952,17 +6979,10 @@ impl SimWorld {
     /// How far a push of player `entity` from `from` toward `to` goes: over the floor the
     /// players walked, to the first wall of its ground (the level's and the solids it sees).
     fn push_reach(&self, entity: Entity, from: Position, to: Position) -> Position {
-        let solids = self
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone());
-        match solids {
-            Some(solids) => {
-                self.walked_floor
-                    .reach(from, to, &LevelGround::new(&*self.ground, solids))
-            }
-            None => self.walked_floor.reach(from, to, &*self.ground),
-        }
+        self.over_player_ground_at(entity, from, |ground, from, _| {
+            self.walked_floor.reach(from, to, ground)
+        })
+        .unwrap_or(from)
     }
 }
 
@@ -18950,6 +18970,112 @@ pub(crate) mod tests {
         assert!(
             (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3,
             "no wall once hidden"
+        );
+    }
+
+    /// The temple door (entity `07b34072012c80ab`): a player that passed its trigger area walks
+    /// through its wall from 3.85 s on (retail newchar 2026-09-18: inside the wall's space 4.26 s
+    /// after the message 560), and the wall stays for the other players of the level.
+    #[test]
+    fn a_passed_door_opens_for_its_player_alone() {
+        use nw_world::collision::{
+            Body, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, SliceState, SolidsTurn,
+            Stands, StateTimeline, StatedBody, TimedSolids,
+        };
+        const DOOR: [u8; nw_messages::RAW_ID_LEN] = [
+            0x07, 0xb3, 0x40, 0x72, 0x01, 0x2c, 0x80, 0xab, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        /// When the door's timeline turns its wall off, s.
+        const OPEN_S: f32 = 3.85;
+        /// From the message to the open wall: the timeline's clock and [`OPEN_S`], ms.
+        const OPEN_MS: u64 = 33 + 3_850;
+        /// The wall 3 m east of the start, 0.5 m thick, 10 m long and 4 m high.
+        const WALL_EAST_M: f32 = 3.0;
+        const WALL_HALF_EXTENTS_M: [f32; 3] = [0.25, 5.0, 2.0];
+        const FLOOR_STEP_M: f32 = 0.25;
+        let start = TUTORIAL_START_ON_SHIP;
+        let door = nw_messages::facet_of_raw_id(&DOOR);
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = start.x + WALL_EAST_M;
+        place[1][3] = start.y;
+        place[2][3] = start.z + WALL_HALF_EXTENTS_M[2];
+        let index = Arc::new(CollisionIndex::new(LevelCollision {
+            level: TUTORIAL_LEVEL.folder.to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: WALL_HALF_EXTENTS_M,
+            }],
+            bodies: vec![Body { geometry: 0, place }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: door,
+                    state: SliceState::Healthy,
+                },
+            }],
+            timelines: vec![StateTimeline {
+                entity: door,
+                solids: vec![TimedSolids {
+                    bodies: vec![BodySource::Level(0)],
+                    turns: vec![SolidsTurn {
+                        at_s: OPEN_S,
+                        stands: false,
+                    }],
+                }],
+                teleports: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        }));
+        let ground = Arc::new(LevelGround::new(FlatGround(start.z), Arc::clone(&index)));
+        let content = PlayerContent {
+            tutorial_quest: Some(encounter::tests::tree()),
+            ..PlayerContent::default()
+        };
+        let mut world = tutorial_world_with(
+            Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
+            Arc::new(content),
+        );
+        world.set_entity_states(Arc::clone(index.entity_states()), Some(ground));
+        let mut other = admit_at(2, TUTORIAL_START.x, true);
+        other.position = Point::from(TUTORIAL_START);
+        world.admit(&other, NOW, SERVER_TIME).expect("admit");
+        let to = Position {
+            x: start.x + 2.0 * WALL_EAST_M,
+            ..start
+        };
+        let mut floor = start;
+        while floor.x <= to.x {
+            world.walked_floor.walked(floor);
+            floor.x += FLOOR_STEP_M;
+        }
+        let goes_through = |world: &SimWorld, number: u64| {
+            let entity = world.by_connection[&connection(number)];
+            (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3
+        };
+        let pass = |world: &mut SimWorld, at_ms: u64| {
+            let message = ClientFacetMsg::TriggerAreaPassthrough {
+                header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                entity: DOOR,
+                entity_facet: door,
+                extra: 0,
+            };
+            world
+                .facet_message(&connection(1), message, at_ms)
+                .expect("passed");
+        };
+        assert!(!goes_through(&world, 1), "the wall stands at first");
+        pass(&mut world, NOW);
+        world.timeline_steps_due(NOW + OPEN_MS - 1);
+        assert!(!goes_through(&world, 1), "closed until its time");
+        // a second pass does not start the timeline again.
+        pass(&mut world, NOW + OPEN_MS - 1);
+        world.timeline_steps_due(NOW + OPEN_MS);
+        assert!(goes_through(&world, 1), "open for the player that passed");
+        assert!(!goes_through(&world, 2), "closed for the other player");
+        let entity = world.player_by_number(1).expect("player");
+        world.close_own_level(entity);
+        assert!(
+            !goes_through(&world, 1),
+            "closed when its tutorial starts anew"
         );
     }
 

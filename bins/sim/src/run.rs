@@ -31,7 +31,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::slayer_script::components::ComponentTables;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::way_search::pool_threads;
-use nw_sim_core::{LevelGround, level_bounds};
+use nw_sim_core::{LevelGround, StatedGround, level_bounds};
 use nw_world::WorldFile;
 use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
@@ -213,8 +213,10 @@ impl LoadedLevel {
                     .with_entity_states(Arc::clone(&entity_states)),
             )
         };
+        let ground = over_own_states(&self.ground);
         WorldGround {
-            ground: over_own_states(&self.ground),
+            stated_ground: Some(Arc::clone(&ground) as Arc<dyn StatedGround + Send + Sync>),
+            ground,
             mob_ground: Arc::new(WalkMapGround::new(
                 over_own_states(&self.mob_ground),
                 MOB_BODY,

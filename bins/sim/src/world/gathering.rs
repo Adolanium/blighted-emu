@@ -6016,8 +6016,8 @@ pub(crate) mod tests {
         Position,
         Arc<nw_world::collision_index::CollisionIndex>,
     ) {
-        use nw_sim_core::LevelGround;
         use nw_sim_core::test_support::FlatGround;
+        use nw_sim_core::{Ground, LevelGround};
         use nw_world::collision::{
             Body as Solid, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, Stands,
             StatedBody,
@@ -6045,8 +6045,9 @@ pub(crate) mod tests {
             timelines: timelines(cannon, at),
             ..LevelCollision::default()
         }));
-        world.ground = Arc::new(LevelGround::new(FlatGround(at.z), Arc::clone(&index)));
-        world.set_entity_states(Arc::clone(index.entity_states()));
+        let ground = Arc::new(LevelGround::new(FlatGround(at.z), Arc::clone(&index)));
+        world.ground = Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>;
+        world.set_entity_states(Arc::clone(index.entity_states()), Some(ground));
         (world, entity, at, index)
     }
 

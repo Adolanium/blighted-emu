@@ -48,7 +48,7 @@ pub use equip_load::{EquipLoad, EquipLoadLimits};
 pub use footing::{Footing, WaterDepth};
 pub use grid::SpatialGrid;
 pub use interest::{Interest, InterestChanges};
-pub use level_ground::{LevelGround, player_level_ground};
+pub use level_ground::{LevelGround, StatedGround, player_level_ground};
 pub use movement::{
     CapsuleContact, CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits,
     MoveLimitsError, MoveRefusal, NoGround, Position,

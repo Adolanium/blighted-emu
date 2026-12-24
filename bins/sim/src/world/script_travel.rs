@@ -45,9 +45,10 @@ impl SimWorld {
         else {
             return;
         };
+        let level = player.level_ground(&self.ground);
         let body = script_body(
             &player.tracked,
-            (&*self.ground, self.settings.ocean_level_m),
+            (&*level, self.settings.ocean_level_m),
             BodyClock {
                 number: 0,
                 time_us: 0,
