@@ -10,6 +10,7 @@
 //! byte (child 25); a state without child 0, or before any child 25, has no number.
 
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
+use nw_messages::alc::Slot1Footing;
 use nw_messages::{
     AlcState, BodyCodec, BundleMember, InputPosition, LOCAL_PLAYER_INTEREST, LayerChange,
     MemberState, REPLICATED_STATE_BUNDLE_TYPE_INDEX, ReplicatedStateBundle, SLAYER_LAYERS,
@@ -39,6 +40,10 @@ pub struct KeptState {
     pub place: Option<InputPosition>,
     /// The movement flags (child 41, `dataBits`).
     pub data_bits: Option<u8>,
+    /// The height of the feet over the floor, a byte over 0 to 10 m (slot 1, `distGround`).
+    pub ground_distance: Option<u8>,
+    /// How deep the water at the feet is (slot 1, `waterDepth`: 0 none to 3 deep).
+    pub water_depth: Option<u8>,
 }
 
 impl KeptState {
@@ -89,9 +94,15 @@ struct Kept {
 }
 
 impl Kept {
-    /// The side after `alc`, whose slot-0 children are `fields` and whose `dataBits` byte is
-    /// `data_bits` when it sends one.
-    fn after(&mut self, alc: &AlcState, fields: &Slot0Fields, data_bits: Option<u8>) -> KeptState {
+    /// The side after `alc`, whose slot-0 children are `fields`, whose `dataBits` byte is
+    /// `data_bits` when it sends one and whose ground and water are `footing`.
+    fn after(
+        &mut self,
+        alc: &AlcState,
+        fields: &Slot0Fields,
+        data_bits: Option<u8>,
+        footing: Slot1Footing,
+    ) -> KeptState {
         self.number_high = fields.number_high.or(self.number_high);
         let state = &mut self.state;
         state.number = fields
@@ -110,6 +121,8 @@ impl Kept {
         }
         state.teleport = fields.teleport.or(state.teleport);
         state.data_bits = data_bits.or(state.data_bits);
+        state.ground_distance = footing.ground_distance.or(state.ground_distance);
+        state.water_depth = footing.water_depth.or(state.water_depth);
         if let Some(place) = alc.place(self.pos10) {
             state.place = Some(place);
         }
@@ -159,10 +172,11 @@ impl OwnStateReader {
                 .into_iter()
                 .find(|(child, _)| *child == DATA_BITS_CHILD)
                 .and_then(|(_, bytes)| bytes.first().copied());
+            let footing = alc.slot1_footing().map_err(|error| error.to_string())?;
             self.states.push(OwnState {
                 record,
                 time_ms,
-                kept: self.kept.after(alc, &fields, data_bits),
+                kept: self.kept.after(alc, &fields, data_bits, footing),
                 fields,
             });
         }
@@ -312,6 +326,39 @@ mod tests {
             .map(|state| state.kept.throttled())
             .collect();
         assert_eq!(throttled, [None, Some(true), Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn the_ground_and_the_water_are_kept_each_on_its_own() {
+        const SWIM_DISTANCE: u8 = 0xc1;
+        const RISEN_DISTANCE: u8 = 0xc2;
+        const SHALLOW: u8 = 2;
+        let mut reader = OwnStateReader::default();
+        let mut after = |ground_distance, water_depth| {
+            let state = OwnAlc {
+                number_low: Some(FIRST_LOW),
+                ..OwnAlc::default()
+            }
+            .state()
+            .with_footing(ground_distance, water_depth);
+            let member = BundleMember {
+                component: 0,
+                state: MemberState::Alc(state),
+            };
+            reader.add_members(0, 0, &[member]).expect("walks");
+            let kept = reader.take_states().pop().expect("one state").kept;
+            (kept.ground_distance, kept.water_depth)
+        };
+        assert_eq!(after(None, None), (None, None), "not told yet");
+        assert_eq!(
+            after(Some(SWIM_DISTANCE), Some(SHALLOW)),
+            (Some(SWIM_DISTANCE), Some(SHALLOW))
+        );
+        assert_eq!(
+            after(Some(RISEN_DISTANCE), None),
+            (Some(RISEN_DISTANCE), Some(SHALLOW))
+        );
+        assert_eq!(after(None, None), (Some(RISEN_DISTANCE), Some(SHALLOW)));
     }
 
     #[test]

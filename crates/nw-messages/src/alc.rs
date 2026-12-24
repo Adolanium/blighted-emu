@@ -2278,6 +2278,27 @@ impl AlcState {
             .collect())
     }
 
+    /// What the slot-1 children of the body say of the ground and the water under the own player
+    /// ([`Slot1Footing`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn slot1_footing(&self) -> Result<Slot1Footing, MessageError> {
+        let walked = walk(&mut Reader::new(&self.bytes))?;
+        let byte = |number: usize| {
+            walked
+                .slot1_ranges
+                .iter()
+                .find(|(child, _)| *child == number)
+                .and_then(|(_, range)| self.bytes.get(range.start).copied())
+        };
+        Ok(Slot1Footing {
+            ground_distance: byte(DIST_GROUND_CHILD),
+            water_depth: byte(WATER_DEPTH_CHILD),
+        })
+    }
+
     /// The posture this body sends, if it sends one.
     ///
     /// # Errors
@@ -2496,6 +2517,16 @@ impl AlcState {
     }
 }
 
+/// The ground and the water under the own player in one state; `None` for a value it does not
+/// send, which stays as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Slot1Footing {
+    /// `distGround`: the height of the feet over the floor, a byte over 0 to 10 m.
+    pub ground_distance: Option<u8>,
+    /// `waterDepth`: the client's `WaterDepth` (0 none, 1 very shallow, 2 shallow or deeper).
+    pub water_depth: Option<u8>,
+}
+
 /// What a walk of one body found.
 struct Walked {
     /// Bytes of the body.
@@ -2504,6 +2535,8 @@ struct Walked {
     pos10: Option<InputPosition>,
     /// The body bytes of each slot-0 child it sends.
     slot0_ranges: Vec<(usize, Range<usize>)>,
+    /// The same of each slot-1 child.
+    slot1_ranges: Vec<(usize, Range<usize>)>,
 }
 
 /// Walks one body.
@@ -2511,7 +2544,7 @@ fn walk(reader: &mut Reader<'_>) -> Result<Walked, MessageError> {
     let length = reader.remaining();
     let mask = reader.u8()?;
     let mut pos10 = None;
-    let mut slot0_ranges = Vec::new();
+    let mut ranges = [Vec::new(), Vec::new()];
     for (slot, (slot_bit, children)) in SLOT_BITS
         .iter()
         .zip([&SLOT0_CHILDREN[..], &SLOT1_CHILDREN])
@@ -2531,15 +2564,15 @@ fn walk(reader: &mut Reader<'_>) -> Result<Walked, MessageError> {
             } else {
                 skip_child(*kind, reader)?;
             }
-            if slot == 0 {
-                slot0_ranges.push((index, start..length - reader.remaining()));
-            }
+            ranges[slot].push((index, start..length - reader.remaining()));
         }
     }
+    let [slot0_ranges, slot1_ranges] = ranges;
     Ok(Walked {
         used: length - reader.remaining(),
         pos10,
         slot0_ranges,
+        slot1_ranges,
     })
 }
 
@@ -3132,6 +3165,17 @@ mod tests {
         let water = plain().with_footing(None, Some(VERY_SHALLOW));
         assert!(water.bytes.ends_with(&[WATER_ONLY, VERY_SHALLOW]));
         assert_eq!(plain().with_footing(None, None), plain(), "no change");
+        let footing = |ground_distance, water_depth| Slot1Footing {
+            ground_distance,
+            water_depth,
+        };
+        let read_back = |state: &AlcState| state.slot1_footing().expect("walks");
+        assert_eq!(
+            read_back(&both),
+            footing(Some(SWIM_DISTANCE), Some(SHALLOW))
+        );
+        assert_eq!(read_back(&water), footing(None, Some(VERY_SHALLOW)));
+        assert_eq!(read_back(&plain()), Slot1Footing::default());
         let spawn = both.clone().with_footing(Some(0), Some(0));
         assert_eq!(spawn, both, "a body with slot 1 keeps it");
     }
