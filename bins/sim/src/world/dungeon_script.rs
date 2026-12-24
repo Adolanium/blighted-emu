@@ -131,9 +131,10 @@ pub(super) const EVENT_DEACTIVATE: u32 = 3;
 /// The volume radius of an encounter whose slice has none: the most common sphere radius of the
 /// encounter slices' detection volumes (Inferred).
 const DEFAULT_VOLUME_RADIUS_M: f32 = 30.0;
-/// How long a dead encounter mob's body stays before it goes (Inferred: the retail bodies of
-/// the tutorial stayed 5.1 to 7.1 s after their death, encounter note).
-pub(super) const CORPSE_MS: u64 = 7_000;
+/// How long the comeback of a group that shares a point waits for the group's bodies, from its
+/// last death ([`refill_due`], with the retail times; Inferred). No body goes by this time: the
+/// world buries it by its creature's own ([`SimWorld::bury_corpses`]).
+const GROUP_REFILL_BODIES_MS: u64 = 7_000;
 /// The blackboard key of a boss's phase (behavior-tree study, engine key table).
 pub(super) const BOSS_PHASE_KEY: &str = "Boss_Phase";
 /// A stage that ends when a living player comes into a trigger area of its level, in the
@@ -370,7 +371,7 @@ struct EncounterMob {
     stage: usize,
     /// When it died.
     died_ms: Option<u64>,
-    /// Its body went.
+    /// It is no more in the world: its body went, or its script took it away.
     gone: bool,
     /// The point of its area spawner it stands at, while its death has no comeback yet
     /// ([`nw_world::dungeon_scripts::AreaRefill`]); `None` for another mob.
@@ -1820,7 +1821,7 @@ fn open_world_step(
     match run.status {
         EncounterStatus::Idle => near && starts_when_enabled(encounter),
         EncounterStatus::Done => {
-            bury(run, host, now_ms);
+            note_deaths(run, host, now_ms);
             let done = *run.done_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(done) >= respawn_ms(encounter, rules, done) {
                 reset(run, host);
@@ -2000,7 +2001,7 @@ fn tick_encounter(
             run.fighters.contains(number) && key_arena::holds(&arena.bounds, *at)
         })
     });
-    bury(run, host, now_ms);
+    note_deaths(run, host, now_ms);
     nested_due(run, host);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
@@ -2324,34 +2325,27 @@ fn aim_at_defended(run: &mut EncounterRun, host: &mut impl ScriptHost) -> bool {
     run.aimed
 }
 
-/// Notes the deaths of the encounter's mobs; a body goes [`CORPSE_MS`] after its death.
-fn bury(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
+/// Notes the deaths of the encounter's mobs, and the mobs that are no more in the world: the
+/// world buries a body by its creature's own time ([`SimWorld::bury_corpses`]), and one without
+/// a time stays until its stage's `KillSpawns` or the encounter's reset takes it.
+fn note_deaths(run: &mut EncounterRun, host: &impl ScriptHost, now_ms: u64) {
     for mob in run.mobs.iter_mut().filter(|mob| !mob.gone) {
         let health = host.health(mob.entity);
-        if mob.died_ms.is_none() && health.is_none_or(|health| health == 0) {
+        if health.is_some_and(|health| health > 0) {
+            continue;
+        }
+        mob.gone = health.is_none();
+        if mob.died_ms.is_none() {
             // The debug log of a run shows each death the script counts (the stage lines show
             // only status changes).
             tracing::debug!(
                 mob = mob.entity,
                 target = mob.target,
                 stage = mob.stage,
-                removed = health.is_none(),
+                removed = mob.gone,
                 "encounter mob died"
             );
-        }
-        match health {
-            None => {
-                mob.gone = true;
-                mob.died_ms.get_or_insert(now_ms);
-            }
-            Some(0) => {
-                let died = *mob.died_ms.get_or_insert(now_ms);
-                if now_ms.saturating_sub(died) >= CORPSE_MS {
-                    host.remove(mob.entity);
-                    mob.gone = true;
-                }
-            }
-            Some(_) => {}
+            mob.died_ms = Some(now_ms);
         }
     }
 }
@@ -3134,7 +3128,8 @@ fn gather_clocks_due(
 ///
 /// The mobs of one spawn that share a point ([`shares_refill_point`]: the mobs of a nested
 /// slice its area spawner spawns there) come back together, once all of them are dead: their
-/// bodies go ([`CORPSE_MS`]) and then the respawn time runs. Observed (Valoth's swarmer portals,
+/// bodies' time ([`GROUP_REFILL_BODIES_MS`]) and then the respawn time runs. Observed (Valoth's
+/// swarmer portals,
 /// `damned_cultist_chaplain_spawn_minionspawn`, respawn 3 to 8 s, two swarmers per portal): no
 /// swarmer came back alone in the retail fights (`own/Valoth Retail Fight`: the first portal's
 /// swarmers died 58.394 s and 61.009 s and none came back by Valoth's death at 77.876 s;
@@ -3179,7 +3174,7 @@ fn refill_due(
             .max()
             .unwrap_or(died_ms);
         let bodies_ms = if group.len() > ONE as usize {
-            CORPSE_MS
+            GROUP_REFILL_BODIES_MS
         } else {
             0
         };
@@ -3827,7 +3822,7 @@ impl ScriptHost for SimHost<'_> {
         let ai =
             waypoints.map(|path| script_mob_ai(path, Position { x, y, z }, self.world.mobs.ai()));
         let category = Some(mob.category_id.as_str()).filter(|category| !category.is_empty());
-        match self.world.spawn_gm_of_category(
+        match self.world.spawn_held(
             &mob.vitals_id,
             category,
             mob.level,
@@ -5321,6 +5316,7 @@ mod tests {
 
     #[test]
     fn the_boss_spawns_waits_for_a_player_and_its_death_ends_the_encounter() {
+        const LONG_AFTER_MS: u64 = 600_000;
         let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter()]));
         let mut host = Host::default();
         let far = [0.0, 0.0, 0.0];
@@ -5347,8 +5343,8 @@ mod tests {
             [ScriptOutcome::EncounterDone(0), ScriptOutcome::Completed]
         );
         assert_eq!(run.chests_of(0).count(), 1);
-        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 4 + CORPSE_MS);
-        assert_eq!(host.removed, [1], "the body goes after its corpse time");
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + LONG_AFTER_MS);
+        assert!(host.removed.is_empty(), "the script takes no body away");
     }
 
     /// Retail `quest_18018-The-Wolf-s-Den`: the trial's wait spawns Asena 5 s in; a player who
@@ -6874,17 +6870,18 @@ mod tests {
         );
     }
 
-    /// An open world kill wave in a world with the real mob store: a killed mob of the script
-    /// stays dead through the mobs' own respawn time, its death counts once, and the wave ends
-    /// with the last death.
-    #[test]
-    fn a_killed_open_world_encounter_mob_stays_dead_and_its_wave_ends() {
+    /// The tick step and the mobs of [`wave_world`].
+    const WAVE_STEP_MS: u64 = 500;
+    const WAVE_MOBS: u32 = 2;
+
+    /// A world with a player in an open world encounter whose one stage waits for the deaths of
+    /// its [`WAVE_MOBS`] mobs, and those mobs; their bodies stand `body_s` (`None`: no time).
+    fn wave_world(body_s: Option<f32>) -> (SimWorld, Vec<u64>) {
         use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
-        use crate::combat::tests::test_combat;
-        use crate::world::tests::{NOW, SERVER_TIME, admit_at, table, world_with_spawns};
+        use crate::world::tests::{
+            NOW, SERVER_TIME, admit_at, looks_with_body, table, world_with_spawns,
+        };
         const PLAYER: u64 = 1;
-        const STEP_MS: u64 = 500;
-        const WAVE_MOBS: u32 = 2;
         let mut world = world_with_spawns(Vec::new());
         world.set_table(&table(&["sim-a"])).expect("table");
         world
@@ -6943,56 +6940,95 @@ mod tests {
                     .into_iter()
                     .collect(),
             },
+            mob_looks: body_s.map_or_else(Default::default, |body_s| {
+                looks_with_body(lowercase_crc32(TEST_MOB), body_s, body_s)
+            }),
             ..(*world.content).clone()
         });
         world.world_events = Some(DungeonRun::of_open_world(script, open_rules(), &|_| false));
-        let mut now = NOW;
-        let mut run_for = |world: &mut SimWorld, ms: u64| {
-            for _ in 0..ms / STEP_MS {
-                now += STEP_MS;
-                world.tick(now, SERVER_TIME + now).expect("tick");
-            }
-            now
-        };
-        run_for(&mut world, 3 * STEP_MS);
-        let living = |world: &SimWorld| -> Vec<u64> {
-            world
-                .world_events
-                .as_ref()
-                .expect("run")
-                .living_mobs_of(0)
-                .into_iter()
-                .map(|(mob, _)| mob)
-                .collect()
-        };
-        let wave_status = |world: &SimWorld| {
-            world.world_events.as_ref().expect("run").encounters[0].stages[0].status
-        };
-        let mobs = living(&world);
+        world.last_now_ms = NOW;
+        run_wave(&mut world, 3 * WAVE_STEP_MS);
+        let mobs = wave_living(&world);
         assert_eq!(mobs.len(), WAVE_MOBS as usize, "the wave's mobs stand");
-        let kill = |world: &mut SimWorld, mob: u64, now_ms: u64| {
-            world.mobs.get_mut(mob).expect("mob").health.take(u32::MAX);
-            world.mobs.died(mob, now_ms);
-        };
-        let killed_at = run_for(&mut world, STEP_MS);
-        kill(&mut world, mobs[0], killed_at);
-        // Longer than the mobs' own respawn time: the script's mob does not come back.
-        let respawn_ms = test_combat().mob_respawn_ms;
-        run_for(&mut world, respawn_ms + CORPSE_MS + 4 * STEP_MS);
-        assert_eq!(
-            world.mobs.health(mobs[0]),
-            None,
-            "the dead mob went and stays away"
-        );
-        assert_eq!(living(&world), [mobs[1]]);
+        (world, mobs)
+    }
+
+    /// `world` ticks on for `ms`.
+    fn run_wave(world: &mut SimWorld, ms: u64) {
+        for _ in 0..ms / WAVE_STEP_MS {
+            let now = world.last_now_ms + WAVE_STEP_MS;
+            world
+                .tick(now, crate::world::tests::SERVER_TIME + now)
+                .expect("tick");
+        }
+    }
+
+    fn wave_living(world: &SimWorld) -> Vec<u64> {
+        let run = world.world_events.as_ref().expect("run");
+        let living = run.living_mobs_of(0);
+        living.into_iter().map(|(mob, _)| mob).collect()
+    }
+
+    fn wave_status(world: &SimWorld) -> StageStatus {
+        world.world_events.as_ref().expect("run").encounters[0].stages[0].status
+    }
+
+    fn kill_mob(world: &mut SimWorld, mob: u64) {
+        world.mobs.get_mut(mob).expect("mob").health.take(u32::MAX);
+        world.mobs.died(mob, world.last_now_ms);
+    }
+
+    fn shows_body(world: &SimWorld, mob: u64) -> bool {
+        world.mobs.corpses().any(|(dead, _)| dead == mob)
+    }
+
+    /// A killed mob of the script stays dead through the mobs' own respawn time, its death counts
+    /// once, and the wave ends with the last death. The bodies have no time here, so they stay
+    /// until the encounter resets.
+    #[test]
+    fn a_killed_encounter_mob_without_a_body_time_stays_dead_until_its_encounter_resets() {
+        let (mut world, mobs) = wave_world(None);
+        kill_mob(&mut world, mobs[0]);
+        let respawn_ms = crate::combat::tests::test_combat().mob_respawn_ms;
+        run_wave(&mut world, respawn_ms + 4 * WAVE_STEP_MS);
+        assert_eq!(world.mobs.health(mobs[0]), Some(0), "it stays dead");
+        assert!(shows_body(&world, mobs[0]), "its body stays");
+        assert_eq!(wave_living(&world), [mobs[1]]);
         assert_eq!(
             wave_status(&world),
             StageStatus::Running,
             "one death of two"
         );
-        let killed_at = run_for(&mut world, STEP_MS);
-        kill(&mut world, mobs[1], killed_at);
-        run_for(&mut world, 2 * STEP_MS);
+        kill_mob(&mut world, mobs[1]);
+        run_wave(&mut world, 2 * WAVE_STEP_MS);
+        assert_eq!(wave_status(&world), StageStatus::Done);
+        assert!(mobs.iter().all(|mob| shows_body(&world, *mob)));
+        run_wave(&mut world, open_rules().respawn_ms);
+        for mob in mobs {
+            assert_eq!(world.mobs.health(mob), None, "the reset takes the body");
+        }
+    }
+
+    #[test]
+    fn an_encounter_mob_s_body_goes_at_its_own_time_and_its_stage_ends_at_the_death() {
+        const BODY_S: f32 = 20.0;
+        const BEFORE_MS: u64 = 19_000;
+        let (mut world, mobs) = wave_world(Some(BODY_S));
+        for mob in &mobs {
+            kill_mob(&mut world, *mob);
+        }
+        run_wave(&mut world, 2 * WAVE_STEP_MS);
+        assert_eq!(
+            wave_status(&world),
+            StageStatus::Done,
+            "the deaths end the stage"
+        );
+        run_wave(&mut world, BEFORE_MS - 2 * WAVE_STEP_MS);
+        assert!(mobs.iter().all(|mob| shows_body(&world, *mob)));
+        run_wave(&mut world, 2 * WAVE_STEP_MS);
+        for mob in mobs {
+            assert_eq!(world.mobs.health(mob), None, "it goes with its body");
+        }
         assert_eq!(wave_status(&world), StageStatus::Done);
     }
 
@@ -7093,7 +7129,7 @@ mod tests {
         const PHASE_0_MS: u64 = 30_000;
         /// The shortest wait of a portal's swarmers: their bodies, then the shortest respawn time
         /// of the minion spawner (3 s; the test host picks the shortest).
-        const COMEBACK_MS: u64 = CORPSE_MS + 3_000;
+        const COMEBACK_MS: u64 = GROUP_REFILL_BODIES_MS + 3_000;
         let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
         let distance = |encounter: &Encounter| {
             (encounter.position[0] - RETAIL_PLACE[0]).hypot(encounter.position[1] - RETAIL_PLACE[1])

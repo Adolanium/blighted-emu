@@ -25,7 +25,8 @@
 //! A GM mob (admin studio spec section 8.2) is spawned by a game master at any point: every player
 //! sees and fights it, and it respawns at its spawn until the GM removes it. It sleeps and wakes
 //! as a world mob does; one with design overrides of its own (a script mob with waypoints) stays
-//! awake.
+//! awake. One that a script, a boss fight, a match or an invasion wave holds ([`Mobs::hold_gm`])
+//! does not respawn.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -814,6 +815,8 @@ pub struct Mobs {
     /// The buff buckets the spawners of the GM mobs give them, by spawn index
     /// ([`Mobs::set_gm_buckets`]).
     gm_buckets: BTreeMap<u32, SpawnerBuckets>,
+    /// The GM mobs that stay dead, by spawn index ([`Mobs::hold_gm`]).
+    gm_held: BTreeSet<u32>,
     /// The buff buckets the spawners of the world spawns give their mobs.
     spawn_buckets: Arc<SpawnBuckets>,
     /// Mobs made since the last [`Mobs::take_made`].
@@ -1191,6 +1194,7 @@ impl Mobs {
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
             gm_buckets: BTreeMap::new(),
+            gm_held: BTreeSet::new(),
             spawn_buckets: Arc::default(),
             made: Vec::new(),
             spawn_looks: Arc::default(),
@@ -1682,6 +1686,25 @@ impl Mobs {
         None
     }
 
+    /// GM mob `entity` is a script's, a boss fight's, a match's or an invasion wave's: once dead
+    /// it stays dead. Without this its respawn time brought it back while its holder still
+    /// counted on its death (live 2026-11-23: mob 17179922627 of an invasion died at 08:34:36Z
+    /// and stood again at 29,680 health at 08:37:15Z, the wave's Brute had no health at
+    /// 08:37:09Z and 545,000 at 08:39:35Z; no wave after the first started in 25 minutes).
+    pub fn hold_gm(&mut self, entity: u64) {
+        if let Some(index) = spawn_index(entity).filter(|index| self.gm.contains_key(index)) {
+            self.gm_held.insert(index);
+        }
+    }
+
+    /// The held mobs ([`Mobs::hold_gm`]) whose body went ([`Mobs::bury`]).
+    pub fn held_buried(&self) -> impl Iterator<Item = u64> + '_ {
+        self.gm_held
+            .iter()
+            .filter(|index| self.live.get(index).is_some_and(|mob| mob.buried))
+            .map(|index| mob_entity(*index))
+    }
+
     /// Removes the GM mob `entity`; `false` when it is not one.
     pub fn remove_gm(&mut self, entity: u64) -> bool {
         let Some(index) = spawn_index(entity).filter(|index| self.gm.remove(index).is_some())
@@ -1691,6 +1714,7 @@ impl Mobs {
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
         self.gm_buckets.remove(&index);
+        self.gm_held.remove(&index);
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
@@ -2577,8 +2601,9 @@ impl Mobs {
         std::mem::take(&mut self.casts)
     }
 
-    /// Respawns the dead world and GM mobs whose respawn time came; on a sim whose world mobs do
-    /// not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
+    /// Respawns the dead world and GM mobs whose respawn time came, but no held one
+    /// ([`Mobs::hold_gm`]); on a sim whose world mobs do not respawn
+    /// ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
     fn respawn_due(&mut self, now_ms: u64) {
         let due: Vec<u32> = self
             .live
@@ -2586,6 +2611,7 @@ impl Mobs {
             .filter(|(index, mob)| {
                 !self.personal.contains_key(index)
                     && !self.summoned.contains_key(index)
+                    && !self.gm_held.contains(index)
                     && (self.world_mobs_respawn || self.gm.contains_key(index))
                     && mob.dead_since_ms.is_some_and(|since| {
                         now_ms.saturating_sub(since) >= self.respawn_ms_of(**index)

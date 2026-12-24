@@ -1583,7 +1583,9 @@ impl SimWorld {
 
     /// The corpses whose time came at `now_ms` go, by the delays of their creature's own slice: a
     /// skinned one its time after its skinning ([`MobLook::skinned_body_s`]), any other its time
-    /// after its death ([`MobLook::body_s`]). One without a time stays until its respawn.
+    /// after its death ([`MobLook::body_s`]). One without a time stays until its respawn, or
+    /// until its script or wave takes it away. A held mob ([`crate::mobs::Mobs::hold_gm`]) does
+    /// not respawn, so it goes with its body, once no open skinning needs its loot any more.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
@@ -1610,6 +1612,15 @@ impl SimWorld {
             self.mobs.bury(mob);
             self.skinned.remove(&mob);
         }
+        let gone: Vec<u64> = self
+            .mobs
+            .held_buried()
+            .filter(|mob| {
+                let mut gathers = self.open_gathers.iter();
+                !gathers.any(|gather| gather.mob == Some(*mob))
+            })
+            .collect();
+        self.remove_gm(&gone);
     }
 
     /// `gather` ends at `now_ms`, after `ended_before` other gatherers of its group node ended
@@ -3983,6 +3994,66 @@ pub(crate) mod tests {
         assert!(shows_corpse(&world, mob));
         world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
         assert!(!shows_corpse(&world, mob));
+    }
+
+    /// A held mob (a script's, a wave's) keeps its corpse for a skinning as a world mob does; it
+    /// goes for good with its body, but not while a skinning that began before still needs it.
+    #[test]
+    fn a_held_mob_is_skinned_as_a_world_mob_and_goes_with_its_body() {
+        const DEATH_MS: u64 = 1_000;
+        const SKIN_AT_MS: u64 = 290_000;
+        let (mut world, _) = world_with_a_body();
+        let at = nw_bus::Point {
+            x: 1_030.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let (vitals, level) = (
+            crate::combat::test_support::TEST_MOB,
+            crate::combat::test_support::TEST_LEVEL,
+        );
+        let mobs = world
+            .spawn_held(vitals, None, level, at, 2, None)
+            .expect("held mobs");
+        let (late, skinned) = (mobs[0], mobs[1]);
+        for mob in &mobs {
+            kill(&mut world, *mob, DEATH_MS);
+            assert!(world.start_skinning(*mob, NUMBER).is_ok());
+        }
+        world.skinned.insert(skinned, SKIN_AT_MS);
+        world.open_gathers.push(OpenGather {
+            number: NUMBER,
+            request: request(1, 1, VEIN),
+            gatherable: gatherable(VEIN, true),
+            table: None,
+            mob: Some(late),
+            water: false,
+            object: None,
+            started_ms: SKIN_AT_MS,
+            work_ms: VEIN_MS,
+            efficiency: 1.0,
+            end_ms: u64::MAX,
+            waits_for_impact: false,
+            gatherers: NO_GATHERERS,
+            instanced: false,
+            place: None,
+            group: false,
+        });
+        world.bury_corpses(SKIN_AT_MS + seconds_ms(SKINNED_BODY_S) - 1);
+        assert!(mobs.iter().all(|mob| shows_corpse(&world, *mob)));
+        world.bury_corpses(SKIN_AT_MS + seconds_ms(SKINNED_BODY_S));
+        assert_eq!(world.mobs.health(skinned), None, "the skinned one goes");
+        assert!(shows_corpse(&world, late));
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert!(!shows_corpse(&world, late), "its body goes at its time");
+        assert_eq!(
+            world.mobs.health(late),
+            Some(0),
+            "the open skinning needs it"
+        );
+        world.open_gathers.clear();
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert_eq!(world.mobs.health(late), None);
     }
 
     /// A structure that is not built yet has no health, but it did not die.

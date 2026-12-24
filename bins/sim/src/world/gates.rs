@@ -1849,8 +1849,9 @@ impl SimWorld {
                         let (spawn, ai) = self.script_spawn(vitals, at);
                         self.mobs.spawn_gm(spawn, ai, Some(asset))
                     });
-                    if mob.is_none() {
-                        tracing::warn!(gate, "a script's creature has no combat rows");
+                    match mob {
+                        Some(mob) => self.mobs.hold_gm(mob),
+                        None => tracing::warn!(gate, "a script's creature has no combat rows"),
                     }
                     if let Some(gates) = &mut self.dungeon_gates {
                         gates.gates[gate].mob = mob;

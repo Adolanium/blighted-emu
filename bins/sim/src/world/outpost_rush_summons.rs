@@ -540,7 +540,7 @@ impl SimWorld {
             ..SpawnAi::default()
         };
         let mob = self
-            .spawn_gm(kind.vitals, kind.level, place, ONE, Some(&ai))
+            .spawn_held(kind.vitals, None, kind.level, place, ONE, Some(&ai))
             .ok()
             .and_then(|spawned| spawned.first().copied())
             .ok_or(Refusal::Spawn)?;
@@ -676,7 +676,7 @@ impl SimWorld {
             .portal_mobs
             .iter()
             .filter_map(|vitals| {
-                match self.spawn_gm(vitals, run.portal_level, map.portal, ONE, None) {
+                match self.spawn_held(vitals, None, run.portal_level, map.portal, ONE, None) {
                     Ok(spawned) => spawned.first().copied(),
                     Err(reason) => {
                         tracing::warn!(%reason, vitals, "a portal mob did not spawn");

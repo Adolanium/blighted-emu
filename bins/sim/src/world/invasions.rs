@@ -101,7 +101,6 @@ use nw_world::records::VitalsSpawn;
 use uuid::Uuid;
 
 use super::crafting::Station;
-use super::dungeon_script::CORPSE_MS;
 use super::encounter_roots::recorded;
 use super::gates::merge_members;
 use super::instances::InstanceRun;
@@ -638,10 +637,6 @@ struct WaveMob {
     /// The points of its death.
     points: u32,
     goal: Option<Goal>,
-    /// When its health was first seen at nothing, Unix ms; `None` while it lives.
-    died_ms: Option<u64>,
-    /// Its body went for good ([`InvasionRun::buried`]).
-    buried: bool,
 }
 
 /// A wave group that came and whose mobs come at `at_ms`, Unix ms.
@@ -732,32 +727,6 @@ impl InvasionRun {
                 .map(|(wave, history)| recorded(wave.component, STAGE_CLASS, history.body())),
         )
         .collect()
-    }
-
-    /// The dead wave mobs (`health` gives each mob's health, `None` for one that is gone) whose
-    /// bodies stood [`CORPSE_MS`] at Unix ms `now_ms`: they go for good, as an encounter's dead
-    /// mobs do. A wave mob is a GM mob of the sim, and a dead GM mob respawns after the mob
-    /// respawn time; a respawned mob of a wave kept that wave from its end (live 2026-11-23:
-    /// mob 17179922627 died at 08:34:36Z and stood again at 29,680 health at 08:37:15Z, the
-    /// wave's Brute had no health at 08:37:09Z and 545,000 at 08:39:35Z; no wave after the first
-    /// started in 25 minutes). Retail's next wave waits for the last mob of the wave before it
-    /// (module doc), so its mobs stay dead.
-    fn buried(&mut self, health: impl Fn(u64) -> Option<u32>, now_ms: u64) -> Vec<u64> {
-        let mut gone = Vec::new();
-        for mob in self.mobs.iter_mut().filter(|mob| !mob.buried) {
-            match health(mob.entity) {
-                None => mob.buried = true,
-                Some(0) => {
-                    let died = *mob.died_ms.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(died) >= CORPSE_MS {
-                        mob.buried = true;
-                        gone.push(mob.entity);
-                    }
-                }
-                Some(_) => mob.died_ms = None,
-            }
-        }
-        gone
     }
 
     /// The wave's mobs that live (`alive` says which do).
@@ -941,8 +910,6 @@ impl SimWorld {
         }
         run.next_tick_ms = now_ms.saturating_add(INVASION_TICK_MS);
         self.spawn_due(run, now_ms);
-        let gone = run.buried(|entity| self.mobs.health(entity), now_ms);
-        self.remove_gm(&gone);
         self.advance_wave(run, war.starts_ms, now_ms);
         self.send_wave_mobs(run);
         if self.claim_broken(run) {
@@ -1134,16 +1101,17 @@ impl SimWorld {
             // With an AI of its own it never sleeps, however far the players are.
             let ai = Some(SpawnAi::default());
             match self.mobs.spawn_gm(vitals, ai, Some(mob.asset)) {
-                Some(entity) => run.mobs.push(WaveMob {
-                    entity,
-                    wave,
-                    lanes: come.lanes,
-                    priorities: mob.priorities.clone(),
-                    points: mob.points,
-                    goal: None,
-                    died_ms: None,
-                    buried: false,
-                }),
+                Some(entity) => {
+                    self.mobs.hold_gm(entity);
+                    run.mobs.push(WaveMob {
+                        entity,
+                        wave,
+                        lanes: come.lanes,
+                        priorities: mob.priorities.clone(),
+                        points: mob.points,
+                        goal: None,
+                    });
+                }
                 None => tracing::warn!(
                     vitals = mob.vitals,
                     level = mob.level,
@@ -1305,7 +1273,8 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_content::invasion_forts::{
-        ContributionReward, GuardBox, InvasionEncounter, InvasionWave, TableFile,
+        ContributionReward, GroupMob, GroupSpawn, GuardBox, InvasionEncounter, InvasionWave,
+        TableFile,
     };
     use nw_content::war_forts::rows::StructureRow;
     use nw_content::war_forts::{SIDE_DEFENDER, WarForts};
@@ -1427,45 +1396,6 @@ mod tests {
         assert!(next_wave_starts(due, STARTS_MS + 170_000, true));
         assert!(!next_wave_starts(due, STARTS_MS + 180_000, false));
         assert!(!next_wave_starts(None, STARTS_MS + 180_000, true));
-    }
-
-    #[test]
-    fn a_dead_wave_mob_goes_after_its_corpse_time_and_a_living_one_stays() {
-        const DEAD: u64 = 1;
-        const ALIVE: u64 = 2;
-        const GONE: u64 = 3;
-        let mut run = InvasionRun::new(Uuid::nil(), fort());
-        for entity in [DEAD, ALIVE, GONE] {
-            run.mobs.push(WaveMob {
-                entity,
-                wave: 0,
-                lanes: LANE_A,
-                priorities: Vec::new(),
-                points: 0,
-                goal: None,
-                died_ms: None,
-                buried: false,
-            });
-        }
-        let health = |entity| match entity {
-            DEAD => Some(0),
-            ALIVE => Some(100),
-            _ => None,
-        };
-        assert!(
-            run.buried(health, STARTS_MS).is_empty(),
-            "a body stands first"
-        );
-        assert!(run.buried(health, STARTS_MS + CORPSE_MS - 1).is_empty());
-        assert_eq!(run.buried(health, STARTS_MS + CORPSE_MS), [DEAD]);
-        assert!(
-            run.buried(health, STARTS_MS + 2 * CORPSE_MS).is_empty(),
-            "a buried mob goes once"
-        );
-        assert_eq!(
-            run.living(0, |entity| health(entity).is_some_and(|h| h > 0)),
-            1
-        );
     }
 
     /// The lanes of the test objectives.
@@ -1723,6 +1653,48 @@ mod tests {
                 ..content
             });
         world
+    }
+
+    /// Live 2026-11-23: the dead mobs of the first wave came back by the mobs' respawn time, and
+    /// no wave after it started in 25 minutes.
+    #[test]
+    fn a_dead_wave_mob_stays_dead_with_its_body_and_the_next_wave_starts() {
+        use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
+        let mut world = invasion_world();
+        let mut run = InvasionRun::new(Uuid::nil(), fort());
+        let group = WaveGroup {
+            spawns: vec![GroupSpawn {
+                count: 1,
+                choices: vec![GroupMob {
+                    vitals: nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                    level: TEST_LEVEL,
+                    percent: 100,
+                    ..GroupMob::default()
+                }],
+            }],
+            ..WaveGroup::default()
+        };
+        let come = ComingGroup {
+            at_ms: STARTS_MS,
+            group: 0,
+            place: [0.0, 0.0, 50.0],
+            lanes: LANE_A,
+        };
+        run.wave = Some((0, STARTS_MS));
+        world.spawn_group(&mut run, (0, come), &group);
+        let mob = run.mobs[0].entity;
+        let next_wave_ms = STARTS_MS + 170_000;
+        world.advance_wave(&mut run, STARTS_MS, next_wave_ms);
+        assert_eq!(run.wave, Some((0, STARTS_MS)), "its mob lives");
+        world.mobs.get_mut(mob).expect("mob").health.take(u32::MAX);
+        world.mobs.died(mob, world.last_now_ms);
+        world.tick_mobs(world.last_now_ms + world.combat.mob_respawn_ms);
+        assert_eq!(world.mobs.health(mob), Some(0), "it stays dead");
+        assert!(world.mobs.corpses().any(|(dead, _)| dead == mob));
+        world.advance_wave(&mut run, STARTS_MS, next_wave_ms);
+        assert_eq!(run.wave, Some((1, next_wave_ms)));
+        world.remove_invasion_mobs(&mut run);
+        assert_eq!(world.mobs.health(mob), None, "the cleanup takes the body");
     }
 
     fn claim_body(world: &SimWorld) -> (u64, bool) {

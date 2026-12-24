@@ -921,14 +921,7 @@ impl SimWorld {
         self.set_floor(boss, Some(FLOORS[0].0));
         for (index, (vitals, at)) in CULTISTS.iter().enumerate() {
             let [x, y, z] = *at;
-            match self.spawn_gm_of_category(
-                vitals,
-                None,
-                CULTIST_LEVEL,
-                Point { x, y, z },
-                ONE,
-                None,
-            ) {
+            match self.spawn_held(vitals, None, CULTIST_LEVEL, Point { x, y, z }, ONE, None) {
                 Ok(spawned) => {
                     for mob in spawned {
                         self.boss_fights
@@ -1189,7 +1182,7 @@ impl SimWorld {
                 y: at.y + offset,
                 z: at.z,
             };
-            match self.spawn_gm_of_category(SHADOW_VITALS, None, SHADOW_LEVEL, place, ONE, None) {
+            match self.spawn_held(SHADOW_VITALS, None, SHADOW_LEVEL, place, ONE, None) {
                 Ok(spawned) => {
                     for mob in spawned {
                         if let Some(player) = target {

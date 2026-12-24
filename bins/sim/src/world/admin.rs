@@ -583,8 +583,8 @@ impl SimWorld {
         }
     }
 
-    /// Spawns `count` GM mobs of `vitals` at `level` on a ring around `at` (GM commands, scripts
-    /// and events), with the design overrides `ai`; their entity numbers, or why none spawned. The level must have a row of the
+    /// Spawns `count` GM mobs of `vitals` at `level` on a ring around `at` (GM commands, GM
+    /// scripts and events), with the design overrides `ai`; their entity numbers, or why none spawned. The level must have a row of the
     /// mob level table (`VitalsLevelData`); the count is 1 to `[admin] max_gm_spawn`.
     pub(super) fn spawn_gm(
         &mut self,
@@ -597,12 +597,31 @@ impl SimWorld {
         self.spawn_gm_of_category(vitals, None, level, at, count, ai)
     }
 
+    /// [`Self::spawn_gm_of_category`] for a script, a boss fight or a match: its mobs stay dead
+    /// ([`crate::mobs::Mobs::hold_gm`]) and go once the world buried them
+    /// ([`Self::bury_corpses`]), or when their holder takes them away.
+    pub(super) fn spawn_held(
+        &mut self,
+        vitals: &str,
+        category: Option<&str>,
+        level: u32,
+        at: Point,
+        count: u32,
+        ai: Option<&SpawnAi>,
+    ) -> Result<Vec<u64>, String> {
+        let entities = self.spawn_gm_of_category(vitals, category, level, at, count, ai)?;
+        for entity in &entities {
+            self.mobs.hold_gm(*entity);
+        }
+        Ok(entities)
+    }
+
     /// [`Self::spawn_gm`] with the vitals category `category` of the mob's spawner slice
     /// (`m_vitalsCategoryTableRowId`), which a kill task counts as the mob's spawn category:
     /// the C10A_Q3 tyrant slice `worldevent_ai_10a_q3_spectraltyrant` spawns vitals row
     /// `CK_Spectral_Lost_Fire` of category `CK_Spectral_Lost_Fire_Q3_WaveEvent`, the enemy of
     /// the task `C10A_Q3_KillTyrant`.
-    pub(super) fn spawn_gm_of_category(
+    fn spawn_gm_of_category(
         &mut self,
         vitals: &str,
         category: Option<&str>,
@@ -1351,6 +1370,39 @@ mod tests {
             AdminReply::Done
         );
         assert!(world.mobs.gm_mobs().is_empty());
+    }
+
+    #[test]
+    fn a_game_master_s_mob_respawns_and_a_held_one_stays_dead() {
+        let mut world = world_with_spawns(Vec::new());
+        let AdminReply::Spawned { entities } = world.admin(
+            &command(AdminAction::SpawnMobs {
+                vitals: TEST_MOB.to_owned(),
+                level: TEST_LEVEL,
+                at: TARGET,
+                count: 1,
+            }),
+            NOW,
+        ) else {
+            panic!("no mob spawned");
+        };
+        let held = world
+            .spawn_held(TEST_MOB, None, TEST_LEVEL, TARGET, 1, None)
+            .expect("a held mob");
+        for mob in entities.iter().chain(&held) {
+            world.mobs.get_mut(*mob).expect("mob").health.take(u32::MAX);
+            world.mobs.died(*mob, NOW);
+        }
+        let later = NOW + world.combat.mob_respawn_ms;
+        world.tick(later, SERVER_TIME + later).expect("tick");
+        assert!(
+            world
+                .mobs
+                .health(entities[0])
+                .is_some_and(|health| health > 0)
+        );
+        assert_eq!(world.mobs.health(held[0]), Some(0));
+        assert_eq!(world.mobs.corpses().collect::<Vec<_>>(), [(held[0], NOW)]);
     }
 
     #[test]
