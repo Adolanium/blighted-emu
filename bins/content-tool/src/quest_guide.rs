@@ -15,7 +15,7 @@ use nw_content::gate_openers::{Opener, openers_of};
 use nw_content::gathering::CyclicGatherables;
 use nw_content::instances::InstanceCatalog;
 use nw_content::interact_tags::variant_tags;
-use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE, WORLD};
+use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE, TUTORIAL_LEVEL, WORLD};
 use nw_content::music_charts::MusicCharts;
 use nw_content::quest_guide::{
     self, CoursePath, GatherPoint, LevelObject, LevelRecords, LevelSpawn, ModeSpawn, STORAGE_TAG,
@@ -39,6 +39,7 @@ use nw_world::metadata::{OUTPOST_LANDMARK_TYPE, SETTLEMENT_LANDMARK_TYPE, SHRINE
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::sign_boards::TOWN_BOARD_SLICE;
+use nw_world::tutorial_level::{EntityCard, TutorialEntity, TutorialLevel};
 
 use crate::collision::{PakIndex, ReportedArea, level_quest_volumes, slice_areas};
 use crate::dungeon_scripts::{
@@ -48,6 +49,7 @@ use crate::dungeon_scripts::{
 use crate::error::ToolError;
 use crate::quest_volumes::QuestVolumesBuildError;
 use crate::source::GameSource;
+use crate::tutorial_entities::TutorialEntitiesError;
 use crate::world::plant_ids;
 
 /// The starts of the node types of a quick course on foot.
@@ -208,6 +210,10 @@ pub fn write_quest_guides(
                 &plant_ids(source, level)?,
             )
         };
+        if level == TUTORIAL_LEVEL {
+            let sent = TutorialLevel::load(layout).map_err(TutorialEntitiesError::from)?;
+            name_sent_objects(&sent, &mut records.objects);
+        }
         add_events(&dungeon_scripts, level, &mut records);
         for script in scripts.iter().filter(|script| script.folder == *level) {
             add_script_objects(&mut slices, script, &known, &mut records)?;
@@ -614,6 +620,33 @@ fn level_objects(world: &WorldFile, tables: &Tables) -> Vec<LevelObject> {
     capitals.chain(spawned).collect()
 }
 
+/// Gives each of `objects` whose level entity the client never gets the id of the one it gets at
+/// the same place: a capital may only hold the slice a player uses (the tutorial's chest: retail
+/// used the held `master_lootcontainer`, `efa5a09f`).
+fn name_sent_objects(level: &TutorialLevel, objects: &mut [LevelObject]) {
+    let sent = |entity: &&TutorialEntity| entity.sent;
+    let id_of = |entity: &TutorialEntity| match entity.card {
+        EntityCard::Level(id) => Some(id),
+        EntityCard::Asset { .. } => None,
+    };
+    for object in objects {
+        let holder = level
+            .entities
+            .iter()
+            .find(|entity| object.id.is_some() && id_of(entity) == object.id && !entity.sent);
+        if let Some(holder) = holder
+            && let Some(held) = level
+                .entities
+                .iter()
+                .filter(sent)
+                .filter(|entity| entity.position == holder.position)
+                .find_map(id_of)
+        {
+            object.id = Some(held);
+        }
+    }
+}
+
 /// The records of the level `level` with the world file `world`, its quest volume file `volumes`
 /// and its settlement stations `towns`, with the ids `plants` of its plants, without the game modes'
 /// spawns.
@@ -915,6 +948,38 @@ mod tests {
         assert!(!is_gate(&vein));
         let pillar = gate("sandwormarena_pillar", Some(1.0));
         assert!(is_gate(&pillar) && is_plate(&pillar));
+    }
+
+    #[test]
+    fn a_chest_has_the_id_that_the_client_gets() {
+        const PLACE: [f32; 3] = [663.7, 415.6, 26.6];
+        const HOLDER: u64 = 0xea75_b1b0_2263_5293;
+        const CHEST: u64 = 0x5870_3581_9fa0_a5ef;
+        const PLATE: u64 = 7;
+        let entity = |id, sent| TutorialEntity {
+            slice: String::new(),
+            card: EntityCard::Level(id),
+            position: PLACE,
+            stands: true,
+            sent,
+            aoi_radius_m: None,
+            states: Vec::new(),
+            cues: Vec::new(),
+            encounter: None,
+        };
+        let level = TutorialLevel {
+            entities: vec![entity(HOLDER, false), entity(CHEST, true)],
+            creatures: Vec::new(),
+        };
+        let object = |id| LevelObject {
+            id: Some(id),
+            place: PLACE,
+            variant: None,
+            tags: Vec::new(),
+        };
+        let mut objects = [object(HOLDER), object(PLATE)];
+        name_sent_objects(&level, &mut objects);
+        assert_eq!(objects.map(|object| object.id), [Some(CHEST), Some(PLATE)]);
     }
 
     #[test]

@@ -989,6 +989,13 @@ pub const STEPS: [StepSpec; 52] = [
             StepFile::Build(BUNDLE),
         ],
     ),
+    install_step(
+        Step::FtueEntities,
+        "ftue-entities",
+        StepLevels::None,
+        &[StepFile::Build(FTUE_ENTITIES)],
+        &[StepFile::Build(BUNDLE)],
+    ),
     StepSpec {
         step: Step::QuestGuide,
         command: "quest-guide",
@@ -1001,6 +1008,7 @@ pub const STEPS: [StepSpec; 52] = [
             StepFile::Build(DUNGEON_GATES),
             StepFile::Build(DUNGEON_SCRIPTS),
             StepFile::Build(QUICK_COURSES),
+            StepFile::Build(FTUE_ENTITIES),
             StepFile::Level(WORLD),
             StepFile::Level(QUEST_VOLUMES),
         ],
@@ -1028,13 +1036,6 @@ pub const STEPS: [StepSpec; 52] = [
         StepLevels::None,
         &[StepFile::Build(DUNGEON_ENTRANCES)],
         &[],
-    ),
-    install_step(
-        Step::FtueEntities,
-        "ftue-entities",
-        StepLevels::None,
-        &[StepFile::Build(FTUE_ENTITIES)],
-        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::EffectAreas,
