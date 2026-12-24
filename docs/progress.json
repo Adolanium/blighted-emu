@@ -6009,7 +6009,11 @@
               "proof": "tests"
             },
             {
-              "check": "Not made: the Cutlass Keys raid runs without its level script, with every gate open. That script waits for the small scripts of 12 objects (two glyph pillars, seven fountains, three maze pieces), which the server does not run yet.",
+              "check": "The Cutlass Keys raid's 12 objects run their own scripts (2026-12-24, tests): two glyph pillars whose orbs the players shoot, seven fountains, three maze pieces. A test group goes through the whole raid to its end. The test takes the infection away itself, where players throw water.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not made: players cannot throw things, such as the cleansing water of the Cutlass Keys raid. Only that water takes the infection off a door before the last boss, so a live raid still goes without its level script, with every gate open.",
               "proof": "none"
             },
             {
