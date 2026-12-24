@@ -63,7 +63,7 @@ use content_tool::player_script::{
     write_run,
 };
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
-use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
+use content_tool::quest_guide::{QuestGuideReport, write_quest_guides};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::random_encounters::build_random_encounters;
@@ -80,6 +80,7 @@ use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
 use content_tool::water::build_level_water;
+use content_tool::way_map::{WayMapReport, write_way_map};
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
 use nw_content::ContentBundle;
@@ -89,16 +90,16 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL,
-    CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
-    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
-    FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES,
-    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
-    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
-    ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER,
-    WATER_LEVELS, write_atomic,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BOT_LEVELS, BREACH_TIERS, CAMP_SLICES,
+    CATACOMB_LEVEL, CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV,
+    CREATURE_ANIMATIONS, ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS,
+    EFFECT_AREAS, FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS,
+    LEVEL_DOORS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL,
+    PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE,
+    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE,
+    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS,
+    STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER,
+    WATER_LEVELS, WAY_MAP, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -439,11 +440,22 @@ enum Command {
     /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
     /// for the light client bot. Needs no game install.
     PlayerBuilds,
-    /// Writes the quest guide (`open-world/quest-guide.json`): each objective's kind, givers,
-    /// turn-in and leaf tasks with the places the data gives them, and the NPCs they name, from
-    /// the merged content bundle and the open world's world and quest volume files, for the light
-    /// client bot. Needs no game install.
-    QuestGuide,
+    /// Writes the way map of each level (`levels/<level>/way-map.bin`): where a player can stand
+    /// and step, from the level's world, collision, water and road files. Read by the light client
+    /// bot.
+    WayMap {
+        /// Levels to build.
+        #[arg(default_values = BOT_LEVELS)]
+        levels: Vec<String>,
+    },
+    /// Writes the quest guide of each level (`levels/<level>/quest-guide.json`): each objective's
+    /// kind, givers, turn-in and tasks with their places in the level, from the merged bundle,
+    /// the level's world and quest volume files and the game paks. Read by the light client bot.
+    QuestGuide {
+        /// Levels to build.
+        #[arg(default_values = BOT_LEVELS)]
+        levels: Vec<String>,
+    },
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
     /// positions and manifest sizes. Prints a report and fails when it found an error. Writes
     /// nothing.
@@ -1024,8 +1036,17 @@ fn run_step(
             vec![FileRef::build(PLAYER_BUILDS)]
         }
         Step::QuestGuide => {
-            print_quest_guide(&write_quest_guide(layout)?);
-            vec![FileRef::build(QUEST_GUIDE)]
+            let source = GameSource::open(game_dir(context.game_dir)?)?;
+            for report in write_quest_guides(layout, &source, &paks()?, levels)? {
+                print_quest_guide(&report);
+            }
+            at_levels(QUEST_GUIDE)
+        }
+        Step::WayMap => {
+            for level in levels {
+                print_way_map(&write_way_map(layout, level)?);
+            }
+            at_levels(WAY_MAP)
         }
         Step::CreatureAnimations => {
             let out = layout.file(CREATURE_ANIMATIONS);
@@ -1208,7 +1229,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::MapCut { check: true, .. } => print_map_cut(&check_map_cut(&layout)?),
         Command::MapCut { check: false, .. } => with_build_levels(Step::MapCut)?,
         Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
-        Command::QuestGuide => with_build_levels(Step::QuestGuide)?,
+        Command::WayMap { levels } => at_levels(Step::WayMap, &levels)?,
+        Command::QuestGuide { levels } => at_levels(Step::QuestGuide, &levels)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
                 Some(names) => TypeNames::load(
@@ -1480,6 +1502,32 @@ fn print_quest_guide(report: &QuestGuideReport) {
         report.placed_tasks,
         report.npcs
     );
+    println!(
+        "  {} gatherables with {} objects, {} loot containers, {} items ({} without a source), {} \
+         recipes, {} stations, {} game modes ({} with a door)",
+        report.gatherables.0,
+        report.gatherables.1,
+        report.containers,
+        report.items.0,
+        report.items.1,
+        report.recipes,
+        report.stations,
+        report.modes.0,
+        report.modes.1
+    );
+    println!(
+        "  {} kinds of map events, {} elite chests",
+        report.events, report.elite_chests
+    );
+    println!(
+        "  {} gates, {} with no known opener that a player does not work",
+        report.gates.0, report.gates.1
+    );
+    println!(
+        "  {} tasks with no source and no place: {}",
+        report.unsourced.len(),
+        report.unsourced.join(", ")
+    );
     for (kind, guide_kinds) in &report.kinds_by_type {
         println!("  {kind}: {guide_kinds:?}");
     }
@@ -1530,6 +1578,19 @@ fn print_map_cut(report: &MapCutReport) {
     println!(
         "  smallest distance from the edge of a settlement to a border: {:.0} m",
         report.nearest_town_edge_m()
+    );
+}
+
+fn print_way_map(report: &WayMapReport) {
+    println!(
+        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road), {} doors",
+        report.path.display(),
+        report.bytes,
+        report.cell_m,
+        report.floors,
+        report.closed,
+        report.roads,
+        report.doors
     );
 }
 

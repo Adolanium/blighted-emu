@@ -1,20 +1,64 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `content-tool quest-guide`: the quest guide ([`nw_content::quest_guide`]) of the open world
 //! from the content bundle and the open world's world and quest volume files, for the light
-//! client bot. It needs no game install.
+//! client bot. The ids of the plants come from the game install: a retail server sends a plant's
+//! id with no place, and the client finds the place in its own level data
+//! ([`crate::world::plant_ids`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use nw_content::ContentBundle;
-use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE};
-use nw_content::quest_guide::{self, LevelRecords, LevelSpawn};
-use nw_formats::quest_guide::{QuestGuide, TaskKind};
+use nw_content::Tables;
+use nw_content::dungeon_gates::{DungeonGates, GateAction, GateRules, LevelRules, Trigger};
+use nw_content::gathering::CyclicGatherables;
+use nw_content::instances::InstanceCatalog;
+use nw_content::interact_tags::variant_tags;
+use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE, WORLD};
+use nw_content::music_charts::MusicCharts;
+use nw_content::quest_guide::{
+    self, CoursePath, GatherPoint, LevelObject, LevelRecords, LevelSpawn, ModeSpawn, STORAGE_TAG,
+};
+use nw_content::town_stations::{TownStationSlot, TownStations};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::quest_guide::{
+    GateOpener, GateWork, GuideEvent, GuideGate, GuideGates, GuideGatherable, GuideObject,
+    GuideService, GuideStation, QuestGuide, ServiceKind, TaskKind,
+};
+use nw_messages::client_input::TOWN_BOARD_NAME;
+use nw_messages::{BundleMember, DEPLETED_GATHERABLE, MemberState};
 use nw_world::WorldFile;
+use nw_world::capitals::capital_id;
+use nw_world::dungeon_scripts::DungeonScripts;
+use nw_world::gather_points::level_gather_points;
+use nw_world::interact_tags::{TagOwner, interact_tags_of};
+use nw_world::level_script::SliceScript;
+use nw_world::metadata::{OUTPOST_LANDMARK_TYPE, SETTLEMENT_LANDMARK_TYPE, SHRINE_LANDMARK_TYPE};
 use nw_world::quest_volumes::LevelQuestVolumes;
+use nw_world::quick_courses::QuickCoursePaths;
+use nw_world::sign_boards::TOWN_BOARD_SLICE;
 
+use crate::collision::PakIndex;
+use crate::dungeon_scripts::{
+    DungeonScriptsBuildError, PakSlices, PlacedScript, SliceSource, placed_scripts, position_of,
+    read_script,
+};
 use crate::error::ToolError;
 use crate::quest_volumes::QuestVolumesBuildError;
+use crate::source::GameSource;
+use crate::world::plant_ids;
+
+/// The starts of the node types of a quick course on foot.
+const FOOT_COURSE_NODES: [&str; 2] = ["Foot_Race_", "Food_Race_"];
+/// The number of a map event without a difficulty.
+const NO_DIFFICULTY: u32 = 0;
+/// The part of the slice name of a town's storage shed.
+const STORAGE_SLICE: &str = "settlement_storage_geo_master";
+/// The name that the use of a storage carries (retail `12a_msq_03_vaulttutorial` 56.562 s).
+const STORAGE_NAME: &str = "@ui_global_storage";
+
+/// The part of the slice path of a pressure plate without its word breaks, lower case.
+const PLATE_PART: &str = "pressureplate";
 
 /// What `quest-guide` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,27 +71,63 @@ pub struct QuestGuideReport {
     pub tasks: usize,
     /// The tasks with at least one place.
     pub placed_tasks: usize,
+    /// The tasks that use objects, want items or count an event, and have no source and no
+    /// place: the data does not say how to do them.
+    pub unsourced: Vec<String>,
     /// The NPCs.
     pub npcs: usize,
+    /// The gatherables and their objects.
+    pub gatherables: (usize, usize),
+    /// The loot containers near the places of the tasks that take from them.
+    pub containers: usize,
+    /// The large chests of the elite areas.
+    pub elite_chests: usize,
+    /// The kinds of map events.
+    pub events: usize,
+    /// The items, and those without a source.
+    pub items: (usize, usize),
+    /// The recipes.
+    pub recipes: usize,
+    /// The crafting stations.
+    pub stations: usize,
+    /// The gates, and those of them that have no known opener and that no player works.
+    pub gates: (usize, usize),
+    /// The game modes, and those with a door in the level.
+    pub modes: (usize, usize),
     /// The guide kind of the leaf tasks of each `Type`, with the number of tasks.
     pub kinds_by_type: BTreeMap<String, BTreeMap<&'static str, usize>>,
 }
 
-/// Writes the quest guide of the open world of `layout`, from its merged bundle and the open
-/// world's world and quest volume files.
+/// The landmark types a player travels to from the map.
+const TRAVEL_LANDMARK_TYPES: [u8; 3] = [
+    SETTLEMENT_LANDMARK_TYPE,
+    OUTPOST_LANDMARK_TYPE,
+    SHRINE_LANDMARK_TYPE,
+];
+
+/// Writes the quest guide of each of `levels` of `layout`, from its merged bundle, the level's
+/// world and quest volume files, the settlement stations (the open world), and the plants and the
+/// level scripts of the install (`source`, and `paks`). The open world's guide also knows the mobs of the game modes' levels that
+/// the content has.
 ///
 /// # Errors
 ///
-/// Returns [`ToolError`] when the bundle or a level file cannot be read or the guide cannot be
-/// written.
-pub fn write_quest_guide(layout: &ContentLayout) -> Result<QuestGuideReport, ToolError> {
+/// Returns [`ToolError`] when the bundle, a level file or the install cannot be read or a guide
+/// cannot be written.
+pub fn write_quest_guides(
+    layout: &ContentLayout,
+    source: &GameSource,
+    paks: &PakIndex,
+    levels: &[String],
+) -> Result<Vec<QuestGuideReport>, ToolError> {
     let bundle = ContentBundle::load(layout)?;
-    let world = WorldFile::load(layout, OPEN_WORLD_LEVEL)?;
-    let volumes =
-        LevelQuestVolumes::load(layout, OPEN_WORLD_LEVEL).map_err(QuestVolumesBuildError::from)?;
-    let guide = quest_guide::from_tables(&bundle.tables, &level_records(&world, &volumes));
-    let path = layout.file(QUEST_GUIDE);
-    quest_guide::write(&guide, &path)?;
+    // The modes without a placed script are in the report of `dungeon-gates`.
+    let scripts = placed_scripts(paks, &bundle.tables, &mut Vec::new())?;
+    let mut slices = PakSlices::new(paks);
+    let known = KnownGates {
+        gates: DungeonGates::load(layout).map_err(DungeonScriptsBuildError::from)?,
+        rules: GateRules::load(layout).map_err(DungeonScriptsBuildError::from)?,
+    };
     let types: HashMap<String, &str> = bundle
         .tables
         .objective_tasks
@@ -55,11 +135,435 @@ pub fn write_quest_guide(layout: &ContentLayout) -> Result<QuestGuideReport, Too
         .flat_map(|table| &table.rows)
         .map(|row| (row.task_id.to_lowercase(), row.r#type.as_str()))
         .collect();
-    Ok(report(path, &guide, &types))
+    let charts = MusicCharts::load(layout)?;
+    let dungeon_scripts = DungeonScripts::load(layout).map_err(DungeonScriptsBuildError::from)?;
+    let courses: HashMap<String, CoursePath> = QuickCoursePaths::load(layout)?
+        .by_course
+        .into_iter()
+        .map(|(course, path)| {
+            let on_foot = path.nodes.iter().any(|node| {
+                FOOT_COURSE_NODES
+                    .iter()
+                    .any(|kind| node.node_type.starts_with(kind))
+            });
+            let nodes = path.nodes.iter().map(|node| node.position).collect();
+            (course, CoursePath { nodes, on_foot })
+        })
+        .collect();
+    let mut reports = Vec::with_capacity(levels.len());
+    for level in levels {
+        let world = WorldFile::load(layout, level)?;
+        let volumes =
+            LevelQuestVolumes::load(layout, level).map_err(QuestVolumesBuildError::from)?;
+        let is_open_world = level == OPEN_WORLD_LEVEL;
+        let towns = if is_open_world {
+            Some(TownStations::load(layout)?)
+        } else {
+            None
+        };
+        let mut records = LevelRecords {
+            charts: charts.clone(),
+            courses: courses.clone(),
+            mode_spawns: if is_open_world {
+                mode_spawns(layout, &bundle.tables)?
+            } else {
+                Vec::new()
+            },
+            ..level_records(
+                (level, &world),
+                &volumes,
+                towns.as_ref(),
+                &bundle.tables,
+                &plant_ids(source, level)?,
+            )
+        };
+        add_events(&dungeon_scripts, level, &mut records);
+        for script in scripts.iter().filter(|script| script.folder == *level) {
+            add_script_objects(&mut slices, script, &known, &mut records)?;
+        }
+        let guide = quest_guide::from_tables(&bundle.tables, &records);
+        let path = layout.level_file(QUEST_GUIDE, level);
+        quest_guide::write(&guide, &path)?;
+        reports.push(report(path, &guide, &types));
+    }
+    Ok(reports)
 }
 
-/// The records of the open world file `world` and its quest volume file `volumes`.
-fn level_records(world: &WorldFile, volumes: &LevelQuestVolumes) -> LevelRecords {
+/// The gates files of a content folder.
+struct KnownGates {
+    gates: DungeonGates,
+    rules: GateRules,
+}
+
+/// Adds the map events of the fights in `level` and the objects that these fights spawn and a
+/// player gathers to `records`.
+fn add_events(scripts: &DungeonScripts, level: &str, records: &mut LevelRecords) {
+    let encounters = scripts
+        .game_modes
+        .values()
+        .filter(|script| script.level == level)
+        .flat_map(|script| &script.encounters);
+    let mut events: BTreeMap<u16, GuideEvent> = BTreeMap::new();
+    for encounter in encounters {
+        let slices = || encounter.targets.iter().flat_map(|target| &target.slices);
+        records.event_objects.extend(
+            slices().filter_map(|slice| Some((hex::encode(slice.guid), slice.gatherable.clone()?))),
+        );
+        let Some(kind) = encounter.map_type else {
+            continue;
+        };
+        let event = events.entry(kind).or_insert_with(|| GuideEvent {
+            kind,
+            ..GuideEvent::default()
+        });
+        let plain = slices().filter_map(|slice| Some((NO_DIFFICULTY, slice.mob.as_ref()?)));
+        let graded = slices().flat_map(|slice| {
+            slice
+                .difficulty_mobs
+                .iter()
+                .map(|(difficulty, mob)| (*difficulty, mob))
+        });
+        for (difficulty, mob) in plain.chain(graded) {
+            let level = event.levels.entry(difficulty).or_default();
+            *level = (*level).max(mob.level);
+        }
+        for reward in encounter
+            .rewards
+            .iter()
+            .flat_map(|rewards| rewards.events.iter().chain([&rewards.global_event]))
+            .filter(|reward| !reward.is_empty())
+        {
+            if !event.rewards.contains(reward) {
+                event.rewards.push(reward.clone());
+            }
+        }
+    }
+    records.events = events.into_values().collect();
+}
+
+/// Adds the objects that the level script of `placed` spawns to `records`: each one that a player
+/// uses, with its gatherable, its variant and its interact tags, and the script's gates of
+/// `known`.
+fn add_script_objects(
+    slices: &mut PakSlices<'_>,
+    placed: &PlacedScript,
+    known: &KnownGates,
+    records: &mut LevelRecords,
+) -> Result<(), DungeonScriptsBuildError> {
+    let mut missing = Vec::new();
+    let Some(script) = read_script(slices, &placed.script, &mut missing)? else {
+        return Ok(());
+    };
+    let mut gatherables: HashMap<u64, String> = HashMap::new();
+    for entity in &script.entities {
+        let Some(slice) = entity
+            .spawner
+            .as_ref()
+            .and_then(|spawner| spawner.slice.as_ref())
+        else {
+            continue;
+        };
+        let Some(spawned) = read_script(slices, &slice.path, &mut missing)? else {
+            continue;
+        };
+        if spawned.manager().is_some() || spawned.interact_component().is_none() {
+            continue;
+        }
+        let place = position_of(&placed.placement.then(&script.placement_of(entity.id)));
+        if let Some(gatherable) = spawned.gatherable() {
+            gatherables.insert(entity.id, gatherable.to_owned());
+            records.gather_points.push(GatherPoint {
+                gatherable: lowercase_crc32(gatherable),
+                place,
+                plant: None,
+            });
+        }
+        let tags = slices
+            .root(&slice.path)?
+            .map(|root| interact_tags_of(&root))
+            .unwrap_or_default();
+        let variant = spawned.selected_variant().map(|(_, variant)| variant);
+        if variant.is_some() || !tags.is_empty() {
+            records.objects.push(LevelObject {
+                id: None,
+                place,
+                variant: variant.map(str::to_owned),
+                tags,
+            });
+        }
+    }
+    records.gates.push(GuideGates {
+        modes: placed.modes.clone(),
+        gates: script_gates(placed, &script, known, &gatherables),
+    });
+    Ok(())
+}
+
+/// The gates of the level script `script` of `placed` that have a gatherable state; `gatherables`
+/// are those a player gathers, by the entity that spawns each.
+fn script_gates(
+    placed: &PlacedScript,
+    script: &SliceScript,
+    known: &KnownGates,
+    gatherables: &HashMap<u64, String>,
+) -> Vec<GuideGate> {
+    let rules = known.rules.of_level(&placed.script);
+    let place_of = |name: &str| {
+        let entity = script.entities.iter().find(|entity| entity.name == name)?;
+        Some(position_of(
+            &placed.placement.then(&script.placement_of(entity.id)),
+        ))
+    };
+    known
+        .gates
+        .levels
+        .iter()
+        .filter(|level| level.script_slice == placed.script && level.level == placed.folder)
+        .flat_map(|level| &level.gates)
+        .filter(|gate| gate.gatherable_component.is_some())
+        .map(|gate| GuideGate {
+            name: gate.name.clone(),
+            place: gate.position,
+            work: match gatherables.get(&gate.entity) {
+                Some(gatherable) => GateWork::Gather(gatherable.clone()),
+                None if is_plate(&gate.slice) => GateWork::Step,
+                None => GateWork::None,
+            },
+            opened_by: rules.map_or_else(Vec::new, |rules| openers(rules, &gate.name, place_of)),
+        })
+        .collect()
+}
+
+/// Whether the slice at `path` is a pressure plate.
+fn is_plate(path: &str) -> bool {
+    path.to_lowercase().replace('_', "").contains(PLATE_PART)
+}
+
+/// What opens the gate `name` by the retail `rules` of its level, each opener once; `place_of`
+/// gives the place of an encounter by its name.
+fn openers(
+    rules: &LevelRules,
+    name: &str,
+    place_of: impl Fn(&str) -> Option<[f32; 3]>,
+) -> Vec<GateOpener> {
+    let mut openers = Vec::new();
+    let opening = rules
+        .of_gate(name)
+        .into_iter()
+        .flat_map(|gate| &gate.rules)
+        .filter(|rule| match &rule.then {
+            GateAction::Set { state, .. } => *state == DEPLETED_GATHERABLE,
+            GateAction::Remove => true,
+            GateAction::Spawn => false,
+        });
+    for rule in opening {
+        let opener = match &rule.when {
+            Trigger::SwitchUsed { switch } | Trigger::SwitchStarted { switch } => {
+                Some(GateOpener::Gate(switch.clone()))
+            }
+            Trigger::EncounterSucceeded { encounter }
+            | Trigger::EncounterStarted { encounter }
+            | Trigger::EncounterEngaged { encounter }
+            | Trigger::StageStarted { encounter, .. } => place_of(encounter).map(GateOpener::Fight),
+        };
+        openers.extend(opener.filter(|opener| !openers.contains(opener)));
+    }
+    openers
+}
+
+/// The mob types that the levels of the game modes of `tables` spawn, each once per mode; a level
+/// without a world file in `layout` gives none.
+fn mode_spawns(layout: &ContentLayout, tables: &Tables) -> Result<Vec<ModeSpawn>, ToolError> {
+    let catalog = InstanceCatalog::from_tables(tables);
+    let mut modes_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for mode in catalog.modes() {
+        for map in mode.maps() {
+            modes_of.entry(&map.folder).or_default().insert(&mode.id);
+        }
+    }
+    modes_of.remove(OPEN_WORLD_LEVEL);
+    let mut spawns = Vec::new();
+    for (level, modes) in modes_of {
+        if !layout.level_file(WORLD, level).is_file() {
+            continue;
+        }
+        let world = WorldFile::load(layout, level)?;
+        let kinds: BTreeSet<(u32, u32)> = world
+            .vitals
+            .iter()
+            .map(|spawn| (spawn.vitals_id, spawn.category_id))
+            .collect();
+        for mode in modes {
+            spawns.extend(kinds.iter().map(|(vitals, category)| ModeSpawn {
+                mode: mode.to_owned(),
+                vitals: *vitals,
+                category: *category,
+            }));
+        }
+    }
+    Ok(spawns)
+}
+
+/// The place of settlement station slot `slot`: the position of its place state.
+fn slot_place(slot: &TownStationSlot) -> Option<[f32; 3]> {
+    match BundleMember::read_from(&slot.place).ok()?.0.state {
+        MemberState::Position(place) => {
+            let place = place.position?;
+            Some([place.x, place.y, place.z()])
+        }
+        _ => None,
+    }
+}
+
+/// The crafting stations of `world`, and those of the settlements, one for each slot with the
+/// station types of all its tiers.
+fn guide_stations(world: &WorldFile, towns: Option<&TownStations>) -> Vec<GuideStation> {
+    let level = world.stations.iter().map(|station| GuideStation {
+        kinds: vec![station.components.station_type.clone()],
+        names: vec![station.components.name.clone()],
+        object: GuideObject {
+            place: station.position,
+            id: Some(station.id),
+            tags: Vec::new(),
+        },
+    });
+    let settlements = towns.into_iter().flat_map(|towns| {
+        towns.slots().iter().filter_map(move |slot| {
+            let slices = || towns.slices_of(slot.upgrade).filter(|slice| !slice.alt);
+            Some(GuideStation {
+                kinds: slices().map(|slice| slice.station_type.clone()).collect(),
+                names: slices().map(|slice| slice.name.clone()).collect(),
+                object: GuideObject {
+                    place: slot_place(slot)?,
+                    ..GuideObject::default()
+                },
+            })
+        })
+    });
+    level.chain(settlements).collect()
+}
+
+/// The storage sheds and the town project boards of `world`. A shed stands on its own, and its use
+/// names the settlement whose slice carries the storage's tag (Observed: retail
+/// `12a_msq_03_vaulttutorial` 56.562 s, the capital of Monarch's Bluffs).
+fn guide_services(world: &WorldFile) -> Vec<GuideService> {
+    let sheds = world
+        .capitals
+        .iter()
+        .map(|capital| (capital.slice_name.as_str(), capital.position))
+        .chain(
+            world
+                .spawned
+                .iter()
+                .map(|slice| (slice.slice.as_str(), slice.position)),
+        )
+        .filter(|(slice, _)| slice.to_lowercase().contains(STORAGE_SLICE));
+    let settlements: Vec<(u64, [f32; 3])> = world
+        .interact_tags
+        .iter()
+        .filter(|tagged| tagged.tags.iter().any(|tag| tag == STORAGE_TAG))
+        .filter_map(|tagged| match &tagged.owner {
+            TagOwner::Capital(guid) => world
+                .capitals
+                .iter()
+                .find(|capital| capital.id == *guid)
+                .and_then(|capital| Some((capital_id(&capital.id)?, capital.position))),
+            TagOwner::Spawned(_) => None,
+        })
+        .collect();
+    let storages = sheds.filter_map(|(_, place)| {
+        let away = |at: &[f32; 3]| (at[0] - place[0]).hypot(at[1] - place[1]);
+        let (id, _) = settlements
+            .iter()
+            .min_by(|left, right| away(&left.1).total_cmp(&away(&right.1)))?;
+        Some(GuideService {
+            kind: ServiceKind::Storage,
+            name: STORAGE_NAME.to_owned(),
+            object: GuideObject {
+                place,
+                id: Some(*id),
+                tags: vec![STORAGE_TAG.to_owned()],
+            },
+            faction: None,
+        })
+    });
+    let boards = world
+        .spawned
+        .iter()
+        .filter(|slice| slice.slice == TOWN_BOARD_SLICE)
+        .map(|slice| GuideService {
+            kind: ServiceKind::TownBoard,
+            name: String::from_utf8_lossy(TOWN_BOARD_NAME).into_owned(),
+            object: GuideObject {
+                place: slice.position,
+                id: Some(slice.id),
+                tags: Vec::new(),
+            },
+            faction: None,
+        });
+    storages.chain(boards).collect()
+}
+
+/// The capitals of `world` and the slices they spawn, with the tags of their slices and of their
+/// variants in `tables`.
+fn level_objects(world: &WorldFile, tables: &Tables) -> Vec<LevelObject> {
+    let variants = variant_tags(tables);
+    let mut capital_tags: HashMap<&str, &[String]> = HashMap::new();
+    let mut spawned_tags: HashMap<u64, &[String]> = HashMap::new();
+    for tagged in &world.interact_tags {
+        match &tagged.owner {
+            TagOwner::Capital(guid) => {
+                capital_tags.insert(guid, &tagged.tags);
+            }
+            TagOwner::Spawned(id) => {
+                spawned_tags.insert(*id, &tagged.tags);
+            }
+        }
+    }
+    let object = |id: u64, place: [f32; 3], variant: Option<&str>, own: Option<&&[String]>| {
+        let mut tags = own.map_or_else(Vec::new, |tags| tags.to_vec());
+        let variant_tag = variant.and_then(|variant| variants.get(&variant.to_lowercase()));
+        if let Some(variant) = variant_tag
+            && !tags.contains(&variant.tag)
+        {
+            tags.push(variant.tag.clone());
+        }
+        LevelObject {
+            id: Some(id),
+            place,
+            variant: variant.map(str::to_owned),
+            tags,
+        }
+    };
+    let capitals = world.capitals.iter().filter_map(|capital| {
+        Some(object(
+            capital_id(&capital.id)?,
+            capital.position,
+            capital.variant_name.as_deref(),
+            capital_tags.get(capital.id.as_str()),
+        ))
+    });
+    let spawned = world.spawned.iter().map(|slice| {
+        object(
+            slice.id,
+            slice.position,
+            Some(&slice.variant),
+            spawned_tags.get(&slice.id),
+        )
+    });
+    capitals.chain(spawned).collect()
+}
+
+/// The records of the level `level` with the world file `world`, its quest volume file `volumes`
+/// and its settlement stations `towns`, with the ids `plants` of its plants, without the game modes'
+/// spawns.
+fn level_records(
+    (level, world): (&str, &WorldFile),
+    volumes: &LevelQuestVolumes,
+    towns: Option<&TownStations>,
+    tables: &Tables,
+    plants: &HashMap<[u32; 2], Option<u64>>,
+) -> LevelRecords {
     let territories = world
         .npcs
         .iter()
@@ -83,7 +587,7 @@ fn level_records(world: &WorldFile, volumes: &LevelQuestVolumes) -> LevelRecords
                 .map(|landmark| (landmark.position, landmark.territory_ids.clone())),
         );
     LevelRecords {
-        level: OPEN_WORLD_LEVEL.to_owned(),
+        level: level.to_owned(),
         npcs: world
             .npcs
             .iter()
@@ -115,7 +619,67 @@ fn level_records(world: &WorldFile, volumes: &LevelQuestVolumes) -> LevelRecords
             .iter()
             .map(|slice| (slice.id, slice.position))
             .collect(),
+        objects: level_objects(world, tables),
+        gates: Vec::new(),
+        events: Vec::new(),
+        event_objects: BTreeMap::new(),
+        courses: HashMap::new(),
+        gather_points: level_gather_points(world, &CyclicGatherables::from_tables(tables))
+            .into_iter()
+            .map(|point| {
+                let [x, y, _] = point.position;
+                GatherPoint {
+                    gatherable: point.gatherable_id,
+                    place: point.position,
+                    plant: plants.get(&[x, y].map(f32::to_bits)).copied().flatten(),
+                }
+            })
+            .collect(),
+        stations: guide_stations(world, towns),
+        services: guide_services(world),
+        landmarks: world
+            .landmarks
+            .iter()
+            .filter(|landmark| TRAVEL_LANDMARK_TYPES.contains(&landmark.landmark_type))
+            .map(|landmark| {
+                (
+                    landmark.landmark_type,
+                    landmark.position,
+                    landmark.territory_ids.clone(),
+                )
+            })
+            .collect(),
+        capital_slices: world
+            .capitals
+            .iter()
+            .filter_map(|capital| {
+                let object = GuideObject {
+                    place: capital.position,
+                    id: Some(capital_id(&capital.id)?),
+                    tags: Vec::new(),
+                };
+                Some((capital.slice_name.clone(), object))
+            })
+            .collect(),
+        mode_spawns: Vec::new(),
+        plots: world
+            .plots
+            .iter()
+            .map(|plot| {
+                let object = GuideObject {
+                    place: plot.position,
+                    id: Some(plot.id),
+                    tags: Vec::new(),
+                };
+                (plot.house_type.clone(), object)
+            })
+            .collect(),
+        charts: MusicCharts::default(),
     }
+}
+/// How many objects the gatherables `of` have together.
+fn count_objects(of: &[GuideGatherable]) -> usize {
+    of.iter().map(|gatherable| gatherable.objects.len()).sum()
 }
 
 /// The report of `guide` written to `path`; `types` gives the `Type` of each task by lowercase
@@ -127,6 +691,7 @@ fn report(path: PathBuf, guide: &QuestGuide, types: &HashMap<String, &str>) -> Q
             .iter()
             .flat_map(|objective| &objective.tasks)
     };
+    let gates = || guide.gates.iter().flat_map(|script| &script.gates);
     let mut kinds_by_type: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
     for task in tasks() {
         let kind = types
@@ -144,7 +709,50 @@ fn report(path: PathBuf, guide: &QuestGuide, types: &HashMap<String, &str>) -> Q
         objectives: guide.objectives.len(),
         tasks: tasks().count(),
         placed_tasks: tasks().filter(|task| !task.places.is_empty()).count(),
+        unsourced: tasks()
+            .filter(|task| {
+                matches!(
+                    task.kind,
+                    TaskKind::Interact { .. }
+                        | TaskKind::Event { .. }
+                        | TaskKind::Cyclic { .. }
+                        | TaskKind::Have { .. }
+                ) && task.sources.is_empty()
+                    && task.places.is_empty()
+                    && !matches!(&task.kind, TaskKind::Have { item: Some(item) }
+                        if !guide.item_sources(item).is_empty())
+            })
+            .map(|task| task.id.clone())
+            .collect(),
         npcs: guide.npcs.len(),
+        gatherables: (guide.gatherables.len(), count_objects(&guide.gatherables)),
+        containers: count_objects(&guide.containers),
+        elite_chests: count_objects(&guide.elite_chests),
+        events: guide.events.len(),
+        items: (
+            guide.items.len(),
+            guide
+                .items
+                .iter()
+                .filter(|item| item.sources.is_empty())
+                .count(),
+        ),
+        recipes: guide.recipes.len(),
+        stations: guide.stations.len(),
+        gates: (
+            gates().count(),
+            gates()
+                .filter(|gate| gate.opened_by.is_empty() && gate.work == GateWork::None)
+                .count(),
+        ),
+        modes: (
+            guide.modes.len(),
+            guide
+                .modes
+                .iter()
+                .filter(|mode| mode.door.is_some())
+                .count(),
+        ),
         kinds_by_type,
     }
 }
@@ -155,6 +763,30 @@ fn kind_name(kind: &TaskKind) -> &'static str {
         TaskKind::Kill { .. } => "kill",
         TaskKind::Talk { .. } => "talk",
         TaskKind::Go => "go",
+        TaskKind::Leave => "leave",
+        TaskKind::Patrol { .. } => "patrol",
+        TaskKind::Event { .. } => "event",
+        TaskKind::Equip { .. } => "equip",
+        TaskKind::Craft { .. } => "craft",
+        TaskKind::Salvage { .. } => "salvage",
+        TaskKind::UseItem { .. } => "use_item",
+        TaskKind::Play => "play",
+        TaskKind::Screen { .. } => "screen",
+        TaskKind::Cutscene { .. } => "cutscene",
+        TaskKind::CinematicStart { .. } => "cinematic_start",
+        TaskKind::CinematicEnd { .. } => "cinematic_end",
+        TaskKind::Level { .. } => "level",
+        TaskKind::Achievement { .. } => "achievement",
+        TaskKind::Cyclic { .. } => "cyclic",
+        TaskKind::Fish { .. } => "fish",
+        TaskKind::Song { .. } => "song",
+        TaskKind::Emote { .. } => "emote",
+        TaskKind::Faction { .. } => "faction",
+        TaskKind::Course { .. } => "course",
+        TaskKind::ControlPoint => "control_point",
+        TaskKind::HouseScore => "house_score",
+        TaskKind::Objective { .. } => "objective",
+        TaskKind::Server { .. } => "server",
         TaskKind::Interact { .. } => "interact",
         TaskKind::Have { .. } => "have",
         TaskKind::Other { .. } => "other",
@@ -173,7 +805,56 @@ mod tests {
             kind,
             count: 1,
             places,
+            sources: Vec::new(),
+            mode: None,
+            choices: Vec::new(),
         }
+    }
+
+    /// Amrine's vestibule door opens by its pylon and by the fight in front of it, and closes at
+    /// another fight.
+    #[test]
+    fn a_gate_names_what_opens_it_and_not_what_closes_it() {
+        const FIGHT: [f32; 3] = [1.0, 2.0, 3.0];
+        let rules: LevelRules = serde_json::from_str(
+            r#"{"script_slice": "s", "ledgers": [], "gates": [{
+                "gate": "VestibuleEntranceDoor",
+                "entry": {"present": {"state": 4}},
+                "rules": [
+                    {"when": {"switch_used": {"switch": "Pylon"}},
+                     "then": {"set": {"state": 8, "timeline": null}}},
+                    {"when": {"switch_started": {"switch": "Pylon"}},
+                     "then": {"set": {"state": 8, "timeline": null}}},
+                    {"when": {"encounter_succeeded": {"encounter": "Vestibule"}},
+                     "then": {"set": {"state": 8, "timeline": null}}},
+                    {"when": {"encounter_started": {"encounter": "Boss"}},
+                     "then": {"set": {"state": 4, "timeline": null}}}
+                ]
+            }]}"#,
+        )
+        .expect("rules");
+        let place_of = |name: &str| (name == "Vestibule").then_some(FIGHT);
+        assert_eq!(
+            openers(&rules, "VestibuleEntranceDoor", place_of),
+            [
+                GateOpener::Gate("Pylon".to_owned()),
+                GateOpener::Fight(FIGHT)
+            ]
+        );
+        assert!(openers(&rules, "OtherDoor", place_of).is_empty());
+    }
+
+    #[test]
+    fn a_pressure_plate_is_known_by_its_slice() {
+        assert!(is_plate(
+            "slices/dungeon/interactobject_pressure_plate_overgrown2.dynamicslice"
+        ));
+        assert!(is_plate(
+            "slices/dungeon/Dungeon_Reekwater_PressurePlate_No_Glyph.dynamicslice"
+        ));
+        assert!(!is_plate(
+            "slices/dungeon/interactobject_gate_wooden_triggered.dynamicslice"
+        ));
     }
 
     #[test]
@@ -183,12 +864,6 @@ mod tests {
             objectives: vec![GuideObjective {
                 id: "01_Intro".to_owned(),
                 kind: "Main".to_owned(),
-                required_level: None,
-                required_achievement: None,
-                achievement: None,
-                next: None,
-                givers: Vec::new(),
-                turn_in: None,
                 tasks: vec![
                     task("Talk_A", TaskKind::Go, vec![[1.0, 2.0]]),
                     task(
@@ -200,8 +875,9 @@ mod tests {
                     ),
                     task("Area", TaskKind::Go, Vec::new()),
                 ],
+                ..GuideObjective::default()
             }],
-            npcs: Vec::new(),
+            ..QuestGuide::default()
         };
         let types = HashMap::from([
             ("talk_a".to_owned(), "TaskConversationTopic"),

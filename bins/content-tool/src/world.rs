@@ -33,7 +33,7 @@ use nw_world::records::{
     WorldFile,
 };
 use nw_world::slice_data::{
-    GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice,
+    GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice, distribution_gde_id,
 };
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::stations::{CraftingStation, StationSlice};
@@ -46,7 +46,10 @@ use serde::de::DeserializeOwned;
 
 use crate::collision::{AssetKey, CHUNKS_EXTENSION, chunk_lists, chunk_placements};
 use crate::creature_animations::read_entries;
-use crate::distribution::{DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution};
+use crate::distribution::{
+    DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution, region_cell,
+    region_origin,
+};
 use crate::error::ToolError;
 use crate::plant_gatherables::{
     PlantGatherables, PlantSlice, plant_points, plant_slice_keys, variation_gatherables,
@@ -361,6 +364,41 @@ fn level_distributions(
             Ok((region.to_owned(), distribution))
         })
         .collect()
+}
+
+/// The GDE id of each plant that the distributions of `level` place, by the bits of its x and y:
+/// the world file's gather points of the plants ([`plant_points`]) have the same numbers. Two
+/// plants on one point give none: which of them is meant is then Unknown.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when an entry of the install cannot be read or is no distribution.
+pub fn plant_ids(
+    source: &GameSource,
+    level: &str,
+) -> Result<HashMap<[u32; 2], Option<u64>>, ToolError> {
+    let prefix = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}");
+    let mut files = LevelFiles::new();
+    source.for_each_entry(
+        |path| path.starts_with(&prefix) && path.ends_with(DISTRIBUTION_FILE),
+        |path, bytes| {
+            files.insert(path.trim_start_matches(prefix.as_str()).to_owned(), bytes);
+            Ok::<(), ToolError>(())
+        },
+    )?;
+    let mut ids = HashMap::new();
+    for (region, distribution) in level_distributions(level, &files)? {
+        let (Some(cell), Some(origin)) = (region_cell(&region), region_origin(&region)) else {
+            continue;
+        };
+        for (index, row) in (0..).zip(&distribution.rows) {
+            let place = [origin[0] + row.at[0], origin[1] + row.at[1]].map(f32::to_bits);
+            ids.entry(place)
+                .and_modify(|id| *id = None)
+                .or_insert_with(|| Some(distribution_gde_id(cell, index)));
+        }
+    }
+    Ok(ids)
 }
 
 /// The gatherables of the plant slices that `distributions` place, from their `.dynamicslice`

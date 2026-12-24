@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nw_content::level_doors::LevelDoors;
+pub use nw_messages::client_input::DOOR_PASS_KIND;
 use nw_messages::entity_ids::gde_ref_of;
 
 use crate::capitals::capital_id;
@@ -49,8 +50,6 @@ use crate::records::Capital;
 
 /// How far from the door plane a pass lands, metres (Observed: module doc).
 pub const DOOR_PASS_M: f32 = 3.0;
-/// The interaction kind of a door pass (`TeleportToOtherSideOfDoor`).
-pub const DOOR_PASS_KIND: u8 = 67;
 /// A rotation quaternion turns by twice the angle of its (z, w) pair.
 const QUATERNION_HALF_ANGLES: f32 = 2.0;
 /// The z and the w of a capital's rotation quaternion (x, y, z, w).

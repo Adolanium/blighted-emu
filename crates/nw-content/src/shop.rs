@@ -38,6 +38,9 @@ pub struct ProgressionCost {
 pub struct ShopOffer {
     /// `ConversionID`.
     pub conversion_id: String,
+    /// `CategoricalProgressionId`: the progression of the shop that sells it (`ShopData`
+    /// `ProgressionId`).
+    pub progression: Option<String>,
     /// Coins per purchase, hundredths.
     pub coins: u64,
     /// An item of the bag and its quantity per purchase.
@@ -101,6 +104,10 @@ impl ShopOffer {
             .filter(|(_, rank)| *rank > 0);
         Some(Self {
             conversion_id: row.conversion_id.clone(),
+            progression: row
+                .categorical_progression_id
+                .clone()
+                .filter(|id| !id.is_empty()),
             coins: row
                 .buy_currency_cost
                 .map_or(Some(0), |coins| u64::try_from(coins).ok())?,

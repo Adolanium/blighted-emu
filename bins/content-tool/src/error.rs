@@ -45,6 +45,12 @@ pub enum ToolError {
     /// A catacombs tile does not read, or the tile file cannot be written.
     #[error(transparent)]
     CatacombTiles(#[from] nw_world::catacomb_tiles::CatacombTilesError),
+    /// A way map does not write.
+    #[error(transparent)]
+    WayMap(#[from] nw_formats::way_map::WayMapError),
+    /// The town station table does not read.
+    #[error(transparent)]
+    TownStations(#[from] nw_content::town_stations::TownStationsError),
     /// Reading the install failed.
     #[error(transparent)]
     Source(#[from] SourceError),

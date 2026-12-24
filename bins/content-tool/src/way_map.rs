@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `way-map`: the way map of a level ([`WayMap`]) for the light client bot. It reads the client's
+//! own level data alone ([`LevelLand`]): the terrain, the solids, the water and the roads. No rule
+//! of the server is in it, so a fault of the server's ground does not hide in the map. A floor
+//! counts where a standing player fits, and a step counts where the player's body meets no wall
+//! and no ledge higher than the automatic step-up.
+//!
+//! The map says where to try to walk and judges nothing. A gate or a barrier that opens is no
+//! wall in it, and a door that a player passes by its use joins its two sides ([`WayDoor`]): the
+//! bot opens both as a player does.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nw_content::container::write_file;
+use nw_content::layout::{
+    ContentLayout, LEVEL_DOORS_LEVELS, OPEN_WORLD_LEVEL, ROADS, WATER, WAY_MAP,
+};
+use nw_content::level_doors::LevelDoors;
+use nw_formats::rigid::Vec3;
+use nw_formats::way_map::{
+    CHUNK_SIDE, DoorName, Floor, MAX_FLOORS, STEPS, WayDoor, WayMap, cells_of,
+};
+use nw_world::WorldFile;
+use nw_world::capitals::capital_id;
+use nw_world::collision::{
+    Affine, Geometry, LevelCollision, QueryFilter, SliceState, shape_contains,
+};
+use nw_world::collision_index::{
+    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, shape_bounds,
+};
+use nw_world::door_frames::DoorFrame;
+use nw_world::roads::RoadMap;
+use nw_world::slice_data::DISTRIBUTION_TAG;
+use nw_world::water::WaterMap;
+
+use crate::error::ToolError;
+use crate::level_doors::LevelDoorsBuildError;
+
+/// The side of a cell of the open world and of every other level, m: a room's door is about 2 m
+/// wide, and an instance level is small.
+const OPEN_WORLD_CELL_M: f32 = 2.0;
+const INSTANCE_CELL_M: f32 = 1.0;
+/// Over every floor of a level, m.
+const LEVEL_TOP_M: f32 = 2_048.0;
+/// Two floors nearer than this are one, m.
+const SAME_FLOOR_M: f32 = 0.5;
+/// The radius of the player's capsule and the length of its middle line, m
+/// (`slices/player.dynamicslice` of the client: the character's capsule shape, `m_radius` 0.41
+/// and `m_height` 0.8).
+const PLAYER_RADIUS_M: f32 = 0.41;
+const PLAYER_CAPSULE_LINE_M: f32 = 0.8;
+/// The height of a standing player, m.
+const BODY_HEIGHT_M: f32 = PLAYER_CAPSULE_LINE_M + 2.0 * PLAYER_RADIUS_M;
+/// The highest ledge a player walks up with no key, m (the client's player script: the condition
+/// `FUN_142407b90` starts the automatic step-up for a ledge of 0.4 to 0.65 m).
+const AUTO_STEP_UP_M: f32 = 0.65;
+/// The bits of a level entity's id that tell its kind ([`DISTRIBUTION_TAG`]).
+const ENTITY_KIND_BITS: u64 = 0b111;
+/// The heights over the floor at which a wall stops the body, m: just over the step-up and near
+/// the head.
+const WALL_HEIGHTS_M: [f32; 2] = [AUTO_STEP_UP_M + 0.1, BODY_HEIGHT_M - 0.1];
+/// The most a walk rises or falls per metre: 45 degrees (Inferred: the roads and paths of the
+/// open world are flatter).
+const MAX_RISE_PER_M: f32 = 1.0;
+/// The deepest ledge a walk goes down at once, m (Inferred: a low wall's height).
+const MAX_DROP_M: f32 = 1.5;
+/// The floor is looked at this often along a step, m.
+const SAMPLE_M: f32 = 0.5;
+/// Water deeper than this over a floor closes it, m (Inferred: to the chest).
+const DEEP_WATER_M: f32 = 1.2;
+/// The road share at which a cell is road.
+const ROAD_SHARE: f32 = 0.5;
+/// The most threads the build uses.
+const MAX_WORKERS: usize = 8;
+
+/// What one way map holds.
+#[derive(Debug)]
+pub struct WayMapReport {
+    /// The file written.
+    pub path: PathBuf,
+    /// Its size, bytes.
+    pub bytes: usize,
+    /// The side of a cell, m.
+    pub cell_m: f32,
+    /// The floors.
+    pub floors: usize,
+    /// The floors with no step to another.
+    pub closed: usize,
+    /// The floors with a road.
+    pub roads: usize,
+    /// The doors.
+    pub doors: usize,
+}
+
+/// The land of a level as the way map asks for it, heights and places in metres.
+trait Land {
+    /// The highest floor at most [`FLOOR_SEARCH_ABOVE_M`] over the feet `z`.
+    fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32>;
+    /// Whether a surface too steep to stand on is the first solid on the line.
+    fn walled(&self, from: Vec3, to: Vec3) -> bool;
+    /// Whether a solid is on the line.
+    fn solid_between(&self, from: Vec3, to: Vec3) -> bool;
+    /// Whether the place is inside a solid.
+    fn inside_solid(&self, at: Vec3) -> bool;
+    /// The height of the water's surface where there is water.
+    fn water_at(&self, x: f32, y: f32) -> Option<f32>;
+    /// The share of road in the ground, 0 to 1.
+    fn road_share(&self, x: f32, y: f32) -> f32;
+}
+
+/// The land of a level from the client's level data.
+struct LevelLand {
+    world: WorldFile,
+    solids: CollisionIndex,
+    water: Option<WaterMap>,
+    roads: Option<RoadMap>,
+}
+
+impl LevelLand {
+    /// The land of `level` of `layout`; a level with no water or road file has none of it but the
+    /// sea.
+    fn load(layout: &ContentLayout, level: &str) -> Result<Self, ToolError> {
+        let has = |file| layout.level_file(file, level).is_file();
+        let water = has(WATER)
+            .then(|| WaterMap::load(layout, level))
+            .transpose()?;
+        let roads = has(ROADS)
+            .then(|| RoadMap::load(layout, level))
+            .transpose()?;
+        let world = WorldFile::load(layout, level)?;
+        let solids = standing_solids(LevelCollision::load(layout, level)?, &world);
+        Ok(Self {
+            world,
+            solids: CollisionIndex::new(solids),
+            water,
+            roads,
+        })
+    }
+}
+
+/// The solids of `level` that stand in a player's way for good. A solid that stands in one state
+/// of its entity only is a gate, a barrier or a wall that opens, and it is left out; the rocks
+/// and trees of the distribution rows stay as they are before a harvest. A solid that the whole
+/// level is in ([`surrounds`]) is left out too.
+fn standing_solids(level: LevelCollision, world: &WorldFile) -> LevelCollision {
+    let bodies = level
+        .stated_bodies_for(QueryFilter::Player)
+        .into_iter()
+        .filter(|(_, stated)| {
+            stated.as_ref().is_none_or(|stated| {
+                stated.stands.entity & ENTITY_KIND_BITS == DISTRIBUTION_TAG
+                    && stated.stands.state == SliceState::Healthy
+            })
+        })
+        .map(|(body, _)| body)
+        .filter(|body| {
+            !surrounds(
+                &level.geometries[body.geometry as usize],
+                &body.place,
+                world,
+            )
+        })
+        .collect();
+    LevelCollision {
+        level: level.level,
+        geometries: level.geometries,
+        bodies,
+        ..LevelCollision::default()
+    }
+}
+
+/// Whether a solid wider than a region of `world` holds every placed object of it: the players of
+/// the level walk inside it (Observed: `nw_dungeon_greatcleave_01` and `nw_dungeon_cutlasskeys_00`
+/// each have two boxes of 4,000 m around all of their 154 and 110 capitals).
+fn surrounds(shape: &Geometry, place: &Affine, world: &WorldFile) -> bool {
+    let bounds = shape_bounds(shape, place);
+    let (low, high) = (bounds.min(), bounds.max());
+    let region_m = world.level.region_size as f32;
+    !world.capitals.is_empty()
+        && (0..2).all(|axis| high[axis] - low[axis] > region_m)
+        && world
+            .capitals
+            .iter()
+            .all(|capital| shape_contains(shape, place, capital.position))
+}
+
+impl Land for LevelLand {
+    fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+        let terrain = self.world.height_at(x, y);
+        match self.solids.floor_at(x, y, z) {
+            // The terrain far over the feet is the roof of a cave, no floor.
+            Some(solid) => Some(
+                terrain
+                    .filter(|terrain| *terrain <= z + FLOOR_SEARCH_ABOVE_M)
+                    .map_or(solid, |terrain| solid.max(terrain)),
+            ),
+            None => terrain,
+        }
+    }
+
+    fn walled(&self, from: Vec3, to: Vec3) -> bool {
+        self.solids
+            .raycast(from, to)
+            .is_some_and(|hit| hit.normal[2] < MAX_WALKABLE_SLOPE_DEG.to_radians().cos())
+    }
+
+    fn solid_between(&self, from: Vec3, to: Vec3) -> bool {
+        self.solids.raycast(from, to).is_some()
+    }
+
+    fn inside_solid(&self, at: Vec3) -> bool {
+        self.solids.contains(at)
+    }
+
+    fn water_at(&self, x: f32, y: f32) -> Option<f32> {
+        self.water
+            .as_ref()
+            .map_or(Some(self.world.level.ocean_level), |water| {
+                water.surface_at(x, y)
+            })
+    }
+
+    fn road_share(&self, x: f32, y: f32) -> f32 {
+        self.roads
+            .as_ref()
+            .map_or(0.0, |roads| roads.road_share(x, y))
+    }
+}
+
+/// The parts of the slice names of the doors whose use carries a name, and the name
+/// (Observed: every retail use of a siren, a gimmick or a `master_simpledoor_teleport` door, and
+/// no name on the other doors; Inferred: the one-way doors and the Dunwood gates, which no
+/// capture uses).
+const NAMED_DOORS: [(&str, DoorName); 4] = [
+    ("/rw_siren_bossdoor", DoorName::Siren),
+    ("/master_simpledoor_", DoorName::Enter),
+    ("/gimmick_door_", DoorName::Enter),
+    ("/17dw_msq_gate_", DoorName::Enter),
+];
+
+/// The name that the use of a door of slice `slice` carries.
+fn name_of(slice: &str) -> DoorName {
+    NAMED_DOORS
+        .iter()
+        .find(|(part, _)| slice.contains(part))
+        .map_or(DoorName::None, |(_, name)| *name)
+}
+
+/// The doors of `level` that a player passes by their use, each with the places on its two
+/// sides where retail puts the player ([`DoorFrame::other_side`]), by id.
+fn doors_of(
+    layout: &ContentLayout,
+    level: &str,
+    world: &WorldFile,
+) -> Result<Vec<WayDoor>, ToolError> {
+    if !LEVEL_DOORS_LEVELS.contains(&level) {
+        return Ok(Vec::new());
+    }
+    let wanted: BTreeMap<u64, DoorName> = LevelDoors::load(layout, level)
+        .map_err(LevelDoorsBuildError::File)?
+        .doors
+        .iter()
+        .map(|door| (door.capital, name_of(&door.slice)))
+        .collect();
+    let mut doors: Vec<WayDoor> = world
+        .capitals
+        .iter()
+        .filter_map(|capital| {
+            let id = capital_id(&capital.id)?;
+            let name = *wanted.get(&id)?;
+            let frame = DoorFrame::of_capital(capital.position, capital.rotation);
+            let one = frame.other_side(frame.at());
+            let other = frame.other_side(one);
+            Some(WayDoor {
+                id,
+                name,
+                place: capital.position,
+                sides: [[one.x, one.y], [other.x, other.y]],
+            })
+        })
+        .collect();
+    doors.sort_unstable_by_key(|door| door.id);
+    Ok(doors)
+}
+
+/// Writes the way map of `level` of `layout`.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the world or collision file of the level is missing or not valid,
+/// or the map cannot be written.
+pub fn write_way_map(layout: &ContentLayout, level: &str) -> Result<WayMapReport, ToolError> {
+    let land = LevelLand::load(layout, level)?;
+    let region_m = land.world.level.region_size as f32;
+    let regions: Vec<[f32; 2]> = land
+        .world
+        .regions
+        .iter()
+        .map(|region| [region.x as f32 * region_m, region.y as f32 * region_m])
+        .collect();
+    let cell_m = if level == OPEN_WORLD_LEVEL {
+        OPEN_WORLD_CELL_M
+    } else {
+        INSTANCE_CELL_M
+    };
+    let map = way_map(&land, &regions, region_m, cell_m).with_doors(doors_of(
+        layout,
+        level,
+        &land.world,
+    )?);
+    let path = layout.level_file(WAY_MAP, level);
+    let bytes = map.to_bytes()?;
+    write_file(&path, &bytes)?;
+    Ok(report(path, bytes.len(), &map))
+}
+
+/// Counts what `map` holds.
+fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport {
+    let mut report = WayMapReport {
+        path,
+        bytes,
+        cell_m: map.cell_m(),
+        floors: 0,
+        closed: 0,
+        roads: 0,
+        doors: map.doors().len(),
+    };
+    for floor in map
+        .chunks()
+        .flat_map(cells_of)
+        .flat_map(|cell| map.floors(cell))
+    {
+        report.floors += 1;
+        report.closed += usize::from(floor.steps == 0);
+        report.roads += usize::from(floor.road);
+    }
+    report
+}
+
+/// The way map of `land` over the squares of `region_m` at the corners `regions`.
+fn way_map(land: &(impl Land + Sync), regions: &[[f32; 2]], region_m: f32, cell_m: f32) -> WayMap {
+    let chunk_m = CHUNK_SIDE as f32 * cell_m;
+    let mut keys: Vec<[u16; 2]> = regions
+        .iter()
+        .flat_map(|corner| {
+            let [first, last] = [
+                corner.map(|part| (part / chunk_m).floor() as u16),
+                corner.map(|part| ((part + region_m) / chunk_m).ceil() as u16),
+            ];
+            (first[0]..last[0]).flat_map(move |x| (first[1]..last[1]).map(move |y| [x, y]))
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut floors = WayMap::new(cell_m);
+    let found = on_threads(&keys, |key| {
+        cells_of(key)
+            .map(|cell| floors_at(land, floors.middle(cell)))
+            .collect::<Vec<_>>()
+    });
+    for (key, cells) in found {
+        floors.put_chunk(key, &cells);
+    }
+    let keys: Vec<[u16; 2]> = floors.chunks().collect();
+    let stepped = on_threads(&keys, |key| {
+        cells_of(key)
+            .map(|cell| {
+                floors
+                    .floors(cell)
+                    .iter()
+                    .map(|floor| floor.with_steps(steps_from(land, &floors, cell, *floor)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut map = WayMap::new(cell_m);
+    for (key, cells) in stepped {
+        map.put_chunk(key, &cells);
+    }
+    map
+}
+
+/// `work` on every one of `keys`, on some threads.
+fn on_threads<T: Send>(
+    keys: &[[u16; 2]],
+    work: impl Fn([u16; 2]) -> T + Sync,
+) -> Vec<([u16; 2], T)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        done.push((*key, work(*key)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("a way map thread ends"))
+            .collect()
+    })
+}
+
+/// The floors on which a player stands at `at`, lowest first.
+fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
+    let [x, y] = at;
+    let water = land.water_at(x, y);
+    let road = land.road_share(x, y) >= ROAD_SHARE;
+    let mut floors: Vec<Floor> = Vec::new();
+    let mut under = LEVEL_TOP_M;
+    while floors.len() < MAX_FLOORS
+        && let Some(height) = land.floor_at(x, y, under - FLOOR_SEARCH_ABOVE_M)
+        && height < under
+    {
+        let over = |above: f32| [x, y, height + above];
+        let deep = water.is_some_and(|surface| surface - height > DEEP_WATER_M);
+        let fits = !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
+            && !land.inside_solid(over(BODY_HEIGHT_M / 2.0));
+        if !deep && fits {
+            floors.push(Floor::at(height, road));
+        }
+        under = height - SAME_FLOOR_M;
+    }
+    floors.reverse();
+    floors
+}
+
+/// The step bits of `floor` of `cell` of `map`: the steps a player walks from it.
+fn steps_from(land: &impl Land, map: &WayMap, cell: [i32; 2], floor: Floor) -> u8 {
+    let from = map.middle(cell);
+    STEPS
+        .iter()
+        .enumerate()
+        .filter(|(_, way)| {
+            let next = [cell[0] + way[0], cell[1] + way[1]];
+            map.nearest_floor(next, floor.height_m())
+                .and_then(|there| map.floor(there))
+                .is_some_and(|there| {
+                    walks(
+                        land,
+                        (from, floor.height_m()),
+                        (map.middle(next), there.height_m()),
+                    )
+                })
+        })
+        .fold(0, |bits, (step, _)| bits | 1 << step)
+}
+
+/// Whether a player walks straight from the floor `from` to the floor `to` (each a place, east
+/// and north, and a height, m).
+fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
+    let ([x, y], start_m) = from;
+    let (dx, dy) = (to.0[0] - x, to.0[1] - y);
+    let length = dx.hypot(dy);
+    let rise = to.1 - start_m;
+    let slope = MAX_RISE_PER_M * length;
+    if rise > slope + AUTO_STEP_UP_M || -rise > slope + MAX_DROP_M {
+        return false;
+    }
+    let samples = (length / SAMPLE_M).ceil().max(1.0);
+    let across = [
+        -dy / length * PLAYER_RADIUS_M,
+        dx / length * PLAYER_RADIUS_M,
+    ];
+    let mut before = [x, y];
+    let mut feet = start_m;
+    for sample in 1..=samples as u32 {
+        let part = sample as f32 / samples;
+        let at = [x + dx * part, y + dy * part];
+        let search = feet + AUTO_STEP_UP_M - FLOOR_SEARCH_ABOVE_M;
+        let Some(floor) = land.floor_at(at[0], at[1], search) else {
+            return false;
+        };
+        if feet - floor > MAX_DROP_M || floor - feet > AUTO_STEP_UP_M {
+            return false;
+        }
+        let walled = [-1.0, 0.0, 1.0].iter().any(|side| {
+            WALL_HEIGHTS_M.iter().any(|height| {
+                let line = |place: [f32; 2], feet: f32| {
+                    [
+                        place[0] + across[0] * side,
+                        place[1] + across[1] * side,
+                        feet + height,
+                    ]
+                };
+                land.walled(
+                    line(before, feet),
+                    line(at, floor.max(feet - AUTO_STEP_UP_M)),
+                )
+            })
+        });
+        if walled {
+            return false;
+        }
+        before = at;
+        feet = floor;
+    }
+    (feet - to.1).abs() <= SAME_FLOOR_M
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_world::collision::{Body, BodySource, IDENTITY_AFFINE, Stands, StatedBody};
+    use nw_world::records::{Capital, LevelInfo};
+
+    use super::*;
+
+    const SEA_M: f32 = 0.0;
+    const REGION_M: f32 = 64.0;
+    const FLOOR_M: f32 = 10.0;
+    const WALL_X: f32 = 20.0;
+    const DOOR_Y: std::ops::Range<f32> = 30.0..34.0;
+    const CLIFF_X: f32 = 40.0;
+    const LAKE_X: f32 = 56.0;
+
+    /// Flat land with a wall at [`WALL_X`] that has a door, a cliff up at [`CLIFF_X`] and a lake
+    /// from [`LAKE_X`] on.
+    struct Field;
+
+    impl Land for Field {
+        fn floor_at(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+            Some(if x >= LAKE_X {
+                -5.0
+            } else if x >= CLIFF_X {
+                FLOOR_M + 8.0
+            } else {
+                FLOOR_M
+            })
+        }
+
+        fn walled(&self, from: Vec3, to: Vec3) -> bool {
+            (from[0] < WALL_X) != (to[0] < WALL_X) && !DOOR_Y.contains(&from[1])
+        }
+
+        fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn inside_solid(&self, _: Vec3) -> bool {
+            false
+        }
+
+        fn water_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(SEA_M)
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    fn land() -> WayMap {
+        way_map(&Field, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M)
+    }
+
+    fn goes_east(map: &WayMap, at: [f32; 2]) -> bool {
+        map.floors(map.cell_at(at))
+            .first()
+            .is_some_and(|floor| floor.steps & 1 != 0)
+    }
+
+    #[test]
+    fn a_wall_and_a_cliff_close_the_step_and_a_door_opens_it() {
+        let map = land();
+        assert!(goes_east(&map, [5.0, 5.0]), "open land");
+        assert!(!goes_east(&map, [19.0, 5.0]), "the wall");
+        assert!(goes_east(&map, [19.0, 31.0]), "the door");
+        assert!(!goes_east(&map, [39.0, 5.0]), "the cliff");
+        assert!(goes_east(&map, [45.0, 5.0]), "on the cliff");
+    }
+
+    #[test]
+    fn deep_water_has_no_floor() {
+        let map = land();
+        assert!(map.floors(map.cell_at([60.0, 5.0])).is_empty());
+        let report = report(PathBuf::new(), 0, &map);
+        assert_eq!((report.closed, report.roads), (0, 0));
+    }
+
+    #[test]
+    fn a_gate_that_opens_is_no_wall_and_a_rock_is_one() {
+        /// A capital's id has other kind bits than a distribution row's.
+        const GATE: u64 = 0b010;
+        const ROCK: u64 = DISTRIBUTION_TAG;
+        let at = |x: f32| Body {
+            geometry: 0,
+            place: [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let stated = |body, entity, state| StatedBody {
+            body: BodySource::Level(body),
+            stands: Stands { entity, state },
+        };
+        let level = LevelCollision {
+            geometries: vec![Geometry::Sphere { radius: 1.0 }],
+            bodies: [0.0, 10.0, 20.0, 30.0].map(at).to_vec(),
+            stated: vec![
+                stated(1, GATE, SliceState::Healthy),
+                stated(2, ROCK, SliceState::Healthy),
+                stated(3, ROCK, SliceState::Depleted),
+            ],
+            ..LevelCollision::default()
+        };
+        let solids = standing_solids(level, &WorldFile::default());
+        assert_eq!(solids.bodies, [at(0.0), at(20.0)], "the wall and the rock");
+    }
+
+    #[test]
+    fn a_box_around_the_whole_level_is_no_wall_and_a_smaller_one_is() {
+        const REGION: u32 = 64;
+        let capital = |x: f32| Capital {
+            position: [x, 0.0, 0.0],
+            ..Capital::default()
+        };
+        let world = WorldFile {
+            level: LevelInfo {
+                region_size: REGION,
+                ..LevelInfo::default()
+            },
+            capitals: vec![capital(-10.0), capital(10.0)],
+            ..WorldFile::default()
+        };
+        let side = |half_m: f32| Geometry::Box {
+            half_extents: [half_m; 3],
+        };
+        let [around, room] = [side(REGION as f32), side(12.0)];
+        let mut beside = IDENTITY_AFFINE;
+        beside[0][3] = REGION as f32;
+        assert!(surrounds(&around, &IDENTITY_AFFINE, &world));
+        assert!(!surrounds(&room, &IDENTITY_AFFINE, &world), "a room");
+        assert!(!surrounds(&around, &beside, &world), "a part is outside");
+    }
+}

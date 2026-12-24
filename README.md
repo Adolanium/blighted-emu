@@ -192,6 +192,8 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/<level>/roads.bin` | install | `content-tool roads [levels]` (default `newworld_vitaeeterna`) | No road sprint boost |
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
 | `levels/<level>/quest-volumes.json` | install | `content-tool quest-volumes [levels]` (default: every level with a collision file) | Each quest trigger area step of the level waits 18 m around its map place, not in its volume |
+| `levels/<level>/quest-guide.json` | derived | `content-tool quest-guide [levels]` (default: the tutorial, the open world, the expeditions and the trial and raid levels; reads the merged bundle, the world and quest volume files of the level, and the plants of the install). Read by the light client bot, not by the sim | The bots have no quest guide |
+| `levels/<level>/way-map.bin` | derived | `content-tool way-map [levels]` (default: the levels of `quest-guide`; reads the world, collision, water, road and door files of the level). Read by the light client bot, not by the sim | The bots walk straight at their goals |
 | `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
 | `levels/ftue_v2/entities.json` | capture | `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
@@ -226,7 +228,6 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
-| `open-world/quest-guide.json` | derived | `content-tool quest-guide` (reads the merged bundle and the open world's world and quest volume files; needs no install). Read by the light client bot, not by the sim | The bots have no quest guide |
 | `wars/war-forts.json` | capture | No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
 | `wars/invasion-forts.json` | capture | No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
 | `wars/outpost-structures.json` | capture | No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |

@@ -81,6 +81,7 @@ pub mod player_slayer;
 pub mod poi_tags;
 pub mod progression;
 pub mod quest_guide;
+mod quest_sources;
 pub mod quick_courses;
 pub mod recipe_cooldowns;
 pub mod resets;
