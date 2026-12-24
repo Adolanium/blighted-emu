@@ -6753,9 +6753,8 @@ mod tests {
         content.gather_rules = GatherRules::build([(
             FIRE.to_owned(),
             GatherRule {
-                required_rank: 0,
                 required_item: Some((WATER_ITEM.to_owned(), WATER_FOR_A_FIRE)),
-                ffa_flag_required: false,
+                ..GatherRule::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -7921,8 +7920,7 @@ mod tests {
             TREE.to_owned(),
             nw_content::gathering::GatherRule {
                 required_rank: 1,
-                required_item: None,
-                ffa_flag_required: false,
+                ..Default::default()
             },
         )]);
         world.content = Arc::new(content);

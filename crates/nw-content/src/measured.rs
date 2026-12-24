@@ -14,11 +14,9 @@
 //!   Measured by `mapcheck` over 1,223 retail sessions on the terrain of the client's cookie rule,
 //!   for kinds with 300 moving places or more (381 kinds, 182 of them wider); the radius of a kind
 //!   is the largest whose share of places on the map, and each smaller one's, is 99 % or more.
-//! - **Expedition runs** ([`ExpeditionRun`]): the time to beat, the delay after the victory and
-//!   the points. The client's own script data holds other values (`pointsPerEnemy` 50, Starstone
+//! - **Expedition runs** ([`ExpeditionRun`]): the time to beat and the points. The client's own script data holds other values (`pointsPerEnemy` 50, Starstone
 //!   20; `enemyMultBonus` 60, Starstone 100; a time to beat of 2400 for all but four), and retail
-//!   runs do not follow them. The time to beat is in the first state of every run, the delay is
-//!   the shortest of each expedition's runs. Inferred: an expedition with no measured mutated run
+//!   runs do not follow them. The time to beat is in the first state of every run. Inferred: an expedition with no measured mutated run
 //!   scores a normal kill as Tempest's Heart does.
 
 /// How long a skinned corpse stays after its gatherable controller went Depleted (Observed: 5,503
@@ -875,9 +873,6 @@ pub fn mob_body_radius_m(asset: &[u8; ASSET_LEN]) -> Option<f32> {
 pub struct ExpeditionRun {
     /// `timeToBeat`, seconds.
     pub time_to_beat_s: u64,
-    /// The delay of the next task after the end, ms; `None`: no task follows (Amrine, whose four
-    /// runs end at its last task but one).
-    pub victory_delay_ms: Option<u64>,
     /// The points of a mutated run's normal kill.
     pub kill_points: u64,
     /// The normal kills of a mutated run that score; the last sets the kill bonus.
@@ -897,7 +892,6 @@ const TEMPEST_KILLS_FOR_BONUS: u64 = 100;
 /// Amrine Excavation.
 pub const AMRINE_EXCAVATION_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 1_200,
-    victory_delay_ms: None,
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: no value change in 4 runs (the script keeps no score).
@@ -907,7 +901,6 @@ pub const AMRINE_EXCAVATION_RUN: ExpeditionRun = ExpeditionRun {
 /// The Starstone Barrows.
 pub const STARSTONE_BARROWS_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_400,
-    victory_delay_ms: Some(1_020),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: no rise in runs 3 and 30 (19 and 36 node gathers).
@@ -917,7 +910,6 @@ pub const STARSTONE_BARROWS_RUN: ExpeditionRun = ExpeditionRun {
 /// The Depths.
 pub const DEPTHS_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_400,
-    victory_delay_ms: Some(4_950),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +400 a gather (runs 4, 31, 45).
@@ -927,7 +919,6 @@ pub const DEPTHS_RUN: ExpeditionRun = ExpeditionRun {
 /// Dynasty Shipyard.
 pub const DYNASTY_SHIPYARD_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_400,
-    victory_delay_ms: Some(7_020),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +350 a gather (runs 6, 39).
@@ -937,7 +928,6 @@ pub const DYNASTY_SHIPYARD_RUN: ExpeditionRun = ExpeditionRun {
 /// Garden of Genesis.
 pub const GARDEN_OF_GENESIS_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 1_800,
-    victory_delay_ms: Some(5_020),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +400 a gather (runs 7, 32, 41).
@@ -947,7 +937,6 @@ pub const GARDEN_OF_GENESIS_RUN: ExpeditionRun = ExpeditionRun {
 /// Lazarus Instrumentality.
 pub const LAZARUS_INSTRUMENTALITY_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_100,
-    victory_delay_ms: Some(9_000),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +400 a gather (runs 8, 33, 42).
@@ -957,7 +946,6 @@ pub const LAZARUS_INSTRUMENTALITY_RUN: ExpeditionRun = ExpeditionRun {
 /// Barnacles and Black Powder.
 pub const BARNACLES_AND_BLACK_POWDER_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_700,
-    victory_delay_ms: Some(9_510),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +350 a gather (run 13).
@@ -967,7 +955,6 @@ pub const BARNACLES_AND_BLACK_POWDER_RUN: ExpeditionRun = ExpeditionRun {
 /// Empyrean Forge.
 pub const EMPYREAN_FORGE_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_400,
-    victory_delay_ms: Some(5_030),
     // Observed: +24 a kill, the 85th kill's bonus, the 86th to 97th 0 (run 16).
     kill_points: 24,
     kills_for_bonus: 85,
@@ -978,7 +965,6 @@ pub const EMPYREAN_FORGE_RUN: ExpeditionRun = ExpeditionRun {
 /// Tempest's Heart.
 pub const TEMPESTS_HEART_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 3_600,
-    victory_delay_ms: Some(1_030),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +225 a gather (runs 12, 34, 37).
@@ -988,7 +974,6 @@ pub const TEMPESTS_HEART_RUN: ExpeditionRun = ExpeditionRun {
 /// The Ennead.
 pub const ENNEAD_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 3_300,
-    victory_delay_ms: Some(4_970),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +400 a gather (run 27).
@@ -998,7 +983,6 @@ pub const ENNEAD_RUN: ExpeditionRun = ExpeditionRun {
 /// Savage Divide.
 pub const SAVAGE_DIVIDE_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_700,
-    victory_delay_ms: Some(1_540),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +350 a gather (runs 18, 36).
@@ -1008,7 +992,6 @@ pub const SAVAGE_DIVIDE_RUN: ExpeditionRun = ExpeditionRun {
 /// Glacial Tarn.
 pub const GLACIAL_TARN_RUN: ExpeditionRun = ExpeditionRun {
     time_to_beat_s: 2_400,
-    victory_delay_ms: Some(1_530),
     kill_points: TEMPEST_KILL_POINTS,
     kills_for_bonus: TEMPEST_KILLS_FOR_BONUS,
     // Observed: +400 a gather (run 19).

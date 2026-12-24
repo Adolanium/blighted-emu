@@ -639,6 +639,10 @@ pub struct Encounter {
     /// Its key arena part; `None` for another encounter, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arena: Option<Arena>,
+    /// The id of its slice, when the level's script gives its spawner a slice: it is there only
+    /// after the script gave this one. `None` for a spawner with a slice of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<[u8; GUID_LEN]>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32
@@ -796,7 +800,7 @@ pub struct LevelScript {
     /// Its trigger areas: each entity with a `TriggerAreaComponent` or a detection component,
     /// in the world. An expedition's script reads them by name (findings
     /// `2026-11-13-catacomb-erosion.md` section C16): the first player in
-    /// [`START_AREA_ENTITY`] starts the run's clock, and a player in a task's area ends it.
+    /// [`START_AREA_ENTITY`] starts the run's clock.
     #[serde(default)]
     pub trigger_areas: Vec<TriggerArea>,
 }

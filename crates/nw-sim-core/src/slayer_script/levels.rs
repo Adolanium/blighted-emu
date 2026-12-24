@@ -79,6 +79,11 @@ const SLICE_BYTES: usize = 0x70;
 const SLICE_PATH: i64 = 0x40;
 /// Where the parameters of a spawn name a slice (Observed: `FUN_1461ff0a0`).
 const SPAWN_SLICE: i64 = 0x10;
+/// Where they say that the whole group under the named entity spawns (Observed: `FUN_14029ac50`
+/// clears it and only the spawns of a folder entity set it, `FUN_140f9b560` of
+/// `InteractObjectsCh01`, `FUN_140f9f480`, `FUN_14605eba0`, `FUN_146062eb0`; that it goes to every
+/// depth is Inferred).
+const SPAWN_GROUP: i64 = 0xC2;
 
 /// A game setting: whether it was read, its value and its default value (Observed:
 /// `FUN_140fa5530` and `FUN_1407cf3b0`).
@@ -194,16 +199,52 @@ mod entry {
     pub(super) const IS_TURNING: i64 = 0x5B8;
     pub(super) const PARTICIPANT_COUNT: i64 = 0x788;
     pub(super) const SET_FLAG: i64 = 0x7A8;
+    /// Moves a participant to a named place of the level (Observed: `FUN_1461e13d0` moves the
+    /// player that used a teleporter; `FUN_1407bcbb0` one that joins late, to a checkpoint).
+    pub(super) const MOVE_TO: i64 = 0x730;
     pub(super) const HAS_STATUS: i64 = 0x7B8;
     pub(super) const CHARACTER_OF: i64 = 0x858;
     pub(super) const PARTICIPANT_OF: i64 = 0x860;
+    /// Puts a status effect on a participant: (participant, effect, seconds).
+    pub(super) const ADD_EFFECT: i64 = 0x7F0;
+    /// Takes one off: (participant, effect).
+    pub(super) const REMOVE_EFFECT: i64 = 0x7F8;
+    /// The objective of the script: (title, description, tasks, index of the root task, kind).
+    pub(super) const OBJECTIVE: i64 = 0x8E0;
     pub(super) const STATE_DONE: i64 = 0x9E0;
+    /// Which tasks this run has ([`super::LevelTask::mode`]): (mode). Observed: every script
+    /// with tasks of a mode calls it once at its start, a dungeon's with `Mutated` or `Normal` by
+    /// [`IS_MUTATED`], a trial's with `Scheduled` or `Quest` by [`IS_DAILY`].
+    pub(super) const SET_MODE: i64 = 0x9E8;
     pub(super) const COUNT_IN_VOLUME: i64 = 0x9F8;
     pub(super) const EFFECTS_OF: i64 = 0xA78;
     pub(super) const IS_DAILY: i64 = 0xAE8;
+    /// The run is won. Observed: each dungeon and raid calls it at the end of its last boss's
+    /// state and nowhere else; most solo trials never call it and end in their last state.
+    pub(super) const WON: i64 = 0xB18;
     pub(super) const IS_MUTATED: i64 = 0xC18;
     pub(super) const MUTATION: i64 = 0xC48;
 }
+
+/// The character of a participant that left the run.
+pub const GONE: u64 = 0;
+/// A task in the list of [`entry::OBJECTIVE`]: its size, its index, its text and its mode
+/// (Observed: `FUN_140fafde0`, which writes the 26 tasks of the Starstone Barrows).
+const TASK_BYTES: usize = 0x48;
+const TASK_INDEX: i64 = 0x20;
+const TASK_TEXT: i64 = 0x28;
+const TASK_MODE: i64 = 0x40;
+/// The most tasks an objective has (the longest of build 25810808 has 34).
+const MOST_TASKS: usize = 256;
+/// The longest key of a task's text (the longest of build 25810808 has 53 characters).
+const LONGEST_KEY: usize = 256;
+/// The two lists of statuses a count in a volume takes: those a counted participant has, and
+/// those it must not have. Each lies in place, its end behind it (Observed: `FUN_1402a8170`
+/// builds `Active`, and `Dead` with `DeathsDoor`).
+const WITH_STATUSES: (i64, i64) = (0x8, 0x20);
+const WITHOUT_STATUSES: (i64, i64) = (0x28, 0x40);
+/// The effects of a participant as the list of [`entry::EFFECTS_OF`]: name objects.
+const NAME_BYTES: usize = 0x18;
 
 /// What [`entry::SWITCH`] does with its entity: an event of the slice data (`Activate`,
 /// `Deactivate`).
@@ -235,10 +276,12 @@ pub enum Status {
 /// A player of the run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Participant {
-    /// Its character's number.
+    /// Its character's number; [`GONE`] once it left the run, where its place stays empty.
     pub character: u64,
     /// The statuses it has.
     pub statuses: BTreeSet<Status>,
+    /// The status effects it has.
+    pub effects: BTreeSet<Name>,
 }
 
 /// What the script reads of the run: the sim fills it before each step.
@@ -316,7 +359,7 @@ pub enum LevelEvent {
 }
 
 /// Something the script does to the level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LevelAction {
     /// An object comes, in a state.
     Spawn {
@@ -352,6 +395,67 @@ pub enum LevelAction {
         /// It is on.
         on: bool,
     },
+    /// A participant gets a status effect or loses it.
+    Effect {
+        /// The participant's number.
+        participant: u32,
+        /// The effect.
+        effect: Name,
+        /// It gets it.
+        on: bool,
+        /// How long it has it, seconds, in place of the effect's own time.
+        seconds: Option<f32>,
+    },
+    /// A participant's flag is set or not.
+    Flag {
+        /// The participant's number.
+        participant: u32,
+        /// The number of the flag.
+        flag: u32,
+        /// It is set.
+        on: bool,
+    },
+    /// A participant moves to a named place of the level.
+    MoveTo {
+        /// The participant's number.
+        participant: u32,
+        /// The entity that stands there.
+        place: Name,
+    },
+    /// The run is won.
+    Won,
+}
+
+/// A task of a script's objective. The script is in state n while its task n waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelTask {
+    /// Its index on the wire.
+    pub index: u8,
+    /// The key of its text.
+    pub key: Name,
+    /// The runs that have it (`Mutated`, `Normal`, `Quest`, `Scheduled`); 0 for every run.
+    mode: Name,
+}
+
+impl LevelTask {
+    /// Task `index` with the text `key` of every run.
+    #[must_use]
+    pub const fn new(index: u8, key: Name) -> Self {
+        Self {
+            index,
+            key,
+            mode: 0,
+        }
+    }
+}
+
+/// The objective of a script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LevelObjective {
+    /// The index of its root task.
+    pub root_index: u8,
+    /// Its tasks, in order.
+    pub tasks: Vec<LevelTask>,
 }
 
 /// The asset id of a slice.
@@ -371,10 +475,15 @@ pub struct LevelHost {
     turning: BTreeMap<Name, f32>,
     /// The flags the script put on participants: (participant, flag).
     flags: BTreeSet<(u32, u32)>,
+    objective: LevelObjective,
+    /// The mode of the run's tasks ([`entry::SET_MODE`]).
+    mode: Name,
     actions: Vec<LevelAction>,
     /// The events of the script's own actions, for its handlers.
     pending: Vec<LevelEvent>,
     spawned: Vec<(Name, Option<SliceId>)>,
+    /// The spawners under each folder entity of the script.
+    groups: BTreeMap<Name, Vec<Name>>,
     instance: Option<Address>,
     /// The state ended: the next one comes at the end of the step.
     state_done: bool,
@@ -454,6 +563,13 @@ impl LevelHost {
         self.spawned.push((name, slice));
     }
 
+    /// Spawns every object under `group`.
+    fn spawn_group(&mut self, group: Name) {
+        for name in self.groups.get(&group).cloned().unwrap_or_default() {
+            self.spawn(name, None);
+        }
+    }
+
     fn despawn(&mut self, name: Name) {
         if self.objects.remove(&name).is_some() {
             self.spawned.retain(|(spawned, _)| *spawned != name);
@@ -514,8 +630,51 @@ impl LevelHost {
         high
     }
 
-    fn in_volume(&mut self, name: Name) -> u32 {
-        u32::try_from(self.standing(name).len()).unwrap_or(u32::MAX)
+    /// Whether this run has the task of state `state`.
+    fn has_task(&self, state: u32) -> bool {
+        let task = usize::try_from(state)
+            .ok()
+            .and_then(|state| self.objective.tasks.get(state));
+        task.is_none_or(|task| task.mode == 0 || self.mode == 0 || task.mode == self.mode)
+    }
+
+    /// Participant `participant` gets `effect`, or loses it: the script reads it back at once.
+    fn set_effect(&mut self, participant: u32, effect: Name, on: bool, seconds: Option<f32>) {
+        let Some(held) = self.view.participants.get_mut(participant as usize) else {
+            return;
+        };
+        if on {
+            held.effects.insert(effect);
+        } else if !held.effects.remove(&effect) {
+            return;
+        }
+        self.actions.push(LevelAction::Effect {
+            participant,
+            effect,
+            on,
+            seconds,
+        });
+    }
+
+    fn set_flag(&mut self, participant: u32, flag: u32, on: bool) {
+        let changed = if on {
+            self.flags.insert((participant, flag))
+        } else {
+            self.flags.remove(&(participant, flag))
+        };
+        if changed {
+            self.actions.push(LevelAction::Flag {
+                participant,
+                flag,
+                on,
+            });
+        }
+    }
+
+    /// Whether participant `participant` has status `status`.
+    fn has_status(&self, participant: u32, status: u32) -> bool {
+        let held = self.view.participants.get(participant as usize);
+        held.is_some_and(|held| held.statuses.iter().any(|own| *own as u32 == status))
     }
 
     /// The participants that stand in the volume `name`; nobody while it is off.
@@ -546,6 +705,58 @@ fn compare(
     Ok(Returned::integer(bits(0)))
 }
 
+/// The tasks of the list `value`.
+fn tasks_of(
+    machine: &mut Machine<'_, LevelHost>,
+    value: Value,
+) -> Result<Vec<LevelTask>, MachineError> {
+    let list = value.memory()?;
+    let first = machine.read(list.at(LIST_FIELDS[0]), QWORD)?;
+    let end = machine.read(list.at(LIST_FIELDS[1]), QWORD)?;
+    let mut tasks = Vec::new();
+    if first == end {
+        return Ok(tasks);
+    }
+    let (first, end) = (first.memory()?, end.memory()?);
+    while tasks.len() < MOST_TASKS {
+        let task = first.at(offset_of(tasks.len() * TASK_BYTES));
+        if task == end {
+            break;
+        }
+        let text = machine.read(task.at(TASK_TEXT), QWORD)?.memory()?;
+        let mut key = Vec::new();
+        while key.len() < LONGEST_KEY {
+            match u8::try_from(number(machine.read(text.at(offset_of(key.len())), BYTE)?)?) {
+                Ok(letter) if letter != 0 => key.push(letter),
+                _ => break,
+            }
+        }
+        tasks.push(LevelTask {
+            index: u8::try_from(number(machine.read(task.at(TASK_INDEX), BYTE)?)?)
+                .unwrap_or(u8::MAX),
+            key: lowercase_crc32(&String::from_utf8_lossy(&key)),
+            mode: number(machine.read(task.at(TASK_MODE), DWORD)?)?,
+        });
+    }
+    Ok(tasks)
+}
+
+/// The statuses in the list of `filter` that lies at `at.0` and whose end lies at `at.1`.
+fn statuses_of(
+    machine: &mut Machine<'_, LevelHost>,
+    filter: Address,
+    at: (i64, i64),
+) -> Result<Vec<u32>, MachineError> {
+    let end = machine.read(filter.at(at.1), QWORD)?.memory()?;
+    let mut statuses = Vec::new();
+    let mut next = filter.at(at.0);
+    while next != end && next != filter.at(at.1) {
+        statuses.push(number(machine.read(next, DWORD)?)?);
+        next = next.at(i64::from(DWORD));
+    }
+    Ok(statuses)
+}
+
 /// The slice of the spawn parameters `value`; `None` when they name none.
 fn slice_of(
     machine: &mut Machine<'_, LevelHost>,
@@ -561,6 +772,14 @@ fn slice_of(
         *byte = u8::try_from(read).unwrap_or_default();
     }
     Ok((slice != SliceId::default()).then_some(slice))
+}
+
+/// Whether the parameters `value` of a spawn ask for the group under the entity.
+fn is_group(machine: &mut Machine<'_, LevelHost>, value: Value) -> Result<bool, MachineError> {
+    if value == Value::Bits(0) {
+        return Ok(false);
+    }
+    is_set(machine.read(value.memory()?.at(SPAWN_GROUP), BYTE)?)
 }
 
 /// Gives entry `slot` of the context, called with `arguments`, its meaning.
@@ -584,8 +803,12 @@ fn context_entry(
         }
         entry::SPAWN => {
             let name = name_of(machine, first)?;
-            let slice = slice_of(machine, second)?;
-            machine.host.spawn(name, slice);
+            if is_group(machine, second)? {
+                machine.host.spawn_group(name);
+            } else {
+                let slice = slice_of(machine, second)?;
+                machine.host.spawn(name, slice);
+            }
             nothing
         }
         entry::DESPAWN => {
@@ -647,11 +870,20 @@ fn context_entry(
         }
         entry::ANY_IN_VOLUME => {
             let name = name_of(machine, first)?;
-            flag(machine.host.in_volume(name) > 0)
+            flag(!machine.host.standing(name).is_empty())
         }
         entry::COUNT_IN_VOLUME => {
             let name = name_of(machine, first)?;
-            Returned::integer(bits(machine.host.in_volume(name)))
+            let filter = second.memory()?;
+            let with = statuses_of(machine, filter, WITH_STATUSES)?;
+            let without = statuses_of(machine, filter, WITHOUT_STATUSES)?;
+            let host = &machine.host;
+            let has = |participant, status: &u32| host.has_status(participant, *status);
+            let counted = host.standing(name).into_iter().filter(|participant| {
+                with.iter().all(|status| has(*participant, status))
+                    && !without.iter().any(|status| has(*participant, status))
+            });
+            Returned::integer(Value::Bits(counted.count() as u128))
         }
         entry::START_TIMER => {
             let name = name_of(machine, first)?;
@@ -669,35 +901,45 @@ fn context_entry(
             flag(machine.host.timers.contains_key(&name))
         }
         entry::PARTICIPANT_COUNT => {
-            let count = machine.host.view.participants.len();
+            let participants = &machine.host.view.participants;
+            let here = participants.iter().filter(|held| held.character != GONE);
+            let count = here.count();
             Returned::integer(Value::Bits(count as u128))
         }
         entry::SET_FLAG => {
-            let held = (number(first)?, number(second)?);
-            if is_set(third)? {
-                machine.host.flags.insert(held);
-            } else {
-                machine.host.flags.remove(&held);
-            }
+            let on = is_set(third)?;
+            machine.host.set_flag(number(first)?, number(second)?, on);
             nothing
         }
-        entry::HAS_STATUS => {
-            let (participant, status) = (number(first)?, number(second)?);
-            let participants = &machine.host.view.participants;
-            flag(
-                participants
-                    .get(participant as usize)
-                    .is_some_and(|held| held.statuses.iter().any(|own| *own as u32 == status)),
-            )
+        entry::MOVE_TO => {
+            let participant = number(first)?;
+            let place = name_of(machine, second)?;
+            let action = LevelAction::MoveTo { participant, place };
+            machine.host.actions.push(action);
+            nothing
+        }
+        entry::HAS_STATUS => flag(machine.host.has_status(number(first)?, number(second)?)),
+        entry::ADD_EFFECT | entry::REMOVE_EFFECT => {
+            let effect = name_of(machine, second)?;
+            let on = slot == entry::ADD_EFFECT;
+            // Only the entry that gives an effect has a time (Observed: `FUN_1471ed650` takes
+            // one off without); -1 is the effect's own (`DAT_147efb3a0`).
+            let seconds = if on {
+                Some(float(arguments.floats[3])?).filter(|time| *time >= 0.0)
+            } else {
+                None
+            };
+            machine.host.set_effect(number(first)?, effect, on, seconds);
+            nothing
         }
         entry::CHARACTER_OF => {
             let participants = &machine.host.view.participants;
             let character = participants
                 .get(number(second)? as usize)
-                .map_or(0, |held| held.character);
+                .map_or(GONE, |held| held.character);
             let out = first.memory()?;
             machine.write(out, QWORD, Value::Bits(u128::from(character)))?;
-            let length = if character == 0 { 0 } else { QWORD };
+            let length = if character == GONE { 0 } else { QWORD };
             machine.write(out.at(TEXT_LENGTH), QWORD, bits(length))?;
             machine.write(out.at(TEXT_CAPACITY), QWORD, bits(TEXT_IN_PLACE))?;
             Returned::integer(first)
@@ -716,8 +958,16 @@ fn context_entry(
         }
         entry::EFFECTS_OF => {
             let out = first.memory()?;
-            for field in LIST_FIELDS {
-                machine.write(out.at(field), QWORD, Value::Bits(0))?;
+            let participants = &machine.host.view.participants;
+            let held = participants.get(number(second)? as usize);
+            let effects = held.map(|held| held.effects.clone()).unwrap_or_default();
+            let list = machine.allocate();
+            for (index, effect) in effects.iter().enumerate() {
+                write_name(machine, list.at(offset_of(index * NAME_BYTES)), *effect)?;
+            }
+            let end = list.at(offset_of(effects.len() * NAME_BYTES));
+            for (field, value) in LIST_FIELDS.into_iter().zip([list, end, end]) {
+                machine.write(out.at(field), QWORD, Value::Address(value))?;
             }
             Returned::integer(first)
         }
@@ -730,6 +980,22 @@ fn context_entry(
             let mutation = machine.host.view.mutation.unwrap_or_default();
             write_name(machine, first.memory()?, mutation)?;
             Returned::integer(first)
+        }
+        entry::OBJECTIVE => {
+            let root = arguments.stack.first().copied();
+            machine.host.objective = LevelObjective {
+                root_index: root.map_or(Ok(0), number)?.to_le_bytes()[0],
+                tasks: tasks_of(machine, third)?,
+            };
+            nothing
+        }
+        entry::SET_MODE => {
+            machine.host.mode = name_of(machine, first)?;
+            nothing
+        }
+        entry::WON => {
+            machine.host.actions.push(LevelAction::Won);
+            nothing
         }
         entry::IS_MUTATED => flag(machine.host.view.mutation.is_some()),
         entry::IS_DAILY => flag(machine.host.view.daily),
@@ -822,6 +1088,8 @@ pub struct LevelRunner<'s> {
     instance: Address,
     /// The name of each state by its number.
     states: BTreeMap<u32, Name>,
+    /// The objects that come with the level, until its first step.
+    standing: Vec<Name>,
     /// Who stood in each volume at the last step.
     stood: BTreeMap<Name, BTreeSet<u32>>,
 }
@@ -847,7 +1115,7 @@ fn state_names(
 
 impl<'s> LevelRunner<'s> {
     /// A run of `module` of `scripts` on the level's entity `own`, with the lists the slice of
-    /// `level` gives it ([`SCRIPT_LISTS`]); `seed` starts its random numbers.
+    /// `level` gives it ([`SCRIPT_LISTS`]); `script` is its place in the level's scripts and `seed` starts its random numbers.
     ///
     /// # Errors
     ///
@@ -855,10 +1123,14 @@ impl<'s> LevelRunner<'s> {
     pub fn new(
         scripts: &'s LevelScripts,
         module: &LevelModule,
-        own: &str,
         level: &GateLevel,
+        script: usize,
         seed: u64,
     ) -> Result<Self, MachineError> {
+        let own = level.scripts.get(script).map_or("", |own| &own.name);
+        let folders = level.places.iter().filter(|place| place.script == script);
+        let gates = level.gates.iter().filter(|gate| gate.script == script);
+        let standing = gates.filter(|gate| gate.stands);
         let import = |name: &str| {
             let texts = &scripts.program.texts;
             let text = texts.iter().position(|text| text.ends_with(name))?;
@@ -869,6 +1141,13 @@ impl<'s> LevelRunner<'s> {
             seed,
             random_device: import(RANDOM_DEVICE),
             compare: import(MEMORY_COMPARE),
+            groups: folders
+                .filter(|folder| !folder.group.is_empty())
+                .map(|folder| {
+                    let names = folder.group.iter().map(|name| lowercase_crc32(name));
+                    (lowercase_crc32(&folder.name), names.collect())
+                })
+                .collect(),
             ..LevelHost::default()
         };
         let mut machine = Machine::new(&scripts.program, host)?;
@@ -896,6 +1175,7 @@ impl<'s> LevelRunner<'s> {
             states: state_names(&mut machine, instance)?,
             machine,
             instance,
+            standing: standing.map(|gate| lowercase_crc32(&gate.name)).collect(),
             stood: BTreeMap::new(),
         };
         for list in SCRIPT_LISTS {
@@ -917,9 +1197,23 @@ impl<'s> LevelRunner<'s> {
                         })?;
                     }
                 }
+                ListKind::Slice => {
+                    let slices = level.script_slices.get(list.field);
+                    if let Some(gate) = slices.and_then(|slices| slices.first()) {
+                        let data = runner.data()?;
+                        runner.write_slice(data.at(list.place), &gate.asset)?;
+                    }
+                }
             }
         }
         Ok(runner)
+    }
+
+    /// The data of the script.
+    fn data(&mut self) -> Result<Address, MachineError> {
+        self.machine
+            .read(self.instance.at(INSTANCE_DATA), QWORD)?
+            .address()
     }
 
     /// Puts `items` of `size` bytes each in the list at `place` of the script's data.
@@ -930,10 +1224,7 @@ impl<'s> LevelRunner<'s> {
         items: &[T],
         write: impl Fn(&mut Self, Address, &T) -> Result<(), MachineError>,
     ) -> Result<(), MachineError> {
-        let data = self
-            .machine
-            .read(self.instance.at(INSTANCE_DATA), QWORD)?
-            .address()?;
+        let data = self.data()?;
         let list = self.machine.allocate();
         for (index, item) in items.iter().enumerate() {
             write(self, list.at(offset_of(index * size)), item)?;
@@ -1003,6 +1294,9 @@ impl<'s> LevelRunner<'s> {
     ) -> Result<Vec<LevelAction>, MachineError> {
         let before = std::mem::replace(&mut self.machine.host.view, view);
         self.machine.host.frame_s = seconds;
+        for name in std::mem::take(&mut self.standing) {
+            self.machine.host.spawn(name, None);
+        }
         update(&mut self.machine, self.instance, seconds)?;
         self.people_events(&before)?;
         for event in events {
@@ -1043,6 +1337,17 @@ impl<'s> LevelRunner<'s> {
     pub fn state(&mut self) -> Result<Option<(u32, Name)>, MachineError> {
         let now = self.state_number()?;
         Ok(self.states.get(&now).map(|name| (now, *name)))
+    }
+
+    /// Whether no state that this run has comes after state `state`.
+    pub fn is_last(&self, state: u32) -> bool {
+        let mut later = self.states.keys().filter(|number| **number > state);
+        !later.any(|number| self.machine.host.has_task(*number))
+    }
+
+    /// The objective the script gave at its start.
+    pub fn objective(&self) -> &LevelObjective {
+        &self.machine.host.objective
     }
 
     /// The entries the script called that have no meaning here.
@@ -1231,10 +1536,14 @@ impl<'s> LevelRunner<'s> {
         number(now.integer)
     }
 
-    /// The state after the one that ended starts (**Inferred**: the states lie in the order of
-    /// the run's tasks, and the script itself never names the next one).
+    /// The state after the one that ended starts: the next one whose task this run has
+    /// (**Inferred**: the states lie in the order of the tasks, the script itself never names the
+    /// next one, and its tasks name the runs that have them).
     fn next_state(&mut self) -> Result<(), MachineError> {
-        let next = self.state_number()?.wrapping_add(1);
+        let mut next = self.state_number()?.wrapping_add(1);
+        while self.states.contains_key(&next) && !self.machine.host.has_task(next) {
+            next += 1;
+        }
         let context = Value::Address(object(CONTEXT));
         let go = Target::Slot {
             table: program(CONTEXT_TABLE),
@@ -1309,6 +1618,24 @@ mod tests {
         Value::Address(at)
     }
 
+    /// A participant filter: `with` every status of the one list, `without` any of the other,
+    /// each list's end after its last status.
+    fn filter(machine: &mut Machine<'_, LevelHost>, with: &[u32], without: &[u32]) -> Value {
+        let at = machine.allocate();
+        for (list, (start, end)) in [(with, WITH_STATUSES), (without, WITHOUT_STATUSES)] {
+            let mut next = at.at(start);
+            for status in list {
+                machine.write(next, DWORD, bits(*status)).expect("a status");
+                next = next.at(i64::from(DWORD));
+            }
+            let end = at.at(end);
+            machine
+                .write(end, QWORD, Value::Address(next))
+                .expect("an end");
+        }
+        Value::Address(at)
+    }
+
     /// The state of `object` as the script reads it.
     fn state_of(machine: &mut Machine<'_, LevelHost>, object: Name) -> Name {
         let out = Value::Address(machine.allocate());
@@ -1327,6 +1654,25 @@ mod tests {
             ..LevelHost::default()
         };
         test(&mut Machine::new(&script, host).expect("a machine"));
+    }
+
+    /// A spawn with the group mark brings what is under the entity, and not the entity.
+    #[test]
+    fn a_group_spawns_everything_under_it() {
+        const GROUP: Name = 0x51;
+        with_view(LevelView::default(), |machine| {
+            machine.host.groups = BTreeMap::from([(GROUP, vec![DOOR, PLATE])]);
+            let parameters = machine.allocate();
+            machine
+                .write(parameters.at(SPAWN_GROUP), BYTE, bits(u32::from(true)))
+                .expect("a byte");
+            let group = name(machine, GROUP);
+            let parameters = Value::Address(parameters);
+            call(machine, entry::SPAWN, [group, parameters, NONE], STILL);
+            assert_eq!(state_of(machine, DOOR), HEALTHY);
+            assert_eq!(state_of(machine, PLATE), HEALTHY);
+            assert_eq!(state_of(machine, GROUP), 0);
+        });
     }
 
     #[test]
@@ -1370,11 +1716,12 @@ mod tests {
                 lowercase_crc32("Entity_Disabled")
             );
             let trigger = name(machine, TRIGGER);
+            let everybody = filter(machine, &[], &[]);
             let count = |machine: &mut Machine<'_, LevelHost>| {
                 call(
                     machine,
                     entry::COUNT_IN_VOLUME,
-                    [trigger, NONE, NONE],
+                    [trigger, everybody, NONE],
                     STILL,
                 )
                 .integer
@@ -1418,6 +1765,158 @@ mod tests {
                 let usable = LevelAction::SetUsable { object: OWN, on };
                 assert_eq!(machine.host.actions.last(), Some(&usable));
             }
+        });
+    }
+
+    /// What the script did so far.
+    fn actions(machine: &Machine<'_, LevelHost>) -> Vec<LevelAction> {
+        machine.host.actions.clone()
+    }
+
+    /// Observed: the Garden of Genesis counts the players in an area that hold or lack a status
+    /// (`FUN_1402aacb0`: active, neither dead nor at death's door).
+    #[test]
+    fn a_count_in_a_volume_takes_only_the_statuses_it_asks_for() {
+        let person = |statuses: &[Status]| Participant {
+            character: 1,
+            statuses: statuses.iter().copied().collect(),
+            effects: BTreeSet::new(),
+        };
+        let view = LevelView {
+            participants: vec![
+                person(&[Status::Active]),
+                person(&[Status::Active, Status::Dead]),
+                person(&[Status::Connected]),
+            ],
+            volumes: [(TRIGGER, [0, 1, 2].into())].into(),
+            ..LevelView::default()
+        };
+        with_view(view, |machine| {
+            let trigger = name(machine, TRIGGER);
+            for (with, without, count) in [
+                (&[][..], &[][..], 3),
+                (&[Status::Active as u32], &[], 2),
+                (&[Status::Active as u32], &[Status::Dead as u32], 1),
+            ] {
+                let filter = filter(machine, with, without);
+                let found = call(
+                    machine,
+                    entry::COUNT_IN_VOLUME,
+                    [trigger, filter, NONE],
+                    STILL,
+                );
+                assert_eq!(found.integer, bits(count));
+            }
+        });
+    }
+
+    #[test]
+    fn a_script_gives_effects_and_flags_and_moves_a_player() {
+        const EFFECT: Name = 0xEFFE;
+        const PLAYER: u32 = 2;
+        const FLAG: u32 = 13;
+        const OWN_TIME: f32 = -1.0;
+        const TIME: f32 = 4.0;
+        let view = LevelView {
+            participants: vec![Participant::default(); PLAYER as usize + 1],
+            ..LevelView::default()
+        };
+        with_view(view, |machine| {
+            let effect = name(machine, EFFECT);
+            let place = name(machine, PLATE);
+            let player = bits(PLAYER);
+            for seconds in [OWN_TIME, TIME] {
+                let floats = [0.0, 0.0, 0.0, seconds];
+                call(machine, entry::ADD_EFFECT, [player, effect, NONE], floats);
+            }
+            call(machine, entry::REMOVE_EFFECT, [player, effect, NONE], STILL);
+            // A flag that is up goes up once.
+            for on in [1, 1, 0] {
+                call(
+                    machine,
+                    entry::SET_FLAG,
+                    [player, bits(FLAG), bits(on)],
+                    STILL,
+                );
+            }
+            call(machine, entry::MOVE_TO, [player, place, NONE], STILL);
+            call(machine, entry::WON, [NONE; 3], STILL);
+            let effect = |on, seconds| LevelAction::Effect {
+                participant: PLAYER,
+                effect: EFFECT,
+                on,
+                seconds,
+            };
+            let flag = |on| LevelAction::Flag {
+                participant: PLAYER,
+                flag: FLAG,
+                on,
+            };
+            assert_eq!(
+                actions(machine),
+                [
+                    effect(true, None),
+                    effect(true, Some(TIME)),
+                    effect(false, None),
+                    flag(true),
+                    flag(false),
+                    LevelAction::MoveTo {
+                        participant: PLAYER,
+                        place: PLATE,
+                    },
+                    LevelAction::Won,
+                ]
+            );
+        });
+    }
+
+    /// Observed: `FUN_140fae760`'s level has five tasks of mutated runs and five of normal ones;
+    /// a run goes past the states of the other mode.
+    #[test]
+    fn a_run_has_the_tasks_of_its_mode_and_of_every_mode() {
+        const NORMAL: Name = 0x4041;
+        const MUTATED: Name = 0x4042;
+        const KEY: &str = "@test_task";
+        const TASK_WORDS: u32 = 2;
+        with_view(LevelView::default(), |machine| {
+            let text = machine.allocate();
+            for (at, letter) in KEY.bytes().chain([0]).enumerate() {
+                let letter = bits(u32::from(letter));
+                machine
+                    .write(text.at(offset_of(at)), BYTE, letter)
+                    .expect("a letter");
+            }
+            let (list, first) = (machine.allocate(), machine.allocate());
+            for (task, mode) in [0, NORMAL, MUTATED].into_iter().enumerate() {
+                let at = first.at(offset_of(task * TASK_BYTES));
+                let index = bits(u32::try_from(task).expect("an index") + TASK_WORDS);
+                machine
+                    .write(at.at(TASK_INDEX), BYTE, index)
+                    .expect("an index");
+                let words = Value::Address(text);
+                machine
+                    .write(at.at(TASK_TEXT), QWORD, words)
+                    .expect("a text");
+                machine
+                    .write(at.at(TASK_MODE), DWORD, bits(mode))
+                    .expect("a mode");
+            }
+            let end = first.at(offset_of(3 * TASK_BYTES));
+            for (field, at) in LIST_FIELDS.into_iter().zip([first, end]) {
+                let at = Value::Address(at);
+                machine.write(list.at(field), QWORD, at).expect("a list");
+            }
+            let tasks = tasks_of(machine, Value::Address(list)).expect("the tasks");
+            let read: Vec<(u8, Name)> = tasks.iter().map(|task| (task.index, task.key)).collect();
+            let key = lowercase_crc32(KEY);
+            assert_eq!(read, [(2, key), (3, key), (4, key)]);
+            machine.host.objective.tasks = tasks;
+            let mode = name(machine, MUTATED);
+            call(machine, entry::SET_MODE, [mode, NONE, NONE], STILL);
+            assert_eq!(
+                [0, 1, 2].map(|state| machine.host.has_task(state)),
+                [true, false, true]
+            );
         });
     }
 

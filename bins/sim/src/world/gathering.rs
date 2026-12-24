@@ -350,6 +350,8 @@ enum GatherRefusal {
     /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
     /// none.
     NoFfaFlag,
+    /// The player does not hold the gatherable's `RequiredStatusEffect`.
+    NoEffect,
 }
 
 /// A gather that runs.
@@ -1230,8 +1232,8 @@ impl SimWorld {
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
     /// request): its tradeskill's rank at the rule's rank, the free-for-all flag when the rule
-    /// asks for it (Inferred: the server refuses as the client's interact card warns), and the
-    /// rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
+    /// asks for it (Inferred: the server refuses as the client's interact card warns), the rule's
+    /// status effect on the player, and the rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
     /// here).
     fn meets_gather_rule(
         &self,
@@ -1256,6 +1258,14 @@ impl SimWorld {
         if rule.ffa_flag_required && !ffa_flagged {
             return Err(GatherRefusal::NoFfaFlag);
         }
+        let holds_effect = rule.effects.required.is_none_or(|effect| {
+            self.world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.status_effects.holds(effect))
+        });
+        if !holds_effect {
+            return Err(GatherRefusal::NoEffect);
+        }
         let holds_item = rule.required_item.as_ref().is_none_or(|(item, quantity)| {
             self.world
                 .get::<Player>(entity)
@@ -1266,6 +1276,22 @@ impl SimWorld {
             Ok(())
         } else {
             Err(GatherRefusal::Item)
+        }
+    }
+
+    /// The status effects of a gather of `gatherable` by player `number` at its end: the one it
+    /// takes goes, then the one it gives comes; that of an erosion shrine goes to the player's
+    /// meters ([`super::afflictions`]).
+    fn gathered_effects(&mut self, number: u64, gatherable: &str) {
+        let crc = lowercase_crc32(gatherable);
+        let effects = self.content.gather_rules.of(crc).effects;
+        if let Some(consumed) = effects.consumed {
+            self.script_effect(number, consumed, false, None);
+        }
+        if self.content.afflictions.gathered_effect(crc).is_some() {
+            self.erosion_gathered(number, gatherable);
+        } else if let Some(added) = effects.added {
+            self.script_effect(number, added, true, None);
         }
     }
 
@@ -1641,10 +1667,8 @@ impl SimWorld {
             // A catacombs chest stays, emptied, and feeds the run's pool ([`super::catacombs`]).
             // Another start object goes (the holdout glyph at its delayed event's end): its
             // encounter's stage counts it. A switch of the
-            // instance's gates ([`super::gates`]) stays: its rules change it. An erosion shrine
-            // adds its effect ([`super::afflictions`]).
+            // instance's gates ([`super::gates`]) stays: its rules change it.
             None if let Some(object) = gather.object => {
-                self.expedition_object_used(object);
                 let node = self
                     .dungeon_gates
                     .as_ref()
@@ -1656,7 +1680,6 @@ impl SimWorld {
                     self.encounter_objects.gathered(object, now_ms);
                     self.gate_switch_used(object, gather.number, true);
                 }
-                self.erosion_gathered(gather.number, &gather.gatherable.id);
             }
             // An instanced object stays for everyone else: only its gatherer's tracker locks it.
             None if gather.instanced => self.nodes.release(&gather.request.target, gather.number),
@@ -1757,8 +1780,8 @@ impl SimWorld {
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
             self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
-            self.expedition_gathered_event(event);
         }
+        self.gathered_effects(gather.number, &gather.gatherable.id);
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
         if let Some(tradeskill) = &gather.gatherable.tradeskill {
             self.meta_event(
@@ -3484,16 +3507,14 @@ pub(crate) mod tests {
                     HIGH_VEIN.to_owned(),
                     GatherRule {
                         required_rank: 5,
-                        required_item: None,
-                        ffa_flag_required: false,
+                        ..GatherRule::default()
                     },
                 ),
                 (
                     BARREL.to_owned(),
                     GatherRule {
-                        required_rank: 0,
                         required_item: Some((KEY.to_owned(), 1)),
-                        ffa_flag_required: false,
+                        ..GatherRule::default()
                     },
                 ),
             ]),
@@ -4486,6 +4507,76 @@ pub(crate) mod tests {
             NOW + VEIN_MS.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS,
             "by hand: the tick after its time"
         );
+    }
+
+    /// A gather gives its `AddedStatusEffect` at its end; the gatherable whose
+    /// `RequiredStatusEffect` and `ConsumedStatusEffect` it is takes it back, and refuses a player
+    /// without it (the orb and its vessel of the first light dungeon).
+    #[test]
+    fn a_carried_effect_goes_from_the_gather_that_gives_it_to_the_one_that_takes_it() {
+        use nw_content::gathering::GatherEffects;
+        use nw_content::generated::{StatusEffectData, Tables};
+        use nw_content::status_effects::StatusEffectRules;
+        use nw_content::table::Table;
+
+        const EFFECT: &str = "Dungeon_OrbGateKey";
+        let carried = Some(lowercase_crc32(EFFECT));
+        let effect: StatusEffectData =
+            serde_json::from_value(serde_json::json!({ "status_id": EFFECT })).expect("effect row");
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects = StatusEffectRules::from_tables(&Tables {
+                status_effect_data: vec![Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![effect],
+                }],
+                ..Tables::default()
+            });
+            let rule = |effects| GatherRule {
+                effects,
+                ..GatherRule::default()
+            };
+            content.gather_rules = GatherRules::build([
+                (
+                    VEIN.to_owned(),
+                    rule(GatherEffects {
+                        added: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+                (
+                    BARREL.to_owned(),
+                    rule(GatherEffects {
+                        required: carried,
+                        consumed: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+            ]);
+        }
+        let holds = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(EFFECT))
+        };
+        let end = |world: &mut SimWorld| {
+            let [gather] = world.open_gathers.as_slice() else {
+                panic!("one gather runs: {:?}", world.open_gathers);
+            };
+            let end_ms = gather.end_ms;
+            world.gathers_due(end_ms);
+            end_ms
+        };
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "nothing is carried yet");
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW);
+        assert!(!holds(&world), "it comes at the end of the gather");
+        let now_ms = end(&mut world);
+        assert!(holds(&world));
+        world.gather_open_world(entity, NUMBER, request(3, 0x13, BARREL), &[], now_ms);
+        end(&mut world);
+        assert!(!holds(&world), "the second gather took it");
     }
 
     /// A gatherable with `IsFFARestricted` (the free-for-all zone's cursed nodes) is gathered

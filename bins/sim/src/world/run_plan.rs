@@ -16,7 +16,7 @@
 //! **Inferred**: the end chest is the large loot container node nearest the last boss's
 //! encounter within [`END_CHEST_REACH_M`] (the nearest of the tier variants; which tier retail
 //! shows for which expedition level is Unknown); the last boss is the mob that a top stage of
-//! the encounter of the script's last boss task tracks ([`ExpeditionScript::event_tasks`]).
+//! the last boss's encounter tracks ([`super::expedition_scripts::ExpeditionScript::last_boss`]).
 //!
 //! A trial (a game mode with no expedition script: the story and soul trials) ends when every
 //! encounter of its script is done; its plan is the boss of its first encounter not done yet
@@ -29,7 +29,6 @@ use nw_world::records::VitalsSpawn;
 
 use super::SimWorld;
 use super::expedition_mode::slice_stem;
-use super::expedition_scripts::{ExpeditionScript, TaskEvent};
 use super::gm_chat::{QUEST_DONE, QUEST_RUNNING};
 use super::quest_walk::{Outcome, StepPlan};
 
@@ -58,20 +57,6 @@ pub(super) fn run_mode(objective: &str) -> Option<&str> {
         .filter(|prefix| prefix.eq_ignore_ascii_case(RUN_OBJECTIVE_PREFIX))
         .and_then(|_| objective.get(RUN_OBJECTIVE_PREFIX.len()..))
         .filter(|mode| !mode.is_empty())
-}
-
-/// The slice stem of the encounter whose success ends `script`'s last boss task: the event task
-/// with the highest done count among the encounter successes.
-fn last_boss_stem(script: &ExpeditionScript) -> Option<&'static str> {
-    script
-        .event_tasks
-        .iter()
-        .filter_map(|task| match task.event {
-            TaskEvent::EncounterSucceeded(slice) => Some((task.done, slice)),
-            _ => None,
-        })
-        .max_by_key(|(done, _)| *done)
-        .map(|(_, slice)| slice)
 }
 
 /// The targets of `encounter`'s bosses: each target that a top stage's `SliceDestroyed`
@@ -160,13 +145,12 @@ impl SimWorld {
     /// The encounter of the running expedition's last boss task.
     fn last_boss_encounter(&self) -> Option<&Encounter> {
         let (script, _) = self.expedition_run()?;
-        let stem = last_boss_stem(script)?;
         self.dungeon_run
             .as_ref()?
             .script()
             .encounters
             .iter()
-            .find(|encounter| slice_stem(&encounter.slice).eq_ignore_ascii_case(stem))
+            .find(|encounter| slice_stem(&encounter.slice).eq_ignore_ascii_case(script.last_boss))
     }
 
     /// The encounter whose boss the run of this sim fights next: the expedition's last boss
@@ -396,7 +380,6 @@ impl SimWorld {
 pub(super) mod tests {
     use nw_world::dungeon_scripts::{Spawn, Stage, StageObjective, Target, TargetMob};
 
-    use super::super::expedition_scripts::expedition_script;
     use super::*;
 
     #[test]
@@ -405,15 +388,6 @@ pub(super) mod tests {
         assert_eq!(run_mode("RUN:DungeonAmrine"), Some("DungeonAmrine"));
         assert_eq!(run_mode("run:"), None);
         assert_eq!(run_mode("04A_Side02_06_Amrine"), None);
-    }
-
-    /// Amrine's last boss task is the boss encounter's success (task 12), not its stage 3.
-    #[test]
-    fn the_last_boss_task_names_the_last_boss_encounter() {
-        let amrine = expedition_script("DungeonAmrine").expect("Amrine");
-        assert_eq!(last_boss_stem(amrine), Some("dg_enc_windsward_00_boss"));
-        let dynasty = expedition_script("DungeonEbonscale00").expect("Dynasty");
-        assert_eq!(last_boss_stem(dynasty), Some("dg_enc_ebonscale_00_empress"));
     }
 
     /// A player farther than a gather's reach from the end chest walks there first (live Amrine

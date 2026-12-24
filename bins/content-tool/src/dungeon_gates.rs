@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::dungeon_gates::{
-    DungeonGates, EntityComponent, Gate, GateLevel, GateVariation, ScriptOwner, SliceEntity,
+    DungeonGates, EntityComponent, Gate, GateLevel, GateVariation, ScriptOwner, ScriptPlace,
+    SliceEntity,
 };
 use nw_content::layout::{ContentLayout, DUNGEON_GATES};
 use nw_content::level_scripts::{ListKind, SCRIPT_LISTS, ScriptList};
@@ -114,6 +115,8 @@ struct Spawns<'a> {
     script: usize,
     /// The variant it spawns its slice in.
     variant: Option<&'a str>,
+    /// It spawns when the level starts.
+    stands: bool,
 }
 
 impl Spawns<'_> {
@@ -128,6 +131,7 @@ impl Spawns<'_> {
             position: position_of(self.placed),
             yaw_deg,
             script: self.script,
+            stands: self.stands,
             ..Gate::default()
         }
     }
@@ -160,30 +164,28 @@ impl Reader<'_> {
         }
     }
 
-    /// The slices of the list `list` of level script `script`, each as a gate at the origin.
+    /// The slices that the references `list` of level script `script` name, each as a gate at the
+    /// origin.
     fn listed_slices(
         &mut self,
-        list: &Element,
-        script: &str,
+        slices: Vec<AssetRef>,
     ) -> Result<Vec<Gate>, DungeonScriptsBuildError> {
         let mut gates = Vec::new();
-        for element in &list.children {
-            let slice =
-                asset(Some(element)).map_err(|source| DungeonScriptsBuildError::Script {
-                    path: script.to_owned(),
-                    source,
-                })?;
-            let Some(slice) = slice else {
-                continue;
-            };
+        for slice in slices {
             let at_origin = Spawns {
                 name: "",
                 entity: 0,
                 placed: &Transform::default(),
                 script: 0,
                 variant: None,
+                stands: false,
             };
             let gate = match self.script(&slice.path)? {
+                // The level's encounters hold it ([`listed_encounters`]).
+                Some(spawned) if spawned.manager().is_some() => Some(Gate {
+                    asset: slice.guid,
+                    ..at_origin.gate()
+                }),
                 Some(spawned) => self.gate(&at_origin, &slice, &spawned)?,
                 None => None,
             };
@@ -195,6 +197,25 @@ impl Reader<'_> {
             }));
         }
         Ok(gates)
+    }
+
+    /// Notes in `noted` the replicated entities of the encounter slice `spawned` at `path`, once.
+    fn note_encounter(
+        &mut self,
+        noted: &mut BTreeMap<String, Vec<SliceEntity>>,
+        path: &str,
+        spawned: &SliceScript,
+    ) -> Result<(), DungeonScriptsBuildError> {
+        if noted.contains_key(path) {
+            return Ok(());
+        }
+        let entities = self.slice_entities(spawned)?;
+        if !entities.is_empty() {
+            self.report.encounter_slices += 1;
+            self.report.encounter_entities += entities.len();
+            noted.insert(path.to_owned(), entities);
+        }
+        Ok(())
     }
 
     /// The gate that `spawns` makes of `slice`, read as `spawned`, when the slice is gate-like.
@@ -317,7 +338,7 @@ impl Reader<'_> {
 /// its element.
 fn script_lists<'a>(
     root: &'a Element,
-    scripts: &[ScriptOwner],
+    scripts: &[&ScriptEntity],
 ) -> Vec<(&'static ScriptList, &'a Element)> {
     let data = lowercase_crc32(SCRIPT_DATA_FIELD);
     let fields: Vec<&Element> = descendants(root)
@@ -327,12 +348,84 @@ fn script_lists<'a>(
         .collect();
     SCRIPT_LISTS
         .iter()
-        .filter(|list| scripts.iter().any(|owner| owner.script == list.script))
+        .filter(|list| {
+            let mut names = scripts.iter().filter_map(|owner| owner.script.as_ref());
+            names.any(|own| own.name == list.script)
+        })
         .filter_map(|list| {
             let crc = lowercase_crc32(list.field);
             let element = fields.iter().find(|field| field.name_crc == Some(crc))?;
             Some((list, *element))
         })
+        .collect()
+}
+
+/// The slices that `element`, a list of kind `kind` of the slice at `path`, holds.
+fn listed_assets(
+    kind: ListKind,
+    element: &Element,
+    path: &str,
+) -> Result<Vec<AssetRef>, DungeonScriptsBuildError> {
+    let references = match kind {
+        ListKind::Names => &[],
+        ListKind::Slice => std::slice::from_ref(element),
+        ListKind::Slices => element.children.as_slice(),
+    };
+    let assets = references.iter().filter_map(|reference| {
+        let slice = asset(Some(reference));
+        slice
+            .map_err(|source| DungeonScriptsBuildError::Script {
+                path: path.to_owned(),
+                source,
+            })
+            .transpose()
+    });
+    assets.collect()
+}
+
+/// The encounter slices of `source` that the level slice at `path` gives its scripts `scripts`:
+/// a script puts one at a spawner that has no slice of its own (Observed: `FUN_14116e180` puts
+/// the one of `statueAssets` at two of the `Statue_Random_` places of the Monarch's Bluffs raid
+/// and that of `propstatueAssets` at the others).
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when a slice cannot be read.
+pub(crate) fn listed_encounters(
+    source: &mut impl SliceSource,
+    path: &str,
+    scripts: &[&ScriptEntity],
+    missing: &mut Vec<String>,
+) -> Result<Vec<(AssetRef, Arc<SliceScript>)>, DungeonScriptsBuildError> {
+    let Some(root) = source.root(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut encounters = Vec::new();
+    for (list, element) in script_lists(&root, scripts) {
+        for slice in listed_assets(list.kind, element, path)? {
+            let spawned = read_script(source, &slice.path, missing)?;
+            encounters.extend(
+                spawned
+                    .filter(|spawned| spawned.manager().is_some())
+                    .map(|spawned| (slice, spawned)),
+            );
+        }
+    }
+    Ok(encounters)
+}
+
+/// The names of the spawners of `script` under its entity `group`, at any depth.
+fn spawners_under(script: &SliceScript, group: u64) -> Vec<String> {
+    let above = |entity: &ScriptEntity| entity.parent.and_then(|parent| script.entity(parent));
+    let spawners = script.entities.iter().filter(|own| own.spawner.is_some());
+    spawners
+        .filter(|own| {
+            std::iter::successors(above(own), |entity| above(entity))
+                // A parent chain longer than the slice is a loop.
+                .take(script.entities.len())
+                .any(|entity| entity.id == group)
+        })
+        .map(|own| own.name.clone())
         .collect()
 }
 
@@ -394,8 +487,14 @@ pub fn build_dungeon_gates(
             ..GateLevel::default()
         };
         let scripts = level_script.scripts();
+        let missing = &mut Vec::new();
+        let given =
+            listed_encounters(&mut reader.assets.slices, &script.script, &scripts, missing)?;
+        for (slice, spawned) in given {
+            reader.note_encounter(&mut encounter_entities, &slice.path, &spawned)?;
+        }
         if let Some(root) = reader.assets.slices.root(&script.script)? {
-            for (list, element) in script_lists(&root, &level.scripts) {
+            for (list, element) in script_lists(&root, &scripts) {
                 match list.kind {
                     ListKind::Names => {
                         let names = element.children.iter();
@@ -404,26 +503,41 @@ pub fn build_dungeon_gates(
                             .script_names
                             .insert(list.field.to_owned(), names.map(str::to_owned).collect());
                     }
-                    ListKind::Slices => {
+                    ListKind::Slices | ListKind::Slice => {
                         level.script_slices.insert(
                             list.field.to_owned(),
-                            reader.listed_slices(element, &script.script)?,
+                            reader.listed_slices(listed_assets(
+                                list.kind,
+                                element,
+                                &script.script,
+                            )?)?,
                         );
                     }
                 }
             }
         }
         for entity in &level_script.entities {
+            let placed = script.placement.then(&level_script.placement_of(entity.id));
             let Some(spawner) = &entity.spawner else {
+                if entity.script.is_none() && !entity.name.is_empty() {
+                    level.places.push(ScriptPlace {
+                        script: level_script.script_of(&scripts, entity.id),
+                        name: entity.name.clone(),
+                        position: position_of(&placed),
+                        group: spawners_under(&level_script, entity.id),
+                    });
+                }
                 continue;
             };
-            let placed = script.placement.then(&level_script.placement_of(entity.id));
             let spawns = Spawns {
                 name: &entity.name,
                 entity: entity.id,
                 placed: &placed,
                 script: level_script.script_of(&scripts, entity.id),
                 variant: spawner.variant.as_deref(),
+                stands: !entity.stays_inactive
+                    && (spawner.on_initialize
+                        || entity.rules.is_some_and(|rules| rules.spawn_on_enable)),
             };
             let Some(slice) = &spawner.slice else {
                 // The script gives this spawner a slice of its lists.
@@ -435,15 +549,11 @@ pub fn build_dungeon_gates(
             let Some(spawned) = reader.script(&slice.path)? else {
                 continue;
             };
+            let own = spawned.scripts().into_iter();
+            let own = own.filter_map(|entity| entity.script.as_ref());
+            level.object_scripts.extend(own.map(|own| own.name.clone()));
             if spawned.manager().is_some() {
-                if !encounter_entities.contains_key(&slice.path) {
-                    let entities = reader.slice_entities(&spawned)?;
-                    if !entities.is_empty() {
-                        reader.report.encounter_slices += 1;
-                        reader.report.encounter_entities += entities.len();
-                        encounter_entities.insert(slice.path.clone(), entities);
-                    }
-                }
+                reader.note_encounter(&mut encounter_entities, &slice.path, &spawned)?;
                 continue;
             }
             if spawned.loot_table().is_some() || spawned.variant().is_some() {

@@ -31,7 +31,8 @@
 //! A script that runs under the main one (a puzzle's piece) has its state on the level's own
 //! object ([`super::expedition_mode`]); a player's use of that object goes to the nearest piece.
 //!
-//! A level without a script, or whose script fails: every gate is open and no blocker spawns,
+//! A level without a script, whose script fails, or whose script waits for an object's own script
+//! ([`super::level_scripts`]): every gate is open and no blocker spawns,
 //! so a run can never be blocked (Inferred).
 //!
 //! While a gate stands, its slice's solids stand in every player's ground, those of its state
@@ -59,6 +60,7 @@ use nw_sim_core::slayer_script::levels::{
     DEPLETED, HEALTHY, LOCKED, LevelAction, LevelEvent, Name, WHOLE,
 };
 use nw_world::collision::{Body, SliceState};
+use nw_world::dungeon_scripts::START_AREA_ENTITY;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::amount_of;
@@ -67,7 +69,7 @@ use super::dungeon_script::DungeonRun;
 use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
 use super::gathering::GATHER_REACH_M;
-use super::level_scripts::{ScriptEvent, ScriptRun};
+use super::level_scripts::{Roster, ScriptEvent, ScriptRun};
 use super::{INTERACTION_ACCEPTED, Player, SimWorld, gather_answer};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -718,6 +720,8 @@ pub(super) struct LevelGates {
     struck: Vec<(usize, Position)>,
     /// The volumes players' attacks met since the last step, with the player.
     strikes: Vec<(usize, u64)>,
+    /// The players of the run, by their participant numbers.
+    roster: Roster,
     /// The gates the players broke since the last step.
     broke: Vec<usize>,
     /// The solids of the standing gates.
@@ -750,6 +754,7 @@ impl LevelGates {
             running: Vec::new(),
             struck: Vec::new(),
             strikes: Vec::new(),
+            roster: Roster::default(),
             broke: Vec::new(),
             slices: level
                 .script_slices
@@ -1107,7 +1112,10 @@ impl LevelGates {
             | LevelAction::Despawn(object)
             | LevelAction::SetState { object, .. }
             | LevelAction::SetUsable { object, .. }
-            | LevelAction::Switch { object, .. }) = *action;
+            | LevelAction::Switch { object, .. }) = *action
+            else {
+                continue;
+            };
             // Two gates of a level can have one name: the script means both.
             for (gate, live) in self.gates.iter_mut().enumerate() {
                 if live.name != object || live.def.script != *script {
@@ -1160,10 +1168,7 @@ impl LevelGates {
                             live.interact(state).into_iter().collect(),
                         );
                     }
-                    LevelAction::Spawn { .. }
-                    | LevelAction::Despawn(_)
-                    | LevelAction::SetUsable { .. }
-                    | LevelAction::Switch { .. } => {}
+                    _ => {}
                 }
             }
         }
@@ -1268,6 +1273,12 @@ impl SimWorld {
             .and_then(|scripts| ScriptRun::new(scripts, level, salt));
         let rules = scripts.map_or(GateRules::Open, |run| GateRules::Scripts(Box::new(run)));
         self.spawn_gates(level, rules, salt);
+    }
+
+    /// Whether a script of the game drives the level.
+    pub(super) fn has_level_script(&self) -> bool {
+        let gates = self.dungeon_gates.as_ref();
+        gates.is_some_and(|gates| matches!(gates.rules, GateRules::Scripts(_)))
     }
 
     /// The gates of `level` with their `rules`, their ids salted with `salt`, in the world.
@@ -1403,15 +1414,13 @@ impl SimWorld {
 
     /// The gates' part of the tick at `now_ms`, after `run`'s step: what the players did with
     /// the gates, then the level's scripts.
-    pub(super) fn tick_gates(&mut self, run: &DungeonRun, now_ms: u64) {
+    pub(super) fn tick_gates(&mut self, run: &mut DungeonRun, now_ms: u64) {
         let Some(mut gates) = self.dungeon_gates.take() else {
             return;
         };
-        let people = self.level_people();
-        let participant = |number: u64| {
-            let index = people.iter().position(|person| person.number == number)?;
-            u32::try_from(index).ok()
-        };
+        let mut roster = std::mem::take(&mut gates.roster);
+        let people = self.level_people(&mut roster);
+        let participant = |number: u64| roster.participant(number);
         let standing: Vec<[f32; 3]> = people
             .iter()
             .filter(|person| !person.dead)
@@ -1432,18 +1441,31 @@ impl SimWorld {
                     .into_iter()
                     .map(|event| (None, event)),
             );
+            if sight.entered(lowercase_crc32(START_AREA_ENTITY)) {
+                self.start_run_clock();
+            }
             let step = scripts.step(&sight, &events, now_ms);
             if self.level_object_ref().is_some() {
                 level_members = scripts.changed_members();
             }
+            self.follow_level_script(scripts.main_state(), scripts.objective());
+            if let Ok(actions) = &step {
+                self.move_by_script(scripts.moves(actions, &roster), now_ms);
+            }
             changes.extend(match step {
-                Ok(actions) => gates.act(&actions, now_ms),
+                Ok(actions) => {
+                    self.act_on_run(&actions, &roster);
+                    run.follow_script(&actions, scripts.at_last_state());
+                    gates.act(&actions, now_ms)
+                }
                 Err(error) => {
                     tracing::error!(%error, "the level script failed: every gate opens");
+                    run.go_on_without_script();
                     gates.open_all(now_ms)
                 }
             });
         }
+        gates.roster = roster;
         self.dungeon_gates = Some(gates);
         self.apply_gate_changes(changes);
         self.change_level_object(level_members);

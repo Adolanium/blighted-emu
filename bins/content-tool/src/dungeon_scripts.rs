@@ -46,6 +46,7 @@ use nw_world::spawner_slices::SpawnerSlice;
 
 use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
+use crate::dungeon_gates::listed_encounters;
 use crate::roads::without_azcs;
 
 /// The pak folder of the catacombs gameplay tiles.
@@ -1220,6 +1221,7 @@ pub fn build_level(
         ..LevelScript::default()
     };
     let scripts = level_script.scripts();
+    let given = listed_encounters(source, script, &scripts, &mut report.missing_slices)?;
     for entity in &level_script.entities {
         if entity.trigger_area || entity.detects {
             let place = affine_of(&placement.then(&level_script.placement_of(entity.id)));
@@ -1302,6 +1304,20 @@ pub fn build_level(
                     report.grouped_encounters += 1;
                     level.encounters.push(encounter);
                 }
+            }
+        } else if spawner.alias.is_none() {
+            for (slice, spawned_script) in &given {
+                let encounter = build_encounter(
+                    source,
+                    mobs,
+                    report,
+                    (entity, &slice.path, spawned_script, own_place),
+                    points,
+                )?;
+                level.encounters.push(Encounter {
+                    given: Some(slice.guid),
+                    ..encounter
+                });
             }
         }
     }
@@ -1615,6 +1631,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
             arena: None,
+            given: None,
         })
     }
 

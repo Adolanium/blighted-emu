@@ -43,6 +43,8 @@ pub enum ListKind {
     Names,
     /// Slices the script spawns itself.
     Slices,
+    /// One slice the script spawns itself: the field is no list.
+    Slice,
 }
 
 /// A list a level slice gives its script.
@@ -70,10 +72,14 @@ const fn list(script: &'static str, field: &'static str, place: i64, kind: ListK
 const REEKWATER: &str = "DungeonReekwater00";
 const MONARCH: &str = "RaidMonarchsBluffs00";
 const SHATTERMTN: &str = "DungeonShatterMtn00";
+const BRIMSTONE: &str = "DungeonBrimstoneSands00";
+const CUTLASS: &str = "DungeonCutlassKeys00";
+const CUTLASS_RAID: &str = "RaidCutlassKeys00";
 
 /// The lists of the scripts' data (Observed: the data classes register these fields in
-/// `FUN_1402a8510`, `FUN_141160da0` and `FUN_1461feca0`).
-pub const SCRIPT_LISTS: [ScriptList; 13] = [
+/// `FUN_1402a8510`, `FUN_141160da0`, `FUN_1461feca0`, `FUN_14605aff0`, `FUN_1402deed0` and
+/// `FUN_140f945a0`; no other level slice of the build fills a field).
+pub const SCRIPT_LISTS: [ScriptList; 20] = [
     list(REEKWATER, "glyphAssets", 0x190, ListKind::Slices),
     list(REEKWATER, "solutionSet1", 0x1B0, ListKind::Names),
     list(REEKWATER, "solutionSet2", 0x1D0, ListKind::Names),
@@ -87,6 +93,18 @@ pub const SCRIPT_LISTS: [ScriptList; 13] = [
     list(SHATTERMTN, "statue02Locations", 0x158, ListKind::Names),
     list(SHATTERMTN, "statue03Locations", 0x178, ListKind::Names),
     list(SHATTERMTN, "statue04Locations", 0x198, ListKind::Names),
+    list(
+        BRIMSTONE,
+        "detectionVolumeTriggeredDoors",
+        0x110,
+        ListKind::Names,
+    ),
+    list(CUTLASS, "lightningTrapPattern1", 0x120, ListKind::Names),
+    list(CUTLASS, "lightningTrapPattern2", 0x140, ListKind::Names),
+    list(CUTLASS, "lightningTrapPattern3", 0x160, ListKind::Names),
+    list(CUTLASS, "lightningTrapPattern4", 0x180, ListKind::Names),
+    list(CUTLASS, "lightningStrikeAsset", 0x1A0, ListKind::Slice),
+    list(CUTLASS_RAID, "MushroomInfectionList", 0xE0, ListKind::Names),
 ];
 
 /// The script module of a level.

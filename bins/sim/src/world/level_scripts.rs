@@ -3,9 +3,13 @@
 //! sim shows them of the run, and what it tells them. What they do to the level's objects goes
 //! to the gates ([`super::gates`]).
 //!
-//! The scripts also ask for things the sim has code of its own for: the tasks of an expedition
-//! ([`super::expedition_mode`]), the encounters' starts ([`super::dungeon_script`]), the respawn
-//! points, the music. The runner does nothing for those entries.
+//! The level's main script also runs the objective of an expedition or a trial: its tasks, the
+//! task that waits (its state), the flags and the effects of the players, the clock of a scored
+//! run and the run's end go to the game mode entity ([`super::expedition_mode`]).
+//!
+//! The scripts also ask for things the sim has code of its own for: the encounters' stages
+//! ([`super::dungeon_script`]), the respawn points, the music. The runner does nothing for those
+//! entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,11 +21,13 @@ use nw_messages::{BundleMember, InteractState, MemberState};
 use nw_sim_core::Position;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::levels::{
-    ENCOUNTER_COMPLETED, LevelAction, LevelEvent, LevelRunner, LevelView, Name, Participant, Status,
+    ENCOUNTER_COMPLETED, LevelAction, LevelEvent, LevelObjective, LevelRunner, LevelView, Name,
+    Participant, Status,
 };
 
 use super::dungeon_script::DungeonRun;
 use super::level_doors::SLAYER_SCRIPT_TYPE_INDEX;
+use super::script_facts::held_status_effects;
 use super::{Body, Player, SimWorld, Vitals};
 
 /// The longest step a script takes, seconds: a sim that stood still does not run it in one jump.
@@ -29,16 +35,37 @@ const LONGEST_STEP_S: f32 = 1.0;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 
+/// The players of a level's run by their participant numbers, in arrival order: a player keeps
+/// its number while it is away.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Roster(Vec<u64>);
+
+impl Roster {
+    /// The participant number of player `player`.
+    pub(super) fn participant(&self, player: u64) -> Option<u32> {
+        let place = self.0.iter().position(|held| *held == player)?;
+        u32::try_from(place).ok()
+    }
+
+    /// The player with participant number `participant`.
+    pub(super) fn player(&self, participant: u32) -> Option<u64> {
+        self.0.get(usize::try_from(participant).ok()?).copied()
+    }
+}
+
 /// A player of the run, as its script and its gates see it.
 #[derive(Debug, Clone)]
 pub(super) struct LevelPerson {
     /// Its number.
     pub(super) number: u64,
+    /// Its participant number.
+    participant: u32,
     /// Where it is.
     pub(super) at: [f32; 3],
     /// It is dead.
     pub(super) dead: bool,
     statuses: BTreeSet<Status>,
+    effects: BTreeSet<Name>,
 }
 
 /// What one script of the level hears: the script by its place in [`GateLevel::scripts`], or
@@ -96,6 +123,11 @@ impl Run {
     }
 }
 
+/// The scripts of objects that no level script waits for: they give achievements, lock loot and
+/// animate NPCs. The others are the pillars, the fountains and the maze pieces of the Cutlass Keys
+/// raid (Observed: `FUN_140f9bc30` waits until the scripts of two pillars lock them).
+const SIDE_SCRIPTS: [&str; 3] = ["AchievementEvents", "LootLockEvents", "NpcAnimationManager"];
+
 /// The number of a script that has no state yet.
 const NO_STATE: u32 = 0;
 /// The first slot of a script's replicated state, and its child `curScriptStateId`.
@@ -119,6 +151,8 @@ fn script_state_body(state: u32) -> Vec<u8> {
 pub(super) struct ScriptRun {
     runs: Vec<Run>,
     watch: EncounterWatch,
+    /// The places of the level, by the script they stand under and their name.
+    places: BTreeMap<(usize, Name), [f32; 3]>,
     /// Whether each entity a script switched is on: one script asks what another switched
     /// (Observed: the dial puzzle of the Empyrean Forge asks whether the plate the main script
     /// switches off is `Entity_Disabled`).
@@ -127,20 +161,26 @@ pub(super) struct ScriptRun {
 }
 
 impl ScriptRun {
-    /// The scripts of `level`; `None` when it has none, or one does not build (logged).
+    /// The scripts of `level`; `None` when it has none, one does not build, or they wait for the
+    /// script of an object, which does not run here (logged).
     pub(super) fn new(
         scripts: &'static LevelScripts,
         level: &GateLevel,
         seed: u64,
     ) -> Option<Self> {
+        let mut objects = level.object_scripts.iter();
+        if let Some(script) = objects.find(|own| !SIDE_SCRIPTS.contains(&own.as_str())) {
+            tracing::warn!(level = %level.script_slice, %script, "the script of an object does not run: the level goes without its scripts");
+            return None;
+        }
         let mut runs = Vec::new();
-        for owner in &level.scripts {
+        for (script, owner) in level.scripts.iter().enumerate() {
             let name = &owner.script;
             let Some(module) = scripts.module(lowercase_crc32(name)) else {
                 tracing::warn!(script = %name, "the level script table has no such script");
                 return None;
             };
-            match LevelRunner::new(scripts, module, &owner.name, level, seed) {
+            match LevelRunner::new(scripts, module, level, script, seed) {
                 Ok(runner) => runs.push(Run {
                     runner,
                     name: lowercase_crc32(&owner.name),
@@ -155,8 +195,13 @@ impl ScriptRun {
                 }
             }
         }
+        let places = level.places.iter();
+        let places = places
+            .map(|place| ((place.script, lowercase_crc32(&place.name)), place.position))
+            .collect();
         (!runs.is_empty()).then(|| Self {
             runs,
+            places,
             watch: EncounterWatch::default(),
             switched: BTreeMap::new(),
             last_ms: None,
@@ -221,6 +266,25 @@ impl ScriptRun {
         Ok(actions)
     }
 
+    /// The players of `roster` that `actions` move, each with its new place.
+    pub(super) fn moves(
+        &self,
+        actions: &[(usize, LevelAction)],
+        roster: &Roster,
+    ) -> Vec<(u64, Position)> {
+        let moved = |(script, action): &(usize, LevelAction)| {
+            let LevelAction::MoveTo { participant, place } = *action else {
+                return None;
+            };
+            let Some([x, y, z]) = self.places.get(&(*script, place)).copied() else {
+                tracing::warn!(place, "the level script moves a player to an unknown place");
+                return None;
+            };
+            Some((roster.player(participant)?, Position { x, y, z }))
+        };
+        actions.iter().filter_map(moved).collect()
+    }
+
     /// The states of the scripts that changed since the last call, for the level's own object.
     pub(super) fn changed_members(&mut self) -> Vec<BundleMember> {
         self.runs
@@ -243,6 +307,24 @@ impl ScriptRun {
             .filter(|(_, away)| *away <= reach_m)
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(script, _)| script)
+    }
+
+    /// The state number of the level's main script: how many tasks of its objective are done.
+    pub(super) fn main_state(&self) -> Option<u32> {
+        self.runs.first()?.state.map(|(number, _)| number)
+    }
+
+    /// Whether the level's main script is in the last state this run has.
+    pub(super) fn at_last_state(&self) -> bool {
+        self.runs.first().is_some_and(|run| {
+            run.state
+                .is_some_and(|(number, _)| run.runner.is_last(number))
+        })
+    }
+
+    /// The objective of the level's main script.
+    pub(super) fn objective(&self) -> Option<&LevelObjective> {
+        self.runs.first().map(|run| run.runner.objective())
     }
 
     /// The name of the entity that runs script `script`.
@@ -271,6 +353,13 @@ pub(super) struct LevelSight {
 }
 
 impl LevelSight {
+    /// A player stands in volume `name` of the level, which is on.
+    pub(super) fn entered(&self, name: Name) -> bool {
+        self.areas
+            .iter()
+            .any(|area| area.name == name && !area.off && !area.inside.is_empty())
+    }
+
     /// What script `script` sees.
     fn view_of(&self, script: usize) -> LevelView {
         let areas = || self.areas.iter().filter(move |area| area.script == script);
@@ -355,9 +444,10 @@ impl EncounterWatch {
 }
 
 impl SimWorld {
-    /// The players of the run, by number: a player's place in the list is its participant
-    /// number.
-    pub(super) fn level_people(&mut self) -> Vec<LevelPerson> {
+    /// The players here now; a new one goes into `roster`.
+    pub(super) fn level_people(&mut self, roster: &mut Roster) -> Vec<LevelPerson> {
+        let content = std::sync::Arc::clone(&self.content);
+        let rules = &content.status_effects;
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
         let mut people: Vec<LevelPerson> = query
             .iter(&self.world)
@@ -365,7 +455,7 @@ impl SimWorld {
                 let at = body.motion.position();
                 let dead = vitals.fallen() && !vitals.downed();
                 let statuses = [
-                    (Status::Active, true),
+                    (Status::Active, vitals.spawned),
                     (Status::Connected, true),
                     (Status::Dead, dead),
                     (Status::DeathsDoor, vitals.downed()),
@@ -373,6 +463,7 @@ impl SimWorld {
                 ];
                 LevelPerson {
                     number: player.number,
+                    participant: 0,
                     at: [at.x, at.y, at.z],
                     dead,
                     statuses: statuses
@@ -380,10 +471,21 @@ impl SimWorld {
                         .filter(|(_, has)| *has)
                         .map(|(status, _)| status)
                         .collect(),
+                    effects: held_status_effects(&player.status_effects, rules)
+                        .into_iter()
+                        .map(|held| held.id)
+                        .collect(),
                 }
             })
             .collect();
         people.sort_unstable_by_key(|person| person.number);
+        for person in &mut people {
+            person.participant = roster.participant(person.number).unwrap_or_else(|| {
+                roster.0.push(person.number);
+                // A run holds a handful of players.
+                u32::try_from(roster.0.len() - 1).unwrap_or(u32::MAX)
+            });
+        }
         people
     }
 
@@ -421,23 +523,17 @@ impl SimWorld {
                     script: area.script,
                     name: lowercase_crc32(&area.name),
                     off: area.off,
-                    inside: (0_u32..)
-                        .zip(people)
-                        .filter(|(_, person)| meets(person))
-                        .map(|(participant, _)| participant)
+                    inside: people
+                        .iter()
+                        .filter(|person| meets(person))
+                        .map(|person| person.participant)
                         .collect(),
                 }
             })
             .collect();
         LevelSight {
             common: LevelView {
-                participants: people
-                    .iter()
-                    .map(|person| Participant {
-                        character: person.number,
-                        statuses: person.statuses.clone(),
-                    })
-                    .collect(),
+                participants: participants_of(people),
                 encounters,
                 mutation: self
                     .instance_run
@@ -453,8 +549,27 @@ impl SimWorld {
     }
 }
 
+/// `people` by their participant numbers, with an empty place for each player that is away.
+fn participants_of(people: &[LevelPerson]) -> Vec<Participant> {
+    let mut participants = Vec::new();
+    for person in people {
+        let place = person.participant as usize;
+        if participants.len() <= place {
+            participants.resize(place + 1, Participant::default());
+        }
+        participants[place] = Participant {
+            character: person.number,
+            statuses: person.statuses.clone(),
+            effects: person.effects.clone(),
+        };
+    }
+    participants
+}
+
 #[cfg(test)]
 mod tests {
+    use nw_sim_core::slayer_script::levels::GONE;
+
     use super::*;
 
     const DOOR_AREA: Name = 7;
@@ -484,6 +599,74 @@ mod tests {
         );
     }
 
+    /// The first player left and the second one plays on: it keeps its participant number.
+    #[test]
+    fn a_volume_that_is_off_is_not_entered() {
+        let mut area = SeenArea {
+            script: 0,
+            name: DOOR_AREA,
+            off: false,
+            inside: [0].into(),
+        };
+        let entered = |area: &SeenArea| {
+            let sight = LevelSight {
+                areas: vec![area.clone()],
+                ..LevelSight::default()
+            };
+            sight.entered(DOOR_AREA)
+        };
+        assert!(entered(&area));
+        area.off = true;
+        assert!(!entered(&area));
+        area.off = false;
+        area.inside.clear();
+        assert!(!entered(&area), "nobody is there");
+    }
+
+    /// A script moves a player to a place under its own entity.
+    #[test]
+    fn a_script_moves_a_player_to_a_place_of_its_own() {
+        const PLAYER: u64 = 8;
+        const AT: [f32; 3] = [1.0, 2.0, 3.0];
+        let run = ScriptRun {
+            runs: Vec::new(),
+            watch: EncounterWatch::default(),
+            places: [((PIECE, DOOR_AREA), AT)].into(),
+            switched: BTreeMap::new(),
+            last_ms: None,
+        };
+        let to = LevelAction::MoveTo {
+            participant: 0,
+            place: DOOR_AREA,
+        };
+        let roster = Roster(vec![PLAYER]);
+        let [x, y, z] = AT;
+        let moves = run.moves(&[(PIECE, to), (0, to), (PIECE, LevelAction::Won)], &roster);
+        assert_eq!(moves, [(PLAYER, Position { x, y, z })]);
+    }
+
+    #[test]
+    fn a_player_keeps_its_participant_number() {
+        const LEFT: u64 = 5;
+        const STAYS: u64 = 3;
+        const STRANGER: u64 = 9;
+        let roster = Roster(vec![LEFT, STAYS]);
+        assert_eq!(roster.participant(STAYS), Some(1));
+        assert_eq!(roster.player(1), Some(STAYS));
+        assert_eq!(roster.participant(STRANGER), None);
+        let person = LevelPerson {
+            number: STAYS,
+            participant: 1,
+            at: [0.0; 3],
+            dead: false,
+            statuses: BTreeSet::new(),
+            effects: BTreeSet::new(),
+        };
+        let participants = participants_of(&[person]);
+        let characters = participants.iter().map(|participant| participant.character);
+        assert_eq!(characters.collect::<Vec<_>>(), [GONE, STAYS]);
+    }
+
     #[test]
     fn a_script_state_is_one_byte_on_the_wire() {
         assert_eq!(script_state_body(3), [1, 1, 3]);
@@ -495,22 +678,36 @@ mod tests {
 mod local_tests {
     use std::sync::OnceLock;
 
-    use nw_content::dungeon_gates::DungeonGates;
+    use nw_content::dungeon_gates::{DungeonGates, Gate};
     use nw_content::layout::repo_layout;
     use nw_content::player_script::PlayerScript;
-    use nw_sim_core::slayer_script::levels::{DEPLETED, HEALTHY, WHOLE};
-    use nw_world::dungeon_scripts::DungeonScripts;
+    use nw_sim_core::slayer_script::levels::{DEPLETED, HEALTHY, LOCKED, WHOLE};
+    use nw_world::dungeon_scripts::{DungeonScripts, Encounter, LevelScript};
 
+    use super::super::expedition_mode::slice_stem;
+    use nw_content::bundle::ContentBundle;
+    use nw_content::gathering::{GatherEffects, GatherRules};
+    use nw_sim_core::slayer_script::levels::SliceId;
+
+    use super::super::expedition_scripts::EXPEDITION_SCRIPTS;
     use super::*;
 
     const STEP_MS: u64 = 500;
     const PLAYER: u64 = 7;
     /// The steps a test player waits before it tries the next thing.
     const PATIENCE: u32 = 6;
+    /// The start of the vitals ids of what the players defend.
+    const DEFENDED: &str = "DefendAlly_";
+    /// The steps it stays in an area when nothing else is left: some fill a bar.
+    const LONG_STAY: u32 = 240;
+    /// The pieces of a dial puzzle.
+    const PIECES: usize = 3;
     /// The places of a puzzle's piece.
     const PLACES: u32 = 4;
     /// How often it tries everything in one state before it gives up.
-    const ROUNDS: u32 = 3;
+    const ROUNDS: u32 = 2;
+    /// The state of an object the script took away.
+    const GONE: Name = 0;
     const FORGE: &str = "DungeonGreatCleave01";
 
     fn tables() -> &'static (LevelScripts, DungeonGates, DungeonScripts) {
@@ -524,6 +721,35 @@ mod local_tests {
                 DungeonScripts::load(&layout).expect("the dungeon scripts"),
             )
         })
+    }
+
+    /// The gather rules of the install, and the effects that a gather takes: a player carries
+    /// what gives one of them.
+    fn gather_rules() -> &'static (GatherRules, BTreeSet<Name>) {
+        static RULES: OnceLock<(GatherRules, BTreeSet<Name>)> = OnceLock::new();
+        RULES.get_or_init(|| {
+            let bundle = ContentBundle::load(&repo_layout()).expect("the content tables");
+            let rules = GatherRules::from_tables(&bundle.tables);
+            let rows = bundle.tables.gatherable_data.iter();
+            let carried = rows
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    rules
+                        .of(lowercase_crc32(&row.gatherable_id))
+                        .effects
+                        .consumed
+                })
+                .collect();
+            (rules, carried)
+        })
+    }
+
+    /// The column of a volume's place that holds its middle.
+    const PLACE: usize = 3;
+
+    fn distance(from: [f32; 3], to: [f32; 3]) -> f32 {
+        let [x, y, z] = [0, 1, 2].map(|axis| from[axis] - to[axis]);
+        x.hypot(y).hypot(z)
     }
 
     /// What a test player does to a level.
@@ -540,6 +766,19 @@ mod local_tests {
         sight: LevelSight,
         now_ms: u64,
         done: Vec<(usize, LevelAction)>,
+        /// The objects the scripts spawned, by the last state each took.
+        states: BTreeMap<(usize, Name), Name>,
+        /// The slices the scripts gave objects.
+        given: BTreeMap<(usize, Name), SliceId>,
+        /// The encounters the script spawned that wait for a fight.
+        waiting: BTreeSet<Name>,
+        /// Where the player is, and where it was when the main script last went on.
+        at: [f32; 3],
+        reached: [f32; 3],
+        /// The slice of the encounter the player leaves alone.
+        spared: String,
+        /// The objects the player used and that did not come back yet.
+        used: BTreeSet<(usize, Name)>,
     }
 
     impl Walk {
@@ -557,45 +796,352 @@ mod local_tests {
             });
             let first = level.gates.iter().filter_map(|gate| {
                 let locked = gate.parts.first()?.first == nw_messages::LOCKED_GATHERABLE;
-                let locked = locked.then_some(nw_sim_core::slayer_script::levels::LOCKED)?;
+                let locked = locked.then_some(LOCKED)?;
                 Some((gate.script, lowercase_crc32(&gate.name), locked))
             });
+            let first: Vec<_> = first.collect();
             Some(Self {
+                states: BTreeMap::new(),
+                given: BTreeMap::new(),
+                waiting: BTreeSet::new(),
+                at: [0.0; 3],
+                reached: [0.0; 3],
+                spared: String::new(),
                 run: ScriptRun::new(scripts, level, 1)?,
                 sight: LevelSight {
                     common: LevelView {
                         participants: vec![Participant {
                             character: PLAYER,
                             statuses: [Status::Active, Status::Connected].into(),
+                            effects: BTreeSet::new(),
                         }],
                         ..LevelView::default()
                     },
                     areas: areas.collect(),
-                    first_states: first.collect(),
+                    first_states: first,
                 },
                 now_ms: 0,
                 done: Vec::new(),
+                used: BTreeSet::new(),
             })
         }
 
         fn step(&mut self, events: &[ScriptEvent]) {
             self.now_ms += STEP_MS;
+            let was = self.state(0);
             let done = self.run.step(&self.sight, events, self.now_ms);
-            self.done.extend(done.expect("a script fails"));
+            if self.state(0) != was {
+                self.reached = self.at;
+            }
+            let done = done.expect("a script fails");
+            for (script, action) in &done {
+                match *action {
+                    LevelAction::Effect { effect, on, .. } => {
+                        let effects = &mut self.sight.common.participants[0].effects;
+                        if on {
+                            effects.insert(effect);
+                        } else {
+                            effects.remove(&effect);
+                        }
+                    }
+                    LevelAction::Spawn {
+                        object,
+                        state,
+                        slice,
+                    } => {
+                        self.states.insert((*script, object), state);
+                        self.given
+                            .extend(slice.map(|slice| ((*script, object), slice)));
+                        self.waiting.insert(object);
+                    }
+                    LevelAction::Despawn(object) => {
+                        self.states.insert((*script, object), GONE);
+                        self.waiting.remove(&object);
+                        self.sight.common.encounters.remove(&object);
+                    }
+                    LevelAction::SetState { object, state, .. } => {
+                        self.states.insert((*script, object), state);
+                    }
+                    _ => {}
+                }
+            }
+            self.done.extend(done);
+        }
+
+        /// The player goes to area `area` of `script` and stays there for `steps`. It fights what
+        /// comes meanwhile.
+        fn stand(&mut self, script: &LevelScript, area: usize, steps: u32) {
+            self.at = script.trigger_areas[area]
+                .volume
+                .place
+                .map(|row| row[PLACE]);
+            let areas = self.sight.areas.iter_mut().zip(&script.trigger_areas);
+            for (index, (seen, own)) in areas.enumerate() {
+                let inside = index == area || (!own.struck && own.volume.contains(self.at));
+                seen.inside = inside.then_some(0).into_iter().collect();
+            }
+            let before = self.waiting.clone();
+            for _ in 0..steps {
+                self.step(&[]);
+                for encounter in &script.encounters {
+                    let name = lowercase_crc32(&encounter.name);
+                    let last = slice_stem(&encounter.slice) == self.spared;
+                    if steps == LONG_STAY && !last && !before.contains(&name) {
+                        self.fight(encounter);
+                    }
+                }
+            }
+        }
+
+        /// The player brings what gave it effect `carried` to the nearest object of `level` that
+        /// takes it, else to the areas, the nearest one first, until a script takes it. Whether an
+        /// object took it.
+        fn carry(&mut self, (level, script): (&GateLevel, &LevelScript), carried: Name) -> bool {
+            let (rules, _) = gather_rules();
+            let takes = |gate: &&Gate| {
+                let gatherable = gate.parts.first().and_then(|part| part.gatherable.as_ref());
+                let consumed =
+                    gatherable.and_then(|own| rules.of(lowercase_crc32(own)).effects.consumed);
+                let object = (gate.script, lowercase_crc32(&gate.name));
+                consumed == Some(carried) && self.states.get(&object) == Some(&HEALTHY)
+            };
+            let away = |gate: &&Gate| distance(gate.position, self.at);
+            let near = level.gates.iter().filter(takes);
+            if let Some(taker) = near.min_by(|a, b| away(a).total_cmp(&away(b))) {
+                self.go(script, taker.position);
+                let taker = (taker.script, lowercase_crc32(&taker.name));
+                self.use_it(taker.0, taker.1);
+                // It holds what it took.
+                self.used.remove(&taker);
+                return true;
+            }
+            let mut areas: Vec<usize> = (0..script.trigger_areas.len()).collect();
+            areas.sort_by(|a, b| {
+                let away = |area: &usize| {
+                    let volume = &script.trigger_areas[*area].volume;
+                    distance(volume.place.map(|row| row[PLACE]), self.at)
+                };
+                away(a).total_cmp(&away(b))
+            });
+            for area in areas {
+                if !self.sight.common.participants[0].effects.contains(&carried) {
+                    break;
+                }
+                self.stand(script, area, PATIENCE);
+            }
+            false
+        }
+
+        /// The player goes to `at`: into every area of `script` around it.
+        fn go(&mut self, script: &LevelScript, at: [f32; 3]) {
+            for (seen, area) in self.sight.areas.iter_mut().zip(&script.trigger_areas) {
+                let inside = !area.struck && area.volume.contains(at);
+                seen.inside = inside.then_some(0).into_iter().collect();
+            }
+            self.at = at;
+            self.step(&[]);
+        }
+
+        /// The player goes to `encounter` of `script` and fights it, when it waits; whether it
+        /// did.
+        fn meet(&mut self, script: &LevelScript, encounter: &Encounter) -> bool {
+            let waits = self.waits(encounter);
+            if waits {
+                self.go(script, encounter.position);
+                self.fight(encounter);
+            }
+            waits
+        }
+
+        /// Whether `encounter` waits for the player: a script spawned it, and it is more than a
+        /// thing the players defend, which ends when that falls.
+        fn waits(&self, encounter: &Encounter) -> bool {
+            let name = lowercase_crc32(&encounter.name);
+            let slices = encounter.targets.iter().flat_map(|target| &target.slices);
+            let mut mobs = slices.filter_map(|slice| slice.mob.as_ref()).peekable();
+            let defended =
+                mobs.peek().is_some() && mobs.all(|mob| mob.vitals_id.starts_with(DEFENDED));
+            let main = (0, name);
+            let there =
+                encounter.given.is_none() || self.given.get(&main).copied() == encounter.given;
+            there && !defended && self.waiting.contains(&name)
+        }
+
+        /// The fight of `encounter`, stage by stage, to its end.
+        fn fight(&mut self, encounter: &Encounter) {
+            let name = lowercase_crc32(&encounter.name);
+            if !self.waits(encounter) {
+                return;
+            }
+            self.waiting.remove(&name);
+            self.step(&[(None, LevelEvent::BossSpawned(name))]);
+            let waves = encounter.user_waves();
+            for (stage, def) in encounter.stages.iter().enumerate() {
+                let mut events = vec![LevelEvent::StageStart {
+                    encounter: name,
+                    stage: lowercase_crc32(&def.name),
+                }];
+                let wave = waves.iter().position(|wave| *wave == stage);
+                events.extend(wave.map(|wave| LevelEvent::WaveStart {
+                    encounter: name,
+                    wave: u32::try_from(wave).expect("a wave"),
+                }));
+                let events: Vec<ScriptEvent> =
+                    events.into_iter().map(|event| (None, event)).collect();
+                self.step(&events);
+            }
+            self.act(Try::Encounter(name));
+        }
+
+        /// The player goes through the level until `done` or nothing changes any more: it goes to
+        /// each area and uses each object, and when that leads nowhere it fights the nearest
+        /// fight that waits, but not encounter `but`.
+        fn play(
+            &mut self,
+            (level, script): (&GateLevel, &LevelScript),
+            but: &str,
+            done: impl Fn(&mut Self) -> bool,
+        ) {
+            let puzzles: Vec<(usize, Vec<usize>)> = (0..level.scripts.len())
+                .map(|script| (script, pieces_of(level, script)))
+                .filter(|(_, pieces)| {
+                    let used = |piece: &usize| level.scripts[*piece].interact_component.is_some();
+                    pieces.len() == PIECES && pieces.iter().all(used)
+                })
+                .collect();
+            let (rules, carried) = gather_rules();
+            but.clone_into(&mut self.spared);
+            let mut idle = 0;
+            while idle < ROUNDS && !done(self) {
+                let was = self.state(0);
+                let stay = if idle == 0 { PATIENCE } else { LONG_STAY };
+                for area in 0..script.trigger_areas.len() {
+                    self.stand(script, area, stay);
+                }
+                for gate in &level.gates {
+                    let name = lowercase_crc32(&gate.name);
+                    let given = self.given.get(&(gate.script, name)).and_then(|asset| {
+                        let mut slices = level.script_slices.values().flatten();
+                        slices.find(|slice| slice.asset == *asset)
+                    });
+                    let look = given.unwrap_or(gate);
+                    if self.states.get(&(gate.script, name)) != Some(&HEALTHY) {
+                        continue;
+                    }
+                    let gatherable = look.parts.first().and_then(|part| part.gatherable.as_ref());
+                    let effects = gatherable.map_or_else(GatherEffects::default, |gatherable| {
+                        rules.of(lowercase_crc32(gatherable)).effects
+                    });
+                    let held = &self.sight.common.participants[0].effects;
+                    let lacks = effects.required.is_some_and(|own| !held.contains(&own));
+                    let carried = effects.added.filter(|own| carried.contains(own));
+                    if lacks {
+                        continue;
+                    }
+                    let plate = look.parts.iter().any(|part| part.plate_radius_m.is_some());
+                    if plate || look.interact_component.is_some() {
+                        self.go(script, gate.position);
+                        let before = self.waiting.clone();
+                        self.use_it(gate.script, name);
+                        let held = &mut self.sight.common.participants[0].effects;
+                        held.retain(|own| effects.consumed != Some(*own));
+                        held.extend(effects.added);
+                        if let Some(carried) = carried {
+                            let given = self.carry((level, script), carried);
+                            // What nobody took is gone before the player picks up the next one.
+                            let held = &mut self.sight.common.participants[0].effects;
+                            if !held.remove(&carried) && !given {
+                                // The script brings back a thing it took.
+                                self.used.remove(&(gate.script, name));
+                            }
+                        }
+                        // What a use brings comes at the player at once, and the player holds
+                        // the place until it is over.
+                        let new = |own: &&Encounter| !before.contains(&lowercase_crc32(&own.name));
+                        let mut held = false;
+                        for own in script.encounters.iter().filter(new) {
+                            if slice_stem(&own.slice) != but {
+                                held |= self.meet(script, own);
+                            }
+                        }
+                        for _ in 0..if held { LONG_STAY } else { 0 } {
+                            self.step(&[]);
+                        }
+                    } else if gate.breaks.is_some() || gate.creature.is_some() {
+                        self.go(script, gate.position);
+                        self.step(&[(Some(gate.script), LevelEvent::Killed(name))]);
+                    }
+                }
+                for (puzzle, pieces) in &puzzles {
+                    if pieces.iter().all(|piece| self.run.runs[*piece].usable) {
+                        solve(self, *puzzle, pieces, &turn);
+                    }
+                }
+                self.come_back();
+                if self.state(0) != was {
+                    idle = 0;
+                    continue;
+                }
+                let away = |own: &&Encounter| distance(own.position, self.reached);
+                let waits = script
+                    .encounters
+                    .iter()
+                    .filter(|own| slice_stem(&own.slice) != but && self.waits(own));
+                match waits.min_by(|a, b| away(a).total_cmp(&away(b))) {
+                    Some(nearest) => {
+                        self.meet(script, nearest);
+                    }
+                    None => idle += 1,
+                }
+            }
+        }
+
+        fn won(&self) -> bool {
+            let won = (0, LevelAction::Won);
+            self.done.contains(&won)
         }
 
         fn state(&self, script: usize) -> u32 {
             self.run.runs[script].state.map_or(0, |(number, _)| number)
         }
 
-        /// A use of `object` of script `script`, which is depleted by it.
+        /// The objects the player used are whole again, but the ones a script changed since: a
+        /// real player finds each one only when the way to it is open.
+        fn come_back(&mut self) {
+            for (script, object) in std::mem::take(&mut self.used) {
+                if self.states.get(&(script, object)) != Some(&DEPLETED) {
+                    continue;
+                }
+                self.states.insert((script, object), HEALTHY);
+                self.step(&[(
+                    Some(script),
+                    LevelEvent::StateChanged {
+                        object,
+                        child: WHOLE,
+                        state: HEALTHY,
+                    },
+                )]);
+            }
+        }
+
+        /// The player uses `object`, for longer than any teleporter of a level takes. Only a
+        /// healthy one can be used, as in the sim.
         fn use_it(&mut self, script: usize, object: Name) {
+            let state = self.states.get(&(script, object));
+            if state != Some(&HEALTHY) {
+                return;
+            }
             let of = |event| (Some(script), event);
+            self.step(&[of(LevelEvent::Interact {
+                object,
+                participant: 0,
+            })]);
+            for _ in 0..PATIENCE {
+                self.step(&[]);
+            }
+            self.states.insert((script, object), DEPLETED);
+            self.used.insert((script, object));
             self.step(&[
-                of(LevelEvent::Interact {
-                    object,
-                    participant: 0,
-                }),
                 of(LevelEvent::StateChanged {
                     object,
                     child: WHOLE,
@@ -607,6 +1153,9 @@ mod local_tests {
                 }),
                 of(LevelEvent::Killed(object)),
             ]);
+            // A state sees the use one step later, and the next state begins in the step after.
+            self.step(&[]);
+            self.step(&[]);
         }
 
         fn act(&mut self, what: Try) {
@@ -637,21 +1186,125 @@ mod local_tests {
         }
     }
 
+    /// The main script of each expedition goes through its states to the last one, in a normal run
+    /// and in a mutated one, and its last boss alone wins the run.
+    #[test]
+    fn every_expedition_runs_to_its_end() {
+        const MUTATED: Name = 1;
+        let (_, gates, dungeons) = tables();
+        let ends = &|mode: &str, last_boss: &str, mutation| {
+            let level = gates.of_mode(mode).expect(mode);
+            let script = dungeons.game_mode(mode).expect(mode);
+            let mut walk = Walk::new(level).expect(mode);
+            walk.sight.common.mutation = mutation;
+            walk.step(&[]);
+            let tasks = walk.run.objective().map_or(0, |own| own.tasks.len());
+            let last = u32::try_from(tasks).expect("a count").saturating_sub(1);
+            walk.play((level, script), last_boss, |walk| walk.won());
+            let before = (walk.state(0), walk.won());
+            walk.play((level, script), "", |walk| {
+                walk.won() && walk.state(0) >= last
+            });
+            println!(
+                "{mode} {mutation:?}: state {before:?} without its last boss, then {} of {last}, \
+                 won {}",
+                walk.state(0),
+                walk.won()
+            );
+            last > 0 && !before.1 && walk.won() && walk.state(0) >= last
+        };
+        let faults: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = EXPEDITION_SCRIPTS
+                .iter()
+                .flat_map(|own| [(own, None), (own, Some(MUTATED))])
+                .map(|(own, mutation)| {
+                    let run = scope.spawn(move || ends(own.game_mode, own.last_boss, mutation));
+                    ((own.game_mode, mutation), run)
+                })
+                .collect();
+            let ended = runs.into_iter().filter_map(|(name, run)| {
+                let ended = run.join().unwrap_or_default();
+                (!ended).then_some(name)
+            });
+            ended.collect()
+        });
+        assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    /// The main script of the Monarch's Bluffs raid goes to its last state: the relics that four
+    /// drops hold at once, and the fights the script puts at two of eight statues.
+    #[test]
+    fn the_monarchs_bluffs_raid_runs_to_its_end() {
+        const RAID: &str = "RaidMonarchsBluffs00";
+        let (_, gates, dungeons) = tables();
+        let level = gates.of_mode(RAID).expect(RAID);
+        let script = dungeons.game_mode(RAID).expect(RAID);
+        let mut walk = Walk::new(level).expect(RAID);
+        walk.step(&[]);
+        walk.play((level, script), "", |walk| walk.run.at_last_state());
+        assert!(walk.run.at_last_state(), "state {}", walk.state(0));
+    }
+
+    /// The main script of each solo trial goes to its last state or wins, in a quest run and in a
+    /// daily one, with every encounter it spawned done: the run ends. Not in this test: the trials
+    /// with an opening puzzle (`the_opening_puzzle_starts_the_trial`) and the daily run of the
+    /// two trials that have no daily encounter.
+    #[test]
+    fn every_solo_trial_runs_to_its_end() {
+        const PUZZLES: [&str; 2] = ["TrialSeason04", "TrialSeason04Q05"];
+        const NO_DAILY: [&str; 2] = ["QuestDracula", "QuestWolf"];
+        const GROUP_MODES: [&str; 2] = ["Dungeon", "Raid"];
+        let (_, gates, dungeons) = tables();
+        let (mut ended, mut faults) = (0, Vec::new());
+        for level in gates.levels.iter().filter(|own| !own.scripts.is_empty()) {
+            let mut modes = level.game_modes.iter();
+            let found = modes.find_map(|mode| Some((mode.as_str(), dungeons.game_mode(mode)?)));
+            let Some((mode, script)) = found.filter(|(_, own)| !own.encounters.is_empty()) else {
+                continue;
+            };
+            if GROUP_MODES.iter().any(|group| mode.starts_with(group)) || PUZZLES.contains(&mode) {
+                continue;
+            }
+            for daily in [false, true] {
+                if daily && NO_DAILY.contains(&mode) {
+                    continue;
+                }
+                let mut walk = Walk::new(level).expect(mode);
+                walk.sight.common.daily = daily;
+                walk.step(&[]);
+                walk.play((level, script), "", |walk| walk.won());
+                let fought = script
+                    .encounters
+                    .iter()
+                    .all(|own| !walk.waiting.contains(&lowercase_crc32(&own.name)));
+                if fought && (walk.won() || walk.run.at_last_state()) {
+                    ended += 1;
+                } else {
+                    faults.push((mode, daily, walk.state(0)));
+                }
+            }
+        }
+        assert!(faults.is_empty() && ended > 0, "{ended} ended, {faults:?}");
+    }
+
     /// Every script of every level runs with a player that tries each volume, encounter and
-    /// object: none fails, and each main script leaves its first state. The first state of the
+    /// object: none fails, and each main script leaves its first state. The Cutlass Keys raid runs
+    /// without its script, which waits for the scripts of objects. The first state of the
     /// two trials with an opening puzzle ends with the puzzle; the script of the Dunwood dungeon
     /// of this build never leaves its first state (none of its functions goes to another one).
     #[test]
     fn every_level_script_runs() {
+        const OBJECTS_WAIT: [&str; 1] = ["RaidCutlassKeys00"];
         const STAY: [&str; 3] = ["DungeonDunwood02", "TrialSeason04", "TrialSeason04Q05"];
         let (_, gates, dungeons) = tables();
-        let mut stuck = Vec::new();
+        let (mut stuck, mut without) = (Vec::new(), Vec::new());
         for level in gates.levels.iter().filter(|level| !level.gates.is_empty()) {
             if level.scripts.is_empty() {
                 continue;
             }
             let Some(mut walk) = Walk::new(level) else {
-                panic!("{}: no scripts", level.script_slice);
+                without.push(level.scripts[0].script.as_str());
+                continue;
             };
             let script = level
                 .game_modes
@@ -683,6 +1336,7 @@ mod local_tests {
             }
         }
         assert!(stuck.is_empty(), "{stuck:?}");
+        assert_eq!(without, OBJECTS_WAIT);
     }
 
     /// A walk on the level of game mode `mode` with the place of its script `puzzle` and those
@@ -695,14 +1349,36 @@ mod local_tests {
         let puzzle = scripts
             .position(|own| own.name == puzzle)
             .expect("the puzzle");
-        let pieces: Vec<usize> = (0..level.scripts.len())
-            .filter(|script| level.scripts[*script].parent == Some(puzzle))
-            .collect();
-        assert_eq!(pieces.len(), 3);
+        let pieces = pieces_of(level, puzzle);
+        assert_eq!(pieces.len(), PIECES);
         for _ in 0..PATIENCE {
             walk.step(&[]);
         }
         (walk, puzzle, pieces)
+    }
+
+    /// The scripts under script `puzzle`.
+    fn pieces_of(level: &GateLevel, puzzle: usize) -> Vec<usize> {
+        let owners = level.scripts.iter().enumerate();
+        owners
+            .filter(|(_, own)| own.parent == Some(puzzle))
+            .map(|(script, _)| script)
+            .collect()
+    }
+
+    /// The player turns piece `piece` once.
+    fn turn(walk: &mut Walk, piece: usize) {
+        let object = walk.run.name_of(piece);
+        walk.step(&[(
+            Some(piece),
+            LevelEvent::Interact {
+                object,
+                participant: 0,
+            },
+        )]);
+        for _ in 0..PATIENCE {
+            walk.step(&[]);
+        }
     }
 
     /// Whether script `script` is in the state named `Complete`.
@@ -735,19 +1411,6 @@ mod local_tests {
     #[test]
     fn the_dial_puzzle_completes() {
         let (mut walk, puzzle, pieces) = puzzle(FORGE, "DialPuzzleEntrance");
-        let turn = |walk: &mut Walk, piece: usize| {
-            let object = walk.run.name_of(piece);
-            walk.step(&[(
-                Some(piece),
-                LevelEvent::Interact {
-                    object,
-                    participant: 0,
-                },
-            )]);
-            for _ in 0..PATIENCE {
-                walk.step(&[]);
-            }
-        };
         let mut order = vec![walk.state(pieces[0])];
         for _ in 0..PLACES {
             turn(&mut walk, pieces[0]);

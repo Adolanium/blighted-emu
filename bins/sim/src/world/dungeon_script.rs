@@ -87,6 +87,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::Point;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::slayer_script::levels::LevelAction;
 use nw_sim_core::{Position, weighted};
 use nw_world::catacomb_tiles::turned_point;
 use nw_world::collision::Geometry;
@@ -635,6 +636,21 @@ pub(crate) struct DungeonRun {
     /// The encounters of an instance's script that never start ([`never_starts`]): they stay
     /// idle and the run ends without them. All false in the open world.
     dormant: Vec<bool>,
+    /// Where each encounter stands with the level's own script ([`Self::wait_for_script`]);
+    /// empty for a run without one.
+    spawned: Vec<Spawned>,
+    /// The level's own script is in its last state.
+    script_at_end: bool,
+}
+
+/// What the level's own script did with an encounter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spawned {
+    /// The script did not spawn it, or took it away.
+    No,
+    Yes,
+    /// The script took it away and spawned it again: it starts from new.
+    Again,
 }
 
 /// Whether `encounter` never starts by itself: the first stage it runs (its first top stage, or
@@ -937,7 +953,59 @@ impl DungeonRun {
             wins: std::collections::BTreeSet::new(),
             held_by,
             dormant,
+            spawned: Vec::new(),
+            script_at_end: false,
         }
+    }
+
+    /// Every encounter waits until the level's own script spawns it. Observed: the spawner of
+    /// each of the 309 encounters of the levels with a script has `m_spawnOnEnable` false, and
+    /// the scripts name them in their calls of context entry 0x3b8.
+    pub(super) fn wait_for_script(&mut self) {
+        self.spawned = vec![Spawned::No; self.script.encounters.len()];
+    }
+
+    /// No script spawns the encounters any more: each one stands.
+    pub(super) fn go_on_without_script(&mut self) {
+        self.spawned.clear();
+    }
+
+    /// The level's own script did `actions`: it spawns encounters and takes them away. `at_end`:
+    /// it is in its last state.
+    pub(super) fn follow_script(&mut self, actions: &[(usize, LevelAction)], at_end: bool) {
+        self.script_at_end = at_end;
+        for (_, action) in actions {
+            let (name, comes, slice) = match *action {
+                LevelAction::Spawn { object, slice, .. } => (object, true, slice),
+                LevelAction::Despawn(object) => (object, false, None),
+                _ => continue,
+            };
+            for (index, spawned) in self.spawned.iter_mut().enumerate() {
+                let own = &self.script.encounters[index];
+                let encounter = &own.name;
+                let other = comes && own.given.is_some() && own.given != slice;
+                if lowercase_crc32(encounter) != name || other {
+                    continue;
+                }
+                let idle = self.encounters[index].status == EncounterStatus::Idle;
+                *spawned = match (comes, *spawned) {
+                    (false, _) => Spawned::No,
+                    (true, Spawned::No) if !idle => Spawned::Again,
+                    (true, Spawned::No) => Spawned::Yes,
+                    (true, stands) => stands,
+                };
+                tracing::debug!(%encounter, ?spawned, "the level script");
+            }
+        }
+    }
+
+    /// Whether encounter `index` is in the level: its script spawned it, or there is none. One
+    /// that only a script puts there never is without one.
+    pub(super) fn stands(&self, index: usize) -> bool {
+        self.spawned.get(index).map_or_else(
+            || self.script.encounters[index].given.is_none(),
+            |spawned| *spawned != Spawned::No,
+        )
     }
 
     /// Whether encounter `index` does not run now: it waits for the encounter before it in its
@@ -1105,12 +1173,7 @@ impl DungeonRun {
         &self.script
     }
 
-    /// Whether it runs the daily twins of a trial's encounters ([`trial_variant`]).
-    pub(super) const fn daily(&self) -> bool {
-        self.daily
-    }
-
-    /// Whether its run ended (every encounter done, or an expedition's last boss task).
+    /// Whether its run ended (every encounter done, or its level script won it).
     pub(super) const fn completed(&self) -> bool {
         self.completed
     }
@@ -1520,9 +1583,13 @@ impl DungeonRun {
             let chosen = group
                 .and_then(|group| self.groups.get(group))
                 .is_none_or(|group| group.choice() == Some(index));
-            let held = self.held(index);
+            let held = self.held(index) || !self.stands(index);
             let run = &mut self.encounters[index];
             let shown = owned.get(index).copied().unwrap_or(true) && chosen && !held;
+            if let Some(spawned @ Spawned::Again) = self.spawned.get_mut(index) {
+                *spawned = Spawned::Yes;
+                reset(run, host);
+            }
             // The state before the tick, for the debug lines of its changes (only when they
             // are written).
             let before = (self.open_world.is_some() && tracing::enabled!(tracing::Level::DEBUG))
@@ -1593,16 +1660,17 @@ impl DungeonRun {
                 }
             }
         }
-        // The run ends with the encounters that start ([`never_starts`]).
-        let mut counted = self
-            .encounters
-            .iter()
-            .zip(&self.dormant)
-            .filter(|(_, dormant)| !**dormant)
-            .map(|(run, _)| run.status)
+        // The run ends with the encounters that start ([`never_starts`]). With a script of its own
+        // it ends in the script's last state, when each encounter the script spawned is done: a
+        // solo trial spawns its boss or its daily boss, never both.
+        let mut counted = (0..self.encounters.len())
+            .filter(|index| !self.dormant[*index] && self.stands(*index))
+            .map(|index| self.encounters[index].status)
             .peekable();
-        let all_done =
-            counted.peek().is_some() && counted.all(|status| status == EncounterStatus::Done);
+        let script_ended = self.spawned.is_empty() || self.script_at_end;
+        let all_done = script_ended
+            && counted.peek().is_some()
+            && counted.all(|status| status == EncounterStatus::Done);
         if all_done && !self.completed {
             self.completed = true;
             outcomes.push(ScriptOutcome::Completed);
@@ -3982,7 +4050,11 @@ impl SimWorld {
                     chests = script.chests.len(),
                     "dungeon script"
                 );
-                Some(DungeonRun::of_trial(instance, script, daily))
+                let mut run = DungeonRun::of_trial(instance, script, daily);
+                if self.has_level_script() {
+                    run.wait_for_script();
+                }
+                Some(run)
             });
             self.encounter_roots = self.dungeon_run.as_ref().map_or_else(
                 super::encounter_roots::EncounterRoots::default,
@@ -4016,13 +4088,12 @@ impl SimWorld {
         let outcomes = run.tick(host, &view, &owned, now_ms);
         let owned = vec![true; run.script.encounters.len()];
         self.show_encounters(&mut run, &owned, now_ms);
-        self.tick_gates(&run, now_ms);
-        self.expedition_encounter_events(&run);
-        // An expedition ends at its last boss's task, not when every encounter of its level
-        // script is done ([`SimWorld::expedition_reached_end`]).
+        self.tick_gates(&mut run, now_ms);
+        // A level script can win its run before every encounter is done
+        // ([`SimWorld::expedition_reached_end`]).
         if !run.completed && self.expedition_reached_end() {
             run.completed = true;
-            self.instance_run_ended(&run, "the last boss task ended", now_ms);
+            self.instance_run_ended(&run, "the level script won it", now_ms);
         }
         for outcome in outcomes {
             match outcome {
@@ -4064,7 +4135,7 @@ impl SimWorld {
             instance_run.mark_run_ended();
         }
         self.complete_mutated_instance(now_ms);
-        self.complete_expedition_run(now_ms);
+        self.complete_expedition_run();
         self.game_mode_completed(now_ms);
         self.soul_trial_ended(now_ms);
     }
@@ -4083,7 +4154,6 @@ impl SimWorld {
         }
     }
 
-    /// The places of the players, for a script's view.
     /// Whether a player in this sim plays game mode `game_mode`'s daily trial: it holds the
     /// mode's daily trial flag and not its done flag ([`daily_trial_flags`]).
     fn daily_trial_player(&mut self, game_mode: &str) -> bool {
@@ -4095,6 +4165,7 @@ impl SimWorld {
         })
     }
 
+    /// The places of the players, for a script's view.
     fn see_players(&mut self, view: &mut ScriptView) {
         view.cutscenes_ended = std::mem::take(&mut self.cutscenes_ended);
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
@@ -4224,7 +4295,7 @@ impl SimWorld {
     fn show_encounters(&mut self, run: &mut DungeonRun, owned: &[bool], now_ms: u64) {
         for (index, owned) in owned.iter().enumerate() {
             if let Some((manager, stages)) = run.client_status(index) {
-                let shown = *owned && run.chosen(index);
+                let shown = *owned && run.chosen(index) && run.stands(index);
                 self.encounter_roots.set(index, shown, manager, &stages);
                 if let Some(difficulty) = run.script.encounters[index].difficulty {
                     self.encounter_roots.set_difficulty(index, difficulty);
@@ -7609,6 +7680,95 @@ mod tests {
         // Another script keeps its encounters free.
         let free = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter()]));
         assert!(!free.held(0));
+    }
+
+    /// The encounters of a level with a script of its own wait for it: one starts when the script
+    /// spawns it, begins again when the script takes it away and spawns it once more, and the run
+    /// ends in the script's last state without the ones the script never spawned. When the script
+    /// fails, all of them start.
+    #[test]
+    fn the_encounters_of_a_level_with_a_script_wait_for_it() {
+        const DAILY: &str = "EncounterBossDaily";
+        const TICK_MS: u64 = 100;
+        const HEALTHY: u32 = 1;
+        let twin = Encounter {
+            name: DAILY.to_owned(),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter(), twin]));
+        run.wait_for_script();
+        let boss = lowercase_crc32(&run.script.encounters[BOSS].name);
+        let spawn = (
+            0,
+            LevelAction::Spawn {
+                object: boss,
+                state: HEALTHY,
+                slice: None,
+            },
+        );
+        let gone = (0, LevelAction::Despawn(boss));
+        let mut host = Host::default();
+        let mut now = T0;
+        let mut tick = |run: &mut DungeonRun, host: &mut Host| {
+            now += TICK_MS;
+            run.tick(host, &view(&[PLACE]), &[], now)
+        };
+        tick(&mut run, &mut host);
+        assert_eq!(run.encounters[BOSS].status, EncounterStatus::Idle);
+        run.follow_script(&[spawn], false);
+        tick(&mut run, &mut host);
+        assert_eq!(run.encounters[BOSS].status, EncounterStatus::Running);
+        assert_eq!(run.encounters[ADDS].status, EncounterStatus::Idle);
+
+        run.encounters[BOSS].status = EncounterStatus::Done;
+        assert!(tick(&mut run, &mut host).is_empty() || !run.completed());
+        run.follow_script(&[gone, spawn], false);
+        tick(&mut run, &mut host);
+        assert_eq!(
+            run.encounters[BOSS].status,
+            EncounterStatus::Running,
+            "the script brought it again"
+        );
+        run.encounters[BOSS].status = EncounterStatus::Done;
+        tick(&mut run, &mut host);
+        assert!(!run.completed(), "the script goes on");
+        run.follow_script(&[], true);
+        assert!(tick(&mut run, &mut host).contains(&ScriptOutcome::Completed));
+
+        let mut failed = DungeonRun::new(Uuid::nil(), run.script.clone());
+        failed.wait_for_script();
+        assert!(!failed.stands(BOSS));
+        failed.go_on_without_script();
+        tick(&mut failed, &mut host);
+        assert_eq!(failed.encounters[ADDS].status, EncounterStatus::Running);
+    }
+
+    /// A spawner without a slice of its own holds an encounter for each slice the script can give
+    /// it: only the one of the slice given is there, and none without a script.
+    #[test]
+    fn a_script_gives_a_spawner_one_encounter() {
+        const GIVEN: [u8; 16] = [1; 16];
+        const OTHER: [u8; 16] = [2; 16];
+        const HEALTHY: u32 = 1;
+        let of = |given| Encounter {
+            given: Some(given),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![of(GIVEN), of(OTHER)]));
+        assert!(!run.stands(0) && !run.stands(1), "no script gives one");
+        run.wait_for_script();
+        let object = lowercase_crc32(&run.script.encounters[0].name);
+        let spawn = |slice| LevelAction::Spawn {
+            object,
+            state: HEALTHY,
+            slice,
+        };
+        run.follow_script(&[(0, spawn(None))], false);
+        assert!(!run.stands(0) && !run.stands(1));
+        run.follow_script(&[(0, spawn(Some(GIVEN)))], false);
+        assert!(run.stands(0) && !run.stands(1));
+        run.follow_script(&[(0, LevelAction::Despawn(object))], false);
+        assert!(!run.stands(0));
     }
 
     /// The solo trial `TrialSeason02Q12` (retail `Break-Some-Eggs-SOUL-TRIAL`): the fodder

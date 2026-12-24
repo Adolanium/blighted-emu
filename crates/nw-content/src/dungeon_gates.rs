@@ -17,7 +17,7 @@
 //! of its own timelines, delayed events and placement obstructions (the targets of its stages'
 //! entity events).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,10 @@ pub struct Gate {
     /// The script that spawns it, by its place in [`GateLevel::scripts`].
     #[serde(default, skip_serializing_if = "is_main")]
     pub script: usize,
+    /// Its spawner spawns it when the level starts (`m_spawnOnInitialize`, `m_spawnOnEnable`): no
+    /// script brings it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stands: bool,
     /// How the players destroy it; `None` for a gate that takes no hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<GateBreak>,
@@ -184,6 +188,20 @@ pub struct GateBox {
     pub half_extents: [f32; 3],
     /// Its turn, degrees counter-clockwise from the x axis.
     pub yaw_deg: f32,
+}
+
+/// A named entity of a level script slice that only marks a place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptPlace {
+    /// The script it stands under, by its place in [`GateLevel::scripts`].
+    pub script: usize,
+    /// Its name.
+    pub name: String,
+    /// Its world place, metres.
+    pub position: [f32; 3],
+    /// The names of the spawners under it: a script that spawns the group spawns them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group: Vec<String>,
 }
 
 /// An entity of a level script slice that runs a script.
@@ -283,6 +301,12 @@ pub struct GateLevel {
     /// Its scripts, the main one first.
     #[serde(default)]
     pub scripts: Vec<ScriptOwner>,
+    /// The scripts of the objects its spawners spawn, by name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub object_scripts: BTreeSet<String>,
+    /// The named places its scripts can move a player to: its entities that spawn nothing.
+    #[serde(default)]
+    pub places: Vec<ScriptPlace>,
     /// The name lists the slice gives its scripts (`m_scriptData`), by field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub script_names: BTreeMap<String, Vec<String>>,
