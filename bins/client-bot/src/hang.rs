@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A body that hangs: it falls, swims, runs or is over the floor at one place and cannot leave
+//! it. The bot stops there, for such a body can slow the whole layer down (live 2026-12-24
+//! 08:05:12 UTC: two bodies that ran against a ruin of the tutorial took 7 and 9 ms a record, 47
+//! and 63 ms after 85 s, then the gateway went silent).
+
+use nw_messages::InputPosition;
+use nw_rep_client::own_state::KeptState;
+
+/// The own state numbers of a body in the water and of one in a fall (the first Observed in that
+/// live run, in the open sea too; the second in retail, see [`nw_messages::alc`]).
+const SWIM_STATE: u16 = 6;
+const FALL_STATE: u16 = 13;
+/// The own state number of a run (Observed in that live run: both slow bodies had it).
+const RUN_STATE: u16 = 26;
+/// From this height of the feet over the floor (`distGround`, a byte over 10 m) a body in any
+/// state hangs: 0.25 m, more than a rest on uneven ground (our choice).
+const HANG_DISTANCE: u8 = 7;
+/// How long the body stays at one place before the bot stops.
+const HANG_MS: u64 = 10_000;
+/// How far a body that hangs may move, m.
+const HANG_ROOM_M: f32 = 0.25;
+const MS_PER_S: u64 = 1_000;
+
+/// Since when the body is at one place, and why the bot stopped.
+#[derive(Debug, Default)]
+pub struct Hang {
+    since: Option<(InputPosition, u64)>,
+    why: Option<String>,
+}
+
+impl Hang {
+    /// Looks at the own state `state`: why the bot stops, once it hangs.
+    pub fn look(&mut self, state: Option<&KeptState>, now_ms: u64) -> Option<&str> {
+        let held = state
+            .filter(|state| is_held(state))
+            .and_then(|state| Some((state.place?, state)));
+        let Some((place, state)) = held else {
+            self.since = None;
+            return self.why();
+        };
+        match self.since {
+            Some((at, since_ms)) if stays(at, place) => {
+                if now_ms.saturating_sub(since_ms) > HANG_MS && self.why.is_none() {
+                    self.why = Some(format!(
+                        "hangs in state {:?} at ({:.2}, {:.2}, {:.2}) for {} s",
+                        state.number,
+                        place.x,
+                        place.y,
+                        place.z(),
+                        HANG_MS / MS_PER_S
+                    ));
+                }
+            }
+            _ => self.since = Some((place, now_ms)),
+        }
+        self.why()
+    }
+
+    /// Why the bot stopped, once it did.
+    pub fn why(&self) -> Option<&str> {
+        self.why.as_deref()
+    }
+}
+
+fn is_held(state: &KeptState) -> bool {
+    state
+        .number
+        .is_some_and(|number| [SWIM_STATE, FALL_STATE, RUN_STATE].contains(&number))
+        || state
+            .ground_distance
+            .is_some_and(|distance| distance >= HANG_DISTANCE)
+}
+
+fn stays(at: InputPosition, place: InputPosition) -> bool {
+    [at.x - place.x, at.y - place.y, at.z() - place.z()]
+        .iter()
+        .all(|moved| moved.abs() <= HANG_ROOM_M)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAND_STATE: u16 = 1;
+
+    fn body(number: u16, ground_distance: u8, x: f32) -> KeptState {
+        KeptState {
+            number: Some(number),
+            ground_distance: Some(ground_distance),
+            place: InputPosition::from_metres(x, 363.8, 24.9),
+            ..KeptState::default()
+        }
+    }
+
+    #[test]
+    fn a_body_held_at_one_place_hangs() {
+        for (state, height) in [
+            (SWIM_STATE, 0),
+            (FALL_STATE, 0),
+            (RUN_STATE, 0),
+            (STAND_STATE, HANG_DISTANCE),
+        ] {
+            let mut hang = Hang::default();
+            let mut look = |x, now_ms| hang.look(Some(&body(state, height, x)), now_ms).is_some();
+            assert!(!look(1.0, 0));
+            assert!(!look(1.1, HANG_MS));
+            assert!(look(1.1, HANG_MS + 1));
+        }
+    }
+
+    #[test]
+    fn a_body_that_moves_or_stands_does_not_hang() {
+        let mut hang = Hang::default();
+        let mut look = |state, x, now_ms| hang.look(Some(&body(state, 0, x)), now_ms).is_some();
+        assert!(!look(SWIM_STATE, 1.0, 0));
+        assert!(!look(SWIM_STATE, 2.0, HANG_MS + 1));
+        assert!(!look(STAND_STATE, 2.0, HANG_MS * 2));
+        assert!(!look(SWIM_STATE, 2.0, HANG_MS * 3));
+    }
+}

@@ -26,12 +26,14 @@ use crate::build::Build;
 use crate::chests::ChestRun;
 use crate::config::{BuildSource, QuestPick, WarConfig, WarSide};
 use crate::dress::Dress;
+use crate::duet::Duet;
 use crate::dungeon::{Route, Run};
 use crate::events::Events;
 use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
+use crate::hang::Hang;
 use crate::matches::{Match, MatchKind};
-use crate::pairs::Pairs;
+use crate::pairs::{PAIR_SIZE, Pairs};
 use crate::quest::{LevelGuides, Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, read_recipes, retail_head};
 use crate::sends::PreparedSends;
@@ -97,6 +99,8 @@ pub struct Kit {
     pub posts: Posts,
     /// Whether each bot does the tour ([`crate::tour`]).
     pub tour: bool,
+    /// Whether the bots of each pair play with each other ([`crate::duet`]).
+    pub together: bool,
     /// The expeditions and trials of each bot.
     pub visits: Vec<String>,
     /// The matches of each bot.
@@ -221,6 +225,7 @@ impl Kit {
             tour: false,
             visits: Vec::new(),
             matches: Vec::new(),
+            together: false,
             outings: Outings::default(),
             war: None,
             dungeon: None,
@@ -389,6 +394,22 @@ impl Kit {
         self
     }
 
+    /// This kit whose bots play with their partner when `together` says so, after
+    /// [`Kit::with_group_size`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the groups are no pairs.
+    pub fn with_duet(mut self, together: bool) -> Result<Self, String> {
+        if together && self.pairs.size() != PAIR_SIZE {
+            return Err(format!(
+                "a bot that plays with its partner needs a group_size of {PAIR_SIZE}"
+            ));
+        }
+        self.together = together;
+        Ok(self)
+    }
+
     /// This kit with the matches `matches`, the expeditions and trials `visits`, the
     /// `outings` and the war `war` for each bot.
     #[must_use]
@@ -433,7 +454,11 @@ impl Kit {
         } = self.outings;
         let events = (world_events > 0).then(|| Game::Events(Events::new(world_events)));
         let chests = (elite_chests > 0).then(|| Game::Chests(ChestRun::new(elite_chests)));
-        matches
+        let duet = self
+            .together
+            .then(|| Game::Duet(Box::new(Duet::new(leads))));
+        duet.into_iter()
+            .chain(matches)
             .chain(visits)
             .chain(events)
             .chain(chests)
@@ -495,6 +520,7 @@ impl Kit {
             brain,
             judge: Judge::default(),
             sight: Sight::default(),
+            hang: Hang::default(),
             connected_ms: 0,
             now_ms: 0,
             kept: None,
@@ -514,6 +540,7 @@ pub struct LightBot {
     brain: Brain,
     judge: Judge,
     sight: Sight,
+    hang: Hang,
     /// The bot's time at the start of this connection and at its last tick, ms: the clock goes
     /// on over a new login, for the waits of the bot do.
     connected_ms: u64,
@@ -576,6 +603,7 @@ impl FleetBot for LightBot {
     fn admitted(&mut self, character: Option<&str>) {
         if let Some(character) = character {
             self.kit.pairs.admit(self.seat, character.to_owned());
+            self.body.world_mut().play_as(character.to_owned());
         }
     }
 
@@ -591,6 +619,9 @@ impl FleetBot for LightBot {
         let since_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         let now_ms = self.connected_ms.saturating_add(since_ms);
         self.now_ms = now_ms;
+        if let Some(why) = self.hang.look(self.body.world().own_state(), now_ms) {
+            return Err(BodyError::Hangs(why.to_owned()));
+        }
         // The course starts once the setup is done: no game master line in a measured part.
         if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
             setup.step(&mut self.body, client, now_ms)?;
@@ -610,6 +641,9 @@ impl FleetBot for LightBot {
                 .partner(self.seat, self.brain.partner_calls()),
             now_ms,
         )?;
+        if let Some(post) = self.brain.post(self.body.world()) {
+            self.kit.pairs.post(self.seat, post);
+        }
         self.sight.look(&self.kit.posts, self.body.world(), now_ms);
         let back = self.kept.take_if(|_| self.body.world().in_game());
         self.judge.look(
@@ -631,10 +665,14 @@ impl FleetBot for LightBot {
         self.brain.reconnecting(why);
     }
 
+    fn stopped(&self) -> bool {
+        self.hang.why().is_some()
+    }
+
     fn report(mut self, outcome: &RepOutcome) -> BotReport {
         self.sight.leave(&self.kit.posts, self.body.world());
         BotReport {
-            error: None,
+            error: self.hang.why().map(str::to_owned),
             registered: outcome.status == Some(REGISTERED),
             closed_by_server: outcome.closed_by_server,
             in_game: self.body.world().in_game(),

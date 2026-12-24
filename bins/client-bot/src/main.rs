@@ -236,6 +236,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let kit = kit
         .with_group_size(config.fleet.group_size)
         .with_tour(config.fleet.tour)
+        .with_duet(config.fleet.together)?
         .with_games(
             config.fleet.match_kinds()?,
             config.fleet.visits.clone(),
@@ -306,7 +307,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         )
         .await;
         let (after, took) = (ProcessUse::now(), started.elapsed());
-        let mut checks = Vec::from(run.sims.checks(run.unread_metrics, &settings.metrics_urls));
+        let mut checks = run.sims.checks(run.unread_metrics, &settings.metrics_urls);
         for board in &config.fleet.leaderboards {
             checks.extend(read_board(&http, &settings.game_url, board).await);
         }
@@ -435,9 +436,12 @@ fn print_run(
             .sum::<usize>(),
     );
     if let (Some(before), Some(after)) = (before, after) {
+        let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
         println!(
-            "process: {:.1} MiB resident, {:.1} s CPU in {:.1} s",
-            after.resident_bytes as f64 / f64::from(1 << 20),
+            "process: {:.1} MiB resident before the first bot, {:.1} MiB after the run, {:.1} s \
+             CPU in {:.1} s",
+            mib(before.resident_bytes),
+            mib(after.resident_bytes),
             after.cpu_seconds - before.cpu_seconds,
             took.as_secs_f64()
         );

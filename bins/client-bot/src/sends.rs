@@ -19,7 +19,8 @@
 //! [`Choices`]); a course never plays it. Each variant of [`Fill`] names the message types whose
 //! field it holds.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
@@ -55,7 +56,7 @@ use nw_messages::social::groups::{
     self, GROUP_INVITE_TYPE_INDEX, GroupCall, REPLY_TO_INVITE_TYPE_INDEX as GROUP_REPLY_TYPE_INDEX,
 };
 use nw_messages::social::guilds::{self, GuildCall};
-use nw_messages::social::{SocialCall, chat, group_finder};
+use nw_messages::social::{SocialCall, chat, group_finder, players};
 use nw_messages::store::{self, StoreCall};
 use nw_messages::title_choice;
 use nw_messages::travel::{self, ItemPlacement, LandmarkRef, TravelClientMsg};
@@ -224,6 +225,10 @@ impl Need {
             | groups::SWAP_RAID_MEMBERS_TYPE_INDEX
             | groups::SET_RAID_PERMISSION_TYPE_INDEX
             | groups::CHOOSE_ROLE_TYPE_INDEX
+            | groups::KICK_VOTE_TYPE_INDEX
+            | players::SET_SOCIAL_BLOCK_TYPE_INDEX
+            | players::CLEAR_SOCIAL_BLOCK_TYPE_INDEX
+            | players::FRIEND_STATUS_CHANGE_TYPE_INDEX
             | group_finder::CREATE_GROUP_TYPE_INDEX
             | group_finder::SUBMIT_APPLICATION_TYPE_INDEX
             | group_finder::ACCEPT_APPLICATION_TYPE_INDEX
@@ -1897,85 +1902,99 @@ impl PreparedSends {
     /// form): a bot would stop at that send.
     pub fn prepare(recipes: &[Recipe], captures: &Path) -> Result<Self, String> {
         let mut by_key = HashMap::new();
-        let mut ledgers: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut connections: HashMap<(String, ConnectionId), (Vec<ClientSend>, u64)> =
-            HashMap::new();
+        // One ledger at a time: all of them take some gigabytes.
+        let mut of_ledger: BTreeMap<&str, Vec<&Recipe>> = BTreeMap::new();
         for recipe in recipes.iter().filter(|recipe| recipe.status.plays()) {
-            let sends = recipe.sends();
-            if sends.is_empty() {
-                continue;
+            if !recipe.sends().is_empty() {
+                let ledger = of_ledger.entry(&recipe.proof.ledger).or_default();
+                ledger.push(recipe);
             }
-            let ledger = recipe.proof.ledger.clone();
-            if !ledgers.contains_key(&ledger) {
-                let path = captures.join(&ledger);
-                let bytes =
-                    std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                ledgers.insert(ledger.clone(), bytes);
-            }
-            let id = recipe
-                .proof
-                .connection_id()
-                .map_err(|error| error.to_string())?;
-            let key = (ledger.clone(), id);
-            if !connections.contains_key(&key) {
-                let messages = connection_messages(&ledgers[&ledger], id)
-                    .map_err(|error| format!("{ledger}: {error}"))?
-                    .messages;
-                let entity = own_entity(&messages).map_err(|error| format!("{ledger}: {error}"))?;
-                connections.insert(key.clone(), (client_sends(&messages), entity));
-            }
-            let (client, retail_entity) = &connections[&key];
-            for (type_index, record, _) in sends {
-                let made = recipe.made_at(record);
-                let retail_type = made.map_or(type_index, |_| MADE_CALL_CARRIER);
-                let send = client
-                    .iter()
-                    .find(|send| send.record == record && send.type_index == retail_type)
-                    .ok_or_else(|| {
-                        format!(
-                            "recipe {}: no message {type_index} at record {record}",
-                            recipe.name
-                        )
-                    })?;
-                let known = fields_known(send).ok_or_else(|| {
-                    format!(
-                        "recipe {}: message {type_index} at record {record} has Unknown fields",
-                        recipe.name
-                    )
-                })?;
-                rewrite_own_entity(
-                    &send.payload,
-                    Identity {
-                        from: *retail_entity,
-                        to: *retail_entity,
-                    },
-                )
-                .map_err(|error| {
-                    format!(
-                        "recipe {}: message {type_index} at record {record}: {error}",
-                        recipe.name
-                    )
-                })?;
-                by_key.insert(
-                    (ledger.clone(), record, type_index),
-                    Prepared {
-                        payload: send.payload.clone(),
-                        channel: send.channel,
-                        reliable: send.reliable,
-                        retail_entity: *retail_entity,
-                        known: made.map_or(known, FieldsKnown::Catalog),
-                        need: Need::of(type_index),
-                        fill: None,
-                    },
-                );
-            }
+        }
+        for (ledger, recipes) in of_ledger {
+            by_key.extend(prepare_of(ledger, &recipes, captures)?);
         }
         Ok(Self { by_key })
     }
 }
 
+/// The retail message of every send of `recipes`, which all have the ledger `ledger` of the
+/// captures folder `captures` as their proof.
+fn prepare_of(
+    ledger: &str,
+    recipes: &[&Recipe],
+    captures: &Path,
+) -> Result<HashMap<SendKey, Prepared>, String> {
+    let path = captures.join(ledger);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut by_key = HashMap::new();
+    let mut connections: HashMap<ConnectionId, (Vec<ClientSend>, u64)> = HashMap::new();
+    for recipe in recipes {
+        let id = recipe
+            .proof
+            .connection_id()
+            .map_err(|error| error.to_string())?;
+        let (client, retail_entity) = match connections.entry(id) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let messages = connection_messages(&bytes, id)
+                    .map_err(|error| format!("{ledger}: {error}"))?
+                    .messages;
+                let entity = own_entity(&messages).map_err(|error| format!("{ledger}: {error}"))?;
+                new.insert((client_sends(&messages), entity))
+            }
+        };
+        for (type_index, record, _) in recipe.sends() {
+            let made = recipe.made_at(record);
+            let retail_type = made.map_or(type_index, |_| MADE_CALL_CARRIER);
+            let send = client
+                .iter()
+                .find(|send| send.record == record && send.type_index == retail_type)
+                .ok_or_else(|| {
+                    format!(
+                        "recipe {}: no message {type_index} at record {record}",
+                        recipe.name
+                    )
+                })?;
+            let known = fields_known(send).ok_or_else(|| {
+                format!(
+                    "recipe {}: message {type_index} at record {record} has Unknown fields",
+                    recipe.name
+                )
+            })?;
+            rewrite_own_entity(
+                &send.payload,
+                Identity {
+                    from: *retail_entity,
+                    to: *retail_entity,
+                },
+            )
+            .map_err(|error| {
+                format!(
+                    "recipe {}: message {type_index} at record {record}: {error}",
+                    recipe.name
+                )
+            })?;
+            by_key.insert(
+                (ledger.to_owned(), record, type_index),
+                Prepared {
+                    payload: send.payload.clone(),
+                    channel: send.channel,
+                    reliable: send.reliable,
+                    retail_entity: *retail_entity,
+                    known: made.map_or(known, FieldsKnown::Catalog),
+                    need: Need::of(type_index),
+                    fill: None,
+                },
+            );
+        }
+    }
+    Ok(by_key)
+}
+
 #[cfg(test)]
 mod tests {
+    use nw_messages::social::players::PlayerCall;
+
     use super::*;
     use nw_messages::facet::component;
     use nw_messages::game_mode::QueueActivity;
@@ -2262,6 +2281,41 @@ mod tests {
         };
         assert_eq!(filled, expected.encode().expect("encodes"));
         assert_eq!(Need::of(SET_CRAFTING_DETAILS_TYPE_INDEX), Some(Need::Own));
+    }
+
+    #[test]
+    fn a_social_fill_replaces_only_a_call_of_its_type() {
+        let header = SocialFacet::Groups.header(5);
+        let of = |character: &str| {
+            let character = character.to_owned();
+            [
+                SocialCall::Group(GroupCall::KickVote {
+                    character: character.clone(),
+                }),
+                SocialCall::Player(PlayerCall::Block {
+                    character: character.clone(),
+                }),
+                SocialCall::Player(PlayerCall::Unblock {
+                    character: character.clone(),
+                }),
+                SocialCall::Player(PlayerCall::Friend {
+                    request: 1,
+                    character,
+                }),
+            ]
+        };
+        for (retail, own) in of("retail").iter().zip(of(PARTNER)) {
+            let type_index = own.type_index();
+            let body = retail.encode(header).expect("encodes");
+            let expected = own.encode(header).expect("encodes");
+            assert_eq!(Need::of(type_index), Some(Need::Own), "{type_index}");
+            assert_eq!(
+                Fill::Social(own).apply(type_index, &body).expect("fills"),
+                expected
+            );
+            let other = SocialCall::Group(GroupCall::ChooseRole { role: 2 });
+            assert!(Fill::Social(other).apply(type_index, &body).is_err());
+        }
     }
 
     #[test]

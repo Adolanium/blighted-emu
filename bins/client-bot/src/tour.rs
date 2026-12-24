@@ -10,33 +10,43 @@
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
-use nw_formats::player_builds::PlayerBuilds;
-use nw_formats::quest_guide::{GuideObject, ServiceKind};
+use nw_formats::player_builds::{GearSlot, PlayerBuilds};
+use nw_formats::quest_guide::{GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind};
 use nw_messages::buildables::GuildCrest;
 use nw_messages::contracts::{
     CHARACTER_PARTICIPANT_TYPE, COMPLETE_CONTRACT_TYPE_INDEX, CREATE_CONTRACT_TYPE_INDEX,
     CREATE_ITEM_BLOCK_LEN, ContractKind, CreateOrder,
     LOOKUP_CONTRACTS_TYPE_INDEX as LOOKUP_BY_ID_TYPE_INDEX, Participant, reason,
 };
+use nw_messages::conversation_client::SELECT_PVP_MISSION_TYPE_INDEX;
 use nw_messages::facet::{
-    EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
-    UNEQUIP_ITEM_TYPE_INDEX,
+    ENTERED_TERRITORY_FALLBACK_TYPE_INDEX, EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX,
+    SALVAGE_BY_CLASS_TYPE_INDEX, SALVAGE_ITEMS_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
+    TERRITORY_EXITED_TYPE_INDEX, TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX,
+};
+use nw_messages::fishing::{APPLY_BAIT_TYPE_INDEX, FishingState};
+use nw_messages::game_mode::{
+    JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX, LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX,
 };
 use nw_messages::item_calls::{
     GIVE_ITEM_TYPE_INDEX, GIVE_ITEMS_BY_CLASS_TYPE_INDEX, ItemRef, LOCATION_BAG,
     REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX, RENAME_LOADOUT_TYPE_INDEX,
     SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX, SWITCH_TO_LOADOUT_TYPE_INDEX, TAKE_ITEM_TYPE_INDEX,
-    TAKE_ITEMS_BY_CLASS_TYPE_INDEX,
+    TAKE_ITEMS_BY_CLASS_TYPE_INDEX, UPDATE_STORAGE_SESSION_TYPE_INDEX,
 };
 use nw_messages::item_descriptor::ShortItemDescriptor;
 use nw_messages::item_repair::{INITIATE_REPAIR_TYPE_INDEX, REPAIR_ALL_ITEM_CLASS_TYPE_INDEX};
 use nw_messages::lookups::LOOKUP_CONTRACTS_TYPE_INDEX as LOOKUP_OWN_TYPE_INDEX;
 use nw_messages::mount::{CHANGE_MOUNT_TYPE_INDEX, RENAME_MOUNT_TYPE_INDEX};
+use nw_messages::music::{
+    PerformanceStage, SET_SHEET_TYPE_INDEX, SET_SONG_TYPE_INDEX, START_PERFORMANCE_TYPE_INDEX,
+};
 use nw_messages::paperdoll::slot;
 use nw_messages::points_client::{
     MASTERY_TREE_RESPEC_TYPE_INDEX, SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX,
 };
 use nw_messages::seasons::{REDEEM_REWARD_TYPE_INDEX, STAMP_SQUARE_TYPE_INDEX};
+use nw_messages::shop::PURCHASE_ITEM_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
 use nw_messages::social::guilds::{
@@ -48,15 +58,18 @@ use nw_messages::title_choice::SET_TITLE_TYPE_INDEX;
 use nw_messages::travel::{
     ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
     MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, PLACE_STRUCTURE_TYPE_INDEX,
-    REMOVE_ITEM_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX, SET_WAYPOINT_TYPE_INDEX,
-    TAXES_DUE_REQUEST_TYPE_INDEX,
+    REMOVE_ITEM_TYPE_INDEX, RESET_COOLDOWN_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX,
+    SET_WAYPOINT_TYPE_INDEX, TAXES_DUE_REQUEST_TYPE_INDEX,
 };
 use nw_messages::travel_states::OwnedHouse;
+use nw_messages::war_signup::REQUEST_SIGNUP_LIST_TYPE_INDEX;
 use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
-use crate::errand::{Counter, Errands, ObjectUse, Scene};
-use crate::quest::QuestNext;
+use crate::duet::DuetNotes;
+use crate::errand::{Counter, Errands, ObjectUse, Scene, USE_REACH_M, object_raw_id};
+use crate::fish::POLE_RECIPE;
+use crate::quest::{ItemAct, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
 
@@ -82,11 +95,13 @@ pub struct Act {
 
 /// What an act does next.
 #[derive(Debug, Clone, PartialEq)]
-enum Doing {
+pub(crate) enum Doing {
     /// It plays a recipe and is over.
     Play(Act),
     /// It walks to this place (east and north, m) until within the distance, m, and goes on.
     Walk([f32; 2], f32),
+    /// It fights the enemies near this place (east and north, m) and goes on.
+    Fight([f32; 2]),
     /// It waits for the server.
     Wait,
     /// The world shows its result: it is over.
@@ -97,9 +112,11 @@ enum Doing {
 
 /// What an act leaves for the acts after it.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Notes {
+pub(crate) struct Notes {
     /// What the client's tables say of each item a character can wear.
     items: Option<Arc<PlayerBuilds>>,
+    /// The guide of the level the bot is in.
+    guide: Option<Arc<QuestGuide>>,
     /// The own place and health when a swim or a fall started, and the time, ms.
     start: Option<([f32; 3], f32, u64)>,
     /// The worn item the bot took off: its slot and its instance.
@@ -107,7 +124,11 @@ struct Notes {
     /// The stack the bot put into the storage.
     stored: Option<[u8; RAW_ID_LEN]>,
     /// When the last recipe started, ms.
-    played_ms: u64,
+    pub(crate) played_ms: u64,
+    /// The time before which the bot plays no recipe, ms.
+    pub(crate) from_ms: u64,
+    /// What the acts of a play with the partner bot know of it and leave for each other.
+    pub(crate) duet: DuetNotes,
     /// The title the bot asked for.
     title: Option<u32>,
     /// The ability pool the bot reset.
@@ -121,8 +142,18 @@ struct Notes {
     furniture: Option<u16>,
 }
 
+impl Notes {
+    /// The notes of a play with the partner bot, of which `duet` is known.
+    pub(crate) fn of_duet(duet: DuetNotes) -> Self {
+        Self {
+            duet,
+            ..Self::default()
+        }
+    }
+}
+
 /// What an act plays in a scene, or why the bot cannot do it now.
-type ActOf = fn(&Scene<'_>, &mut Notes) -> Result<Doing, String>;
+pub(crate) type ActOf = fn(&Scene<'_>, &mut Notes) -> Result<Doing, String>;
 
 /// Where the acts of a stop are played.
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +169,8 @@ enum At {
     InHouse(Option<fn(u32) -> bool>),
     /// At this place, east and north, m.
     Place([f32; 2]),
+    /// Anywhere, with the instrument of a song of the guide in use.
+    WithInstrument,
 }
 
 /// One stop.
@@ -163,6 +196,10 @@ const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS,
 const ANY_BAG_SLOT: u32 = u32::MAX;
 /// The UI item class of armor (`eItemClass_UI_Armor`).
 const ARMOR_CLASS: u64 = 72;
+/// The rarities a salvage of a class takes: the first five (Observed: 29 of 31 retail 6024).
+const SALVAGED_RARITIES: u8 = 0x1f;
+/// The bag slots a salvage of several slots names.
+const SALVAGED_SLOTS: usize = 2;
 /// The weapon slots a swap changes (retail: 24 and 25).
 const WEAPON_SLOTS: [u32; 2] = [slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2];
 /// The UI item class that goes into the storage and back (Observed: the most frequent class of
@@ -186,15 +223,84 @@ const FIRST_CAMP: &str = "CampT1";
 const CAMP_NORTH_M: f32 = 2.0;
 /// The rotation of the camp: none.
 const CAMP_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The interaction kind of the own camp (its interaction carries no name:
+/// `Hive_camping` 1782809458123 ms).
+const CAMP_KIND: u8 = 79;
 /// A company name: these words, then letters of the bot's own.
 const COMPANY_NAME: &str = "The Tour";
 const COMPANY_NAME_LETTERS: usize = 5;
 const LETTERS: u64 = 26;
-const COMPANY_NOTE: &str = "Welcome";
+pub(crate) const COMPANY_NOTE: &str = "Welcome";
 /// The coins the bot pays into the company and takes out again, hundredths.
 const TREASURY_COINS: u64 = 100;
 /// The companies of one page of a list (retail: 20 in every list call).
 const COMPANIES_PER_PAGE: u16 = 20;
+
+/// The travel to a house is over this near the house, m.
+const HOUSE_ARRIVAL_M: f32 = 150.0;
+/// The longest wait for it, ms: the channel and the loading screen.
+const HOUSE_ARRIVAL_MS: u64 = 60_000;
+/// The game mode whose queue the bot joins and leaves.
+const QUEUED_MODE: &str = "Arena3v3";
+/// The bait the bot puts on (Observed: a retail 2309 names it).
+const BAIT: &str = "BaitFreshFireflyT3";
+/// The tradeskill of a fishing pole.
+const FISHING: &str = "Fishing";
+
+/// The two boards of Brightwood that show the territory and its war
+/// (CAP-0089 1793942736061 ms): the level id, the place of the player, the interaction kind and
+/// the name of each.
+const TERRITORY_BOARD: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0x3f, 0x53, 0x69, 0x0d, 0x99, 0x05, 0x7a, 0x12]),
+    place: [9547.33, 6409.58],
+    kind: 55,
+    name: "@ui_territory_board_territory_planning",
+};
+const WAR_BOARD: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0xf7, 0x50, 0x49, 0xff, 0x18, 0x02, 0x72, 0xed]),
+    place: [9540.26, 6398.01],
+    kind: 61,
+    name: "@ui_territory_board_war",
+};
+/// The first page of the war signup list (the retail opening of `war_board` asks for it).
+const FIRST_PAGE: u32 = 1;
+/// A lore note of Everfall (`20261004-195344-677` 1791139460001 ms, and one more ledger). It has
+/// one kind while it is not in the journal and another one after that.
+const LORE_TO_TAKE: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0x0b, 0xe6, 0x92, 0x18, 0x88, 0xd1, 0x42, 0x23]),
+    place: [8711.35, 5313.82],
+    kind: 50,
+    name: "@04_Everfall_Title_11_01",
+};
+const LORE_TO_READ: LevelObject = LevelObject {
+    kind: 47,
+    ..LORE_TO_TAKE
+};
+/// The horse trader of `Mount-quest` 1789833474871 ms, its offer and what it cost there,
+/// hundredths of a coin.
+const HORSE_TRADER: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0x23, 0xca, 0x6f, 0x27, 0x55, 0xa1, 0x12, 0x07]),
+    place: [8952.55, 5227.04],
+    kind: 85,
+    name: "@9401_Horse",
+};
+const HORSE_OFFER: u32 = 0x87c0_53c5;
+const HORSE_PRICE: u64 = 1_000_000;
+/// An area that retail clients say they left at this place (CAP-0130 1793847739756 ms; 35 calls
+/// of 30 ledgers), with the facet target of its component and its territory.
+const LEFT_AREA: u64 = u64::from_le_bytes([0x0b, 0x56, 0xc4, 0xaa, 0x8d, 0xf1, 0x0d, 0xa0]);
+const LEFT_AREA_TARGET: u64 = 0xefbe_1336_18bc_0485;
+const LEFT_AREA_TERRITORY: u16 = 0x2337;
+const LEFT_AREA_PLACE: [f32; 2] = [9134.94, 2799.69];
+/// A trigger area that retail clients say they passed at this place (`NH-MSQ-3`
+/// 1789562546014 ms; 3 ledgers), with the facet target of its component.
+const PASSED_AREA: u64 = u64::from_le_bytes([0xd3, 0x59, 0x4f, 0xef, 0x08, 0x9b, 0xfb, 0xa7]);
+const PASSED_AREA_TARGET: u64 = 0x3908_8407_a2a8_f1e7;
+const PASSED_AREA_PLACE: [f32; 2] = [2464.4, 4867.92];
+/// A territory that retail clients say they entered at this place (`12a_msq_12_camptutorial`
+/// 1790519883421 ms; 3 ledgers).
+const ENTERED_TERRITORY: u16 = 0x2329;
+const ENTERED_PLACE: [f32; 2] = [7597.62, 3897.08];
 
 /// How far the bot goes for a stop at a place, and how near counts as there, m.
 const MOST_WAY_M: f32 = 1_500.0;
@@ -291,12 +397,40 @@ const fn floor_place(position: [f32; 3], turn: [f32; 2]) -> ItemPlacement {
     }
 }
 
+/// An object of the level that a retail player used.
+#[derive(Debug, Clone, Copy)]
+struct LevelObject {
+    id: u64,
+    /// Where the player stood, east and north, m.
+    place: [f32; 2],
+    /// The interaction kind and name.
+    kind: u8,
+    name: &'static str,
+}
+
 /// The stops, in the order the bot does them.
 const STOPS: &[Stop] = &[
     Stop {
         name: "emote",
         at: At::Anywhere,
         acts: &[wave],
+    },
+    Stop {
+        name: "moves",
+        at: At::Anywhere,
+        acts: &[
+            |_, _| Ok(play("walk_left", Vec::new())),
+            |_, _| Ok(play("walk_right", Vec::new())),
+            |_, _| Ok(play("walk_back", Vec::new())),
+            |_, _| Ok(play("walk_back_left", Vec::new())),
+            |_, _| Ok(play("walk_back_right", Vec::new())),
+            |_, _| Ok(play("walk_forward_left", Vec::new())),
+            |_, _| Ok(play("walk_forward_right", Vec::new())),
+            crouch,
+            crouch,
+            |_, _| Ok(play("turn_and_look", Vec::new())),
+            |_, _| Ok(play("sheathe_and_draw", Vec::new())),
+        ],
     },
     Stop {
         name: "waypoint",
@@ -316,12 +450,18 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "loadout",
         at: At::Anywhere,
-        acts: &[loadout_save, loadout_rename, loadout_use, loadout_clear],
+        acts: &[
+            loadout_save,
+            loadout_rename,
+            take_off,
+            loadout_use,
+            loadout_clear,
+        ],
     },
     Stop {
         name: "salvage",
         at: At::Anywhere,
-        acts: &[salvage],
+        acts: &[salvage, salvage_slots, salvage_class],
     },
     Stop {
         name: "repair item",
@@ -351,7 +491,13 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "storage",
         at: At::Counter(Counter::Service(ServiceKind::Storage)),
-        acts: &[store, take_back, store_class, take_class_back],
+        acts: &[
+            store,
+            take_back,
+            store_class,
+            take_class_back,
+            other_storage,
+        ],
     },
     Stop {
         name: "trading post",
@@ -366,7 +512,7 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "camp",
         at: At::Anywhere,
-        acts: &[camp, camp_skin, camp_cancel],
+        acts: &[camp, camp_edit, camp_skin, camp_cancel],
     },
     Stop {
         name: "company",
@@ -391,7 +537,69 @@ const STOPS: &[Stop] = &[
             house_taxes_due,
             house_pay_taxes,
             house_travel,
+            house_arrived,
+            house_travel_reset,
         ],
+    },
+    Stop {
+        name: "faction board",
+        at: At::Counter(Counter::Service(ServiceKind::FactionBoard)),
+        acts: &[pvp_mission],
+    },
+    Stop {
+        name: "queue",
+        at: At::Anywhere,
+        acts: &[queue_join, queue_role, queue_seen, queue_leave],
+    },
+    Stop {
+        name: "bait",
+        at: At::Anywhere,
+        acts: &[pole_out, bait],
+    },
+    Stop {
+        name: "music",
+        at: At::WithInstrument,
+        acts: &[
+            song_create,
+            song_pick,
+            song_sheet,
+            song_start,
+            song_abort,
+            song_leave,
+        ],
+    },
+    Stop {
+        name: "territory boards",
+        at: At::Place(TERRITORY_BOARD.place),
+        acts: &[territory_board, war_board],
+    },
+    Stop {
+        name: "lore",
+        at: At::Place(LORE_TO_TAKE.place),
+        acts: &[
+            |scene, _| use_level_object(scene, "add_to_journal", LORE_TO_TAKE, Vec::new()),
+            |scene, _| use_level_object(scene, "read_lore", LORE_TO_READ, Vec::new()),
+        ],
+    },
+    Stop {
+        name: "horse trader",
+        at: At::Place(HORSE_TRADER.place),
+        acts: &[buy_horse],
+    },
+    Stop {
+        name: "left area",
+        at: At::Place(LEFT_AREA_PLACE),
+        acts: &[leave_area],
+    },
+    Stop {
+        name: "trigger area",
+        at: At::Place(PASSED_AREA_PLACE),
+        acts: &[pass_area],
+    },
+    Stop {
+        name: "entered territory",
+        at: At::Place(ENTERED_PLACE),
+        acts: &[enter_territory],
     },
     Stop {
         name: "title",
@@ -442,12 +650,14 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "trophy",
         at: At::InHouse(Some(is_trophy)),
-        acts: &[trophy_place, placed_seen],
+        acts: &[trophy_place, placed_seen, house_strip],
     },
     Stop {
         name: "swim",
         at: At::Place(POOL_BANK),
-        acts: &[into_water, swim, swim_seen, to_edge, climb_out, climb_seen],
+        acts: &[
+            into_water, swim, swim_seen, swim_dash, to_edge, climb_out, climb_seen,
+        ],
     },
     Stop {
         name: "fall",
@@ -462,7 +672,7 @@ const STOPS: &[Stop] = &[
 ];
 
 /// The play of `recipe` with the bot's own values `fills`.
-fn play(recipe: &'static str, fills: Vec<(u64, Fill)>) -> Doing {
+pub(crate) fn play(recipe: &'static str, fills: Vec<(u64, Fill)>) -> Doing {
     Doing::Play(Act {
         recipe,
         choices: Choices {
@@ -505,7 +715,7 @@ fn own_entity(scene: &Scene<'_>) -> Result<u64, String> {
 }
 
 /// The own place, m.
-fn own_place(scene: &Scene<'_>) -> Result<[f32; 3], String> {
+pub(crate) fn own_place(scene: &Scene<'_>) -> Result<[f32; 3], String> {
     scene
         .world
         .own_place()
@@ -514,7 +724,7 @@ fn own_place(scene: &Scene<'_>) -> Result<[f32; 3], String> {
 }
 
 /// The first stack of the bag that `wanted` takes, with its bag slot.
-fn bag_stack<'a>(
+pub(crate) fn bag_stack<'a>(
     scene: &Scene<'a>,
     wanted: impl Fn(&ItemRecord) -> bool,
 ) -> Option<(u32, &'a ItemRecord)> {
@@ -761,6 +971,49 @@ fn salvage(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     ))
 }
 
+/// The salvage of the bag slots of the gear of the lowest gear scores.
+fn salvage_slots(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let mut gear: Vec<(u32, u32)> = (0..)
+        .zip(scene.world.bag())
+        .filter(|(_, item)| item.quantity > 0 && item.max_durability > 0)
+        .map(|(slot, item)| (item.gear_score, slot))
+        .collect();
+    gear.sort_unstable();
+    let slots: Vec<u32> = gear
+        .into_iter()
+        .take(SALVAGED_SLOTS)
+        .map(|(_, slot)| slot)
+        .collect();
+    if slots.is_empty() {
+        return Err("the bag has no gear to salvage".to_owned());
+    }
+    let slots = (SALVAGE_ITEMS_TYPE_INDEX, Fill::SalvageSlots(slots));
+    Ok(play("salvage_slots", vec![slots]))
+}
+
+/// The salvage of all the armor of the bag.
+fn salvage_class(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let items = notes
+        .items
+        .as_ref()
+        .ok_or("the bot has no item table with the kinds of gear")?;
+    bag_stack(scene, |item| {
+        items
+            .gear
+            .get(&item.item_index)
+            .is_some_and(|gear| matches!(gear.slot, GearSlot::Armor(_)))
+    })
+    .ok_or("the bag has no armor to salvage")?;
+    let class = Fill::SalvageClass {
+        class: ARMOR_CLASS,
+        rarities: SALVAGED_RARITIES,
+    };
+    Ok(play(
+        "salvage_class",
+        vec![(SALVAGE_BY_CLASS_TYPE_INDEX, class)],
+    ))
+}
+
 fn standing_point(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let standing = TERRITORIES
         .map(|territory| lowercase_crc32(&territory.to_string()))
@@ -832,6 +1085,40 @@ fn store_class(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 fn take_class_back(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let class = (TAKE_ITEMS_BY_CLASS_TYPE_INDEX, stored_class(scene)?);
     Ok(play("storage_take_class", vec![class]))
+}
+
+/// Turns the open storage's screen to the storage of another town the bot found: the nearest one.
+/// Retail names it by its level id (14 of 20 storages of the retail 1512).
+fn other_storage(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let away = |object: &GuideObject| distance(scene.here, flat(object.place));
+    let mut storages: Vec<&GuideObject> = guide
+        .services
+        .iter()
+        .filter(|service| service.kind == ServiceKind::Storage)
+        .map(|service| &service.object)
+        .collect();
+    storages.sort_by(|a, b| away(a).total_cmp(&away(b)));
+    let open = storages.first().ok_or("the level has no storage")?.id;
+    let found = |object: &GuideObject| {
+        let far = |place: [f32; 3]| distance(flat(object.place), flat(place));
+        guide
+            .landmarks
+            .iter()
+            .min_by(|a, b| far(a.place).total_cmp(&far(b.place)))
+            .is_some_and(|town| scene.world.has_achievement(town.discovered))
+    };
+    let other = storages
+        .into_iter()
+        .filter(|object| object.id.is_some() && object.id != open)
+        .find(|object| found(object))
+        .ok_or("the bot found no other town with a storage yet")?;
+    let id = object_raw_id(scene.world, other.id, other.place)
+        .ok_or("the other storage has no id in the data")?;
+    Ok(play(
+        "storage_open_other",
+        vec![(UPDATE_STORAGE_SESSION_TYPE_INDEX, Fill::Storage(id))],
+    ))
 }
 
 /// Reads the first contracts of the search again, as the client does for the ones it shows.
@@ -933,6 +1220,24 @@ fn camp(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("camp", vec![(PLACE_STRUCTURE_TYPE_INDEX, camp)]))
 }
 
+/// Opens the skin screen of the own camp.
+fn camp_edit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let camp = scene.world.holdings().camp().ok_or("the bot has no camp")?;
+    let edit = ObjectUse {
+        recipe: "camp_edit",
+        kind: CAMP_KIND,
+        name: "",
+        gatherable: None,
+        hold_ms: 0,
+    };
+    let [x, y] = scene.here;
+    Ok(Doing::Play(Act {
+        recipe: edit.recipe,
+        choices: edit.choices(camp, interaction_id(scene)?, Vec::new()),
+        toward: Some(([x, y + CAMP_NORTH_M], None)),
+    }))
+}
+
 fn camp_skin(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     if !scene.world.holdings().camped() {
         return Err("the bot has no camp".to_owned());
@@ -958,7 +1263,7 @@ fn company_name(scene: &Scene<'_>) -> Result<String, String> {
 }
 
 /// The play of `recipe` with the company call `call`.
-fn company(recipe: &'static str, type_index: u64, call: GuildCall) -> Doing {
+pub(crate) fn company(recipe: &'static str, type_index: u64, call: GuildCall) -> Doing {
     play(
         recipe,
         vec![(type_index, Fill::Social(SocialCall::Guild(call)))],
@@ -985,7 +1290,7 @@ fn company_name_check(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String>
     ))
 }
 
-fn company_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+pub(crate) fn company_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     faction_member(scene)?;
     if scene.world.holdings().in_company() {
         return Err("the bot is in a company".to_owned());
@@ -997,7 +1302,7 @@ fn company_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(company("company_create", CREATE_GUILD_TYPE_INDEX, call))
 }
 
-fn company_message(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+pub(crate) fn company_message(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     company_member(scene)?;
     let call = GuildCall::EditMotd {
         text: COMPANY_NOTE.to_owned(),
@@ -1043,7 +1348,7 @@ fn company_list_claims(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String
     ))
 }
 
-fn company_deposit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+pub(crate) fn company_deposit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     company_member(scene)?;
     if scene.world.coins() < TREASURY_COINS {
         return Err("the bot has too few coins".to_owned());
@@ -1054,7 +1359,7 @@ fn company_deposit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(company("company_deposit", DEPOSIT_TYPE_INDEX, call))
 }
 
-fn company_withdraw(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+pub(crate) fn company_withdraw(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     company_member(scene)?;
     if scene.world.holdings().treasury() < TREASURY_COINS {
         return Err("the treasury has too few coins".to_owned());
@@ -1065,7 +1370,7 @@ fn company_withdraw(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(company("company_withdraw", WITHDRAW_TYPE_INDEX, call))
 }
 
-fn company_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+pub(crate) fn company_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     company_member(scene)?;
     Ok(play("company_leave", Vec::new()))
 }
@@ -1104,9 +1409,342 @@ fn house_travel(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("house_travel", vec![plot]))
 }
 
+/// Waits until the bot stands at its house.
+fn house_arrived(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let house = own_house(scene)?;
+    let near = distance(scene.here, flat(house.position)) <= HOUSE_ARRIVAL_M;
+    Ok(if near && !scene.world.holdings().travels_home() {
+        Doing::Seen
+    } else if scene.now_ms < notes.played_ms + HOUSE_ARRIVAL_MS {
+        Doing::Wait
+    } else {
+        Doing::Failed("the bot did not come to its house".to_owned())
+    })
+}
+
+fn house_travel_reset(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let plot = (RESET_COOLDOWN_TYPE_INDEX, own_plot(scene)?);
+    Ok(play("house_travel_reset", vec![plot]))
+}
+
+/// The guide of the level the bot is in.
+fn guide_of(notes: &Notes) -> Result<Arc<QuestGuide>, String> {
+    let guide = notes.guide.clone();
+    guide.ok_or_else(|| "the bot has no quest guide".to_owned())
+}
+
+/// A new id of an interaction.
+fn interaction_id(scene: &Scene<'_>) -> Result<u64, String> {
+    Ok(Rng::new(own_entity(scene)? ^ scene.now_ms).next())
+}
+
+/// The walk to `object` and its use with `recipe`; `more` are the other values of its messages.
+fn use_level_object(
+    scene: &Scene<'_>,
+    recipe: &'static str,
+    object: LevelObject,
+    more: Vec<(u64, Fill)>,
+) -> Result<Doing, String> {
+    let LevelObject {
+        id,
+        place,
+        kind,
+        name,
+    } = object;
+    if distance(scene.here, place) > USE_REACH_M {
+        return Ok(Doing::Walk(place, USE_REACH_M));
+    }
+    let how = ObjectUse {
+        recipe,
+        kind,
+        name,
+        gatherable: None,
+        hold_ms: 0,
+    };
+    Ok(Doing::Play(Act {
+        recipe,
+        choices: how.choices(raw_id_of_level(id), interaction_id(scene)?, more),
+        toward: Some((place, None)),
+    }))
+}
+
+/// The id of the level's own object `id`: retail names each object of this file so.
+fn raw_id_of_level(id: u64) -> [u8; RAW_ID_LEN] {
+    u128::from(id).to_le_bytes()
+}
+
+/// Presses the crouch key: the first press goes down, the second one up (Inferred).
+fn crouch(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(play("crouch", Vec::new()))
+}
+
+/// Takes the first mission against players that the open board offers (Inferred: the offers hold
+/// them; the retail list changed after 5 of 14 such calls, CAP-0038 1793772076610 ms).
+fn pvp_mission(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let mission = scene
+        .world
+        .board_offers()
+        .iter()
+        .filter(|offer| offer.available)
+        .map(|offer| offer.mission)
+        .find(|mission| {
+            guide
+                .mission_of_crc(*mission)
+                .is_some_and(|mission| mission.pvp)
+        })
+        .ok_or("the board offers no mission against players")?;
+    Ok(play(
+        "pvp_mission_take",
+        vec![(SELECT_PVP_MISSION_TYPE_INDEX, Fill::PvpMission(mission))],
+    ))
+}
+
+fn queue_join(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let mode = guide
+        .mode(QUEUED_MODE)
+        .ok_or_else(|| format!("{QUEUED_MODE} is not in the guide"))?;
+    let needed = mode.required_level.unwrap_or_default();
+    if scene.world.level() < needed {
+        return Err(format!("{QUEUED_MODE} needs level {needed}"));
+    }
+    if scene.world.own_group().is_some() {
+        return Err("the bot is in a group: its leader joins the queue".to_owned());
+    }
+    Ok(play(
+        "arena_queue",
+        vec![(
+            JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX,
+            Fill::QueueAsGroup(false),
+        )],
+    ))
+}
+
+fn queue_role(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(play("queue_role", Vec::new()))
+}
+
+fn queue_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let queues = scene.world.holdings().queues();
+    let seen = queues.contains(&lowercase_crc32(QUEUED_MODE));
+    Ok(result(scene, notes, seen, "the bot is in no queue"))
+}
+
+fn queue_leave(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let mode = Fill::GameMode(lowercase_crc32(QUEUED_MODE));
+    Ok(play(
+        "queue_leave",
+        vec![(LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX, mode)],
+    ))
+}
+
+/// Whether the fishing pole is in the hand.
+fn holds_pole(scene: &Scene<'_>) -> bool {
+    let state = scene.world.fishing().map(|(_, state)| state);
+    !matches!(
+        state,
+        None | Some(FishingState::FishingDisabled | FishingState::FishingUnequipped)
+    )
+}
+
+fn pole_out(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let index = guide
+        .item_index(BAIT)
+        .ok_or_else(|| format!("{BAIT} has no client item index"))?;
+    if scene.world.count_of(index) == 0 {
+        return Err("the bag has no bait".to_owned());
+    }
+    let worn = guide
+        .tool(FISHING)
+        .is_some_and(|pole| pole.indexes.iter().any(|index| scene.world.wears(*index)));
+    if !worn {
+        return Err("the bot wears no fishing pole".to_owned());
+    }
+    Ok(if holds_pole(scene) {
+        Doing::Seen
+    } else {
+        play(POLE_RECIPE, Vec::new())
+    })
+}
+
+fn bait(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    if !holds_pole(scene) {
+        return Ok(result(scene, notes, false, "the pole is not in the hand"));
+    }
+    let bait = Fill::Bait(lowercase_crc32(BAIT));
+    Ok(play("fish_bait", vec![(APPLY_BAIT_TYPE_INDEX, bait)]))
+}
+
+/// The first song and part of `guide` whose instrument `has` takes.
+fn part_with(guide: &QuestGuide, has: impl Fn(u32) -> bool) -> Option<(&GuideSong, &GuideSheet)> {
+    guide
+        .songs
+        .iter()
+        .flat_map(|song| song.sheets.iter().map(move |sheet| (song, sheet)))
+        .find(|(_, sheet)| sheet.instrument.indexes.iter().any(|index| has(*index)))
+}
+
+/// The step that puts on an instrument of the bag; `None` once the bot wears one.
+fn wear_instrument(errands: &Errands, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
+    let guide = errands.guide();
+    if part_with(guide, |index| scene.world.wears(index)).is_some() {
+        return Ok(None);
+    }
+    let (_, sheet) = part_with(guide, |index| scene.world.owns(index))
+        .ok_or("the bot has no instrument of a song")?;
+    let owned = |index: &&u32| scene.world.owns(**index);
+    Ok(sheet
+        .instrument
+        .indexes
+        .iter()
+        .find(owned)
+        .map(|index| QuestNext::Item {
+            act: ItemAct::Wear,
+            index: *index,
+        }))
+}
+
+/// The own part and song.
+fn own_part<'g>(
+    guide: &'g QuestGuide,
+    scene: &Scene<'_>,
+) -> Result<(&'g GuideSong, &'g GuideSheet), String> {
+    part_with(guide, |index| scene.world.wears(index))
+        .ok_or_else(|| "the bot wears no instrument of a song".to_owned())
+}
+
+/// `next` once the own performance is at `stage`: the bot waits for it.
+fn at_stage(scene: &Scene<'_>, notes: &Notes, stage: PerformanceStage, next: Doing) -> Doing {
+    let performance = scene.world.own_performance();
+    if performance.and_then(|performance| performance.stage) == Some(stage) {
+        next
+    } else {
+        result(
+            scene,
+            notes,
+            false,
+            "the performance is not at the stage of the act",
+        )
+    }
+}
+
+fn song_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    if scene.world.own_performance().is_some() {
+        return Err("the bot is in a performance".to_owned());
+    }
+    Ok(play("song_create", Vec::new()))
+}
+
+fn song_pick(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let (song, _) = own_part(&guide, scene)?;
+    let song = (SET_SONG_TYPE_INDEX, Fill::Song(lowercase_crc32(&song.id)));
+    let pick = play("song_pick", vec![song]);
+    Ok(at_stage(scene, notes, PerformanceStage::PreShow, pick))
+}
+
+fn song_sheet(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let (_, sheet) = own_part(&guide, scene)?;
+    let sheet = (
+        SET_SHEET_TYPE_INDEX,
+        Fill::Sheet(lowercase_crc32(&sheet.id)),
+    );
+    let pick = play("song_sheet", vec![sheet]);
+    Ok(at_stage(scene, notes, PerformanceStage::PreShow, pick))
+}
+
+fn song_start(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let (song, _) = own_part(&guide, scene)?;
+    let length = (
+        START_PERFORMANCE_TYPE_INDEX,
+        Fill::SongLength(song.duration_s),
+    );
+    let start = play("song_start", vec![length]);
+    Ok(at_stage(scene, notes, PerformanceStage::PreShow, start))
+}
+
+/// Stops the song while it plays.
+fn song_abort(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let abort = play("song_abort", Vec::new());
+    Ok(at_stage(scene, notes, PerformanceStage::Playing, abort))
+}
+
+fn song_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(if scene.world.own_performance().is_some() {
+        play("song_leave", Vec::new())
+    } else {
+        Doing::Failed("the bot is in no performance".to_owned())
+    })
+}
+
+fn territory_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    use_level_object(scene, "territory_board", TERRITORY_BOARD, Vec::new())
+}
+
+fn war_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let page = (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE));
+    use_level_object(scene, "war_board", WAR_BOARD, vec![page])
+}
+
+fn buy_horse(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let coins = scene.world.coins();
+    if coins < HORSE_PRICE {
+        return Err(format!(
+            "the horse costs {HORSE_PRICE}, and the bot has {coins}"
+        ));
+    }
+    let offer = Fill::ShopBuy {
+        conversion: HORSE_OFFER,
+        count: 1,
+    };
+    let offer = (PURCHASE_ITEM_TYPE_INDEX, offer);
+    use_level_object(scene, "horse_shop_buy", HORSE_TRADER, vec![offer])
+}
+
+/// The area with the level id `id` whose component has the facet target `target`.
+fn area(id: u64, target: u64) -> ObjectRef {
+    let id = raw_id_of_level(id);
+    ObjectRef {
+        id,
+        entity: facet_of_raw_id(&id),
+        target,
+    }
+}
+
+fn leave_area(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let left = Fill::Area {
+        object: area(LEFT_AREA, LEFT_AREA_TARGET),
+        territory: LEFT_AREA_TERRITORY,
+    };
+    Ok(play(
+        "territory_exit",
+        vec![(TERRITORY_EXITED_TYPE_INDEX, left)],
+    ))
+}
+
+fn pass_area(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let passed = Fill::Object(area(PASSED_AREA, PASSED_AREA_TARGET));
+    Ok(play(
+        "trigger_area",
+        vec![(TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX, passed)],
+    ))
+}
+
+fn enter_territory(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let entered = Fill::Territory(ENTERED_TERRITORY);
+    Ok(play(
+        "territory_enter_fallback",
+        vec![(ENTERED_TERRITORY_FALLBACK_TYPE_INDEX, entered)],
+    ))
+}
+
 /// The end of an act whose result is `seen` or not yet: the bot waits for it for [`RESULT_MS`]
 /// and then fails with `missing`.
-fn result(scene: &Scene<'_>, notes: &Notes, seen: bool, missing: &str) -> Doing {
+pub(crate) fn result(scene: &Scene<'_>, notes: &Notes, seen: bool, missing: &str) -> Doing {
     if seen {
         Doing::Seen
     } else if scene.now_ms < notes.played_ms + RESULT_MS {
@@ -1358,6 +1996,11 @@ fn removed_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(result(scene, notes, seen, "the item is still in the house"))
 }
 
+/// Takes every piece of furniture out of the house.
+fn house_strip(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(housing_play("house_strip", Vec::new()))
+}
+
 fn house_abandon(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(housing_play("house_abandon", Vec::new()))
 }
@@ -1478,6 +2121,11 @@ fn swim_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     })
 }
 
+/// Swims back with the dodge key held.
+fn swim_dash(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(move_on("swim_dash", POOL_EDGE, None))
+}
+
 fn to_edge(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(if distance(scene.here, POOL_EDGE) > ARRIVE_M {
         Doing::Walk(POOL_EDGE, ARRIVE_M)
@@ -1541,6 +2189,7 @@ impl At {
                 errands.buy_house(scene).map(Some)
             }
             Self::InHouse(item) => into_house(errands, scene, item),
+            Self::WithInstrument => wear_instrument(errands, scene),
             Self::Place(place) => match distance(scene.here, place) {
                 near if near <= NEAR_PLACE_M => Ok(None),
                 way if way <= MOST_WAY_M => Ok(Some(QuestNext::Walk {
@@ -1556,13 +2205,67 @@ impl At {
 
 /// How far the bot is with one stop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Visit {
+pub(crate) struct Visit {
     /// How many of its acts were played.
-    played: usize,
+    pub(crate) played: usize,
     /// Why the bot could not do the next one, and from when it tries again, ms.
-    put_off: Option<(String, u64)>,
+    pub(crate) put_off: Option<(String, u64)>,
     /// The results the world did not show.
-    failed: Vec<String>,
+    pub(crate) failed: Vec<String>,
+}
+
+impl Visit {
+    /// Plays `act`, the next one of the visit; a recipe waits for [`Notes::from_ms`].
+    ///
+    /// # Errors
+    ///
+    /// Returns why the bot cannot do it now.
+    pub(crate) fn play(
+        &mut self,
+        act: ActOf,
+        scene: &Scene<'_>,
+        notes: &mut Notes,
+    ) -> Result<QuestNext, String> {
+        Ok(match act(scene, notes)? {
+            Doing::Play(_) if scene.now_ms < notes.from_ms => QuestNext::Stand,
+            Doing::Play(act) => {
+                self.played += 1;
+                notes.from_ms = scene.now_ms + ACT_PAUSE_MS;
+                notes.played_ms = scene.now_ms;
+                let (face, hold_ms) = act.toward.unwrap_or((scene.here, None));
+                QuestNext::Play {
+                    recipe: act.recipe,
+                    choices: act.choices,
+                    face,
+                    hold_ms,
+                }
+            }
+            Doing::Walk(to, arrive_m) => QuestNext::Walk { to, arrive_m },
+            Doing::Fight(at) => QuestNext::Fight { at },
+            Doing::Wait => QuestNext::Stand,
+            Doing::Seen => {
+                self.played += 1;
+                QuestNext::Stand
+            }
+            Doing::Failed(why) => {
+                self.played += 1;
+                self.failed.push(why);
+                QuestNext::Stand
+            }
+        })
+    }
+
+    /// The report line of the visit to the stop `name` with `acts` acts.
+    pub(crate) fn line(&self, name: &str, acts: usize) -> String {
+        let mut line = format!("{name}: {} of {acts} acts", self.played);
+        if let Some((why, _)) = &self.put_off {
+            line.push_str(&format!(", then: {why}"));
+        }
+        for why in &self.failed {
+            line.push_str(&format!("; failed: {why}"));
+        }
+        line
+    }
 }
 
 /// The tour of one bot.
@@ -1570,8 +2273,6 @@ struct Visit {
 pub struct Tour {
     visits: Vec<Visit>,
     notes: Notes,
-    /// The time before which the bot plays no act, ms.
-    from_ms: u64,
     /// The time before which it plays no way to a stop, ms.
     way_from_ms: u64,
 }
@@ -1581,7 +2282,6 @@ impl Default for Tour {
         Self {
             visits: vec![Visit::default(); STOPS.len()],
             notes: Notes::default(),
-            from_ms: 0,
             way_from_ms: 0,
         }
     }
@@ -1601,6 +2301,7 @@ impl Tour {
 
     /// The next step of the tour; `None` when no stop is due.
     pub fn step(&mut self, errands: &mut Errands, scene: &Scene<'_>) -> Option<QuestNext> {
+        self.notes.guide = Some(Arc::clone(errands.guide()));
         for (stop, visit) in STOPS.iter().zip(&mut self.visits) {
             let Some(act) = stop.acts.get(visit.played) else {
                 continue;
@@ -1629,32 +2330,8 @@ impl Tour {
                     }
                     Ok(next)
                 }
-                Ok(None) if scene.now_ms < self.from_ms => Ok(QuestNext::Stand),
-                Ok(None) => act(scene, &mut self.notes).map(|doing| match doing {
-                    Doing::Play(act) => {
-                        visit.played += 1;
-                        self.from_ms = scene.now_ms + ACT_PAUSE_MS;
-                        self.notes.played_ms = scene.now_ms;
-                        let (face, hold_ms) = act.toward.unwrap_or((scene.here, None));
-                        QuestNext::Play {
-                            recipe: act.recipe,
-                            choices: act.choices,
-                            face,
-                            hold_ms,
-                        }
-                    }
-                    Doing::Walk(to, arrive_m) => QuestNext::Walk { to, arrive_m },
-                    Doing::Wait => QuestNext::Stand,
-                    Doing::Seen => {
-                        visit.played += 1;
-                        QuestNext::Stand
-                    }
-                    Doing::Failed(why) => {
-                        visit.played += 1;
-                        visit.failed.push(why);
-                        QuestNext::Stand
-                    }
-                }),
+                Ok(None) if scene.now_ms < self.notes.from_ms => Ok(QuestNext::Stand),
+                Ok(None) => visit.play(*act, scene, &mut self.notes),
                 Err(why) => Err(why),
             };
             match next {
@@ -1679,29 +2356,14 @@ impl Tour {
         STOPS
             .iter()
             .zip(&self.visits)
-            .map(|(stop, visit)| {
-                let mut line = format!(
-                    "{}: {} of {} acts",
-                    stop.name,
-                    visit.played,
-                    stop.acts.len()
-                );
-                if let Some((why, _)) = &visit.put_off {
-                    line.push_str(&format!(", then: {why}"));
-                }
-                for why in &visit.failed {
-                    line.push_str(&format!("; failed: {why}"));
-                }
-                line
-            })
+            .map(|(stop, visit)| visit.line(stop.name, stop.acts.len()))
             .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::player_builds::{ArmorSlot, GearItem, GearSlot};
-    use nw_formats::quest_guide::QuestGuide;
+    use nw_formats::player_builds::{ArmorSlot, GearItem};
 
     use super::*;
     use crate::world::World;

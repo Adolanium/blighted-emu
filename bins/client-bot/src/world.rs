@@ -43,8 +43,7 @@ use nw_messages::quick_course_state::{
 };
 use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
-    ChatMessage, ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
-    RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
+    ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX, RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
 };
 use nw_messages::social::groups::{
     GroupPush, SIEGE_WARFARE_COMPLETED_TYPE_INDEX, SIEGE_WARFARE_ENDED_TYPE_INDEX,
@@ -72,11 +71,24 @@ use crate::holdings::Holdings;
 use crate::matches::MatchView;
 use crate::quest::flat;
 use crate::sends::{ObjectRef, SyncedClock};
+use crate::social::{self, Social};
 use crate::war::WarNews;
 
 /// The game mode value the client's progress screen reads as the run's end time
 /// (`endTimeSeconds`, `mprogress.luac`): set once the run ended.
 const END_TIME_VALUE: &str = "endTimeSeconds";
+/// The least `waterDepth` of the own state in which the client swims. Observed: its swim test
+/// `FUN_1421ad840` wants more than 1.
+const SWIM_WATER_DEPTH: u8 = 2;
+/// The least `distGround` of the own state at which the bot starts to swim, 0.31 m. Inferred: the
+/// client starts when its feet are 1.4 m under the water's surface of its own level data
+/// (`FUN_1421ad840`) and stops when they are less than 1.3 m under it (`FUN_1421ad980`); the
+/// server does not send that surface. The limit keeps a player who stands in the water out.
+/// With the stop at the floor this gives the swim flag of 46,675 of the 46,715 newest records of
+/// three retail captures (`newchar-retail-2026-09-18`, `Swimming-53e93f2e030af49a`,
+/// `20261010-141015-226-f4bd500f080cdcd4`): 32 swim records are missed and 8 are too many, at the
+/// start and the end of a swim.
+const SWIM_START_DISTANCE: u8 = 8;
 /// The mount id of a character with no mount.
 const NO_MOUNT: u32 = 0;
 /// The categorical progression that holds the repair parts.
@@ -408,6 +420,8 @@ pub struct World {
     own_states: OwnStateReader,
     /// The own player's last state, by the kept-value rule.
     own_state: Option<KeptState>,
+    /// Whether the own player swims, by its last state.
+    swims: bool,
     throttled: Option<bool>,
     entities: BTreeMap<u64, Seen>,
     entries: u32,
@@ -465,6 +479,8 @@ pub struct World {
     no_mount_here: bool,
     /// What the own character holds besides its bag: storages, houses, company, orders.
     holdings: Holdings,
+    /// What it knows of the players it deals with: trade, company, friends, groups, chat.
+    social: Social,
     /// The own coins, hundredths.
     own_coins: u64,
     /// The own health and its maximum, once the vitals named them.
@@ -538,12 +554,20 @@ impl World {
                 (_, SocialPush::Chat(ChatPush::Message(line))) => vec![line],
                 _ => Vec::new(),
             };
-            self.system_lines.extend(
-                lines
-                    .into_iter()
-                    .filter(|line| line.sender_id.is_empty())
-                    .map(|line: ChatMessage| line.body),
-            );
+            for line in lines {
+                if line.sender_id.is_empty() {
+                    self.system_lines.push(line.body);
+                } else {
+                    self.social.hear(line);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if social::PUSHES.contains(&type_index)
+            && let Some(push) = SocialPush::decode(type_index, &envelope.body)
+        {
+            let (_, push) = push.map_err(|source| WorldError::Message { type_index, source })?;
+            self.social.read_push(push);
             return Ok(Vec::new());
         }
         if let SIEGE_WARFARE_STARTED_TYPE_INDEX
@@ -600,6 +624,7 @@ impl World {
                 }
                 self.slots = EntitySlots::default();
                 self.match_view = MatchView::default();
+                self.social.enter();
             }
             ServerMessage::LevelInfoChanged(level) => {
                 self.level_folder = Some(level.level.folder);
@@ -632,6 +657,9 @@ impl World {
             }
             ServerMessage::Economy(EconomyMessage::Contract(message)) => {
                 self.holdings.read_contracts(&message);
+            }
+            ServerMessage::Economy(EconomyMessage::Trade(message)) => {
+                self.social.read_trade(&message);
             }
             ServerMessage::Economy(EconomyMessage::Seasons(answer)) => {
                 self.holdings.read_season_answer(answer);
@@ -714,6 +742,7 @@ impl World {
         }
         for gone in self.slots.resolve(read) {
             self.entities.remove(&gone);
+            self.social.gone(gone);
             release_raw_id(self.holder, gone);
         }
         for update in &read.updates {
@@ -745,6 +774,7 @@ impl World {
                     .add_members(0, self.received, &update.members)
                     .map_err(WorldError::OwnState)?;
                 if let Some(state) = self.own_states.take_states().pop() {
+                    self.swims = swims_after(self.swims, &state.kept);
                     self.own_state = Some(state.kept);
                 }
                 continue;
@@ -753,6 +783,11 @@ impl World {
                 continue;
             };
             self.entities.entry(entity).or_default().read(update);
+            for member in &update.members {
+                if let MemberState::GroupData(group) = &member.state {
+                    self.social.read_group(entity, group);
+                }
+            }
         }
         Ok(())
     }
@@ -1026,6 +1061,7 @@ impl World {
     fn read_own_build(&mut self, update: &SlotUpdate) {
         for member in &update.members {
             self.holdings.read(&member.state);
+            self.social.read_own(&member.state);
             match &member.state {
                 MemberState::Container(container) if member.component == BAG_COMPONENT => {
                     if let Some(items) = &container.items {
@@ -1199,6 +1235,25 @@ impl World {
         &self.holdings
     }
 
+    /// What the bot knows of the players it deals with.
+    pub const fn social(&self) -> &Social {
+        &self.social
+    }
+
+    /// The bot plays the character `own` (its id as UUID text).
+    pub fn play_as(&mut self, own: String) {
+        self.social.play_as(own);
+    }
+
+    /// A world with the bag `bag` and the dealings `social`.
+    #[cfg(test)]
+    pub(crate) fn with_social(bag: Vec<ItemRecord>, social: Social) -> Self {
+        Self {
+            social,
+            ..Self::with_items([], bag)
+        }
+    }
+
     /// The own mount (CRC-32 of its lowercase id); `None` with no mount.
     pub fn own_mount(&self) -> Option<u32> {
         self.mount_id.filter(|mount| *mount != NO_MOUNT)
@@ -1349,6 +1404,29 @@ impl World {
     /// The folder name of the level the character is in (`ftue_v2`), once the server named it.
     pub const fn level_folder(&self) -> Option<&'static str> {
         self.level_folder
+    }
+
+    /// How many of each item (client item index) the own bag holds.
+    pub fn held_items(&self) -> BTreeMap<u32, u32> {
+        social::counts(self.bag())
+    }
+
+    /// The bag ([`World::held_items`]) and the coins the bot has once both sides confirm the
+    /// open trade.
+    pub fn after_trade(&self) -> (BTreeMap<u32, u32>, u64) {
+        let trade = self.social.trade();
+        let mut items = self.held_items();
+        for (item, count) in &trade.other.items {
+            *items.entry(*item).or_default() += count;
+        }
+        for (item, count) in &trade.own.items {
+            if let Some(held) = items.get_mut(item) {
+                *held = held.saturating_sub(*count);
+            }
+        }
+        items.retain(|_, count| *count > 0);
+        let coins = (self.own_coins + trade.other.coins).saturating_sub(trade.own.coins);
+        (items, coins)
     }
 
     /// The own coins, hundredths.
@@ -1989,6 +2067,11 @@ impl World {
         self.own_state().and_then(|state| state.place)
     }
 
+    /// Whether the own player swims.
+    pub const fn swims(&self) -> bool {
+        self.swims
+    }
+
     /// The newest own state number the client received.
     pub fn own_state_number(&self) -> Option<u16> {
         self.own_state().and_then(|state| state.number)
@@ -2148,6 +2231,19 @@ pub fn vitals_dead(update: &SlotUpdate) -> Option<bool> {
         .reduce(|dead, also| dead || also)
 }
 
+/// Whether a player who `swam` or not before the own state `state` swims after it: from
+/// [`SWIM_START_DISTANCE`] over the floor in deep enough water, until the floor or the end of the
+/// water.
+fn swims_after(swam: bool, state: &KeptState) -> bool {
+    let least_distance = if swam { 1 } else { SWIM_START_DISTANCE };
+    state
+        .water_depth
+        .is_some_and(|depth| depth >= SWIM_WATER_DEPTH)
+        && state
+            .ground_distance
+            .is_some_and(|distance| distance >= least_distance)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use nw_messages::game_mode_participant::GameModeParticipantState;
@@ -2161,6 +2257,39 @@ pub(crate) mod tests {
     use super::*;
 
     const INVITE: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+
+    #[test]
+    fn a_player_swims_from_deep_water_to_the_floor() {
+        const VERY_SHALLOW: u8 = 1;
+        const DEEP: u8 = 3;
+        const HIGH: u8 = 0xc1;
+        let state = |ground_distance, water_depth| KeptState {
+            ground_distance: Some(ground_distance),
+            water_depth: Some(water_depth),
+            ..KeptState::default()
+        };
+        assert!(!swims_after(false, &KeptState::default()), "not told");
+        assert!(!swims_after(false, &state(HIGH, 0)), "it falls on land");
+        assert!(!swims_after(false, &state(HIGH, VERY_SHALLOW)));
+        assert!(
+            !swims_after(false, &state(SWIM_START_DISTANCE - 1, SWIM_WATER_DEPTH)),
+            "it stands in the water"
+        );
+        assert!(swims_after(false, &state(HIGH, SWIM_WATER_DEPTH)));
+        assert!(swims_after(false, &state(HIGH, DEEP)));
+        assert!(
+            swims_after(true, &state(1, SWIM_WATER_DEPTH)),
+            "near the floor"
+        );
+        assert!(
+            !swims_after(true, &state(0, SWIM_WATER_DEPTH)),
+            "on the floor"
+        );
+        assert!(
+            !swims_after(true, &state(HIGH, VERY_SHALLOW)),
+            "out of the water"
+        );
+    }
 
     pub(crate) fn own_update(states: Vec<MemberState>) -> SlotUpdate {
         SlotUpdate {
@@ -2242,7 +2371,11 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_system_chat_lines_are_kept_and_each_is_taken_once() {
-        use nw_messages::social::{SocialFacet, chat::ChatChannel, push_envelope};
+        use nw_messages::social::{
+            SocialFacet,
+            chat::{ChatChannel, ChatMessage},
+            push_envelope,
+        };
         use nw_reflect::Envelope;
 
         const OWN: u64 = 3;

@@ -1,0 +1,38 @@
+name = "trade_accept"
+action = "trade_accept"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/trading_between_players-0daabf7f0336d268/dtls/ledger.bin"
+connection = "2200648661632:0"
+from_ms = 1781818548665
+to_ms = 1781818548794
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the invite to a trade is accepted (3406, 1); recorded inputs: 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [594]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3406
+record = 4852
+after_frame = 3

@@ -12,6 +12,7 @@ use nw_messages::player_data::NO_GUILD;
 use nw_messages::seasons::{
     SEASONS_REWARDS_TYPE_INDEX, SeasonsMessage, SeasonsRewardsState, response,
 };
+use nw_messages::titles::RECEIVE_AVAILABLE_TITLES_TYPE_INDEX;
 use nw_messages::travel::TravelServerMsg;
 use nw_messages::travel_states::{NO_PHASED_ENTITY, OwnedHouse};
 use nw_messages::{ItemRecord, MemberState, RAW_ID_LEN, Reader, facet_of_raw_id};
@@ -28,6 +29,25 @@ const CARD_SQUARES: u8 = 16;
 const CARD_NUMBER_STEP: u32 = 4;
 /// The counts of a season in `SeasonBitmaskCount`; the first one is that of the redeemed words.
 const COUNTS_PER_SEASON: usize = 3;
+
+/// Something the server sent whose content tells the bot nothing new: only that it came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sign {
+    /// An answer of this message type.
+    Message(u64),
+    /// An own state of this class.
+    State(u64),
+    /// The gear sets of the own paperdoll.
+    Loadouts,
+    /// The visible worn items of the own paperdoll.
+    WornItems,
+    /// The own home points.
+    HomePoints,
+    /// The start of a travel to a house.
+    HomeTravel,
+    /// The flag of the matchmaking that the group's activity is made ready.
+    GroupActivity,
+}
 
 /// The own season card and season pass, as the own season state tells them.
 #[derive(Debug, Default)]
@@ -139,8 +159,8 @@ pub struct Holdings {
     /// Whether the character spent attribute points.
     spent_attributes: bool,
     season: Season,
-    /// Whether a camp of the character stands.
-    camped: bool,
+    /// The camp of the character that stands.
+    camp: Option<[u8; RAW_ID_LEN]>,
     camp_skin: Option<u32>,
     company: Option<[u8; RAW_ID_LEN]>,
     treasury: u64,
@@ -148,6 +168,12 @@ pub struct Holdings {
     found: Vec<[u8; RAW_ID_LEN]>,
     /// The own contracts that are open.
     orders: Vec<Contract>,
+    /// Whether the character waits for its travel to a house.
+    travels_home: bool,
+    /// The game modes the character is in a queue for (CRC-32 of each lowercase id).
+    queues: Vec<u32>,
+    /// How often each sign came.
+    signs: BTreeMap<Sign, u32>,
 }
 
 impl Holdings {
@@ -156,9 +182,41 @@ impl Holdings {
         self.own_id = Some(own_id);
     }
 
+    /// Counts one more `sign`.
+    fn came(&mut self, sign: Sign) {
+        *self.signs.entry(sign).or_default() += 1;
+    }
+
+    /// How often `sign` came.
+    pub fn signs(&self, sign: Sign) -> u32 {
+        self.signs.get(&sign).copied().unwrap_or_default()
+    }
+
     /// Reads one own state.
     pub fn read(&mut self, state: &MemberState) {
+        self.came(Sign::State(state.type_index()));
         match state {
+            MemberState::Paperdoll(paperdoll) => {
+                if let Some(owner) = &paperdoll.owner {
+                    if owner.loadouts.is_some() {
+                        self.came(Sign::Loadouts);
+                    }
+                    if owner.visible_items.is_some() {
+                        self.came(Sign::WornItems);
+                    }
+                }
+            }
+            MemberState::PlayerHome(home) if home.home_points.is_some() => {
+                self.came(Sign::HomePoints);
+            }
+            MemberState::GameModeParticipant(participant) => {
+                if let Some(queuing) = &participant.queuing {
+                    self.queues = queuing.elements.iter().map(|entry| entry.mode).collect();
+                }
+                if participant.service.replicating_group.is_some() {
+                    self.came(Sign::GroupActivity);
+                }
+            }
             MemberState::GlobalStorage(storage) => {
                 if let Some(storages) = &storage.storages {
                     storages.apply_to(&mut self.storages);
@@ -170,6 +228,12 @@ impl Holdings {
                 }
                 if let Some(plot) = housing.phased_plot {
                     self.inside = (plot != NO_PHASED_ENTITY).then_some(plot);
+                }
+                if let Some(travels) = housing.is_fast_travel_channeling {
+                    self.travels_home = travels;
+                    if travels {
+                        self.came(Sign::HomeTravel);
+                    }
                 }
             }
             MemberState::Social(social) => self.title = social.title.or(self.title),
@@ -188,7 +252,7 @@ impl Holdings {
             }
             MemberState::Camping(camping) => {
                 if let Some(camp) = &camping.current_camp {
-                    self.camped = camp.id != [0; RAW_ID_LEN];
+                    self.camp = Some(camp.id).filter(|id| *id != [0; RAW_ID_LEN]);
                 }
                 self.camp_skin = camping.camp_skin.or(self.camp_skin);
             }
@@ -204,6 +268,7 @@ impl Holdings {
 
     /// Reads one answer or notice of the trading post.
     pub fn read_contracts(&mut self, message: &ContractMessage) {
+        self.came(Sign::Message(message.type_index()));
         match message {
             ContractMessage::SearchResults(answer) => {
                 self.found = answer.contracts.iter().map(|found| found.id).collect();
@@ -226,7 +291,8 @@ impl Holdings {
     }
 
     /// Reads one answer to a housing or travel call.
-    pub const fn read_travel(&mut self, answer: &TravelServerMsg) {
+    pub fn read_travel(&mut self, answer: &TravelServerMsg) {
+        self.came(Sign::Message(answer.type_index()));
         match answer {
             TravelServerMsg::PlaceItemResult { result, index, .. }
             | TravelServerMsg::MoveItemResult { result, index, .. }
@@ -252,6 +318,7 @@ impl Holdings {
 
     /// Takes the titles the server says the character may show.
     pub fn read_titles(&mut self, titles: Vec<u32>) {
+        self.came(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX));
         self.titles = titles;
     }
 
@@ -317,7 +384,22 @@ impl Holdings {
 
     /// Whether a camp of the character stands.
     pub const fn camped(&self) -> bool {
-        self.camped
+        self.camp.is_some()
+    }
+
+    /// The id of the character's camp that stands.
+    pub const fn camp(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.camp
+    }
+
+    /// Whether the character waits for its travel to a house.
+    pub const fn travels_home(&self) -> bool {
+        self.travels_home
+    }
+
+    /// The game modes the character is in a queue for (CRC-32 of each lowercase id).
+    pub fn queues(&self) -> &[u32] {
+        &self.queues
     }
 
     /// The camp skin in use.
@@ -348,9 +430,12 @@ impl Holdings {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::game_mode_participant::{GameModeParticipantState, QueueEntry};
+    use nw_messages::items::FullList;
     use nw_messages::keyed_list::{KeyedList, MapChange};
     use nw_messages::loot::GlobalStorageState;
     use nw_messages::social::states::GuildsState;
+    use nw_messages::travel_states::{PLAYER_HOUSING_TYPE_INDEX, PlayerHousingState};
 
     use super::*;
 
@@ -436,6 +521,43 @@ mod tests {
         let storage = held.storage_ref().expect("entered");
         assert_eq!(storage.entity, 0xe34e_14f3_44a9_74cc);
         assert_eq!(storage.extra, 0x8108_99a7_b3c2_eb90);
+    }
+
+    #[test]
+    fn a_queue_and_a_travel_home_begin_and_end_with_their_states() {
+        const MODE: u32 = 7;
+        let mut held = Holdings::default();
+        let queues = |modes: &[u32]| {
+            MemberState::GameModeParticipant(GameModeParticipantState {
+                queuing: Some(FullList::first(
+                    modes
+                        .iter()
+                        .map(|mode| QueueEntry {
+                            mode: *mode,
+                            joined_ns: 0,
+                            unknown: 0,
+                            match_size: 0,
+                            flag: 1,
+                        })
+                        .collect(),
+                )),
+                ..GameModeParticipantState::default()
+            })
+        };
+        held.read(&queues(&[MODE]));
+        assert_eq!(held.queues(), [MODE]);
+        held.read(&queues(&[]));
+        assert!(held.queues().is_empty());
+        for travels in [true, false] {
+            held.read(&MemberState::PlayerHousing(PlayerHousingState {
+                is_fast_travel_channeling: Some(travels),
+                ..PlayerHousingState::default()
+            }));
+            assert_eq!(held.travels_home(), travels);
+        }
+        assert_eq!(held.signs(Sign::HomeTravel), 1);
+        assert_eq!(held.signs(Sign::State(PLAYER_HOUSING_TYPE_INDEX)), 2);
+        assert_eq!(held.signs(Sign::GroupActivity), 0);
     }
 
     #[test]

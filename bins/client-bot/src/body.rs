@@ -68,6 +68,17 @@ pub const MOUSE_YAW_INPUTS: [u32; 3] = [7, 107, 439];
 /// The inputs of a frame whose view turns up or down with the mouse: the client's inputs 171
 /// `rotate_pitch_mouse` and 585 `rotatepitch`. Observed alone in 1,257 frames of that capture.
 pub const MOUSE_PITCH_INPUTS: [u32; 2] = [171, 585];
+/// The record flag of a client whose body is on the floor. Observed: the record builder
+/// `FUN_142a24660` sets bit 25 from the body's physics (slot `0xe0`); it is off while a retail
+/// player falls, and in 4,947 of the 4,956 swim records of three retail
+/// captures (`newchar-retail-2026-09-18`, `Swimming-53e93f2e030af49a`,
+/// `20261010-141015-226-f4bd500f080cdcd4`).
+const FLOOR_FLAG: u64 = 1 << 25;
+/// The record flag of a client that swims. Observed: the client's swim state `FUN_142405410` sets
+/// bit 28 in each frame (`FUN_1448a8c70`), and the server's swim test `FUN_1421ad840` asks for it
+/// (`FUN_1448a9260`): without it the server's body stays in its fall. It is on in 1,212 of the
+/// 41,669 newest records of `newchar-retail-2026-09-18`, all of one swim, and in no other.
+const SWIM_FLAG: u64 = 1 << 28;
 /// Microseconds in a second.
 const MICROS_PER_SECOND: u64 = 1_000_000;
 /// Microseconds in a millisecond.
@@ -104,6 +115,14 @@ pub enum BodyError {
         /// Why.
         reason: String,
     },
+    /// The body hangs over the floor at one place ([`crate::hang`]).
+    #[error("{0}")]
+    Hangs(String),
+}
+
+/// The record flags `flags` of a client that swims.
+const fn swim_flags(flags: u64) -> u64 {
+    (flags & !FLOOR_FLAG) | SWIM_FLAG
 }
 
 /// A recipe that cannot be played, and why.
@@ -142,6 +161,8 @@ struct QueuedFrame {
     emote: u32,
     lock: LockStep,
     sends: Vec<Prepared>,
+    /// The recipe of the quest scene that ends with these messages.
+    ends_scene: Option<String>,
 }
 
 /// What a frame does to the lock of the bot.
@@ -296,7 +317,11 @@ impl Body {
             .iter()
             .filter(|(type_index, _)| choices.sends(*type_index))
             .map(|(type_index, fill)| (*type_index, fill));
-        self.played.extend(Played::of(recipe, sent, &self.world));
+        let last = queued.iter_mut().rfind(|frame| !frame.sends.is_empty());
+        match last {
+            Some(last) if Played::is_scene(recipe) => last.ends_scene = Some(recipe.name.clone()),
+            _ => self.played.extend(Played::of(recipe, sent, &self.world)),
+        }
         self.interaction.clone_from(&choices.interaction);
         self.queue.extend(queued);
         Ok(())
@@ -405,6 +430,7 @@ impl Body {
                         None => LockStep::Keep,
                     },
                     sends: Vec::new(),
+                    ends_scene: None,
                 });
             }
             at += count;
@@ -534,13 +560,19 @@ impl Body {
         self.next_frame_us = Some(next.max(now_us) + MICROS_PER_SECOND / u64::from(rate));
         let queued = self.queue.pop_front();
         let (controls, interaction, emote, lock, sends) = match queued {
-            Some(frame) => (
-                frame.controls,
-                frame.interaction,
-                frame.emote,
-                frame.lock,
-                frame.sends,
-            ),
+            Some(frame) => {
+                let over = frame
+                    .ends_scene
+                    .map(|recipe| Played::scene_over(recipe, &self.world));
+                self.played.extend(over);
+                (
+                    frame.controls,
+                    frame.interaction,
+                    frame.emote,
+                    frame.lock,
+                    frame.sends,
+                )
+            }
             None => (
                 self.steady
                     .controls
@@ -565,6 +597,9 @@ impl Body {
             row_15: Some(emote),
             ..InputRecord::frame(self.counter, frame_s, view, camera, &controls, &self.before)
         };
+        if self.world.swims() {
+            record.bit_0 = record.bit_0.map(swim_flags);
+        }
         if let Some((target, point)) = self.lock_after(lock) {
             record = record.locked_on(target, point);
         }
@@ -653,6 +688,16 @@ impl Body {
 mod tests {
     use super::*;
     use crate::recipe::RecipeStatus;
+
+    #[test]
+    fn a_swimmer_of_the_keyboard_has_the_retail_flags() {
+        /// The flags of 847 of the 1,212 swim records of `newchar-retail-2026-09-18`.
+        const RETAIL_SWIM_FLAGS: u64 = 0x1000_04f0;
+        assert_eq!(
+            swim_flags(InputDevice::Keys.record_flags()),
+            RETAIL_SWIM_FLAGS
+        );
+    }
 
     #[test]
     fn a_turning_view_writes_the_mouse_inputs_of_its_axes() {

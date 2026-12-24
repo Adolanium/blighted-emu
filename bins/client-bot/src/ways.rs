@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The way a player finds to a far place: along the roads and around walls, cliffs and water, as
-//! seen in the client's own level data ([`WayMap`]).
+//! The way a player finds to a far place: along the roads, around walls and cliffs, and through
+//! water where the way round it is long, as seen in the client's own level data ([`WayMap`]).
 //!
 //! One thread serves every bot of the fleet ([`WayFinder`]): it reads the map of a level once,
 //! when a bot first asks for a way there, and searches one way after the other. A bot stands
 //! while it waits, then walks from point to point ([`Way`]); the server moves its body. A way
 //! that cannot reach the goal ends at the place nearest to it, and the bot goes straight from
 //! there. Where a bot comes no farther, that cell is closed to its next search. A door on the
-//! way is passed by its use ([`Heading::Pass`]).
+//! way is passed by its use ([`Heading::Pass`]), an edge by a climb ([`Heading::Climb`]).
 //!
 //! The map only says where to try to walk. A bot that stops on an open way, or that walks where
 //! the map has a wall, is a lead and no fault of anyone yet ([`Way::leads`]).
@@ -16,8 +16,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
-use nw_formats::way_map::{Cell, FloorRef, STEPS, WayDoor, WayMap};
+use nw_formats::way_map::{AUTO_STEP_UP_M, Cell, FloorRef, GroundKind, STEPS, WayDoor, WayMap};
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
 
 use crate::brain::distance;
@@ -29,6 +30,17 @@ const WAY_MAP_FILE: &str = "way-map.bin";
 /// The cost of a metre off the roads, in metres of road (Inferred: a player on foot follows a
 /// road that is not much longer).
 const OFF_ROAD_COST: f32 = 1.6;
+/// The cost of a metre of swimming, in metres of road (Inferred: a swimmer comes on at about a
+/// third of the speed of a run).
+const SWIM_COST: f32 = 4.0;
+/// The cost of a climb, in metres of road (Inferred: a player goes round when the way round is
+/// short).
+const CLIMB_COST_M: f32 = 15.0;
+/// How near its foot the bot starts a climb, m.
+const CLIMB_REACH_M: f32 = 1.0;
+/// How long the bot waits after a climb before it tries again, ms (retail stood on the ledge
+/// 2.4 s after the start of the run to it).
+const CLIMB_ANSWER_MS: u64 = 3_000;
 /// The most floors one search looks at: an open world way of some kilometres.
 const MAX_LOOKED_AT: usize = 2_000_000;
 /// How far around a place with no floor the nearest floor is looked for, cells.
@@ -69,6 +81,9 @@ const PIECE_ROUND: f32 = 4.0;
 /// A way comes to a place when it ends within this many cells of it.
 const PIECE_END_CELLS: f32 = 2.0;
 
+/// A map that no bot asked for in this time leaves the memory when another one comes.
+const MAP_IDLE: Duration = Duration::from_mins(5);
+
 /// A question to the way finder.
 #[derive(Debug)]
 enum Question {
@@ -89,13 +104,24 @@ enum Question {
     },
 }
 
+/// How a player comes from one point of a way to the next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum By {
+    /// On foot, or as a swimmer.
+    Walk,
+    /// Over an edge whose top is at this height, m.
+    Climb(f32),
+    /// Through this door.
+    Door(WayDoor),
+}
+
 /// A point of a way.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WayPoint {
     /// The place, east and north, m.
     pub place: [f32; 2],
-    /// The door that leads here from the point before.
-    pub door: Option<WayDoor>,
+    /// What leads here from the point before.
+    pub by: By,
 }
 
 /// The one way finder of a fleet.
@@ -118,7 +144,7 @@ impl WayFinder {
         }
         let (questions, asked) = channel::<Question>();
         std::thread::spawn(move || {
-            let mut maps: HashMap<String, Option<WayMap>> = HashMap::new();
+            let mut maps = Maps::default();
             // A bot that ended or asked for another way takes no answer.
             while let Ok(question) = asked.recv() {
                 match question {
@@ -129,7 +155,8 @@ impl WayFinder {
                         closed,
                         answer,
                     } => {
-                        let way = map_at(&mut maps, &levels, level)
+                        let way = maps
+                            .at(&levels, level, Instant::now())
                             .map_or_else(Vec::new, |map| find_way(map, from, to, &closed));
                         let _ = answer.send(way);
                     }
@@ -139,7 +166,8 @@ impl WayFinder {
                         to,
                         answer,
                     } => {
-                        let open = map_at(&mut maps, &levels, level)
+                        let open = maps
+                            .at(&levels, level, Instant::now())
                             .is_none_or(|map| is_open(map, from, to));
                         let _ = answer.send(open);
                     }
@@ -182,15 +210,26 @@ impl WayFinder {
     }
 }
 
-/// The way map of `level` from `maps`, read from the levels folder `levels` the first time.
-fn map_at<'m>(
-    maps: &'m mut HashMap<String, Option<WayMap>>,
-    levels: &Path,
-    level: String,
-) -> Option<&'m WayMap> {
-    maps.entry(level)
-        .or_insert_with_key(|level| read_map(levels, level))
-        .as_ref()
+/// The way maps in memory, each with the time it was asked last: `None` for a level that has
+/// none that reads.
+#[derive(Debug, Default)]
+struct Maps(HashMap<String, (Instant, Option<WayMap>)>);
+
+impl Maps {
+    /// The way map of `level` at `now`, read from the levels folder `levels` when it is not in
+    /// memory; then the maps that no bot asked for since [`MAP_IDLE`] go out of it.
+    fn at(&mut self, levels: &Path, level: String, now: Instant) -> Option<&WayMap> {
+        if !self.0.contains_key(&level) {
+            self.0
+                .retain(|_, (asked, _)| now.duration_since(*asked) < MAP_IDLE);
+        }
+        let (asked, map) = self
+            .0
+            .entry(level)
+            .or_insert_with_key(|level| (now, read_map(levels, level)));
+        *asked = now;
+        map.as_ref()
+    }
 }
 
 /// The way map of `level` in the levels folder `levels`; `None` for a level without one that
@@ -329,13 +368,18 @@ fn search(
             .filter(|(side, _, _)| *side == at)
             .map(|(_, other, _)| *other);
         let steps = (0..STEPS.len()).filter_map(|step| map.next(at, step));
-        for next in steps.chain(through) {
+        let climbs = (0..STEPS.len()).filter_map(|step| map.climb(at, step));
+        let level = steps.chain(through).map(|next| (next, 0.0));
+        for (next, extra) in level.chain(climbs.map(|next| (next, CLIMB_COST_M))) {
             if closed.contains(&next.cell) {
                 continue;
             }
-            let on_road = map.floor(next).is_some_and(|floor| floor.road);
-            let rate = if on_road { 1.0 } else { OFF_ROAD_COST };
-            let there = cost + distance(map.middle(at.cell), map.middle(next.cell)) * rate;
+            let rate = match map.floor(next).map(|floor| floor.kind) {
+                Some(GroundKind::Road) => 1.0,
+                Some(GroundKind::Water) => SWIM_COST,
+                Some(GroundKind::Land) | None => OFF_ROAD_COST,
+            };
+            let there = cost + distance(map.middle(at.cell), map.middle(next.cell)) * rate + extra;
             if seen.get(&next).is_none_or(|(known, _)| there < *known) {
                 seen.insert(next, (there, at));
                 queue.push(Queued {
@@ -349,18 +393,23 @@ fn search(
     let mut at = nearest.1;
     while at != start {
         let before = seen[&at].1;
+        let door = doors
+            .iter()
+            .find(|(side, other, _)| (*side, *other) == (before, at));
+        let climb = (0..STEPS.len()).any(|step| map.climb(before, step) == Some(at));
         points.push(WayPoint {
             place: map.middle(at.cell),
-            door: doors
-                .iter()
-                .find(|(side, other, _)| (*side, *other) == (before, at))
-                .map(|(_, _, door)| *door),
+            by: match (door, map.floor(at)) {
+                (Some((_, _, door)), _) => By::Door(*door),
+                (None, Some(top)) if climb => By::Climb(top.height_m()),
+                _ => By::Walk,
+            },
         });
         at = before;
     }
     points.push(WayPoint {
         place: map.middle(start.cell),
-        door: None,
+        by: By::Walk,
     });
     points.reverse();
     points
@@ -375,6 +424,8 @@ pub enum Heading {
     Toward([f32; 2]),
     /// Use this door, under the interaction id: the bot stands at it.
     Pass(WayDoor, u64),
+    /// Climb over the edge toward this place, east and north, m: the bot stands at its foot.
+    Climb([f32; 2]),
 }
 
 /// The way of one bot to its goal.
@@ -391,7 +442,7 @@ pub struct Way {
     at: (usize, u64),
     /// The places where the bot came no farther on its ways to this goal.
     closed: Vec<[f32; 2]>,
-    /// When the bot used the door ahead last, ms.
+    /// When the bot used the door or tried the climb ahead last, ms.
     used_ms: Option<u64>,
     /// Where the piece of the walk under way began, and when, ms.
     piece: Option<([f32; 3], u64)>,
@@ -529,9 +580,12 @@ impl Way {
                 .get(index)
                 .map(|point| distance(here, point.place))
         };
-        // The far side of a door counts once the bot is nearer to it than to the near side.
-        let passed = |index: usize| {
-            self.points[index].door.is_none() || off(index) < off(index.saturating_sub(1))
+        // The far side of a door counts once the bot is nearer to it than to the near side, and
+        // the top of a climb once the feet are up there.
+        let passed = |index: usize| match self.points[index].by {
+            By::Walk => true,
+            By::Climb(top_m) => feet[2] >= top_m - AUTO_STEP_UP_M,
+            By::Door(_) => off(index) < off(index.saturating_sub(1)),
         };
         let Some((index, off_m)) = (last..self.points.len())
             .take(POINTS_AHEAD)
@@ -546,33 +600,38 @@ impl Way {
             return Heading::Wait;
         }
         let ahead = &self.points[index + 1..];
-        let to_door = ahead
+        if ahead.is_empty() {
+            // The way ends here: straight on, never back to its end.
+            return Heading::Toward(goal);
+        }
+        let to_act = ahead
             .iter()
-            .position(|point| point.door.is_some())
+            .position(|point| point.by != By::Walk)
             .unwrap_or(ahead.len());
-        let next = self.points[index..=index + to_door]
+        let next = self.points[index..=index + to_act]
             .iter()
             .map(|point| point.place)
             .find(|place| distance(here, *place) >= LOOK_AHEAD_M);
-        let far_side = ahead.get(to_door).copied();
-        let door = far_side
-            .and_then(|point| point.door)
-            .filter(|_| next.is_none());
+        // The door or the climb the bot is at.
+        let act = ahead.get(to_act).copied().filter(|_| next.is_none());
+        let foot = self.points[index + to_act.min(ahead.len() - 1)].place;
         if index > last {
             self.at = (index, now_ms);
             self.used_ms = None;
         } else if now_ms.saturating_sub(since_ms) > STUCK_ON_WAY_MS
-            && let Some(point) = far_side
-                .filter(|_| door.is_some())
-                .or(ahead.first().copied())
+            && let Some(point) = act.or(ahead.first().copied())
         {
             let at = whole_metres(feet);
-            self.leads.insert(match door {
-                Some(door) => format!(
+            self.leads.insert(match act.map(|point| point.by) {
+                Some(By::Door(door)) => format!(
                     "a door did not let the bot pass: {} {:016x} at {at}",
                     self.level, door.id
                 ),
-                None => format!(
+                Some(By::Climb(top_m)) => format!(
+                    "a climb to {top_m:.1} m did not bring the bot up: {} {at}",
+                    self.level
+                ),
+                Some(By::Walk) | None => format!(
                     "stopped on a way that the way map calls open: {} {at}",
                     self.level
                 ),
@@ -582,23 +641,33 @@ impl Way {
             self.ask(feet, goal);
             return Heading::Wait;
         }
-        match (next, door) {
-            (Some(place), _) => Heading::Toward(place),
-            (None, None) => Heading::Toward(goal),
-            (None, Some(door)) => {
-                let at = [door.place[0], door.place[1]];
-                if distance(here, at) > USE_REACH_M {
-                    return Heading::Toward(at);
-                }
-                if self
-                    .used_ms
-                    .is_some_and(|used_ms| now_ms.saturating_sub(used_ms) < DOOR_ANSWER_MS)
-                {
-                    return Heading::Wait;
-                }
-                self.used_ms = Some(now_ms);
-                Heading::Pass(door, self.ids.next())
+        if let Some(place) = next {
+            return Heading::Toward(place);
+        }
+        let Some(point) = act else {
+            return Heading::Toward(goal);
+        };
+        let (at, reach_m, answer_ms) = match point.by {
+            By::Walk => return Heading::Toward(point.place),
+            By::Climb(_) => (foot, CLIMB_REACH_M, CLIMB_ANSWER_MS),
+            By::Door(door) => {
+                let [x, y, _] = door.place;
+                ([x, y], USE_REACH_M, DOOR_ANSWER_MS)
             }
+        };
+        if distance(here, at) > reach_m {
+            return Heading::Toward(at);
+        }
+        if self
+            .used_ms
+            .is_some_and(|used_ms| now_ms.saturating_sub(used_ms) < answer_ms)
+        {
+            return Heading::Wait;
+        }
+        self.used_ms = Some(now_ms);
+        match point.by {
+            By::Door(door) => Heading::Pass(door, self.ids.next()),
+            By::Walk | By::Climb(_) => Heading::Climb(point.place),
         }
     }
 }
@@ -616,6 +685,7 @@ mod tests {
 
     const CELL_M: f32 = 2.0;
     const FLOOR_M: f32 = 10.0;
+    const LEDGE_M: f32 = 2.5;
     /// The column of a wall, and the row of the door in it.
     const WALL: i32 = 10;
     const DOOR: i32 = 25;
@@ -640,7 +710,7 @@ mod tests {
                     .enumerate()
                     .filter(|(_, way)| open([cell[0] + way[0], cell[1] + way[1]]))
                     .fold(0, |bits, (step, _)| bits | 1 << step);
-                let floor = Floor::at(FLOOR_M, false).with_steps(steps);
+                let floor = Floor::at(FLOOR_M, GroundKind::Land).with_steps(steps);
                 if open(cell) { vec![floor] } else { Vec::new() }
             })
             .collect();
@@ -673,6 +743,27 @@ mod tests {
         assert_eq!(map.cell_at(last), [WALL - 1, 2], "at the wall");
     }
 
+    #[test]
+    fn a_map_that_no_bot_asks_for_leaves_the_memory() {
+        let levels = tempfile::tempdir().expect("a folder");
+        for level in ["a", "b", "c"] {
+            let folder = levels.path().join(level);
+            std::fs::create_dir(&folder).expect("the level folder");
+            let bytes = land(&[]).to_bytes().expect("bytes");
+            std::fs::write(folder.join(WAY_MAP_FILE), bytes).expect("the map");
+        }
+        let mut maps = Maps::default();
+        let start = Instant::now();
+        let mut ask = |level: &str, at: Duration| {
+            let map = maps.at(levels.path(), level.to_owned(), start + at);
+            assert!(map.is_some(), "{level}");
+            maps.0.len()
+        };
+        assert_eq!(ask("a", Duration::ZERO), 1);
+        assert_eq!(ask("b", MAP_IDLE / 2), 2, "both levels have bots");
+        assert_eq!(ask("c", MAP_IDLE), 2, "no bot is in the first level");
+    }
+
     /// The way of a bot on `map`.
     fn way_on(levels: &Path, map: &WayMap) -> Way {
         let level = levels.join(OPEN_WORLD_LEVEL.folder);
@@ -702,6 +793,7 @@ mod tests {
                     feet[0] += (at[0] - feet[0]) * step;
                     feet[1] += (at[1] - feet[1]) * step;
                 }
+                Heading::Climb(_) => panic!("no ledge is there"),
                 Heading::Pass(door, _) => {
                     used.push(door.id);
                     if door_opens {
@@ -726,6 +818,58 @@ mod tests {
             "the search ran first"
         );
         assert_eq!(way.leads().count(), 0, "the map and the walk agree");
+    }
+
+    #[test]
+    fn a_bot_goes_straight_on_where_its_way_ends_early() {
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[]));
+        // The server lets it through where the map has a wall.
+        assert!(walk(&mut way, true).1.is_empty(), "no door is there");
+    }
+
+    #[test]
+    fn a_bot_climbs_the_ledge_that_no_way_goes_round() {
+        const LEDGE: i32 = 12;
+        let cells: Vec<Vec<Floor>> = cells_of([0, 0])
+            .map(|[column, _]| {
+                let up = if column < LEDGE { 0.0 } else { LEDGE_M };
+                let floor = Floor::at(FLOOR_M + up, GroundKind::Land);
+                vec![match column + 1 {
+                    LEDGE => floor.with_climbs(1),
+                    _ => floor.with_steps(1),
+                }]
+            })
+            .collect();
+        let mut map = WayMap::new(CELL_M);
+        map.put_chunk([0, 0], &cells);
+        let points = find_way(&map, FROM, TO, &[]);
+        let climbs: Vec<By> = points
+            .iter()
+            .map(|point| point.by)
+            .filter(|by| *by != By::Walk)
+            .collect();
+        assert_eq!(climbs, [By::Climb(FLOOR_M + LEDGE_M)]);
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &map);
+        let mut feet = FROM;
+        for tick in 0..4_000 {
+            match way.heading(OPEN_WORLD_LEVEL.folder, feet, TO, tick * 30) {
+                Heading::Wait => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Heading::Toward(at) => feet[0] += (at[0] - feet[0]).clamp(-0.2, 0.2),
+                Heading::Climb(top) => {
+                    let foot = map.middle([LEDGE - 1, 2])[0];
+                    assert!((feet[0] - foot).abs() <= CLIMB_REACH_M, "at its foot");
+                    feet = [top[0], top[1], FLOOR_M + LEDGE_M];
+                }
+                Heading::Pass(..) => panic!("no door is there"),
+            }
+            if distance([feet[0], feet[1]], TO) < 0.5 {
+                assert!(feet[2] > FLOOR_M, "it stands on the ledge");
+                return;
+            }
+        }
+        panic!("the bot stands at {feet:?}");
     }
 
     #[test]

@@ -76,8 +76,9 @@ pub const TRADING_POST_RECIPE: &str = "use_trading_post";
 /// The recipes of a faction's mission board: its opening after the talk with the representative,
 /// and the way out of it.
 pub const FACTION_BOARD_RECIPE: &str = "faction_board_open";
-/// The recipe that closes a board.
+/// The recipes that close a board and a storage.
 pub const BOARD_CLOSE_RECIPE: &str = "board_close";
+const STORAGE_CLOSE_RECIPE: &str = "storage_close";
 /// How long the bot waits for the missions of a board it opened, ms (retail sent them 50 ms
 /// after the use; the rest is the time a player looks).
 const BOARD_ANSWER_MS: u64 = 2_000;
@@ -87,6 +88,9 @@ pub const SHOP_RECIPE: &str = "shop_buy";
 /// its interaction carries, and what its container's facet target adds to its entity (retail
 /// `newchar-retail-2026-09-18` 1792695863085; the same in 23 takes of 11 characters).
 const SATCHEL_ID: u64 = 0xd598_2801_6500_b42f;
+/// Where a player stands who takes it: its card names no place (retail: 721.26, 356.64 in
+/// `newchar-linux-2026-09-12` 1792415231187, 721.29, 356.76 in `newchar-retail-2026-09-18`).
+const SATCHEL_PLACE: [f32; 3] = [721.28, 356.7, 20.04];
 const SATCHEL_NAME: &str = "@FTUE_Satchel_DisplayName";
 const SATCHEL_CONTAINER: u64 = 0xf04e_76c6_5f6a_b498;
 /// The recipe that takes every item of a container.
@@ -358,6 +362,11 @@ impl Errands {
         self.talked = None;
         self.board = None;
         self.rounds.clear();
+    }
+
+    /// The guide of the level the bot is in.
+    pub const fn guide(&self) -> &Arc<QuestGuide> {
+        &self.guide
     }
 
     /// The next interaction id.
@@ -782,7 +791,10 @@ impl Errands {
         }
         let board = self.board.take()?;
         Some(QuestNext::Play {
-            recipe: BOARD_CLOSE_RECIPE,
+            recipe: match board.counter {
+                Counter::Service(ServiceKind::Storage) => STORAGE_CLOSE_RECIPE,
+                Counter::Service(_) | Counter::TradingPost => BOARD_CLOSE_RECIPE,
+            },
             choices: Choices {
                 fills: vec![(CANCEL_INTERACTION_TYPE_INDEX, board.end)],
                 ..Choices::default()
@@ -792,20 +804,24 @@ impl Errands {
         })
     }
 
-    /// The way to the satchel of the tutorial's beach and the take of all its items. The level
-    /// data has no place of it: the bot looks for its card at the task's place.
+    /// The way to the satchel of the tutorial's beach and the take of all its items.
     pub fn take_satchel(&mut self, scene: &Scene<'_>) -> Result<QuestNext, String> {
-        let Some(object) = scene.world.nearest_of_id(SATCHEL_ID, scene.here) else {
-            return match scene.near.first() {
-                Some(place) if distance(scene.here, *place) > USE_REACH_M => Ok(QuestNext::Walk {
-                    to: *place,
-                    arrive_m: USE_REACH_M,
-                }),
-                _ => Err("the satchel is not in view at the task's place".to_owned()),
-            };
+        let object = GuideObject {
+            place: SATCHEL_PLACE,
+            id: Some(SATCHEL_ID),
+            tags: Vec::new(),
         };
-        let id = object_raw_id(scene.world, object.id, object.place)
-            .ok_or("the card of the satchel has no id")?;
+        let place = flat(object.place);
+        if distance(scene.here, place) > USE_REACH_M {
+            return Ok(QuestNext::Walk {
+                to: place,
+                arrive_m: USE_REACH_M,
+            });
+        }
+        let id = scene
+            .world
+            .card_with_prefix(&SATCHEL_ID.to_le_bytes())
+            .ok_or("the satchel is not in view at its place")?;
         let entity = facet_of_raw_id(&id);
         let take = Fill::Object(ObjectRef {
             id,
@@ -1509,5 +1525,36 @@ mod tests {
         assert_eq!(station_fee(1, 1), 1);
         assert_eq!(station_fee(5, 1), 2);
         assert_eq!(station_fee(5, 10), 25);
+    }
+    #[test]
+    fn the_satchel_is_taken_at_its_place_though_its_card_names_none() {
+        let mut errands = Errands::new(guide(), 1);
+        let empty = World::default();
+        let far = [SATCHEL_PLACE[0] + 50.0, SATCHEL_PLACE[1], 0.0];
+        assert!(matches!(
+            errands.take_satchel(&scene(&empty, far, 0)),
+            Ok(QuestNext::Walk { to, .. }) if to == flat(SATCHEL_PLACE)
+        ));
+        assert!(
+            errands
+                .take_satchel(&scene(&empty, SATCHEL_PLACE, 0))
+                .is_err()
+        );
+        let mut id = [9; RAW_ID_LEN];
+        id[..GDE_ID_LEN].copy_from_slice(&SATCHEL_ID.to_le_bytes());
+        let no_place = [f32::NAN; 3];
+        let world = World::with_target(id, no_place, false);
+        let next = errands.take_satchel(&scene(&world, SATCHEL_PLACE, 0));
+        let Ok(QuestNext::Play {
+            recipe, choices, ..
+        }) = next
+        else {
+            panic!("no take: {next:?}");
+        };
+        assert_eq!(recipe, TAKE_ALL_RECIPE);
+        assert!(choices.fills.iter().any(|(message, fill)| {
+            *message == TAKE_ALL_ITEMS_TYPE_INDEX
+                && matches!(fill, Fill::Object(object) if object.id == id)
+        }));
     }
 }

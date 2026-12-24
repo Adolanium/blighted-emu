@@ -11,8 +11,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nw_messages::RAW_ID_LEN;
 use nw_messages::contracts::{ContractKind, reason};
 use nw_messages::facet::ACCEPT_OBJECTIVE_TYPE_INDEX;
+use nw_messages::objectives::TaskEntry;
+use nw_messages::p2p_trade::OfferedStack;
+use nw_messages::social::SocialCall;
+use nw_messages::social::chat::ChatCall;
+use nw_messages::social::group_data::{FLAG_RAID_ASSISTANT, FLAG_RAID_LEADER};
+use nw_messages::social::group_finder::{
+    ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX, CONFIRM_APPLICATION_INVITE_SUCCESS_TYPE_INDEX,
+    DECLINE_APPLICATION_INVITE_SUCCESS_TYPE_INDEX, GET_GROUP_LIST_SUCCESS_TYPE_INDEX,
+    GET_GROUP_SUCCESS_TYPE_INDEX, GroupFinderCall, REJECT_APPLICATION_SUCCESS_TYPE_INDEX,
+    REMOVE_APPLICATION_SUCCESS_TYPE_INDEX, REMOVE_MEMBER_SUCCESS_TYPE_INDEX,
+    SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX, UPDATE_GROUP_SUCCESS_TYPE_INDEX,
+    UPDATE_MEMBER_SUCCESS_TYPE_INDEX,
+};
+use nw_messages::social::groups::{GroupCall, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER};
+use nw_messages::social::guilds::GuildCall;
+use nw_messages::social::players::PlayerCall;
 
 use crate::brain::{DISMOUNT, RESPAWN, SUMMON, USE_CONSUMABLE, distance};
+use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
 use crate::errand::GATHER_TOOL_RECIPE;
 use crate::loot::LOOT_RECIPE;
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
@@ -32,6 +49,8 @@ const ARRIVAL_M: f32 = 150.0;
 const LOGIN_AGAIN: &str = "login_again";
 /// The recipe of a purchase at a horse shop.
 const HORSE_SHOP_RECIPE: &str = "horse_shop_buy";
+/// The recipes that watch a scene of a quest: the last message of each says that it is over.
+const SCENE_RECIPES: [&str; 2] = ["watch_cinematic", "watch_cutscene"];
 const SECONDS_PER_MINUTE: u64 = 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const HOURS_PER_DAY: u64 = 24;
@@ -62,6 +81,8 @@ enum Expect {
     Faction(u8),
     /// Whether the bot rides.
     Mounted(bool),
+    /// The states of the own objectives' tasks are not these any more.
+    TasksMoved(Vec<TaskEntry>),
     /// The bot stands near this place.
     Near([f32; 2]),
     /// The bot lives.
@@ -128,11 +149,59 @@ enum Expect {
     InCompany(bool),
     /// Whether the bot is in a group.
     InGroup(bool),
+    /// Whether the bot trades with another player.
+    Trading(bool),
+    /// The own offer of the open trade holds these counts of items.
+    Offered(BTreeMap<u32, u32>),
+    /// The own offer of the open trade holds this many coins.
+    OfferedCoins(u64),
+    /// The own offer of the open trade is locked.
+    OfferLocked,
+    /// Whether a generic invite (a trade, a duel) of the bot or to it is open.
+    Invited(bool),
+    /// The company has more open invites than this, or this character is a member already.
+    CompanyAsked { character: String, above: u64 },
+    /// Whether this character is a member of the company.
+    CompanyMember { character: String, member: bool },
+    /// This member of the company has this rank.
+    CompanyRank { character: String, rank: u16 },
+    /// The message of the company.
+    CompanyNote(String),
+    /// The bot has more open group invites than this, or is in a group.
+    GroupAsked(usize),
+    /// The own group is one of a raid.
+    InRaid,
+    /// The group shows this role at this character.
+    Role { character: String, role: u8 },
+    /// The group shows this flag at this character.
+    Right { character: String, flag: u8 },
+    /// The group shows another count of pings than this at this character.
+    Pinged { character: String, was: u8 },
+    /// This character is in another group of the raid than in this one.
+    Moved { character: String, was: Option<u64> },
+    /// Whether the bot has a listing in the Group Finder.
+    Listed(bool),
+    /// The Group Finder answer of this type came more often than this.
+    Answered { answer: u64, above: u32 },
+    /// The own line came back in this channel, after this line number.
+    Said {
+        character: String,
+        channel: u32,
+        body: String,
+        after: u64,
+    },
+    /// This character is a friend.
+    Friend(String),
+    /// Whether the bot blocks this character.
+    Blocks { character: String, blocked: bool },
+    /// The bot is in the game mode of this id (CRC-32).
+    Mode(u32),
 }
 
 impl Expect {
     /// Whether `world` shows it.
     fn met(&self, world: &World) -> bool {
+        let social = world.social();
         match self {
             Self::Worn { slot, instance } => world
                 .worn(*slot)
@@ -140,7 +209,8 @@ impl Expect {
             Self::AtMost { item, count } => world.count_of(*item) <= *count,
             Self::Gain { items, coins } => {
                 world.coins() > *coins
-                    || held(world)
+                    || world
+                        .held_items()
                         .iter()
                         .any(|(item, count)| *count > items.get(item).copied().unwrap_or_default())
             }
@@ -157,6 +227,7 @@ impl Expect {
                 .all(|record| record.instance != *instance),
             Self::Faction(faction) => world.faction() == *faction,
             Self::Mounted(mounted) => world.mounted() == *mounted,
+            Self::TasksMoved(tasks) => world.own_tasks() != tasks.as_slice(),
             Self::Near(place) => world
                 .own_place()
                 .is_some_and(|here| distance([here.x, here.y], *place) <= ARRIVAL_M),
@@ -167,7 +238,7 @@ impl Expect {
             Self::WornFewer { slot, count } => {
                 world.worn(*slot).map_or(0, |item| item.quantity) < *count
             }
-            Self::Bag(items) => held(world) == *items,
+            Self::Bag(items) => world.held_items() == *items,
             Self::Level(level) => world.level() == *level,
             Self::Journal(quests) => journal(world) == *quests,
             Self::Repaired(instance) => world.bag().iter().any(|item| {
@@ -184,7 +255,7 @@ impl Expect {
                 .worn(*slot)
                 .is_none_or(|item| item.instance.as_slice() != instance.as_slice()),
             Self::Loss(items) => {
-                let now = held(world);
+                let now = world.held_items();
                 items
                     .iter()
                     .any(|(item, count)| now.get(item).copied().unwrap_or_default() < *count)
@@ -204,6 +275,44 @@ impl Expect {
             Self::PickedUp => world.holdings().furniture().is_none(),
             Self::InCompany(member) => world.holdings().in_company() == *member,
             Self::InGroup(member) => world.own_group().is_some() == *member,
+            Self::Trading(open) => social.trade().open == *open,
+            Self::Offered(items) => social.trade().own.items == *items,
+            Self::OfferedCoins(coins) => social.trade().own.coins == *coins,
+            Self::OfferLocked => social.trade().own.locked,
+            Self::Invited(open) => world.generic_invite() == *open,
+            Self::CompanyAsked { character, above } => {
+                social.company().open_invites() > *above || social.company().has(character)
+            }
+            Self::CompanyMember { character, member } => social.company().has(character) == *member,
+            Self::CompanyRank { character, rank } => {
+                social.company().rank_of(character) == Some(*rank)
+            }
+            Self::CompanyNote(note) => social.company().note() == note,
+            Self::GroupAsked(above) => social.invites_out() > *above || world.own_group().is_some(),
+            Self::InRaid => world.group_raid().is_some(),
+            Self::Role { character, role } => social
+                .fellow(character)
+                .is_some_and(|(_, fellow)| fellow.role == *role),
+            Self::Right { character, flag } => social
+                .fellow(character)
+                .is_some_and(|(_, fellow)| fellow.flags & flag == *flag),
+            Self::Pinged { character, was } => social
+                .fellow(character)
+                .is_some_and(|(_, fellow)| fellow.pings != *was),
+            Self::Moved { character, was } => social
+                .fellow(character)
+                .is_some_and(|(entity, _)| Some(entity) != *was),
+            Self::Listed(listed) => social.finder().listing().is_some() == *listed,
+            Self::Answered { answer, above } => social.finder().answers(*answer) > *above,
+            Self::Said {
+                character,
+                channel,
+                body,
+                after,
+            } => social.heard(character, *channel, body, *after),
+            Self::Friend(character) => social.is_friend(character),
+            Self::Blocks { character, blocked } => social.blocks(character) == *blocked,
+            Self::Mode(mode) => world.running_mode() == Some(*mode),
         }
     }
 
@@ -234,6 +343,7 @@ impl fmt::Display for Expect {
             Self::Faction(faction) => write!(out, "the faction is {faction}"),
             Self::Mounted(true) => write!(out, "the bot rides"),
             Self::Mounted(false) => write!(out, "the bot walks"),
+            Self::TasksMoved(_) => write!(out, "a task of the journal moves on"),
             Self::Near([x, y]) => write!(out, "the bot stands near {x:.0}, {y:.0}"),
             Self::Alive => write!(out, "the bot lives"),
             Self::Raised(player) => write!(out, "player {player:016x} lives again"),
@@ -284,6 +394,37 @@ impl fmt::Display for Expect {
             Self::PickedUp => write!(out, "the furniture is out of the house"),
             Self::InCompany(member) => write!(out, "in a company: {member}"),
             Self::InGroup(member) => write!(out, "in a group: {member}"),
+            Self::Trading(open) => write!(out, "a trade is open: {open}"),
+            Self::Offered(items) => {
+                write!(out, "the own offer holds {} kinds of items", items.len())
+            }
+            Self::OfferedCoins(coins) => {
+                write!(out, "the own offer holds {coins} coins (hundredths)")
+            }
+            Self::OfferLocked => write!(out, "the own offer is locked"),
+            Self::Invited(open) => write!(out, "a trade or duel invite is open: {open}"),
+            Self::CompanyAsked { .. } => write!(out, "the company has one more open invite"),
+            Self::CompanyMember { member, .. } => {
+                write!(out, "the other player is in the company: {member}")
+            }
+            Self::CompanyRank { rank, .. } => write!(out, "the company rank is {rank}"),
+            Self::CompanyNote(_) => write!(out, "the company shows the message"),
+            Self::GroupAsked(_) => write!(out, "one more group invite is open"),
+            Self::InRaid => write!(out, "the group is one of a raid"),
+            Self::Role { role, .. } => write!(out, "the group shows the role {role}"),
+            Self::Right { flag, .. } => write!(out, "the group shows the flag {flag:#04x}"),
+            Self::Pinged { .. } => write!(out, "the group shows the ping"),
+            Self::Moved { .. } => write!(out, "the member is in the other group of the raid"),
+            Self::Listed(listed) => write!(out, "the bot has a listing: {listed}"),
+            Self::Answered { answer, .. } => write!(out, "the answer {answer} came"),
+            Self::Said { channel, .. } => {
+                write!(out, "the own line came back in the channel {channel}")
+            }
+            Self::Friend(_) => write!(out, "the other player is a friend"),
+            Self::Blocks { blocked, .. } => {
+                write!(out, "the other player is blocked: {blocked}")
+            }
+            Self::Mode(mode) => write!(out, "the game mode is {mode:08x}"),
         }
     }
 }
@@ -303,15 +444,6 @@ fn journal(world: &World) -> BTreeSet<u32> {
         .iter()
         .map(|record| record.objective)
         .collect()
-}
-
-/// How many of each item the own bag holds.
-fn held(world: &World) -> BTreeMap<u32, u32> {
-    let mut items = BTreeMap::new();
-    for record in world.bag().iter().filter(|record| record.quantity > 0) {
-        *items.entry(record.item_index).or_default() += record.quantity;
-    }
-    items
 }
 
 /// How many repair kits the own bag holds, of every tier.
@@ -424,7 +556,7 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
         Fill::TrackReward { .. } => vec![gain(world)],
         // `20261008-145727-200` 1791465016210 ms, 34 ms; `20261002-184508-050` 1790964298641
         // ms, 50 ms.
-        Fill::SalvageSlots(_) | Fill::SalvageClass { .. } => vec![Expect::Loss(held(world))],
+        Fill::SalvageSlots(_) | Fill::SalvageClass { .. } => vec![Expect::Loss(world.held_items())],
         Fill::RepairItem(item) => vec![Expect::Repaired(item.instance.to_vec())],
         Fill::MissionInstance(instance) => vec![Expect::InstanceGone(*instance)],
         Fill::Mission(place) => world
@@ -441,14 +573,180 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
             let [x, y, _] = landmark.position;
             vec![Expect::Near([x, y])]
         }
+        // `trading_between_players`: the own offer in the trade state. An empty offer (the open
+        // window) changes nothing: Unknown.
+        Fill::TradeItems(stacks) if !stacks.is_empty() => {
+            vec![Expect::Offered(offer_of(stacks, world))]
+        }
+        Fill::Coins(coins) => vec![Expect::OfferedCoins(*coins)],
+        Fill::Social(call) => of_social(call, world),
         _ => Vec::new(),
     }
+}
+
+/// How many of each item the stacks `stacks` of the bag of `world` hold.
+fn offer_of(stacks: &[OfferedStack], world: &World) -> BTreeMap<u32, u32> {
+    let mut items = BTreeMap::new();
+    for stack in stacks {
+        let item = world
+            .bag()
+            .iter()
+            .find(|item| item.instance.as_slice() == stack.instance.as_slice());
+        if let Some(item) = item {
+            *items.entry(item.item_index).or_default() +=
+                u32::try_from(stack.quantity).unwrap_or(u32::MAX);
+        }
+    }
+    items
+}
+
+/// What the call `call` to the social systems must bring in `world`.
+fn of_social(call: &SocialCall, world: &World) -> Vec<Expect> {
+    let social = world.social();
+    let answered = |answer: u64| Expect::Answered {
+        answer,
+        above: social.finder().answers(answer),
+    };
+    let expect = match call {
+        // The own line comes back in every channel seen, 96 to 293 ms: area (`3v3`), whisper
+        // (CAP-0049), company (CAP-0088), group, raid (`Reekwater_Invasion`), global (CAP-0196).
+        SocialCall::Chat(ChatCall::Send { channel, body, .. }) => {
+            let Some(own) = social.own() else {
+                return Vec::new();
+            };
+            Expect::Said {
+                character: own.to_owned(),
+                channel: *channel,
+                body: body.clone(),
+                after: social.line_count(),
+            }
+        }
+        // `Hive_Social`, 40 ms and 36 ms.
+        SocialCall::Player(PlayerCall::Block { character }) => Expect::Blocks {
+            character: character.clone(),
+            blocked: true,
+        },
+        SocialCall::Player(PlayerCall::Unblock { character }) => Expect::Blocks {
+            character: character.clone(),
+            blocked: false,
+        },
+        SocialCall::Guild(call) => match call {
+            // 135 ms: `outstanding_invites` of the own state.
+            GuildCall::Invite { character } => Expect::CompanyAsked {
+                character: character.clone(),
+                above: social.company().open_invites(),
+            },
+            // 84 ms.
+            GuildCall::RespondToInvite { accept: true, .. } => Expect::InCompany(true),
+            // 147 ms.
+            GuildCall::SetRank { character, rank } => Expect::CompanyRank {
+                character: character.clone(),
+                rank: u16::from(*rank),
+            },
+            // 335 ms and 1331 ms.
+            GuildCall::RemoveMember { character } => Expect::CompanyMember {
+                character: character.clone(),
+                member: false,
+            },
+            // 251 ms.
+            GuildCall::EditMotd { text } => Expect::CompanyNote(text.clone()),
+            _ => return Vec::new(),
+        },
+        SocialCall::Group(call) => match call {
+            // CAP-0044: the group of two ends.
+            GroupCall::KickVote { .. } => Expect::InGroup(false),
+            // 48 to 851 ms.
+            GroupCall::ChooseRole { role } => {
+                let Some(own) = social.own() else {
+                    return Vec::new();
+                };
+                Expect::Role {
+                    character: own.to_owned(),
+                    role: *role,
+                }
+            }
+            GroupCall::Ping { .. } => {
+                let Some((own, (_, fellow))) = social
+                    .own()
+                    .and_then(|own| Some((own, social.fellow(own)?)))
+                else {
+                    return Vec::new();
+                };
+                Expect::Pinged {
+                    character: own.to_owned(),
+                    was: fellow.pings,
+                }
+            }
+            GroupCall::MoveRaidMember { character, .. } => Expect::Moved {
+                character: character.clone(),
+                was: social.fellow(character).map(|(entity, _)| entity),
+            },
+            // 39 ms.
+            GroupCall::SwapRaidMembers { first, .. } => Expect::Moved {
+                character: first.clone(),
+                was: social.fellow(first).map(|(entity, _)| entity),
+            },
+            GroupCall::SetRaidPermission {
+                character,
+                permission,
+            } => Expect::Right {
+                character: character.clone(),
+                flag: match *permission {
+                    RAID_PERMISSION_ASSISTANT => FLAG_RAID_ASSISTANT,
+                    RAID_PERMISSION_LEADER => FLAG_RAID_LEADER,
+                    _ => return Vec::new(),
+                },
+            },
+            _ => return Vec::new(),
+        },
+        // The answers of CAP-0043 to CAP-0046 (a listing: 55 to 131 ms).
+        SocialCall::GroupFinder(call) => match call {
+            GroupFinderCall::CreateGroup { .. } => Expect::Listed(true),
+            GroupFinderCall::RemoveMember { character_id }
+                if Some(character_id.as_str()) == social.own() =>
+            {
+                Expect::Listed(false)
+            }
+            GroupFinderCall::RemoveMember { .. } => answered(REMOVE_MEMBER_SUCCESS_TYPE_INDEX),
+            GroupFinderCall::UpdateGroup { .. } => answered(UPDATE_GROUP_SUCCESS_TYPE_INDEX),
+            GroupFinderCall::UpdateMember { .. } => answered(UPDATE_MEMBER_SUCCESS_TYPE_INDEX),
+            GroupFinderCall::GetGroupList { .. } => answered(GET_GROUP_LIST_SUCCESS_TYPE_INDEX),
+            GroupFinderCall::GetGroup { .. } => answered(GET_GROUP_SUCCESS_TYPE_INDEX),
+            GroupFinderCall::SubmitApplication { .. } => {
+                answered(SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX)
+            }
+            GroupFinderCall::AcceptApplication { .. } => {
+                answered(ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX)
+            }
+            GroupFinderCall::RejectApplication { .. } => {
+                answered(REJECT_APPLICATION_SUCCESS_TYPE_INDEX)
+            }
+            GroupFinderCall::RemoveApplication { .. } => {
+                answered(REMOVE_APPLICATION_SUCCESS_TYPE_INDEX)
+            }
+            GroupFinderCall::ConfirmApplicationInvite { .. } => {
+                answered(CONFIRM_APPLICATION_INVITE_SUCCESS_TYPE_INDEX)
+            }
+            GroupFinderCall::DeclineApplicationInvite { .. } => {
+                answered(DECLINE_APPLICATION_INVITE_SUCCESS_TYPE_INDEX)
+            }
+            _ => return Vec::new(),
+        },
+        // The asker sees no change until the other player answers.
+        SocialCall::Player(PlayerCall::Friend { request, character })
+            if *request == FRIEND_ACCEPT =>
+        {
+            Expect::Friend(character.clone())
+        }
+        _ => return Vec::new(),
+    };
+    vec![expect]
 }
 
 /// The bag or the coins of `world` grow.
 fn gain(world: &World) -> Expect {
     Expect::Gain {
-        items: held(world),
+        items: world.held_items(),
         coins: world.coins(),
     }
 }
@@ -483,7 +781,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
     let held_things = world.holdings();
     match recipe.name.as_str() {
         // CAP-0033 1793676372519 ms, 50 ms; `storagecapture` 1786898190267 ms, 52 ms.
-        "storage_put" | "storage_put_class" => return vec![Expect::Loss(held(world))],
+        "storage_put" | "storage_put_class" => return vec![Expect::Loss(world.held_items())],
         // `drop_equipped_item` 1783362638251 ms, 138 ms; `20261008-121226-868` 1791455586805
         // ms, 84 ms.
         "storage_take" | "storage_take_class" => return vec![gain(world)],
@@ -520,6 +818,35 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // `3v3_arena_group_2` 1781893204743 ms, 101 ms, and 1781893531005 ms, 100 ms.
         "group_accept" => return vec![Expect::InGroup(true)],
         "group_leave" => return vec![Expect::InGroup(false)],
+        // 68 ms: `outbound_invites` of the own state.
+        "group_invite_and_accept" => {
+            return vec![Expect::GroupAsked(world.social().invites_out())];
+        }
+        // CAP-0058, 185 ms, a group of two.
+        "raid_convert" => return vec![Expect::InRaid],
+        // CAP-0046: the leader asks, the member answers, then both are in a group.
+        "finder_convert" | "finder_convert_confirm" => return vec![Expect::InGroup(true)],
+        // The own invite state names the invite of the player who asks too: 13 of 13 retail
+        // trades, 64 to 102 ms, and the duel of `duel_capture`, 84 ms.
+        "trade_invite" | "duel" => return vec![Expect::Invited(true)],
+        // `trading_between_players`: 2652 to both sides after the answer, 2179 with 17 to both
+        // sides after a cancel; the refused invite is gone after 50 ms.
+        "trade_accept" => return vec![Expect::Trading(true)],
+        "trade_refuse" => return vec![Expect::Invited(false)],
+        "trade_lock" => return vec![Expect::OfferLocked],
+        "trade_confirm" => {
+            let (items, coins) = world.after_trade();
+            return vec![Expect::Bag(items), Expect::Coins(coins)];
+        }
+        "trade_cancel" => {
+            return vec![
+                Expect::Trading(false),
+                Expect::Bag(world.held_items()),
+                Expect::Coins(world.coins()),
+            ];
+        }
+        // 69 ms: the own participant state.
+        "duel_accept" => return vec![Expect::Mode(*DUEL_MODE)],
         // `furniture` 1782304232379 ms, 21 ms: the result 3046.
         "house_item_remove" => return vec![Expect::PickedUp],
         // `Mount-quest` 1789833485568 ms, 44 ms: a mount is no bag item.
@@ -558,12 +885,30 @@ impl Played {
         Self {
             recipe: LOGIN_AGAIN.to_owned(),
             expects: vec![
-                Expect::Bag(held(world)),
+                Expect::Bag(world.held_items()),
                 Expect::Coins(world.coins()),
                 Expect::Level(world.level()),
                 Expect::Faction(world.faction()),
                 Expect::Journal(journal(world)),
             ],
+            catalog: false,
+        }
+    }
+
+    /// Whether the result of `recipe` counts from its last message on ([`Self::scene_over`]): the
+    /// first message of a scene can move a task too.
+    pub fn is_scene(recipe: &Recipe) -> bool {
+        SCENE_RECIPES.contains(&recipe.name.as_str())
+    }
+
+    /// The end of the quest scene that `recipe` watched, in `world` as it was before the end went
+    /// out. Observed: the own objectives changed after 37 of 37 films (6542) and 119 of 119
+    /// cutscenes (6705) that the quest data names, 9 to 116 ms in the ones read
+    /// (`newchar-retail-2026-09-18` 1792695741640 ms, 72 ms; 1792695838226 ms, 116 ms).
+    pub fn scene_over(recipe: String, world: &World) -> Self {
+        Self {
+            recipe,
+            expects: vec![Expect::TasksMoved(world.own_tasks().to_vec())],
             catalog: false,
         }
     }
@@ -731,10 +1076,15 @@ fn clock(at: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::objectives::ObjectiveRecord;
+    use nw_messages::items::FullList;
+    use nw_messages::objectives::{ObjectiveRecord, TaskWireState};
+    use nw_messages::p2p_trade::P2PTradeState;
+    use nw_messages::{ItemRecord, MemberState};
 
     use super::*;
+    use crate::social::Social;
 
+    const OTHER: &str = "07070707-0707-0707-0707-070707070707";
     const QUEST: u32 = 11;
     const INSTANCE: u64 = 5;
 
@@ -762,6 +1112,28 @@ mod tests {
         let lines = judge.lines();
         assert_eq!(lines[0], "talk: pass 1 fail 1 unknown 0");
         assert!(lines[1].ends_with("talk: not seen: objective 11 is in the journal"));
+    }
+
+    #[test]
+    fn a_scene_passes_when_a_task_moves_after_its_end() {
+        let entry = |index| TaskEntry {
+            instance: INSTANCE,
+            index,
+            task: QUEST,
+            progress: 1,
+            state: TaskWireState::Complete,
+        };
+        let world = |tasks| World::with_objectives(Vec::new(), tasks);
+        let started = world(vec![entry(0)]);
+        let over = || Played::scene_over(SCENE_RECIPES[0].to_owned(), &started);
+        let mut judge = Judge::default();
+        judge.look([over()], &started, 0);
+        judge.look([], &world(vec![entry(0), entry(1)]), 1);
+        judge.look([over()], &started, 1);
+        judge.look([], &started, 1 + RESULT_MS);
+        let lines = judge.lines();
+        assert_eq!(lines[0], "watch_cinematic: pass 1 fail 1 unknown 0");
+        assert!(lines[1].ends_with("not seen: a task of the journal moves on"));
     }
 
     #[test]
@@ -848,9 +1220,79 @@ mod tests {
             Expect::InCompany(true),
             Expect::InGroup(true),
             Expect::Loss(BTreeMap::from([(1, 0)])),
+            Expect::Trading(true),
+            Expect::Invited(true),
+            Expect::OfferedCoins(1),
+            Expect::OfferLocked,
+            Expect::CompanyNote("Welcome".to_owned()),
+            Expect::GroupAsked(0),
+            Expect::InRaid,
+            Expect::Listed(true),
+            Expect::Friend(OTHER.to_owned()),
+            Expect::Mode(1),
         ] {
             assert!(!missing.met(&world), "{missing}");
         }
+    }
+
+    /// The item and the coins of both offers change hands, and a cancelled trade moves nothing.
+    #[test]
+    fn a_confirmed_trade_expects_both_offers_to_change_hands() {
+        const OWN_ITEM: u32 = 5;
+        const OTHER_ITEM: u32 = 6;
+        let stack = |item_index, quantity| ItemRecord {
+            quantity,
+            item_index,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let mut social = Social::default();
+        social.read_own(&MemberState::P2PTrade(P2PTradeState {
+            own_items: Some(FullList::first(vec![stack(OWN_ITEM, 3)])),
+            other_items: Some(FullList::first(vec![stack(OTHER_ITEM, 2)])),
+            other_coin: Some(100),
+            ..P2PTradeState::default()
+        }));
+        let world = World::with_social(vec![stack(OWN_ITEM, 3)], social);
+        assert_eq!(
+            world.after_trade(),
+            (BTreeMap::from([(OTHER_ITEM, 2)]), 100)
+        );
+        assert_eq!(world.held_items(), BTreeMap::from([(OWN_ITEM, 3)]));
+    }
+
+    #[test]
+    fn a_social_call_expects_what_the_other_systems_show() {
+        let world = World::default();
+        let character = OTHER.to_owned();
+        let of = |call| of_fill(&Fill::Social(call), &world);
+        assert_eq!(
+            of(SocialCall::Guild(GuildCall::SetRank {
+                character: character.clone(),
+                rank: 2
+            })),
+            [Expect::CompanyRank {
+                character: character.clone(),
+                rank: 2
+            }]
+        );
+        assert_eq!(
+            of(SocialCall::Group(GroupCall::SetRaidPermission {
+                character: character.clone(),
+                permission: RAID_PERMISSION_LEADER
+            })),
+            [Expect::Right {
+                character: character.clone(),
+                flag: FLAG_RAID_LEADER
+            }]
+        );
+        let friend = |request| {
+            of(SocialCall::Player(PlayerCall::Friend {
+                request,
+                character: character.clone(),
+            }))
+        };
+        assert_eq!(friend(FRIEND_ACCEPT), [Expect::Friend(character.clone())]);
+        assert!(friend(1).is_empty(), "the asker sees nothing yet");
     }
 
     #[test]

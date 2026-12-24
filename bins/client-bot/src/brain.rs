@@ -28,12 +28,14 @@ use crate::camera::{aim_at, yaw_toward};
 use crate::chests::ChestRun;
 use crate::detour::Detour;
 use crate::dress::{Dress, bag_place};
+use crate::duet::Duet;
 use crate::dungeon::{ROUTE_ARRIVE_M, Route, Run, RunNext};
-use crate::errand::ObjectUse;
+use crate::errand::{ObjectUse, Scene};
 use crate::events::Events;
 use crate::fight::{Fight, Hands, Press};
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
 use crate::matches::Match;
+use crate::pairs::{Partner, Post};
 use crate::quest::{ItemAct, KILL_AREA_M, QuestNext, Quester, flat};
 use crate::recipe::Recipe;
 use crate::rescue::Rescue;
@@ -45,7 +47,7 @@ use crate::ways::{Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 213] = [
+pub const ACTIONS: [&str; 226] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -93,6 +95,8 @@ pub const ACTIONS: [&str; 213] = [
     "camp_cancel",
     "camp_edit",
     "camp_skin",
+    "chat_line",
+    "climb_ledge",
     "company_answer",
     "company_create",
     "company_deposit",
@@ -127,17 +131,21 @@ pub const ACTIONS: [&str; 213] = [
     "finder_remove",
     "finder_subscribe",
     "finder_update",
+    "finder_withdraw",
     "finish_prompt",
     "fish_bait",
     "fish_cast",
     "fish_hook",
     "fish_pole",
     "fish_reel",
+    "friend_accept",
+    "friend_request",
     "furniture_storage",
     "furniture_use",
     "gather_tool",
     "give_resources",
     "governor_desk",
+    "group_kick",
     "group_leave",
     "group_ping",
     "group_role",
@@ -177,6 +185,8 @@ pub const ACTIONS: [&str; 213] = [
     "open_screen",
     "opr_queue",
     "pass_door",
+    "player_block",
+    "player_unblock",
     "press_object",
     "project_take",
     "pvp_flag",
@@ -225,6 +235,7 @@ pub const ACTIONS: [&str; 213] = [
     "storage_take",
     "storage_take_class",
     "summoning_circle",
+    "swim_dash",
     "swap_items",
     "take_all",
     "territory_board",
@@ -232,11 +243,15 @@ pub const ACTIONS: [&str; 213] = [
     "territory_exit",
     "town_board_open",
     "track_reward",
+    "trade_accept",
     "trade_cancel",
     "trade_coins",
     "trade_confirm",
+    "trade_invite",
     "trade_items",
     "trade_lock",
+    "trade_open",
+    "trade_refuse",
     "trading_post_open",
     "trial_door",
     "trial_leave",
@@ -308,6 +323,8 @@ const CHEST_M: f32 = 1.2;
 pub const SUMMON: &str = "mount";
 /// The action that gets off the mount.
 pub const DISMOUNT: &str = "dismount";
+/// The recipe that climbs an edge ahead: the jump key held with the forward key.
+pub const CLIMB: &str = "climb_ledge";
 /// Fast travel.
 pub const FAST_TRAVEL: &str = "fast_travel";
 /// Group invite and accept.
@@ -632,6 +649,8 @@ impl Visit {
 /// A game mode that a bot plays after its course.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Game {
+    /// The play with the partner bot.
+    Duet(Box<Duet>),
     /// A match from the queue.
     Match(Match),
     /// A war or an invasion.
@@ -654,6 +673,12 @@ impl Game {
         now_ms: u64,
     ) -> QuestNext {
         match self {
+            Self::Duet(duet) => duet.step(&Scene {
+                world,
+                here,
+                now_ms,
+                near: &[],
+            }),
             Self::Match(game) => game.step(world, here, now_ms),
             Self::War(war) => war.step(world, here, now_ms),
             Self::Visit(visit) => QuestNext::Enter {
@@ -683,6 +708,7 @@ impl Game {
     /// Whether the bot has nothing more to do in it.
     pub fn over(&self) -> bool {
         match self {
+            Self::Duet(duet) => duet.over(),
             Self::Match(game) => game.over(),
             Self::War(war) => war.over(),
             Self::Visit(visit) => visit.outcome.is_some(),
@@ -695,6 +721,7 @@ impl Game {
     fn played(&self) -> bool {
         self.over()
             && match self {
+                Self::Duet(duet) => duet.played_all(),
                 Self::Match(game) => game.refusal().is_none(),
                 Self::War(war) => war.refusal().is_none(),
                 Self::Visit(visit) => visit.outcome.as_ref().is_some_and(|(_, ended)| *ended),
@@ -706,6 +733,7 @@ impl Game {
     /// One report line.
     pub fn line(&self) -> String {
         match self {
+            Self::Duet(duet) => duet.line(),
             Self::Match(game) => game.line(),
             Self::War(war) => war.line(),
             Self::Events(events) => events.line(),
@@ -993,6 +1021,14 @@ impl Brain {
         self.run.as_ref()
     }
 
+    /// What the bot of `world` tells its partner of their play, when it has one.
+    pub fn post(&self, world: &World) -> Option<Post> {
+        self.games.iter().find_map(|game| match game {
+            Game::Duet(duet) => Some(duet.post(world)),
+            _ => None,
+        })
+    }
+
     /// How many played recipes named the partner: the group leader's `n`th invite names its
     /// `n`th member ([`crate::pairs::Pairs::partner`]).
     pub const fn partner_calls(&self) -> usize {
@@ -1050,8 +1086,8 @@ impl Brain {
     /// Gives the body its next recipe when it is idle, or steers it toward the target or the
     /// nearest goal. A dead body stands and plays the respawn recipe when [`Revival`] says so.
     /// A recipe whose message names the other player waits until the bot knows that one: its
-    /// partner's character id (`partner`), or the invite in its own state. `now_ms`: time since
-    /// the bot started.
+    /// partner's character id (of `partner`), or the invite in its own state. `now_ms`: time
+    /// since the bot started.
     ///
     /// # Errors
     ///
@@ -1061,7 +1097,7 @@ impl Brain {
         body: &mut Body,
         recipes: &[Recipe],
         sends: &PreparedSends,
-        partner: Option<String>,
+        partner: Partner,
         now_ms: u64,
     ) -> Result<(), BodyError> {
         if !body.world().in_game() {
@@ -1079,7 +1115,7 @@ impl Brain {
         let known = Known {
             group_invite: body.world().group_invite(),
             generic_invite: body.world().generic_invite(),
-            partner_character: partner,
+            partner_character: partner.character.clone(),
         };
         if dead {
             if respawn_due {
@@ -1186,12 +1222,24 @@ impl Brain {
             .enemies()
             .filter_map(|(_, seen)| seen.place)
             .any(|enemy| distance(here, [enemy.x, enemy.y]) <= DEFEND_M);
-        if !fights && !body.world().mounted() && self.chores(body, recipes, sends, now_ms)? {
+        // What the two trade stays in the bag until they are through.
+        let with_partner = self
+            .games
+            .iter()
+            .any(|game| matches!(game, Game::Duet(duet) if !duet.over()));
+        if !fights
+            && !with_partner
+            && !body.world().mounted()
+            && self.chores(body, recipes, sends, now_ms)?
+        {
             return Ok(());
         }
         if self.run.is_none()
             && let Some(game) = self.games.iter_mut().find(|game| !game.over())
         {
+            if let Game::Duet(duet) = game {
+                duet.know(partner);
+            }
             let mut next = game.step(self.quester.as_mut(), body.world(), here, now_ms);
             let work = self.quester.as_mut().and_then(|quester| match game {
                 Game::Match(game) => game
@@ -1569,6 +1617,15 @@ impl Brain {
                     self.play(how.recipe, &choices, body, moment)?;
                 }
             }
+            Heading::Climb(top) => {
+                if body.world().mounted() {
+                    stop(body);
+                    self.play(DISMOUNT, &Choices::default(), body, moment)?;
+                } else {
+                    face(here, top, body);
+                    self.play(CLIMB, &Choices::default(), body, moment)?;
+                }
+            }
             Heading::Toward(place) => {
                 walk(
                     &mut self.sidestep,
@@ -1918,7 +1975,13 @@ mod tests {
         let mut body = Body::new(InputDevice::Keys, InputHead::default());
         let mut brain = Brain::with_course([STAND.to_owned()]);
         brain
-            .think(&mut body, &[], &PreparedSends::default(), None, 0)
+            .think(
+                &mut body,
+                &[],
+                &PreparedSends::default(),
+                Partner::default(),
+                0,
+            )
             .expect("no recipe is looked up before the game");
         assert!(brain.played().is_empty());
         assert!(!brain.done());

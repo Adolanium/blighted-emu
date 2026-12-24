@@ -130,6 +130,11 @@ pub trait FleetBot: Send + 'static {
     /// a client that came back. A bot that keeps nothing ignores it.
     fn reconnecting(&mut self, _why: &str) {}
 
+    /// Whether the bot stopped itself: it reports and does not log in again.
+    fn stopped(&self) -> bool {
+        false
+    }
+
     /// The report of a run that ended.
     fn report(self, outcome: &RepOutcome) -> Self::Report;
 
@@ -203,9 +208,12 @@ impl SimTotals {
     }
 
     /// The checks of the sim metrics: ticks, refused moves of living players, and every page
-    /// read.
-    pub fn checks(&self, unread_metrics: usize, metrics_urls: &[String]) -> [Check; 3] {
-        [
+    /// read. None with no page asked: a run without metrics says nothing of the sims.
+    pub fn checks(&self, unread_metrics: usize, metrics_urls: &[String]) -> Vec<Check> {
+        if metrics_urls.is_empty() {
+            return Vec::new();
+        }
+        vec![
             Check {
                 name: TICKS_FAST,
                 passed: p99(self.ticks_within_tick, self.ticks),
@@ -216,7 +224,7 @@ impl SimTotals {
             },
             Check {
                 name: METRICS_READ,
-                passed: !metrics_urls.is_empty() && unread_metrics == 0,
+                passed: unread_metrics == 0,
             },
         ]
     }
@@ -400,6 +408,9 @@ async fn run_bot<B: FleetBot>(
         };
         let ran =
             connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
+        if bot.stopped() {
+            return bot.report(&ran.unwrap_or_default());
+        }
         let why = match after_run(ran, fleet.reconnect, !got_in) {
             AfterRun::Report(outcome) if relogs && !outcome.closed_by_server => {
                 LOGGED_OUT.to_owned()
@@ -565,6 +576,22 @@ mod tests {
 
     use super::test_support::test_fleet;
     use super::*;
+
+    #[test]
+    fn a_run_with_no_metrics_page_has_no_check_of_the_sims() {
+        let totals = SimTotals::default();
+        assert!(totals.checks(0, &[]).is_empty());
+        let urls = ["http://127.0.0.1:1/metrics".to_owned()];
+        let read = |unread| {
+            totals
+                .checks(unread, &urls)
+                .into_iter()
+                .find(|check| check.name == METRICS_READ)
+                .map(|check| check.passed)
+        };
+        assert_eq!(read(0), Some(true));
+        assert_eq!(read(1), Some(false));
+    }
 
     #[test]
     fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_failure_once_in() {

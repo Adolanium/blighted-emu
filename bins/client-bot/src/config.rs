@@ -76,6 +76,7 @@ pub struct FleetConfig {
     /// Receive and send buffer of each bot socket, bytes.
     pub udp_buffer_bytes: usize,
     /// The sims' metrics pages, read before and after the run (their tick times).
+    /// Empty: none is read and the run has no check of them.
     pub metrics_urls: Vec<String>,
     /// The leaderboards read after the run as the client's screen reads one
     /// ([`crate::boards`]), by board id. Left out: none.
@@ -121,6 +122,11 @@ pub struct FleetConfig {
     /// order, with no quest for them (with `quest_guides`). A bot of a group goes with it.
     #[serde(default)]
     pub visits: Vec<String>,
+    /// Whether the two bots of each pair play with each other after their course: trades, a
+    /// company, a group, a raid, the Group Finder, friends, chat and a duel ([`crate::duet`]).
+    /// It needs a `group_size` of two.
+    #[serde(default)]
+    pub together: bool,
     /// How many events of the world map (breaches, world bosses and others) each bot goes to
     /// after its visits (with `quest_guides`). Left out: none.
     #[serde(default)]
