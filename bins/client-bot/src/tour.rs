@@ -1049,11 +1049,12 @@ fn take_off_armor(
 
 fn wear_again(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let (equip_slot, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
-    let (bag_slot, _) = bag_stack(scene, |item| item.instance == instance)
+    let (bag_slot, item) = bag_stack(scene, |item| item.instance == instance)
         .ok_or("the item the bot took off is not in the bag")?;
     let equip = Fill::Equip {
         bag_slot,
         equip_slot,
+        quantity: item.quantity,
         instance,
     };
     Ok(play("equip_item", vec![(EQUIP_ITEM_TYPE_INDEX, equip)]))

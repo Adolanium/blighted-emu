@@ -153,11 +153,12 @@ impl Bulwark {
             self.place(scene)
         } else if let Some(place) = self.placed {
             self.take_back(errands, scene, place)
-        } else if let Some((bag_slot, instance)) = bag_place(scene.world.bag(), index) {
+        } else if let Some((bag_slot, item)) = bag_place(scene.world.bag(), index) {
             let equip = Fill::Equip {
                 bag_slot,
                 equip_slot: BULWARK_SLOT,
-                instance,
+                quantity: item.quantity,
+                instance: item.instance,
             };
             Some(play(
                 EQUIP_ITEM,

@@ -2027,7 +2027,7 @@ impl Brain {
                 index,
             } => {
                 stop(body);
-                let Some((bag_slot, instance)) = bag_place(body.world().bag(), index) else {
+                let Some((bag_slot, item)) = bag_place(body.world().bag(), index) else {
                     return Ok(());
                 };
                 let (recipe, type_index, fill) = if act == ItemAct::Use {
@@ -2042,7 +2042,7 @@ impl Brain {
                         INITIATE_SALVAGE_TYPE_INDEX,
                         Fill::Salvage {
                             bag_slot,
-                            instance,
+                            instance: item.instance,
                             quantity: 1,
                         },
                     )

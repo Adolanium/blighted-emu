@@ -380,12 +380,14 @@ pub enum Fill {
     Character(String),
     /// The invite the accept answers.
     GroupInvite([u8; RAW_ID_LEN]),
-    /// An equip (3895): the item's bag slot and instance and the paperdoll slot.
+    /// An equip (3895): the item's bag slot, units and instance and the paperdoll slot.
     Equip {
         /// The bag slot.
         bag_slot: u32,
         /// The paperdoll slot.
         equip_slot: u32,
+        /// The units: the whole stack (Observed: retail put on 2 of its 2 potions).
+        quantity: u32,
         /// The item instance id.
         instance: [u8; RAW_ID_LEN],
     },
@@ -1548,17 +1550,20 @@ impl ClientCall for ClientFacetMsg {
                 Fill::Equip {
                     bag_slot: from,
                     equip_slot: to,
+                    quantity: units,
                     instance: item,
                 },
                 Self::EquipItem {
                     bag_slot,
                     equip_slot,
+                    quantity,
                     instance,
                     ..
                 },
             ) => {
                 *bag_slot = *from;
                 *equip_slot = *to;
+                *quantity = *units;
                 *instance = *item;
             }
             (
@@ -2806,6 +2811,7 @@ mod tests {
         let filled = Fill::Equip {
             bag_slot: 3,
             equip_slot: 0,
+            quantity: 2,
             instance: INVITE,
         }
         .apply(
@@ -2817,7 +2823,7 @@ mod tests {
             header: RETAIL_HEADER,
             bag_slot: 3,
             equip_slot: 0,
-            quantity: 1,
+            quantity: 2,
             instance: INVITE,
             flag: 0,
         };

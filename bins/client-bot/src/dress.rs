@@ -268,17 +268,18 @@ fn next(task: &Task, world: &World) -> Next {
                 return Next::Done;
             }
             match bag_place(world.bag(), *index) {
-                Some((bag_slot, instance)) => Next::Send {
+                Some((bag_slot, item)) => Next::Send {
                     action: EQUIP_ITEM,
                     sends: vec![OwnSend {
                         type_index: EQUIP_ITEM_TYPE_INDEX,
                         fill: Some(Fill::Equip {
                             bag_slot,
                             equip_slot: *slot,
-                            instance,
+                            quantity: item.quantity,
+                            instance: item.instance,
                         }),
                     }],
-                    proof: Proof::LeftBag(instance),
+                    proof: Proof::LeftBag(item.instance),
                 },
                 None => Next::Wait("the item is not in the bag"),
             }
@@ -358,12 +359,12 @@ fn next(task: &Task, world: &World) -> Next {
     }
 }
 
-/// The bag slot and instance of the first stack of client item index `index` in `bag`.
-pub(crate) fn bag_place(bag: &[ItemRecord], index: u32) -> Option<(u32, [u8; RAW_ID_LEN])> {
+/// The first stack of client item index `index` in `bag`, with its bag slot.
+pub(crate) fn bag_place(bag: &[ItemRecord], index: u32) -> Option<(u32, &ItemRecord)> {
     bag.iter()
         .enumerate()
         .find(|(_, record)| record.quantity > 0 && record.item_index == index)
-        .and_then(|(slot, record)| Some((u32::try_from(slot).ok()?, record.instance)))
+        .and_then(|(slot, record)| Some((u32::try_from(slot).ok()?, record)))
 }
 
 /// The retail burst of an accepted tree for `nodes` of pool `pool` (ability table `table`):
@@ -544,7 +545,8 @@ mod tests {
             record(INDEX, 1, 3),
             record(INDEX, 1, 4),
         ];
-        assert_eq!(bag_place(&bag, INDEX), Some((2, [3; RAW_ID_LEN])));
+        let place = bag_place(&bag, INDEX).map(|(slot, item)| (slot, item.instance));
+        assert_eq!(place, Some((2, [3; RAW_ID_LEN])));
         assert_eq!(bag_place(&bag, INDEX + 1), None);
     }
 }
