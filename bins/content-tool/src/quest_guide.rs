@@ -22,13 +22,14 @@ use nw_content::quest_guide::{
 use nw_content::town_stations::{TownStationSlot, TownStations};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{
-    GateOpener, GateWork, GuideEvent, GuideGate, GuideGates, GuideGatherable, GuideObject,
-    GuideService, GuideStation, QuestGuide, ServiceKind, TaskKind,
+    AreaShape, GateOpener, GateWork, GuideArea, GuideEvent, GuideGate, GuideGates, GuideGatherable,
+    GuideObject, GuideService, GuideStation, QuestGuide, ServiceKind, TaskKind,
 };
 use nw_messages::client_input::TOWN_BOARD_NAME;
 use nw_messages::{BundleMember, DEPLETED_GATHERABLE, MemberState};
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
+use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::gather_points::level_gather_points;
 use nw_world::interact_tags::{TagOwner, interact_tags_of};
@@ -38,7 +39,7 @@ use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::sign_boards::TOWN_BOARD_SLICE;
 
-use crate::collision::PakIndex;
+use crate::collision::{PakIndex, ReportedArea, level_quest_volumes};
 use crate::dungeon_scripts::{
     DungeonScriptsBuildError, PakSlices, PlacedScript, SliceSource, placed_scripts, position_of,
     read_script,
@@ -82,6 +83,8 @@ pub struct QuestGuideReport {
     pub containers: usize,
     /// The large chests of the elite areas.
     pub elite_chests: usize,
+    /// The trigger areas whose entry the client tells the server.
+    pub areas: usize,
     /// The kinds of map events.
     pub events: usize,
     /// The items, and those without a source.
@@ -164,6 +167,11 @@ pub fn write_quest_guides(
         let mut records = LevelRecords {
             charts: charts.clone(),
             courses: courses.clone(),
+            areas: level_quest_volumes(paks, level)?
+                .areas
+                .iter()
+                .filter_map(guide_area)
+                .collect(),
             mode_spawns: if is_open_world {
                 mode_spawns(layout, &bundle.tables)?
             } else {
@@ -193,6 +201,42 @@ pub fn write_quest_guides(
 struct KnownGates {
     gates: DungeonGates,
     rules: GateRules,
+}
+
+/// The guide's record of the trigger area `area`; `None` for a shape that no engine shape
+/// component has.
+fn guide_area(area: &ReportedArea) -> Option<GuideArea> {
+    let [east, north, up] = &area.place;
+    // An engine shape takes one scale for all its sides.
+    let scale = east[0].hypot(north[0]).hypot(up[0]);
+    let shape = match &area.shape {
+        Geometry::Sphere { radius } => AreaShape::Sphere {
+            radius: radius * scale,
+        },
+        Geometry::Box { half_extents } => AreaShape::Box {
+            half_extents: half_extents.map(|half| half * scale),
+        },
+        Geometry::Cylinder { to, radius, .. } => AreaShape::Cylinder {
+            radius: radius * scale,
+            half_height: to[2] * scale,
+        },
+        Geometry::Capsule { to, radius, .. } => AreaShape::Capsule {
+            radius: radius * scale,
+            half_axis: to[2] * scale,
+        },
+        Geometry::Mesh { .. } | Geometry::Convex { .. } => return None,
+    };
+    Some(GuideArea {
+        id: area.entity,
+        child: area.child,
+        component: area.component,
+        place: [east[3], north[3], up[3]],
+        yaw: north[0].atan2(east[0]),
+        shape,
+        asleep: area.asleep,
+        switches: area.switches.clone(),
+        once: area.once,
+    })
 }
 
 /// Adds the map events of the fights in `level` and the objects that these fights spawn and a
@@ -621,6 +665,7 @@ fn level_records(
             .collect(),
         objects: level_objects(world, tables),
         gates: Vec::new(),
+        areas: Vec::new(),
         events: Vec::new(),
         event_objects: BTreeMap::new(),
         courses: HashMap::new(),
@@ -728,6 +773,7 @@ fn report(path: PathBuf, guide: &QuestGuide, types: &HashMap<String, &str>) -> Q
         gatherables: (guide.gatherables.len(), count_objects(&guide.gatherables)),
         containers: count_objects(&guide.containers),
         elite_chests: count_objects(&guide.elite_chests),
+        areas: guide.areas.len(),
         events: guide.events.len(),
         items: (
             guide.items.len(),
@@ -795,7 +841,7 @@ fn kind_name(kind: &TaskKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::quest_guide::{GuideObjective, GuideTask};
+    use nw_formats::quest_guide::{AreaSwitch, GuideObjective, GuideTask};
 
     use super::*;
 
@@ -855,6 +901,43 @@ mod tests {
         assert!(!is_plate(
             "slices/dungeon/interactobject_gate_wooden_triggered.dynamicslice"
         ));
+    }
+
+    /// The tutorial's door: the sphere of 11 m of its `Trigger`, at the entity's turn and scale.
+    #[test]
+    fn a_reported_area_takes_the_turn_and_the_scale_of_its_entity() {
+        const SCALE: f32 = 2.0;
+        let mut area = ReportedArea {
+            entity: 7,
+            child: 8,
+            component: 9,
+            place: [
+                [0.0, -SCALE, 0.0, 100.0],
+                [SCALE, 0.0, 0.0, 200.0],
+                [0.0, 0.0, SCALE, 30.0],
+            ],
+            shape: Geometry::Sphere { radius: 11.0 },
+            asleep: true,
+            switches: vec![AreaSwitch {
+                needed: "FTUE_AncientRuins_Door".to_owned(),
+                on: true,
+                at_load: true,
+                reversed: true,
+            }],
+            once: true,
+        };
+        let read = guide_area(&area).expect("a sphere");
+        assert_eq!((read.id, read.child, read.component), (7, 8, 9));
+        assert_eq!(read.place, [100.0, 200.0, 30.0]);
+        assert_eq!(read.shape, AreaShape::Sphere { radius: 22.0 });
+        assert!((read.yaw - std::f32::consts::FRAC_PI_2).abs() < f32::EPSILON);
+        assert!(read.asleep && read.once);
+        assert_eq!(read.switches, area.switches);
+        area.shape = Geometry::Convex {
+            points: Vec::new(),
+            planes: Vec::new(),
+        };
+        assert_eq!(guide_area(&area), None);
     }
 
     #[test]

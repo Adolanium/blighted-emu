@@ -84,10 +84,126 @@ pub struct QuestGuide {
     /// The game modes a player can enter, by `GameModeID`.
     #[serde(default)]
     pub modes: Vec<GuideMode>,
-    /// The bit (`AchievementIndex`) of each achievement that an objective needs or gives, by the
-    /// lowercase `AchievementID`.
+    /// The bit (`AchievementIndex`) of each achievement that an objective needs or gives or that
+    /// turns a trigger area on, by the lowercase `AchievementID`.
     #[serde(default)]
     pub achievements: BTreeMap<String, u32>,
+    /// The step that gives each achievement that turns a trigger area on or off and that no
+    /// server saves (`NPAData`), by its lowercase id.
+    #[serde(default)]
+    pub unsaved: BTreeMap<String, GuideStep>,
+    /// The trigger areas whose entry the client tells the server (560).
+    #[serde(default)]
+    pub areas: Vec<GuideArea>,
+}
+
+/// A task of an objective whose end the client takes for an achievement (`ObjectiveFlow`
+/// `u:<objective>/<task>:c`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideStep {
+    /// The `ObjectiveID`.
+    pub objective: String,
+    /// The `TaskID`.
+    pub task: String,
+}
+
+/// A trigger area whose entry the client tells the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuideArea {
+    /// The GDE id of the level entity that holds it. The message names it by a raw id whose
+    /// first 8 bytes are this id, little-endian.
+    pub id: u64,
+    /// The XOR of the ids of the slice's top entity and of the entity that holds the area.
+    pub child: u64,
+    /// The id of the component that sends the message, as the slice stores it.
+    pub component: u64,
+    /// Its middle, east, north and height, m.
+    pub place: [f32; 3],
+    /// How far its shape is turned about the vertical, radians, east to north.
+    pub yaw: f32,
+    /// Its shape.
+    pub shape: AreaShape,
+    /// It is off as the level loads.
+    pub asleep: bool,
+    /// What turns it on and off, in the order of its slice's script.
+    #[serde(default)]
+    pub switches: Vec<AreaSwitch>,
+    /// It works only once.
+    pub once: bool,
+}
+
+/// An event of a slice's `AchievementEvents` script that turns a [`GuideArea`] on or off. It
+/// runs when the player comes to meet its condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AreaSwitch {
+    /// Its condition, an expression of achievements.
+    pub needed: String,
+    /// It turns the area on; else off.
+    pub on: bool,
+    /// It also runs as the client loads the area, when the player meets the condition then.
+    pub at_load: bool,
+    /// It does the opposite when the player no longer meets the condition.
+    pub reversed: bool,
+}
+
+/// The shape of a [`GuideArea`], about its middle, m.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaShape {
+    /// A sphere.
+    Sphere {
+        /// Its radius.
+        radius: f32,
+    },
+    /// A box.
+    Box {
+        /// Half its size along each of its axes.
+        half_extents: [f32; 3],
+    },
+    /// An upright cylinder.
+    Cylinder {
+        /// Its radius.
+        radius: f32,
+        /// Half its height.
+        half_height: f32,
+    },
+    /// An upright capsule.
+    Capsule {
+        /// Its radius.
+        radius: f32,
+        /// Half the length of its axis, without the round ends.
+        half_axis: f32,
+    },
+}
+
+impl GuideArea {
+    /// The facet target of the component that sends the message.
+    pub const fn target(&self) -> u64 {
+        (self.id ^ self.child).wrapping_add(self.component)
+    }
+
+    /// Whether `point` (east, north and height, m) is in the area.
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        let [east, north, up] = [0, 1, 2].map(|axis| point[axis] - self.place[axis]);
+        let level = east.hypot(north);
+        match self.shape {
+            AreaShape::Sphere { radius } => level.hypot(up) <= radius,
+            AreaShape::Cylinder {
+                radius,
+                half_height,
+            } => level <= radius && up.abs() <= half_height,
+            AreaShape::Capsule { radius, half_axis } => {
+                level.hypot((up.abs() - half_axis).max(0.0)) <= radius
+            }
+            AreaShape::Box { half_extents } => {
+                let (sin, cos) = self.yaw.sin_cos();
+                let own = [east * cos + north * sin, north * cos - east * sin, up];
+                own.iter()
+                    .zip(half_extents)
+                    .all(|(along, half)| along.abs() <= half)
+            }
+        }
+    }
 }
 
 /// A mission of a faction board: an objective template with the values of its `MissionData` row.
@@ -858,8 +974,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_area_holds_the_points_of_its_turned_shape() {
+        let area = |shape| GuideArea {
+            id: 1,
+            child: 3,
+            component: 2,
+            place: [10.0, 20.0, 5.0],
+            yaw: std::f32::consts::FRAC_PI_2,
+            shape,
+            asleep: false,
+            switches: Vec::new(),
+            once: true,
+        };
+        let sphere = area(AreaShape::Sphere { radius: 2.0 });
+        assert!(sphere.contains([11.0, 21.0, 6.0]));
+        assert!(!sphere.contains([11.5, 21.5, 6.0]));
+        // Turned a quarter, its long side goes north.
+        let long = area(AreaShape::Box {
+            half_extents: [4.0, 1.0, 1.0],
+        });
+        assert!(long.contains([10.5, 23.5, 5.0]));
+        assert!(!long.contains([13.5, 20.5, 5.0]));
+        let cylinder = area(AreaShape::Cylinder {
+            radius: 2.0,
+            half_height: 1.0,
+        });
+        assert!(cylinder.contains([12.0, 20.0, 6.0]));
+        assert!(!cylinder.contains([10.0, 20.0, 6.5]));
+        let capsule = area(AreaShape::Capsule {
+            radius: 2.0,
+            half_axis: 1.0,
+        });
+        assert!(capsule.contains([10.0, 20.0, 8.0]));
+        assert!(!capsule.contains([12.0, 20.0, 7.0]));
+    }
+
+    #[test]
     fn a_guide_reads_back_and_finds_its_parts_in_any_case() {
         let guide = QuestGuide {
+            areas: Vec::new(),
             level: "newworld_vitaeeterna".to_owned(),
             objectives: vec![GuideObjective {
                 id: "01_Intro".to_owned(),

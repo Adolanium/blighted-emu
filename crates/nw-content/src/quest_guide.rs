@@ -34,9 +34,9 @@ use std::path::Path;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{
-    FactionNeed, FishStep, GateWork, GuideEvent, GuideGates, GuideHouse, GuideLandmark,
+    FactionNeed, FishStep, GateWork, GuideArea, GuideEvent, GuideGates, GuideHouse, GuideLandmark,
     GuideMission, GuideMode, GuideNote, GuideNpc, GuideObject, GuideObjective, GuideService,
-    GuideSheet, GuideSong, GuideSource, GuideStation, GuideTask, GuideTool, QuestGuide,
+    GuideSheet, GuideSong, GuideSource, GuideStation, GuideStep, GuideTask, GuideTool, QuestGuide,
     ServiceKind, TaskKind,
 };
 
@@ -44,7 +44,7 @@ use crate::Tables;
 use crate::achievements::AchievementIndexes;
 use crate::dungeon_entrances::entrance_mode;
 use crate::factions::faction_named;
-use crate::generated::{MissionData, NPCData, ObjectiveTasks, Objectives};
+use crate::generated::{MissionData, NPAData, NPCData, ObjectiveTasks, Objectives};
 use crate::instances::InstanceCatalog;
 use crate::kill_types::{KillTypes, categories_of};
 use crate::layout::OPEN_WORLD_LEVEL;
@@ -169,6 +169,8 @@ pub struct LevelRecords {
     pub objects: Vec<LevelObject>,
     /// The gates of the level scripts that the level's capitals place.
     pub gates: Vec<GuideGates>,
+    /// The trigger areas whose entry the client tells the server.
+    pub areas: Vec<GuideArea>,
     /// The events of the level's world map.
     pub events: Vec<GuideEvent>,
     /// The gatherable of each object that a fight spawns, by its slice asset in hex.
@@ -378,6 +380,54 @@ impl<'a> LevelIndex<'a> {
             _ => None,
         }
     }
+}
+
+/// The first sign of the id of an achievement that the server does not save (Observed: the ids
+/// of `javelindata_achievements_nonpersisted`).
+const UNSAVED_MARK: char = '*';
+/// The start of an `ObjectiveFlow` that gives its achievement.
+const FLOW_GIVES: &str = "u:";
+/// The end of an `ObjectiveFlow` that waits for the end of its task.
+const FLOW_AT_END: &str = ":c";
+/// Between the objective and the task of an `ObjectiveFlow`.
+const FLOW_TASK: char = '/';
+
+/// The achievement ids in `cell`, an expression of achievements.
+fn achievement_ids(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | UNSAVED_MARK)))
+        .filter(|id| !id.is_empty())
+}
+
+/// The step that gives the unsaved achievement of `row`; none for a flow of another form.
+fn step_of(row: &NPAData) -> Option<GuideStep> {
+    let (objective, task) = row
+        .objective_flow
+        .as_deref()?
+        .strip_prefix(FLOW_GIVES)?
+        .strip_suffix(FLOW_AT_END)?
+        .split_once(FLOW_TASK)?;
+    (!task.contains(',')).then(|| GuideStep {
+        objective: objective.to_owned(),
+        task: task.to_owned(),
+    })
+}
+
+/// The step of each unsaved achievement that a switch of the areas of `level` names.
+fn unsaved_steps(tables: &Tables, level: &LevelRecords) -> BTreeMap<String, GuideStep> {
+    let needed: BTreeSet<&str> = level
+        .areas
+        .iter()
+        .flat_map(|area| &area.switches)
+        .flat_map(|switch| achievement_ids(&switch.needed))
+        .filter(|id| id.starts_with(UNSAVED_MARK))
+        .collect();
+    tables
+        .npa_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| needed.contains(row.npa_id.as_str()))
+        .filter_map(|row| Some((row.npa_id.to_lowercase(), step_of(row)?)))
+        .collect()
 }
 
 /// The `Type` of a task container of which one child is enough.
@@ -651,7 +701,14 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .iter()
         .flat_map(|objective| [&objective.required_achievement, &objective.achievement])
         .flatten()
-        .flat_map(|cell| cell.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .chain(
+            level
+                .areas
+                .iter()
+                .flat_map(|area| &area.switches)
+                .map(|switch| &switch.needed),
+        )
+        .flat_map(|cell| achievement_ids(cell))
         .filter_map(|id| Some((id.to_lowercase(), indexes.index(id)?)))
         .collect();
     QuestGuide {
@@ -678,7 +735,9 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         event_objects: level.event_objects.clone(),
         modes: game_modes(tables, level),
         achievements,
+        unsaved: unsaved_steps(tables, level),
         objectives,
+        areas: level.areas.clone(),
     }
 }
 
@@ -1447,6 +1506,7 @@ pub fn write(guide: &QuestGuide, path: &Path) -> Result<(), ServiceTableError> {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::quest_guide::{AreaShape, AreaSwitch};
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
 
@@ -1719,8 +1779,8 @@ mod tests {
                     topic: None
                 },
                 &TaskKind::Go,
-                &TaskKind::Other {
-                    name: "TaskGameEvent".to_owned()
+                &TaskKind::Event {
+                    event: "Event_Fired".to_owned()
                 },
                 &TaskKind::Interact {
                     tag: Some("Lever".to_owned())
@@ -1818,6 +1878,50 @@ mod tests {
             None,
             "two slices share its cell: which one is it is Unknown"
         );
+    }
+
+    #[test]
+    fn the_guide_names_the_step_of_an_unsaved_achievement_of_an_area() {
+        const TRIAL_DONE: &str = "*17_MSQ_Quest_18022_MorgaineTrialComplete";
+        let rows = [
+            (TRIAL_DONE, "u:Quest_18022/Quest_18022_Task_5:c"),
+            ("*Not_Named", "u:Quest_18022/Quest_18022_Task_5:c"),
+            (
+                "*Other_Form",
+                "u:Quest_16008,l:Quest_16008/Quest_16008_Task_16",
+            ),
+        ];
+        let tables = Tables {
+            npa_data: table(
+                rows.iter()
+                    .map(|(id, flow)| row(json!({"npa_id": id, "objective_flow": flow})))
+                    .collect(),
+            ),
+            ..tables()
+        };
+        let mut level = level();
+        level.areas = vec![GuideArea {
+            id: 1,
+            child: 0,
+            component: 0,
+            place: GIVER_PLACE,
+            yaw: 0.0,
+            shape: AreaShape::Sphere { radius: 3.0 },
+            asleep: false,
+            switches: vec![AreaSwitch {
+                needed: format!("{TRIAL_DONE} && !*Other_Form"),
+                on: false,
+                at_load: true,
+                reversed: true,
+            }],
+            once: false,
+        }];
+        let step = GuideStep {
+            objective: "Quest_18022".to_owned(),
+            task: "Quest_18022_Task_5".to_owned(),
+        };
+        let expected = BTreeMap::from([(TRIAL_DONE.to_lowercase(), step)]);
+        assert_eq!(from_tables(&tables, &level).unsaved, expected);
     }
 
     #[test]

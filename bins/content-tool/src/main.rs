@@ -1516,8 +1516,8 @@ fn print_quest_guide(report: &QuestGuideReport) {
         report.modes.1
     );
     println!(
-        "  {} kinds of map events, {} elite chests",
-        report.events, report.elite_chests
+        "  {} kinds of map events, {} elite chests, {} trigger areas",
+        report.events, report.elite_chests, report.areas
     );
     println!(
         "  {} gates, {} with no known opener that a player does not work",
