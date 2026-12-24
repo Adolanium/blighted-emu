@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The trigger areas the client reports: when the player walks into one, the client tells the
 //! server so (560) by itself. The server then opens the tutorial's temple door, wakes its stag,
-//! or starts a fight. The guide holds the areas of the level data.
+//! or starts a fight. The guide holds the areas of the level data, and those of the slices that a
+//! script spawns: the bot has these while their entity is in view. The client loads the chunks of
+//! a level with entity ids of its own, and so does the bot, at each load of the level (Inferred).
 //!
 //! The client's component gets the event of its area, on the way in only, and passes on its own
 //! facet target (`FUN_143072e30`; it has no `once` of its own, the area has). Events of the
@@ -13,13 +15,18 @@ use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{GuideArea, GuideStep, QuestGuide};
-use nw_messages::entity_ids::{RAW_ID_LEN, facet_of_raw_id, phased_gde_ref};
+use nw_messages::entity_ids::{RAW_ID_LEN, as_level_gde_id, facet_of_raw_id, phased_gde_ref};
 use nw_messages::objectives::TaskWireState;
 
 use crate::pick::requirement_met;
 use crate::quest::{LevelGuides, record_of};
+use crate::rng::Rng;
+use crate::scan::hex;
 use crate::sends::ObjectRef;
 use crate::world::World;
+
+/// The id of an area whose entity the client makes itself.
+const NO_ID: u64 = 0;
 
 /// Whether an area is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,9 @@ impl AreaState {
 #[derive(Debug, Default)]
 pub struct Areas {
     guides: Arc<LevelGuides>,
+    rng: Rng,
+    /// The areas of the level's chunks, with the ids of this load.
+    chunks: Vec<GuideArea>,
     /// The level the client loaded, and the number of its entry.
     loaded: Option<(&'static str, u32)>,
     /// The state of each area of the level, by facet target.
@@ -74,14 +84,17 @@ pub struct Areas {
     spent: BTreeSet<u64>,
     /// The facet targets of the areas the bot stood in while they were off.
     asleep: BTreeSet<u64>,
+    /// The facet targets of the areas of spawned slices at the last look.
+    spawned: BTreeSet<u64>,
     lines: Vec<String>,
 }
 
 impl Areas {
-    /// The areas of the levels of `guides`.
-    pub fn new(guides: Arc<LevelGuides>) -> Self {
+    /// The areas of the levels of `guides`; ids of the bot's own from the seed `seed`.
+    pub fn new(guides: Arc<LevelGuides>, seed: u64) -> Self {
         Self {
             guides,
+            rng: Rng::new(seed),
             ..Self::default()
         }
     }
@@ -95,18 +108,23 @@ impl Areas {
             self.inside.clear();
             self.spent.clear();
             self.asleep.clear();
+            self.spawned.clear();
+            self.load_chunks();
         }
         let (Some(guide), Some(place)) = (
-            loaded.and_then(|(level, _)| self.guides.get(level)),
+            loaded.and_then(|(level, _)| self.guides.get(level).cloned()),
             world.own_place(),
         ) else {
             return Vec::new();
         };
-        let has = |id: &str| has_achievement(guide, world, id);
+        let has = |id: &str| has_achievement(&guide, world, id);
         let met = |needed: &str| requirement_met(needed, &has);
         let here = [place.x, place.y, place.z()];
+        let spawned = spawned_areas(&guide, world);
+        self.forget_all_but(spawned.iter().map(GuideArea::target).collect());
         let mut reports = Vec::new();
-        for area in &guide.areas {
+        let of_entities = guide.areas.iter().filter(|area| area.id != NO_ID);
+        for area in of_entities.chain(&self.chunks).chain(&spawned) {
             let target = area.target();
             // The area works as it is stored before the events of its load run (Observed: 21
             // players came out of a done trial into its entrance, and each client reported it).
@@ -149,6 +167,31 @@ impl Areas {
         reports
     }
 
+    /// Gives each chunk area of the loaded level a new id.
+    fn load_chunks(&mut self) {
+        let guide = self.loaded.and_then(|(level, _)| self.guides.get(level));
+        let areas = guide.map_or(&[][..], |guide| &guide.areas);
+        self.chunks = areas
+            .iter()
+            .filter(|area| area.id == NO_ID)
+            .map(|area| GuideArea {
+                id: as_level_gde_id(self.rng.next()),
+                ..area.clone()
+            })
+            .collect();
+    }
+
+    /// Keeps `spawned` of the areas of spawned slices: the client loads one that comes back anew.
+    fn forget_all_but(&mut self, spawned: BTreeSet<u64>) {
+        for target in self.spawned.difference(&spawned) {
+            self.states.remove(target);
+            self.inside.remove(target);
+            self.spent.remove(target);
+            self.asleep.remove(target);
+        }
+        self.spawned = spawned;
+    }
+
     /// The bot logs in again: the client loads the level anew.
     pub fn leave(&mut self) {
         self.loaded = None;
@@ -158,6 +201,25 @@ impl Areas {
     pub fn lines(&self) -> &[String] {
         &self.lines
     }
+}
+
+/// The areas of the slices in view that a script spawned; `guide.areas` has those of the level's
+/// own entities.
+fn spawned_areas(guide: &QuestGuide, world: &World) -> Vec<GuideArea> {
+    world
+        .cards()
+        .filter_map(|(facet, _, seen)| {
+            let areas = guide.slice_areas.get(&hex(&seen.asset?))?;
+            if guide.areas.iter().any(|area| area.id == facet) {
+                return None;
+            }
+            let place = seen.place?;
+            let at = [place.x, place.y, place.z()];
+            let yaw = seen.yaw.unwrap_or_default();
+            Some(areas.iter().map(move |area| area.spawned(facet, at, yaw)))
+        })
+        .flatten()
+        .collect()
 }
 
 /// Whether the player has achievement `id`. One that no server saves holds from the end of its
@@ -218,6 +280,7 @@ mod tests {
     const DOOR_CHILD: u64 = 0xb << 32;
     const DOOR_TARGET: u64 = 0x5498_1ece_7f7f_5601;
     const PHASE: u64 = 0x79bb_231b_6ad2_7648;
+    const SEED: u64 = 1;
 
     fn switch(on: bool) -> AreaSwitch {
         AreaSwitch {
@@ -249,7 +312,7 @@ mod tests {
             achievements: [(WAKE.to_lowercase(), WAKE_BIT)].into(),
             ..QuestGuide::default()
         };
-        Areas::new(Arc::new([(LEVEL.to_owned(), Arc::new(guide))].into()))
+        Areas::new(Arc::new([(LEVEL.to_owned(), Arc::new(guide))].into()), SEED)
     }
 
     fn at(east: f32, awake: bool) -> World {
@@ -345,7 +408,7 @@ mod tests {
             unsaved: [(TRIAL_DONE.to_lowercase(), step)].into(),
             ..QuestGuide::default()
         };
-        let mut areas = Areas::new(Arc::new([(LEVEL.to_owned(), Arc::new(guide))].into()));
+        let mut areas = Areas::new(Arc::new([(LEVEL.to_owned(), Arc::new(guide))].into()), SEED);
         let world = |east, state| {
             let task = TaskEntry {
                 instance: INSTANCE,
@@ -373,6 +436,66 @@ mod tests {
             [],
             "the trial is done"
         );
+    }
+
+    #[test]
+    fn the_area_of_a_spawned_slice_is_reported_while_its_entity_is_in_view() {
+        const SLICE: [u8; RAW_ID_LEN] = [0xb8; RAW_ID_LEN];
+        const SPAWNED: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        const PLACE: [f32; 3] = [700.0, 370.0, 23.0];
+        let in_slice = GuideArea {
+            id: 0,
+            place: [8.0, 0.0, 0.0],
+            shape: AreaShape::Sphere { radius: 2.0 },
+            asleep: false,
+            switches: Vec::new(),
+            ..door()
+        };
+        let guide = QuestGuide {
+            level: LEVEL.to_owned(),
+            slice_areas: [(hex(&SLICE), vec![in_slice])].into(),
+            ..QuestGuide::default()
+        };
+        let mut areas = Areas::new(Arc::new([(LEVEL.to_owned(), Arc::new(guide))].into()), SEED);
+        let world = |in_view: bool| {
+            let entity = in_view.then_some((SPAWNED, SLICE));
+            // Turned a quarter, the area is north of its entity.
+            World::with_spawned(entity, PLACE, std::f32::consts::FRAC_PI_2).in_instance(
+                LEVEL,
+                PHASE,
+                [700.0, 378.0, 23.0],
+            )
+        };
+        let entity = facet_of_raw_id(&SPAWNED);
+        let report = ObjectRef {
+            id: SPAWNED,
+            entity,
+            target: (entity ^ DOOR_CHILD).wrapping_add(DOOR_COMPONENT),
+        };
+        assert_eq!(areas.look(&world(true), 0), [report]);
+        assert_eq!(areas.look(&world(true), 1), []);
+        assert_eq!(areas.look(&world(false), 2), []);
+        assert_eq!(areas.look(&world(true), 3), [report]);
+    }
+
+    #[test]
+    fn the_area_of_a_chunk_gets_an_id_of_the_bot_at_each_load() {
+        let mut areas = areas(GuideArea {
+            id: NO_ID,
+            asleep: false,
+            switches: Vec::new(),
+            ..door()
+        });
+        let first = areas.look(&at(712.0, false), 0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].target,
+            (first[0].entity ^ DOOR_CHILD).wrapping_add(DOOR_COMPONENT)
+        );
+        assert_eq!(first[0].entity, as_level_gde_id(first[0].entity));
+        assert_eq!(areas.look(&at(712.0, false), 1), []);
+        areas.leave();
+        assert_ne!(areas.look(&at(712.0, false), 2), first);
     }
 
     #[test]

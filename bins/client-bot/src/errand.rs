@@ -12,7 +12,7 @@
 //! for [`SOURCE_WAIT_MS`], or that the bot cannot work, is left for the next one. What counts is
 //! the own bag, as the server sends it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -29,13 +29,21 @@ use nw_messages::facet::{
     ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_CRAFTING_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX,
     COMPLETE_OBJECTIVE_TYPE_INDEX, CraftIngredient, INGREDIENT_ITEM,
     LOOKING_THROUGH_LOADOUT_TYPE_INDEX, SET_CRAFTING_DETAILS_TYPE_INDEX, TAKE_ALL_ITEMS_TYPE_INDEX,
-    UI_SCREEN_OPENED_TYPE_INDEX, UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
+    UI_SCREEN_OPENED_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX, UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
 };
+use nw_messages::item_calls::REQUEST_SEARCH_STORAGE_TYPE_INDEX;
+use nw_messages::paperdoll::SLOT_BITS_BYTES;
+use nw_messages::quest_calls::ADD_OBJECTIVE_FROM_RECIPE_TYPE_INDEX;
 use nw_messages::shop::PURCHASE_ITEM_TYPE_INDEX;
 use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
-use crate::quest::{KILL_AREA_M, KILL_WAIT_MS, QuestNext, TALK_RECIPE, flat};
+use crate::dungeon::WayIn;
+use crate::growth::Progress;
+use crate::pairs::ALONE;
+use crate::quest::{
+    CINEMATIC_MESSAGES, FIRST_DEPTH, KILL_AREA_M, KILL_WAIT_MS, QuestNext, TALK_RECIPE, flat,
+};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
 use crate::world::World;
@@ -46,6 +54,8 @@ pub const USE_OBJECT_RECIPE: &str = "use_object";
 pub const GATHER_TOOL_RECIPE: &str = "gather_tool";
 /// The recipe of a craft at a station.
 pub const CRAFT_RECIPE: &str = "craft";
+/// The quest from a recipe at an open station.
+const RECIPE_QUEST_RECIPE: &str = "quest_from_recipe";
 /// The messages of [`CRAFT_RECIPE`] that a use of the station with no craft leaves out.
 const CRAFT_MESSAGES: [u64; 3] = [
     SET_CRAFTING_DETAILS_TYPE_INDEX,
@@ -95,6 +105,32 @@ const SATCHEL_NAME: &str = "@FTUE_Satchel_DisplayName";
 const SATCHEL_CONTAINER: u64 = 0xf04e_76c6_5f6a_b498;
 /// The recipe that takes every item of a container.
 const TAKE_ALL_RECIPE: &str = "take_all";
+/// The recipe and the interaction kind of an object that plays a film.
+const FILM_RECIPE: &str = "watch_object_cinematic";
+const FILM_KIND: u8 = 81;
+/// The film of each such object, by `GatherableID`: the `PlayCinematicVideo` of its slice and the
+/// `CinematicVideoId` beside it. Observed: the 6606 of 22 of 22 retail uses, of 12 objects, names
+/// this film; no use was a gather. `MSQ_HeadStatue` has two films and is not here.
+const OBJECT_FILMS: [(&str, &str); 18] = [
+    ("0726_BookOfIsabella", "TempestReckoning"),
+    ("09A_M15_Cine_ArtemisDefeat", "FL_ShadowAwakens"),
+    ("09A_M2_Cine_OakesMemory", "FL_NewEden"),
+    ("09A_M8_Drum", "FL_BeastLords"),
+    ("10A_M2_Chair", "MSQ_LaEsperanza"),
+    ("1624_1001_ArtemisCrystal", "BS_TheHuntress"),
+    ("1625_0202_ImhotepScroll", "BS_LegacyofAncients"),
+    ("1666_0101_CharmionScroll", "BS_LegacyofRome"),
+    ("99B_MSQ_02_GalahadJournal", "BW_GalahadsRegret"),
+    ("99B_MSQ_08_AzothTree", "BW_AzothTree"),
+    ("99B_MSQ_11_BrightwatchHistory", "BW_CorpseCrone"),
+    ("99C_MorgainesTruth_CinematicStart", "WF_MorgainesTruth"),
+    ("99D_MSQ_Thorpe_CinematicStart", "GC_DarkCommand"),
+    ("99E_MSQ_01_Cine_AncientMural", "EG_BonesEarth"),
+    ("99E_MSQ_10_Cine_BrokenPole", "EG_CaerDun"),
+    ("99F_MSQ_02_Meditate", "ER_WiseMan"),
+    ("99F_MSQ_07_EmpressPoetry", "ER_MothersHope"),
+    ("99G_MSQ_SM_FreePrisoner_Journal", "SM_FallenAngel"),
+];
 /// The interaction kinds of a storage and of a trading post (retail
 /// `12a_msq_03_vaulttutorial`, 56.562 s and 50.246 s).
 const STORAGE_KIND: u8 = 26;
@@ -145,8 +181,24 @@ pub const TASK_AREA_M: f32 = 120.0;
 const STATION_FEE_SHARE: u32 = 2;
 /// The least a craft of a recipe with a fee costs, coins.
 const LEAST_FEE: u32 = 1;
+/// The station that upgrades artifacts. It takes the whole fee
+/// (`upgrade_artifact_at_gypsum_kiln` 1782068203079 ms: 100000 of 100000).
+const ARTIFACT_STATION: &str = "gypsumstation1";
+/// The count a craft call gives each ingredient, however many the recipe takes (Observed: 705 of
+/// 705 ingredients of the retail 2997).
+const INGREDIENT_COUNT: u32 = 1;
+/// The recipe that takes a worn item off.
+pub const UNEQUIP_RECIPE: &str = "unequip_item";
+/// "Any bag slot" of an unequip (retail: `0xffffffff` in each unequip to the bag).
+const ANY_BAG_SLOT: u32 = u32::MAX;
 /// How deep a craft may ask for crafted ingredients.
 const MAX_CRAFT_DEPTH: usize = 6;
+/// How long a tool may stay in the bag before it counts as one the bot cannot use, ms (Inferred:
+/// the wardrobe looks every [`crate::wardrobe::LOOK_EVERY_MS`]).
+const TOOL_WEAR_MS: u64 = 30_000;
+/// How long the result of a refining may take, ms: the craft plays, and its item and its points
+/// come 1.1 s after its call (Observed: 30 of 30 retail refinings).
+const REFINE_RESULT_MS: u64 = 20_000;
 /// Marks the key of a step beside the keys of the items.
 const STEP_KEY: char = '#';
 /// The bytes of a GDE id at the start of an object id.
@@ -311,6 +363,21 @@ struct OpenBoard {
     in_use: bool,
 }
 
+/// A craft of the bot at a refining station, whose result it waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refining {
+    recipe: String,
+    /// The item index of what it makes, and how many the bag had.
+    item: u32,
+    have: u32,
+    /// Its trade skill and the own progress in it before; `None` for a craft that gives none.
+    skill: Option<(String, Progress)>,
+    /// Whether it is the craft of the station, not the one of an ingredient of it.
+    of_station: bool,
+    /// Since when, ms.
+    since_ms: u64,
+}
+
 /// The errands of one bot.
 #[derive(Debug, Clone)]
 pub struct Errands {
@@ -333,6 +400,15 @@ pub struct Errands {
     board: Option<OpenBoard>,
     /// The rounds of the kill places, by lowercase kill type.
     rounds: BTreeMap<String, Rounds>,
+    /// Since when a tool of each lowercase trade skill waits in the bag, ms.
+    tool_waits: BTreeMap<String, u64>,
+    /// The craft at a refining station in hand, and the station types that gave their result.
+    refining: Option<Refining>,
+    /// The quest from a recipe the bot asked for (its objective), and when, ms.
+    recipe_quest: Option<(u32, u64)>,
+    refined: BTreeSet<String>,
+    /// The nodes and recipes the bot turned down, each with why.
+    turned_down: BTreeMap<String, String>,
 }
 
 impl Errands {
@@ -349,7 +425,48 @@ impl Errands {
             talked: None,
             board: None,
             rounds: BTreeMap::new(),
+            tool_waits: BTreeMap::new(),
+            refining: None,
+            recipe_quest: None,
+            refined: BTreeSet::new(),
+            turned_down: BTreeMap::new(),
         }
+    }
+
+    /// One report line for each node and recipe the bot turned down for its trade skill or tool.
+    pub fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.turned_down
+            .iter()
+            .map(|(what, why)| format!("turned down {what}: {why}"))
+    }
+
+    /// Checks that the own rank in `skill` is `needed` or more for the node or recipe `what`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rank that is missing.
+    fn check_rank(
+        &mut self,
+        scene: &Scene<'_>,
+        what: &str,
+        skill: Option<&str>,
+        needed: u32,
+    ) -> Result<(), String> {
+        let Some(skill) = skill else { return Ok(()) };
+        let (rank, _) = scene.world.growth().skill(skill);
+        if u32::from(rank) >= needed {
+            return Ok(());
+        }
+        Err(self.turn_down(
+            what,
+            format!("it needs {skill} {needed}, and the bot has {rank}"),
+        ))
+    }
+
+    /// Notes why the bot does not take `what`, and returns it.
+    fn turn_down(&mut self, what: &str, why: String) -> String {
+        self.turned_down.insert(what.to_owned(), why.clone());
+        format!("{what}: {why}")
     }
 
     /// The errands go on in the level of `guide`: what the bot tried in the last one is over.
@@ -362,6 +479,9 @@ impl Errands {
         self.talked = None;
         self.board = None;
         self.rounds.clear();
+        self.tool_waits.clear();
+        self.refining = None;
+        self.recipe_quest = None;
     }
 
     /// The guide of the level the bot is in.
@@ -485,6 +605,20 @@ impl Errands {
             .gatherable(id)
             .or_else(|| guide.elite_chest(id))
             .ok_or_else(|| format!("gatherable {id} is not in the guide"))?;
+        self.gather_object(scene, gatherable, place)
+    }
+
+    /// The gather of the object of `gatherable` at `place`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the bot cannot gather it.
+    pub fn gather_object(
+        &mut self,
+        scene: &Scene<'_>,
+        gatherable: &GuideGatherable,
+        place: [f32; 3],
+    ) -> Result<QuestNext, String> {
         let object = GuideObject {
             place,
             ..GuideObject::default()
@@ -500,13 +634,19 @@ impl Errands {
         objects: impl Iterator<Item = &'o GuideObject>,
         depth: usize,
     ) -> Result<QuestNext, String> {
+        self.check_rank(
+            scene,
+            &gatherable.id,
+            gatherable.tradeskill.as_deref(),
+            gatherable.required_rank,
+        )?;
         if let Some((item, count)) = &gatherable.needs
             && let Some(next) = self.obtain(scene, item, *count, &[], depth + 1)?
         {
             return Ok(next);
         }
-        if gatherable.tool
-            && let Some(next) = self.tool_for(scene, gatherable, depth)?
+        if let Some(tradeskill) = gatherable.tool.as_deref()
+            && let Some(next) = self.tool_for(scene, gatherable, tradeskill, depth)?
         {
             return Ok(next);
         }
@@ -522,32 +662,44 @@ impl Errands {
                 at: flat(object.place),
             });
         }
-        self.use_object(scene, object, gather_use(gatherable), Vec::new())
+        let (how, films) =
+            object_film(&gatherable.id).unwrap_or_else(|| (gather_use(gatherable), Vec::new()));
+        self.use_object(scene, object, how, films)
     }
 
-    /// Gets the tool `gatherable` needs, while the bot wears none of its tradeskill.
+    /// Gets the tool of `tradeskill` that `gatherable` needs, while the bot wears none. The node is
+    /// turned down when nothing gives the tool (the azoth staff before the story gives it).
     fn tool_for(
         &mut self,
         scene: &Scene<'_>,
         gatherable: &GuideGatherable,
+        tradeskill: &str,
         depth: usize,
     ) -> Result<Option<QuestNext>, String> {
         let guide = Arc::clone(&self.guide);
-        let Some(tool) = gatherable
-            .tradeskill
-            .as_deref()
-            .and_then(|tradeskill| guide.tool(tradeskill))
-        else {
-            return Ok(None);
+        let Some(tool) = guide.tool(tradeskill) else {
+            let why = format!("the guide has no tool of {tradeskill}");
+            return Err(self.turn_down(&gatherable.id, why));
         };
+        let waits = tradeskill.to_lowercase();
         if tool.indexes.iter().any(|index| scene.world.wears(*index)) {
+            self.tool_waits.remove(&waits);
             return Ok(None);
         }
         if tool.indexes.iter().any(|index| scene.world.owns(*index)) {
-            // The wardrobe puts it on.
-            return Ok(Some(QuestNext::Stand));
+            let since = *self.tool_waits.entry(waits).or_insert(scene.now_ms);
+            if scene.now_ms.saturating_sub(since) < TOOL_WEAR_MS {
+                // the wardrobe puts it on
+                return Ok(Some(QuestNext::Stand));
+            }
         }
-        self.obtain(scene, &tool.item, 1, &[], depth + 1)
+        // a tool of a too high level stays in the bag: the first one is free of it
+        self.obtain(scene, &tool.item, 1, &[], depth + 1)?
+            .map(Some)
+            .ok_or_else(|| {
+                let why = format!("the {tradeskill} tool of the bag does not go on");
+                self.turn_down(&gatherable.id, why)
+            })
     }
 
     /// The use of a loot container near the task's places.
@@ -613,8 +765,8 @@ impl Errands {
             return if mode.remote_entry {
                 Ok(QuestNext::Enter {
                     mode: mode.id.clone(),
-                    at_door: false,
-                    grouped: false,
+                    way_in: WayIn::Afar,
+                    group_size: ALONE,
                 })
             } else {
                 Err(format!("game mode {id} has no door in the level"))
@@ -623,8 +775,8 @@ impl Errands {
         if self.door.take_if(|used| used == &mode.id).is_some() {
             return Ok(QuestNext::Enter {
                 mode: mode.id.clone(),
-                at_door: true,
-                grouped: false,
+                way_in: WayIn::Door,
+                group_size: ALONE,
             });
         }
         let name = if mode.capacity == SOLO_CAPACITY {
@@ -845,10 +997,11 @@ impl Errands {
     /// The way to the nearest station of type `station` and its use, with no craft.
     fn station(&mut self, scene: &Scene<'_>, station: &str) -> Result<QuestNext, String> {
         let guide = Arc::clone(&self.guide);
-        let (found, name) =
+        let (found, name, _) =
             nearest_station(&guide, scene.here, |kind| station_type(kind) == station)
                 .ok_or_else(|| format!("the level has no {station} station"))?;
-        let mut next = self.use_object(scene, &found.object, station_use(name), Vec::new())?;
+        let search = self.station_search(station);
+        let mut next = self.use_object(scene, &found.object, station_use(name), vec![search])?;
         if let QuestNext::Play { choices, .. } = &mut next {
             choices.left_out = CRAFT_MESSAGES.to_vec();
         }
@@ -992,7 +1145,15 @@ impl Errands {
                 let remains = guide
                     .gatherable(gatherable)
                     .ok_or_else(|| format!("gatherable {gatherable} is not in the guide"))?;
-                if let Some(next) = self.tool_for(scene, remains, depth)? {
+                self.check_rank(
+                    scene,
+                    &remains.id,
+                    remains.tradeskill.as_deref(),
+                    remains.required_rank,
+                )?;
+                if let Some(tradeskill) = remains.tool.as_deref()
+                    && let Some(next) = self.tool_for(scene, remains, tradeskill, depth)?
+                {
                     return Ok(next);
                 }
                 let bodies: Vec<GuideObject> = scene
@@ -1163,6 +1324,162 @@ impl Errands {
         Err(why)
     }
 
+    /// The next step to a quest that collects the ingredients of a recipe, asked for at an open
+    /// station of the recipe; `None` once it is in the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns why no recipe works, or that the quest did not come.
+    pub fn recipe_quest(&mut self, scene: &Scene<'_>) -> Result<Option<QuestNext>, String> {
+        let in_journal = |objective: u32| {
+            scene
+                .world
+                .own_objectives()
+                .iter()
+                .any(|record| record.objective == objective)
+        };
+        if let Some((objective, since_ms)) = self.recipe_quest {
+            if in_journal(objective) {
+                return Ok(None);
+            }
+            if scene.now_ms.saturating_sub(since_ms) < REFINE_RESULT_MS {
+                return Ok(Some(QuestNext::Stand));
+            }
+            self.recipe_quest = None;
+            return Err("the quest of the recipe did not come".to_owned());
+        }
+        let guide = Arc::clone(&self.guide);
+        // the quest is the crc of the lowercase recipe id, craft_one_and_batch_craft 1781363530093
+        let (recipe, station, name, ingredients) = guide
+            .recipes
+            .iter()
+            .filter(|recipe| !in_journal(lowercase_crc32(&recipe.id)))
+            .filter_map(|recipe| {
+                let ingredients: Vec<u32> = recipe
+                    .ingredients
+                    .iter()
+                    .map(|ingredient| ingredient.items.first().map(|item| lowercase_crc32(item)))
+                    .collect::<Option<_>>()?;
+                let (station, name, _) = nearest_station(&guide, scene.here, |kind| {
+                    recipe
+                        .stations
+                        .iter()
+                        .any(|own| station_type(own) == station_type(kind))
+                })?;
+                Some((recipe, station, name, ingredients))
+            })
+            .min_by_key(|(recipe, ..)| recipe.level)
+            .ok_or("no recipe of the guide has a station here")?;
+        let mut next = self.use_object(
+            scene,
+            &station.object,
+            ObjectUse {
+                recipe: RECIPE_QUEST_RECIPE,
+                ..station_use(name)
+            },
+            vec![(
+                ADD_OBJECTIVE_FROM_RECIPE_TYPE_INDEX,
+                Fill::RecipeQuest {
+                    recipe: recipe.id.clone().into_bytes(),
+                    ingredients,
+                },
+            )],
+        )?;
+        if let QuestNext::Play { choices, .. } = &mut next {
+            // it names the instance of the new quest, which the bot has not yet
+            choices.left_out.push(UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX);
+            self.recipe_quest = Some((lowercase_crc32(&recipe.id), scene.now_ms));
+        }
+        Ok(Some(next))
+    }
+
+    /// The next step to one craft at a refining station of the type `station` (lowercase, no
+    /// tier); `None` once the bag has its item and its trade skill grew. A recipe whose
+    /// ingredients are in the bag comes first, the highest level of them, else the lowest one.
+    ///
+    /// # Errors
+    ///
+    /// Returns why no recipe of the station works, or which result did not come.
+    pub fn refine(
+        &mut self,
+        scene: &Scene<'_>,
+        station: &str,
+    ) -> Result<Option<QuestNext>, String> {
+        if self.refined.contains(station) {
+            return Ok(None);
+        }
+        if let Some(craft) = &self.refining {
+            let made = scene.world.count_of(craft.item) > craft.have;
+            let grew = craft
+                .skill
+                .as_ref()
+                .is_none_or(|(skill, before)| scene.world.growth().skill(skill) > *before);
+            if made && grew {
+                let of_station = craft.of_station;
+                self.refining = None;
+                if of_station {
+                    self.refined.insert(station.to_owned());
+                    return Ok(None);
+                }
+            } else if scene.now_ms.saturating_sub(craft.since_ms) < REFINE_RESULT_MS {
+                return Ok(Some(QuestNext::Stand));
+            } else {
+                let missing = match &craft.skill {
+                    Some((skill, _)) if made => format!("gave no {skill} points"),
+                    _ => "gave no item".to_owned(),
+                };
+                let why = format!("the craft of {} {missing}", craft.recipe);
+                self.refining = None;
+                return Err(why);
+            }
+        }
+        let guide = Arc::clone(&self.guide);
+        let holds = |recipe: &GuideRecipe| {
+            recipe.ingredients.iter().all(|ingredient| {
+                ingredient
+                    .items
+                    .iter()
+                    .filter_map(|item| guide.item_index(item))
+                    .any(|index| scene.world.count_of(index) >= ingredient.quantity)
+            })
+        };
+        let (recipe, _) = guide
+            .recipes
+            .iter()
+            .filter(|recipe| {
+                recipe
+                    .stations
+                    .iter()
+                    .any(|own| station_type(own) == station)
+            })
+            .filter_map(|recipe| Some((recipe, open_skill(recipe, scene.world)?)))
+            .min_by_key(|(recipe, _)| {
+                if holds(recipe) {
+                    (false, u32::MAX - recipe.level)
+                } else {
+                    (true, recipe.level)
+                }
+            })
+            .ok_or_else(|| format!("no recipe of the {station} station is open to the bot"))?;
+        let next = self.craft(scene, recipe, 1, FIRST_DEPTH)?;
+        // the step can be the craft of a missing ingredient
+        if let Some(played) = crafted(&guide, &next) {
+            let item = guide
+                .item_index(&played.item)
+                .ok_or_else(|| format!("item {} has no client item index", played.item))?;
+            self.refining = Some(Refining {
+                recipe: played.id.clone(),
+                item,
+                have: scene.world.count_of(item),
+                skill: open_skill(played, scene.world)
+                    .map(|(skill, progress)| (skill.to_owned(), progress)),
+                of_station: played.id == recipe.id,
+                since_ms: scene.now_ms,
+            });
+        }
+        Ok(Some(next))
+    }
+
     /// The craft of `recipe` until it gives `count`: its missing ingredients first, then the walk
     /// to the nearest fitting station and the craft there.
     pub fn craft(
@@ -1172,9 +1489,16 @@ impl Errands {
         count: u32,
         depth: usize,
     ) -> Result<QuestNext, String> {
+        self.check_rank(
+            scene,
+            &recipe.id,
+            recipe.tradeskill.as_deref(),
+            recipe.level,
+        )?;
         let crafts = count.div_ceil(recipe.quantity.max(1)).max(1);
         let guide = Arc::clone(&self.guide);
         let mut taken: Vec<CraftIngredient> = Vec::new();
+        let mut worn = None;
         for ingredient in &recipe.ingredients {
             let needed = ingredient.quantity * crafts;
             let indexed = || {
@@ -1183,12 +1507,18 @@ impl Errands {
                     .iter()
                     .filter_map(|item| Some((item, guide.item_index(item)?)))
             };
-            if let Some((item, _)) =
-                indexed().find(|(_, index)| scene.world.count_of(*index) >= needed)
-            {
+            // an upgrade takes the item it makes, and the bot wears it until it is at the station
+            let own = indexed()
+                .filter(|(item, _)| item.eq_ignore_ascii_case(&recipe.item))
+                .find_map(|(item, index)| Some((item, worn_slot(scene.world, index)?)));
+            worn = worn.or(own.map(|(_, slot)| slot));
+            let held = indexed()
+                .find(|(_, index)| scene.world.count_of(*index) >= needed)
+                .map(|(item, _)| item);
+            if let Some(item) = held.or(own.map(|(item, _)| item)) {
                 taken.push(CraftIngredient {
                     kind: INGREDIENT_ITEM,
-                    quantity: ingredient.quantity,
+                    quantity: INGREDIENT_COUNT,
                     item: lowercase_crc32(item),
                 });
                 continue;
@@ -1203,42 +1533,119 @@ impl Errands {
             }
             return Err(why);
         }
-        let made_at = |kind: &str| {
-            recipe
-                .stations
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(kind))
-        };
-        let (station, name) = nearest_station(&guide, scene.here, made_at)
+        let made_at = |kind: &str| recipe.stations.iter().any(|wanted| makes(kind, wanted));
+        let (station, name, kind) = nearest_station(&guide, scene.here, made_at)
             .ok_or_else(|| format!("no station of recipe {} is in the level", recipe.id))?;
+        if let Some(slot) = worn
+            && distance(scene.here, flat(station.object.place)) <= USE_REACH_M
+        {
+            return Ok(QuestNext::Play {
+                recipe: UNEQUIP_RECIPE,
+                choices: Choices {
+                    fills: vec![take_off(slot, 1)],
+                    ..Choices::default()
+                },
+                face: flat(station.object.place),
+                hold_ms: None,
+            });
+        }
+        let search = self.station_search(&station_type(kind));
+        let craft = Fill::Craft {
+            recipe: lowercase_crc32(&recipe.id),
+            quantity: crafts,
+            fee: station_fee(recipe, crafts),
+            gear_score: recipe.gear_score,
+            ingredients: taken,
+        };
         self.use_object(
             scene,
             &station.object,
             station_use(name),
-            vec![(
-                SET_CRAFTING_DETAILS_TYPE_INDEX,
-                Fill::Craft {
-                    recipe: lowercase_crc32(&recipe.id),
-                    quantity: crafts,
-                    fee: station_fee(recipe.fee, crafts),
-                    gear_score: recipe.gear_score,
-                    ingredients: taken,
-                },
-            )],
+            vec![search, (SET_CRAFTING_DETAILS_TYPE_INDEX, craft)],
+        )
+    }
+
+    /// The search of the storages that the client asks for when a station of type `station` opens.
+    fn station_search(&mut self, station: &str) -> (u64, Fill) {
+        let mut search = [0; RAW_ID_LEN];
+        for half in search.chunks_mut(size_of::<u64>()) {
+            half.copy_from_slice(&self.rng.next().to_be_bytes());
+        }
+        let station = lowercase_crc32(station);
+        (
+            REQUEST_SEARCH_STORAGE_TYPE_INDEX,
+            Fill::StationSearch { search, station },
         )
     }
 }
 
-/// The coins the client shows for `crafts` crafts of a recipe of the fee `fee`: half of it,
+/// The recipe the step `next` crafts; `None` for a step that crafts nothing.
+fn crafted<'g>(guide: &'g QuestGuide, next: &QuestNext) -> Option<&'g GuideRecipe> {
+    let QuestNext::Play { choices, .. } = next else {
+        return None;
+    };
+    let Some(Fill::Craft { recipe, .. }) = choices.fill(SET_CRAFTING_DETAILS_TYPE_INDEX) else {
+        return None;
+    };
+    guide
+        .recipes
+        .iter()
+        .find(|own| lowercase_crc32(&own.id) == *recipe)
+}
+
+/// The paperdoll slot of the item of client item index `index` the bot wears.
+fn worn_slot(world: &World, index: u32) -> Option<u32> {
+    let slots = u32::try_from(SLOT_BITS_BYTES).unwrap_or_default() * u8::BITS;
+    (0..slots).find(|slot| {
+        world
+            .worn(*slot)
+            .is_some_and(|worn| worn.item_index == index)
+    })
+}
+
+/// The message that puts `quantity` of the item worn in `slot` into the bag.
+pub const fn take_off(slot: u32, quantity: u32) -> (u64, Fill) {
+    (
+        UNEQUIP_ITEM_TYPE_INDEX,
+        Fill::Unequip {
+            slot,
+            bag_slot: ANY_BAG_SLOT,
+            quantity,
+        },
+    )
+}
+
+/// The coins the client shows for `crafts` crafts of `recipe`: half of its fee,
 /// rounded down, and at least [`LEAST_FEE`] when the recipe has one (Observed: every retail 2997
 /// of the capture index with a recipe fee, 211 crafts, less the player's standing discount, whose
-/// size is Unknown).
-fn station_fee(fee: u32, crafts: u32) -> u32 {
-    let full = fee.saturating_mul(crafts);
-    if full == 0 {
-        return 0;
+/// size is Unknown). An upgrade at the [`ARTIFACT_STATION`] costs all of it.
+fn station_fee(recipe: &GuideRecipe, crafts: u32) -> u32 {
+    let full = recipe.fee.saturating_mul(crafts);
+    let whole = |station: &String| station.eq_ignore_ascii_case(ARTIFACT_STATION);
+    if full == 0 || recipe.stations.iter().any(whole) {
+        return full;
     }
     (full / STATION_FEE_SHARE).max(LEAST_FEE)
+}
+
+/// The trade skill of `recipe` and the own progress in it; `None` below the recipe's level or
+/// with no trade skill.
+fn open_skill<'r>(recipe: &'r GuideRecipe, world: &World) -> Option<(&'r str, Progress)> {
+    let skill = recipe.tradeskill.as_deref()?;
+    let progress = world.growth().skill(skill);
+    (u32::from(progress.0) >= recipe.level).then_some((skill, progress))
+}
+
+/// Whether a station of the kind `kind` makes a recipe of the station `wanted`: the same type, and
+/// its tier or a higher one (Observed: retail refined `IngotT2` of `smelting2` at
+/// `SmeltingT5_MasterName` and at `SmeltingT3_MasterName`; the open world has no `Smelting2`).
+fn makes(kind: &str, wanted: &str) -> bool {
+    let tier = |name: &str| {
+        name[station_type(name).len()..]
+            .parse::<u32>()
+            .unwrap_or_default()
+    };
+    station_type(kind) == station_type(wanted) && tier(kind) >= tier(wanted)
 }
 
 /// Whether `source` is a craft.
@@ -1246,10 +1653,27 @@ const fn is_craft(source: &GuideSource) -> bool {
     matches!(source, GuideSource::Craft { .. })
 }
 
+/// The use of the object of the gatherable `id` that plays a film, and the film of its messages.
+fn object_film(id: &str) -> Option<(ObjectUse<'static>, Vec<(u64, Fill)>)> {
+    let (_, film) = OBJECT_FILMS
+        .iter()
+        .find(|(object, _)| object.eq_ignore_ascii_case(id))?;
+    let how = ObjectUse {
+        recipe: FILM_RECIPE,
+        kind: FILM_KIND,
+        name: "",
+        gatherable: None,
+        hold_ms: 0,
+    };
+    let film = lowercase_crc32(film);
+    let fills = CINEMATIC_MESSAGES.map(|message| (message, Fill::Scene(film)));
+    Some((how, fills.into()))
+}
+
 /// The use of an object of `gatherable`.
 fn gather_use(gatherable: &GuideGatherable) -> ObjectUse<'_> {
     ObjectUse {
-        recipe: if gatherable.tool {
+        recipe: if gatherable.tool.is_some() {
             GATHER_TOOL_RECIPE
         } else {
             USE_OBJECT_RECIPE
@@ -1272,20 +1696,22 @@ const fn station_use(name: &str) -> ObjectUse<'_> {
     }
 }
 
-/// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind.
+/// The nearest station of `guide` of a kind that `wanted` takes, with the name of that kind and
+/// the kind.
 fn nearest_station(
     guide: &QuestGuide,
     here: [f32; 2],
     wanted: impl Fn(&str) -> bool,
-) -> Option<(&GuideStation, &str)> {
+) -> Option<(&GuideStation, &str, &str)> {
     guide
         .stations
         .iter()
         .filter_map(|station| {
             let index = station.kinds.iter().position(|kind| wanted(kind))?;
-            Some((station, station.names.get(index)?.as_str()))
+            let name = station.names.get(index)?.as_str();
+            Some((station, name, station.kinds[index].as_str()))
         })
-        .min_by(|(a, _), (b, _)| {
+        .min_by(|(a, ..), (b, ..)| {
             distance(here, flat(a.object.place)).total_cmp(&distance(here, flat(b.object.place)))
         })
 }
@@ -1310,7 +1736,7 @@ pub fn object_raw_id(world: &World, id: Option<u64>, place: [f32; 3]) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::quest_guide::{GuideIngredient, GuideItem, GuideMode};
+    use nw_formats::quest_guide::{GuideIngredient, GuideItem, GuideMode, GuideTool};
     use nw_messages::ItemRecord;
 
     use super::*;
@@ -1319,6 +1745,8 @@ mod tests {
     const ORE_INDEX: u32 = 11;
     const INGOT: &str = "IngotT1";
     const INGOT_INDEX: u32 = 12;
+    const PLATE: &str = "Plate";
+    const PLATE_INDEX: u32 = 13;
     const VEIN_PLACE: [f32; 3] = [100.0, 0.0, 5.0];
     const VEIN_ID: u64 = 0x0102_0304_0506_0708;
     const SMELTER_PLACE: [f32; 3] = [0.0, 50.0, 5.0];
@@ -1420,6 +1848,42 @@ mod tests {
     }
 
     #[test]
+    fn an_object_with_a_film_is_watched_and_not_gathered() {
+        const TEMPEST_RECKONING: u32 = 0x0e13_08e1;
+        let id = "0726_BookOfIsabella";
+        let guide = QuestGuide {
+            gatherables: vec![GuideGatherable {
+                id: id.to_owned(),
+                objects: vec![GuideObject {
+                    id: Some(1),
+                    ..GuideObject::default()
+                }],
+                ..GuideGatherable::default()
+            }],
+            ..QuestGuide::default()
+        };
+        let mut errands = Errands::new(Arc::new(guide), 1);
+        let world = World::default();
+        let scene = Scene {
+            world: &world,
+            here: [0.0, 0.0],
+            now_ms: 0,
+            near: &[],
+        };
+        let next = errands.gather(&scene, id, None, FIRST_DEPTH);
+        let Ok(QuestNext::Play {
+            recipe, choices, ..
+        }) = next
+        else {
+            panic!("the film plays: {next:?}");
+        };
+        assert_eq!(recipe, FILM_RECIPE);
+        for message in CINEMATIC_MESSAGES {
+            assert_eq!(choices.fill(message), Some(&Fill::Scene(TEMPEST_RECKONING)));
+        }
+    }
+
+    #[test]
     fn a_craft_gathers_its_ingredient_first_and_then_goes_to_the_station() {
         let mut errands = Errands::new(guide(), 1);
         let empty = world(0);
@@ -1469,10 +1933,147 @@ mod tests {
                 gear_score: 0,
                 ingredients: vec![CraftIngredient {
                     kind: INGREDIENT_ITEM,
-                    quantity: 4,
+                    quantity: INGREDIENT_COUNT,
                     item: lowercase_crc32(ORE),
                 }],
             })
+        );
+    }
+
+    /// The guide with a recipe of the forge that takes an ingot, which is a craft of its own.
+    fn forge_guide() -> Arc<QuestGuide> {
+        let mut guide = Arc::unwrap_or_clone(guide());
+        guide.items.push(GuideItem {
+            id: PLATE.to_owned(),
+            index: Some(PLATE_INDEX),
+            sources: Vec::new(),
+        });
+        guide.recipes.push(GuideRecipe {
+            id: "Stamp".to_owned(),
+            item: PLATE.to_owned(),
+            quantity: 1,
+            tradeskill: Some("Smelting".to_owned()),
+            stations: vec!["forge1".to_owned()],
+            ingredients: vec![GuideIngredient {
+                items: vec![INGOT.to_owned()],
+                quantity: 1,
+            }],
+            ..GuideRecipe::default()
+        });
+        Arc::new(guide)
+    }
+
+    #[test]
+    fn a_refining_waits_for_the_craft_of_its_ingredient_and_goes_on() {
+        let mut errands = Errands::new(forge_guide(), 1);
+        let ore = world(4);
+        let next = errands.refine(&scene(&ore, SMELTER_PLACE, 0), "forge");
+        assert!(
+            matches!(next, Ok(Some(QuestNext::Play { recipe, .. })) if recipe == CRAFT_RECIPE),
+            "{next:?}"
+        );
+        let craft = errands.refining.clone().expect("it waits for the craft");
+        assert_eq!((craft.recipe.as_str(), craft.item), ("Smelt", INGOT_INDEX));
+        assert!(!craft.of_station);
+        let ingot = World::with_items(
+            [],
+            vec![ItemRecord {
+                quantity: 1,
+                item_index: INGOT_INDEX,
+                ..ItemRecord::EMPTY_SLOT
+            }],
+        );
+        let next = errands.refine(&scene(&ingot, SMELTER_PLACE, REFINE_RESULT_MS), "forge");
+        assert_eq!(
+            next,
+            Err("no station of recipe Stamp is in the level".to_owned()),
+            "the ingot came, so the bot goes on with the recipe of the forge"
+        );
+        assert_eq!(errands.refining, None);
+        assert!(errands.refined.is_empty(), "the forge gave nothing yet");
+    }
+
+    #[test]
+    fn a_refining_with_no_item_is_waited_for_and_then_fails() {
+        let mut errands = Errands::new(guide(), 1);
+        errands.refining = Some(Refining {
+            recipe: "Smelt".to_owned(),
+            item: INGOT_INDEX,
+            have: 0,
+            skill: Some(("Smelting".to_owned(), Progress::default())),
+            of_station: true,
+            since_ms: 0,
+        });
+        let empty = world(0);
+        let mut refine = |now_ms| errands.refine(&scene(&empty, SMELTER_PLACE, now_ms), "smelting");
+        assert_eq!(refine(REFINE_RESULT_MS - 1), Ok(Some(QuestNext::Stand)));
+        assert_eq!(
+            refine(REFINE_RESULT_MS),
+            Err("the craft of Smelt gave no item".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_station_makes_the_recipes_of_its_tier_and_of_lower_ones() {
+        assert!(makes("Smelting5", "smelting2"));
+        assert!(makes("GypsumStation1", "gypsumstation1"));
+        assert!(!makes("Smelting2", "smelting3"));
+        assert!(!makes("Blacksmith5", "smelting2"));
+    }
+
+    const SKILL: &str = "Mining";
+    const PICK_INDEX: u32 = 13;
+
+    /// The guide whose vein needs the rank `rank` in [`SKILL`] and its tool, and whose only pick
+    /// has no source.
+    fn mining_guide(rank: u32) -> Arc<QuestGuide> {
+        let mut guide = QuestGuide::clone(&guide());
+        let vein = &mut guide.gatherables[0];
+        vein.tradeskill = Some(SKILL.to_owned());
+        vein.required_rank = rank;
+        vein.tool = Some(SKILL.to_owned());
+        guide.tools.push(GuideTool {
+            tradeskill: SKILL.to_owned(),
+            item: "Pick".to_owned(),
+            indexes: vec![PICK_INDEX],
+        });
+        guide.items.push(GuideItem {
+            id: "Pick".to_owned(),
+            index: Some(PICK_INDEX),
+            sources: Vec::new(),
+        });
+        Arc::new(guide)
+    }
+
+    #[test]
+    fn a_node_above_the_own_rank_is_turned_down_with_the_reason() {
+        const RANK: u32 = 50;
+        let mut errands = Errands::new(mining_guide(RANK), 1);
+        let empty = world(0);
+        let next = errands.gather(&scene(&empty, VEIN_PLACE, 0), "Vein", None, 0);
+        assert_eq!(
+            next,
+            Err("Vein: it needs Mining 50, and the bot has 0".to_owned())
+        );
+        assert_eq!(errands.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_tool_that_does_not_go_on_ends_the_wait_for_it() {
+        let mut errands = Errands::new(mining_guide(0), 1);
+        let pick = ItemRecord {
+            quantity: 1,
+            item_index: PICK_INDEX,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let bagged = World::with_items([], vec![pick]);
+        let mut gather =
+            |now_ms| errands.gather(&scene(&bagged, VEIN_PLACE, now_ms), "Vein", None, 0);
+        assert_eq!(gather(0), Ok(QuestNext::Stand));
+        assert_eq!(gather(TOOL_WEAR_MS - 1), Ok(QuestNext::Stand));
+        assert_eq!(
+            gather(TOOL_WEAR_MS),
+            Err("Vein: the Mining tool of the bag does not go on".to_owned())
         );
     }
 
@@ -1513,19 +2114,80 @@ mod tests {
             errands.enter(&scene(&world, DOOR_PLACE, 2), TRIAL),
             Ok(QuestNext::Enter {
                 mode: TRIAL.to_owned(),
-                at_door: true,
-                grouped: false,
+                way_in: WayIn::Door,
+                group_size: ALONE,
             })
         );
     }
 
     #[test]
     fn the_fee_is_the_one_the_client_shows() {
-        assert_eq!(station_fee(0, 3), 0);
-        assert_eq!(station_fee(1, 1), 1);
-        assert_eq!(station_fee(5, 1), 2);
-        assert_eq!(station_fee(5, 10), 25);
+        let of = |fee, station: &str| GuideRecipe {
+            fee,
+            stations: vec![station.to_owned()],
+            ..GuideRecipe::default()
+        };
+        assert_eq!(station_fee(&of(0, "smelting1"), 3), 0);
+        assert_eq!(station_fee(&of(1, "smelting1"), 1), 1);
+        assert_eq!(station_fee(&of(5, "smelting1"), 1), 2);
+        assert_eq!(station_fee(&of(5, "smelting1"), 10), 25);
+        assert_eq!(station_fee(&of(100_000, ARTIFACT_STATION), 1), 100_000);
     }
+
+    #[test]
+    fn an_upgrade_takes_the_worn_item_off_at_the_station_and_then_crafts() {
+        const BLADE: &str = "Blade";
+        const BLADE_INDEX: u32 = 30;
+        const HAND: u32 = 24;
+        let mut guide = Arc::unwrap_or_clone(guide());
+        guide.items.insert(
+            0,
+            GuideItem {
+                id: BLADE.to_owned(),
+                index: Some(BLADE_INDEX),
+                sources: Vec::new(),
+            },
+        );
+        let upgrade = GuideRecipe {
+            id: BLADE.to_owned(),
+            item: BLADE.to_owned(),
+            ingredients: vec![GuideIngredient {
+                items: vec![BLADE.to_owned()],
+                quantity: 1,
+            }],
+            ..guide.recipes[0].clone()
+        };
+        let mut errands = Errands::new(Arc::new(guide), 1);
+        let blade = ItemRecord {
+            quantity: 1,
+            item_index: BLADE_INDEX,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let mut craft = |world: &World, place| {
+            errands
+                .craft(&scene(world, place, 0), &upgrade, 1, FIRST_DEPTH)
+                .expect("the upgrade works")
+        };
+        let worn = World::with_items([(HAND, blade)], Vec::new());
+        assert!(matches!(
+            craft(&worn, VEIN_PLACE),
+            QuestNext::Walk { to, .. } if to == flat(SMELTER_PLACE)
+        ));
+        let QuestNext::Play {
+            recipe, choices, ..
+        } = craft(&worn, SMELTER_PLACE)
+        else {
+            panic!("the bot takes it off");
+        };
+        assert_eq!(recipe, UNEQUIP_RECIPE);
+        assert_eq!(choices.fills, [take_off(HAND, 1)]);
+        let held = World::with_items([], vec![blade]);
+        assert!(matches!(
+            craft(&held, SMELTER_PLACE),
+            QuestNext::Play { recipe, .. } if recipe == CRAFT_RECIPE
+        ));
+    }
+
     #[test]
     fn the_satchel_is_taken_at_its_place_though_its_card_names_none() {
         let mut errands = Errands::new(guide(), 1);

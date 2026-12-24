@@ -22,6 +22,8 @@ use reqwest::Client;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::store::Catalog;
+
 /// Check: 99 % of the ticks took at most one tick.
 pub const TICKS_FAST: &str = "tick p99 within one tick";
 /// Check: no sim refused a move.
@@ -113,6 +115,14 @@ pub trait FleetBot: Send + 'static {
     /// The login answer admitted the bot as the character `character` (UUID text, when the
     /// answer names one). A bot that needs no character id ignores it.
     fn admitted(&mut self, _character: Option<&str>) {}
+
+    /// Whether the bot wants the offers of the store ([`Self::read_store`]).
+    fn wants_store(&self) -> bool {
+        false
+    }
+
+    /// The offers of the store, or why the client got none.
+    fn read_store(&mut self, _store: Result<Catalog, String>) {}
 
     /// One tick of the REP run, `since` the registration.
     ///
@@ -486,6 +496,15 @@ async fn connect_and_run<B: FleetBot>(
         .await
         .map_err(|error| error.to_string())?;
     bot.admitted(admission.token.character_id.as_deref());
+    if bot.wants_store() {
+        let store = match &admission.token.persona_id {
+            Some(persona) => Catalog::load(http, &fleet.game_url, persona)
+                .await
+                .map_err(|error| format!("the store was not read: {}", error.without_url())),
+            None => Err("the login answer names no persona".to_owned()),
+        };
+        bot.read_store(store);
+    }
     let client = new_client(login_token(&admission.token)).map_err(|error| error.to_string())?;
     let socket = socket(fleet.udp_buffer_bytes).map_err(|error| error.to_string())?;
     run_rep_on(

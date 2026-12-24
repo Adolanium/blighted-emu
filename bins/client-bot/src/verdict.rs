@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::RAW_ID_LEN;
+use nw_messages::appearance::PlayerLook;
 use nw_messages::arena::PLAYER_ARENA_TYPE_INDEX;
 use nw_messages::combat_effects::{
     AUTHORITATIVE_PROJECTILE_TYPE_INDEX, TURRET_HITSCAN_RESULT_TYPE_INDEX,
@@ -22,17 +24,24 @@ use nw_messages::facet::{
 };
 use nw_messages::faction_state::FACTION_TYPE_INDEX;
 use nw_messages::fishing::FISHING_TYPE_INDEX;
-use nw_messages::game_mode::START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX;
+use nw_messages::game_mode::{
+    ROLE_SELECTION_CANCELED_TYPE_INDEX, START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX,
+};
 use nw_messages::interactor::INTERACTOR_TYPE_INDEX;
+use nw_messages::item_calls::REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX;
+use nw_messages::items::ITEM_LOCKED;
 use nw_messages::lookups::{CONTRACTS_LOOKED_UP_TYPE_INDEX, LOBBY_COUNTS_TYPE_INDEX};
 use nw_messages::loot::GLOBAL_STORAGE_TYPE_INDEX;
-use nw_messages::mount::MOUNT_TYPE_INDEX;
+use nw_messages::meta_achievements::{CATEGORY_PROGRESS_TYPE_INDEX, SUMMARY_TYPE_INDEX};
+use nw_messages::mount::DYE_CHANNELS;
 use nw_messages::music::PerformanceStage;
-use nw_messages::objectives::TaskEntry;
+use nw_messages::objectives::{OBJECTIVES_TYPE_INDEX, TaskEntry};
 use nw_messages::p2p_trade::{ITEMS_RESPONSE_TYPE_INDEX, OfferedStack};
+use nw_messages::reward_track::REWARD_TRACK_TYPE_INDEX;
 use nw_messages::seasons::SEASONS_REWARDS_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::social::chat::ChatCall;
+use nw_messages::social::group_calls::ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX;
 use nw_messages::social::group_data::{FLAG_RAID_ASSISTANT, FLAG_RAID_LEADER};
 use nw_messages::social::group_finder::{
     ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX, CONFIRM_APPLICATION_INVITE_SUCCESS_TYPE_INDEX,
@@ -44,25 +53,38 @@ use nw_messages::social::group_finder::{
 };
 use nw_messages::social::groups::{GroupCall, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER};
 use nw_messages::social::guilds::{
-    GuildCall, NAME_AVAILABLE_TYPE_INDEX, ORDERED_GUILDS_TYPE_INDEX,
+    GUILD_DATA_UPDATED_TYPE_INDEX, GuildCall, NAME_AVAILABLE_TYPE_INDEX, ORDERED_GUILDS_TYPE_INDEX,
 };
 use nw_messages::social::players::PlayerCall;
+use nw_messages::spreadshot::SPREADSHOT_PROCESSED_TYPE_INDEX;
+use nw_messages::title_choice::SOCIAL_TYPE_INDEX;
 use nw_messages::titles::RECEIVE_AVAILABLE_TITLES_TYPE_INDEX;
+use nw_messages::transmog::{ENABLE_SKIN_SUCCESS_TYPE_INDEX, SKIN_DYE_TYPE_INDEX};
 use nw_messages::travel::{
     MOVE_ITEM_RESULT_TYPE_INDEX, PLACE_ITEM_RESULT_TYPE_INDEX, TAXES_DUE_TYPE_INDEX,
     UNSTUCK_ACCEPTED_TYPE_INDEX, WAYPOINTS_TYPE_INDEX,
 };
-use nw_messages::war_signup::{REQUEST_LEAVE_TYPE_INDEX, SIGNUP_COUNT_RECEIVED_TYPE_INDEX};
+use nw_messages::travel_states::OwnedHouse;
+use nw_messages::war_signup::{
+    REQUEST_KICK_PLAYER_TYPE_INDEX, REQUEST_LEAVE_TYPE_INDEX,
+    REQUEST_REMOVE_FROM_ROSTER_TYPE_INDEX, REQUEST_SET_PERMISSIONS_TYPE_INDEX,
+    SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX, SIGNUP_COUNT_RECEIVED_TYPE_INDEX, WarPlayer,
+};
 
-use crate::brain::{DISMOUNT, RESPAWN, SUMMON, USE_CONSUMABLE, distance};
+use crate::brain::{
+    CATACOMB_QUEUE, DISMOUNT, EXPEDITION_LEAVE, EXPEDITION_QUEUE, RESPAWN, SUMMON, USE_CONSUMABLE,
+    distance,
+};
 use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
 use crate::errand::GATHER_TOOL_RECIPE;
 use crate::fish::POLE_RECIPE;
+use crate::growth::Progress;
 use crate::holdings::Sign;
 use crate::loot::LOOT_RECIPE;
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
 use crate::sends::Fill;
+use crate::spread::SPREAD_SHOT_RECIPE;
 use crate::tour::{DESK_RECIPE, desk_access};
 use crate::turret_slices::TURRET_SLICES;
 use crate::wardrobe::POTION_SLOT;
@@ -78,10 +100,19 @@ const ARRIVAL_MS: u64 = 60_000;
 const ARRIVAL_M: f32 = 150.0;
 /// The name of a new login in the report.
 const LOGIN_AGAIN: &str = "login_again";
+/// The packed sheet columns of a performance with no sheet chosen.
+const NO_SHEET: u16 = 0;
 /// The recipe of a purchase at a horse shop.
 const HORSE_SHOP_RECIPE: &str = "horse_shop_buy";
+/// The own state of the spectator view (`Javelin::PvPSpectatorCamControllerReplicatedState`): its
+/// second value is 1 while the view is on and 0 after it.
+const SPECTATOR_CAM_TYPE_INDEX: u64 = 6817;
 /// The recipes that watch a scene of a quest: the last message of each says that it is over.
-const SCENE_RECIPES: [&str; 2] = ["watch_cinematic", "watch_cutscene"];
+const SCENE_RECIPES: [&str; 3] = [
+    "watch_cinematic",
+    "watch_cutscene",
+    "watch_object_cinematic",
+];
 const SECONDS_PER_MINUTE: u64 = 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const HOURS_PER_DAY: u64 = 24;
@@ -93,10 +124,11 @@ enum Expect {
     Worn { slot: u32, instance: Vec<u8> },
     /// The bag holds at most this many of this item.
     AtMost { item: u32, count: u32 },
-    /// The bag holds more of some item than it did, or the bot has more coins.
+    /// The bag holds more of some item than it did, or the bot has more coins or repair parts.
     Gain {
         items: BTreeMap<u32, u32>,
         coins: u64,
+        parts: (u16, u64),
     },
     /// The bot has exactly this many coins.
     Coins(u64),
@@ -168,6 +200,8 @@ enum Expect {
     AttributesFree,
     /// This square of the season card has its stamp.
     Stamped([u8; 2]),
+    /// The reward at this slot of the reward track is taken.
+    TrackRewardTaken(u8),
     /// The bot drew more new season tasks than this.
     RerollsAbove(u8),
     /// The bot filled more season cards than this.
@@ -200,6 +234,10 @@ enum Expect {
     CompanyRank { character: String, rank: u16 },
     /// The message of the company.
     CompanyNote(String),
+    /// The daily withdrawal limit of the company treasury, hundredths of a coin.
+    WithdrawalLimit(u64),
+    /// The hour the sieges of the company start.
+    SiegeHour(f32),
     /// The bot has more open group invites than this, or is in a group.
     GroupAsked(usize),
     /// The own group is one of a raid.
@@ -227,6 +265,13 @@ enum Expect {
     Friend(String),
     /// Whether the bot blocks this character.
     Blocks { character: String, blocked: bool },
+    /// Whether the bot mutes the chat of this character.
+    Mutes { character: String, muted: bool },
+    /// This player search found this character.
+    Found {
+        request: [u8; RAW_ID_LEN],
+        character: String,
+    },
     /// The bot is in the game mode of this id (CRC-32).
     Mode(u32),
     /// This sign came more often than this.
@@ -247,8 +292,50 @@ enum Expect {
     Gunning(bool),
     /// The reward chosen in the own performance (CRC-32 of its id).
     Reward(u32),
+    /// A sheet is chosen in the own performance.
+    SheetChosen,
     /// The match shows that the bot is ready.
     Ready,
+    /// The own gear set of this number has this name.
+    LoadoutName { loadout: u8, name: String },
+    /// The own gear set of this number holds no item.
+    LoadoutEmpty(u8),
+    /// A trade skill has more points than here.
+    SkillAbove(BTreeMap<u32, Progress>),
+    /// The own mount of this id (CRC-32) has this name.
+    MountName { mount: u32, name: String },
+    /// Whether the own gear set of this number holds an item for this paperdoll slot.
+    LoadoutSlot { loadout: u8, slot: u32, held: bool },
+    /// No own gear set holds the item of this owned-items key.
+    KeyFree(u16),
+    /// Whether the bag item of this instance is locked.
+    Locked { instance: Vec<u8>, locked: bool },
+    /// The bag item of this instance has this gear score.
+    GearScore { instance: Vec<u8>, score: u32 },
+    /// The own mount of this id (CRC-32) has these colors.
+    MountDye { mount: u32, dye: [u8; DYE_CHANNELS] },
+    /// The own look.
+    Look(PlayerLook),
+    /// The own pronoun type.
+    Pronoun(u8),
+    /// The company treasury has less than this, hundredths of a coin.
+    TreasuryBelow(u64),
+    /// This character is in this group of the war roster and has this right.
+    OnRoster {
+        character: String,
+        group: Option<u32>,
+        permission: Option<u8>,
+    },
+    /// This character is not on the war roster.
+    OffRoster(String),
+    /// Whether standby players take a free place of the army.
+    Backfill(bool),
+    /// The account has fewer tokens of this entitlement than this.
+    TokensBelow { token: &'static str, count: u32 },
+    /// The account has more tokens of this entitlement than this.
+    TokensAbove { token: String, count: u32 },
+    /// The perk of this place of the worn item in this slot is another one than this.
+    PerkFilled { slot: u32, at: usize, was: u32 },
 }
 
 impl Expect {
@@ -260,8 +347,13 @@ impl Expect {
                 .worn(*slot)
                 .is_some_and(|item| item.instance.as_slice() == instance.as_slice()),
             Self::AtMost { item, count } => world.count_of(*item) <= *count,
-            Self::Gain { items, coins } => {
+            Self::Gain {
+                items,
+                coins,
+                parts,
+            } => {
                 world.coins() > *coins
+                    || world.repair_parts() > *parts
                     || world
                         .held_items()
                         .iter()
@@ -345,6 +437,8 @@ impl Expect {
                 social.company().rank_of(character) == Some(*rank)
             }
             Self::CompanyNote(note) => social.company().note() == note,
+            Self::WithdrawalLimit(limit) => social.company().withdrawal_limit() == Some(*limit),
+            Self::SiegeHour(hour) => social.company().sieges_start_at(*hour),
             Self::GroupAsked(above) => social.invites_out() > *above || world.own_group().is_some(),
             Self::InRaid => world.group_raid().is_some(),
             Self::Role { character, role } => social
@@ -369,6 +463,8 @@ impl Expect {
             } => social.heard(character, *channel, body, *after),
             Self::Friend(character) => social.is_friend(character),
             Self::Blocks { character, blocked } => social.blocks(character) == *blocked,
+            Self::Mutes { character, muted } => social.mutes(character) == *muted,
+            Self::Found { request, character } => social.found(request, character),
             Self::Mode(mode) => world.running_mode() == Some(*mode),
             Self::Came { sign, above } => world.holdings().signs(*sign) > *above,
             Self::Performing(performs) => world.own_performance().is_some() == *performs,
@@ -393,7 +489,74 @@ impl Expect {
             Self::Reward(reward) => world
                 .own_performance()
                 .is_some_and(|performance| performance.reward == Some(*reward)),
+            Self::SheetChosen => world
+                .own_performance()
+                .and_then(|performance| performance.sheets)
+                .is_some_and(|sheets| sheets != NO_SHEET),
+            Self::TrackRewardTaken(slot) => world.holdings().reward_track().took(*slot),
             Self::Ready => world.own_ready(),
+            Self::LoadoutName { loadout, name } => world
+                .holdings()
+                .loadout(*loadout)
+                .is_some_and(|set| set.name == name.as_bytes()),
+            Self::LoadoutEmpty(loadout) => world
+                .holdings()
+                .loadout(*loadout)
+                .is_some_and(|set| set.slots.is_empty()),
+            Self::SkillAbove(skills) => world
+                .growth()
+                .skills()
+                .iter()
+                .any(|(skill, now)| *now > skills.get(skill).copied().unwrap_or_default()),
+            Self::MountName { mount, name } => {
+                world.holdings().mount_name(*mount) == Some(name.as_bytes())
+            }
+            Self::LoadoutSlot {
+                loadout,
+                slot,
+                held,
+            } => world.holdings().loadout_key(*loadout, *slot).is_some() == *held,
+            Self::KeyFree(key) => !world.holdings().loadouts_hold(*key),
+            Self::Locked { instance, locked } => world.bag().iter().any(|item| {
+                item.instance.as_slice() == instance.as_slice()
+                    && (item.flags & ITEM_LOCKED != 0) == *locked
+            }),
+            Self::GearScore { instance, score } => world.bag().iter().any(|item| {
+                item.instance.as_slice() == instance.as_slice() && item.gear_score == *score
+            }),
+            Self::MountDye { mount, dye } => world.holdings().mount_dye(*mount) == *dye,
+            Self::Look(look) => world.holdings().look() == Some(*look),
+            Self::TokensBelow { token, count } => world.holdings().entitlement(token) < *count,
+            Self::TokensAbove { token, count } => world.holdings().entitlement(token) > *count,
+            Self::OnRoster {
+                character,
+                group,
+                permission,
+            } => world
+                .holdings()
+                .roster_place(character)
+                .is_some_and(|(place, own)| {
+                    group.is_none_or(|group| group == place.group)
+                        && permission.is_none_or(|right| right == own.permission)
+                }),
+            Self::OffRoster(character) => world.holdings().roster_place(character).is_none(),
+            Self::Backfill(on) => world.holdings().backfill() == Some(*on),
+            Self::TreasuryBelow(before) => world.holdings().treasury() < *before,
+            Self::Pronoun(pronoun) => world.holdings().pronoun() == Some(*pronoun),
+            Self::PerkFilled { slot, at, was } => world
+                .worn(*slot)
+                .and_then(|item| item.perks.get(*at))
+                .is_some_and(|perk| perk != was),
+        }
+    }
+
+    /// Why this result may miss though the action worked; `None` when it must come.
+    const fn doubt(&self) -> Option<&'static str> {
+        match self {
+            Self::SkillAbove(_) => {
+                Some("a quest node or a recipe with no trade skill gives no points")
+            }
+            _ => None,
         }
     }
 
@@ -413,7 +576,7 @@ impl fmt::Display for Expect {
             Self::AtMost { item, count } => {
                 write!(out, "the bag holds at most {count} of item {item}")
             }
-            Self::Gain { .. } => write!(out, "the bag or the coins grow"),
+            Self::Gain { .. } => write!(out, "the bag, the coins or the repair parts grow"),
             Self::Coins(coins) => write!(out, "the bot has {coins} coins (hundredths)"),
             Self::Quest(id) => write!(out, "objective {id} is in the journal"),
             Self::NoQuest(id) => write!(out, "objective {id} left the journal"),
@@ -491,6 +654,8 @@ impl fmt::Display for Expect {
             }
             Self::CompanyRank { rank, .. } => write!(out, "the company rank is {rank}"),
             Self::CompanyNote(_) => write!(out, "the company shows the message"),
+            Self::WithdrawalLimit(limit) => write!(out, "the withdrawal limit is {limit}"),
+            Self::SiegeHour(hour) => write!(out, "the sieges start at {hour}"),
             Self::GroupAsked(_) => write!(out, "one more group invite is open"),
             Self::InRaid => write!(out, "the group is one of a raid"),
             Self::Role { role, .. } => write!(out, "the group shows the role {role}"),
@@ -506,6 +671,10 @@ impl fmt::Display for Expect {
             Self::Blocks { blocked, .. } => {
                 write!(out, "the other player is blocked: {blocked}")
             }
+            Self::Mutes { muted, .. } => {
+                write!(out, "the chat of the other player is muted: {muted}")
+            }
+            Self::Found { .. } => write!(out, "the search found the other player"),
             Self::Mode(mode) => write!(out, "the game mode is {mode:08x}"),
             Self::Came { sign, .. } => write!(out, "the server sent {sign:?}"),
             Self::Performing(performs) => write!(out, "in a performance: {performs}"),
@@ -521,7 +690,51 @@ impl fmt::Display for Expect {
             }
             Self::Gunning(uses) => write!(out, "the bot uses a turret: {uses}"),
             Self::Reward(reward) => write!(out, "the reward is {reward:08x}"),
+            Self::TrackRewardTaken(slot) => {
+                write!(out, "the reward at slot {slot} of the track is taken")
+            }
+            Self::SheetChosen => write!(out, "a sheet of the song is chosen"),
             Self::Ready => write!(out, "the match shows the bot as ready"),
+            Self::LoadoutName { loadout, name } => {
+                write!(out, "the gear set {loadout} has the name {name}")
+            }
+            Self::LoadoutEmpty(loadout) => write!(out, "the gear set {loadout} is empty"),
+            Self::SkillAbove(_) => write!(out, "a trade skill grows"),
+            Self::MountName { name, .. } => write!(out, "the mount has the name {name}"),
+            Self::LoadoutSlot {
+                loadout,
+                slot,
+                held,
+            } => write!(
+                out,
+                "the gear set {loadout} holds an item for the slot {slot}: {held}"
+            ),
+            Self::KeyFree(key) => write!(out, "no gear set holds the item {key}"),
+            Self::Locked { locked, .. } => write!(out, "the bag item is locked: {locked}"),
+            Self::GearScore { score, .. } => write!(out, "the bag item has the gear score {score}"),
+            Self::MountDye { dye, .. } => write!(out, "the mount has the colors {dye:?}"),
+            Self::Look(_) => write!(out, "the character has the new look"),
+            Self::TokensAbove { token, count } => {
+                write!(out, "the account has more than {count} of {token}")
+            }
+            Self::TokensBelow { token, count } => {
+                write!(out, "the account has fewer than {count} of {token}")
+            }
+            Self::OnRoster {
+                group, permission, ..
+            } => write!(
+                out,
+                "the player is on the war roster (group {group:?}, permission {permission:?})"
+            ),
+            Self::OffRoster(_) => write!(out, "the player is not on the war roster"),
+            Self::Backfill(on) => write!(out, "the backfill of the army is {on}"),
+            Self::TreasuryBelow(before) => {
+                write!(out, "the company treasury falls below {before}")
+            }
+            Self::Pronoun(pronoun) => write!(out, "the pronoun type is {pronoun}"),
+            Self::PerkFilled { slot, at, .. } => {
+                write!(out, "the worn item in the slot {slot} has a new perk {at}")
+            }
         }
     }
 }
@@ -546,6 +759,26 @@ fn journal(world: &World) -> BTreeSet<u32> {
 /// How many repair kits the own bag holds, of every tier.
 fn kits_of(world: &World) -> u32 {
     world.repair_kits().map(|(_, count)| count).sum()
+}
+
+/// What the roster call `type_index` must bring for `player`: the own roster state shows each one.
+fn roster_result(type_index: u64, player: &WarPlayer, group: u32, permission: u8) -> Expect {
+    let character = player.character.clone();
+    match type_index {
+        REQUEST_REMOVE_FROM_ROSTER_TYPE_INDEX | REQUEST_KICK_PLAYER_TYPE_INDEX => {
+            Expect::OffRoster(character)
+        }
+        REQUEST_SET_PERMISSIONS_TYPE_INDEX => Expect::OnRoster {
+            character,
+            group: None,
+            permission: Some(permission),
+        },
+        _ => Expect::OnRoster {
+            character,
+            group: Some(group),
+            permission: None,
+        },
+    }
 }
 
 /// What `fill` must bring in `world`.
@@ -585,7 +818,8 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
             .chain([gain(world)])
             .collect(),
         Fill::Craft { fee, .. } => {
-            let mut expects = vec![gain(world)];
+            // `craft_one_and_batch_craft` 1781363484797 ms, 31 of 40 crafts, 1.1 s
+            let mut expects = vec![gain(world), skill_growth(world)];
             if *fee > 0 {
                 expects.push(Expect::Coins(world.coins().saturating_sub(u64::from(*fee))));
             }
@@ -618,12 +852,34 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
         }
         // `Hive_mounts` 1782812300734 ms, 32 ms.
         Fill::Mount(mount) => vec![Expect::Mount(*mount)],
+        // `mounts_operation` 1783362189943 ms, 135 ms.
+        Fill::MountName { mount, name } => vec![Expect::MountName {
+            mount: *mount,
+            name: name.clone(),
+        }],
+        // CAP-0190 1793872379431 ms, 7 of 7, 87 ms: the set of the number in the call.
+        Fill::LoadoutName { loadout, name } => vec![Expect::LoadoutName {
+            loadout: *loadout,
+            name: name.clone(),
+        }],
         // `Playthrough_Part_04` 1792778799311 ms, 36 ms.
         Fill::Title(title) => vec![Expect::Title(*title)],
         // `Hive_camping` 1782809426561 ms, 63 ms.
         Fill::CampSkin(skin) => vec![Expect::CampSkin(*skin)],
         // `02-monarchs-bluffs` 1790520028299 ms, 250 ms.
-        Fill::Camp { .. } => vec![Expect::Camped],
+        Fill::Structure { slot: None, .. } => vec![Expect::Camped],
+        // `opr_match_4` 1782163711005, 1782163718990 and 1782164264148 ms, 82-101 ms, 3 of 3: the
+        // placed item leaves its quick slot
+        Fill::Structure {
+            slot: Some(slot), ..
+        } => world
+            .worn(*slot)
+            .map(|item| Expect::WornFewer {
+                slot: *slot,
+                count: item.quantity,
+            })
+            .into_iter()
+            .collect(),
         // `buy_house_in_corinth_diff_character` 1781392403130 ms, 67 ms.
         Fill::StandingPoint { standing, point } => vec![Expect::Point {
             pool: *standing,
@@ -660,15 +916,137 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
         }],
         // `08_07_2026_03_52_44` 1783471535648 ms, 10 of 10, 66 ms.
         Fill::SongReward(reward) => vec![Expect::Reward(*reward)],
-        // `pvp_track_unlocked` 1781926409151 ms, 48 ms.
-        Fill::TrackReward { .. } => vec![gain(world)],
+        // `pvp_track_unlocked` 1781926409151 ms: 7 of 7, 47 to 176 ms.
+        Fill::TrackReward { slot, .. } => vec![Expect::TrackRewardTaken(*slot)],
         // `20261008-145727-200` 1791465016210 ms, 34 ms; `20261002-184508-050` 1790964298641
         // ms, 50 ms.
         Fill::SalvageSlots(_) | Fill::SalvageClass { .. } => vec![Expect::Loss(world.held_items())],
         // `20261004-195344-677` 1791139855613 ms: 6 of 6, 34 to 203 ms.
         Fill::Song(song) => vec![Expect::Song(*song)],
+        // `20261010-113829-464` 1791625277453 ms: 14 of 14, 34 to 185 ms, from 0 to a column.
+        Fill::Sheet(_) => vec![Expect::SheetChosen],
         Fill::RepairItem(item) => vec![Expect::Repaired(item.instance.to_vec())],
         Fill::MissionInstance(instance) => vec![Expect::InstanceGone(*instance)],
+        Fill::DropStacks(stacks) => stacks
+            .iter()
+            .filter_map(|stack| fewer(stack.bag_slot, stack.quantity))
+            .collect(),
+        Fill::DropWorn { slot, quantity } => world
+            .worn(*slot)
+            .map(|item| Expect::WornFewer {
+                slot: *slot,
+                count: (item.quantity + 1).saturating_sub(*quantity),
+            })
+            .into_iter()
+            .collect(),
+        // Into the container while the bot wears it, out of it when not
+        Fill::WornMove { slot, instance, .. } => {
+            let instance = instance.to_vec();
+            let worn = world
+                .worn(*slot)
+                .is_some_and(|item| item.instance.as_slice() == instance.as_slice());
+            vec![if worn {
+                Expect::NotWorn {
+                    slot: *slot,
+                    instance,
+                }
+            } else {
+                Expect::Worn {
+                    slot: *slot,
+                    instance,
+                }
+            }]
+        }
+        Fill::Lock { item, locked } => vec![Expect::Locked {
+            instance: item.instance.to_vec(),
+            locked: *locked,
+        }],
+        // `Playthrough_Part_15`, 9 of 9: the named slot of the item's perks held the empty perk
+        // and took the perk of the gem, and one gem left the bag
+        Fill::Charm {
+            target,
+            charm,
+            perk_index,
+        } => {
+            let at = usize::try_from(*perk_index).unwrap_or(usize::MAX);
+            let filled = world
+                .worn(target.slot)
+                .and_then(|item| item.perks.get(at))
+                .map(|was| Expect::PerkFilled {
+                    slot: target.slot,
+                    at,
+                    was: *was,
+                });
+            fewer(charm.slot, 1).into_iter().chain(filled).collect()
+        }
+        Fill::GearScore { item, to, .. } => vec![Expect::GearScore {
+            instance: item.instance.to_vec(),
+            score: u32::from(*to),
+        }],
+        // `Hive_Transmog`: 5985 after each skin that goes on or comes off
+        Fill::Skin { .. } | Fill::SkinOff(_) => {
+            vec![more_of(
+                Sign::Message(ENABLE_SKIN_SUCCESS_TYPE_INDEX),
+                world,
+            )]
+        }
+        // `Hive_Transmog`: the hidden skins of the own paperdoll after each call
+        Fill::SkinHidden { .. } => vec![more_of(Sign::HiddenSkins, world)],
+        // `Hive_Dye`: 6147 for each dyed skin, 1.2 to 3.6 s
+        Fill::Dye { bag_slots, .. } => bag_slots
+            .iter()
+            .filter_map(|bag_slot| fewer(*bag_slot, 1))
+            .chain([more_of(Sign::Message(SKIN_DYE_TYPE_INDEX), world)])
+            .collect(),
+        Fill::MountDye { mount, dye } => vec![Expect::MountDye {
+            mount: *mount,
+            dye: *dye,
+        }],
+        // `buy_barbertoken_and_change_style`, ten calls: the own look changes
+        Fill::Look(look) => vec![Expect::Look(*look)],
+        // Playthrough_Part_02 1792686628775 ms: the 1285 has the token's new count
+        Fill::Token(token) => vec![Expect::TokensBelow {
+            token,
+            count: world.holdings().entitlement(token),
+        }],
+        // `HiveChangeSkins` 1781418768300 ms, 14 of 14, 422 ms: the own entitlements change
+        Fill::Purchase { token, .. } => vec![Expect::TokensAbove {
+            token: token.clone(),
+            count: world.holdings().entitlement(token),
+        }],
+        // craft_one_and_batch_craft 1781363530093 ms: the journal gets the quest of the recipe
+        Fill::RecipeQuest { recipe, .. } => {
+            vec![Expect::Quest(lowercase_crc32(&String::from_utf8_lossy(
+                recipe,
+            )))]
+        }
+        Fill::RosterSwap { first, second } => [(first, second.1), (second, first.1)]
+            .map(|((player, _), place)| Expect::OnRoster {
+                character: player.character.clone(),
+                group: Some(place.group),
+                permission: None,
+            })
+            .to_vec(),
+        Fill::Backfill(on) => vec![Expect::Backfill(*on)],
+        // `pay-territory-tax` 1783335287110 ms, 136 ms.
+        Fill::Upkeep { .. } => vec![Expect::TreasuryBelow(world.holdings().treasury())],
+        // the social state carries the pronoun (slot 0 child 1)
+        Fill::Pronoun(pronoun) => vec![Expect::Pronoun(*pronoun)],
+        // `Hiveloadouts`: the status 11 (`EquipUpdate_Success`) after each call
+        Fill::LoadoutItem { slot, loadouts, .. } => loadouts
+            .iter()
+            .map(|loadout| Expect::LoadoutSlot {
+                loadout: *loadout,
+                slot: *slot,
+                held: true,
+            })
+            .collect(),
+        Fill::LoadoutLeave { loadout, slot, .. } => vec![Expect::LoadoutSlot {
+            loadout: *loadout,
+            slot: *slot,
+            held: false,
+        }],
+        Fill::OwnedKey(key) => vec![Expect::KeyFree(*key)],
         Fill::Mission(place) => world
             .board_offers()
             .get(usize::from(*place))
@@ -740,6 +1118,25 @@ fn of_social(call: &SocialCall, world: &World) -> Vec<Expect> {
             character: character.clone(),
             blocked: false,
         },
+        // `Hive_Social` 1782818028541 ms, 37 ms and 38 ms.
+        SocialCall::Chat(ChatCall::SetMute { character, .. }) => Expect::Mutes {
+            character: character.clone(),
+            muted: true,
+        },
+        SocialCall::Chat(ChatCall::ClearMute { character, .. }) => Expect::Mutes {
+            character: character.clone(),
+            muted: false,
+        },
+        // CAP-0028 1794129582563 ms, 441 ms.
+        SocialCall::Player(PlayerCall::Search { request, name, .. }) => {
+            let Some(character) = social.character_of(name) else {
+                return Vec::new();
+            };
+            Expect::Found {
+                request: *request,
+                character: character.to_owned(),
+            }
+        }
         SocialCall::Guild(call) => match call {
             // 135 ms: `outstanding_invites` of the own state.
             GuildCall::Invite { character } => Expect::CompanyAsked {
@@ -760,6 +1157,15 @@ fn of_social(call: &SocialCall, world: &World) -> Vec<Expect> {
             },
             // 251 ms.
             GuildCall::EditMotd { text } => Expect::CompanyNote(text.clone()),
+            // `company_actions` 1782860750499 ms, 3 of 3, 150 to 158 ms.
+            GuildCall::SetWithdrawalLimit { limit } => Expect::WithdrawalLimit(*limit),
+            // `company_actions` 1782860742603 ms, 100 ms.
+            GuildCall::SetSiegeWindow { hour } => Expect::SiegeHour(*hour),
+            // The company data came anew: names 753 and 916 ms (`company_actions` 1782860727454
+            // ms), crests 150 and 166 ms (CAP-0016 1793777158149 ms).
+            GuildCall::EditName { .. } | GuildCall::EditCrest { .. } => {
+                more_of(Sign::Message(GUILD_DATA_UPDATED_TYPE_INDEX), world)
+            }
             _ => return Vec::new(),
         },
         SocialCall::Group(call) => match call {
@@ -861,12 +1267,18 @@ fn more_of(sign: Sign, world: &World) -> Expect {
     }
 }
 
-/// The bag or the coins of `world` grow.
+/// The bag, the coins or the repair parts of `world` grow.
 fn gain(world: &World) -> Expect {
     Expect::Gain {
         items: world.held_items(),
         coins: world.coins(),
+        parts: world.repair_parts(),
     }
+}
+
+/// A trade skill of `world` grows.
+fn skill_growth(world: &World) -> Expect {
+    Expect::SkillAbove(world.growth().skills())
 }
 
 /// What the repair `call` must take in `world`: a kit, or parts and coins (the client's check
@@ -883,8 +1295,12 @@ fn cost_of(call: MadeCall, world: &World) -> Vec<Expect> {
 
 /// What `recipe` must bring in `world`, whatever value of its own the bot sends.
 fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
-    if [LOOT_RECIPE, GATHER_TOOL_RECIPE].contains(&recipe.name.as_str()) {
+    if recipe.name == LOOT_RECIPE {
         return vec![gain(world)];
+    }
+    // `gather_node_20260912_233136` 1789248439904 ms, 28 of 30 nodes, 33 ms
+    if recipe.name == GATHER_TOOL_RECIPE {
+        return vec![gain(world), skill_growth(world)];
     }
     if let Some((_, call)) = recipe.made().next() {
         let mut expects = cost_of(call, world);
@@ -902,16 +1318,12 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // Each count below: how many of the retail calls read show it.
         // `Playthrough_Part_13` 1793307893237 ms, 14 of 14, 36 ms.
         "loadout_save" => return came(Sign::Loadouts),
-        // CAP-0190 1793872379431 ms, 7 of 7, 87 ms; 1793872396348 ms, 10 of 11, 49 ms.
-        "loadout_rename" | "loadout_clear" => return came(Sign::Loadouts),
         // `gearsets2` 1781575031716 ms, 14 of 14, 67 ms.
         "loadout_use" => return came(Sign::WornItems),
         // `Open World` 1784559712918 ms, 13 of 14, 48 ms.
         "waypoint" => return came(Sign::State(WAYPOINTS_TYPE_INDEX)),
         // `HiveChangeSkins` 1781418733250 ms, 14 of 14, 48 ms.
         "pvp_flag" => return came(Sign::State(FACTION_TYPE_INDEX)),
-        // `Hive_mounts` 1782812322533 ms, 98 ms; `mounts_operation` 1783362189943 ms, 135 ms.
-        "mount_rename" => return came(Sign::State(MOUNT_TYPE_INDEX)),
         // `learning_a_recipe` 1781378373120 ms, 14 of 14, 83 ms.
         "season_reward" => return came(Sign::State(SEASONS_REWARDS_TYPE_INDEX)),
         // `sitting_and_lying_down` 1781748169948 ms, 14 of 14, 75 ms.
@@ -932,6 +1344,15 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "unstuck" => return came(Sign::Message(UNSTUCK_ACCEPTED_TYPE_INDEX)),
         // CAP-0030 1793488649660 ms, 14 of 14, 70 ms.
         "market_lookup" => return came(Sign::Message(CONTRACTS_FOUND_TYPE_INDEX)),
+        // Each call of the achievements window has its answer (menus-linux, Hive_achievements)
+        // `Hive_join_yellow_faction_quest` 1782053712409 ms, 2 of 2, 31 ms: the tasks start again.
+        "quest_reset" => return came(Sign::State(OBJECTIVES_TYPE_INDEX)),
+        // `opr_match_2` 1782151309784 ms, 2 of 2, 56 ms.
+        "track_reset" => return came(Sign::State(REWARD_TRACK_TYPE_INDEX)),
+        "deeds_summary" => return came(Sign::Message(SUMMARY_TYPE_INDEX)),
+        "deeds_category" => return came(Sign::Message(CATEGORY_PROGRESS_TYPE_INDEX)),
+        // `3v3` 409.704 to 615.814 s, 32 of 32: the own social state 0.13 s later
+        "chatting" => return came(Sign::State(SOCIAL_TYPE_INDEX)),
         // `join_covenant` 1781379985989 ms, both 14 of 14, 68 and 42 ms.
         "market_own" => return came(Sign::Message(CONTRACTS_LOOKED_UP_TYPE_INDEX)),
         "titles_ask" => return came(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX)),
@@ -952,14 +1373,25 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // waits for the others.
         "queue_role" if world.own_group().is_none() => return vec![Expect::InQueue(true)],
         // CAP-0190 1793872439182 ms, 14 of 14, 53 ms: the role screen of the queue opens.
-        "arena_queue" | "opr_queue" | "ctf_queue" => {
+        "arena_queue" | "opr_queue" | "ctf_queue" | CATACOMB_QUEUE => {
             return came(Sign::Message(START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX));
         }
         // CAP-0009 1793933374501 ms, 13 of 14, 184 ms.
-        "queue_leave" => return vec![Expect::InQueue(false)],
+        // `ledger-626852fecd022451` 1788982859791 ms, 1 of 1, 28 ms.
+        EXPEDITION_QUEUE => {
+            return came(Sign::Message(START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX));
+        }
+        "war_roster_fill" => return came(Sign::Message(SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX)),
+        // `Hive 3v3 group` 1781893482808 ms, 4 of 5, 97 ms: the role screen closes.
+        "queue_role_cancel" => {
+            return came(Sign::Message(ROLE_SELECTION_CANCELED_TYPE_INDEX));
+        }
+        // CAP-0050 1793933036983 ms, 3 of 3, 44 to 46 ms.
+        "finder_add" => return came(Sign::Message(ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX)),
+        "queue_leave" | "queue_leave_all" => return vec![Expect::InQueue(false)],
         // `99a_msq_15` 1790416574000 ms, 14 of 14, 434 ms; CAP-0196 1793962031892 ms, 13 of 13,
         // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s.
-        "dungeon_leave" | "match_exit" | "leave_tutorial" => {
+        "dungeon_leave" | EXPEDITION_LEAVE | "match_exit" | "leave_tutorial" => {
             return vec![Expect::EntriesAbove(world.entries())];
         }
         // CAP-0093 1794667584409 ms, 14 of 14, 201 ms.
@@ -968,6 +1400,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "dungeon_activate" | "dungeon_teleport" => return came(Sign::GroupActivity),
         // CAP-0033 1793676372519 ms, 50 ms; `storagecapture` 1786898190267 ms, 52 ms.
         "storage_put" | "storage_put_class" => return vec![Expect::Loss(world.held_items())],
+        "drop_class" => return vec![Expect::Loss(world.held_items())],
         // `drop_equipped_item` 1783362638251 ms, 138 ms; `20261008-121226-868` 1791455586805
         // ms, 84 ms.
         "storage_take" | "storage_take_class" => return vec![gain(world)],
@@ -1045,11 +1478,12 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         // 79 `Hive_camping` 1782809420244 ms, 4 of 4, 35 ms;
         // 50 `fast_travel_discover_shrine` 1781366325877 ms, 40 of 40, 25 ms;
         // 47 `Arcana-Card-18` 1793365921857 ms, 40 of 40, 40 ms;
-        // 54 CAP-0089 1793943093445 ms, 3 of 3, 167 ms ([`desk_access`]).
+        // 54 CAP-0089 1793943093445 ms, 3 of 3, 167 ms ([`desk_access`]);
+        // 76 `opr_match_4` 1782163742406 ms, 1 of 1, 46 ms.
         "interact" | "talk" | "talk_topic" | "use_inn" | "use_object" | "give_resources"
         | "storage_open" | "use_storage" | "town_board_open" | "use_town_board"
         | "faction_board_open" | "trading_post_open" | "use_trading_post" | "territory_board"
-        | "camp_edit" | "add_to_journal" | "read_lore" | DESK_RECIPE => {
+        | "camp_edit" | "add_to_journal" | "read_lore" | "summoning_circle" | DESK_RECIPE => {
             return came(Sign::Interaction);
         }
         // `99a_msq_15` 1790416404307 ms, 34 of 34, 36 ms; the lobby counts: `join_covenant`
@@ -1095,12 +1529,14 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "turret_fire" => return came(Sign::Message(AUTHORITATIVE_PROJECTILE_TYPE_INDEX)),
         // `joining_defending_war_2` 1781982110847 ms, 10 of 11, 640 ms.
         "repeater_fire" => return came(Sign::Message(TURRET_HITSCAN_RESULT_TYPE_INDEX)),
-        // `20261004-195344-677` 1791139857196 ms, 13 of 13, 517 ms: the instrument is worn.
-        "song_sheet" => return came(Sign::WornItems),
+        // `Valoth Retail Fight` 1793044634077 ms: the answer of a shot.
+        SPREAD_SHOT_RECIPE => return came(Sign::Message(SPREADSHOT_PROCESSED_TYPE_INDEX)),
         // CAP-0009 1793933633793 ms, 19 of 19, 68 ms.
         "match_ready" => return vec![Expect::Ready],
         // `Valoth Retail Fight` 1793044282686 ms, 18 of 18, 55 ms.
         "tutorial_lesson" => return came(Sign::Encounter),
+        // `gorgon_arva_2` 1782932618726 ms, 26 of 26, 29 to 152 ms.
+        "spectate_stop" => return came(Sign::State(SPECTATOR_CAM_TYPE_INDEX)),
         // `MSQ22-lv67` 1789827970381 ms, 4 of 4, 134 ms: the own interactions work again.
         "camp_cancel" => return came(Sign::State(INTERACTOR_TYPE_INDEX)),
         // `furniture` 1782304232379 ms, 21 ms: the result 3046.
@@ -1111,7 +1547,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
     }
     match recipe.action.as_str() {
         SUMMON => vec![Expect::Mounted(true)],
-        DISMOUNT => vec![Expect::Mounted(false)],
+        DISMOUNT | "mount_dismiss" => vec![Expect::Mounted(false)],
         RESPAWN => vec![Expect::Alive],
         USE_CONSUMABLE => world
             .worn(POTION_SLOT)
@@ -1126,13 +1562,38 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
 }
 
 /// Why a missing result of `recipe` in `world` is no fault of the server; `None` when it is one.
-fn doubt_of(recipe: &Recipe, world: &World) -> Option<String> {
+fn doubt_of(recipe: &Recipe, expects: &[Expect], world: &World) -> Option<String> {
     if recipe.status == RecipeStatus::Catalog {
         return Some(NOT_FROM_RETAIL.to_owned());
     }
-    (recipe.name == DESK_RECIPE)
-        .then(|| desk_access(world).err())
-        .flatten()
+    let gains = || {
+        expects
+            .iter()
+            .any(|expect| matches!(expect, Expect::Gain { .. }))
+    };
+    let due = |of: fn(&OwnedHouse) -> u64| {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        world
+            .holdings()
+            .houses()
+            .iter()
+            .any(|house| u128::from(of(house)) > now_ns)
+    };
+    let doubt = match recipe.name.as_str() {
+        DESK_RECIPE => return desk_access(world).err(),
+        "take_all" => "an empty container gives nothing",
+        "storage_put_class" | "storage_take_class" => "nothing of the class may be there",
+        // `taxes_due_ns` is 7 days after the purchase or the last payment
+        "house_pay_taxes" if due(|house| house.taxes_due_ns) => "no tax may be due yet",
+        "house_travel_reset" if !due(|house| house.fast_travel_ready_ns) => {
+            "the travel home is ready already"
+        }
+        _ if gains() && world.bag_full() => "the bag is full",
+        _ => return None,
+    };
+    Some(doubt.to_owned())
 }
 
 /// An action the bot played, with what it must bring.
@@ -1207,6 +1668,12 @@ impl Played {
                     vec![Expect::Raised(*target_entity)]
                 }
                 Fill::ShopBuy { .. } if recipe.name == HORSE_SHOP_RECIPE => Vec::new(),
+                // CAP-0190 1793872396348 ms, 10 of 11, 49 ms.
+                Fill::Loadout(loadout)
+                    if type_index == REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX =>
+                {
+                    vec![Expect::LoadoutEmpty(*loadout)]
+                }
                 // `army-management` 1782935041829 ms, 10 of 10, 100 ms.
                 Fill::Territory(territory) if type_index == REQUEST_LEAVE_TYPE_INDEX => {
                     vec![Expect::WarSignup {
@@ -1214,13 +1681,22 @@ impl Played {
                         signed: false,
                     }]
                 }
+                Fill::RosterChange {
+                    player,
+                    group,
+                    permission,
+                    ..
+                } => vec![roster_result(type_index, player, *group, *permission)],
                 _ => of_fill(fill, world),
             });
         }
-        (!expects.is_empty() || !recipe.sends().is_empty()).then(|| Self {
+        let judged = !expects.is_empty();
+        // a result that was there before the action proves nothing
+        expects.retain(|expect| !expect.met(world));
+        (judged || !recipe.sends().is_empty()).then(|| Self {
             recipe: recipe.name.clone(),
+            doubt: doubt_of(recipe, &expects, world),
             expects,
-            doubt: doubt_of(recipe, world),
             last_message_ms: 0,
         })
     }
@@ -1283,7 +1759,8 @@ impl Judge {
                 .iter()
                 .find(|expect| waited_ms >= expect.wait_ms());
             if let Some(late) = late {
-                let (verdict, side) = match &open.played.doubt {
+                let doubt = open.played.doubt.as_deref().or_else(|| late.doubt());
+                let (verdict, side) = match doubt {
                     Some(doubt) => (Verdict::Unknown, format!(" ({doubt})")),
                     None => (Verdict::Fail, String::new()),
                 };
@@ -1361,6 +1838,7 @@ fn clock(at: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use nw_messages::items::FullList;
+    use nw_messages::mount::{MountCustomization, MountState, RENAME_MOUNT_TYPE_INDEX};
     use nw_messages::objective_interactor::MissionParams;
     use nw_messages::objectives::{ObjectiveRecord, TaskWireState};
     use nw_messages::p2p_trade::P2PTradeState;
@@ -1478,6 +1956,21 @@ mod tests {
     }
 
     #[test]
+    fn a_gather_with_no_skill_points_is_unknown() {
+        let world = World::default();
+        let mut judge = Judge::default();
+        let gather = Played {
+            recipe: "gather_tool".to_owned(),
+            expects: vec![Expect::SkillAbove(BTreeMap::new())],
+            doubt: None,
+            last_message_ms: 0,
+        };
+        judge.look([gather], &world, 0);
+        judge.look([], &world, RESULT_MS);
+        assert_eq!(judge.lines()[0], "gather_tool: pass 0 fail 0 unknown 1");
+    }
+
+    #[test]
     fn an_unequip_expects_a_free_slot_only_for_a_worn_item() {
         let unequip = Fill::Unequip {
             slot: 1,
@@ -1518,6 +2011,7 @@ mod tests {
             Expect::CampSkin(1),
             Expect::Camped,
             Expect::Stamped([1, 0]),
+            Expect::TrackRewardTaken(1),
             Expect::RerollsAbove(0),
             Expect::CardsAbove(0),
             Expect::Houses(1),
@@ -1530,6 +2024,8 @@ mod tests {
             Expect::OfferedCoins(1),
             Expect::OfferLocked,
             Expect::CompanyNote("Welcome".to_owned()),
+            Expect::WithdrawalLimit(1),
+            Expect::SiegeHour(18.0),
             Expect::GroupAsked(0),
             Expect::InRaid,
             Expect::Listed(true),
@@ -1551,6 +2047,7 @@ mod tests {
             },
             Expect::Gunning(true),
             Expect::Reward(1),
+            Expect::SheetChosen,
             Expect::Ready,
         ] {
             assert!(!missing.met(&world), "{missing}");
@@ -1585,6 +2082,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_result_that_was_there_before_the_action_proves_nothing() {
+        const MOUNT: u32 = 7;
+        let name = |name: &str| Fill::MountName {
+            mount: MOUNT,
+            name: name.to_owned(),
+        };
+        let named = MountCustomization {
+            mount_id: MOUNT,
+            dye: Default::default(),
+            name: b"Scout".to_vec(),
+        };
+        let state = MemberState::Mount(MountState {
+            persistent: Some(FullList::first(vec![named])),
+            ..MountState::default()
+        });
+        let world = World::with_own_states([1; RAW_ID_LEN], &[state]);
+        let of = |fill: &Fill| {
+            Played::of(
+                &recipe("mount_rename"),
+                [(RENAME_MOUNT_TYPE_INDEX, fill)],
+                &world,
+            )
+            .expect("it sends a message")
+            .expects
+        };
+        assert!(of(&name("Scout")).is_empty());
+        assert_eq!(of(&name("Star")).len(), 1);
+    }
+
+    #[test]
+    fn a_result_that_may_not_come_is_unknown_and_no_fault() {
+        let world = World::default();
+        for name in ["take_all", "storage_put_class", "house_travel_reset"] {
+            let mut judge = Judge::default();
+            judge.look(Played::of(&recipe(name), [], &world), &world, 0);
+            judge.look([], &world, RESULT_MS);
+            assert_eq!(judge.lines()[0], format!("{name}: pass 0 fail 0 unknown 1"));
+        }
+    }
+
     /// The leave of a war must take the sign-up away, and a new sign-up must bring it back.
     #[test]
     fn a_war_sign_up_is_in_the_own_state_until_the_leave() {
@@ -1596,11 +2134,11 @@ mod tests {
             side: SIDE_DEFENDER,
             territory: TERRITORY,
         };
-        let of = |name, type_index, fill| {
-            Played::of(&recipe(name), [(type_index, fill)], &without).expect("it sends a message")
+        let of = |name, type_index, fill, before| {
+            Played::of(&recipe(name), [(type_index, fill)], before).expect("it sends a message")
         };
-        let left = of("war_signup_leave", REQUEST_LEAVE_TYPE_INDEX, &leave).expects;
-        let joined = of("war_join", REQUEST_SIGNUP_TYPE_INDEX, &join).expects;
+        let left = of("war_signup_leave", REQUEST_LEAVE_TYPE_INDEX, &leave, &with).expects;
+        let joined = of("war_join", REQUEST_SIGNUP_TYPE_INDEX, &join, &without).expects;
         for (expects, met, not_met) in [(left, &without, &with), (joined, &with, &without)] {
             assert_eq!(expects.len(), 1);
             assert!(expects[0].met(met), "{}", expects[0]);

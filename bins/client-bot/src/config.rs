@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::brain::{GoalSource, Hunt, Target, Then};
 use crate::matches::MatchKind;
+use crate::pairs::ALONE;
 
 /// Environment prefix of overrides.
 pub const BOT_ENV_PREFIX: &str = "NW_BOT_";
@@ -101,6 +102,14 @@ pub struct FleetConfig {
     /// How many dungeon runs each bot plays; 0: again and again while it runs. Left out: one.
     #[serde(default = "one_run")]
     pub dungeon_runs: u32,
+    /// The mutation difficulty of the dungeon runs, 1 to [`MAX_MUTATION_DIFFICULTY`]. Left out: a
+    /// normal run.
+    #[serde(default)]
+    pub dungeon_difficulty: u8,
+    /// Whether the group leaves each dungeon run by a vote ([`crate::leave_vote`]) in place of
+    /// playing it. It needs a `group_size` above one. Left out: no.
+    #[serde(default)]
+    pub dungeon_vote: bool,
     /// The dungeon script file of the content folder (`instances/dungeon-scripts.json`,
     /// written by `content-tool dungeon-scripts` from the game paks): the encounter places of
     /// the run's level. Needed with `dungeon`.
@@ -115,7 +124,8 @@ pub struct FleetConfig {
     #[serde(default)]
     pub tour: bool,
     /// The game mode ids of the matches each bot plays after its course, in order: `Arena3v3`,
-    /// `OutpostRush` or `CaptureTheFlag`. A bot of a group (`partner_course`) joins with it.
+    /// `OutpostRush`, `CaptureTheFlag`, `Dungeon` (a random expedition, with `quest_guides`) or
+    /// `Catacombs`. A bot of a group (`partner_course`) joins with it.
     #[serde(default)]
     pub matches: Vec<String>,
     /// The game mode ids of the expeditions and trials each bot visits after its matches, in
@@ -169,6 +179,11 @@ pub struct FleetConfig {
     /// spends its points. Left out: the bots keep what they wear.
     #[serde(default)]
     pub builds_file: Option<PathBuf>,
+    /// The hit volumes of the creatures (`combat/hit-volumes.json` of the content folder, written
+    /// by `content-tool hit-volumes`): a bot names by it what its blunderbuss hits. Left out: it
+    /// presses the attack key and fires no pellets.
+    #[serde(default)]
+    pub hit_volumes_file: Option<PathBuf>,
     /// Where a bot's build comes from (with `builds_file`).
     #[serde(default)]
     pub build_source: BuildSource,
@@ -222,6 +237,10 @@ pub enum QuestPick {
     /// Each bot picks its quests itself, as a player does ([`crate::pick::Pick`]).
     Own,
 }
+
+/// The highest mutation difficulty the client asks for (`MAX_MUTATION_DIFFICULTY` of its
+/// `dungeonenterscreen.luac`).
+const MAX_MUTATION_DIFFICULTY: u8 = 10;
 
 /// The default count of dungeon runs.
 const fn one_run() -> u32 {
@@ -282,8 +301,21 @@ impl FleetConfig {
     /// # Errors
     ///
     /// Returns the reason when only some of `dungeon`, `dungeon_file` and `dungeon_walk` are
-    /// given.
+    /// given, for a `dungeon_difficulty` above [`MAX_MUTATION_DIFFICULTY`], and for a
+    /// `dungeon_vote` with no group or with more than one run: a player starts the next vote 600 s
+    /// after the last one at the earliest (`CAP-0029` 1794131834443 ms).
     pub fn dungeon_run(&self) -> Result<Option<(&str, &Path, &Path)>, String> {
+        if self.dungeon_difficulty > MAX_MUTATION_DIFFICULTY {
+            return Err(format!(
+                "[fleet] dungeon_difficulty goes up to {MAX_MUTATION_DIFFICULTY}"
+            ));
+        }
+        if self.dungeon_vote && (self.dungeon.is_none() || self.group_size <= ALONE) {
+            return Err("[fleet] dungeon_vote needs a dungeon and a group".to_owned());
+        }
+        if self.dungeon_vote && self.dungeon_runs != one_run() {
+            return Err("[fleet] dungeon_vote goes with one dungeon run".to_owned());
+        }
         match (&self.dungeon, &self.dungeon_file, &self.dungeon_walk) {
             (Some(game_mode), Some(file), Some(walk)) => Ok(Some((game_mode, file, walk))),
             (None, None, None) => Ok(None),

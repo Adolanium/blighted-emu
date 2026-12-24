@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// The group size of a bot that plays alone.
+pub const ALONE: usize = 1;
 /// Bots in a duel pair, the default group.
 pub const PAIR_SIZE: usize = 2;
 

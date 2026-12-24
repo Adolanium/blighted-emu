@@ -76,6 +76,9 @@ course = ["stand", "walk_forward", "stand"]
 # dungeon_walk = "ow captures extracted/<run>/ledger.bin"
 # How many dungeon runs each bot plays; 0: again and again while it runs. Left out: 1.
 # dungeon_runs = 0
+# Whether the group leaves each run by a vote in place of playing it. It needs a group_size above
+# one and one dungeon run. Left out: false.
+# dungeon_vote = true
 # Whether each bot also does the tour of the systems no quest needs (storage, trading post,
 # loadouts and the others), one stop at a time between its quests. It needs quest_guides.
 # tour = true
@@ -134,5 +137,8 @@ arrive_m = 2.0
 # account needs the game master rank: blighted-admin grant-rank <account> game_master (the
 # global database of [access]). Left out, the bots have no build and say no game master line.
 # builds_file = "local-data/content/25810808/combat/player-builds.json"
+# The hit volumes of the creatures (`content-tool hit-volumes` writes them): a bot names by them
+# what its blunderbuss hits. Left out, it fires no pellets.
+# hit_volumes_file = "local-data/content/25810808/combat/hit-volumes.json"
 # The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
 # build_seed = 0

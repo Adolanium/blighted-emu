@@ -32,12 +32,13 @@ use nw_messages::game_mode_state::{
 use nw_messages::global_map_data::{
     GLOBAL_MAP_DATA_COMPONENT, GLOBAL_MAP_DATA_TYPE_INDEX, GlobalMapDataState, MapPoint,
 };
+use nw_messages::inventories::InventoriesMsg;
 use nw_messages::keyed_list::IndexedList;
 use nw_messages::loot::{LOOT_ROLLED, LootTrackerState, TrackedLoot};
 use nw_messages::music::{NO_PERFORMANCE, PerformanceStage};
 use nw_messages::objective_interactor::MissionParams;
 use nw_messages::objectives::{ObjectiveRecord, TaskEntry};
-use nw_messages::paperdoll::{ItemVisual, SlotBits};
+use nw_messages::paperdoll::{ItemVisual, SlotBits, slot};
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX, charge_in};
 use nw_messages::position::Rotation;
 use nw_messages::quick_course_state::{
@@ -47,16 +48,22 @@ use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
     ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX, RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
 };
+use nw_messages::social::group_calls::{AbandonPush, finder_invite_declined};
 use nw_messages::social::groups::{
     GroupPush, SIEGE_WARFARE_COMPLETED_TYPE_INDEX, SIEGE_WARFARE_ENDED_TYPE_INDEX,
     SIEGE_WARFARE_STARTED_TYPE_INDEX,
 };
 use nw_messages::social::states::GroupsState;
+use nw_messages::status_effects::{LightweightValue, LocalEffect};
+use nw_messages::war::{
+    UPDATE_FULL_WARBOARD_MANIFEST_TYPE_INDEX, UPDATE_WARBOARD_MANIFEST_TYPE_INDEX,
+};
 use nw_messages::war_signup::{RESULT_DONE, WarSignupServerMsg};
 use nw_messages::war_states::{CAPTURE_POINT_LOCKED, TurretState};
 use nw_messages::{
-    AbilityState, AttributeState, BAG_COMPONENT, CurrencyState, ItemRecord, MappedTable,
-    PointEntry, ProgressionPointState,
+    AbilityState, AttributeState, BAG_COMPONENT, CurrencyState, FacetHeader, ItemRecord,
+    LAND_CLAIM_MANAGER_TYPE_INDEX, LandClaimManagerState, MappedTable, PointEntry,
+    ProgressionPointState, StartWhisperMsg,
 };
 use nw_messages::{
     EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
@@ -68,14 +75,20 @@ use nw_rep_client::rep::Received;
 use thiserror::Error;
 
 use crate::brain::distance;
+use crate::claims::Claims;
 use crate::growth::Growth;
 use crate::holdings::Holdings;
-use crate::matches::MatchView;
+use crate::leave_vote::VoteNews;
+use crate::matches::{MatchKind, MatchView};
 use crate::quest::flat;
+use crate::run_map::RunMap;
 use crate::sends::{ObjectRef, SyncedClock};
 use crate::social::{self, Social};
+use crate::store::Catalog;
 use crate::war::WarNews;
 
+/// The two weapon slots of a player, 24 and 25.
+pub const WEAPON_SLOTS: [u32; 2] = [slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2];
 /// The game mode value the client's progress screen reads as the run's end time
 /// (`endTimeSeconds`, `mprogress.luac`): set once the run ended.
 const END_TIME_VALUE: &str = "endTimeSeconds";
@@ -142,8 +155,8 @@ pub enum Answer {
         /// The sequence.
         sequence: u8,
     },
-    /// The own spawn card came after the entry: the client is in the game and asks for the
-    /// time (4248), once per level entry.
+    /// The own spawn card came after the entry: the client is in the game, asks for the
+    /// time (4248) and tells its options, once per level entry.
     InGame,
     /// The server's throttle flag of the own state changed: the client tells it its new input
     /// rate (998).
@@ -158,6 +171,20 @@ pub enum Answer {
     },
     /// The matchmaking service asks for the sign-in (5449): the client confirms it (5450).
     MatchmakingLogin,
+    /// The player is in a match or a war with a score board: the client turns the board on
+    /// (3206), once per level entry (121 retail calls of 25 ledgers).
+    BoardOn,
+    /// A list of the players on the score board came (3530 or 2968): the client confirms it
+    /// (5953).
+    BoardList,
+    /// A voice of a quest begins (5070): the client tells that it plays it (5235; 14 of 14
+    /// retail cases read, 2 to 23 ms).
+    Whisper(StartWhisperMsg),
+    /// The results of a storage search are ready (7047): the client asks for them (7039).
+    SearchResults {
+        /// The header of the push: that of the own `GlobalStorageComponent`.
+        header: FacetHeader,
+    },
 }
 
 /// The server's answer to an interaction.
@@ -220,6 +247,8 @@ pub struct Seen {
     pub posture: Option<AlcPosture>,
     /// Of a musical performance: its song.
     pub song: Option<u32>,
+    /// The sheet columns of its performers, packed (1-based; 0 with none chosen).
+    pub sheets: Option<u16>,
     /// The stage of that performance.
     pub stage: Option<PerformanceStage>,
     /// The reward chosen in that performance (CRC-32 of its lowercase id).
@@ -290,6 +319,7 @@ impl Seen {
                 }
                 MemberState::MusicalPerformance(state) => {
                     self.song = state.selected_song.or(self.song);
+                    self.sheets = state.sheet_indices.or(self.sheets);
                     self.stage = state.stage.and_then(PerformanceStage::of).or(self.stage);
                     self.reward = state.selected_reward.or(self.reward);
                 }
@@ -415,6 +445,10 @@ pub struct Turret {
 /// What one bot knows of the world.
 #[derive(Debug, Default)]
 pub struct World {
+    /// What the server told of a vote to leave the match.
+    vote_news: VoteNews,
+    /// The offers of the store, or why the client got none; `None` before it read them.
+    store: Option<Result<Catalog, String>>,
     /// The server clock, once a time synch came.
     synced_clock: Option<SyncedClock>,
     holder: IdHolder,
@@ -425,6 +459,8 @@ pub struct World {
     own_card_seen: bool,
     /// Whether the time ask of this entry was given.
     in_game_given: bool,
+    /// Whether the client did not turn the score board of this level on yet.
+    board_owed: bool,
     /// What the own vitals said last: dead or alive.
     own_dead: Option<bool>,
     /// Whether the bot lies at death's door.
@@ -466,6 +502,11 @@ pub struct World {
     worn_visible_slots: Vec<u32>,
     /// The worn slots in use: the weapon in the hand.
     active_slots: SlotBits,
+    /// The shots loaded in main-hand option 1 and in option 2.
+    loaded_shots: [u8; 2],
+    /// The own status effects, by their key in the sorted effect list.
+    own_effects: BTreeMap<u16, LocalEffect>,
+    own_light_effects: BTreeMap<u16, LightweightValue>,
     worn_hidden_slots: Vec<u32>,
     /// The durability of each item of `worn_visible` and of `worn_hidden` (the paperdoll's owner
     /// children 0 and 4): a loss of durability sends these lists alone.
@@ -495,6 +536,8 @@ pub struct World {
     holdings: Holdings,
     /// What it knows of the players it deals with: trade, company, friends, groups, chat.
     social: Social,
+    /// What the server tells of the territories.
+    claims: Claims,
     /// The own coins, hundredths.
     own_coins: u64,
     /// The own health and its maximum, once the vitals named them.
@@ -522,8 +565,16 @@ pub struct World {
     match_service: MatchmakingService,
     /// The game mode the bot is in (CRC-32 of its lowercase id).
     running_mode: Option<u32>,
+    /// The game mode entity of that mode: what a leave (3309) names.
+    running_entity: Option<ObjectRef>,
+    /// Whether the matchmaker brought the player into it (5449).
+    matched: bool,
+    /// The mutation difficulty of the own run; 0 in a normal one.
+    mutation_difficulty: Option<u8>,
     /// The match of the bot, from the game mode entity in view.
     match_view: MatchView,
+    /// The map of the run, when the server made its level.
+    run_map: RunMap,
     /// The participants of that match and the status of each, in the same order.
     participants: Vec<ParticipantRef>,
     statuses: Vec<u8>,
@@ -599,6 +650,21 @@ impl World {
             }
             return Ok(Vec::new());
         }
+        if let UPDATE_FULL_WARBOARD_MANIFEST_TYPE_INDEX | UPDATE_WARBOARD_MANIFEST_TYPE_INDEX =
+            type_index
+        {
+            return Ok(vec![Answer::BoardList]);
+        }
+        if let Some(push) = AbandonPush::decode(type_index, &envelope.body) {
+            let push = push.map_err(|source| WorldError::Message { type_index, source })?;
+            self.vote_news.read(push);
+            return Ok(Vec::new());
+        }
+        if let Some(reason) = finder_invite_declined(type_index, &envelope.body) {
+            let reason = reason.map_err(|source| WorldError::Message { type_index, source })?;
+            self.social.invite_declined(reason);
+            return Ok(Vec::new());
+        }
         let Some(decoded) = ServerMessage::from_envelope(envelope) else {
             return Ok(Vec::new());
         };
@@ -628,6 +694,11 @@ impl World {
                 if self.own_card_seen && !self.in_game_given {
                     self.in_game_given = true;
                     answers.push(Answer::InGame);
+                    self.board_owed = true;
+                }
+                if self.board_owed && self.has_score_board() {
+                    self.board_owed = false;
+                    answers.push(Answer::BoardOn);
                 }
             }
             ServerMessage::ClientAddEntry(entry) => {
@@ -642,6 +713,7 @@ impl World {
                 }
                 self.slots = EntitySlots::default();
                 self.match_view = MatchView::default();
+                self.run_map = RunMap::default();
                 self.participants.clear();
                 self.statuses.clear();
                 self.social.enter();
@@ -679,6 +751,9 @@ impl World {
                     ..WarNews::default()
                 };
             }
+            ServerMessage::WarSignup(WarSignupServerMsg::SignupListReceived {
+                entries, ..
+            }) => self.holdings.read_signup_list(entries),
             ServerMessage::Arena(answer) => self.arena_answers.push(answer),
             ServerMessage::TimeSynch(synch) => {
                 self.synced_clock = Some(SyncedClock::synched(synch.time));
@@ -694,11 +769,23 @@ impl World {
             }
             ServerMessage::Travel(answer) => self.holdings.read_travel(&answer),
             ServerMessage::AvailableTitles(titles) => self.holdings.read_titles(titles.available),
+            ServerMessage::Inventories(InventoriesMsg::QueryInventories { inventory, .. }) => {
+                self.holdings.read_inventory(&inventory);
+            }
             ServerMessage::TerritoryFacetReady(ready) => {
                 self.holdings.read_access(ready.territory, ready.access);
             }
+            ServerMessage::StartWhisper(whisper) => answers.push(Answer::Whisper(whisper)),
+            ServerMessage::PlayerData(found) => self.social.read_found(&found),
+            ServerMessage::StorageSearchReady(ready) => {
+                answers.push(Answer::SearchResults {
+                    header: ready.header,
+                });
+            }
             ServerMessage::GameMode(push) => {
                 if matches!(push, GameModeServerMsg::MatchmakingLoginRequested { .. }) {
+                    self.matched = true;
+                    self.run_ended = false;
                     answers.push(Answer::MatchmakingLogin);
                 }
             }
@@ -820,6 +907,22 @@ impl World {
                 if member.state.type_index() == ENCOUNTER_TYPE_INDEX {
                     self.holdings.read_encounter();
                 }
+                match &member.state {
+                    MemberState::Recorded {
+                        class: LAND_CLAIM_MANAGER_TYPE_INDEX,
+                        body,
+                    } => {
+                        if let Ok(claims) = LandClaimManagerState::decode(body) {
+                            self.claims.read(&claims);
+                        }
+                    }
+                    MemberState::TerritoryInterface(town) => {
+                        if let Some(governance) = &town.governance {
+                            self.claims.read_governance(governance);
+                        }
+                    }
+                    _ => {}
+                }
                 if let MemberState::GroupData(group) = &member.state {
                     self.social.read_group(entity, group);
                 }
@@ -851,7 +954,18 @@ impl World {
                     self.own_team = state.last_team.or(self.own_team);
                     self.match_service.merge(state.service.clone());
                     if let Some(active) = &state.active {
-                        self.running_mode = active.elements.first().map(|active| active.mode);
+                        let first = active.elements.first();
+                        // the matchmaker asks for its sign-in before the mode shows up here
+                        self.matched &= first.is_some() || self.running_mode.is_none();
+                        self.running_mode = first.map(|active| active.mode);
+                        self.running_entity = first.map(|active| ObjectRef {
+                            id: active.raw_id,
+                            entity: active.facet,
+                            target: active.second,
+                        });
+                    }
+                    if let Some(context) = &state.mutation_context {
+                        self.mutation_difficulty = Some(context.difficulty);
                     }
                 }
                 _ => {}
@@ -912,6 +1026,16 @@ impl World {
         }
     }
 
+    /// A world of a player in the run `run` that the matchmaker made.
+    #[cfg(test)]
+    pub(crate) fn in_matched_run(run: ObjectRef) -> Self {
+        Self {
+            running_entity: Some(run),
+            matched: true,
+            ..Self::default()
+        }
+    }
+
     /// A world of the player `own` of team `team` in a match with the match `match_view`, and an
     /// object of each slice asset of `objects` at its place.
     #[cfg(test)]
@@ -935,6 +1059,37 @@ impl World {
         Self {
             own_entity: Some(own),
             own_team: Some(team),
+            match_view,
+            entities,
+            ..Self::default()
+        }
+    }
+
+    /// A world of a player in a run of the made map `run_map`, with the match `match_view` and an
+    /// object of each slice asset of `objects` at its place: a foe where it has no state.
+    #[cfg(test)]
+    pub(crate) fn in_made_run(
+        run_map: RunMap,
+        match_view: MatchView,
+        objects: &[([u8; RAW_ID_LEN], Option<u8>, [f32; 2])],
+    ) -> Self {
+        let entities = (1_u8..)
+            .zip(objects)
+            .map(|(id, (asset, state, [x, y]))| {
+                let seen = Seen {
+                    place: WorldPosition::from_metres(*x, *y, 0.0),
+                    id: Some([id; RAW_ID_LEN]),
+                    asset: Some(*asset),
+                    gatherable: *state,
+                    mob: state.is_none(),
+                    ..Seen::default()
+                };
+                (u64::from(id), seen)
+            })
+            .collect();
+        Self {
+            running_mode: Some(lowercase_crc32(MatchKind::Catacombs.mode())),
+            run_map,
             match_view,
             entities,
             ..Self::default()
@@ -1006,6 +1161,28 @@ impl World {
         }
     }
 
+    /// A world with an entity of the raw id `id` that a script spawned from the slice `asset`, or
+    /// with nothing.
+    #[cfg(test)]
+    pub(crate) fn with_spawned(
+        spawned: Option<([u8; RAW_ID_LEN], [u8; RAW_ID_LEN])>,
+        [x, y, z]: [f32; 3],
+        yaw: f32,
+    ) -> Self {
+        let seen = spawned.map(|(id, asset)| Seen {
+            id: Some(id),
+            facet: Some(facet_of_raw_id(&id)),
+            asset: Some(asset),
+            place: WorldPosition::from_metres(x, y, z),
+            yaw: Some(yaw),
+            ..Seen::default()
+        });
+        Self {
+            entities: seen.map(|seen| (1, seen)).into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
     /// A world with one living entity of the raw id `id` at `place`, or that entity dead.
     #[cfg(test)]
     pub(crate) fn with_target(id: [u8; RAW_ID_LEN], [x, y, z]: [f32; 3], dead: bool) -> Self {
@@ -1019,6 +1196,21 @@ impl World {
             entities: [(1, seen)].into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// A world with one living creature of the slice `asset` and the raw id `id` at `place`.
+    #[cfg(test)]
+    pub(crate) fn with_creature(
+        id: [u8; RAW_ID_LEN],
+        asset: [u8; RAW_ID_LEN],
+        place: [f32; 3],
+    ) -> Self {
+        let mut world = Self::with_target(id, place, false);
+        for seen in world.entities.values_mut() {
+            seen.asset = Some(asset);
+            seen.mob = true;
+        }
+        world
     }
 
     /// A world whose own character is in the group `group` and stands at `place`.
@@ -1195,6 +1387,14 @@ impl World {
                 MemberState::PerformancePlayer(state) => {
                     self.performance = state.performance.or(self.performance);
                 }
+                MemberState::StatusEffects(effects) => {
+                    if let Some(local) = &effects.local {
+                        local.apply_to(&mut self.own_effects);
+                    }
+                    if let Some(light) = &effects.lightweight {
+                        light.apply_to(&mut self.own_light_effects);
+                    }
+                }
                 MemberState::Mount(mount) => {
                     self.mounted = mount.mounted.unwrap_or(self.mounted);
                     self.mount_id = mount.mount_id.or(self.mount_id);
@@ -1222,6 +1422,10 @@ impl World {
                         }
                         if let Some(durability) = &owner.hidden_durability {
                             durability.apply_to(&mut self.worn_hidden_durability);
+                        }
+                        let ammo = [owner.main_hand_ammo_1, owner.main_hand_ammo_2];
+                        for (shots, loaded) in self.loaded_shots.iter_mut().zip(ammo) {
+                            *shots = loaded.map_or(*shots, |loaded| loaded.count);
                         }
                     }
                     if let Some(active) = paperdoll.public.as_ref().and_then(|public| public.active)
@@ -1321,14 +1525,66 @@ impl World {
         world
     }
 
+    /// A world of a player of faction `faction` and company `company` with `coins`, whose server
+    /// told the claims `claims`.
+    #[cfg(test)]
+    pub(crate) fn with_claims(
+        faction: u8,
+        company: [u8; RAW_ID_LEN],
+        coins: u64,
+        claims: &LandClaimManagerState,
+    ) -> Self {
+        use nw_messages::social::states::GuildsState;
+
+        let guild = MemberState::Guilds(Box::new(GuildsState {
+            guild_id: Some(company),
+            ..GuildsState::default()
+        }));
+        let mut world = Self::with_own_states([1; RAW_ID_LEN], &[guild]);
+        world.faction = faction;
+        world.own_coins = coins;
+        world.claims.read(claims);
+        world
+    }
+
+    /// A world of the character `own` with the holdings `holdings`.
+    #[cfg(test)]
+    pub(crate) fn of_character(own: &str, holdings: Holdings) -> Self {
+        let mut world = Self {
+            holdings,
+            ..Self::default()
+        };
+        world.play_as(own.to_owned());
+        world
+    }
+
     /// What the own character holds besides its bag.
     pub const fn holdings(&self) -> &Holdings {
         &self.holdings
     }
 
+    /// What the server tells of the territories.
+    pub const fn claims(&self) -> &Claims {
+        &self.claims
+    }
+
     /// What the bot knows of the players it deals with.
     pub const fn social(&self) -> &Social {
         &self.social
+    }
+
+    /// The offers of the store the client read, or why it has none.
+    pub fn store(&self) -> Result<&Catalog, &str> {
+        let read = self
+            .store
+            .as_ref()
+            .ok_or("the client did not read the store")?;
+        read.as_ref().map_err(String::as_str)
+    }
+
+    /// The client read the store: `store` is its offers, or why it got none.
+    pub fn read_store(&mut self, store: Result<Catalog, String>) {
+        self.store = Some(store);
     }
 
     /// The bot plays the character `own` (its id as UUID text).
@@ -1420,7 +1676,13 @@ impl World {
     /// The own repair parts: the rank and the points inside it of the progression
     /// [`REPAIR_PARTS`]; none until the character got its first ones.
     pub fn repair_parts(&self) -> (u16, u64) {
-        let id = lowercase_crc32(REPAIR_PARTS);
+        self.progression(REPAIR_PARTS)
+    }
+
+    /// The rank and the points inside it of the own progression `name`; none until the character
+    /// got its first ones.
+    pub fn progression(&self, name: &str) -> (u16, u64) {
+        let id = lowercase_crc32(name);
         self.progression_ids
             .iter()
             .position(|progression| *progression == id)
@@ -1444,6 +1706,20 @@ impl World {
         self.active_slots.holds(slot)
     }
 
+    /// The shots loaded in the weapon in the hand.
+    pub fn loaded_shots(&self) -> u8 {
+        WEAPON_SLOTS
+            .into_iter()
+            .zip(self.loaded_shots)
+            .find(|(option, _)| self.in_hand(*option))
+            .map_or(0, |(_, shots)| shots)
+    }
+
+    /// Whether the status effect of key `key` is on the own character.
+    pub fn has_effect(&self, key: u16) -> bool {
+        self.own_effects.contains_key(&key) || self.own_light_effects.contains_key(&key)
+    }
+
     /// Whether the own character has the achievement of bit `bit`.
     pub fn has_achievement(&self, bit: u32) -> bool {
         self.achievements
@@ -1454,6 +1730,35 @@ impl World {
     /// The own faction; 0: none.
     pub const fn faction(&self) -> u8 {
         self.faction
+    }
+
+    /// A world whose own reward track has `rewards` and the `taken` slots
+    /// ([`Holdings::with_reward_track`]).
+    #[cfg(test)]
+    pub(crate) fn with_reward_track(rewards: &[(u32, u8)], taken: &[u8]) -> Self {
+        Self {
+            holdings: Holdings::with_reward_track(rewards, taken),
+            ..Self::default()
+        }
+    }
+
+    /// This world with the own character in team `team`.
+    #[cfg(test)]
+    pub(crate) fn on_team(mut self, team: u8) -> Self {
+        self.own_team = Some(team);
+        self
+    }
+
+    /// This world with one piece of the item `item` worn in the paperdoll slot `slot`.
+    #[cfg(test)]
+    pub(crate) fn wearing(mut self, slot: u32, item: u32) -> Self {
+        self.worn_hidden_slots.push(slot);
+        self.worn_hidden.push(ItemRecord {
+            item_index: item,
+            quantity: 1,
+            ..ItemRecord::default()
+        });
+        self
     }
 
     /// A world whose own character has the shown level `level` and the achievements `bits`.
@@ -1869,8 +2174,12 @@ impl World {
                     group_id,
                     raid_id,
                     inbound_invites,
+                    next_abandon_vote_ns,
                     ..
                 }) => {
+                    if let Some(next_ns) = next_abandon_vote_ns {
+                        self.vote_news.next_at(*next_ns);
+                    }
                     self.group_raid = raid_id.unwrap_or(self.group_raid);
                     if let Some(invites) = inbound_invites {
                         self.group_invites =
@@ -1952,19 +2261,21 @@ impl World {
     }
 
     /// The object in view nearest to `here`, within `within_m` of `centre`, that is whole and
-    /// whose slice asset `gatherable_of` names a gatherable for, with that gatherable.
+    /// that `gatherable_of` names a gatherable for, by its slice asset and its place, with that
+    /// gatherable.
     pub fn whole_object_of<'g>(
         &self,
         here: [f32; 2],
         (centre, within_m): ([f32; 2], f32),
-        gatherable_of: impl Fn(&[u8; RAW_ID_LEN]) -> Option<&'g str>,
+        gatherable_of: impl Fn(&[u8; RAW_ID_LEN], [f32; 3]) -> Option<&'g str>,
     ) -> Option<([f32; 3], &'g str)> {
         self.entities
             .values()
             .filter(|seen| seen.gatherable == Some(HEALTHY_GATHERABLE))
             .filter_map(|seen| {
                 let place = seen.place?;
-                Some(([place.x, place.y, place.z()], gatherable_of(&seen.asset?)?))
+                let place = [place.x, place.y, place.z()];
+                Some((place, gatherable_of(&seen.asset?, place)?))
             })
             .filter(|(place, _)| distance(flat(*place), centre) <= within_m)
             .min_by(|(a, _), (b, _)| distance(here, flat(*a)).total_cmp(&distance(here, flat(*b))))
@@ -2031,6 +2342,7 @@ impl World {
                     None => self.match_view.timers.remove(&change.key),
                 };
             }
+            self.run_map.read(&state.level_map);
             if let Some(raids) = state.raids {
                 raids.apply_to(&mut self.match_view.raids);
             }
@@ -2070,9 +2382,36 @@ impl World {
         self.running_mode
     }
 
+    /// The game mode entity of the own run, when the matchmaker made it: the client leaves such a
+    /// run with 3309 and every other one with 926 (Observed: 5 of 5 and 0 of 34 kind 74 exits
+    /// whose entry is in the capture came after a 5449).
+    pub fn matched_run(&self) -> Option<ObjectRef> {
+        self.running_entity.filter(|_| self.matched)
+    }
+
+    /// The mutation difficulty the server gave the own run; 0 for a normal one.
+    pub const fn mutation_difficulty(&self) -> Option<u8> {
+        self.mutation_difficulty
+    }
+
+    /// What the server told of a vote to leave the match.
+    pub const fn vote_news(&self) -> &VoteNews {
+        &self.vote_news
+    }
+
+    /// The bot goes into another match: the last vote is over.
+    pub fn forget_vote(&mut self) {
+        self.vote_news.forget();
+    }
+
     /// What the server told of the bot's match.
     pub const fn match_view(&self) -> &MatchView {
         &self.match_view
+    }
+
+    /// The map of the run, when the server made its level.
+    pub const fn run_map(&self) -> &RunMap {
+        &self.run_map
     }
 
     /// The places (east and north, m) of the capture points in view that are not locked and that
@@ -2129,6 +2468,12 @@ impl World {
         std::mem::take(&mut self.arena_answers)
     }
 
+    /// Whether a game mode state in view set its run's end time since the matchmaker's last
+    /// sign-in or the last take.
+    pub const fn run_has_ended(&self) -> bool {
+        self.run_ended
+    }
+
     /// Whether a game mode state in view set its run's end time since the last take.
     pub fn take_run_end(&mut self) -> bool {
         std::mem::take(&mut self.run_ended)
@@ -2152,6 +2497,14 @@ impl World {
     /// The system chat lines that came since the last take, oldest first.
     pub fn take_system_lines(&mut self) -> Vec<String> {
         std::mem::take(&mut self.system_lines)
+    }
+
+    /// Whether the player is in a match or a war with a score board.
+    fn has_score_board(&self) -> bool {
+        let in_match = MatchKind::WITH_BOARD
+            .iter()
+            .any(|kind| self.running_mode == Some(lowercase_crc32(kind.mode())));
+        in_match || (self.war_news.started && !self.war_news.ended)
     }
 
     /// Whether the own spawn card came since the last entry: the client is in the game.
@@ -2358,9 +2711,7 @@ fn swims_after(swam: bool, state: &KeptState) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use nw_messages::facet::{
-        FacetHeader, INTERACTION_VALIDATED_TYPE_INDEX, InteractionValidatedMsg,
-    };
+    use nw_messages::facet::{INTERACTION_VALIDATED_TYPE_INDEX, InteractionValidatedMsg};
     use nw_messages::game_mode_participant::GameModeParticipantState;
     use nw_messages::generic_invite::GenericInviteState;
     use nw_messages::keyed_list::{ListIndex, MapChange};
@@ -2664,6 +3015,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_object_in_view_can_be_left_out_by_its_place() {
+        const ASSET: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        let chest = |x| Seen {
+            place: WorldPosition::from_metres(x, 0.0, 0.0),
+            asset: Some(ASSET),
+            gatherable: Some(HEALTHY_GATHERABLE),
+            ..Seen::default()
+        };
+        let world = World {
+            entities: [(1, chest(1.0)), (2, chest(2.0))].into_iter().collect(),
+            ..World::default()
+        };
+        let room = ([0.0, 0.0], 10.0);
+        let nearest = |without: Option<[f32; 3]>| {
+            world
+                .whole_object_of([0.0, 0.0], room, |asset, place| {
+                    (*asset == ASSET && Some(place) != without).then_some("Chest")
+                })
+                .map(|(place, _)| place)
+        };
+        let first = nearest(None).expect("a chest is in view");
+        assert_eq!(flat(first), [1.0, 0.0]);
+        assert_eq!(nearest(Some(first)).map(flat), Some([2.0, 0.0]));
+    }
+
+    #[test]
     fn a_reward_of_a_performance_stays_until_another_one_comes() {
         const REWARD: u32 = 7;
         let mut seen = Seen::default();
@@ -2705,16 +3082,71 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_match_and_a_running_war_have_a_score_board() {
+        let shows = |world: World| world.has_score_board();
+        let mode = |id: &str| World {
+            running_mode: Some(lowercase_crc32(id)),
+            ..World::default()
+        };
+        assert!(shows(mode("OutpostRush")));
+        assert!(!shows(mode("Dungeon")));
+        assert!(!shows(World::default()));
+        let war = |ended| {
+            shows(World::in_war(WarNews {
+                started: true,
+                ended,
+                ..WarNews::default()
+            }))
+        };
+        assert!(war(false));
+        assert!(!war(true));
+    }
+
     /// What a new world shows after the message `body` of the type `type_index`.
     fn after_message(type_index: u64, body: Vec<u8>) -> World {
+        answered(type_index, body).0
+    }
+
+    /// A world that read one message, and what the client answers.
+    fn answered(type_index: u64, body: Vec<u8>) -> (World, Vec<Answer>) {
         let mut world = World::default();
-        world
+        let answers = world
             .read(&Received {
                 channel: 0,
                 envelope: Envelope::message(TypeId::FileSlot(type_index), body),
             })
             .expect("the message reads");
-        world
+        (world, answers)
+    }
+
+    #[test]
+    fn a_whisper_that_starts_is_told() {
+        use nw_messages::BodyCodec;
+
+        let whisper = StartWhisperMsg::to(7, 9);
+        let body = whisper.encode().expect("encodes");
+        let (_, answers) = answered(StartWhisperMsg::TYPE_INDEX, body);
+        assert_eq!(answers, [Answer::Whisper(whisper)]);
+    }
+
+    #[test]
+    fn a_storage_search_that_is_ready_is_asked_for() {
+        use nw_messages::BodyCodec;
+        use nw_messages::storage_search::{SEARCH_READY, StorageSearchReadyMsg};
+
+        let header = FacetHeader {
+            target: 9,
+            entity: 7,
+        };
+        let ready = StorageSearchReadyMsg {
+            header,
+            search: [1; RAW_ID_LEN],
+            ready: SEARCH_READY,
+        };
+        let body = ready.encode().expect("encodes");
+        let (_, answers) = answered(StorageSearchReadyMsg::TYPE_INDEX, body);
+        assert_eq!(answers, [Answer::SearchResults { header }]);
     }
 
     /// The 2722 of CAP-0089 1793943093613 ms, with a header of zeros.
@@ -2915,6 +3347,51 @@ pub(crate) mod tests {
         assert!(!world.wears(BAGGED), "a bag item is not worn");
         assert!(world.owns(WORN) && world.owns(BAGGED));
         assert!(!world.owns(BAGGED + 1));
+    }
+
+    #[test]
+    fn the_loaded_shots_are_those_of_the_weapon_in_the_hand() {
+        use nw_messages::paperdoll::{LoadedAmmo, PaperdollOwner, PaperdollState};
+
+        let loaded = |count| Some(LoadedAmmo { count, time_ns: 0 });
+        let mut world = World::default();
+        assert_eq!(world.loaded_shots(), 0);
+        world.read_own_build(&own_update(vec![MemberState::Paperdoll(Box::new(
+            PaperdollState {
+                owner: Some(PaperdollOwner {
+                    main_hand_ammo_1: loaded(0),
+                    main_hand_ammo_2: loaded(2),
+                    ..PaperdollOwner::default()
+                }),
+                public: None,
+            },
+        ))]));
+        world.active_slots = SlotBits::of([slot::MAIN_HAND_OPTION_2]);
+        assert_eq!(world.loaded_shots(), 2);
+        world.active_slots = SlotBits::of([slot::MAIN_HAND_OPTION_1]);
+        assert_eq!(world.loaded_shots(), 0);
+    }
+
+    #[test]
+    fn an_own_effect_is_on_until_a_change_takes_it_off() {
+        use nw_messages::keyed_list::KeyedList;
+        use nw_messages::status_effects::StatusEffectsState;
+
+        const KEY: u16 = 7;
+        let effects = |light| {
+            MemberState::StatusEffects(StatusEffectsState {
+                lightweight: Some(light),
+                ..StatusEffectsState::default()
+            })
+        };
+        let mut world = World::default();
+        world.read_own_build(&own_update(vec![effects(KeyedList::full(
+            1,
+            vec![(KEY, 0)],
+        ))]));
+        assert!(world.has_effect(KEY) && !world.has_effect(KEY + 1));
+        world.read_own_build(&own_update(vec![effects(KeyedList::full(2, vec![]))]));
+        assert!(!world.has_effect(KEY));
     }
 
     #[test]

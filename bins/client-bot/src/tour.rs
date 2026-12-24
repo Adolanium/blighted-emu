@@ -12,6 +12,7 @@ use std::sync::Arc;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::player_builds::{ArmorSlot, GearSlot, PlayerBuilds};
 use nw_formats::quest_guide::{GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind};
+use nw_messages::appearance::PURCHASE_APPEARANCE_CHANGE_TYPE_INDEX;
 use nw_messages::buildables::GuildCrest;
 use nw_messages::contracts::{
     CHARACTER_PARTICIPANT_TYPE, COMPLETE_CONTRACT_TYPE_INDEX, CREATE_CONTRACT_TYPE_INDEX,
@@ -20,24 +21,31 @@ use nw_messages::contracts::{
 };
 use nw_messages::conversation_client::SELECT_PVP_MISSION_TYPE_INDEX;
 use nw_messages::facet::{
-    ENTERED_TERRITORY_FALLBACK_TYPE_INDEX, EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX,
-    SALVAGE_BY_CLASS_TYPE_INDEX, SALVAGE_ITEMS_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
-    TERRITORY_EXITED_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX,
+    ABANDON_SINGLE_OBJECTIVE_TYPE_INDEX, ENTERED_TERRITORY_FALLBACK_TYPE_INDEX,
+    EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX, SALVAGE_BY_CLASS_TYPE_INDEX,
+    SALVAGE_ITEMS_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX, TERRITORY_EXITED_TYPE_INDEX,
 };
 use nw_messages::fishing::APPLY_BAIT_TYPE_INDEX;
 use nw_messages::game_mode::{
     JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX, LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX,
 };
 use nw_messages::item_calls::{
+    ADD_ITEM_TO_LOADOUTS_TYPE_INDEX, DROP_INVENTORY_ITEMS_BY_CLASS_TYPE_INDEX,
+    DROP_INVENTORY_ITEMS_TYPE_INDEX, DROP_PAPERDOLL_ITEM_TYPE_INDEX, DropEntry,
     GIVE_ITEM_TYPE_INDEX, GIVE_ITEMS_BY_CLASS_TYPE_INDEX, ItemRef, LOCATION_BAG,
-    REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX, RENAME_LOADOUT_TYPE_INDEX,
-    SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX, SWITCH_TO_LOADOUT_TYPE_INDEX, TAKE_ITEM_TYPE_INDEX,
-    TAKE_ITEMS_BY_CLASS_TYPE_INDEX, UPDATE_STORAGE_SESSION_TYPE_INDEX,
+    LOCATION_PAPERDOLL_SLOT, REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX,
+    REMOVE_ITEM_FROM_ALL_LOADOUTS_TYPE_INDEX, REMOVE_ITEM_FROM_LOADOUT_TYPE_INDEX,
+    RENAME_LOADOUT_TYPE_INDEX, SAVE_PAPERDOLL_TO_LOADOUT_TYPE_INDEX, SET_LOCK_STATE_TYPE_INDEX,
+    SLOT_ITEM_WITH_CHARM_TYPE_INDEX, SWITCH_TO_LOADOUT_TYPE_INDEX, TAKE_ITEM_TYPE_INDEX,
+    TAKE_ITEMS_BY_CLASS_TYPE_INDEX, TRADE_EQUIP_ITEM_TYPE_INDEX, TRADE_UNEQUIP_ITEM_TYPE_INDEX,
+    UPDATE_STORAGE_SESSION_TYPE_INDEX,
 };
 use nw_messages::item_descriptor::ShortItemDescriptor;
-use nw_messages::item_repair::{INITIATE_REPAIR_TYPE_INDEX, REPAIR_ALL_ITEM_CLASS_TYPE_INDEX};
+use nw_messages::item_repair::{
+    INITIATE_REPAIR_TYPE_INDEX, REPAIR_ALL_ITEM_CLASS_TYPE_INDEX, UPGRADE_GEAR_SCORE_TYPE_INDEX,
+};
 use nw_messages::lookups::LOOKUP_CONTRACTS_TYPE_INDEX as LOOKUP_OWN_TYPE_INDEX;
-use nw_messages::mount::{CHANGE_MOUNT_TYPE_INDEX, RENAME_MOUNT_TYPE_INDEX};
+use nw_messages::mount::{CHANGE_MOUNT_TYPE_INDEX, MOUNT_DYE_TYPE_INDEX, RENAME_MOUNT_TYPE_INDEX};
 use nw_messages::music::{
     PerformanceStage, SET_SHEET_TYPE_INDEX, SET_SONG_TYPE_INDEX, START_PERFORMANCE_TYPE_INDEX,
 };
@@ -45,17 +53,26 @@ use nw_messages::paperdoll::slot;
 use nw_messages::points_client::{
     MASTERY_TREE_RESPEC_TYPE_INDEX, SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX,
 };
+use nw_messages::quest_calls::RESET_OBJECTIVE_TYPE_INDEX;
 use nw_messages::seasons::{REDEEM_REWARD_TYPE_INDEX, STAMP_SQUARE_TYPE_INDEX};
 use nw_messages::shop::PURCHASE_ITEM_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
 use nw_messages::social::guilds::{
-    CREATE_GUILD_TYPE_INDEX, DEPOSIT_TYPE_INDEX, EDIT_MOTD_TYPE_INDEX, GuildCall,
-    LIST_BY_CLAIMS_TYPE_INDEX, LIST_BY_MEMBERS_TYPE_INDEX, LIST_BY_NAME_TYPE_INDEX, ListOrder,
-    NAME_AVAILABILITY_TYPE_INDEX, WITHDRAW_TYPE_INDEX,
+    CREATE_GUILD_TYPE_INDEX, DEPOSIT_TYPE_INDEX, EDIT_ICON_TYPE_INDEX, EDIT_MOTD_TYPE_INDEX,
+    EDIT_NAME_TYPE_INDEX, GuildCall, LIST_BY_CLAIMS_TYPE_INDEX, LIST_BY_MEMBERS_TYPE_INDEX,
+    LIST_BY_NAME_TYPE_INDEX, ListOrder, NAME_AVAILABILITY_TYPE_INDEX, SET_SIEGE_WINDOW_TYPE_INDEX,
+    SET_WITHDRAWAL_LIMIT_TYPE_INDEX, WITHDRAW_TYPE_INDEX,
+};
+use nw_messages::store::{
+    INITIALIZE_TRANSACTION_TYPE_INDEX, PURCHASE_REWARD_TYPE_INDEX, REQUEST_TOKEN_DEBIT_TYPE_INDEX,
 };
 use nw_messages::territory_upkeep::ACCESS_OF_A_MEMBER;
-use nw_messages::title_choice::SET_TITLE_TYPE_INDEX;
+use nw_messages::title_choice::{PRONOUN_TYPE_COUNT, SET_PRONOUN_TYPE_INDEX, SET_TITLE_TYPE_INDEX};
+use nw_messages::transmog::{
+    DISABLE_ITEM_SKIN_TYPE_INDEX, DyeEntry, ENABLE_ITEM_SKIN_TYPE_INDEX, PAPERDOLL_DYE_TYPE_INDEX,
+    SET_HIDING_SKIN_ON_SLOT_TYPE_INDEX,
+};
 use nw_messages::travel::{
     ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
     MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, PLACE_STRUCTURE_TYPE_INDEX,
@@ -68,14 +85,19 @@ use nw_messages::war_signup::{
 };
 use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 
-use crate::brain::distance;
+use crate::army;
+use crate::brain::{SUMMON, distance};
 use crate::duet::DuetNotes;
-use crate::errand::{Counter, Errands, ObjectUse, Scene, USE_REACH_M, object_raw_id};
+use crate::errand::{
+    self, Counter, Errands, ObjectUse, Scene, UNEQUIP_RECIPE, USE_REACH_M, object_raw_id,
+};
 use crate::fish::{self, POLE_RECIPE};
-use crate::quest::{ItemAct, QuestNext, flat};
+use crate::governor;
+use crate::quest::{ItemAct, MAIN_STORY_KIND, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
-use crate::world::World;
+use crate::wardrobe::POTION_SLOT;
+use crate::world::{WEAPON_SLOTS, World};
 
 /// The time between two acts of a stop, ms: the answer of the first one must come.
 const ACT_PAUSE_MS: u64 = 3_000;
@@ -125,6 +147,12 @@ pub(crate) struct Notes {
     start: Option<([f32; 3], f32, u64)>,
     /// The worn item the bot took off: its slot and its instance.
     taken_off: Option<(u32, [u8; RAW_ID_LEN])>,
+    /// What ends the use of the governor desk the bot has open.
+    pub(crate) desk_end: Option<Fill>,
+    /// The player the bot added to the roster of its army.
+    pub(crate) recruit: Option<String>,
+    /// The worn slot of the bot's new skin.
+    skinned: Option<u32>,
     /// The stack the bot put into the storage.
     stored: Option<[u8; RAW_ID_LEN]>,
     /// When the last recipe started, ms.
@@ -175,6 +203,10 @@ enum At {
     InHouse(Option<fn(u32) -> bool>),
     /// At this place, east and north, m.
     Place([f32; 2]),
+    /// At a refining station of this type, once a craft there gave its item and its points.
+    Refinery(&'static str),
+    /// At a crafting station, once a quest from one of its recipes is in the journal.
+    RecipeQuest,
     /// Anywhere, with the instrument of a song of the guide in use.
     WithInstrument,
 }
@@ -198,16 +230,27 @@ const LOADOUT: u8 = 1;
 const LOADOUT_NAME: &str = "Tour";
 /// The worn slots of which the bot takes one off and wears it again.
 const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
-/// "Any bag slot" of an unequip (retail: `0xffffffff` in each unequip to the bag).
-const ANY_BAG_SLOT: u32 = u32::MAX;
+/// The worn slots a gem or a charm goes into: the armor and the two weapons.
+const SOCKET_SLOTS: [u32; 7] = [
+    slot::HEAD,
+    slot::CHEST,
+    slot::HANDS,
+    slot::LEGS,
+    slot::FEET,
+    slot::MAIN_HAND_OPTION_1,
+    slot::MAIN_HAND_OPTION_2,
+];
+/// The last number of an item reference (Observed: 0 in every retail lock and charm).
+const NO_EXTRA: u32 = 0;
+const NO_SKIN: &str = "the bot put no skin on";
+/// How many units of a stack the bot drops.
+const DROPPED_UNITS: u32 = 1;
 /// The UI item class of armor (`eItemClass_UI_Armor`).
 const ARMOR_CLASS: u64 = 72;
 /// The rarities a salvage of a class takes: the first five (Observed: 29 of 31 retail 6024).
 const SALVAGED_RARITIES: u8 = 0x1f;
 /// The bag slots a salvage of several slots names.
 const SALVAGED_SLOTS: usize = 2;
-/// The weapon slots a swap changes (retail: 24 and 25).
-const WEAPON_SLOTS: [u32; 2] = [slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2];
 /// The UI item class that goes into the storage and back (Observed: the most frequent class of
 /// the retail 2945 and 2946; its name is Unknown).
 const STORED_CLASS: u64 = 92;
@@ -226,19 +269,25 @@ const STANDING_BONUS: &str = "TB_GainXP";
 /// The camp of a new player (Observed: a retail placement names it as its skin).
 const FIRST_CAMP: &str = "CampT1";
 /// How far north of the bot its camp goes, m.
-const CAMP_NORTH_M: f32 = 2.0;
+pub(crate) const STRUCTURE_NORTH_M: f32 = 2.0;
 /// The rotation of the camp: none.
-const CAMP_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+pub(crate) const STRUCTURE_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The interaction kind of the own camp (its interaction carries no name:
 /// `Hive_camping` 1782809458123 ms).
 const CAMP_KIND: u8 = 79;
 /// A company name: these words, then letters of the bot's own.
 const COMPANY_NAME: &str = "The Tour";
+/// The name the company gets later, with the same letters.
+const COMPANY_NEW_NAME: &str = "Our Tour";
 const COMPANY_NAME_LETTERS: usize = 5;
 const LETTERS: u64 = 26;
 pub(crate) const COMPANY_NOTE: &str = "Welcome";
 /// The coins the bot pays into the company and takes out again, hundredths.
 const TREASURY_COINS: u64 = 100;
+/// The daily withdrawal limit the bot sets, hundredths (retail: 100 and 0).
+const WITHDRAWAL_LIMIT: u64 = 100;
+/// The hour the bot lets the sieges start (retail: 18).
+const SIEGE_HOUR: f32 = 18.0;
 /// The companies of one page of a list (retail: 20 in every list call).
 const COMPANIES_PER_PAGE: u16 = 20;
 
@@ -252,6 +301,11 @@ const QUEUED_MODE: &str = "Arena3v3";
 const BAIT: &str = "BaitFreshFireflyT3";
 /// The tradeskill of a fishing pole.
 const FISHING: &str = "Fishing";
+/// The currency of the player-against-player track (`pvpCurrencyId`).
+const TRACK_CURRENCY: &str = "AzothSalt_Currency";
+/// The progression whose rank and points are the place on that track (CRC-32 2001662686 in
+/// `pvptrack.luac`).
+const TRACK_PROGRESSION: &str = "PvP_XP";
 
 /// The two boards of Brightwood that show the territory and its war
 /// (CAP-0089 1793942736061 ms): the level id, the place of the player, the interaction kind and
@@ -275,7 +329,7 @@ const DESK_BOARD: LevelObject = LevelObject {
     place: [10_890.0, 7_847.96],
     ..TERRITORY_BOARD
 };
-const GOVERNOR_DESK: LevelObject = LevelObject {
+pub(crate) const GOVERNOR_DESK: LevelObject = LevelObject {
     id: u64::from_le_bytes([0x77, 0xa2, 0xaa, 0xac, 0x9e, 0x6c, 0xc1, 0xaf]),
     place: [10_889.37, 7_851.14],
     kind: 54,
@@ -416,7 +470,7 @@ const fn floor_place(position: [f32; 3], turn: [f32; 2]) -> ItemPlacement {
 
 /// An object of the level that a retail player used.
 #[derive(Debug, Clone, Copy)]
-struct LevelObject {
+pub(crate) struct LevelObject {
     id: u64,
     /// Where the player stood, east and north, m.
     place: [f32; 2],
@@ -460,7 +514,19 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "mount",
         at: At::Anywhere,
-        acts: &[mount_pick, mount_rename],
+        acts: &[mount_pick, mount_rename, mount_dye],
+    },
+    Stop {
+        name: "store",
+        at: At::Anywhere,
+        acts: &[store_open, store_buy, |_, _| {
+            Ok(play("store_close", Vec::new()))
+        }],
+    },
+    Stop {
+        name: "look",
+        at: At::Anywhere,
+        acts: &[skin_on, skin_hide, skin_show, worn_dye, skin_off, barber],
     },
     Stop {
         name: "gear",
@@ -473,10 +539,33 @@ const STOPS: &[Stop] = &[
         acts: &[
             loadout_save,
             loadout_rename,
+            loadout_leave,
             take_off,
+            loadout_put,
             loadout_use,
+            loadout_leave_all,
             loadout_clear,
         ],
+    },
+    Stop {
+        name: "item lock",
+        at: At::Anywhere,
+        acts: &[take_off, lock_item, unlock_item, wear_again],
+    },
+    Stop {
+        name: "gear score",
+        at: At::Anywhere,
+        acts: &[take_off, gear_upgrade, wear_again],
+    },
+    Stop {
+        name: "gem",
+        at: At::Anywhere,
+        acts: &[charm, |_, _| Ok(play("charm_clear", Vec::new()))],
+    },
+    Stop {
+        name: "drop",
+        at: At::Anywhere,
+        acts: &[drop_stack, drop_worn, drop_class],
     },
     Stop {
         name: "salvage",
@@ -516,6 +605,8 @@ const STOPS: &[Stop] = &[
             take_back,
             store_class,
             take_class_back,
+            store_worn,
+            wear_stored,
             other_storage,
         ],
     },
@@ -540,7 +631,13 @@ const STOPS: &[Stop] = &[
         acts: &[
             company_name_check,
             company_create,
+            company_refresh,
             company_message,
+            company_crest,
+            company_new_name_check,
+            company_rename,
+            company_limit,
+            company_siege_window,
             company_list_name,
             company_list_members,
             company_list_claims,
@@ -567,9 +664,26 @@ const STOPS: &[Stop] = &[
         acts: &[pvp_mission],
     },
     Stop {
+        name: "reward track",
+        at: At::Anywhere,
+        acts: &[track_reward, track_reset],
+    },
+    Stop {
         name: "queue",
         at: At::Anywhere,
         acts: &[queue_join, queue_role, queue_seen, queue_leave],
+    },
+    Stop {
+        name: "queue role",
+        at: At::Anywhere,
+        acts: &[queue_join, |_, _| Ok(play("queue_role_cancel", Vec::new()))],
+    },
+    Stop {
+        name: "every queue",
+        at: At::Anywhere,
+        acts: &[queue_join, queue_role, queue_seen, |_, _| {
+            Ok(play("queue_leave_all", Vec::new()))
+        }],
     },
     Stop {
         name: "bait",
@@ -596,12 +710,46 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "governor desk",
         at: At::Place(DESK_BOARD.place),
-        acts: &[desk_board, governor_desk],
+        acts: &[
+            desk_board,
+            governor_desk,
+            governor::upkeep_pay,
+            governor::desk_leave,
+        ],
+    },
+    Stop {
+        name: "war declaration",
+        at: At::Anywhere,
+        acts: &[
+            governor::war_declare,
+            governor::war_answered,
+            governor::war_declare_again,
+            governor::war_declared,
+        ],
     },
     Stop {
         name: "war sign-up",
         at: At::Anywhere,
         acts: &[war_leave, war_left, war_join_again, war_joined],
+    },
+    Stop {
+        name: "war army",
+        at: At::Anywhere,
+        acts: &[
+            |_, _| Ok(play("war_roster", Vec::new())),
+            army::roster_add,
+            army::roster_added,
+            army::roster_officer,
+            army::roster_member,
+            army::roster_move,
+            army::roster_swap,
+            army::roster_remove,
+            army::roster_fill,
+            army::roster_backfill,
+            army::roster_add,
+            army::roster_added,
+            army::roster_kick,
+        ],
     },
     Stop {
         name: "lore",
@@ -629,7 +777,36 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "title",
         at: At::Anywhere,
-        acts: &[titles_ask, title_set, title_seen],
+        acts: &[
+            titles_ask,
+            |_, _| Ok(play("titles_seen", Vec::new())),
+            title_set,
+            title_seen,
+            pronoun,
+        ],
+    },
+    Stop {
+        name: "deeds",
+        at: At::Anywhere,
+        acts: &[
+            |_, _| Ok(play("deeds_summary", Vec::new())),
+            |_, _| Ok(play("deeds_pending", Vec::new())),
+            |_, _| Ok(play("deeds_clear", Vec::new())),
+            |_, _| Ok(play("deeds_category", Vec::new())),
+            |_, _| Ok(play("milestone", Vec::new())),
+        ],
+    },
+    Stop {
+        name: "chat typing",
+        at: At::Anywhere,
+        acts: &[|_, _| Ok(play("chatting", Vec::new()))],
+    },
+    Stop {
+        name: "ride",
+        at: At::Anywhere,
+        acts: &[ride, ride_seen, |_, _| {
+            Ok(play("mount_dismiss", Vec::new()))
+        }],
     },
     Stop {
         name: "mastery respec",
@@ -678,6 +855,41 @@ const STOPS: &[Stop] = &[
         acts: &[trophy_place, placed_seen, house_strip],
     },
     Stop {
+        name: "refine smelting",
+        at: At::Refinery("smelting"),
+        acts: &[seen_on_the_way],
+    },
+    Stop {
+        name: "refine masonry",
+        at: At::Refinery("masonry"),
+        acts: &[seen_on_the_way],
+    },
+    Stop {
+        name: "refine tanning",
+        at: At::Refinery("tanning"),
+        acts: &[seen_on_the_way],
+    },
+    Stop {
+        name: "refine carpentry",
+        at: At::Refinery("carpentry"),
+        acts: &[seen_on_the_way],
+    },
+    Stop {
+        name: "refine weaving",
+        at: At::Refinery("weaving"),
+        acts: &[seen_on_the_way],
+    },
+    Stop {
+        name: "effect token",
+        at: At::Anywhere,
+        acts: &[token_use],
+    },
+    Stop {
+        name: "quest from recipe",
+        at: At::RecipeQuest,
+        acts: &[seen_on_the_way],
+    },
+    Stop {
         name: "swim",
         at: At::Place(POOL_BANK),
         acts: &[
@@ -690,11 +902,21 @@ const STOPS: &[Stop] = &[
         acts: &[to_ledge, over_ledge, fall_seen],
     },
     Stop {
+        name: "quest abandon",
+        at: At::Anywhere,
+        acts: &[quest_reset, quest_abandon],
+    },
+    Stop {
         name: "house end",
         at: At::InHouse(None),
         acts: &[house_abandon, house_gone],
     },
 ];
+
+/// The way to the stop ends with its result: the craft of a refinery, the quest of a recipe.
+fn seen_on_the_way(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    Ok(Doing::Seen)
+}
 
 /// The play of `recipe` with the bot's own values `fills`.
 pub(crate) fn play(recipe: &'static str, fills: Vec<(u64, Fill)>) -> Doing {
@@ -718,7 +940,7 @@ fn move_on(recipe: &'static str, to: [f32; 2], hold_ms: Option<u64>) -> Doing {
 }
 
 /// A new id of a request; the answer repeats it.
-fn request_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
+pub(crate) fn request_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
     let mut rng = Rng::new(own_entity(scene)? ^ scene.now_ms);
     let mut id = [0; RAW_ID_LEN];
     for half in id.chunks_mut(size_of::<u64>()) {
@@ -727,7 +949,7 @@ fn request_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
     Ok(id)
 }
 
-fn own_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
+pub(crate) fn own_id(scene: &Scene<'_>) -> Result<[u8; RAW_ID_LEN], String> {
     scene
         .world
         .holdings()
@@ -819,14 +1041,9 @@ fn take_off_armor(
         .find(|(slot, item)| wanted(*slot, item))
         .ok_or(missing)?;
     notes.taken_off = Some((slot, item.instance));
-    let unequip = Fill::Unequip {
-        slot,
-        bag_slot: ANY_BAG_SLOT,
-        quantity: item.quantity,
-    };
     Ok(play(
-        "unequip_item",
-        vec![(UNEQUIP_ITEM_TYPE_INDEX, unequip)],
+        UNEQUIP_RECIPE,
+        vec![errand::take_off(slot, item.quantity)],
     ))
 }
 
@@ -892,17 +1109,21 @@ fn repair_taken_off(
     notes: &Notes,
     recipe: &'static str,
 ) -> Result<Doing, String> {
-    const NO_EXTRA: u32 = 0;
+    let item = Fill::RepairItem(taken_off_item(scene, notes)?);
+    Ok(play(recipe, vec![(INITIATE_REPAIR_TYPE_INDEX, item)]))
+}
+
+/// The bag item that the bot took off, as an item call names it.
+fn taken_off_item(scene: &Scene<'_>, notes: &Notes) -> Result<ItemRef, String> {
     let (_, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
     let (slot, _) = bag_stack(scene, |item| item.instance == instance)
         .ok_or("the item the bot took off is not in the bag")?;
-    let item = Fill::RepairItem(ItemRef {
+    Ok(ItemRef {
         location: LOCATION_BAG,
         slot,
         instance,
         extra: NO_EXTRA,
-    });
-    Ok(play(recipe, vec![(INITIATE_REPAIR_TYPE_INDEX, item)]))
+    })
 }
 
 fn repair_item(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
@@ -972,6 +1193,451 @@ fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("loadout_clear", vec![cleared]))
 }
 
+/// The first worn armor slot, the one [`take_off`] empties, with the item's key in the gear set
+/// [`LOADOUT`].
+fn loadout_armor(scene: &Scene<'_>, slots: &[u32]) -> Result<(u32, u16), String> {
+    slots
+        .iter()
+        .find_map(|slot| Some((*slot, scene.world.holdings().loadout_key(LOADOUT, *slot)?)))
+        .ok_or_else(|| "the gear set holds no armor".to_owned())
+}
+
+fn loadout_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let worn: Vec<u32> = ARMOR_SLOTS
+        .into_iter()
+        .filter(|slot| scene.world.worn(*slot).is_some())
+        .take(1)
+        .collect();
+    let (slot, key) = loadout_armor(scene, &worn)?;
+    let leave = Fill::LoadoutLeave {
+        loadout: LOADOUT,
+        key,
+        slot,
+    };
+    Ok(play(
+        "loadout_remove",
+        vec![(REMOVE_ITEM_FROM_LOADOUT_TYPE_INDEX, leave)],
+    ))
+}
+
+/// Puts the armor the bot took off into the gear set from the bag.
+fn loadout_put(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (slot, _) = notes.taken_off.ok_or("the bot took nothing off")?;
+    let put = Fill::LoadoutItem {
+        item: taken_off_item(scene, notes)?,
+        slot,
+        loadouts: vec![LOADOUT],
+    };
+    Ok(play(
+        "loadout_add",
+        vec![(ADD_ITEM_TO_LOADOUTS_TYPE_INDEX, put)],
+    ))
+}
+
+fn loadout_leave_all(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let (_, key) = loadout_armor(scene, &ARMOR_SLOTS)?;
+    Ok(play(
+        "loadout_remove_all",
+        vec![(
+            REMOVE_ITEM_FROM_ALL_LOADOUTS_TYPE_INDEX,
+            Fill::OwnedKey(key),
+        )],
+    ))
+}
+
+fn set_lock(scene: &Scene<'_>, notes: &Notes, locked: bool) -> Result<Doing, String> {
+    let lock = Fill::Lock {
+        item: taken_off_item(scene, notes)?,
+        locked,
+    };
+    Ok(play("item_lock", vec![(SET_LOCK_STATE_TYPE_INDEX, lock)]))
+}
+
+fn lock_item(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    set_lock(scene, notes, true)
+}
+
+fn unlock_item(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    set_lock(scene, notes, false)
+}
+
+/// Takes a reward of the player-against-player track: one the bot can pay, of a stage that it
+/// took none of.
+fn track_reward(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let (_, salt) = scene.world.progression(TRACK_CURRENCY);
+    let cost_of = |reward: u32| {
+        let mut rewards = guide.track_rewards.iter();
+        rewards
+            .find(|(id, _)| lowercase_crc32(id) == reward)
+            .map(|(_, cost)| *cost)
+    };
+    let (slot, item, cost) = scene
+        .world
+        .holdings()
+        .reward_track()
+        .open_rewards()
+        .filter_map(|(slot, item)| Some((slot, item, cost_of(item)?)))
+        .find(|(_, _, cost)| u64::from(*cost) <= salt)
+        .ok_or("the track offers no reward that the bot can pay")?;
+    Ok(play(
+        "track_reward",
+        vec![(
+            PURCHASE_REWARD_TYPE_INDEX,
+            Fill::TrackReward { slot, item, cost },
+        )],
+    ))
+}
+
+/// Starts the next player-against-player track once the points of this one are full, as the
+/// `NextTrack` button does (`pvptrack.luac` line 414).
+fn track_reset(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let (rank, points) = scene.world.progression(TRACK_PROGRESSION);
+    let full = guide
+        .track_points
+        .get(&rank)
+        .ok_or_else(|| format!("the guide has no track of rank {rank}"))?;
+    if points < *full {
+        return Err(format!("the track has {points} of {full} points"));
+    }
+    Ok(play("track_reset", Vec::new()))
+}
+
+/// Raises the item the bot took off by one gear score.
+fn gear_upgrade(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let item = taken_off_item(scene, notes)?;
+    let items = item_table(notes)?;
+    let (_, own) = bag_stack(scene, |own| own.instance == item.instance)
+        .ok_or("the item the bot took off is not in the bag")?;
+    let price = items
+        .score_upgrades
+        .get(&own.gear_score)
+        .ok_or("the gear score of the armor is not one a player can raise")?;
+    let (_, points) = scene.world.progression(&price.currency);
+    if points < price.quantity {
+        return Err(format!("the bot has too few {}", price.currency));
+    }
+    let from = u16::try_from(own.gear_score).map_err(|error| error.to_string())?;
+    let upgrade = Fill::GearScore {
+        item,
+        from,
+        to: from + 1,
+    };
+    Ok(play(
+        "gear_upgrade",
+        vec![(UPGRADE_GEAR_SCORE_TYPE_INDEX, upgrade)],
+    ))
+}
+
+/// Gives up the last mission of the journal: a quest of the story stays.
+fn quest_abandon(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    const NO_MISSION: u32 = 0;
+    let mission = scene
+        .world
+        .own_objectives()
+        .iter()
+        .rfind(|record| record.mission != NO_MISSION)
+        .ok_or("the journal has no mission to give up")?;
+    Ok(play(
+        "quest_abandon",
+        vec![(
+            ABANDON_SINGLE_OBJECTIVE_TYPE_INDEX,
+            Fill::MissionInstance(mission.instance),
+        )],
+    ))
+}
+
+/// Starts again the newest quest of the journal that the player cannot give up, but none of the
+/// main story. The journal shows the reset button only where it shows no abandon button
+/// (`journal/objective.luac`); Inferred: `CanBeAbandoned` false, as for the retail reset of
+/// `factionintro_covenant_02` (`Hive_join_yellow_faction_quest` 1782053712409 ms).
+fn quest_reset(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let guide = guide_of(notes)?;
+    let quest = scene
+        .world
+        .own_objectives()
+        .iter()
+        .rfind(|record| {
+            guide
+                .objective_of_crc(record.objective)
+                .is_some_and(|quest| {
+                    quest.can_be_abandoned == Some(false) && quest.kind != MAIN_STORY_KIND
+                })
+        })
+        .ok_or("the journal has no quest to start again")?;
+    Ok(play(
+        "quest_reset",
+        vec![(RESET_OBJECTIVE_TYPE_INDEX, Fill::QuestReset(quest.instance))],
+    ))
+}
+
+/// Puts a skin of the account's collection on a worn armor.
+fn skin_on(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let items = item_table(notes)?;
+    let held = scene.world.holdings();
+    let look = held.look().ok_or("the own look is not known")?;
+    let (slot, skin) = held
+        .skins()
+        .iter()
+        .find_map(|skin| {
+            let known = items.armor_skins.get(skin)?;
+            let (_, slot) = ArmorSlot::ALL
+                .into_iter()
+                .zip(ARMOR_SLOTS)
+                .find(|(kind, _)| *kind == known.slot)?;
+            let gendered = known.looks[usize::from(look.is_female())];
+            let worn = scene.world.worn(slot)?;
+            (worn.transmog != gendered && worn.transmog != *skin).then_some((slot, gendered))
+        })
+        .ok_or("the collection has no skin for a worn armor")?;
+    notes.skinned = Some(slot);
+    Ok(play(
+        "skin_on",
+        vec![(ENABLE_ITEM_SKIN_TYPE_INDEX, Fill::Skin { slot, skin })],
+    ))
+}
+
+fn set_skin_hidden(notes: &Notes, hide: bool) -> Result<Doing, String> {
+    let slot = notes.skinned.ok_or(NO_SKIN)?;
+    let hidden = Fill::SkinHidden { slot, hide };
+    Ok(play(
+        "skin_hide",
+        vec![(SET_HIDING_SKIN_ON_SLOT_TYPE_INDEX, hidden)],
+    ))
+}
+
+fn skin_hide(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    set_skin_hidden(notes, true)
+}
+
+fn skin_show(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    set_skin_hidden(notes, false)
+}
+
+fn skin_off(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let slot = notes.skinned.ok_or(NO_SKIN)?;
+    Ok(play(
+        "skin_off",
+        vec![(DISABLE_ITEM_SKIN_TYPE_INDEX, Fill::SkinOff(slot))],
+    ))
+}
+
+/// Dyes the skin the bot put on with a dye of the bag: the call names every worn armor with its
+/// colors.
+fn worn_dye(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let slot = notes.skinned.ok_or(NO_SKIN)?;
+    let items = item_table(notes)?;
+    let (bag_slot, dye) = bag_stack(scene, |item| items.dyes.contains_key(&item.item_index))
+        .ok_or("the bag has no dye")?;
+    let color = items.dyes[&dye.item_index];
+    let entries = ARMOR_SLOTS
+        .into_iter()
+        .filter_map(|at| {
+            let worn = scene.world.worn(at)?;
+            let skin = (worn.transmog != 0).then_some(worn.transmog);
+            let mut dye = skin.map_or(worn.dye, |_| worn.transmog_dye);
+            if at == slot {
+                dye[0] = color;
+            }
+            Some(DyeEntry {
+                slot: at,
+                dye,
+                skin,
+            })
+        })
+        .collect();
+    let dye = Fill::Dye {
+        entries,
+        bag_slots: vec![bag_slot],
+    };
+    Ok(play("worn_dye", vec![(PAPERDOLL_DYE_TYPE_INDEX, dye)]))
+}
+
+/// Gives the first channel of the own mount that takes a color another one.
+fn mount_dye(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let mount = own_mount(scene)?;
+    let items = item_table(notes)?;
+    let off = items.undyed_channels.get(&mount).copied();
+    let channel = off
+        .unwrap_or_default()
+        .iter()
+        .position(|off| !off)
+        .ok_or("the own mount takes no color")?;
+    let mut dye = scene.world.holdings().mount_dye(mount);
+    dye[channel] = items
+        .mount_dyes
+        .iter()
+        .copied()
+        .find(|color| *color != dye[channel])
+        .ok_or("the item table has no mount dye")?;
+    Ok(play(
+        "mount_dye",
+        vec![(MOUNT_DYE_TYPE_INDEX, Fill::MountDye { mount, dye })],
+    ))
+}
+
+/// Changes the hairstyle for one token of the barber.
+fn barber(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    /// The token of the barber.
+    const TOKEN: &str = "Ent_Barbershop_Token";
+    /// The first two hairstyles.
+    const HAIRSTYLES: [u8; 2] = [0, 1];
+    let held = scene.world.holdings();
+    if held.entitlement(TOKEN) == 0 {
+        return Err("the account has no token of the barber".to_owned());
+    }
+    let mut look = held.look().ok_or("the own look is not known")?;
+    let [first, second] = HAIRSTYLES;
+    look.hairstyle = if look.hairstyle == first {
+        second
+    } else {
+        first
+    };
+    Ok(play(
+        "barber",
+        vec![(PURCHASE_APPEARANCE_CHANGE_TYPE_INDEX, Fill::Look(look))],
+    ))
+}
+
+/// The purchase of the cheapest token of the store.
+fn store_purchase(scene: &Scene<'_>) -> Result<Fill, String> {
+    let held = scene.world.holdings();
+    let store = scene.world.store()?;
+    let (purchase, token) = store.token_purchase(held, request_id(scene)?)?;
+    Ok(Fill::Purchase {
+        purchase: Box::new(purchase),
+        token,
+    })
+}
+
+/// Opens the store when the bot can buy there.
+fn store_open(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    store_purchase(scene)?;
+    Ok(play("store_open", Vec::new()))
+}
+
+fn store_buy(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let purchase = store_purchase(scene)?;
+    Ok(play(
+        "store_buy",
+        vec![(INITIALIZE_TRANSACTION_TYPE_INDEX, purchase)],
+    ))
+}
+
+/// Spends a token that gives a status effect.
+fn token_use(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    /// The tokens of the retail uses.
+    const TOKENS: [&str; 4] = [
+        "Ent_StatusEffect_Token_Weapon_1",
+        "Ent_StatusEffect_Token_Proficiency_1",
+        "Ent_StatusEffect_Token_Territory_1",
+        "Ent_StatusEffect_Token_Gather_1",
+    ];
+    let held = scene.world.holdings();
+    let token = TOKENS
+        .into_iter()
+        .find(|token| held.entitlement(token) > 0)
+        .ok_or("the account has no token of a status effect")?;
+    Ok(play(
+        "token_use",
+        vec![(REQUEST_TOKEN_DEBIT_TYPE_INDEX, Fill::Token(token))],
+    ))
+}
+
+/// What the client's tables say of the items.
+fn item_table(notes: &Notes) -> Result<Arc<PlayerBuilds>, String> {
+    notes
+        .items
+        .clone()
+        .ok_or_else(|| "the bot has no item table with the kinds of gear".to_owned())
+}
+
+/// The first gem or charm of the bag that a worn item has the empty perk for. Retail names both
+/// items by their places alone.
+fn charm(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let items = item_table(notes)?;
+    let at_place = |location: u32, slot: u32| ItemRef {
+        location,
+        slot,
+        instance: [0; RAW_ID_LEN],
+        extra: NO_EXTRA,
+    };
+    let fit = (0..)
+        .zip(scene.world.bag())
+        .filter(|(_, item)| item.quantity > 0)
+        .find_map(|(bag_slot, item)| {
+            let empty = items.charms.get(&item.item_index)?;
+            let (slot, perk) = SOCKET_SLOTS.into_iter().find_map(|slot| {
+                let perks = &scene.world.worn(slot)?.perks;
+                Some((slot, perks.iter().position(|perk| perk == empty)?))
+            })?;
+            Some((bag_slot, slot, u32::try_from(perk).ok()?))
+        });
+    let (bag_slot, slot, perk_index) =
+        fit.ok_or("the bag has no gem or charm that a worn item has an empty place for")?;
+    let charm = Fill::Charm {
+        target: at_place(LOCATION_PAPERDOLL_SLOT, slot),
+        charm: at_place(LOCATION_BAG, bag_slot),
+        perk_index,
+    };
+    Ok(play(
+        "charm",
+        vec![(SLOT_ITEM_WITH_CHARM_TYPE_INDEX, charm)],
+    ))
+}
+
+/// Drops one unit of the first bag stack that has more than one.
+fn drop_stack(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    /// The last number of a dropped stack (Observed: all bits set in every retail body).
+    const DROP_EXTRA: u32 = u32::MAX;
+    let (bag_slot, item) = bag_stack(scene, |item| item.quantity > DROPPED_UNITS)
+        .ok_or("the bag has no stack of more than one")?;
+    let stack = DropEntry {
+        bag_slot,
+        instance: item.instance,
+        extra: DROP_EXTRA,
+        quantity: DROPPED_UNITS,
+    };
+    Ok(play(
+        "drop_items",
+        vec![(
+            DROP_INVENTORY_ITEMS_TYPE_INDEX,
+            Fill::DropStacks(vec![stack]),
+        )],
+    ))
+}
+
+/// Drops one unit of the worn potions.
+fn drop_worn(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    scene
+        .world
+        .worn(POTION_SLOT)
+        .ok_or("the bot has no potion in its quick slot")?;
+    let worn = Fill::DropWorn {
+        slot: POTION_SLOT,
+        quantity: DROPPED_UNITS,
+    };
+    Ok(play(
+        "drop_worn",
+        vec![(DROP_PAPERDOLL_ITEM_TYPE_INDEX, worn)],
+    ))
+}
+
+/// Drops all the armor of the bag, when it is worse than what the bot wears.
+fn drop_class(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let items = salvage_table(scene, notes)?;
+    bag_stack(scene, |item| armor_slot(&items, item).is_some())
+        .ok_or("the bag has no armor to drop")?;
+    Ok(play(
+        "drop_class",
+        vec![(
+            DROP_INVENTORY_ITEMS_BY_CLASS_TYPE_INDEX,
+            Fill::ItemClass(ARMOR_CLASS),
+        )],
+    ))
+}
+
 /// The paperdoll slot of the armor `item`; `None` for an item that is no armor.
 fn armor_slot(items: &PlayerBuilds, item: &ItemRecord) -> Option<u32> {
     let gear = items.gear.get(&item.item_index)?;
@@ -984,10 +1650,7 @@ fn armor_slot(items: &PlayerBuilds, item: &ItemRecord) -> Option<u32> {
 /// The item table, when the bot may salvage gear of its bag, which is lost: only while it wears
 /// the armor it took off, and no armor of the bag is better than what it wears.
 fn salvage_table(scene: &Scene<'_>, notes: &Notes) -> Result<Arc<PlayerBuilds>, String> {
-    let items = notes
-        .items
-        .as_ref()
-        .ok_or("the bot has no item table with the kinds of gear")?;
+    let items = item_table(notes)?;
     let world = scene.world;
     if let Some((slot, instance)) = notes.taken_off
         && world
@@ -997,7 +1660,7 @@ fn salvage_table(scene: &Scene<'_>, notes: &Notes) -> Result<Arc<PlayerBuilds>, 
         return Err("the bot does not wear the item it took off".to_owned());
     }
     let better = |item: &ItemRecord| {
-        armor_slot(items, item).is_some_and(|slot| {
+        armor_slot(&items, item).is_some_and(|slot| {
             world
                 .worn(slot)
                 .is_none_or(|worn| worn.gear_score < item.gear_score)
@@ -1006,7 +1669,7 @@ fn salvage_table(scene: &Scene<'_>, notes: &Notes) -> Result<Arc<PlayerBuilds>, 
     if bag_stack(scene, better).is_some() {
         return Err("the bag has better armor than the bot wears".to_owned());
     }
-    Ok(Arc::clone(items))
+    Ok(items)
 }
 
 /// The salvage of the bag's gear of the lowest gear score.
@@ -1124,6 +1787,45 @@ fn take_back(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
         quantity: item.quantity,
     };
     Ok(play("storage_take", vec![(TAKE_ITEM_TYPE_INDEX, stack)]))
+}
+
+/// Takes a worn armor off into the open storage.
+fn store_worn(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (slot, item) = ARMOR_SLOTS
+        .into_iter()
+        .find_map(|slot| Some((slot, scene.world.worn(slot)?)))
+        .ok_or("the bot wears no armor")?;
+    let worn = Fill::WornMove {
+        container: storage(scene)?,
+        slot,
+        instance: item.instance,
+        quantity: item.quantity,
+    };
+    notes.taken_off = Some((slot, item.instance));
+    Ok(play(
+        "trade_unequip",
+        vec![(TRADE_UNEQUIP_ITEM_TYPE_INDEX, worn)],
+    ))
+}
+
+/// Wears the armor again, out of the open storage.
+fn wear_stored(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (slot, instance) = notes.taken_off.ok_or("the bot took nothing off")?;
+    let item = scene
+        .world
+        .holdings()
+        .stored(&instance)
+        .ok_or("the armor is not in the storage list")?;
+    let worn = Fill::WornMove {
+        container: storage(scene)?,
+        slot,
+        instance,
+        quantity: item.quantity,
+    };
+    Ok(play(
+        "trade_equip",
+        vec![(TRADE_EQUIP_ITEM_TYPE_INDEX, worn)],
+    ))
 }
 
 fn stored_class(scene: &Scene<'_>) -> Result<Fill, String> {
@@ -1267,10 +1969,11 @@ fn own_camp_skin(scene: &Scene<'_>) -> u32 {
 
 fn camp(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let [x, y, z] = own_place(scene)?;
-    let camp = Fill::Camp {
-        place: [x, y + CAMP_NORTH_M, z],
-        rotation: CAMP_ROTATION,
-        skin: own_camp_skin(scene),
+    let camp = Fill::Structure {
+        place: [x, y + STRUCTURE_NORTH_M, z],
+        rotation: STRUCTURE_ROTATION,
+        what: own_camp_skin(scene),
+        slot: None,
         own_id: own_id(scene)?,
     };
     Ok(play("camp", vec![(PLACE_STRUCTURE_TYPE_INDEX, camp)]))
@@ -1290,7 +1993,7 @@ fn camp_edit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(Doing::Play(Act {
         recipe: edit.recipe,
         choices: edit.choices(camp, interaction_id(scene)?, Vec::new()),
-        toward: Some(([x, y + CAMP_NORTH_M], None)),
+        toward: Some(([x, y + STRUCTURE_NORTH_M], None)),
     }))
 }
 
@@ -1306,10 +2009,10 @@ fn camp_cancel(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("camp_cancel", Vec::new()))
 }
 
-/// The name of the bot's company: the same for each act.
-fn company_name(scene: &Scene<'_>) -> Result<String, String> {
+/// The name `words` of the bot's company with the bot's own letters: the same for each act.
+fn company_name(scene: &Scene<'_>, words: &str) -> Result<String, String> {
     let mut rest = own_entity(scene)?;
-    let mut name = format!("{COMPANY_NAME} ");
+    let mut name = format!("{words} ");
     for at in 0..COMPANY_NAME_LETTERS {
         let letter = u8::try_from(rest % LETTERS).unwrap_or_default();
         rest /= LETTERS;
@@ -1335,9 +2038,19 @@ fn company_member(scene: &Scene<'_>) -> Result<(), String> {
 }
 
 fn company_name_check(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    check_name(scene, COMPANY_NAME)
+}
+
+fn company_new_name_check(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    check_name(scene, COMPANY_NEW_NAME)
+}
+
+/// The question whether the company name of `words` is free.
+fn check_name(scene: &Scene<'_>, words: &str) -> Result<Doing, String> {
     let call = GuildCall::NameAvailability {
         request: request_id(scene)?,
-        name: company_name(scene)?,
+        name: company_name(scene, words)?,
     };
     Ok(company(
         "company_name_check",
@@ -1352,7 +2065,7 @@ pub(crate) fn company_create(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, 
         return Err("the bot is in a company".to_owned());
     }
     let call = GuildCall::Create {
-        name: company_name(scene)?,
+        name: company_name(scene, COMPANY_NAME)?,
         crest: GuildCrest::NONE,
     };
     Ok(company("company_create", CREATE_GUILD_TYPE_INDEX, call))
@@ -1364,6 +2077,49 @@ pub(crate) fn company_message(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing,
         text: COMPANY_NOTE.to_owned(),
     };
     Ok(company("company_message", EDIT_MOTD_TYPE_INDEX, call))
+}
+
+fn company_refresh(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    Ok(play("company_refresh", Vec::new()))
+}
+
+fn company_crest(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    let call = GuildCall::EditCrest {
+        crest: GuildCrest::COMPANY_DEFAULT,
+    };
+    Ok(company("company_crest", EDIT_ICON_TYPE_INDEX, call))
+}
+
+fn company_rename(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    let call = GuildCall::EditName {
+        name: company_name(scene, COMPANY_NEW_NAME)?,
+    };
+    Ok(company("company_rename", EDIT_NAME_TYPE_INDEX, call))
+}
+
+fn company_limit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    let call = GuildCall::SetWithdrawalLimit {
+        limit: WITHDRAWAL_LIMIT,
+    };
+    Ok(company(
+        "company_limit",
+        SET_WITHDRAWAL_LIMIT_TYPE_INDEX,
+        call,
+    ))
+}
+
+fn company_siege_window(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    company_member(scene)?;
+    let call = GuildCall::SetSiegeWindow { hour: SIEGE_HOUR };
+    Ok(company(
+        "company_siege_window",
+        SET_SIEGE_WINDOW_TYPE_INDEX,
+        call,
+    ))
 }
 
 /// The first page of the list of the companies by `order`.
@@ -1495,7 +2251,7 @@ fn interaction_id(scene: &Scene<'_>) -> Result<u64, String> {
 }
 
 /// The walk to `object` and its use with `recipe`; `more` are the other values of its messages.
-fn use_level_object(
+pub(crate) fn use_level_object(
     scene: &Scene<'_>,
     recipe: &'static str,
     object: LevelObject,
@@ -1574,6 +2330,27 @@ fn queue_join(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
             JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX,
             Fill::QueueAsGroup(false),
         )],
+    ))
+}
+
+fn pronoun(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let own = scene.world.holdings().pronoun().unwrap_or_default();
+    let next = Fill::Pronoun((own + 1) % PRONOUN_TYPE_COUNT);
+    Ok(play("pronoun", vec![(SET_PRONOUN_TYPE_INDEX, next)]))
+}
+
+fn ride(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    own_mount(scene)?;
+    Ok(play(SUMMON, Vec::new()))
+}
+
+/// Waits until the bot rides.
+fn ride_seen(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    Ok(result(
+        scene,
+        notes,
+        scene.world.mounted(),
+        "the bot does not ride",
     ))
 }
 
@@ -2311,6 +3088,8 @@ impl At {
             }
             Self::InHouse(item) => into_house(errands, scene, item),
             Self::WithInstrument => wear_instrument(errands, scene),
+            Self::Refinery(station) => errands.refine(scene, station),
+            Self::RecipeQuest => errands.recipe_quest(scene),
             Self::Place(place) => match distance(scene.here, place) {
                 near if near <= NEAR_PLACE_M => Ok(None),
                 way if way <= MOST_WAY_M => Ok(Some(QuestNext::Walk {
@@ -2442,6 +3221,8 @@ impl Tour {
                 },
             };
             let next = match way {
+                // the errands pace their own plays
+                Ok(Some(next)) if matches!(stop.at, At::Refinery(_) | At::RecipeQuest) => Ok(next),
                 Ok(Some(QuestNext::Play { .. })) if scene.now_ms < self.way_from_ms => {
                     Ok(QuestNext::Stand)
                 }
@@ -2489,12 +3270,13 @@ mod tests {
 
     use nw_formats::player_builds::GearItem;
     use nw_formats::quest_guide::{
-        GuideItem, GuideLandmark, GuideMission, GuideMode, GuideService, GuideTool,
+        GuideItem, GuideLandmark, GuideMission, GuideMode, GuideObjective, GuideService, GuideTool,
     };
     use nw_messages::MemberState;
     use nw_messages::facet::CANCEL_INTERACTION_TYPE_INDEX;
     use nw_messages::items::FullList;
     use nw_messages::objective_interactor::MissionParams;
+    use nw_messages::objectives::ObjectiveRecord;
     use nw_messages::territory_upkeep::ACCESS_OF_NO_MEMBER;
     use nw_messages::travel::PlotRef;
     use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
@@ -2616,7 +3398,7 @@ mod tests {
         }
         assert!(matches!(
             act_in(take_off_for_kit, &with(KIT_T3, 1), &mut notes),
-            Ok(Doing::Play(played)) if played.recipe == "unequip_item"
+            Ok(Doing::Play(played)) if played.recipe == UNEQUIP_RECIPE
         ));
     }
 
@@ -2851,6 +3633,75 @@ mod tests {
         assert_eq!(
             act_in(pvp_mission, &board(vec![offer("craft", true)]), &mut notes),
             Err("the board offers no mission against players".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_track_reward_is_one_the_bot_can_pay() {
+        const DEAR: &str = "Dear";
+        const FREE: &str = "Free";
+        let mut notes = guided(QuestGuide {
+            track_rewards: [(DEAR.to_owned(), 500), (FREE.to_owned(), 0)].into(),
+            ..QuestGuide::default()
+        });
+        let (dear, free) = (lowercase_crc32(DEAR), lowercase_crc32(FREE));
+        let track = |taken: &[u8]| World::with_reward_track(&[(dear, 1), (free, 1)], taken);
+        let Ok(Doing::Play(played)) = act_in(track_reward, &track(&[]), &mut notes) else {
+            panic!("the reward is taken");
+        };
+        assert_eq!(
+            played.choices.fill(PURCHASE_REWARD_TYPE_INDEX),
+            Some(&Fill::TrackReward {
+                slot: 1,
+                item: free,
+                cost: 0
+            })
+        );
+        assert!(act_in(track_reward, &track(&[0]), &mut notes).is_err());
+    }
+
+    #[test]
+    fn the_next_track_starts_only_when_the_points_are_full() {
+        const POINTS: u64 = 900;
+        let track = |rank: u16, points: u64| {
+            let mut notes = guided(QuestGuide {
+                track_points: [(rank, points)].into(),
+                ..QuestGuide::default()
+            });
+            act_in(track_reset, &World::default(), &mut notes)
+        };
+        assert!(matches!(track(0, 0), Ok(Doing::Play(_))));
+        assert!(track(0, POINTS).is_err());
+        assert!(track(1, 0).is_err());
+    }
+
+    #[test]
+    fn only_a_quest_that_cannot_be_given_up_starts_again() {
+        const INSTANCE: u64 = 7;
+        const QUEST: &str = "FactionIntro_Covenant_02";
+        let quest = ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE);
+        let world = World::with_objectives(vec![quest], Vec::new());
+        let reset = |can_be_abandoned, kind: &str| {
+            let mut notes = guided(QuestGuide {
+                objectives: vec![GuideObjective {
+                    id: QUEST.to_owned(),
+                    kind: kind.to_owned(),
+                    can_be_abandoned,
+                    ..GuideObjective::default()
+                }],
+                ..QuestGuide::default()
+            });
+            act_in(quest_reset, &world, &mut notes)
+        };
+        assert!(reset(Some(true), "Journey").is_err());
+        assert!(reset(None, "Journey").is_err());
+        assert!(reset(Some(false), MAIN_STORY_KIND).is_err());
+        let Ok(Doing::Play(played)) = reset(Some(false), "Journey") else {
+            panic!("the quest starts again");
+        };
+        assert_eq!(
+            played.choices.fill(RESET_OBJECTIVE_TYPE_INDEX),
+            Some(&Fill::QuestReset(INSTANCE))
         );
     }
 
@@ -3107,20 +3958,11 @@ mod tests {
         ("trial_leave", "as dungeon_leave"),
         ("trigger_area", "the bot reports each area by itself"),
         ("use_device", "as pass_door"),
-        ("war_roster", "as war_board"),
         ("war_signup_list", "as war_board"),
     ];
 
     /// Recipes the bot cannot play yet, with the fact that is missing.
     const NO_CALLER: &[(&str, &str)] = &[
-        (
-            "expedition_leave",
-            "why 7 of 63 retail exits send it is Unknown",
-        ),
-        (
-            "expedition_queue",
-            "what a character needs for the random queue is Unknown",
-        ),
         (
             "furniture_storage",
             "how the client makes the object id of placed furniture is Unknown",
@@ -3131,24 +3973,7 @@ mod tests {
         ),
         (
             "project_take",
-            "how the client picks the missions of a project is Unknown",
-        ),
-        (
-            "siege_pick_up",
-            "no recipe places a siege weapon, and only its owner picks it up",
-        ),
-        (
-            "spectate_stop",
-            "when the client starts to spectate is Unknown",
-        ),
-        (
-            "summoning_circle",
-            "one retail use only; the place of the other team's circle is Unknown",
-        ),
-        ("track_reward", "the track state 4913 has no reader"),
-        (
-            "watch_object_cinematic",
-            "the film value and the quest step are Unknown",
+            "how the client draws the missions of a project from the seed is Unknown",
         ),
     ];
 

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nw_messages::p2p_trade::TradeMessage;
-use nw_messages::player_data::NO_GUILD;
+use nw_messages::player_data::{NO_GUILD, PlayerDataResponseMsg};
 use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
     CHAT_MUTE_CLEARED_TYPE_INDEX, CHAT_MUTE_SET_TYPE_INDEX, ChatMessage, ChatPush,
@@ -24,14 +24,24 @@ use nw_messages::social::group_finder::{
     UPDATE_MEMBER_SUCCESS_TYPE_INDEX,
 };
 use nw_messages::social::states::GuildsState;
+use nw_messages::social::war_requests::{
+    DECLARATION_FAILED_TYPE_INDEX, REQUEST_ERROR_TYPE_INDEX, REQUEST_PENDING_TYPE_INDEX,
+    REQUEST_SUCCESSFUL_TYPE_INDEX, WarPush,
+};
 use nw_messages::{ItemRecord, MemberState, RAW_ID_LEN};
 use uuid::Uuid;
+
+use crate::pairs::ALONE;
 
 /// The chat lines the bot remembers.
 const MOST_LINES: usize = 64;
 
 /// The pushes [`Social::read_push`] reads, besides the chat lines.
-pub const PUSHES: [u64; 19] = [
+pub const PUSHES: [u64; 23] = [
+    DECLARATION_FAILED_TYPE_INDEX,
+    REQUEST_ERROR_TYPE_INDEX,
+    REQUEST_PENDING_TYPE_INDEX,
+    REQUEST_SUCCESSFUL_TYPE_INDEX,
     CHAT_MUTE_SET_TYPE_INDEX,
     CHAT_MUTE_CLEARED_TYPE_INDEX,
     CREATE_GROUP_SUCCESS_TYPE_INDEX,
@@ -97,6 +107,10 @@ pub struct Company {
     members: Vec<String>,
     ranks: Vec<u16>,
     note: String,
+    /// The daily withdrawal limit of the treasury, hundredths of a coin.
+    withdrawal_limit: Option<u64>,
+    /// The bits of the hour the sieges of the company start.
+    siege_hour: Option<u32>,
     /// The companies that invite the bot, each with the character id of the inviter.
     invites: Vec<([u8; RAW_ID_LEN], String)>,
     open_invites: u64,
@@ -108,6 +122,8 @@ impl Company {
             self.members.clear();
             self.ranks.clear();
             self.note.clear();
+            self.withdrawal_limit = None;
+            self.siege_hour = None;
             self.open_invites = 0;
         }
         if let Some(members) = &state.member_ids {
@@ -119,6 +135,8 @@ impl Company {
         if let Some(note) = &state.motd {
             self.note.clone_from(note);
         }
+        self.withdrawal_limit = state.withdrawal_limit.or(self.withdrawal_limit);
+        self.siege_hour = state.siege_hour.map(f32::to_bits).or(self.siege_hour);
         if let Some(invites) = &state.invites {
             self.invites = invites
                 .elements
@@ -143,6 +161,16 @@ impl Company {
     /// The message of the day.
     pub fn note(&self) -> &str {
         &self.note
+    }
+
+    /// The daily withdrawal limit of the treasury, hundredths of a coin.
+    pub const fn withdrawal_limit(&self) -> Option<u64> {
+        self.withdrawal_limit
+    }
+
+    /// Whether the sieges of the company start at `hour`.
+    pub fn sieges_start_at(&self, hour: f32) -> bool {
+        self.siege_hour == Some(hour.to_bits())
     }
 
     /// The company to which `inviter` invites the bot.
@@ -181,6 +209,8 @@ pub struct Finder {
     page: Vec<([u8; RAW_ID_LEN], Vec<String>)>,
     /// The listing whose leader took the bot's application last.
     accepted: Option<[u8; RAW_ID_LEN]>,
+    /// Why the last player the bot invited does not come into its new listing.
+    declined: Option<u8>,
     /// How often each answer came, by its type.
     answers: BTreeMap<u64, u32>,
 }
@@ -202,6 +232,7 @@ impl Finder {
             GroupFinderPush::ApplicationAccepted { group_id, .. } => {
                 self.accepted = Some(group_id);
             }
+            GroupFinderPush::CreateGroupSuccess => self.declined = None,
             GroupFinderPush::ConfirmApplicationInviteSuccess
             | GroupFinderPush::DeclineApplicationInviteSuccess => self.accepted = None,
             _ => {}
@@ -223,6 +254,11 @@ impl Finder {
     /// The listing whose leader took the bot's application, until the bot answers.
     pub const fn accepted(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.accepted
+    }
+
+    /// The reason (`eGroupFinderDeclineReason`) of the last decline since the bot made its listing.
+    pub const fn declined(&self) -> Option<u8> {
+        self.declined
     }
 
     /// How often the answer `type_index` came.
@@ -256,16 +292,26 @@ pub struct Social {
     friends: BTreeSet<String>,
     friend_invites: BTreeSet<String>,
     blocked: BTreeSet<String>,
+    /// The players whose chat the bot mutes.
+    muted: BTreeSet<String>,
+    /// The request id of the last player list, and its characters.
+    found: Option<([u8; RAW_ID_LEN], Vec<String>)>,
     /// The group invites of the bot that have no answer yet.
     invites_out: usize,
     /// The members of each group entity in view.
     groups: BTreeMap<u64, [Fellow; GROUP_SIZE]>,
     finder: Finder,
+    war_answer: Option<WarPush>,
     lines: VecDeque<Line>,
     line_count: u64,
 }
 
 impl Social {
+    /// A player does not come into the listing of the bot, for `reason`.
+    pub const fn invite_declined(&mut self, reason: u8) {
+        self.finder.declined = Some(reason);
+    }
+
     /// The bot plays the character `own`.
     pub fn play_as(&mut self, own: String) {
         self.own = Some(own);
@@ -366,16 +412,48 @@ impl Social {
         }
     }
 
+    /// The last answer to a war declaration.
+    pub const fn war_answer(&self) -> Option<&WarPush> {
+        self.war_answer.as_ref()
+    }
+
+    /// The blocked players, or the ones whose chat is muted.
+    const fn shut_out(&mut self, blocked: bool) -> &mut BTreeSet<String> {
+        if blocked {
+            &mut self.blocked
+        } else {
+            &mut self.muted
+        }
+    }
+
+    /// Reads the answer to a player search.
+    pub fn read_found(&mut self, answer: &PlayerDataResponseMsg) {
+        let characters = answer
+            .players
+            .iter()
+            .map(|player| String::from_utf8_lossy(&player.character).into_owned())
+            .collect();
+        self.found = Some((answer.request, characters));
+    }
+
+    /// Whether the search `request` found `character`.
+    pub fn found(&self, request: &[u8; RAW_ID_LEN], character: &str) -> bool {
+        self.found.as_ref().is_some_and(|(answered, characters)| {
+            answered == request && characters.iter().any(|found| found == character)
+        })
+    }
+
     /// Reads one push of [`PUSHES`].
     pub fn read_push(&mut self, push: SocialPush) {
         match push {
-            SocialPush::Chat(ChatPush::MuteSet(notice)) if notice.social_block => {
-                self.blocked.insert(notice.character);
+            SocialPush::Chat(ChatPush::MuteSet(notice)) => {
+                self.shut_out(notice.social_block).insert(notice.character);
             }
-            SocialPush::Chat(ChatPush::MuteCleared(notice)) if notice.social_block => {
-                self.blocked.remove(&notice.character);
+            SocialPush::Chat(ChatPush::MuteCleared(notice)) => {
+                self.shut_out(notice.social_block).remove(&notice.character);
             }
             SocialPush::GroupFinder(push) => self.finder.read(push),
+            SocialPush::War(push) => self.war_answer = Some(push),
             _ => {}
         }
     }
@@ -425,6 +503,11 @@ impl Social {
         self.blocked.contains(character)
     }
 
+    /// Whether the bot mutes the chat of `character`.
+    pub fn mutes(&self, character: &str) -> bool {
+        self.muted.contains(character)
+    }
+
     /// The group invites of the bot that have no answer yet.
     pub const fn invites_out(&self) -> usize {
         self.invites_out
@@ -438,6 +521,30 @@ impl Social {
                 .find(|fellow| fellow.character.as_deref() == Some(character))?;
             Some((*entity, fellow))
         })
+    }
+
+    /// The players of the own group with a card, the bot included; 0 with no group in view.
+    pub fn group_size(&self) -> usize {
+        self.groups
+            .values()
+            .find(|fellows| {
+                let own = self.own.as_deref();
+                own.is_some()
+                    && fellows
+                        .iter()
+                        .any(|fellow| fellow.character.as_deref() == own)
+            })
+            .map_or(0, |fellows| {
+                fellows
+                    .iter()
+                    .filter(|fellow| fellow.character.is_some())
+                    .count()
+            })
+    }
+
+    /// Whether a group of `size` is whole; a bot alone waits for nobody.
+    pub fn group_is_whole(&self, size: usize) -> bool {
+        size <= ALONE || self.group_size() >= size
     }
 
     /// The Group Finder.
@@ -460,6 +567,13 @@ impl Social {
         })
     }
 
+    /// The player who said the last chat line under the name `name`.
+    pub fn character_of(&self, name: &str) -> Option<&str> {
+        let mut lines = self.lines.iter().rev();
+        let line = lines.find(|line| line.name == name)?;
+        Some(&line.sender)
+    }
+
     /// The name of `character`, from its group or its chat lines.
     pub fn name_of(&self, character: &str) -> Option<&str> {
         let grouped = self.fellow(character).map(|(_, fellow)| &fellow.name);
@@ -477,7 +591,7 @@ mod tests {
     use nw_messages::FacetHeader;
     use nw_messages::items::FullList;
     use nw_messages::p2p_trade::{P2PTradeState, failure};
-    use nw_messages::social::chat::ChatChannel;
+    use nw_messages::social::chat::{ChatChannel, MuteNotice};
     use nw_messages::social::group_data::{FLAG_RAID_ASSISTANT, FULL_PERCENT, GroupMemberView};
 
     use super::*;
@@ -496,6 +610,24 @@ mod tests {
             item_index: ITEM,
             ..ItemRecord::EMPTY_SLOT
         }
+    }
+
+    #[test]
+    fn a_mute_is_no_block_and_ends_alone() {
+        use nw_messages::platform_account::NO_PLATFORM_TYPE;
+
+        let notice = |social_block| MuteNotice {
+            character: PARTNER.to_owned(),
+            platform: NO_PLATFORM_TYPE,
+            platform_id: String::new(),
+            social_block,
+        };
+        let mut social = Social::default();
+        social.read_push(SocialPush::Chat(ChatPush::MuteSet(notice(false))));
+        assert!(social.mutes(PARTNER) && !social.blocks(PARTNER));
+        social.read_push(SocialPush::Chat(ChatPush::MuteSet(notice(true))));
+        social.read_push(SocialPush::Chat(ChatPush::MuteCleared(notice(false))));
+        assert!(!social.mutes(PARTNER) && social.blocks(PARTNER));
     }
 
     #[test]
@@ -567,6 +699,10 @@ mod tests {
         assert_eq!((entity, fellow.role), (9, 3));
         assert_eq!(fellow.flags & FLAG_RAID_ASSISTANT, FLAG_RAID_ASSISTANT);
         assert_eq!(social.name_of(PARTNER), Some("Partner"));
+        assert_eq!(social.group_size(), 0, "the bot is not in it");
+        social.play_as(PARTNER.to_owned());
+        assert_eq!(social.group_size(), 1);
+        assert!(social.group_is_whole(ALONE) && !social.group_is_whole(2));
         social.gone(9);
         assert_eq!(social.fellow(PARTNER), None);
     }

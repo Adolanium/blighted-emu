@@ -262,6 +262,9 @@ pub struct Recipe {
     /// The device of its frames.
     #[serde(default)]
     pub pad: bool,
+    /// The keys the retail player held from before the stretch, by name ([`key_named`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// The retail stretch and the client functions.
     #[serde(default)]
     pub proof: Proof,
@@ -491,15 +494,7 @@ impl Recipe {
             else {
                 continue;
             };
-            let keys = keys
-                .iter()
-                .map(|name| {
-                    key_named(name).ok_or_else(|| RecipeError::Key {
-                        recipe: self.name.clone(),
-                        key: name.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let keys = self.keys_of(keys)?;
             let activity = activity_named(activity).ok_or_else(|| RecipeError::Activity {
                 recipe: self.name.clone(),
                 activity: activity.clone(),
@@ -520,6 +515,33 @@ impl Recipe {
             }
         }
         Ok(frames)
+    }
+
+    /// The keys named `names`.
+    fn keys_of(&self, names: &[String]) -> Result<Vec<ClientKey>, RecipeError> {
+        names
+            .iter()
+            .map(|name| {
+                key_named(name).ok_or_else(|| RecipeError::Key {
+                    recipe: self.name.clone(),
+                    key: name.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The first frame of the recipe that holds a key.
+    pub fn first_press(&self) -> Option<usize> {
+        let mut at = 0_usize;
+        for step in &self.steps {
+            if let Step::Frames { frames, keys, .. } = step {
+                if !keys.is_empty() {
+                    return Some(at);
+                }
+                at += usize::try_from(*frames).unwrap_or(usize::MAX);
+            }
+        }
+        None
     }
 
     /// The sends of the recipe: each type, retail record and the frame it follows.
@@ -830,8 +852,14 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
             reads.len()
         )));
     }
+    let held = match recipe.keys_of(&recipe.held) {
+        Ok(held) => held,
+        Err(error) => return vec![whole(error.to_string())],
+    };
     let mut before = frames.first().map(|frame| {
-        ClientControls::new(frame.controls.device).with_activity(frame.controls.activity)
+        ClientControls::new(frame.controls.device)
+            .with_keys(&held)
+            .with_activity(frame.controls.activity)
     });
     let targets = lock_targets(reads);
     for (index, ((frame, read), target)) in frames.iter().zip(reads).zip(targets).enumerate() {
@@ -997,6 +1025,7 @@ mod tests {
             status: RecipeStatus::Built,
             unknown: None,
             pad: false,
+            held: Vec::new(),
             proof: Proof {
                 ledger: "own/a/ledger.bin".to_owned(),
                 connection: "1:0".to_owned(),
@@ -1047,6 +1076,24 @@ mod tests {
         assert_eq!(check(&recipe, &reads, &[respawn(1_099)]), Vec::new());
         assert_eq!(check(&recipe, &reads, &[respawn(1_100)]).len(), 1);
         assert_eq!(check(&recipe, &reads, &[respawn(1_065)]).len(), 1);
+    }
+
+    #[test]
+    fn a_stretch_that_starts_in_a_run_passes_with_the_held_key_only() {
+        let still = ClientControls::new(InputDevice::Keys);
+        let run = still.clone().with_keys(&[ClientKey::Forward]);
+        // the stretch starts after the frame that presses the key
+        let reads = read_frames(&[
+            frame_of(1, 1_000, &run, &still),
+            frame_of(2, 1_033, &run, &run),
+        ])
+        .split_off(1);
+        let mut recipe = recipe_of(draft(&reads, &[]));
+        assert_eq!(check(&recipe, &reads, &[]).len(), 1);
+        recipe.held = vec![key_name(ClientKey::Forward)];
+        assert_eq!(check(&recipe, &reads, &[]), Vec::new());
+        recipe.held = vec!["NoKey".to_owned()];
+        assert_eq!(check(&recipe, &reads, &[]).len(), 1);
     }
 
     #[test]

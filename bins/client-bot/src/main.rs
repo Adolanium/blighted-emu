@@ -188,6 +188,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 pad: reads
                     .first()
                     .is_some_and(|read| read.controls.device == nw_messages::InputDevice::Pad),
+                held: Vec::new(),
                 proof: client_bot::recipe::Proof {
                     ledger,
                     connection: format!("{}:{}", connection.context, connection.number),
@@ -236,6 +237,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let kit = kit
         .with_group_size(config.fleet.group_size)
         .with_tour(config.fleet.tour)
+        .with_dungeon_vote(config.fleet.dungeon_vote)
         .with_duet(config.fleet.together)?
         .with_games(
             config.fleet.match_kinds()?,
@@ -252,11 +254,16 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
             scripts,
             &config.captures_dir.join(walk),
             config.fleet.dungeon_runs,
+            config.fleet.dungeon_difficulty,
         )?,
         None => kit,
     };
     let kit = match config.fleet.quest_pick()? {
         Some((guide, pick)) => kit.with_quests(guide, &pick)?,
+        None => kit,
+    };
+    let kit = match &config.fleet.hit_volumes_file {
+        Some(path) => kit.with_hit_volumes(path)?,
         None => kit,
     };
     let kit = Arc::new(

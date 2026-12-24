@@ -3,18 +3,26 @@
 //! trading post's answers tell it: the storages it asked for, its houses, its company, its camp,
 //! its orders, its titles, its season and its war sign-ups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::appearance::{LOOK_CHOICES, PlayerLook};
 use nw_messages::contracts::{Contract, ContractMessage, status};
+use nw_messages::entitlement_state::{ENTITLEMENT_TYPE_INDEX, EntitlementState};
 use nw_messages::facet::component;
+use nw_messages::inventories::ServiceInventory;
 use nw_messages::item_calls::ContainerRef;
+use nw_messages::mount::{DYE_CHANNELS, MountCustomization};
+use nw_messages::paperdoll::Loadout;
 use nw_messages::player_data::NO_GUILD;
+use nw_messages::reward_track::{REWARD_TRACK_TYPE_INDEX, RewardTrackState, RolledReward};
 use nw_messages::seasons::{
     SEASONS_REWARDS_TYPE_INDEX, SeasonsMessage, SeasonsRewardsState, response,
 };
 use nw_messages::travel::TravelServerMsg;
 use nw_messages::travel_states::{NO_PHASED_ENTITY, OwnedHouse};
-use nw_messages::war_roster::SignupData;
+use nw_messages::war_roster::{RosterPlayer, SignupData};
+use nw_messages::war_signup::{RosterPlace, SignupEntry, WarPlayer};
 use nw_messages::{ItemRecord, MemberState, RAW_ID_LEN, Reader, facet_of_raw_id};
 
 /// The status of an interaction the server took (Observed: 1 in the answers to 351 retail uses of
@@ -22,6 +30,8 @@ use nw_messages::{ItemRecord, MemberState, RAW_ID_LEN, Reader, facet_of_raw_id};
 const INTERACTION_TAKEN: u8 = 1;
 /// The result of a furniture call that was carried out.
 const FURNITURE_DONE: u8 = 0;
+/// The inventory of the account's skins (Observed: at the login of 206 retail sessions).
+const SKIN_COLLECTION: &str = "SkinCollection";
 /// The columns of a season card.
 const CARD_COLUMNS: u8 = 4;
 /// The squares of a season card.
@@ -46,6 +56,8 @@ pub enum Sign {
     WornItems,
     /// The own home points.
     HomePoints,
+    /// The hidden skins of the own paperdoll.
+    HiddenSkins,
     /// The start of a travel to a house.
     HomeTravel,
     /// The flag of the matchmaking that the group's activity is made ready.
@@ -54,6 +66,43 @@ pub enum Sign {
     Interaction,
     /// A state of an encounter in view.
     Encounter,
+}
+
+/// The own track of player-against-player rewards, as its own state (4913) tells it.
+#[derive(Debug, Default)]
+pub struct RewardTrack {
+    rolled: Vec<RolledReward>,
+    taken: Vec<u8>,
+}
+
+impl RewardTrack {
+    fn read(&mut self, state: &RewardTrackState) {
+        if let Some(rolled) = &state.rolled {
+            rolled.apply_to(&mut self.rolled);
+        }
+        if let Some(taken) = &state.selected {
+            taken.apply_to(&mut self.taken);
+        }
+    }
+
+    /// Whether the character took the reward at `slot`.
+    pub fn took(&self, slot: u8) -> bool {
+        self.taken.contains(&slot)
+    }
+
+    /// The slot and the reward (CRC-32 of its lowercase id) of each reward of a stage that the
+    /// character took none of (`pvptrack.luac` lines 480, `UpdateItems`, and 615,
+    /// `ComputeAvailableCheckpoints`).
+    pub fn open_rewards(&self) -> impl Iterator<Item = (u8, u32)> {
+        let slots = || (0_u8..).zip(&self.rolled);
+        let done: BTreeSet<u8> = slots()
+            .filter(|(slot, _)| self.took(*slot))
+            .map(|(_, reward)| reward.stage)
+            .collect();
+        slots()
+            .filter(move |(_, reward)| reward.reward != 0 && !done.contains(&reward.stage))
+            .map(|(slot, reward)| (slot, reward.reward))
+    }
 }
 
 /// The own season card and season pass, as the own season state tells them.
@@ -163,9 +212,11 @@ pub struct Holdings {
     /// The titles the character may show, and the one it shows (0: none).
     titles: Vec<u32>,
     title: Option<u32>,
+    pronoun: Option<u8>,
     /// Whether the character spent attribute points.
     spent_attributes: bool,
     season: Season,
+    reward_track: RewardTrack,
     /// The camp of the character that stands.
     camp: Option<[u8; RAW_ID_LEN]>,
     camp_skin: Option<u32>,
@@ -181,8 +232,24 @@ pub struct Holdings {
     queues: Vec<u32>,
     /// The wars the character is signed up for, by territory.
     signups: BTreeMap<u16, SignupData>,
+    /// The roster of the own army, by group and slot.
+    roster: BTreeMap<(u8, u8), RosterPlayer>,
+    /// Whether standby players take a free place of the own army.
+    backfill: Option<bool>,
+    /// The signed-up players of the list page that came last.
+    applicants: Vec<WarPlayer>,
     /// The last territory whose access the server named, and that access.
     access: Option<(u16, u32)>,
+    /// The own gear sets, by set number.
+    loadouts: Vec<Loadout>,
+    /// The own mounts with a dye or a name.
+    mounts: Vec<MountCustomization>,
+    /// The skins of the account's collection (CRC-32 of each lowercase appearance id).
+    skins: BTreeSet<u32>,
+    /// How much the account has of each entitlement (CRC-32 of its lowercase tag).
+    entitlements: BTreeMap<u32, u32>,
+    /// The choices of the own look that came.
+    look: [Option<u8>; LOOK_CHOICES],
     /// How often each sign came.
     signs: BTreeMap<Sign, u32>,
 }
@@ -209,12 +276,21 @@ impl Holdings {
         match state {
             MemberState::Paperdoll(paperdoll) => {
                 if let Some(owner) = &paperdoll.owner {
-                    if owner.loadouts.is_some() {
+                    if let Some(loadouts) = &owner.loadouts {
+                        loadouts.apply_to(&mut self.loadouts);
                         self.came(Sign::Loadouts);
                     }
                     if owner.visible_items.is_some() {
                         self.came(Sign::WornItems);
                     }
+                    if owner.hide_skins.is_some() {
+                        self.came(Sign::HiddenSkins);
+                    }
+                }
+            }
+            MemberState::Mount(mount) => {
+                if let Some(mounts) = &mount.persistent {
+                    self.mounts.clone_from(&mounts.elements);
                 }
             }
             MemberState::PlayerHome(home) if home.home_points.is_some() => {
@@ -251,8 +327,27 @@ impl Holdings {
                 if let Some(signups) = &interactor.signups {
                     signups.apply_to(&mut self.signups);
                 }
+                // an empty slot has two empty texts
+                for (place, player) in &interactor.players {
+                    if player.player.character.is_empty() {
+                        self.roster.remove(place);
+                    } else {
+                        self.roster.insert(*place, player.clone());
+                    }
+                }
+                if let Some(backfill) = interactor.backfill {
+                    self.backfill = Some(backfill != 0);
+                }
             }
-            MemberState::Social(social) => self.title = social.title.or(self.title),
+            MemberState::Appearance(appearance) => {
+                for (own, sent) in self.look.iter_mut().zip(appearance.choices) {
+                    *own = sent.or(*own);
+                }
+            }
+            MemberState::Social(social) => {
+                self.title = social.title.or(self.title);
+                self.pronoun = social.pronoun.or(self.pronoun);
+            }
             MemberState::Attributes(attributes) => {
                 if let Some(points) = &attributes.persistent {
                     self.spent_attributes = points.spent.iter().any(|(_, points)| *points > 0);
@@ -264,6 +359,30 @@ impl Holdings {
             } => {
                 if let Ok(season) = SeasonsRewardsState::read(&mut Reader::new(body)) {
                     self.season.read(&season);
+                }
+            }
+            MemberState::Recorded {
+                class: REWARD_TRACK_TYPE_INDEX,
+                body,
+            } => {
+                if let Ok(track) = RewardTrackState::read(&mut Reader::new(body)) {
+                    self.reward_track.read(&track);
+                }
+            }
+            MemberState::Recorded {
+                class: ENTITLEMENT_TYPE_INDEX,
+                body,
+            } => {
+                if let Ok(EntitlementState {
+                    balances: Some(balances),
+                    ..
+                }) = EntitlementState::read(&mut Reader::new(body))
+                {
+                    self.entitlements = balances
+                        .elements
+                        .iter()
+                        .map(|balance| (balance.tag, balance.amount))
+                        .collect();
                 }
             }
             MemberState::Camping(camping) => {
@@ -280,6 +399,54 @@ impl Holdings {
             }
             _ => {}
         }
+    }
+
+    /// Reads one page of an inventory of the inventory service: the collection adds its skins.
+    pub fn read_inventory(&mut self, inventory: &ServiceInventory) {
+        if inventory.key.kind == SKIN_COLLECTION {
+            self.skins.extend(
+                inventory
+                    .items
+                    .iter()
+                    .filter_map(|item| item.id.parse::<u32>().ok()),
+            );
+        }
+    }
+
+    /// The own pronoun type.
+    pub const fn pronoun(&self) -> Option<u8> {
+        self.pronoun
+    }
+
+    /// The skins of the account's collection.
+    pub const fn skins(&self) -> &BTreeSet<u32> {
+        &self.skins
+    }
+
+    /// How much the account has of the entitlement `tag`.
+    pub fn entitlement(&self, tag: &str) -> u32 {
+        self.entitlements
+            .get(&lowercase_crc32(tag))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The own look, once every choice came.
+    pub fn look(&self) -> Option<PlayerLook> {
+        let mut choices = [0; LOOK_CHOICES];
+        for (choice, own) in choices.iter_mut().zip(self.look) {
+            *choice = own?;
+        }
+        Some(PlayerLook::of_choices(choices))
+    }
+
+    /// The colors of the mount `mount` (CRC-32 of its lowercase id): none for a mount that the
+    /// character gave no color.
+    pub fn mount_dye(&self, mount: u32) -> [u8; DYE_CHANNELS] {
+        self.mounts
+            .iter()
+            .find(|own| own.mount_id == mount)
+            .map_or([0; DYE_CHANNELS], |own| own.dye)
     }
 
     /// Counts one message of the type `type_index`.
@@ -382,6 +549,34 @@ impl Holdings {
             .find(|item| item.quantity > 0 && item.instance == *instance)
     }
 
+    /// The own gear set of the number `loadout`, once its state came.
+    pub fn loadout(&self, loadout: u8) -> Option<&Loadout> {
+        self.loadouts.get(usize::from(loadout))
+    }
+
+    /// The owned-items key of the item that the own gear set `loadout` holds for the paperdoll
+    /// slot `slot`.
+    pub fn loadout_key(&self, loadout: u8, slot: u32) -> Option<u16> {
+        let set = self.loadout(loadout)?;
+        let (_, key) = set.slots.iter().find(|(at, _)| *at == slot)?;
+        Some(*key)
+    }
+
+    /// Whether an own gear set holds the item of the owned-items key `key`.
+    pub fn loadouts_hold(&self, key: u16) -> bool {
+        self.loadouts
+            .iter()
+            .any(|set| set.slots.iter().any(|(_, held)| *held == key))
+    }
+
+    /// The name the character gave the mount `mount` (CRC-32 of its lowercase id).
+    pub fn mount_name(&self, mount: u32) -> Option<&[u8]> {
+        self.mounts
+            .iter()
+            .find(|own| own.mount_id == mount)
+            .map(|own| own.name.as_slice())
+    }
+
     /// The own houses.
     pub fn houses(&self) -> &[OwnedHouse] {
         &self.houses
@@ -410,6 +605,32 @@ impl Holdings {
     /// Whether the character spent attribute points.
     pub const fn spent_attributes(&self) -> bool {
         self.spent_attributes
+    }
+
+    /// Holdings whose reward track has `rewards` (the CRC-32 of the id and the stage) and the
+    /// `taken` slots.
+    #[cfg(test)]
+    pub(crate) fn with_reward_track(rewards: &[(u32, u8)], taken: &[u8]) -> Self {
+        let rolled = rewards
+            .iter()
+            .map(|(reward, stage)| RolledReward {
+                reward: *reward,
+                stage: *stage,
+                ..RolledReward::default()
+            })
+            .collect();
+        Self {
+            reward_track: RewardTrack {
+                rolled,
+                taken: taken.to_vec(),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The track of player-against-player rewards.
+    pub const fn reward_track(&self) -> &RewardTrack {
+        &self.reward_track
     }
 
     /// The season card and the season pass.
@@ -442,6 +663,53 @@ impl Holdings {
         &self.signups
     }
 
+    /// Holdings of a player whose army has `roster`, with the signed-up players `applicants`.
+    #[cfg(test)]
+    pub(crate) fn with_army(
+        roster: BTreeMap<(u8, u8), RosterPlayer>,
+        applicants: Vec<WarPlayer>,
+    ) -> Self {
+        Self {
+            roster,
+            applicants,
+            ..Self::default()
+        }
+    }
+
+    /// The player on the roster of the own army with this character id, and its place.
+    pub fn roster_place(&self, character: &str) -> Option<(RosterPlace, &RosterPlayer)> {
+        self.roster
+            .iter()
+            .find(|(_, own)| own.player.character == character)
+            .map(|((group, slot), own)| {
+                let place = RosterPlace {
+                    group: u32::from(*group),
+                    slot: u32::from(*slot),
+                };
+                (place, own)
+            })
+    }
+
+    /// The player at a place of the roster of the own army.
+    pub fn roster_player(&self, group: u8, slot: u8) -> Option<&RosterPlayer> {
+        self.roster.get(&(group, slot))
+    }
+
+    /// Whether standby players take a free place of the own army.
+    pub const fn backfill(&self) -> Option<bool> {
+        self.backfill
+    }
+
+    /// The signed-up players of the list page that came last.
+    pub fn applicants(&self) -> &[WarPlayer] {
+        &self.applicants
+    }
+
+    /// Takes a page of the signed-up players.
+    pub fn read_signup_list(&mut self, entries: Vec<SignupEntry>) {
+        self.applicants = entries.into_iter().map(|entry| entry.player).collect();
+    }
+
     /// The access of the character to `territory`, when the server named that territory last.
     pub fn access(&self, territory: u16) -> Option<u32> {
         self.access
@@ -452,6 +720,11 @@ impl Holdings {
     /// The camp skin in use.
     pub const fn camp_skin(&self) -> Option<u32> {
         self.camp_skin
+    }
+
+    /// The id of the own company.
+    pub const fn company_id(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.company
     }
 
     /// Whether the character is in a company.
@@ -481,7 +754,7 @@ mod tests {
     use nw_messages::items::FullList;
     use nw_messages::keyed_list::{KeyedList, MapChange};
     use nw_messages::loot::GlobalStorageState;
-    use nw_messages::social::states::GuildsState;
+    use nw_messages::social::states::{GuildsState, SocialState};
     use nw_messages::travel_states::{PLAYER_HOUSING_TYPE_INDEX, PlayerHousingState};
     use nw_messages::war_roster::TerritoryInteractorState;
     use nw_messages::war_signup::SIDE_DEFENDER;
@@ -513,6 +786,15 @@ mod tests {
             value: None,
         }])));
         assert_eq!(held.stored(&STACK), None);
+    }
+
+    /// A stage gives one of its rewards.
+    #[test]
+    fn a_taken_reward_closes_its_stage() {
+        let held = Holdings::with_reward_track(&[(5, 1), (6, 1), (7, 2), (0, 2)], &[1]);
+        let track = held.reward_track();
+        assert!(track.took(1) && !track.took(0));
+        assert_eq!(track.open_rewards().collect::<Vec<_>>(), [(2, 7)]);
     }
 
     /// The own season states of `Hive_Seasons_Rewards` at 23.896, 38.298, 42.198 and 42.598 s:
@@ -617,6 +899,43 @@ mod tests {
         assert_eq!(held.signs(Sign::Interaction), 0);
         held.read_interaction(INTERACTION_TAKEN);
         assert_eq!(held.signs(Sign::Interaction), 1);
+    }
+
+    #[test]
+    fn a_roster_place_holds_its_player_until_it_is_empty() {
+        const PLACE: (u8, u8) = (2, 3);
+        let mut player = RosterPlayer::default();
+        player.player.character = "one".to_owned();
+        let state = |player: RosterPlayer, backfill| {
+            MemberState::TerritoryInteractor(Box::new(TerritoryInteractorState {
+                players: vec![(PLACE, player)],
+                backfill,
+                ..TerritoryInteractorState::default()
+            }))
+        };
+        let mut held = Holdings::default();
+        held.read(&state(player.clone(), Some(1)));
+        assert_eq!(held.roster_player(PLACE.0, PLACE.1), Some(&player));
+        assert!(held.roster_place("one").is_some() && held.roster_place("two").is_none());
+        assert_eq!(held.backfill(), Some(true));
+        held.read(&state(RosterPlayer::default(), None));
+        assert_eq!(held.roster_player(PLACE.0, PLACE.1), None);
+        assert_eq!(held.backfill(), Some(true), "no word of it changes nothing");
+    }
+
+    #[test]
+    fn the_pronoun_stays_until_another_comes() {
+        const PRONOUN: u8 = 2;
+        let state = |pronoun| {
+            MemberState::Social(SocialState {
+                pronoun,
+                ..SocialState::default()
+            })
+        };
+        let mut held = Holdings::default();
+        held.read(&state(Some(PRONOUN)));
+        held.read(&state(None));
+        assert_eq!(held.pronoun(), Some(PRONOUN));
     }
 
     #[test]

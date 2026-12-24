@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nw_formats::hit_volumes::HitVolumes;
 use nw_formats::player_builds::PlayerBuilds;
 use nw_formats::quest_guide::QuestGuide;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
@@ -34,12 +35,13 @@ use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
 use crate::hang::Hang;
 use crate::matches::{Match, MatchKind};
-use crate::pairs::{PAIR_SIZE, Pairs};
+use crate::pairs::{ALONE, PAIR_SIZE, Pairs};
 use crate::quest::{LevelGuides, Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, read_recipes, retail_head};
 use crate::sends::PreparedSends;
 use crate::setup::{Setup, teleport_line};
 use crate::sight::{Posts, Sight};
+use crate::store::Catalog;
 use crate::verdict::{Judge, Played};
 use crate::war::War;
 use crate::wardrobe::Wardrobe;
@@ -114,6 +116,10 @@ pub struct Kit {
     pub dungeon: Option<(String, Route)>,
     /// How many dungeon runs each bot plays; 0: again and again.
     pub dungeon_runs: u32,
+    /// The mutation difficulty of each bot's dungeon runs; 0: normal runs.
+    pub dungeon_difficulty: u8,
+    /// Whether each group leaves its dungeon runs by a vote.
+    pub dungeon_vote: bool,
     /// The quest guide of each level and the objective ids each bot plays, when the fleet plays quests; no ids:
     /// each bot picks its quests itself.
     pub quests: Option<(Arc<LevelGuides>, Vec<String>)>,
@@ -131,6 +137,8 @@ pub struct Kit {
     pub builds: Vec<Build>,
     /// The table the bots know their items by ([`Wardrobe`]).
     pub items: Option<Arc<PlayerBuilds>>,
+    /// What their blunderbusses hit.
+    pub hit_volumes: Option<Arc<HitVolumes>>,
     /// The seed of the bots' builds and fights: seat `n` uses `seed + n`.
     pub seed: u64,
 }
@@ -222,6 +230,7 @@ impl Kit {
             start_at: None,
             builds: Vec::new(),
             items: None,
+            hit_volumes: None,
             seed: 0,
             tour: false,
             visits: Vec::new(),
@@ -231,6 +240,8 @@ impl Kit {
             war: None,
             dungeon: None,
             dungeon_runs: 1,
+            dungeon_difficulty: 0,
+            dungeon_vote: false,
             quests: None,
             ways: None,
         })
@@ -241,6 +252,13 @@ impl Kit {
     #[must_use]
     pub fn with_group_size(mut self, size: usize) -> Self {
         self.pairs = Pairs::new(size);
+        self
+    }
+
+    /// This kit with groups that leave their dungeon runs by a vote, or that play them.
+    #[must_use]
+    pub const fn with_dungeon_vote(mut self, votes: bool) -> Self {
+        self.dungeon_vote = votes;
         self
     }
 
@@ -258,6 +276,7 @@ impl Kit {
         scripts: &Path,
         walk_ledger: &Path,
         runs: u32,
+        difficulty: u8,
     ) -> Result<Self, String> {
         if !matches!(self.then, Some(Then::Hunt(hunt)) if hunt.goals == GoalSource::Dungeon) {
             return Err("a dungeon run needs goals = \"dungeon\"".to_owned());
@@ -277,6 +296,7 @@ impl Kit {
         let route = Route::read(scripts, game_mode_id, walk_ledger)?;
         self.dungeon = Some((game_mode_id.to_owned(), route));
         self.dungeon_runs = runs;
+        self.dungeon_difficulty = difficulty;
         Ok(self)
     }
 
@@ -388,6 +408,19 @@ impl Kit {
         Ok(self)
     }
 
+    /// This kit with the hit volumes of the file `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the file does not read.
+    pub fn with_hit_volumes(mut self, path: &Path) -> Result<Self, String> {
+        let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+        let text = std::fs::read(path).map_err(|error| failed(&error))?;
+        let volumes = serde_json::from_slice(&text).map_err(|error| failed(&error))?;
+        self.hit_volumes = Some(Arc::new(volumes));
+        Ok(self)
+    }
+
     /// This kit whose bots do the tour when `tour` says so.
     #[must_use]
     pub const fn with_tour(mut self, tour: bool) -> Self {
@@ -430,12 +463,16 @@ impl Kit {
 
     /// The games of bot `seat`, in order.
     fn games(&self, seat: usize) -> Vec<Game> {
-        let grouped = !self.partner_course.is_empty();
+        let group_size = if self.partner_course.is_empty() {
+            ALONE
+        } else {
+            self.pairs.size()
+        };
         let leads = self.pairs.leads(seat);
         let matches = self
             .matches
             .iter()
-            .map(|kind| Game::Match(Match::new(*kind, grouped)));
+            .map(|kind| Game::Match(Match::new(*kind, group_size)));
         let war = self.war.map(|war| {
             let attacks = (war.side == WarSide::Attacker) == (leads || war.one_side);
             let side = if attacks {
@@ -448,7 +485,7 @@ impl Kit {
         let visits = self
             .visits
             .iter()
-            .map(|mode| Game::Visit(Visit::new(mode, grouped)));
+            .map(|mode| Game::Visit(Visit::new(mode, group_size)));
         let Outings {
             world_events,
             elite_chests,
@@ -482,6 +519,9 @@ impl Kit {
             .seed
             .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
         brain.fight_with(seat_seed);
+        if let Some(volumes) = &self.hit_volumes {
+            brain.shoot_at(Arc::clone(volumes));
+        }
         if let Some(table) = &self.items {
             brain.keep(Wardrobe::new(Arc::clone(table), seat_seed));
         }
@@ -505,9 +545,14 @@ impl Kit {
             brain.find_ways(finder.clone(), seat_seed);
         }
         if let Some((game_mode, route)) = &self.dungeon {
-            brain.run(
-                Run::new(game_mode, self.pairs.size() > 1, route.clone()).times(self.dungeon_runs),
-            );
+            let run = Run::new(game_mode, self.pairs.size(), route.clone())
+                .times(self.dungeon_runs)
+                .mutated(self.dungeon_difficulty);
+            brain.run(if self.dungeon_vote {
+                run.left_by_vote(self.pairs.leads(seat))
+            } else {
+                run
+            });
         }
         brain.play_games(self.games(seat));
         let build = self.builds.get(seat).cloned();
@@ -525,7 +570,7 @@ impl Kit {
             areas: self
                 .quests
                 .as_ref()
-                .map(|(guides, _)| Areas::new(Arc::clone(guides)))
+                .map(|(guides, _)| Areas::new(Arc::clone(guides), seat_seed))
                 .unwrap_or_default(),
             connected_ms: 0,
             now_ms: 0,
@@ -615,6 +660,14 @@ impl FleetBot for LightBot {
             self.kit.pairs.admit(self.seat, character.to_owned());
             self.body.world_mut().play_as(character.to_owned());
         }
+    }
+
+    fn wants_store(&self) -> bool {
+        self.kit.tour
+    }
+
+    fn read_store(&mut self, store: Result<Catalog, String>) {
+        self.body.world_mut().read_store(store);
     }
 
     fn tick(
@@ -714,7 +767,11 @@ impl FleetBot for LightBot {
                 .map(Quester::tour_lines)
                 .unwrap_or_default(),
             games: self.brain.games().iter().map(Game::line).collect(),
-            dungeon: self.brain.dungeon().map(Run::lines).unwrap_or_default(),
+            dungeon: {
+                let mut lines = self.brain.dungeon().map(Run::lines).unwrap_or_default();
+                lines.extend(self.brain.chest_lines());
+                lines
+            },
             reconnects: self.brain.reconnects().to_vec(),
             quests: self
                 .brain
@@ -722,6 +779,7 @@ impl FleetBot for LightBot {
                 .map(|quester| {
                     let mut lines = quester.lines().to_vec();
                     lines.extend(quester.gates().leads().map(str::to_owned));
+                    lines.extend(quester.errand_lines());
                     lines.extend(quester.in_hand());
                     lines
                 })

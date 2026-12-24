@@ -190,7 +190,7 @@ impl Events {
         if let Some(at) = foe {
             return QuestNext::Fight { at };
         }
-        let left = world.whole_object_of(here, (place, EVENT_AREA_M), |asset| {
+        let left = world.whole_object_of(here, (place, EVENT_AREA_M), |asset, _| {
             guide.event_objects.get(&hex(asset)).map(String::as_str)
         });
         left.and_then(|(at, gatherable)| errands.gather_at(scene, gatherable, at).ok())

@@ -21,7 +21,11 @@ use nw_messages::p2p_trade::{
     OfferedStack, UPDATE_OFFERED_COIN_TYPE_INDEX, UPDATE_OFFERED_ITEMS_TYPE_INDEX, failure,
 };
 use nw_messages::social::SocialCall;
-use nw_messages::social::chat::{ChatCall, ChatChannel, SEND_CHAT_MESSAGE_TYPE_INDEX};
+use nw_messages::social::chat::{
+    CLEAR_CHAT_MUTE_TYPE_INDEX, ChatCall, ChatChannel, SEND_CHAT_MESSAGE_TYPE_INDEX,
+    SET_CHAT_MUTE_TYPE_INDEX,
+};
+use nw_messages::social::group_calls::ADD_FINDER_MEMBER_TYPE_INDEX;
 use nw_messages::social::group_data::{
     CHOOSABLE_ROLES, FLAG_RAID_ASSISTANT, FLAG_RAID_LEADER, PingData,
 };
@@ -47,7 +51,7 @@ use nw_messages::social::guilds::{
 };
 use nw_messages::social::players::{
     CLEAR_SOCIAL_BLOCK_TYPE_INDEX, FRIEND_STATUS_CHANGE_TYPE_INDEX, PlayerCall,
-    SET_SOCIAL_BLOCK_TYPE_INDEX,
+    SEARCH_PLAYERS_TYPE_INDEX, SET_SOCIAL_BLOCK_TYPE_INDEX,
 };
 
 use crate::brain::distance;
@@ -58,7 +62,7 @@ use crate::sends::Fill;
 use crate::social::Finder;
 use crate::tour::{
     ActOf, COMPANY_NOTE, Doing, Notes, Visit, bag_stack, company, company_create, company_deposit,
-    company_leave, company_message, company_withdraw, own_place, play, result,
+    company_leave, company_message, company_withdraw, own_place, play, request_id, result,
 };
 use crate::world::World;
 
@@ -413,8 +417,33 @@ const STOPS: &[Stop] = &[
         second: ALONE,
     },
     Stop {
+        name: "listing invite",
+        first: &[
+            finder_create,
+            finder_listed,
+            finder_add,
+            finder_joined,
+            finder_out,
+        ],
+        second: &[
+            finder_accepted,
+            finder_confirm,
+            finder_answered::<CONFIRM_APPLICATION_INVITE_SUCCESS_TYPE_INDEX>,
+        ],
+    },
+    Stop {
+        name: "alone after the listing invite",
+        first: ALONE,
+        second: ALONE,
+    },
+    Stop {
         name: "block",
         first: &[block, blocked, unblock, unblocked],
+        second: &[],
+    },
+    Stop {
+        name: "mute",
+        first: &[mute, muted, unmute, unmuted],
         second: &[],
     },
     Stop {
@@ -428,11 +457,21 @@ const STOPS: &[Stop] = &[
         second: CHAT,
     },
     Stop {
+        name: "player search",
+        first: &[search],
+        second: &[search],
+    },
+    Stop {
         name: "duel",
         first: &[near, duel_ask, duel_on, duel_fight],
         second: &[near, duel_accept, duel_on, duel_fight],
     },
 ];
+
+/// The last byte of a mute and of its end (retail: 0 in all 3 calls).
+const MUTE_FLAG: u8 = 0;
+/// The most players a search asks for (retail: 25 in 16 of 20 searches, 1 in the others).
+const SEARCH_LIMIT: u32 = 25;
 
 /// The lines both bots say and hear.
 const CHAT: &[ActOf] = &[
@@ -1201,6 +1240,27 @@ fn finder_listed(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> 
     Ok(result(scene, notes, seen, "the listing was not made"))
 }
 
+/// The leader invites the partner straight into its listing (`directInvite` of
+/// `playerflyouthandler.luac`).
+fn finder_add(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let member = Fill::Character(partner(notes)?);
+    Ok(play(
+        "finder_add",
+        vec![(ADD_FINDER_MEMBER_TYPE_INDEX, member)],
+    ))
+}
+
+/// The partner took the invite. The server confirms the call also when it declines the invite right
+/// after (CAP-0050 1793933037034 ms).
+fn finder_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    match scene.world.social().finder().declined() {
+        Some(reason) => Err(format!(
+            "the listing invite was declined for reason {reason}"
+        )),
+        None => partner_played::<CONFIRM, 1>(scene, notes),
+    }
+}
+
 fn finder_subscribe(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(finder(scene, notes, "finder_subscribe", Vec::new()))
 }
@@ -1390,6 +1450,43 @@ fn unblocked(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(result(scene, notes, seen, "the partner is still blocked"))
 }
 
+fn mute(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let call = SocialCall::Chat(ChatCall::SetMute {
+        character: partner(notes)?,
+        flag: MUTE_FLAG,
+    });
+    Ok(social("player_mute", SET_CHAT_MUTE_TYPE_INDEX, call))
+}
+
+fn muted(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = scene.world.social().mutes(&partner(notes)?);
+    Ok(result(scene, notes, seen, "the partner is not muted"))
+}
+
+fn unmute(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let call = SocialCall::Chat(ChatCall::ClearMute {
+        character: partner(notes)?,
+        flag: MUTE_FLAG,
+    });
+    Ok(social("player_unmute", CLEAR_CHAT_MUTE_TYPE_INDEX, call))
+}
+
+fn unmuted(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let seen = !scene.world.social().mutes(&partner(notes)?);
+    Ok(result(scene, notes, seen, "the partner is still muted"))
+}
+
+/// The bot searches the partner by its name; the judge wants the partner in the answer.
+fn search(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let name = partner_name(scene, notes)?;
+    let call = SocialCall::Player(PlayerCall::Search {
+        request: request_id(scene)?,
+        name,
+        limit: SEARCH_LIMIT,
+    });
+    Ok(social("player_search", SEARCH_PLAYERS_TYPE_INDEX, call))
+}
+
 /// The friend request `request` about the partner.
 fn friend(notes: &Notes, recipe: &'static str, request: u32) -> Result<Doing, String> {
     let call = SocialCall::Player(PlayerCall::Friend {
@@ -1438,11 +1535,16 @@ fn say<const CHANNEL: u32>(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String
     Ok(say_in(CHANNEL, String::new()))
 }
 
-/// The whisper names the partner as the partner's own lines do.
-fn whisper(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+/// The name of the partner, as its own lines give it.
+fn partner_name(scene: &Scene<'_>, notes: &Notes) -> Result<String, String> {
     let name = scene.world.social().name_of(&partner(notes)?);
-    let name = name.ok_or("the name of the partner is not known")?;
-    Ok(say_in(WHISPER, name.to_owned()))
+    Ok(name
+        .ok_or("the name of the partner is not known")?
+        .to_owned())
+}
+
+fn whisper(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    Ok(say_in(WHISPER, partner_name(scene, notes)?))
 }
 
 /// The line of the partner in the channel `CHANNEL` came in this stop.

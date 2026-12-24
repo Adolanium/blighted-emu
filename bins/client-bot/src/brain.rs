@@ -15,24 +15,30 @@
 //!   [`Run`] plays the way in after its course, hunts inside and plays the way out.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
+use nw_formats::hit_volumes::HitVolumes;
 use nw_messages::client_input::{DOOR_PASS_KIND, INPUT_RATE_HZ};
 use nw_messages::facet::INITIATE_SALVAGE_TYPE_INDEX;
 use nw_messages::item_calls::USE_ITEM_TYPE_INDEX;
+use nw_messages::spreadshot::SPREADSHOT_REQUEST_TYPE_INDEX;
 use nw_messages::travel::{FAST_TRAVEL_LANDMARK_TYPE_INDEX, LandmarkRef};
 use nw_messages::{ClientControls, ClientKey, InputDevice};
 use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::{aim_at, yaw_toward};
+use crate::catacombs::Delve;
 use crate::chests::ChestRun;
 use crate::detour::Detour;
 use crate::dress::{Dress, bag_place};
 use crate::duet::Duet;
-use crate::dungeon::{ROUTE_ARRIVE_M, Route, Run, RunNext};
+use crate::dungeon::{ROUTE_ARRIVE_M, Route, Run, RunNext, Stage, WayIn};
 use crate::errand::{ObjectUse, Scene};
 use crate::events::Events;
 use crate::fight::{Fight, Hands, Press};
+use crate::instance_chests::InstanceChests;
+use crate::leave_vote;
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
 use crate::matches::Match;
 use crate::pairs::{Partner, Post};
@@ -40,6 +46,8 @@ use crate::quest::{ItemAct, KILL_AREA_M, QuestNext, Quester, flat};
 use crate::recipe::Recipe;
 use crate::rescue::Rescue;
 use crate::sends::{Choices, Fill, Known, Need, PreparedSends};
+use crate::spectator::Spectator;
+use crate::spread::{SPREAD_SHOT_RECIPE, Shell, ShotPlan};
 use crate::travel::{Travel, Traveller};
 use crate::war::War;
 use crate::wardrobe::Wardrobe;
@@ -47,7 +55,7 @@ use crate::ways::{Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 249] = [
+pub const ACTIONS: [&str; 312] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -75,6 +83,7 @@ pub const ACTIONS: [&str; 249] = [
     GROUP_INVITE_ACCEPT,
     ARENA_QUEUE,
     EXPEDITION_QUEUE,
+    CATACOMB_QUEUE,
     WAR_JOIN,
     RESPAWN,
     DUEL,
@@ -95,27 +104,38 @@ pub const ACTIONS: [&str; 249] = [
     "camp_cancel",
     "camp_edit",
     "camp_skin",
+    "charm",
+    "charm_clear",
     "chat_line",
     "climb_ledge",
+    GAP_JUMP,
     "company_answer",
     "company_create",
+    "company_crest",
     "company_deposit",
     "company_invite",
     "company_kick",
     "company_leave",
+    "company_limit",
     "company_list_claims",
     "company_list_members",
     "company_list_name",
     "company_message",
     "company_name_check",
     "company_rank",
+    "company_refresh",
+    "company_rename",
+    "company_siege_window",
     "company_withdraw",
     "container_take_all",
     "craft",
     "ctf_queue",
     "dismount",
+    "drop_class",
+    "drop_items",
+    "drop_worn",
     "emote",
-    "expedition_leave",
+    EXPEDITION_LEAVE,
     "faction_board_open",
     "faction_pick",
     "finder_accept",
@@ -164,8 +184,31 @@ pub const ACTIONS: [&str; 249] = [
     "house_travel",
     "house_travel_reset",
     "house_view",
+    "item_lock",
     "leave_tutorial",
+    "loadout_add",
+    "barber",
+    "gear_upgrade",
+    "chatting",
+    "deeds_category",
+    "deeds_pending",
+    "deeds_clear",
+    "milestone",
+    "deeds_summary",
+    "mount_dismiss",
+    "pronoun",
+    "queue_leave_all",
+    "titles_seen",
     "loadout_clear",
+    "mount_dye",
+    "quest_abandon",
+    "quest_reset",
+    "skin_hide",
+    "skin_off",
+    "skin_on",
+    "worn_dye",
+    "loadout_remove",
+    "loadout_remove_all",
     "loadout_rename",
     "loadout_save",
     "loadout_use",
@@ -184,14 +227,19 @@ pub const ACTIONS: [&str; 249] = [
     "open_container",
     "open_screen",
     "opr_queue",
+    "pad_jump",
     "pass_door",
     "player_block",
     "player_unblock",
+    "player_mute",
+    "player_unmute",
+    "player_search",
     "press_object",
     "project_take",
     "pvp_flag",
     "pvp_mission_take",
     "queue_leave",
+    "queue_role_cancel",
     "queue_role",
     "raid_convert",
     "raid_move",
@@ -236,6 +284,8 @@ pub const ACTIONS: [&str; 249] = [
     "storage_take_class",
     "summoning_circle",
     "swim_dash",
+    "trade_equip",
+    "trade_unequip",
     "flag_touch",
     "repair_all",
     "repair_class",
@@ -243,10 +293,12 @@ pub const ACTIONS: [&str; 249] = [
     "repair_kit",
     "repeater_aim",
     "repeater_fire",
+    SPREAD_SHOT_RECIPE,
     "repeater_leave",
     "repeater_use",
     "rune_ability",
     "siege_pick_up",
+    "siege_place",
     "siege_repair",
     "swap_items",
     "swim",
@@ -262,6 +314,7 @@ pub const ACTIONS: [&str; 249] = [
     "titles_ask",
     "town_board_open",
     "track_reward",
+    "track_reset",
     "trade_accept",
     "trade_cancel",
     "trade_coins",
@@ -289,8 +342,26 @@ pub const ACTIONS: [&str; 249] = [
     "use_storage",
     "use_town_board",
     "use_trading_post",
+    "upkeep_pay",
     "war_board",
+    "war_declare",
     "war_roster",
+    "quest_from_recipe",
+    "token_use",
+    "store_open",
+    leave_vote::START,
+    leave_vote::AGREE,
+    "finder_add",
+    "store_buy",
+    "store_close",
+    "war_backfill",
+    "war_kick",
+    "war_move",
+    "war_permission",
+    "war_roster_add",
+    "war_roster_fill",
+    "war_roster_remove",
+    "war_swap",
     "war_signup_leave",
     "war_signup_list",
     "watch_cinematic",
@@ -342,12 +413,19 @@ pub const MOUNT: &str = "mount_and_dismount";
 /// aims, m (Inferred: a player shoots at the chest from out of reach).
 const SHOT_M: f32 = 15.0;
 const CHEST_M: f32 = 1.2;
+/// How near a bot with a blunderbuss walks to an enemy, m: the distance the disc of its pellets is
+/// made for (`m_discDistance`), inside its range of 14 m.
+const SPREAD_SHOT_M: f32 = 10.0;
 /// The summon of the mount alone, and the way off it alone.
 pub const SUMMON: &str = "mount";
 /// The action that gets off the mount.
 pub const DISMOUNT: &str = "dismount";
 /// The recipe that climbs an edge ahead: the jump key held with the forward key.
 pub const CLIMB: &str = "climb_ledge";
+/// The recipe that jumps off the pad under the bot.
+pub const PAD_JUMP: &str = "pad_jump";
+/// The recipe that jumps over a gap in a run: the only leaps of a level made of tiles.
+pub const GAP_JUMP: &str = "gap_jump";
 /// Fast travel.
 pub const FAST_TRAVEL: &str = "fast_travel";
 /// Group invite and accept.
@@ -356,6 +434,10 @@ pub const GROUP_INVITE_ACCEPT: &str = "group_invite_and_accept";
 pub const ARENA_QUEUE: &str = "arena_queue";
 /// Expedition queue.
 pub const EXPEDITION_QUEUE: &str = "expedition_queue";
+/// Catacombs queue.
+pub const CATACOMB_QUEUE: &str = "catacomb_queue";
+/// Leave a run that the matchmaker made (3309).
+pub const EXPEDITION_LEAVE: &str = "expedition_leave";
 /// War join.
 pub const WAR_JOIN: &str = "war_join";
 /// Respawn.
@@ -652,18 +734,18 @@ pub fn steer(place: [f32; 2], target: [f32; 2], arrive_m: f32, body: &Body) -> O
 pub struct Visit {
     /// Its `GameModeID`.
     mode: String,
-    /// Whether the bot's group goes with it.
-    grouped: bool,
+    /// Bots of the group that goes.
+    group_size: usize,
     /// The report line of the run and whether it came to its end, once it is over.
     outcome: Option<(String, bool)>,
 }
 
 impl Visit {
     /// The visit of the game mode `mode`.
-    pub fn new(mode: &str, grouped: bool) -> Self {
+    pub fn new(mode: &str, group_size: usize) -> Self {
         Self {
             mode: mode.to_owned(),
-            grouped,
+            group_size,
             outcome: None,
         }
     }
@@ -702,12 +784,17 @@ impl Game {
                 now_ms,
                 near: &[],
             }),
-            Self::Match(game) => game.step(world, here, now_ms),
+            Self::Match(game) => {
+                if let Some(quester) = quester {
+                    game.check(quester.guide(), quester.expedition(world), world);
+                }
+                game.step(world, here, now_ms)
+            }
             Self::War(war) => war.step(world, here, now_ms),
             Self::Visit(visit) => QuestNext::Enter {
                 mode: visit.mode.clone(),
-                at_door: false,
-                grouped: visit.grouped,
+                way_in: WayIn::Afar,
+                group_size: visit.group_size,
             },
             Self::Events(events) => quester.map_or(QuestNext::Stand, |quester| {
                 quester.outing_step(
@@ -781,6 +868,8 @@ pub struct Brain {
     arrived: bool,
     revival: Revival,
     fight: Fight,
+    /// The hit volumes of the creatures: with none the bot fires no blunderbuss.
+    hit_volumes: Option<Arc<HitVolumes>>,
     run: Option<Run>,
     /// The games the bot plays after its course, in order.
     games: Vec<Game>,
@@ -792,6 +881,12 @@ pub struct Brain {
     way: Option<Way>,
     traveller: Traveller,
     looter: Looter,
+    /// The chests of the expeditions the bot runs.
+    chests: Option<InstanceChests>,
+    /// The bot's run through the catacombs.
+    delve: Option<Delve>,
+    /// The fights it watches there.
+    spectator: Option<Spectator>,
     rescue: Option<Rescue>,
     reconnects: Vec<String>,
     quester: Option<Quester>,
@@ -988,10 +1083,13 @@ impl Brain {
     }
 
     /// Fights, loots and raises downed players with the seed `seed` ([`Fight`], [`Looter`],
-    /// [`Rescue`]).
+    /// [`InstanceChests`], [`Delve`], [`Spectator`], [`Rescue`]).
     pub fn fight_with(&mut self, seed: u64) {
         self.fight = Fight::new(seed);
         self.looter = Looter::new(seed);
+        self.chests = Some(InstanceChests::new(seed));
+        self.delve = Some(Delve::new(seed));
+        self.spectator = Some(Spectator::new(seed));
         self.rescue = Some(Rescue::new(seed));
     }
 
@@ -1012,6 +1110,11 @@ impl Brain {
             .flat_map(Way::leads)
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Fires the shots of a blunderbuss at the hit volumes `volumes`.
+    pub fn shoot_at(&mut self, volumes: Arc<HitVolumes>) {
+        self.hit_volumes = Some(volumes);
     }
 
     /// Keeps the bot's gear, potions and points up with `wardrobe`, between fights.
@@ -1042,6 +1145,17 @@ impl Brain {
     /// The dungeon run, when the bot has one.
     pub const fn dungeon(&self) -> Option<&Run> {
         self.run.as_ref()
+    }
+
+    /// The report lines of the chests of the bot's expeditions and of its catacombs.
+    pub fn chest_lines(&self) -> Vec<String> {
+        self.chests
+            .as_ref()
+            .map(InstanceChests::lines)
+            .into_iter()
+            .flatten()
+            .chain(self.delve.as_ref().map(Delve::lines).into_iter().flatten())
+            .collect()
     }
 
     /// What the bot of `world` tells its partner of their play, when it has one.
@@ -1127,6 +1241,9 @@ impl Brain {
             return Ok(());
         }
         let dead = body.world().own_dead() == Some(true);
+        if dead && let Some(spectator) = self.spectator.as_mut() {
+            spectator.dies();
+        }
         // At death's door there is no respawn to ask for: the bot is raised, or it dies there.
         let respawn_due = self.revival.due(dead && !body.world().own_downed(), now_ms);
         if dead {
@@ -1177,14 +1294,16 @@ impl Brain {
             && let Some(run) = self.run.take_if(|run| run.over())
         {
             self.quest_run = false;
-            let visit = self.games.iter_mut().find_map(|game| match game {
-                Game::Visit(visit) if visit.outcome.is_none() => Some(visit),
-                _ => None,
-            });
-            if let Some(visit) = visit {
-                visit.outcome = Some((run.line(), run.refusal().is_none()));
-            } else if let (Some(quester), Some(refusal)) = (self.quester.as_mut(), run.refusal()) {
-                quester.failed(refusal);
+            match self.games.iter_mut().find(|game| !game.over()) {
+                Some(Game::Visit(visit)) => {
+                    visit.outcome = Some((run.line(), run.refusal().is_none()));
+                }
+                Some(Game::Match(game)) => game.ran(&run),
+                _ => {
+                    if let (Some(quester), Some(refusal)) = (self.quester.as_mut(), run.refusal()) {
+                        quester.failed(refusal);
+                    }
+                }
             }
         }
         if self
@@ -1257,6 +1376,35 @@ impl Brain {
         {
             return Ok(());
         }
+        let inside = |run: &Run| matches!(run.stage(), Stage::Inside | Stage::Ended);
+        if let Some((chests, spectator)) = self.chests.as_mut().zip(self.spectator.as_mut()) {
+            let scene = Scene {
+                world: body.world(),
+                here,
+                now_ms,
+                near: &[],
+            };
+            if !self.run.as_ref().is_some_and(inside) {
+                chests.leave();
+                spectator.leave();
+            } else if !fights
+                && let Some(next) = chests.step(&scene).or_else(|| spectator.step(&scene))
+            {
+                let moment = Moment {
+                    recipes,
+                    sends,
+                    known: &known,
+                    here,
+                    feet,
+                    now_ms,
+                };
+                let defence = Hunt {
+                    goals: GoalSource::Enemies,
+                    arrive_m: GAME_ARRIVE_M,
+                };
+                return self.quest_move(next, defence, body, &moment);
+            }
+        }
         if self.run.is_none()
             && let Some(game) = self.games.iter_mut().find(|game| !game.over())
         {
@@ -1275,6 +1423,25 @@ impl Brain {
             });
             if let Some(work) = work {
                 next = work;
+            }
+            let delver = match game {
+                Game::Match(game) if game.delves() => Some(game),
+                _ => None,
+            };
+            if delver.is_none() && self.delve.as_ref().is_some_and(Delve::has_begun) {
+                self.delve = self.delve.take().map(Delve::leave);
+            }
+            if let Some((game, delve)) = delver.zip(self.delve.as_mut()) {
+                let scene = Scene {
+                    world: body.world(),
+                    here,
+                    now_ms,
+                    near: &[],
+                };
+                next = delve.step(&scene).unwrap_or_else(|why| {
+                    game.give_up(why, now_ms);
+                    QuestNext::Stand
+                });
             }
             let moment = Moment {
                 recipes,
@@ -1393,12 +1560,11 @@ impl Brain {
             feet,
             now_ms,
         } = *moment;
-        let hands = self
-            .wardrobe
-            .as_ref()
-            .map_or(Hands::FULL, |wardrobe| wardrobe.hands(body.world()));
+        let hands = self.hands(body.world());
         // A bow or a staff hits from afar; the others need the enemy at hand.
-        let reach_m = if hands.ranged {
+        let reach_m = if hands.gun.is_some() {
+            hunt.arrive_m.max(SPREAD_SHOT_M)
+        } else if hands.ranged {
             hunt.arrive_m.max(SHOT_M)
         } else {
             hunt.arrive_m
@@ -1493,19 +1659,73 @@ impl Brain {
                 self.play(name, &choices, body, moment)?;
                 return Ok(true);
             }
-            let recipe = match hunt.goals.action() {
-                LIGHT_ATTACK => match self.fight.next(hands, now_ms) {
-                    Press::Named(name) => find(recipes, name)?,
-                    Press::Action(action) => built_recipe(recipes, action, body.device())
-                        .ok_or_else(|| no_recipe_for_device(action))?,
-                },
-                action => built_recipe(recipes, action, body.device())
-                    .ok_or_else(|| no_recipe_for_device(action))?,
+            let press = match hunt.goals.action() {
+                LIGHT_ATTACK => self.fight.next(hands, now_ms),
+                action => Press::Action(action),
             };
-            body.play(recipe, sends, known, None, &Choices::default())?;
-            self.played.push(recipe.name.clone());
+            self.press(press, hands, body, moment)?;
         }
         Ok(true)
+    }
+
+    /// Plays the recipe of `press`. A loaded blunderbuss fires its own shot with it.
+    fn press(
+        &mut self,
+        press: Press,
+        hands: Hands,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<(), BodyError> {
+        let shell = hands
+            .gun
+            .and_then(|gun| gun.shell(press, &hands.abilities))
+            .zip(self.hit_volumes.clone());
+        let plan = shell.map(|(shell, volumes)| ShotPlan {
+            volumes,
+            shell,
+            seed: self.fight.shot_seed(),
+        });
+        if let Some(plan) = &plan
+            && matches!(plan.shell, Shell::Primary { .. })
+        {
+            let choices = Choices {
+                fills: vec![(SPREADSHOT_REQUEST_TYPE_INDEX, Fill::ShotPlan(plan.clone()))],
+                ..Choices::default()
+            };
+            return self.play(SPREAD_SHOT_RECIPE, &choices, body, moment);
+        }
+        let recipe = match press {
+            Press::Named(name) => find(moment.recipes, name)?,
+            Press::Action(action) => built_recipe(moment.recipes, action, body.device())
+                .ok_or_else(|| no_recipe_for_device(action))?,
+        };
+        match plan {
+            Some(
+                plan @ ShotPlan {
+                    shell: Shell::Blast(blast),
+                    ..
+                },
+            ) => {
+                let shot = find(moment.recipes, SPREAD_SHOT_RECIPE)?;
+                body.play_blast(recipe, shot, moment.sends, moment.known, blast, plan)?;
+            }
+            _ => body.play(
+                recipe,
+                moment.sends,
+                moment.known,
+                None,
+                &Choices::default(),
+            )?,
+        }
+        self.played.push(recipe.name.clone());
+        Ok(())
+    }
+
+    /// What the bot fights with now.
+    fn hands(&self, world: &World) -> Hands {
+        self.wardrobe
+            .as_ref()
+            .map_or(Hands::FULL, |wardrobe| wardrobe.hands(world))
     }
 
     /// One step of what the bot does on its inventory and weapon screens. Returns whether it does
@@ -1521,7 +1741,15 @@ impl Brain {
             return Ok(false);
         };
         if self.chore.is_none() {
-            self.chore = wardrobe.next(body.world(), now_ms).map(Dress::one);
+            let quester = self.quester.as_ref();
+            let artifacts = || {
+                quester.map_or_else(BTreeSet::new, |quester| {
+                    quester.open_artifacts(body.world())
+                })
+            };
+            self.chore = wardrobe
+                .next(body.world(), artifacts, now_ms)
+                .map(Dress::one);
         }
         let Some(chore) = self.chore.as_mut() else {
             return Ok(false);
@@ -1618,7 +1846,10 @@ impl Brain {
             }
         }
         let heading = match (self.way.as_mut(), body.world().level_folder()) {
-            (Some(way), Some(level)) => way.heading(level, moment.feet, to, now_ms),
+            (Some(way), Some(level)) => {
+                way.lay(body.world().run_map());
+                way.heading(level, moment.feet, to, now_ms)
+            }
             _ => Heading::Toward(to),
         };
         match heading {
@@ -1640,13 +1871,18 @@ impl Brain {
                     self.play(how.recipe, &choices, body, moment)?;
                 }
             }
-            Heading::Climb(top) => {
+            Heading::Climb(to) | Heading::Leap(to) => {
                 if body.world().mounted() {
                     stop(body);
                     self.play(DISMOUNT, &Choices::default(), body, moment)?;
                 } else {
-                    face(here, top, body);
-                    self.play(CLIMB, &Choices::default(), body, moment)?;
+                    face(here, to, body);
+                    let recipe = match heading {
+                        Heading::Leap(_) if body.world().run_map().is_empty() => PAD_JUMP,
+                        Heading::Leap(_) => GAP_JUMP,
+                        _ => CLIMB,
+                    };
+                    self.play(recipe, &Choices::default(), body, moment)?;
                 }
             }
             Heading::Toward(place) => {
@@ -1756,26 +1992,17 @@ impl Brain {
             QuestNext::Strike { at } => {
                 if !self.go_to(at, hunt.arrive_m, body, moment)? {
                     face(here, at, body);
-                    let recipe = built_recipe(moment.recipes, LIGHT_ATTACK, body.device())
-                        .ok_or_else(|| no_recipe_for_device(LIGHT_ATTACK))?;
-                    body.play(
-                        recipe,
-                        moment.sends,
-                        moment.known,
-                        None,
-                        &Choices::default(),
-                    )?;
-                    self.played.push(recipe.name.clone());
+                    let hands = self.hands(body.world());
+                    self.press(Press::Action(LIGHT_ATTACK), hands, body, moment)?;
                 }
             }
             QuestNext::Enter {
                 mode,
-                at_door,
-                grouped,
+                way_in,
+                group_size,
             } => {
                 stop(body);
-                let run = Run::new(&mode, grouped, Route::default());
-                self.run = Some(if at_door { run.at_door() } else { run });
+                self.run = Some(Run::new(&mode, group_size, Route::default()).by(way_in));
                 self.quest_run = true;
             }
             QuestNext::Item {

@@ -27,8 +27,10 @@ const PICKED_KINDS: [&str; 5] = [
     "MountUnlock",
     "Journey",
     "SkillProgression",
-    "Artifact",
+    ARTIFACT_KIND,
 ];
+/// The `Type` of the quest of an artifact. No NPC gives it: the bot gets it when it wears the item.
+pub const ARTIFACT_KIND: &str = "Artifact";
 /// The start of the lowercase `Type` of a faction's story (`FactionStory_Covenant`).
 const FACTION_STORY: &str = "factionstory_";
 /// The faction of a player that joined none.
