@@ -79,6 +79,12 @@ impl RunnerTemplate {
         })
     }
 
+    /// The script table it runs.
+    #[must_use]
+    pub const fn script(&self) -> &'static PlayerScript {
+        self.machine.script
+    }
+
     /// The runner of the player whose main entity is `entity`, with `body` and `gear`.
     ///
     /// # Errors

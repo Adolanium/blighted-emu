@@ -366,6 +366,8 @@ content_files! {
     EFFECT_AREAS: BuildFile = "effect-areas", Combat, "effect-areas.json", Scope::Build, Derived;
     /// The looks of the mobs.
     MOB_PREFABS: BuildFile = "mob-prefabs", Mobs, "mob-prefabs.json", Scope::Build, Install;
+    /// The compiled scripts of the levels.
+    LEVEL_SCRIPTS: BuildFile = "level-scripts", Instances, "level-scripts.bin", Scope::Build, Install;
     /// The buff buckets of the spawner slices.
     SPAWNER_BUCKETS: BuildFile = "spawner-buckets", Mobs, "spawner-buckets.json", Scope::Build, Install;
     /// The creature animations.
@@ -495,6 +497,8 @@ pub enum Step {
     PlayerSlayer,
     /// `player-script`.
     PlayerScript,
+    /// `level-scripts`.
+    LevelScripts,
     /// `dungeon-gates`.
     DungeonGates,
     /// `ability-instances`.
@@ -643,7 +647,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 47] = [
+pub const STEPS: [StepSpec; 48] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -770,6 +774,13 @@ pub const STEPS: [StepSpec; 47] = [
         StepLevels::None,
         &[StepFile::Build(PLAYER_SCRIPT)],
         &[StepFile::Build(BUNDLE), StepFile::Build(PLAYER_ABILITIES)],
+    ),
+    install_step(
+        Step::LevelScripts,
+        "level-scripts",
+        StepLevels::None,
+        &[StepFile::Build(LEVEL_SCRIPTS)],
+        &[StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::DungeonGates,

@@ -209,6 +209,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
 | `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
+| `instances/level-scripts.bin` | install | `content-tool level-scripts`: the compiled Slayer scripts of the dungeon, trial and raid levels, read out of the game program | No level script runs |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
 | `instances/dungeon-gate-rules.json` | capture | No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
 | `instances/dungeon-entrances.json` | install | `content-tool dungeon-entrances` (reads the slices): the entrance state component and the first states of each instance entrance | No entrance shows its runs |

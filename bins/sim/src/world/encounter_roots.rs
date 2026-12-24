@@ -68,7 +68,7 @@ use super::gates::{merge_members, seconds_ms, timeline_member};
 use super::slots::Slot;
 use super::unix_ns;
 
-mod object_hits;
+pub(super) mod object_hits;
 mod object_scripts;
 
 use object_scripts::ScriptRun;

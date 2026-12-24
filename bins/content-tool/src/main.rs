@@ -54,6 +54,9 @@ use content_tool::outpost_structures::build_outpost_structures;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
+use content_tool::player_script::levels::{
+    LevelScriptsReport, build_level_scripts, level_script_names,
+};
 use content_tool::player_script::{
     PlayerScriptError, PlayerScriptReport, build_player_script, run_script, write_listing,
     write_run,
@@ -91,7 +94,7 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS,
-    INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile,
+    INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LEVEL_SCRIPTS, LevelFile,
     MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES,
     PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
     QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
@@ -99,6 +102,7 @@ use nw_content::layout::{
     STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS,
     TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
 };
+use nw_content::level_scripts::LevelScripts;
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::player_abilities::PlayerAbilities;
@@ -293,6 +297,9 @@ enum Command {
     /// Reads the player Slayer script's compiled functions out of the game program
     /// `Bin64/NewWorld.exe`, as programs the server runs.
     PlayerScript,
+    /// Reads the compiled Slayer scripts of the instance levels out of the game program, as
+    /// programs the server runs.
+    LevelScripts,
     /// Writes the player script table as JSON lists, every value in full.
     PlayerScriptListing {
         /// The JSON file to write.
@@ -808,6 +815,15 @@ fn run_step(
             print_player_script(&report, &out);
             vec![FileRef::build(PLAYER_SCRIPT)]
         }
+        Step::LevelScripts => {
+            let out = layout.file(LEVEL_SCRIPTS);
+            let tables = ContentBundle::load(layout)?.tables;
+            let names = level_script_names(&paks()?, &tables)?;
+            let (table, report) = build_level_scripts(context.install.dir()?, &names)?;
+            table.write(layout.client_build(), &out)?;
+            print_level_scripts(&table, &report, &out);
+            vec![FileRef::build(LEVEL_SCRIPTS)]
+        }
         Step::DungeonGates => {
             let tables = ContentBundle::load(layout)?.tables;
             print_dungeon_gates(&build_dungeon_gates(&paks()?, &tables, layout)?);
@@ -1258,6 +1274,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::SlayerRecipes => with_build_levels(Step::SlayerRecipes)?,
         Command::PlayerSlayer => with_build_levels(Step::PlayerSlayer)?,
         Command::PlayerScript => with_build_levels(Step::PlayerScript)?,
+        Command::LevelScripts => with_build_levels(Step::LevelScripts)?,
         Command::PlayerScriptListing { out } => {
             let table = PlayerScript::load(&layout)?;
             write_listing(&table, &out)?;
@@ -1863,6 +1880,22 @@ fn print_script_run(run: &ScriptRun, out: &Path) {
     );
     for gap in &run.gaps {
         println!("player-script-run: no answer: {gap}");
+    }
+}
+
+fn print_level_scripts(table: &LevelScripts, report: &LevelScriptsReport, out: &Path) {
+    println!(
+        "{}: {} modules, {} functions, {} left out",
+        out.display(),
+        table.modules.len(),
+        report.functions,
+        report.left_out.len()
+    );
+    for line in &report.left_out {
+        println!("  {line}");
+    }
+    if !report.no_module.is_empty() {
+        println!("  no module for the script names {:x?}", report.no_module);
     }
 }
 

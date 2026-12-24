@@ -47,6 +47,7 @@ mod animations;
 mod data;
 mod enums;
 mod function;
+pub mod levels;
 mod listing;
 mod needs;
 mod paperdoll_slots;
@@ -442,48 +443,24 @@ pub fn build_player_script(
             outside_library,
         )?;
     }
-    let mut unread = Vec::new();
-    let mut calls = BTreeSet::new();
-    let mut callees = BTreeMap::new();
-    let mut functions = Vec::new();
-    for (address, translated) in done {
-        if let Some(first) = &translated.first_unread {
-            unread.push(format!("{address:#x} {first}"));
-        }
-        calls.extend(translated.calls.iter().copied());
-        callees.insert(address, translated.calls);
-        let values = &translated.values;
-        let (nodes, blocks) = values.compact(values.without_unread_sets(translated.blocks));
-        functions.push(Function {
-            address,
-            nodes,
-            blocks,
-        });
-    }
-    let library_arguments = |callee: &Node| match callee {
-        Node::Direct(address) => Library::at(*address).map(Library::integer_arguments),
-        Node::Import(name) => Library::import(texts.text(*name)).map(Library::integer_arguments),
-        _ => None,
-    };
+    let Finished {
+        functions,
+        unread: unread_of,
+        calls,
+        callees,
+    } = finished_functions(done, &texts);
     let script_reach = reach(&roots, &callees);
+    let mut unread = Vec::new();
     let mut left_out = BTreeSet::new();
-    for (address, needed) in needs::needed_unread(&functions, &library_arguments) {
-        if unread
-            .iter()
-            .any(|line| line.starts_with(&format!("{address:#x} ")))
-        {
-            continue;
+    for (address, unread_use) in unread_of {
+        match unread_use {
+            UnreadUse::Instruction(text) => unread.push(text),
+            UnreadUse::Value(_) if !script_reach.contains(&address) => {
+                left_out.insert(address);
+            }
+            UnreadUse::Value(text) => unread.push(text),
         }
-        if !script_reach.contains(&address) {
-            left_out.insert(address);
-            continue;
-        }
-        let needed: Vec<&str> = needed.iter().map(|text| texts.text(*text)).collect();
-        unread.push(format!(
-            "{address:#x} unread values reach a branch, an address or a callee: {needed:?}"
-        ));
     }
-    functions.retain(|function| !left_out.contains(&function.address));
     for address in folded_addresses_named(&functions, program.folded()) {
         unread.push(format!(
             "{address:#x} a static constant that a translated function names"
@@ -498,7 +475,7 @@ pub fn build_player_script(
     if !unread.is_empty() {
         return Err(PlayerScriptError::Unread(unread));
     }
-    let data = data::program_data(&image)?;
+    let data = std::sync::Arc::new(data::program_data(&image)?);
     let thread_template = thread_template(&image)?;
     let item_classes = enums::item_classes(&image)?;
     let source = GameSource::open(game_dir)?;
@@ -532,6 +509,78 @@ pub fn build_player_script(
         },
         report,
     ))
+}
+
+/// A function's use of a value the reader cannot give, in words.
+enum UnreadUse {
+    /// An instruction the reader does not know.
+    Instruction(String),
+    /// A value that reaches a branch, an address or a callee ([`needs`]).
+    Value(String),
+}
+
+impl UnreadUse {
+    fn text(self) -> String {
+        match self {
+            Self::Instruction(text) | Self::Value(text) => text,
+        }
+    }
+}
+
+/// The functions of a table, with what the reader could not give.
+struct Finished {
+    /// The functions with no [`UnreadUse`].
+    functions: Vec<Function>,
+    unread: BTreeMap<u64, UnreadUse>,
+    /// What the functions call directly.
+    calls: BTreeSet<u64>,
+    /// The same, by function.
+    callees: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+/// The functions `done` as the table holds them.
+fn finished_functions(done: BTreeMap<u64, function::Translated>, texts: &Texts) -> Finished {
+    let mut unread = BTreeMap::new();
+    let mut calls = BTreeSet::new();
+    let mut callees = BTreeMap::new();
+    let mut functions = Vec::new();
+    for (address, translated) in done {
+        if let Some(first) = &translated.first_unread {
+            unread.insert(
+                address,
+                UnreadUse::Instruction(format!("{address:#x} {first}")),
+            );
+        }
+        calls.extend(translated.calls.iter().copied());
+        callees.insert(address, translated.calls);
+        let values = &translated.values;
+        let (nodes, blocks) = values.compact(values.without_unread_sets(translated.blocks));
+        functions.push(Function {
+            address,
+            nodes,
+            blocks,
+        });
+    }
+    let library_arguments = |callee: &Node| match callee {
+        Node::Direct(address) => Library::at(*address).map(Library::integer_arguments),
+        Node::Import(name) => Library::import(texts.text(*name)).map(Library::integer_arguments),
+        _ => None,
+    };
+    for (address, needed) in needs::needed_unread(&functions, &library_arguments) {
+        unread.entry(address).or_insert_with(|| {
+            let needed: Vec<&str> = needed.iter().map(|text| texts.text(*text)).collect();
+            UnreadUse::Value(format!(
+                "{address:#x} unread values reach a branch, an address or a callee: {needed:?}"
+            ))
+        });
+    }
+    functions.retain(|function| !unread.contains_key(&function.address));
+    Finished {
+        functions,
+        unread,
+        calls,
+        callees,
+    }
 }
 
 /// The program's thread-local template ([`PlayerScript::thread_template`]): from its TLS

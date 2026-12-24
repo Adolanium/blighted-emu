@@ -973,6 +973,11 @@ impl DungeonRun {
         }
     }
 
+    /// Whether it runs the daily trial.
+    pub(super) const fn is_daily(&self) -> bool {
+        self.daily
+    }
+
     /// Whether encounter `index` may run: it is of no spawn group, or its group's choice.
     pub(super) fn chosen(&self, index: usize) -> bool {
         self.group_of
@@ -1122,11 +1127,6 @@ impl DungeonRun {
     pub(super) fn running_top(&self, index: usize) -> Option<usize> {
         let run = self.encounters.get(index)?;
         (run.status == EncounterStatus::Running).then_some(run.top)
-    }
-
-    /// Whether a living player is within encounter `index`'s volume.
-    pub(super) fn engaged(&self, index: usize) -> bool {
-        self.encounters.get(index).is_some_and(|run| run.engaged)
     }
 
     /// Where the encounters stand that run with a living player in them.
@@ -4626,6 +4626,57 @@ mod tests {
         }
     }
 
+    /// The level script of the encounter hears its wave and its mob once, and a start over once.
+    #[test]
+    fn a_level_script_hears_the_waves_of_an_encounter_and_its_start_over() {
+        use nw_formats::objectstream::lowercase_crc32;
+        use nw_sim_core::slayer_script::levels::LevelEvent;
+
+        use super::super::level_scripts::EncounterWatch;
+
+        let mut encounter = boss_encounter();
+        encounter.stages[0].user_wave = true;
+        let name = lowercase_crc32(&encounter.name);
+        let stage = lowercase_crc32(&encounter.stages[0].name);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut watch = EncounterWatch::default();
+        assert_eq!(watch.events(&run), [], "nobody is there yet");
+        let mut host = Host::default();
+        let near = view(&[PLACE]);
+        let mut heard = Vec::new();
+        for tick in 0..3 {
+            run.tick(&mut host, &near, &[], T0 + tick);
+            heard.extend(watch.events(&run));
+        }
+        let count = |event: LevelEvent| heard.iter().filter(|other| **other == event).count();
+        assert_eq!(count(LevelEvent::BossSpawned(name)), 1);
+        assert_eq!(
+            count(LevelEvent::WaveStart {
+                encounter: name,
+                wave: 0
+            }),
+            1
+        );
+        assert_eq!(
+            count(LevelEvent::StageStart {
+                encounter: name,
+                stage
+            }),
+            1
+        );
+        let nobody = ScriptView {
+            living: Vec::new(),
+            ..view(&[PLACE])
+        };
+        let mut later = Vec::new();
+        for second in 0..=u64::from(2 * GRACE_S) {
+            run.tick(&mut host, &nobody, &[], T0 + 10 + second * 1_000);
+            later.extend(watch.events(&run));
+        }
+        let over = |event: &&LevelEvent| **event == LevelEvent::Destroyed(name);
+        assert_eq!(later.iter().filter(over).count(), 1, "{later:?}");
+    }
+
     /// `QuestMorgaine`: `EncounterBoss` and `EncounterBossDaily` name one slice; the run keeps
     /// the twin of its kind by the encounters' names.
     #[test]
@@ -5408,6 +5459,9 @@ mod tests {
                 },
                 place: nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, PLACE),
             },
+            off: false,
+            script: 0,
+            struck: false,
         }];
         (level, first_intro_phase)
     }

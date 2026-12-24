@@ -6,7 +6,7 @@ use std::sync::Arc;
 use nw_bus::{BusId, Hit};
 use nw_content::combat::CombatData;
 
-use crate::mob_ai::MobAi;
+use crate::mob_ai::{MobAi, SpawnAi};
 use crate::mobs::VitalsSpawn;
 use crate::player_scripts::PlayerScripts;
 
@@ -143,6 +143,10 @@ impl AttackOutcome {
     }
 }
 
+/// A vitals spawn of the level that no sim stands at its start, with its design overrides: a
+/// gate of the level script is this creature ([`nw_content::dungeon_gates::Gate::creature`]).
+pub type ScriptSpawn = (VitalsSpawn, Option<SpawnAi>);
+
 /// What combat needs from the configuration and the datasheets.
 #[derive(Debug, Clone)]
 pub struct CombatSettings {
@@ -150,6 +154,8 @@ pub struct CombatSettings {
     pub data: Arc<CombatData>,
     /// The vitals spawns of the level.
     pub spawns: Arc<[VitalsSpawn]>,
+    /// The level spawns that an instance's level script makes itself ([`ScriptSpawn`]).
+    pub script_spawns: Arc<[ScriptSpawn]>,
     /// The mob AI: the trees and slices of the game's own data.
     pub ai: Arc<MobAi>,
     /// The script of every player.

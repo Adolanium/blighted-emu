@@ -463,6 +463,8 @@ pub const DEPLETED_GATHERABLE: u8 = 8;
 /// `gatherableState` Healthy (client enum): a living mob's remains, a node that grew back, a
 /// closed or sealed gate (Observed: the Amrine boss door's `020c010104` at 349.098).
 pub const HEALTHY_GATHERABLE: u8 = 4;
+/// `gatherableState` Locked (client enum, `FUN_143379db0`): a gate or plate nobody can use.
+pub const LOCKED_GATHERABLE: u8 = 0x80;
 
 /// `MB::GatherableControllerReplicatedState`: the state of a gatherable or of a creature's
 /// gatherable remains (4 on every living mob of the captures).

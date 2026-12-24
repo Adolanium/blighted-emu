@@ -1308,8 +1308,9 @@ pub struct PlayerContent {
     pub shot_entities: nw_content::shot_entities::ShotEntities,
     /// The gates of each instance level ([`nw_content::dungeon_gates`]).
     pub dungeon_gates: nw_content::dungeon_gates::DungeonGates,
-    /// The mined rules that open and close them.
-    pub dungeon_gate_rules: nw_content::dungeon_gates::GateRules,
+    /// The scripts of the instance levels, which open and close them; `None` outside an
+    /// instance sim.
+    pub level_scripts: Option<&'static nw_content::level_scripts::LevelScripts>,
     /// The loot value of a player's level by its experience.
     pub player_loot_levels: PlayerLootLevels,
     /// The point-of-interest tags of each territory, for go-to and exit tasks.
@@ -2256,7 +2257,7 @@ impl PlayerContent {
             ability_instances: nw_content::ability_instances::AbilityInstanceTable::default(),
             shot_entities: nw_content::shot_entities::ShotEntities::default(),
             dungeon_gates: nw_content::dungeon_gates::DungeonGates::default(),
-            dungeon_gate_rules: nw_content::dungeon_gates::GateRules::default(),
+            level_scripts: None,
             player_loot_levels: PlayerLootLevels::from_tables(tables),
             poi_tags: PoiTags::from_tables(tables),
             upkeep_costs: nw_content::territory_upkeep::UpkeepCosts::from_tables(tables),

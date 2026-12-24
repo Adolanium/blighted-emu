@@ -31,6 +31,7 @@ use nw_world::dungeon_scripts::{
     SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective, Target, TargetMob,
     TargetSlice, TimedMob, TriggerArea,
 };
+use nw_world::effect_areas::prism_mesh;
 use nw_world::level_script::{
     Action, AliasSlice, ArenaParts, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX,
     LevelScriptError, ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner,
@@ -344,6 +345,10 @@ const DIRECT_SLICE_PERCENT: u32 = 0;
 const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The separator of a pak path, and the doubled one of a generated capital's slice name.
 const PATH_SEPARATOR: &str = "/";
+/// The collision filter of a volume that only a thrown or cast attack meets (Observed: of the
+/// level scripts' volumes only the `Target1` of each piece of the season 4 trials' opening
+/// puzzle has it).
+const ATTACK_FILTER: &str = "AIBossSpellCast";
 const DOUBLED_SEPARATOR: &str = "//";
 /// The file names of the corrupted breaches' spawn groups start with this (lower case:
 /// `Darkness_SpawnGroup_Minor_Master`, `_Major_Master` and their `_Special_` kinds).
@@ -928,6 +933,8 @@ pub(crate) struct PlacedScript {
     pub(crate) script: String,
     /// Where a capital of the level places it.
     pub(crate) placement: Transform,
+    /// The GUID text of that capital.
+    pub(crate) capital: String,
     /// The game modes that run it.
     pub(crate) modes: Vec<String>,
 }
@@ -967,15 +974,16 @@ pub(crate) fn placed_scripts(
     let mut placed = Vec::new();
     for (folder, by_script) in wanted {
         let scripts_here: Vec<String> = by_script.keys().cloned().collect();
-        let placements = script_placements(index, &folder, |script| {
+        let capitals = script_capitals(index, &folder, |script| {
             scripts_here.iter().any(|known| known == script)
         })?;
         for (script, modes) in by_script {
-            match placements.iter().find(|(path, _)| *path == script) {
-                Some((_, placement)) => placed.push(PlacedScript {
+            match capitals.iter().find(|capital| capital.script == script) {
+                Some(capital) => placed.push(PlacedScript {
                     folder: folder.clone(),
                     script,
-                    placement: *placement,
+                    placement: capital.place,
+                    capital: capital.guid.clone(),
                     modes,
                 }),
                 None => skipped.extend(modes),
@@ -1139,6 +1147,20 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
     }
 }
 
+/// The volume of the area `entity` at `place`: its detection shape, else its engine shape, else
+/// its polygon prism.
+pub(crate) fn area_volume(entity: &ScriptEntity, place: Affine) -> Option<Detector> {
+    let own = entity.detection_shape.as_ref();
+    own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place))
+        .or_else(|| {
+            let prism = entity.prism.as_ref();
+            let shape = entity.shape.clone().or_else(|| {
+                prism.and_then(|outline| prism_mesh(&outline.corners, outline.height))
+            })?;
+            Some(Detector { shape, place })
+        })
+}
+
 /// The script of the level script slice `script` placed at `placement`; `None` when the slice
 /// is not in `source`.
 ///
@@ -1160,17 +1182,21 @@ pub fn build_level(
         script_slice: script.to_owned(),
         ..LevelScript::default()
     };
+    let scripts = level_script.scripts();
     for entity in &level_script.entities {
-        if entity.trigger_area
-            && let Some(shape) = entity.shape.clone()
-        {
-            level.trigger_areas.push(TriggerArea {
-                name: entity.name.clone(),
-                volume: Detector {
-                    shape,
-                    place: affine_of(&placement.then(&level_script.placement_of(entity.id))),
-                },
-            });
+        if entity.trigger_area || entity.detects {
+            let place = affine_of(&placement.then(&level_script.placement_of(entity.id)));
+            if let Some(volume) = area_volume(entity, place) {
+                level.trigger_areas.push(TriggerArea {
+                    name: entity.name.clone(),
+                    volume,
+                    off: entity.stays_inactive,
+                    script: level_script.script_of(&scripts, entity.id),
+                    struck: entity.detection_filter == ATTACK_FILTER,
+                });
+            } else {
+                report.unread_detectors += 1;
+            }
         }
         let Some(spawner) = entity.spawner.as_ref() else {
             continue;
@@ -1489,6 +1515,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                             cutscene: cutscene.clone(),
                         }
                     }
+                    // only the tutorial has one, and its own table holds it
+                    ObjectiveKind::TimelineFinished { .. } => continue,
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
                     ObjectiveKind::TeamWipe => ObjectiveSpec::TeamWipe,

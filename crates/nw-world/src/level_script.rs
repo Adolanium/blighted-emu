@@ -52,6 +52,18 @@ use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_fro
 use crate::slice_triggers::TriggerEvent;
 use crate::travel_slices::descendants;
 
+/// The component that runs a Slayer script on its entity (its replicated state is
+/// `SlayerScriptReplicatedState`).
+pub const SLAYER_SCRIPT_TYPE: [u8; UUID_SIZE] = [
+    0x3D, 0x93, 0x96, 0x17, 0x3F, 0x24, 0x41, 0xDC, 0xA0, 0x5F, 0x2F, 0x29, 0x8E, 0x8F, 0x4C, 0xB8,
+];
+
+/// The one that runs the main script of a level: its base class is [`SLAYER_SCRIPT_TYPE`]
+/// (Observed: the script root of every level script slice holds one).
+pub const LEVEL_SLAYER_SCRIPT_TYPE: [u8; UUID_SIZE] = [
+    0x8F, 0x2A, 0x37, 0xF1, 0x40, 0xB4, 0x43, 0xCF, 0xAC, 0x1C, 0xFE, 0x4E, 0x77, 0x24, 0x86, 0x9D,
+];
+
 /// `{418D3A41-A6F7-47BD-8F7D-33AE499CC523}` `ParticipantTrackerComponent` (the class name is in
 /// `NewWorld.exe`, `FUN_1427282c0`; its server facet's fields in `FUN_142732050`). Observed: the
 /// root of `enc_worldevent_99b_msq_yonasretreat` holds one ([`ParticipantTracker`]).
@@ -204,6 +216,17 @@ pub const QUERY_SHAPE_BOX_TYPE: [u8; UUID_SIZE] = [
 /// (Observed: the `Collision` entity of `worldevent_destr_starterbeach_cave_veil_00`, the Demon
 /// Storm veil).
 pub const DAMAGEABLE_STRUCTURE_FILTER: &str = "DamageableStructure";
+/// The same for a structure that the players alone hit (Observed: the ice blocks of the ice
+/// dungeons, `icechunk_smallblocker_damageable`).
+pub const PLAYER_DAMAGEABLE_STRUCTURE_FILTER: &str = "PlayerOnly_DamageableStructure";
+/// The same for a structure that the creatures alone hit (Observed: the pillars of the season 4
+/// trial, `s04_02_dojo_breakable_pillar_damageable`).
+pub const AI_DAMAGEABLE_STRUCTURE_FILTER: &str = "AIDamageableStructure";
+/// `{709B11EA-FD56-4FEF-B841-7CEA549368E6}` `QueryShapeCylinder`: `m_radius`, `m_height` up from
+/// its origin.
+pub const QUERY_SHAPE_CYLINDER_TYPE: [u8; UUID_SIZE] = [
+    0x70, 0x9b, 0x11, 0xea, 0xfd, 0x56, 0x4f, 0xef, 0xb8, 0x41, 0x7c, 0xea, 0x54, 0x93, 0x68, 0xe6,
+];
 /// The full size field of [`BOX_SHAPE_TYPE`] (`Dimensions`).
 pub const SHAPE_DIMENSIONS_NAME: u32 = 0xe27d_8ba5;
 /// The radius field of the engine's round shapes (`Radius`).
@@ -407,6 +430,13 @@ pub mod objective_type {
         0x5e, 0x59, 0xbf, 0xfb, 0x6a, 0xf1, 0x43, 0x30, 0xa6, 0x4a, 0xb8, 0xb5, 0xf8, 0xc3, 0x5c,
         0x9f,
     ];
+    /// `{4A7D8017-5062-4056-967E-BF66BE3A96BD}` (type id `FUN_142721040`, class name Unknown): a
+    /// timeline ends. Observed in `ftue_v2_enc_boatwreck`'s `Wave_01`, whose `m_timelineIdStr`
+    /// `QTE_Sequence_Jay` is the name the client's `QteCompleted` call sends as a CRC.
+    pub const TIMELINE_FINISHED: [u8; UUID_SIZE] = [
+        0x4a, 0x7d, 0x80, 0x17, 0x50, 0x62, 0x40, 0x56, 0x96, 0x7e, 0xbf, 0x66, 0xbe, 0x3a, 0x96,
+        0xbd,
+    ];
     /// `{CDDD161A-9A85-4B81-9F7F-18845C6560C9}` `InvasionWaveObjective`.
     pub const INVASION_WAVE: [u8; UUID_SIZE] = [
         0xcd, 0xdd, 0x16, 0x1a, 0x9a, 0x85, 0x4b, 0x81, 0x9f, 0x7f, 0x18, 0x84, 0x5c, 0x65, 0x60,
@@ -513,6 +543,8 @@ pub struct Spawner {
     pub slice: Option<AssetRef>,
     /// `m_aliasAsset`.
     pub alias: Option<AssetRef>,
+    /// `m_sliceVariant`: the row of the slice's variation table the spawn shows.
+    pub variant: Option<String>,
     /// `m_spawnOnInitialize`.
     pub on_initialize: bool,
     /// `m_spawnOnTrigger`.
@@ -651,6 +683,11 @@ pub enum ObjectiveKind {
     CutsceneFinished {
         /// `m_cutsceneName`.
         cutscene: String,
+    },
+    /// [`objective_type::TIMELINE_FINISHED`]: the players' timeline `timeline` ends.
+    TimelineFinished {
+        /// `m_timelineIdStr`.
+        timeline: String,
     },
     /// `WaitForParentObjective`.
     WaitForParent,
@@ -904,6 +941,16 @@ pub struct ReplicatedComponent {
     pub index: u32,
 }
 
+/// The Slayer script of an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityScript {
+    /// The script's name (`m_scriptName`).
+    pub name: String,
+    /// The component number of its replicated state; `None` when the clients do not get it
+    /// (`m_replicateToClient`).
+    pub component: Option<u32>,
+}
+
 /// One entity of a script slice with the components this reader keeps.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptEntity {
@@ -931,10 +978,18 @@ pub struct ScriptEntity {
     pub arena: Option<ArenaParts>,
     /// The radius of its detection volume's sphere, metres.
     pub detection_radius_m: Option<f32>,
+    /// It has a detection component: a volume of its own shape or of its engine shape.
+    pub detects: bool,
     /// Its detection volume's first query shape (`m_shape`) and that volume's offset.
     pub detection_shape: Option<(Element, [f32; 3])>,
     /// The shape of its engine shape component, centred on it ([`engine_shape`]).
     pub shape: Option<Geometry>,
+    /// It holds a behaviour tree: it is a creature that acts.
+    pub acts: bool,
+    /// The collision filter of its detection component (`m_strFilter`); empty without one.
+    pub detection_filter: String,
+    /// The Slayer script it runs ([`SLAYER_SCRIPT_TYPE`], [`LEVEL_SLAYER_SCRIPT_TYPE`]).
+    pub script: Option<EntityScript>,
     /// It holds a [`TRIGGER_AREA_TYPE`] component.
     pub trigger_area: bool,
     /// Its loot container's loot table (`m_lootTableId`).
@@ -1152,6 +1207,60 @@ impl SliceScript {
             .map_or(own, |undone| undone.then(&own))
     }
 
+    /// The nearest entity that runs a script at or above `entity`.
+    fn script_owner<'a>(&'a self, entity: Option<&'a ScriptEntity>) -> Option<&'a ScriptEntity> {
+        let mut at = entity;
+        // A parent chain longer than the slice is a loop.
+        for _ in 0..self.entities.len() {
+            let entity = at?;
+            if entity.script.is_some() {
+                return Some(entity);
+            }
+            at = entity.parent.and_then(|parent| self.entity(parent));
+        }
+        None
+    }
+
+    /// The script above the one `entity` runs.
+    fn script_above(&self, entity: &ScriptEntity) -> Option<&ScriptEntity> {
+        self.script_owner(entity.parent.and_then(|parent| self.entity(parent)))
+    }
+
+    /// The entities that run a script, each after the one above it: the first is the slice's
+    /// main script.
+    pub fn scripts(&self) -> Vec<&ScriptEntity> {
+        let mut scripts: Vec<&ScriptEntity> = self
+            .entities
+            .iter()
+            .filter(|entity| entity.script.is_some())
+            .collect();
+        scripts.sort_by_key(|entity| {
+            let above =
+                std::iter::successors(self.script_above(entity), |at| self.script_above(at));
+            above.take(self.entities.len()).count()
+        });
+        scripts
+    }
+
+    /// The place in `scripts` ([`Self::scripts`]) of the script that owns entity `id`: the
+    /// nearest at or above it, else the main one.
+    pub fn script_of(&self, scripts: &[&ScriptEntity], id: u64) -> usize {
+        self.script_owner(self.entity(id))
+            .and_then(|owner| scripts.iter().position(|script| script.id == owner.id))
+            .unwrap_or_default()
+    }
+
+    /// The place in `scripts` of the script above the one at `index`; `None` for the main one.
+    pub fn script_parent(&self, scripts: &[&ScriptEntity], index: usize) -> Option<usize> {
+        let above = scripts.get(index).filter(|_| index > 0)?;
+        let owner = self.script_above(above);
+        Some(
+            owner
+                .and_then(|owner| scripts.iter().position(|script| script.id == owner.id))
+                .unwrap_or_default(),
+        )
+    }
+
     /// The entity with the encounter manager, when the slice is an encounter.
     pub fn manager(&self) -> Option<(&ScriptEntity, &EncounterManager)> {
         self.entities
@@ -1355,6 +1464,7 @@ struct Names {
     base_class: u32,
     slice_asset: u32,
     alias_asset: u32,
+    slice_variant: u32,
     on_initialize: u32,
     on_trigger: u32,
     client_spawned: u32,
@@ -1389,6 +1499,7 @@ struct Names {
     tracked_phase: u32,
     event_id: u32,
     cutscene_name: u32,
+    timeline_id: u32,
     target_entity: u32,
     on_activated: u32,
     on_deactivated: u32,
@@ -1424,8 +1535,13 @@ struct Names {
     rigid_configuration: u32,
     collision_shape: u32,
     collision_filter: u32,
+    script_name: u32,
+    behavior_trees: u32,
+    script_to_client: u32,
     shape_centre: u32,
     half_box: u32,
+    query_radius: u32,
+    query_height: u32,
 }
 
 impl Names {
@@ -1444,6 +1560,7 @@ impl Names {
             base_class: lowercase_crc32("BaseClass1"),
             slice_asset: lowercase_crc32("m_sliceAsset"),
             alias_asset: lowercase_crc32("m_aliasAsset"),
+            slice_variant: lowercase_crc32("m_sliceVariant"),
             on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             on_trigger: lowercase_crc32("m_spawnOnTrigger"),
             client_spawned: lowercase_crc32("m_isClientAuthoratative"),
@@ -1478,6 +1595,7 @@ impl Names {
             tracked_phase: lowercase_crc32("m_trackedPhase"),
             event_id: lowercase_crc32("m_eventId"),
             cutscene_name: lowercase_crc32("m_cutsceneName"),
+            timeline_id: lowercase_crc32("m_timelineIdStr"),
             target_entity: lowercase_crc32("m_targetEntityId"),
             on_activated: lowercase_crc32("m_completeOnActivated"),
             on_deactivated: lowercase_crc32("m_completeOnDeactivated"),
@@ -1513,8 +1631,13 @@ impl Names {
             rigid_configuration: lowercase_crc32("m_configuration"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             collision_filter: lowercase_crc32("m_strFilter"),
+            script_name: lowercase_crc32("m_scriptName"),
+            behavior_trees: lowercase_crc32("m_behaviorTreeAssets"),
+            script_to_client: lowercase_crc32("m_replicateToClient"),
             shape_centre: lowercase_crc32("m_center"),
             half_box: lowercase_crc32("m_box"),
+            query_radius: lowercase_crc32("m_radius"),
+            query_height: lowercase_crc32("m_height"),
         }
     }
 }
@@ -1616,7 +1739,9 @@ pub fn engine_shape(component: &Element) -> Result<Option<Geometry>, LevelScript
 }
 
 /// The hit box of the rigid body `component`: its configuration's own query box when its
-/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`]; `None` for another filter or shape.
+/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`] or
+/// [`PLAYER_DAMAGEABLE_STRUCTURE_FILTER`], the box around it for a cylinder; `None` for another
+/// filter or shape.
 fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, LevelScriptError> {
     let Some(config) = component.child(names.rigid_configuration) else {
         return Ok(None);
@@ -1624,30 +1749,47 @@ fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, L
     let filter = config
         .child(names.collision_filter)
         .map_or(Ok(""), Element::as_string)?;
-    if filter != DAMAGEABLE_STRUCTURE_FILTER {
+    if ![
+        DAMAGEABLE_STRUCTURE_FILTER,
+        PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
+    ]
+    .contains(&filter)
+    {
         return Ok(None);
     }
     let Some(shape) = config
         .child(names.collision_shape)
         .and_then(|shapes| shapes.children.first())
-        .filter(|shape| shape.type_id == QUERY_SHAPE_BOX_TYPE)
     else {
         return Ok(None);
     };
-    let Some(half_extents) = shape
-        .child(names.half_box)
-        .map(Element::as_vec3)
-        .transpose()?
-    else {
+    let float = |name| shape.child(name).map(Element::as_f32).transpose();
+    let half_extents = match shape.type_id {
+        QUERY_SHAPE_BOX_TYPE => shape
+            .child(names.half_box)
+            .map(Element::as_vec3)
+            .transpose()?,
+        QUERY_SHAPE_CYLINDER_TYPE => float(names.query_radius)?
+            .zip(float(names.query_height)?)
+            .map(|(radius, height)| [radius, radius, height * HALF]),
+        _ => None,
+    };
+    let Some(half_extents) = half_extents else {
         return Ok(None);
     };
-    let centre = config
+    // A cylinder stands on its origin.
+    let lift = if shape.type_id == QUERY_SHAPE_CYLINDER_TYPE {
+        half_extents[2]
+    } else {
+        0.0
+    };
+    let [x, y, z] = config
         .child(names.shape_centre)
         .map(Element::as_vec3)
         .transpose()?
         .unwrap_or_default();
     Ok(Some(DamageBox {
-        centre,
+        centre: [x, y, z + lift],
         half_extents,
     }))
 }
@@ -1874,6 +2016,9 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
         objective_type::CUTSCENE_FINISHED => ObjectiveKind::CutsceneFinished {
             cutscene: text(class, names.cutscene_name, FIELD_DEPTH)?,
         },
+        objective_type::TIMELINE_FINISHED => ObjectiveKind::TimelineFinished {
+            timeline: text(class, names.timeline_id, FIELD_DEPTH)?,
+        },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
         objective_type::TEAM_WIPE => ObjectiveKind::TeamWipe,
@@ -2090,6 +2235,11 @@ fn spawner(component: &Element, names: &Names) -> Result<Spawner, LevelScriptErr
     Ok(Spawner {
         slice: asset(find(component, names.slice_asset, FIELD_DEPTH))?,
         alias: asset(find(component, names.alias_asset, FIELD_DEPTH))?,
+        variant: find(component, names.slice_variant, FIELD_DEPTH)
+            .map(Element::as_string)
+            .transpose()?
+            .filter(|variant| !variant.is_empty())
+            .map(str::to_owned),
         on_initialize: flag(component, names.on_initialize)?,
         on_trigger: flag(component, names.on_trigger)?,
         client_spawned: flag(component, names.client_spawned)?,
@@ -2291,6 +2441,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             read.boss_phases = boss_phases(data)?;
         }
         read.destroys_slice |= component.type_id == DESTROY_GDE_TYPE;
+        read.acts |= component
+            .child(names.behavior_trees)
+            .is_some_and(|trees| !trees.children.is_empty());
         read.trigger_area |= component.type_id == TRIGGER_AREA_TYPE;
         match component.type_id {
             ENCOUNTER_MANAGER_TYPE => read.manager = Some(manager(component, names)?),
@@ -2356,7 +2509,19 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
                 });
             }
+            SLAYER_SCRIPT_TYPE | LEVEL_SLAYER_SCRIPT_TYPE => {
+                let name = text(component, names.script_name, FIELD_DEPTH)?;
+                let index = find(component, REPLICA_INDEX_NAME, FIELD_DEPTH)
+                    .map_or(Ok(0), Element::as_u32)?;
+                let replicated = flag(component, names.script_to_client)? && index > 0;
+                read.script = (!name.is_empty()).then_some(EntityScript {
+                    name,
+                    component: replicated.then_some(index),
+                });
+            }
             DETECTION_VOLUME_TYPE => {
+                read.detects = true;
+                read.detection_filter = text(component, names.collision_filter, FIELD_DEPTH)?;
                 read.detection_radius_m = component
                     .child(names.shape)
                     .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
@@ -2656,13 +2821,17 @@ pub(crate) mod tests {
     fn an_inactive_spawner_spawns_when_an_event_activates_it() {
         const ACTIVATED: u64 = 2;
         let inactive = |id: u64| {
-            let mut off = entity(id, "Spawner", vec![named(
+            let mut off = entity(
+                id,
+                "Spawner",
+                vec![named(
                     "element",
                     vec![
                         asset_value("m_sliceAsset", [1; GUID_LEN], "slices/wolf.dynamicslice"),
                         value("m_spawnOnInitialize", &[1]),
                     ],
-                )]);
+                )],
+            );
             off.children.push(value("IsRuntimeActive", &[0]));
             off
         };
@@ -2673,9 +2842,14 @@ pub(crate) mod tests {
                 value("m_type", &2_u32.to_be_bytes()),
             ],
         );
-        let root = entity(1, "Root", vec![typed(named("element", vec![event]), DELAYED_EVENT_TYPE)]);
+        let root = entity(
+            1,
+            "Root",
+            vec![typed(named("element", vec![event]), DELAYED_EVENT_TYPE)],
+        );
 
-        let script = slice_script(&slice(vec![root, inactive(ACTIVATED), inactive(3)])).expect("script");
+        let script =
+            slice_script(&slice(vec![root, inactive(ACTIVATED), inactive(3)])).expect("script");
 
         let waits: Vec<bool> = script
             .entities
@@ -2773,7 +2947,11 @@ pub(crate) mod tests {
                                     vec![typed(
                                         named(
                                             "element",
-                                            vec![value("m_box", &floats(&[1.6, 2.5, 4.0]))],
+                                            vec![
+                                                value("m_box", &floats(&[1.6, 2.5, 4.0])),
+                                                value("m_radius", &floats(&[0.8])),
+                                                value("m_height", &floats(&[2.0])),
+                                            ],
                                         ),
                                         shape_type,
                                     )],
@@ -2799,9 +2977,22 @@ pub(crate) mod tests {
                 half_extents: [1.6, 2.5, 4.0],
             })
         );
+        let ice = body(
+            PLAYER_DAMAGEABLE_STRUCTURE_FILTER,
+            QUERY_SHAPE_CYLINDER_TYPE,
+        );
+        let script = slice_script(&slice(vec![entity(1, "Ice", vec![ice])])).expect("script");
+        assert_eq!(
+            script.entities[0].damage_box,
+            Some(DamageBox {
+                centre: [-1.6, 0.5, 5.0],
+                half_extents: [0.8, 0.8, 1.0],
+            })
+        );
         for other in [
             body("Structure", QUERY_SHAPE_BOX_TYPE),
             body(DAMAGEABLE_STRUCTURE_FILTER, BOX_SHAPE_TYPE),
+            body(AI_DAMAGEABLE_STRUCTURE_FILTER, QUERY_SHAPE_BOX_TYPE),
         ] {
             let script =
                 slice_script(&slice(vec![entity(1, "Collision", vec![other])])).expect("script");
@@ -4293,6 +4484,69 @@ pub(crate) mod tests {
             (CLIP_END_NAME, "endtime"),
         ] {
             assert_eq!(crc, lowercase_crc32(name), "{name}");
+        }
+    }
+
+    /// A level slice's main script, a puzzle under it and the puzzle's piece, in a file order
+    /// that is not theirs.
+    #[test]
+    fn a_script_stands_under_the_nearest_script_above_its_entity() {
+        let script = |id, name: &str, parent| ScriptEntity {
+            id,
+            name: name.to_owned(),
+            parent,
+            script: Some(EntityScript {
+                name: name.to_owned(),
+                component: None,
+            }),
+            ..ScriptEntity::default()
+        };
+        let plain = |id, parent| ScriptEntity {
+            id,
+            parent,
+            ..ScriptEntity::default()
+        };
+        let slice = SliceScript {
+            entities: vec![
+                script(4, "Piece", Some(3)),
+                script(2, "Puzzle", Some(1)),
+                plain(3, Some(2)),
+                script(1, "Main", None),
+                plain(5, Some(1)),
+            ],
+        };
+        let scripts = slice.scripts();
+        let names: Vec<&str> = scripts.iter().map(|entity| entity.name.as_str()).collect();
+        assert_eq!(names, ["Main", "Puzzle", "Piece"]);
+        assert_eq!([3, 4, 5].map(|id| slice.script_of(&scripts, id)), [1, 2, 0]);
+        let parents = [0, 1, 2].map(|index| slice.script_parent(&scripts, index));
+        assert_eq!(parents, [None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn both_script_components_give_the_script_of_their_entity() {
+        const COMPONENT: u32 = 7;
+        for class in [SLAYER_SCRIPT_TYPE, LEVEL_SLAYER_SCRIPT_TYPE] {
+            let component = typed(
+                named(
+                    "element",
+                    vec![
+                        value("m_replicationIndex", &COMPONENT.to_be_bytes()),
+                        value("m_scriptName", b"TestScript"),
+                        value("m_replicateToClient", &[1]),
+                    ],
+                ),
+                class,
+            );
+            let script =
+                slice_script(&slice(vec![entity(1, "Root", vec![component])])).expect("script");
+            assert_eq!(
+                script.entities[0].script,
+                Some(EntityScript {
+                    name: "TestScript".to_owned(),
+                    component: Some(COMPONENT),
+                })
+            );
         }
     }
 }

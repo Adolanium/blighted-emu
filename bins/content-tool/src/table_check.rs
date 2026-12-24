@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::dungeon_entrances::DungeonEntrances;
-use nw_content::dungeon_gates::{DungeonGates, GateRules};
+use nw_content::dungeon_gates::DungeonGates;
 use nw_content::ftue_entities::FtueEntities;
 use nw_content::invasion_forts::InvasionForts;
 use nw_content::layout::{
@@ -55,7 +55,6 @@ pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
     ("town-stations", Some("slots"), "place"),
     ("spell-slices", Some("spells"), "spell"),
     ("dungeon-entrances", Some("entrances"), "slice"),
-    ("dungeon-gate-rules", Some("levels"), "script_slice"),
     ("dungeon-gates", Some("levels"), "script_slice"),
     ("invasion-forts", Some("forts"), "territory"),
     ("war-forts", Some("forts"), "territory"),
@@ -307,7 +306,6 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "town-props" | "encounter-roots" | "encounter-objects" => done(TownProps::parse(text)),
         "spell-slices" => done(SpellSlices::parse(text)),
         "shot-entities" => done(ShotEntities::parse(text)),
-        "dungeon-gate-rules" => done(GateRules::parse(text)),
         "dungeon-entrances" => done(DungeonEntrances::parse(text)),
         "invasion-forts" => done(InvasionForts::parse(text)),
         "war-forts" => done(WarForts::parse(text)),
@@ -477,19 +475,6 @@ fn check_references(loaded: &[Loaded], levels: &BTreeSet<String>, report: &mut T
             );
         }
     }
-    if let (Some(rules), Some(gates)) = (table("dungeon-gate-rules"), table("dungeon-gates")) {
-        let known = ids_of(&gates.value, Some("levels"), "script_slice");
-        for slice in ids_of(&rules.value, Some("levels"), "script_slice") {
-            if !known.contains(&slice) {
-                report.add(
-                    Severity::Error,
-                    &rules.file,
-                    "reference",
-                    format!("gate rules for `{slice}`, which dungeon-gates does not have"),
-                );
-            }
-        }
-    }
     if let (Some(ftue), Some(prefabs)) = (table("ftue-entities"), table("mob-prefabs")) {
         let known = ids_of(&prefabs.value, None, "asset");
         for asset in ids_of(&ftue.value, Some("mobs"), "asset") {
@@ -579,27 +564,19 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_rule_and_a_level_without_a_target_are_reference_errors() {
-        let loaded = vec![
-            Loaded {
-                name: "dungeon-gates",
-                level: None,
-                file: "instances/dungeon-gates.json".to_owned(),
-                value: json!({"levels": [{"script_slice": "s1", "level": "made_up_dungeon"}]}),
-            },
-            Loaded {
-                name: "dungeon-gate-rules",
-                level: None,
-                file: "instances/dungeon-gate-rules.json".to_owned(),
-                value: json!({"levels": [{"script_slice": "s1"}, {"script_slice": "s2"}]}),
-            },
-        ];
+    fn a_gate_level_without_a_folder_is_a_reference_error() {
+        let loaded = [Loaded {
+            name: "dungeon-gates",
+            level: None,
+            file: "instances/dungeon-gates.json".to_owned(),
+            value: json!({"levels": [{"script_slice": "s1", "level": "made_up_dungeon"}]}),
+        }];
         let mut report = TableReport::default();
         check_references(&loaded, &BTreeSet::new(), &mut report);
-        assert_eq!(errors(&report, "reference"), 2, "{:?}", report.findings);
+        assert_eq!(errors(&report, "reference"), 1, "{:?}", report.findings);
         let mut clean = TableReport::default();
         check_references(
-            &loaded[..1],
+            &loaded,
             &BTreeSet::from(["made_up_dungeon".to_owned()]),
             &mut clean,
         );

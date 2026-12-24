@@ -71,15 +71,17 @@ const FRAME_END: i64 = 0;
 /// address): a stack object the function keeps there may reach this far.
 const HOME_END: i64 = 0x28;
 /// The end of a stack object that starts at stack slot `start`: the frame's end for one in the
-/// frame, the home space's end for one in the home space; one further up (an argument on the
-/// stack) holds nothing the function wrote.
+/// frame, the home space's end for one in the home space, the slot's end for a stack argument (a
+/// function can give the place of one on to write it: `FUN_14082d200` keeps its fifth argument's
+/// place for a name number, Observed in the client's own text).
 const fn object_end(start: i64) -> i64 {
     if start < FRAME_END {
         FRAME_END
     } else if start < HOME_END {
         HOME_END
     } else {
-        start
+        let past = (start - HOME_END) % QWORD as i64;
+        start - past + QWORD as i64
     }
 }
 
@@ -712,6 +714,7 @@ pub(super) fn translate(
             lets: HashMap::new(),
             flag_uses: Vec::new(),
             at: address,
+            entry: address,
             memory_objects: memory_objects.clone(),
             escapes: Vec::new(),
         };
@@ -766,6 +769,8 @@ struct Reader<'r, 'p> {
     flag_uses: Vec<(NodeId, Condition, u64)>,
     /// The instruction being read.
     at: u64,
+    /// The function's first instruction.
+    entry: u64,
     /// The stack objects (start, end) kept in memory: each read and write of their bytes is a
     /// load or a store through the frame.
     memory_objects: Vec<(i64, i64)>,
@@ -926,6 +931,11 @@ impl Reader<'_, '_> {
         }
         if 0 < slot && slot < STACK_ARGUMENT_START {
             return self.add(Node::SavedSpill(slot));
+        }
+        if slot < FRAME_END {
+            // a local no path into the block set: only a path that does not use it reads it
+            // (`FUN_1461eace0` copies the entry it did not find)
+            return self.add(Node::Unset);
         }
         self.unread(&format!("stack {}", signed_hex(slot)))
     }
@@ -1164,7 +1174,10 @@ impl Reader<'_, '_> {
             Operand::Absolute { address, size } => self.read_absolute(*address, *size),
             Operand::Memory(memory) => match self.memory(state, memory) {
                 Place::Stack { slot, size } => {
-                    if slot >= STACK_ARGUMENT_START && !state.stack.contains_key(&slot) {
+                    if slot >= STACK_ARGUMENT_START
+                        && !state.stack.contains_key(&slot)
+                        && !self.in_memory(slot, size)
+                    {
                         self.caller_stack_argument(slot)
                     } else {
                         self.stack_read(state, slot, size)
@@ -1449,9 +1462,31 @@ impl Reader<'_, '_> {
         ))
     }
 
+    /// Writes each of the caller's stack arguments that is kept in memory to its place.
+    fn keep_stack_arguments(&mut self) {
+        for (start, end) in self.memory_objects.clone() {
+            let first = start.max(STACK_ARGUMENT_START);
+            for slot in (first..end).step_by(QWORD as usize) {
+                let base = self.add(Node::StackPointer(slot));
+                let value = self.caller_stack_argument(slot);
+                self.operations.push(Operation::Store {
+                    base,
+                    offset: 0,
+                    size: QWORD,
+                    index: None,
+                    scale: None,
+                    value,
+                });
+            }
+        }
+    }
+
     /// The function's own stack argument at `slot` as it is now: the caller's, with the bytes the
     /// function wrote over it.
     fn own_stack_argument(&mut self, state: &State, slot: i64) -> NodeId {
+        if self.in_memory(slot, QWORD) {
+            return self.stack_read(state, slot, QWORD);
+        }
         let own = self.caller_stack_argument(slot);
         let end = slot + i64::from(QWORD);
         let inside: Vec<(i64, NodeId, u32)> = state
@@ -1595,6 +1630,9 @@ impl Reader<'_, '_> {
     /// Reads the block at `start` from the state on the way in.
     fn run_block(&mut self, start: u64, mut state: State) -> Result<BlockRun, PlayerScriptError> {
         self.operations = Vec::new();
+        if start == self.entry {
+            self.keep_stack_arguments();
+        }
         let Some(first) = self.index.get(&start).copied() else {
             // The taken path of a conditional jump out of the function: a tail call of its
             // target.
@@ -2343,6 +2381,20 @@ mod tests {
         assert!(is_copy_of(BASE, &code, BASE, copy));
         assert!(!is_copy_of(BASE, &code, BASE, other_code));
         assert!(!is_copy_of(BASE, &code, BASE, other_callee));
+    }
+
+    #[test]
+    fn a_stack_object_ends_with_its_part_of_the_frame() {
+        const LOCAL: i64 = -0x40;
+        const HOME: i64 = 0x10;
+        const FIFTH_ARGUMENT: i64 = HOME_END;
+        const SIXTH_ARGUMENT: i64 = HOME_END + QWORD as i64;
+        assert_eq!(object_end(LOCAL), FRAME_END);
+        assert_eq!(object_end(HOME), HOME_END);
+        assert_eq!(object_end(FIFTH_ARGUMENT), SIXTH_ARGUMENT);
+        // from inside the slot too
+        assert_eq!(object_end(FIFTH_ARGUMENT + 4), SIXTH_ARGUMENT);
+        assert_eq!(object_end(SIXTH_ARGUMENT), SIXTH_ARGUMENT + QWORD as i64);
     }
 
     #[test]

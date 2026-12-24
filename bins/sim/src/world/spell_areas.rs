@@ -1140,6 +1140,7 @@ impl SimWorld {
                 .into_iter()
                 .chain(foes)
                 .chain(self.objects_within(area.centre, blast.radius_m))
+                .chain(self.gates_within(area.centre, blast.radius_m))
                 .chain(self.quest_objects_within(entity, area.centre, blast.radius_m))
                 .collect();
             for target in targets {
@@ -1206,6 +1207,7 @@ impl SimWorld {
             // damage row once, and holds no effect.
             if let Some(row) = area.spell.damage_row.clone() {
                 let mut objects = self.objects_within(area.centre, radius);
+                objects.extend(self.gates_within(area.centre, radius));
                 objects.extend(self.quest_objects_within(caster, area.centre, radius));
                 for object in objects {
                     if !area.hit.contains(&object) {

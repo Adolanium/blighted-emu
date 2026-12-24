@@ -20,6 +20,7 @@ use nw_content::datatable_overrides::{self, DatatableOverrideError};
 use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
+use nw_content::level_scripts::LevelScripts;
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
@@ -52,7 +53,7 @@ use nw_world::territory_areas::LevelTerritoryAreas;
 use nw_world::water::WaterMap;
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
-use crate::combat::CombatSettings;
+use crate::combat::{CombatSettings, ScriptSpawn};
 use crate::config::{SimConfig, SimConfigError, SimRole, load_sim_config};
 use crate::gameplay::{GameplayError, load_key_stack, load_shop};
 use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
@@ -781,16 +782,23 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::dungeon_gates::DungeonGates::default()
         }
     };
-    content.dungeon_gate_rules = match nw_content::dungeon_gates::GateRules::load(&layout) {
-        Ok(rules) => {
-            tracing::info!(levels = rules.levels.len(), "dungeon gate rules");
-            rules
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no dungeon gate rules: every gate is open from the start");
-            nw_content::dungeon_gates::GateRules::default()
-        }
-    };
+    if config.role == SimRole::Instance {
+        let player_script = scripts
+            .template()
+            .map_err(|error| runner_table(error))?
+            .script();
+        content.level_scripts = match LevelScripts::load(&layout, player_script) {
+            Ok(table) => {
+                tracing::info!(modules = table.modules.len(), "level scripts");
+                // The runners of every instance read it for the life of the process.
+                Some(Box::leak(Box::new(table)))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no level scripts: every gate is open from the start");
+                None
+            }
+        };
+    }
     tracing::info!(
         tradable_items = content.trading.len(),
         trading_tax = content.trading_post.trading_tax,
@@ -953,7 +961,12 @@ pub type WorldParts = (WorldSettings, CombatSettings, Arc<[Option<SpawnAi>]>);
 pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts, RunError> {
     let world_file = level.ground.terrain();
     let spawn_looks = &level.content.spawn_looks;
-    let (spawns, spawn_ai, level_spawns) = level_sim_spawns(
+    let SimSpawns {
+        spawns,
+        ai: spawn_ai,
+        script,
+        of_level: level_spawns,
+    } = level_sim_spawns(
         &config.level,
         config.role,
         world_file,
@@ -964,6 +977,7 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
     tracing::info!(
         spawns = spawns.len(),
         left_out = level_spawns - spawns.len(),
+        script = script.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
     for (vitals_id, (count, at)) in level
@@ -995,6 +1009,7 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         Arc::clone(&level.mob_ai),
         Arc::clone(&level.scripts),
     );
+    combat.script_spawns = script;
     combat.world_mobs_respawn = config.world_mobs_respawn(&level.content.instances);
     Ok((world, combat, spawn_ai))
 }
@@ -1144,9 +1159,52 @@ pub(crate) fn level_spawn_looks(
     spawn_looks
 }
 
-/// The vitals spawns a sim stands, the AI of each, and the number of the level's spawns before
-/// the encounter spawns the sim leaves out ([`level_sim_spawns`]).
-pub(crate) type SimSpawns = (Arc<[VitalsSpawn]>, Arc<[Option<SpawnAi>]>, usize);
+/// The vitals spawns of a sim ([`level_sim_spawns`]).
+pub(crate) struct SimSpawns {
+    /// Those it stands.
+    pub(crate) spawns: Arc<[VitalsSpawn]>,
+    /// The AI of each.
+    pub(crate) ai: Arc<[Option<SpawnAi>]>,
+    /// Those the level script makes itself.
+    pub(crate) script: Arc<[ScriptSpawn]>,
+    /// The number of the level's spawns before any is left out.
+    pub(crate) of_level: usize,
+}
+
+/// How near a level spawn stands to the gate of the level script that is its creature, metres
+/// (our engineering limit for the rounding of the level file).
+const SCRIPT_SPAWN_M: f32 = 1.0;
+
+/// Takes the spawns that a gate of a script on `level` makes itself
+/// ([`nw_content::dungeon_gates::Gate::vitals`]) out of `spawns` and their overrides `ai`; gives
+/// them. Observed (build 25810808): the level file lists the three void destroyers of
+/// `DungeonShatterMtn00` and the five levers players strike in `DungeonCutlassKeys00`, which
+/// their scripts spawn in the course of the run.
+fn take_script_spawns(
+    gates: &nw_content::dungeon_gates::DungeonGates,
+    level: &str,
+    spawns: &mut Vec<VitalsSpawn>,
+    ai: &mut Vec<Option<SpawnAi>>,
+) -> Arc<[ScriptSpawn]> {
+    let made: Vec<(u32, [f32; 3])> = gates
+        .levels
+        .iter()
+        .filter(|gates| gates.level.eq_ignore_ascii_case(level))
+        .flat_map(|gates| &gates.gates)
+        .filter_map(|gate| Some((lowercase_crc32(gate.vitals()?), gate.position)))
+        .collect();
+    let held = std::mem::take(spawns).into_iter().zip(std::mem::take(ai));
+    let (script, rest): (Vec<_>, Vec<_>) = held.partition(|(spawn, _)| {
+        let near = |at: &[f32; 3]| {
+            let away = spawn.position.iter().zip(at).map(|(a, b)| (a - b).powi(2));
+            away.sum::<f32>().sqrt() <= SCRIPT_SPAWN_M
+        };
+        made.iter()
+            .any(|(vitals, at)| *vitals == spawn.vitals_id && near(at))
+    });
+    (*spawns, *ai) = rest.into_iter().unzip();
+    script.into()
+}
 
 /// The spawns that a sim of role `role` on level `level` stands ([`SimSpawns`]), of
 /// `world_file` laid over by `spawn_looks`, with `ai` one per vitals spawn of `world_file`.
@@ -1166,7 +1224,7 @@ pub(crate) fn level_sim_spawns(
     };
     let scripted = role == SimRole::Instance && content.dungeon_scripts.has_level(level);
     let all_ai = spawn_looks.kept(ai);
-    let (script_spawns, script_ai) = if scripted {
+    let (mut script_spawns, mut script_ai) = if scripted {
         without_script_mob_copies(
             &level_spawns,
             &all_ai,
@@ -1180,6 +1238,16 @@ pub(crate) fn level_sim_spawns(
     } else {
         (level_spawns.to_vec(), all_ai)
     };
+    let script = if role == SimRole::Instance {
+        take_script_spawns(
+            &content.dungeon_gates,
+            level,
+            &mut script_spawns,
+            &mut script_ai,
+        )
+    } else {
+        Arc::default()
+    };
     let (spawns, spawn_ai) = sim_spawns(
         &script_spawns,
         &script_ai,
@@ -1190,7 +1258,12 @@ pub(crate) fn level_sim_spawns(
             scripted_at: &scripted_at,
         },
     );
-    (spawns, spawn_ai, level_spawns.len())
+    SimSpawns {
+        spawns,
+        ai: spawn_ai,
+        script,
+        of_level: level_spawns.len(),
+    }
 }
 
 /// The places of the encounters of every script on `level`: the level's own script (the open

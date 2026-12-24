@@ -5978,6 +5978,9 @@ mod tests {
                             [0.0, 0.0, 1.0, 184.5],
                         ],
                     },
+                    off: false,
+                    script: 0,
+                    struck: false,
                 }],
                 ..LevelScript::default()
             },

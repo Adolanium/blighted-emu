@@ -961,7 +961,7 @@ impl SimWorld {
         // ([`super::gates`]); a start object counts its interactor
         // ([`super::encounter_roots::EncounterObjects::gather_started`]).
         if let Some(object) = object {
-            self.gate_switch_started(object);
+            self.gate_switch_used(object, number, false);
             self.encounter_objects.gather_started(object);
         }
     }
@@ -1645,9 +1645,16 @@ impl SimWorld {
             // adds its effect ([`super::afflictions`]).
             None if let Some(object) = gather.object => {
                 self.expedition_object_used(object);
+                let node = self
+                    .dungeon_gates
+                    .as_ref()
+                    .is_some_and(|gates| gates.is_node(object));
+                if node && gather.gatherable.tradeskill.is_some() {
+                    self.expedition_node_gathered();
+                }
                 if !self.catacomb_chest_opened(object) {
                     self.encounter_objects.gathered(object, now_ms);
-                    self.gate_switch_used(object);
+                    self.gate_switch_used(object, gather.number, true);
                 }
                 self.erosion_gathered(gather.number, &gather.gatherable.id);
             }
@@ -3599,12 +3606,11 @@ pub(crate) mod tests {
     /// start, the lever moves at its end, `CATACOMBS2` 431.572 and 433.574 s).
     #[test]
     fn a_gate_switch_gather_fires_its_start_then_its_use() {
-        use nw_content::dungeon_gates::{
-            Entry, Gate, GateAction, GateLevel, GateRule, GateRuleSet, LevelRules, Trigger,
-        };
-        use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
+        use nw_content::dungeon_gates::{Gate, GateLevel};
+        use nw_messages::DEPLETED_GATHERABLE;
 
-        use super::super::gates::{GateChange, LevelGates, gatherable_member};
+        use super::super::gates::tests::part;
+        use super::super::gates::{GateChange, GateRules, LevelGates, gatherable_member};
         /// The lever's gatherable (`catacombs_lever_wall_torch`).
         const SWITCH: &str = "Raid_CutlassKeys00_SplitSwitch";
         const LEVER: &str = "SecretLeverA@0";
@@ -3629,45 +3635,14 @@ pub(crate) mod tests {
             position: [at.x, at.y, at.z],
             yaw_deg: 0.0,
             position_component: Some(1),
-            gatherable_component: Some(GATHERABLE),
-            timelines: Vec::new(),
-            interact_component: None,
-        };
-        let opens = |gate: &str, when: Trigger| GateRuleSet {
-            gate: gate.to_owned(),
-            entry: Entry::Present {
-                state: Some(HEALTHY_GATHERABLE),
-            },
-            rules: vec![GateRule {
-                when,
-                then: GateAction::Set {
-                    state: DEPLETED_GATHERABLE,
-                    timeline: None,
-                },
-            }],
+            parts: vec![part(name, [at.x, at.y, at.z])],
+            ..Gate::default()
         };
         let level = GateLevel {
             gates: vec![gate(LEVER), gate(DOOR)],
             ..GateLevel::default()
         };
-        let rules = LevelRules {
-            gates: vec![
-                opens(
-                    LEVER,
-                    Trigger::SwitchUsed {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-                opens(
-                    DOOR,
-                    Trigger::SwitchStarted {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-            ],
-            ..LevelRules::default()
-        };
-        let (mut gates, _) = LevelGates::new(&level, Some(&rules), 3);
+        let (mut gates, _) = LevelGates::new(&level, GateRules::Levers(vec![(0, 1)]), &|_| None, 3);
         gates.set_number(0, Some(LEVER_NUMBER));
         gates.set_number(1, Some(DOOR_NUMBER));
         let (lever_ref, _) = gates.identity(0).expect("lever");
@@ -3681,7 +3656,7 @@ pub(crate) mod tests {
         let opened = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], NOW))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, NOW).0)
             .unwrap_or_default();
         let open = gatherable_member(GATHERABLE, DEPLETED_GATHERABLE);
         let changed = |changes: &[GateChange], wanted: usize| {
@@ -3695,7 +3670,7 @@ pub(crate) mod tests {
         let pulled = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], end_ms))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, end_ms).0)
             .unwrap_or_default();
         assert!(changed(&pulled, 0), "{pulled:?}");
     }

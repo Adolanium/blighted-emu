@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The gates, doors, light bridges, portal stones, switches and arena blockers of the running
-//! instance ([`nw_content::dungeon_gates`]; dungeon gates note 2026-11-11).
+//! The gates, doors, light bridges, portal stones, switches, plates and arena blockers of the
+//! running instance ([`nw_content::dungeon_gates`]; dungeon gates note 2026-11-11).
 //!
 //! Observed (retail captures): each one is a network entity of its own that the players of the
 //! instance see: a card of its slice, its position, its `GatherableControllerReplicatedState`
@@ -14,21 +14,25 @@
 //! 8 s close). Starstone's arena blocker spawns with a card and a position when the boss fight
 //! starts and its slot stops at the boss encounter's success.
 //!
-//! What changes a gate is the level script's server state machine, which no client data holds
-//! (the rule source is Unknown). The sim runs the rules mined from the retail captures
-//! ([`nw_content::dungeon_gates::GateRules`], Observed): an encounter's success, start or stage
-//! start, a player's use of a switch, or a player coming into the boss encounter's volume (the
-//! stand-in for the level script's boss area, Inferred). A close made by an encounter's start or
-//! engage is undone when that encounter resets after a wipe (Inferred: the players must be able
-//! to come back in).
+//! What spawns, changes and removes a gate is the level's own script ([`super::level_scripts`]).
+//! Which timelines a change of state starts is the slice's data ([`GatePart::plays`]).
 //!
-//! A level with no mined rule, and a gate of a mined level that no capture shows: every gate is
-//! open from the start and no blocker spawns, so a run can never be blocked (Inferred). The
-//! general rule "a gate opens when its nearest encounter succeeds, or when a switch nearer than
-//! any encounter is used; the gate nearest the boss closes at its start and opens at its
-//! success" reproduces 181 of the 984 mined changes of the non-switch gates (18.4 %, below the
-//! 80 % bar; `gaterules.py` of the capture tools over 65 retail ledgers of 28 level scripts), so
-//! it is not used.
+//! A gate is a gatherable: a player's use, or for a pressure plate the players who stand on it
+//! ([`GatePart::plate_radius_m`]), makes it depleted after its gather time, and it is healthy
+//! again after its respawn time (Observed: `FUN_14337d6a0`, `FUN_14336dff0`, `FUN_14337ed80`;
+//! that a plate starts anew when too few stand on it is Inferred). Only a healthy one can be
+//! used. The script hears of each change.
+//!
+//! A gate with vitals ([`GateBreak`]) breaks under the players' hits: it loses their health, and
+//! at 0 the timelines of its death play, its solids go and the script hears that it is
+//! destroyed. A gate that is a creature ([`Gate::creature`]) is a mob of the sim, and its death
+//! is what the script hears.
+//!
+//! A script that runs under the main one (a puzzle's piece) has its state on the level's own
+//! object ([`super::expedition_mode`]); a player's use of that object goes to the nearest piece.
+//!
+//! A level without a script, or whose script fails: every gate is open and no blocker spawns,
+//! so a run can never be blocked (Inferred).
 //!
 //! While a gate stands, its slice's solids stand in every player's ground, those of its state
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
@@ -37,23 +41,38 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_content::dungeon_gates::{
-    Entry, Gate, GateAction, GateLevel, GateRule, LevelRules, TimelineRole, Trigger,
-};
+use nw_bus::ConnectionRef;
+use nw_content::dungeon_gates::{Gate, GateBreak, GateLevel, GatePart, TimelineRole};
+use nw_content::gathering::Gatherables;
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::combat::{DamageDealtMsg, DamageItem, HIT_TAG, NEUTRAL_SCALE};
+use nw_messages::entity_ids::facet_of_raw_id;
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
+use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::{
     BundleMember, DEPLETED_GATHERABLE, DYNAMIC_SLICE_SUB_ID, GatherableControllerState,
-    HEALTHY_GATHERABLE, InteractState, MemberState, RAW_ID_LEN,
+    HEALTHY_GATHERABLE, InteractState, InteractionRequest, LOCKED_GATHERABLE, MemberState,
+    RAW_ID_LEN, ServerMessage, VitalsState,
 };
 use nw_sim_core::Position;
+use nw_sim_core::slayer_script::levels::{
+    DEPLETED, HEALTHY, LOCKED, LevelAction, LevelEvent, Name, WHOLE,
+};
 use nw_world::collision::{Body, SliceState};
+use nw_world::records::VitalsSpawn;
 
+use super::attack::amount_of;
 use super::crafting::{Station, dynamic_ref};
 use super::dungeon_script::DungeonRun;
+use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
-use super::{Player, SimWorld};
+use super::gathering::GATHER_REACH_M;
+use super::level_scripts::{ScriptEvent, ScriptRun};
+use super::{INTERACTION_ACCEPTED, Player, SimWorld, gather_answer};
 use crate::asset_solids::{ShownSolids, SliceSolids};
-use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED};
+use crate::combat::{AttackOutcome, AttackRefusal};
+use crate::mob_ai::SpawnAi;
+use crate::mobs::{Capsule, HitBox};
 
 /// The namespace of the `GdeRef`s of gate entities ("gatesdor").
 const GATE_NAMESPACE: u64 = 0x6761_7465_7364_6f72;
@@ -70,29 +89,29 @@ const VERSIONS_PER_TIMELINE: u64 = 2;
 /// The `HasInteractors` a switch's interact state takes when its use begins (Observed:
 /// `CATACOMBS2` 431.572 s, the one retail lever pull).
 const ONE_INTERACTOR: u32 = 1;
+/// The gatherers a gatherable needs without a rule of its own.
+const ONE_GATHERER: u32 = 1;
+/// The target numbers of the gates that take hits start here, by gate; those of the volumes
+/// that attacks meet ([`nw_world::dungeon_scripts::TriggerArea::struck`]) at the second, by
+/// volume.
+const STRUCK_GATE_BASE: u64 = 1 << 47;
+const STRUCK_AREA_BASE: u64 = STRUCK_GATE_BASE | (1 << 32);
+/// The end of those numbers.
+const STRUCK_END: u64 = STRUCK_GATE_BASE | (1 << 33);
+/// How near a level spawn of a creature's vitals row is that creature, metres (our engineering
+/// limit for the rounding of the level file).
+const SAME_PLACE_M: f32 = 1.0;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// Half of an angle.
 const HALF: f32 = 0.5;
 
-/// What the level script did in one tick that a gate rule can name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ScriptEvent {
-    /// The encounter of that name succeeded.
-    EncounterSucceeded(String),
-    /// The encounter started.
-    EncounterStarted(String),
-    /// A living player came into the running encounter's volume.
-    EncounterEngaged(String),
-    /// The running encounter reset (a wipe).
-    EncounterReset(String),
-    /// A stage of the encounter started: (encounter, stage).
-    StageStarted(String, String),
-    /// A player used the switch of that gate name.
-    SwitchUsed(String),
-    /// A player began to use the switch of that gate name.
-    SwitchStarted(String),
-}
+/// The words of a gate's states, as a script names them.
+const STATE_NAMES: [(Name, u8); 3] = [
+    (HEALTHY, HEALTHY_GATHERABLE),
+    (DEPLETED, DEPLETED_GATHERABLE),
+    (LOCKED, LOCKED_GATHERABLE),
+];
 
 /// A change of the gate entities for the sim to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +130,11 @@ pub(super) enum GateChange {
         /// The changed states.
         members: Vec<BundleMember>,
     },
+    /// Gate `gate` comes, a creature.
+    Creature {
+        /// The gate's index in its level.
+        gate: usize,
+    },
     /// Gate `gate`'s slot stops.
     Remove {
         /// The gate's index in its level.
@@ -118,34 +142,73 @@ pub(super) enum GateChange {
     },
 }
 
-/// A timeline end that goes out later: (due time, component, length).
-type TimelineEnd = (u64, u64, f32);
+/// A timeline start or end that goes out later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DueTimeline {
+    due_ms: u64,
+    /// The part whose change it belongs to.
+    part: usize,
+    component: u64,
+    length_s: f32,
+    starts: bool,
+}
 
-/// Which timeline plays with a gatherable change.
+/// How a gate's part is used: its gatherable's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Play<'a> {
-    /// The timeline of that name, or none (a mined rule: retail played it, or none).
-    Named(Option<&'a str>),
-    /// The timeline of the new state's role ([`role_of`]).
-    OfRole,
+pub(super) struct PartUse {
+    /// How long a use takes, ms.
+    gather_ms: u64,
+    /// How many players it takes.
+    needed: u32,
+    /// How long the part stays depleted after it, ms.
+    respawn_ms: u64,
+}
+
+/// One gatherable part of a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LivePart {
+    /// Its gatherable value.
+    state: u8,
+    /// Its gatherable's times; `None` when it names none.
+    uses: Option<PartUse>,
+    /// Since when enough players stand on it (a pressure plate).
+    pressed_ms: Option<u64>,
+    /// When it is healthy again.
+    back_ms: Option<u64>,
+}
+
+/// The vitals of a gate that takes hits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GateHealth {
+    /// The CRC-32 of its vitals row.
+    vitals_id: u32,
+    level: u32,
+    max: u32,
+    now: u32,
 }
 
 /// One gate of the running instance.
 #[derive(Debug, Clone, PartialEq)]
 struct LiveGate {
     def: Gate,
+    /// The CRC-32 of its name and of each part's.
+    name: Name,
+    part_names: Vec<Name>,
     gde_ref: [u8; RAW_ID_LEN],
     /// Its entity is in the world.
     present: bool,
-    /// Its gatherable value.
-    state: Option<u8>,
+    parts: Vec<LivePart>,
     /// The version of its timeline lists (one counter per entity).
     version: u64,
-    end: Option<TimelineEnd>,
-    /// The encounter whose start or engage closed it.
-    closed_by: Option<String>,
+    due: Vec<DueTimeline>,
     /// Its slot key in [`super::crafting::Stations`].
     number: Option<u64>,
+    /// The mob that is it, for a creature.
+    mob: Option<u64>,
+    /// Its vitals, when it takes hits.
+    health: Option<GateHealth>,
+    /// The players may use it.
+    usable: bool,
 }
 
 /// The gatherable state member of component `component`.
@@ -187,7 +250,7 @@ pub(super) fn timeline_member(component: u64, state: &TimelineState) -> Option<B
     }
 }
 
-/// The timeline role that plays when a gate takes `state`.
+/// The timeline role that stands at its end while a gate has `state`.
 const fn role_of(state: u8) -> TimelineRole {
     match state {
         DEPLETED_GATHERABLE => TimelineRole::Open,
@@ -214,215 +277,509 @@ fn entry_version(gate: &Gate) -> u64 {
     VERSIONS_PER_TIMELINE.saturating_mul(u64::try_from(gate.timelines.len()).unwrap_or(u64::MAX))
 }
 
+/// The word a script has for `state`; 0 for another state.
+fn state_name(state: u8) -> Name {
+    STATE_NAMES
+        .iter()
+        .find(|(_, value)| *value == state)
+        .map_or(0, |(name, _)| *name)
+}
+
+/// The state the word `name` stands for.
+fn state_of(name: Name) -> Option<u8> {
+    STATE_NAMES
+        .iter()
+        .find(|(word, _)| *word == name)
+        .map(|(_, state)| *state)
+}
+
 impl LiveGate {
-    fn new(def: Gate, namespace: u64, index: usize) -> Self {
-        let version = entry_version(&def);
+    /// The gate `def`, not in the world yet and without an id.
+    fn of(def: Gate, uses: &dyn Fn(&str) -> Option<PartUse>) -> Self {
         Self {
-            def,
-            gde_ref: dynamic_ref(namespace, index),
+            name: lowercase_crc32(&def.name),
+            part_names: def
+                .parts
+                .iter()
+                .map(|part| lowercase_crc32(&part.name))
+                .collect(),
+            gde_ref: [0; RAW_ID_LEN],
             present: false,
-            state: None,
-            version,
-            end: None,
-            closed_by: None,
+            parts: def
+                .parts
+                .iter()
+                .map(|part| LivePart {
+                    state: part.first,
+                    uses: part.gatherable.as_deref().and_then(uses),
+                    pressed_ms: None,
+                    back_ms: None,
+                })
+                .collect(),
+            version: entry_version(&def),
+            due: Vec::new(),
             number: None,
+            mob: None,
+            health: None,
+            usable: true,
+            def,
         }
     }
 
     fn position(&self) -> Position {
-        let [x, y, z] = self.def.position;
-        Position { x, y, z }
+        position(self.def.position)
     }
 
-    /// Its spawn members: card, position, gatherable and every timeline, the one of its state
-    /// stopped at its end and the others at 0.
-    fn spawn_members(&self) -> Vec<BundleMember> {
+    /// The state it stands in: its first part's; healthy without one.
+    fn state(&self) -> u8 {
+        self.parts
+            .first()
+            .map_or(HEALTHY_GATHERABLE, |part| part.state)
+    }
+
+    /// The parts the child `child` of a script names: all of them for [`WHOLE`] or for a child
+    /// the slice does not have.
+    fn parts_of(&self, child: Name) -> Vec<usize> {
+        let named: Vec<usize> = (0..self.parts.len())
+            .filter(|part| self.part_names[*part] == child)
+            .collect();
+        if named.is_empty() {
+            (0..self.parts.len()).collect()
+        } else {
+            named
+        }
+    }
+
+    /// The name a script hears for part `part`: [`WHOLE`] for the one part of a gate.
+    fn child(&self, part: usize) -> Name {
+        if self.parts.len() == 1 {
+            WHOLE
+        } else {
+            self.part_names[part]
+        }
+    }
+
+    /// It takes the look and the parts of `slice`, a gate at the origin, at its own place.
+    fn take_slice(&mut self, slice: &Self) {
+        let (sin, cos) = self.def.yaw_deg.to_radians().sin_cos();
+        let [x, y, z] = self.def.position;
+        let mut def = Gate {
+            name: self.def.name.clone(),
+            entity: self.def.entity,
+            position: self.def.position,
+            yaw_deg: self.def.yaw_deg,
+            script: self.def.script,
+            ..slice.def.clone()
+        };
+        let moved = |[east, north, up]: [f32; 3]| {
+            [
+                east.mul_add(cos, north.mul_add(-sin, x)),
+                east.mul_add(sin, north.mul_add(cos, y)),
+                z + up,
+            ]
+        };
+        for part in &mut def.parts {
+            part.position = moved(part.position);
+        }
+        if let Some(hit_box) = def
+            .breaks
+            .as_mut()
+            .and_then(|breaks| breaks.hit_box.as_mut())
+        {
+            hit_box.centre = moved(hit_box.centre);
+            hit_box.yaw_deg += self.def.yaw_deg;
+        }
+        self.part_names.clone_from(&slice.part_names);
+        self.parts.clone_from(&slice.parts);
+        self.version = self.version.max(slice.version);
+        self.def = def;
+    }
+
+    /// It comes into the world with every part in `state`; `None` leaves each its first state.
+    /// Gives its spawn members: card, position, gatherables and every timeline, the one of its
+    /// state stopped at its end and the others at 0.
+    fn spawn(&mut self, state: Option<u8>) -> Vec<BundleMember> {
+        self.present = true;
+        self.usable = true;
+        self.due.clear();
+        for (part, def) in self.parts.iter_mut().zip(&self.def.parts) {
+            *part = LivePart {
+                state: state.unwrap_or(def.first),
+                uses: part.uses,
+                pressed_ms: None,
+                back_ms: None,
+            };
+        }
         let mut members = vec![card(self.def.asset, self.gde_ref)];
         if let Some(component) = self.def.position_component {
             let half_yaw = self.def.yaw_deg.to_radians() * HALF;
             members.push(place_member(component, self.def.position, half_yaw));
         }
-        if let (Some(component), Some(state)) = (self.def.gatherable_component, self.state) {
-            members.push(gatherable_member(component, state));
+        members.extend(self.def.variation.map(|look| BundleMember {
+            component: look.component,
+            state: MemberState::Recorded {
+                class: VARIATION_TYPE_INDEX,
+                body: variation_body(look.row),
+            },
+        }));
+        for (part, def) in self.parts.iter().zip(&self.def.parts) {
+            members.push(gatherable_member(def.component, part.state));
         }
-        let current = self.state.map(role_of);
-        for timeline in &self.def.timelines {
+        if let (Some(health), Some(breaks)) = (&mut self.health, &self.def.breaks) {
+            health.now = health.max;
             let state =
-                if current == Some(timeline.role()) && timeline.role() != TimelineRole::Other {
-                    TimelineState::end(self.version, timeline.length_s)
-                } else {
-                    TimelineState::unplayed(self.version)
-                };
+                VitalsState::creature(health.now, health.max, health.vitals_id, 0, health.level);
+            members.push(vitals_member(breaks, state));
+        }
+        let current = role_of(self.state());
+        for timeline in &self.def.timelines {
+            let at_end = timeline.role() == current && current != TimelineRole::Other;
+            let state = if at_end && !self.parts.is_empty() {
+                TimelineState::end(self.version, timeline.length_s)
+            } else {
+                TimelineState::unplayed(self.version)
+            };
             members.extend(timeline_member(timeline.component, &state));
         }
         members
     }
 
-    /// It takes gatherable `state` at `now_ms`, with the timeline `play` names; `None` when
-    /// nothing changes.
-    fn set(&mut self, state: u8, play: Play<'_>, now_ms: u64) -> Option<Vec<BundleMember>> {
-        if !self.present || self.state == Some(state) {
+    /// Part `part` takes `state` at `now_ms` with the timelines its slice plays for the change;
+    /// `None` when nothing changes.
+    fn set(&mut self, part: usize, state: u8, now_ms: u64) -> Option<Vec<BundleMember>> {
+        let live = self.parts.get_mut(part).filter(|_| self.present)?;
+        let from = live.state;
+        if from == state {
             return None;
         }
-        self.state = Some(state);
-        let mut members: Vec<BundleMember> = self
-            .def
-            .gatherable_component
-            .map(|component| gatherable_member(component, state))
-            .into_iter()
+        live.state = state;
+        live.pressed_ms = None;
+        live.back_ms = None;
+        self.version += 1;
+        let def: &GatePart = &self.def.parts[part];
+        let mut members = vec![gatherable_member(def.component, state)];
+        let plays: Vec<(u64, f32)> = def
+            .plays
+            .iter()
+            .filter(|play| play.from == from && play.to == state)
+            .map(|play| (play.component, play.delay_s))
             .collect();
-        if !members.is_empty() {
-            self.version += 1;
-        }
-        let played = match play {
-            Play::Named(name) => {
-                name.and_then(|name| self.def.timelines.iter().find(|t| t.name == name))
-            }
-            Play::OfRole => self.def.timeline(role_of(state)),
-        };
-        self.end = None;
-        if let Some(played) = played {
-            self.version += 1;
-            members.extend(timeline_member(
-                played.component,
-                &TimelineState::start(self.version),
-            ));
-            self.end = Some((
-                now_ms.saturating_add(seconds_ms(played.length_s)),
-                played.component,
-                played.length_s,
-            ));
-        }
+        self.due.retain(|due| due.part != part);
+        members.extend(self.play(part, &plays, now_ms));
         Some(members)
     }
-}
 
-impl LiveGate {
+    /// Starts the timelines `plays` (component, delay) for part `part`; gives the states of
+    /// those that start now.
+    fn play(&mut self, part: usize, plays: &[(u64, f32)], now_ms: u64) -> Vec<BundleMember> {
+        for (component, delay_s) in plays {
+            let known = self.def.timelines.iter();
+            let length_s = known
+                .filter(|timeline| timeline.component == *component)
+                .map(|timeline| timeline.length_s)
+                .next()
+                .unwrap_or_default();
+            self.due.push(DueTimeline {
+                due_ms: now_ms.saturating_add(seconds_ms(*delay_s)),
+                part,
+                component: *component,
+                length_s,
+                starts: true,
+            });
+        }
+        self.run_timelines(now_ms)
+    }
+
+    /// The states of the timelines that start or end by `now_ms`.
+    fn run_timelines(&mut self, now_ms: u64) -> Vec<BundleMember> {
+        let mut members = Vec::new();
+        while let Some(at) = self.due.iter().position(|due| due.due_ms <= now_ms) {
+            let due = self.due.remove(at);
+            self.version += 1;
+            let state = if due.starts {
+                // A timeline that starts again drops its last end.
+                self.due
+                    .retain(|other| other.component != due.component || other.starts);
+                self.due.push(DueTimeline {
+                    due_ms: due.due_ms.saturating_add(seconds_ms(due.length_s)),
+                    starts: false,
+                    ..due
+                });
+                TimelineState::start(self.version)
+            } else {
+                TimelineState::end(self.version, due.length_s)
+            };
+            merge_members(
+                &mut members,
+                timeline_member(due.component, &state).as_slice(),
+            );
+        }
+        members
+    }
+
+    /// It takes a hit of `amount` at `now_ms`; `None` when it takes none now. Gives the changes,
+    /// and whether it broke.
+    fn hit(&mut self, amount: u32, now_ms: u64) -> Option<(Vec<BundleMember>, bool)> {
+        let breaks = self.def.breaks.clone().filter(|_| self.present)?;
+        let health = self.health.as_mut().filter(|health| health.now > 0)?;
+        let first = health.now == health.max;
+        health.now = health.now.saturating_sub(amount);
+        let now = health.now;
+        let state = if first {
+            VitalsState::creature_first_damage(now)
+        } else {
+            VitalsState::creature_health(now)
+        };
+        let mut members = vec![vitals_member(&breaks, state)];
+        if now == 0 {
+            let plays: Vec<(u64, f32)> = breaks
+                .plays
+                .iter()
+                .map(|play| (play.component, play.delay_s))
+                .collect();
+            members.extend(self.play(self.parts.len(), &plays, now_ms));
+        }
+        Some((members, now == 0))
+    }
+
+    /// The players broke it.
+    fn broken(&self) -> bool {
+        self.health.is_some_and(|health| health.now == 0)
+    }
+
+    /// The box its hits meet.
+    fn hit_box(&self) -> Option<HitBox> {
+        let hit_box = self.def.breaks.as_ref()?.hit_box?;
+        Some(HitBox {
+            centre: position(hit_box.centre),
+            half_extents: hit_box.half_extents,
+            yaw_rad: hit_box.yaw_deg.to_radians(),
+            spawn_yaw_rad: self.def.yaw_deg.to_radians(),
+        })
+    }
+
+    /// Where an attack from `from` meets it, while it stands and takes hits: the face of its box,
+    /// else the body of a start object at its place.
+    fn struck_at(&self, from: Position) -> Option<(Position, Capsule)> {
+        self.health
+            .filter(|health| self.present && health.now > 0)?;
+        let hit_box = self.hit_box();
+        Some(hit_box.map_or_else(
+            || (self.position(), OBJECT_BODY),
+            |hit_box| hit_box.stand_in(from),
+        ))
+    }
+
     /// Its interact state changes to `state` (a switch's use begins or ends); `None` for a
     /// gate without an interact state or out of the world.
-    fn interact(&mut self, state: InteractState) -> Option<Vec<BundleMember>> {
+    fn interact(&mut self, state: InteractState) -> Option<BundleMember> {
         let component = self.def.interact_component.filter(|_| self.present)?;
         self.version += 1;
-        Some(vec![BundleMember {
+        Some(BundleMember {
             component,
             state: MemberState::Interact(state),
-        }])
+        })
     }
-}
 
-/// The interact state a switch named by `event` takes: one interactor when its use begins, no
-/// longer enabled when it ends (Observed: the catacomb wall torch lever, `CATACOMBS2` 431.572
-/// and 433.574 s).
-fn interact_change(event: &ScriptEvent) -> Option<(&str, InteractState)> {
-    match event {
-        ScriptEvent::SwitchStarted(name) => Some((
-            name,
-            InteractState {
-                enabled: None,
-                has_interactors: Some(ONE_INTERACTOR),
-            },
-        )),
-        ScriptEvent::SwitchUsed(name) => Some((
-            name,
-            InteractState {
-                enabled: Some(false),
-                has_interactors: None,
-            },
-        )),
-        _ => None,
+    /// The healthy part a player uses by hand that is nearest to `position`.
+    fn usable_part(&self, position: Position) -> Option<usize> {
+        let distance = |part: &usize| {
+            super::gates::position(self.def.parts[*part].position).horizontal_distance(position)
+        };
+        (0..self.parts.len())
+            .filter(|part| {
+                self.present
+                    && self.usable
+                    && self.parts[*part].state == HEALTHY_GATHERABLE
+                    && self.def.parts[*part].plate_radius_m.is_none()
+            })
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
     }
-}
 
-/// Whether `trigger` names `event`.
-fn fires(trigger: &Trigger, event: &ScriptEvent) -> bool {
-    match (trigger, event) {
-        (Trigger::EncounterSucceeded { encounter }, ScriptEvent::EncounterSucceeded(name))
-        | (Trigger::EncounterStarted { encounter }, ScriptEvent::EncounterStarted(name))
-        | (Trigger::EncounterEngaged { encounter }, ScriptEvent::EncounterEngaged(name)) => {
-            encounter == name
+    /// It has an interact state and no gatherable: a use of it is only what its script hears.
+    fn plain_use(&self) -> bool {
+        self.present
+            && self.usable
+            && self.parts.is_empty()
+            && self.def.interact_component.is_some()
+    }
+
+    /// A use of part `part` is done at `now_ms`: it is depleted, for its respawn time.
+    fn used(&mut self, part: usize, now_ms: u64) -> Option<Vec<BundleMember>> {
+        let members = self.set(part, DEPLETED_GATHERABLE, now_ms)?;
+        let live = &mut self.parts[part];
+        live.back_ms = live.uses.map(|uses| now_ms.saturating_add(uses.respawn_ms));
+        Some(members)
+    }
+
+    /// Whether enough of the players at `standing` stand on the plate `part` at `now_ms` for its
+    /// gather time; the start of a press plays its use timelines into `members`.
+    fn pressed(
+        &mut self,
+        part: usize,
+        standing: &[[f32; 3]],
+        now_ms: u64,
+        members: &mut Vec<BundleMember>,
+    ) -> bool {
+        let def = &self.def.parts[part];
+        let (Some(radius_m), Some(uses)) = (def.plate_radius_m, self.parts[part].uses) else {
+            return false;
+        };
+        if self.parts[part].state != HEALTHY_GATHERABLE {
+            return false;
         }
-        (
-            Trigger::StageStarted { encounter, stage },
-            ScriptEvent::StageStarted(name, stage_name),
-        ) => encounter == name && stage == stage_name,
-        (Trigger::SwitchUsed { switch }, ScriptEvent::SwitchUsed(name))
-        | (Trigger::SwitchStarted { switch }, ScriptEvent::SwitchStarted(name)) => switch == name,
-        _ => false,
-    }
-}
-
-/// The encounter whose start or engage `trigger` names.
-fn closing_encounter(trigger: &Trigger) -> Option<&str> {
-    match trigger {
-        Trigger::EncounterStarted { encounter } | Trigger::EncounterEngaged { encounter } => {
-            Some(encounter)
+        let at = position(def.position);
+        let on_it = standing
+            .iter()
+            .filter(|player| {
+                let height = player[2] - at.z;
+                let [x, y, _] = **player;
+                (x - at.x).hypot(y - at.y).hypot(height) <= radius_m
+            })
+            .count();
+        if on_it < usize::try_from(uses.needed).unwrap_or(usize::MAX) {
+            self.parts[part].pressed_ms = None;
+            return false;
         }
-        _ => None,
+        let since = match self.parts[part].pressed_ms {
+            Some(since) => since,
+            None => {
+                self.parts[part].pressed_ms = Some(now_ms);
+                members.extend(self.start_use(part, now_ms));
+                now_ms
+            }
+        };
+        now_ms.saturating_sub(since) >= uses.gather_ms
+    }
+
+    /// The timelines the start of a use of part `part` plays.
+    fn start_use(&mut self, part: usize, now_ms: u64) -> Vec<BundleMember> {
+        let plays: Vec<(u64, f32)> = self.def.parts[part]
+            .use_plays
+            .iter()
+            .map(|play| (play.component, play.delay_s))
+            .collect();
+        self.play(part, &plays, now_ms)
     }
 }
 
-/// The gates of the running instance and their rules.
-#[derive(Debug, Clone, PartialEq)]
+/// The lowest creature level.
+const LOWEST_LEVEL: u32 = 1;
+
+const fn position([x, y, z]: [f32; 3]) -> Position {
+    Position { x, y, z }
+}
+
+/// What spawns and changes the gates of the running instance.
+#[derive(Clone)]
+pub(super) enum GateRules {
+    /// The level's own scripts.
+    Scripts(Box<ScriptRun>),
+    /// The secret doors of a catacombs run: (lever, door) by gate; the start of the lever's use
+    /// opens the door.
+    Levers(Vec<(usize, usize)>),
+    /// None: every gate is open.
+    Open,
+}
+
+/// What a player can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Used {
+    /// A part of a gate, both by index.
+    Part(usize, usize),
+    /// A gate without a gatherable, by index.
+    Object(usize),
+    /// The entity that runs a script, by the script's place.
+    Script(usize),
+}
+
+/// What a player did with a gate since the last step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Use {
+    /// What it is of.
+    of: Used,
+    /// The number of the player.
+    player: u64,
+    /// The use ended; otherwise it began.
+    done: bool,
+}
+
+/// The gates of the running instance.
+#[derive(Clone)]
 pub(super) struct LevelGates {
     gates: Vec<LiveGate>,
-    /// The rules: (gate index, rule).
-    rules: Vec<(usize, GateRule)>,
-    /// Switches used since the last step.
-    switches_used: Vec<String>,
-    /// Switches whose use began since the last step.
-    switches_started: Vec<String>,
-    /// The encounter statuses of the last step.
-    watch: EncounterWatch,
+    rules: GateRules,
+    /// The slices the scripts give gates themselves, each as a gate at the origin.
+    slices: Vec<LiveGate>,
+    /// The uses since the last step, in order.
+    uses: Vec<Use>,
+    /// The uses of things without a gatherable that run: the player and its interaction.
+    running: Vec<(u64, u64, Used)>,
+    /// The volumes that attacks meet: the volume's index in the level's areas and its place.
+    struck: Vec<(usize, Position)>,
+    /// The volumes players' attacks met since the last step, with the player.
+    strikes: Vec<(usize, u64)>,
+    /// The gates the players broke since the last step.
+    broke: Vec<usize>,
     /// The solids of the standing gates.
     solids: ShownSolids,
 }
 
 impl LevelGates {
-    /// The gates of `level` with the mined `rules` of its level script (`None`: every gate open
-    /// from the start), their ids in `namespace`; and their entry spawns.
+    /// The gates of `level` with their `rules`, their ids in `namespace`; and their first
+    /// spawns (a script makes its own at its first step). `uses` gives the times of a
+    /// gatherable.
     pub(super) fn new(
         level: &GateLevel,
-        rules: Option<&LevelRules>,
+        rules: GateRules,
+        uses: &dyn Fn(&str) -> Option<PartUse>,
         namespace: u64,
     ) -> (Self, Vec<GateChange>) {
-        let mut gates: Vec<LiveGate> = level
+        let gates = level
             .gates
             .iter()
             .enumerate()
-            .map(|(index, gate)| LiveGate::new(gate.clone(), namespace, index))
+            .map(|(index, gate)| LiveGate {
+                gde_ref: dynamic_ref(namespace, index),
+                ..LiveGate::of(gate.clone(), uses)
+            })
             .collect();
-        let mut all_rules = Vec::new();
-        let mut spawns = Vec::new();
-        for (index, gate) in gates.iter_mut().enumerate() {
-            let mined = rules.and_then(|rules| rules.of_gate(&gate.def.name));
-            let entry = match mined {
-                Some(set) => set.entry,
-                None if gate.def.gatherable_component.is_some() => Entry::Present {
-                    state: Some(DEPLETED_GATHERABLE),
-                },
-                None => Entry::Absent,
-            };
-            if let Some(set) = mined {
-                all_rules.extend(set.rules.iter().map(|rule| (index, rule.clone())));
-            }
-            if let Entry::Present { state } = entry {
-                gate.present = true;
-                gate.state = state;
-                spawns.push(GateChange::Spawn {
-                    gate: index,
-                    members: gate.spawn_members(),
-                });
-            }
-        }
-        let gates = Self {
+        let mut made = Self {
             gates,
-            rules: all_rules,
-            switches_used: Vec::new(),
-            switches_started: Vec::new(),
-            watch: EncounterWatch::default(),
+            rules,
+            uses: Vec::new(),
+            running: Vec::new(),
+            struck: Vec::new(),
+            strikes: Vec::new(),
+            broke: Vec::new(),
+            slices: level
+                .script_slices
+                .values()
+                .flatten()
+                .map(|slice| LiveGate::of(slice.clone(), uses))
+                .collect(),
             solids: ShownSolids::default(),
         };
-        (gates, spawns)
+        let spawns = match &made.rules {
+            GateRules::Scripts(_) => Vec::new(),
+            GateRules::Levers(_) => made.stand(None),
+            GateRules::Open => made.stand(Some(DEPLETED_GATHERABLE)),
+        };
+        (made, spawns)
+    }
+
+    /// Every gate that has a part and is not in the world comes, in `state` or its first one.
+    fn stand(&mut self, state: Option<u8>) -> Vec<GateChange> {
+        self.gates
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, live)| {
+                !live.present && !live.parts.is_empty() && !live.def.slice.is_empty()
+            })
+            .map(|(gate, live)| GateChange::Spawn {
+                gate,
+                members: live.spawn(state),
+            })
+            .collect()
     }
 
     /// Gate `gate`'s entity has slot key `number`.
@@ -442,10 +799,10 @@ impl LevelGates {
     fn standing_bodies(&self, solids: &SliceSolids) -> Vec<Body> {
         self.gates
             .iter()
-            .filter(|live| live.present)
+            .filter(|live| live.present && !live.broken())
             .flat_map(|live| {
-                let state = match live.state {
-                    Some(DEPLETED_GATHERABLE) => SliceState::Depleted,
+                let state = match live.state() {
+                    DEPLETED_GATHERABLE => SliceState::Depleted,
                     _ => SliceState::Healthy,
                 };
                 solids.bodies_in(
@@ -470,22 +827,29 @@ impl LevelGates {
             .map(|live| (live.gde_ref, live.position()))
     }
 
-    /// The slot key of the standing gate with `GdeRef` `gde_ref` within `reach_m` of
-    /// `position` (a switch a player gathers).
+    /// The slot key of the standing gate with `GdeRef` `gde_ref` that has a healthy part within
+    /// `reach_m` of `position` (a switch a player gathers).
     pub(super) fn switch_at(
         &self,
         gde_ref: &[u8; RAW_ID_LEN],
-        position: Position,
+        at: Position,
         reach_m: f32,
     ) -> Option<u64> {
-        self.gates
+        let live = self.gates.iter().find(|live| live.gde_ref == *gde_ref)?;
+        let part = live.usable_part(at)?;
+        let near = [live.def.position, live.def.parts[part].position]
+            .into_iter()
+            .any(|place| position(place).horizontal_distance(at) <= reach_m);
+        live.number.filter(|_| near)
+    }
+
+    /// Whether the gate of slot key `number` is a gathering node.
+    pub(super) fn is_node(&self, number: u64) -> bool {
+        let mut nodes = self
+            .gates
             .iter()
-            .find(|live| {
-                live.present
-                    && live.gde_ref == *gde_ref
-                    && live.position().horizontal_distance(position) <= reach_m
-            })
-            .and_then(|live| live.number)
+            .filter(|live| live.def.variation.is_some());
+        nodes.any(|live| live.number == Some(number))
     }
 
     /// Where the switch of slot key `number` stands.
@@ -493,222 +857,501 @@ impl LevelGates {
         self.gates
             .iter()
             .find(|live| live.number == Some(number))
-            .map(|live| live.position())
+            .map(LiveGate::position)
     }
 
-    /// A player used the gate of slot key `number` (its gather ended).
-    pub(super) fn switch_used(&mut self, number: u64) {
-        if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
-            self.switches_used.push(live.def.name.clone());
+    /// Player `player`, at `at`, began to use the gate of slot key `number` (its gather
+    /// started), or its use is `done`.
+    pub(super) fn switch_used(&mut self, number: u64, player: u64, at: Position, done: bool) {
+        let found = self
+            .gates
+            .iter()
+            .position(|live| live.number == Some(number));
+        if let Some(gate) = found
+            && let Some(part) = self.gates[gate].usable_part(at)
+        {
+            self.uses.push(Use {
+                of: Used::Part(gate, part),
+                player,
+                done,
+            });
         }
     }
 
-    /// A player began to use the gate of slot key `number` (its gather started).
-    pub(super) fn switch_started(&mut self, number: u64) {
-        if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
-            self.switches_started.push(live.def.name.clone());
+    /// Player `player` starts interaction `interaction` with the object `target` at `at`: the
+    /// gate without a gatherable of that `GdeRef`, or a script's entity on the level's own object
+    /// `level_object`, within `reach_m`. Whether there is one.
+    fn start_plain_use(
+        &mut self,
+        (player, interaction): (u64, u64),
+        target: &[u8; RAW_ID_LEN],
+        level_object: Option<[u8; RAW_ID_LEN]>,
+        (at, reach_m): (Position, f32),
+    ) -> bool {
+        let gate = self.gates.iter().position(|live| {
+            live.gde_ref == *target
+                && live.plain_use()
+                && live.position().horizontal_distance(at) <= reach_m
+        });
+        let of = match (gate, &self.rules) {
+            (Some(gate), _) => Used::Object(gate),
+            (None, GateRules::Scripts(run)) if level_object == Some(*target) => {
+                match run.usable_at(at, reach_m) {
+                    Some(script) => Used::Script(script),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.running.push((player, interaction, of));
+        self.uses.push(Use {
+            of,
+            player,
+            done: false,
+        });
+        true
+    }
+
+    /// Interaction `interaction` of player `player` ended.
+    fn end_plain_use(&mut self, player: u64, interaction: u64) {
+        let ended = |run: &(u64, u64, Used)| run.0 == player && run.1 == interaction;
+        if let Some(at) = self.running.iter().position(ended) {
+            let (_, _, of) = self.running.remove(at);
+            self.uses.push(Use {
+                of,
+                player,
+                done: true,
+            });
         }
     }
 
-    /// One step at `now_ms` with the script's `events` (and the switches begun and used since
-    /// the last step): the rules that fire, the reopenings after a reset, and the timeline ends
-    /// due.
-    pub(super) fn step(&mut self, events: &[ScriptEvent], now_ms: u64) -> Vec<GateChange> {
-        let mut events = events.to_vec();
-        events.extend(
-            std::mem::take(&mut self.switches_started)
-                .into_iter()
-                .map(ScriptEvent::SwitchStarted),
-        );
-        events.extend(
-            std::mem::take(&mut self.switches_used)
-                .into_iter()
-                .map(ScriptEvent::SwitchUsed),
-        );
+    /// What the players' attacks from `from` can meet here: the gates that take hits and the
+    /// volumes for attacks, by target number.
+    fn struck_places(&self, from: Position) -> Vec<(u64, Position, Capsule)> {
+        let gates = (STRUCK_GATE_BASE..).zip(&self.gates);
+        gates
+            .filter_map(|(number, live)| {
+                let (at, body) = live.struck_at(from)?;
+                Some((number, at, body))
+            })
+            .chain(self.struck.iter().filter_map(|(area, at)| {
+                let number = STRUCK_AREA_BASE + u64::try_from(*area).ok()?;
+                Some((number, *at, OBJECT_BODY))
+            }))
+            .collect()
+    }
+
+    /// An attack of player `player` with `amount` of health meets the target `target`
+    /// ([`Self::struck_places`]) at `now_ms`; `None` when it is none. Gives the change of a gate
+    /// with its `GdeRef`, and whether it broke.
+    fn strike(&mut self, (player, amount): (u64, u32), target: u64, now_ms: u64) -> Option<Struck> {
+        if target >= STRUCK_AREA_BASE {
+            let area = usize::try_from(target - STRUCK_AREA_BASE).ok()?;
+            self.struck.iter().find(|(held, _)| *held == area)?;
+            self.strikes.push((area, player));
+            return Some(Struck::Volume);
+        }
+        let gate = usize::try_from(target.checked_sub(STRUCK_GATE_BASE)?).ok()?;
+        let live = self.gates.get_mut(gate)?;
+        let (members, broke) = live.hit(amount, now_ms)?;
+        if broke {
+            self.broke.push(gate);
+        }
+        Some(Struck::Gate {
+            gde_ref: live.gde_ref,
+            change: GateChange::Change { gate, members },
+            broke,
+        })
+    }
+
+    /// The first state of each gate of the level, with the script it stands under.
+    fn first_states(&self) -> Vec<(usize, Name, Name)> {
+        self.gates
+            .iter()
+            .filter_map(|live| {
+                let first = live.def.parts.first()?.first;
+                Some((live.def.script, live.name, state_name(first)))
+            })
+            .collect()
+    }
+
+    /// The script run of these gates.
+    fn scripts(&mut self) -> Option<&mut ScriptRun> {
+        match &mut self.rules {
+            GateRules::Scripts(run) => Some(run),
+            GateRules::Levers(_) | GateRules::Open => None,
+        }
+    }
+
+    /// What happened to the gates by `now_ms`: the uses since the last step, the plates the
+    /// players at `standing` press, the parts that are healthy again, the timelines due, the
+    /// gates the players broke and the creatures that are dead (`fell`). Gives the changes, and
+    /// what a script hears of them; `participant` gives a player's number in the run.
+    pub(super) fn happened(
+        &mut self,
+        standing: &[[f32; 3]],
+        participant: &dyn Fn(u64) -> Option<u32>,
+        fell: &dyn Fn(u64) -> bool,
+        now_ms: u64,
+    ) -> (Vec<GateChange>, Vec<ScriptEvent>) {
         let mut changes = Vec::new();
-        for event in &events {
-            if let Some((switch, state)) = interact_change(event) {
-                for (index, live) in self.gates.iter_mut().enumerate() {
-                    if live.def.name == switch
-                        && let Some(members) = live.interact(state)
-                    {
-                        changes.push(GateChange::Change {
-                            gate: index,
-                            members,
-                        });
-                    }
-                }
+        let mut events: Vec<ScriptEvent> = Vec::new();
+        for gate in std::mem::take(&mut self.broke) {
+            let live = &self.gates[gate];
+            events.push((Some(live.def.script), LevelEvent::Killed(live.name)));
+        }
+        for live in &mut self.gates {
+            if live.mob.is_some_and(fell) {
+                live.mob = None;
+                live.present = false;
+                events.push((Some(live.def.script), LevelEvent::Killed(live.name)));
             }
-            if let ScriptEvent::EncounterReset(name) = event {
-                for (index, live) in self.gates.iter_mut().enumerate() {
-                    if live.closed_by.as_deref() == Some(name.as_str()) {
-                        live.closed_by = None;
-                        if let Some(members) = live.set(DEPLETED_GATHERABLE, Play::OfRole, now_ms) {
-                            changes.push(GateChange::Change {
-                                gate: index,
-                                members,
-                            });
-                        }
+        }
+        let mut depleted = Vec::new();
+        for used in std::mem::take(&mut self.uses) {
+            let (script, object) = match used.of {
+                Used::Part(gate, _) | Used::Object(gate) => {
+                    (self.gates[gate].def.script, self.gates[gate].name)
+                }
+                Used::Script(script) => (script, self.script_name(script)),
+            };
+            if let Some(participant) = participant(used.player) {
+                let event = if used.done {
+                    LevelEvent::InteractEnd {
+                        object,
+                        participant,
                     }
-                }
-            }
-            for (index, rule) in &self.rules {
-                if !fires(&rule.when, event) {
-                    continue;
-                }
-                let Some(live) = self.gates.get_mut(*index) else {
-                    continue;
+                } else {
+                    LevelEvent::Interact {
+                        object,
+                        participant,
+                    }
                 };
-                match &rule.then {
-                    GateAction::Set { state, timeline } => {
-                        if let Some(members) =
-                            live.set(*state, Play::Named(timeline.as_deref()), now_ms)
-                        {
-                            live.closed_by = (*state == HEALTHY_GATHERABLE)
-                                .then(|| closing_encounter(&rule.when).map(str::to_owned))
-                                .flatten();
-                            changes.push(GateChange::Change {
-                                gate: *index,
-                                members,
-                            });
-                        }
-                    }
-                    GateAction::Spawn if !live.present => {
-                        live.present = true;
-                        live.state = live.def.gatherable_component.map(|_| HEALTHY_GATHERABLE);
-                        live.closed_by = closing_encounter(&rule.when).map(str::to_owned);
-                        changes.push(GateChange::Spawn {
-                            gate: *index,
-                            members: live.spawn_members(),
-                        });
-                    }
-                    GateAction::Remove if live.present => {
-                        live.present = false;
-                        live.end = None;
-                        live.closed_by = None;
-                        changes.push(GateChange::Remove { gate: *index });
-                    }
-                    GateAction::Spawn | GateAction::Remove => {}
+                events.push((Some(script), event));
+            }
+            let (Used::Part(gate, _) | Used::Object(gate)) = used.of else {
+                continue;
+            };
+            let live = &mut self.gates[gate];
+            let state = match (used.of, used.done) {
+                (_, false) => INTERACT_STARTED,
+                (Used::Part(..), true) => INTERACT_DONE,
+                (_, true) => INTERACT_LEFT,
+            };
+            let mut members: Vec<BundleMember> = live.interact(state).into_iter().collect();
+            if let Used::Part(_, part) = used.of {
+                if used.done {
+                    depleted.push((gate, part));
+                } else {
+                    members.extend(live.start_use(part, now_ms));
+                }
+            }
+            change(&mut changes, gate, members);
+            if let (GateRules::Levers(levers), false) = (&self.rules, used.done) {
+                let doors: Vec<usize> = levers
+                    .iter()
+                    .filter(|(lever, _)| *lever == gate)
+                    .map(|(_, door)| *door)
+                    .collect();
+                for door in doors {
+                    let opened = self.gates[door].set(0, DEPLETED_GATHERABLE, now_ms);
+                    change(&mut changes, door, opened.unwrap_or_default());
                 }
             }
         }
         for (index, live) in self.gates.iter_mut().enumerate() {
-            let Some((due_ms, component, length_s)) = live.end else {
-                continue;
-            };
-            if now_ms < due_ms {
+            if !live.present {
                 continue;
             }
-            live.end = None;
-            live.version += 1;
-            if let Some(member) =
-                timeline_member(component, &TimelineState::end(live.version, length_s))
-            {
-                changes.push(GateChange::Change {
-                    gate: index,
-                    members: vec![member],
-                });
+            let mut members = Vec::new();
+            for part in 0..live.parts.len() {
+                if live.pressed(part, standing, now_ms, &mut members) {
+                    depleted.push((index, part));
+                }
+                if live.parts[part].back_ms.is_some_and(|back| back <= now_ms)
+                    && let Some(back) = live.set(part, HEALTHY_GATHERABLE, now_ms)
+                {
+                    members.extend(back);
+                    events.push((Some(live.def.script), live.changed(part)));
+                }
+            }
+            change(&mut changes, index, members);
+        }
+        for (gate, part) in depleted {
+            let live = &mut self.gates[gate];
+            if let Some(members) = live.used(part, now_ms) {
+                events.push((Some(live.def.script), live.changed(part)));
+                change(&mut changes, gate, members);
+            }
+        }
+        for (index, live) in self.gates.iter_mut().enumerate() {
+            let members = live.run_timelines(now_ms);
+            change(&mut changes, index, members);
+        }
+        (changes, events)
+    }
+
+    /// The name of the entity that runs script `script`.
+    fn script_name(&self, script: usize) -> Name {
+        match &self.rules {
+            GateRules::Scripts(run) => run.name_of(script),
+            GateRules::Levers(_) | GateRules::Open => 0,
+        }
+    }
+
+    /// Does what the scripts did, `actions` (each with its script's place), at `now_ms`.
+    fn act(&mut self, actions: &[(usize, LevelAction)], now_ms: u64) -> Vec<GateChange> {
+        let mut changes = Vec::new();
+        for (script, action) in actions {
+            let (LevelAction::Spawn { object, .. }
+            | LevelAction::Despawn(object)
+            | LevelAction::SetState { object, .. }
+            | LevelAction::SetUsable { object, .. }
+            | LevelAction::Switch { object, .. }) = *action;
+            // Two gates of a level can have one name: the script means both.
+            for (gate, live) in self.gates.iter_mut().enumerate() {
+                if live.name != object || live.def.script != *script {
+                    continue;
+                }
+                match *action {
+                    LevelAction::Spawn { state, slice, .. } if !live.present => {
+                        let given = slice.and_then(|asset| {
+                            self.slices.iter().find(|given| given.def.asset == asset)
+                        });
+                        if let Some(given) = given {
+                            live.take_slice(given);
+                        }
+                        if live.def.slice.is_empty() {
+                            continue;
+                        }
+                        if live.def.creature.is_some() {
+                            live.present = true;
+                            changes.push(GateChange::Creature { gate });
+                            continue;
+                        }
+                        changes.push(GateChange::Spawn {
+                            gate,
+                            members: live.spawn(state_of(state)),
+                        });
+                    }
+                    LevelAction::Despawn(_) if live.present => {
+                        live.present = false;
+                        live.due.clear();
+                        changes.push(GateChange::Remove { gate });
+                    }
+                    LevelAction::SetState { child, state, .. } => {
+                        let Some(state) = state_of(state) else {
+                            continue;
+                        };
+                        for part in live.parts_of(child) {
+                            let members = live.set(part, state, now_ms);
+                            change(&mut changes, gate, members.unwrap_or_default());
+                        }
+                    }
+                    LevelAction::SetUsable { on, .. } if live.usable != on => {
+                        live.usable = on;
+                        let state = InteractState {
+                            enabled: Some(on),
+                            has_interactors: None,
+                        };
+                        change(
+                            &mut changes,
+                            gate,
+                            live.interact(state).into_iter().collect(),
+                        );
+                    }
+                    LevelAction::Spawn { .. }
+                    | LevelAction::Despawn(_)
+                    | LevelAction::SetUsable { .. }
+                    | LevelAction::Switch { .. } => {}
+                }
             }
         }
         changes
     }
-}
 
-/// The encounter statuses a script showed at the last step, to tell what changed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct EncounterWatch {
-    managers: Vec<u32>,
-    stages: Vec<Vec<u32>>,
-    engaged: Vec<bool>,
-}
-
-impl EncounterWatch {
-    /// What changed in `run` since the last call.
-    pub(super) fn events(&mut self, run: &DungeonRun) -> Vec<ScriptEvent> {
-        let encounters = &run.script().encounters;
-        self.managers.resize(encounters.len(), STATUS_NOT_STARTED);
-        self.stages.resize(encounters.len(), Vec::new());
-        self.engaged.resize(encounters.len(), false);
-        let mut events = Vec::new();
-        for (index, encounter) in encounters.iter().enumerate() {
-            let Some((manager, stages)) = run.client_status(index) else {
-                continue;
-            };
-            let name = &encounter.name;
-            let before = self.managers[index];
-            if manager != before {
-                match manager {
-                    STATUS_IN_PROGRESS => events.push(ScriptEvent::EncounterStarted(name.clone())),
-                    STATUS_SUCCEEDED => events.push(ScriptEvent::EncounterSucceeded(name.clone())),
-                    STATUS_NOT_STARTED if before == STATUS_IN_PROGRESS => {
-                        events.push(ScriptEvent::EncounterReset(name.clone()));
-                    }
-                    _ => {}
-                }
+    /// The script failed: every gate opens and stays open, and no blocker stands.
+    fn open_all(&mut self, now_ms: u64) -> Vec<GateChange> {
+        self.rules = GateRules::Open;
+        let mut changes = Vec::new();
+        for (gate, live) in self.gates.iter_mut().enumerate() {
+            if live.present && live.parts.is_empty() {
+                live.present = false;
+                changes.push(GateChange::Remove { gate });
             }
-            let known = &self.stages[index];
-            for (stage, status) in stages.iter().enumerate() {
-                let was = known.get(stage).copied().unwrap_or(STATUS_NOT_STARTED);
-                if *status == STATUS_IN_PROGRESS && was != STATUS_IN_PROGRESS {
-                    let stage_name = encounter
-                        .stages
-                        .get(stage)
-                        .map(|def| def.name.clone())
-                        .unwrap_or_default();
-                    events.push(ScriptEvent::StageStarted(name.clone(), stage_name));
-                }
+            for part in 0..live.parts.len() {
+                let members = live.set(part, DEPLETED_GATHERABLE, now_ms);
+                change(&mut changes, gate, members.unwrap_or_default());
             }
-            let engaged = manager == STATUS_IN_PROGRESS && run.engaged(index);
-            if engaged && !self.engaged[index] {
-                events.push(ScriptEvent::EncounterEngaged(name.clone()));
-            }
-            self.managers[index] = manager;
-            self.stages[index] = stages;
-            self.engaged[index] = engaged;
         }
-        events
+        changes.extend(self.stand(Some(DEPLETED_GATHERABLE)));
+        changes
+    }
+}
+
+impl LiveGate {
+    /// What a script hears when part `part` changed by itself.
+    fn changed(&self, part: usize) -> LevelEvent {
+        LevelEvent::StateChanged {
+            object: self.name,
+            child: self.child(part),
+            state: state_name(self.parts[part].state),
+        }
+    }
+}
+
+/// Adds the change of gate `gate` to `members`, when it has some.
+fn change(changes: &mut Vec<GateChange>, gate: usize, members: Vec<BundleMember>) {
+    if !members.is_empty() {
+        changes.push(GateChange::Change { gate, members });
+    }
+}
+
+/// The interact state a switch takes when its use begins, and when it ends: one interactor, then
+/// no longer enabled (Observed: the catacomb wall torch lever, `CATACOMBS2` 431.572 and
+/// 433.574 s).
+const INTERACT_STARTED: InteractState = InteractState {
+    enabled: None,
+    has_interactors: Some(ONE_INTERACTOR),
+};
+/// See [`INTERACT_STARTED`].
+const INTERACT_DONE: InteractState = InteractState {
+    enabled: Some(false),
+    has_interactors: None,
+};
+/// The interact state of an object without a gatherable after a use: it can be used again unless
+/// its script says no (Inferred: such a use changes nothing on the object).
+const INTERACT_LEFT: InteractState = InteractState {
+    enabled: None,
+    has_interactors: Some(0),
+};
+
+/// What an attack met.
+enum Struck {
+    /// A volume a script watches.
+    Volume,
+    /// A gate that takes hits.
+    Gate {
+        gde_ref: [u8; RAW_ID_LEN],
+        change: GateChange,
+        broke: bool,
+    },
+}
+
+/// The vitals member of a gate that takes hits.
+fn vitals_member(breaks: &GateBreak, state: VitalsState) -> BundleMember {
+    BundleMember {
+        component: breaks.component,
+        state: MemberState::Vitals(state),
     }
 }
 
 impl SimWorld {
     /// The gates of game mode `game_mode`'s level for the instance whose ids take `salt` (a
     /// catacombs run's: its secret doors and levers, [`super::catacombs`]): the last instance's
-    /// gates go, the new ones spawn in their entry state.
+    /// gates go, the new ones come.
     pub(super) fn start_gates(&mut self, game_mode: Option<&str>, salt: u64) {
         self.stop_gates();
-        if let Some((level, rules)) = self
+        if let Some((level, levers)) = self
             .catacomb_run()
             .map(super::catacombs::CatacombRun::gates)
         {
-            self.spawn_gates(&level, Some(&rules), salt);
+            self.spawn_gates(&level, GateRules::Levers(levers), salt);
             return;
         }
         let content = std::sync::Arc::clone(&self.content);
         let Some(level) = game_mode.and_then(|mode| content.dungeon_gates.of_mode(mode)) else {
             return;
         };
-        let rules = content.dungeon_gate_rules.of_level(&level.script_slice);
+        let scripts = content
+            .level_scripts
+            .and_then(|scripts| ScriptRun::new(scripts, level, salt));
+        let rules = scripts.map_or(GateRules::Open, |run| GateRules::Scripts(Box::new(run)));
         self.spawn_gates(level, rules, salt);
     }
 
-    /// The gates of `level` with its `rules`, their ids salted with `salt`, in the world.
-    fn spawn_gates(&mut self, level: &GateLevel, rules: Option<&LevelRules>, salt: u64) {
+    /// The gates of `level` with their `rules`, their ids salted with `salt`, in the world.
+    fn spawn_gates(&mut self, level: &GateLevel, rules: GateRules, salt: u64) {
         tracing::info!(
             level = %level.script_slice,
             gates = level.gates.len(),
-            mined = rules.is_some(),
+            scripted = matches!(rules, GateRules::Scripts(_)),
             "dungeon gates"
         );
         let namespace = GATE_NAMESPACE ^ self.me.generation ^ salt;
-        let (gates, spawns) = LevelGates::new(level, rules, namespace);
-        self.dungeon_gates = Some(gates);
+        let gatherables = &self.content.gatherables;
+        let (gates, spawns) =
+            LevelGates::new(level, rules, &|name| part_use(gatherables, name), namespace);
+        self.dungeon_gates = Some(self.with_health(gates, level));
         self.apply_gate_changes(spawns);
         self.sync_gate_solids();
+    }
+
+    /// `gates` with the health of those that take hits and the volumes attacks meet, on `level`.
+    fn with_health(&self, mut gates: LevelGates, level: &GateLevel) -> LevelGates {
+        for live in &mut gates.gates {
+            if let Some(breaks) = &live.def.breaks {
+                let vitals_id = lowercase_crc32(&breaks.vitals);
+                let spawn = self.script_spawn(vitals_id, live.def.position);
+                live.health = self
+                    .mobs
+                    .full_health_of(vitals_id, spawn.0.level)
+                    .map(|max| GateHealth {
+                        vitals_id,
+                        level: spawn.0.level,
+                        max,
+                        now: max,
+                    });
+            }
+        }
+        let scripts = &self.content.dungeon_scripts;
+        let areas = level
+            .game_modes
+            .iter()
+            .find_map(|mode| scripts.game_mode(mode))
+            .map_or(&[][..], |script| script.trigger_areas.as_slice());
+        gates.struck = areas
+            .iter()
+            .enumerate()
+            .filter(|(_, area)| area.struck)
+            .map(|(index, area)| (index, position(area.volume.place_m())))
+            .collect();
+        gates
+    }
+
+    /// The level spawn that a level script makes itself of vitals id `vitals_id` at `at`, with
+    /// its overrides; without one, a spawn of the level of the nearest creature (Inferred: the
+    /// creatures of one place of an instance have one level).
+    fn script_spawn(&self, vitals_id: u32, at: [f32; 3]) -> (VitalsSpawn, Option<SpawnAi>) {
+        let place = position(at);
+        let away = |spawn: &VitalsSpawn| {
+            let [_, _, z] = spawn.position;
+            let level = place.horizontal_distance(position(spawn.position));
+            level.hypot(z - place.z)
+        };
+        let held = self.combat.script_spawns.iter();
+        let own = held
+            .filter(|(spawn, _)| spawn.vitals_id == vitals_id && away(spawn) <= SAME_PLACE_M)
+            .min_by(|(a, _), (b, _)| away(a).total_cmp(&away(b)));
+        own.cloned().unwrap_or_else(|| {
+            let spawns = self.combat.spawns.iter();
+            let nearest = spawns.min_by(|a, b| away(a).total_cmp(&away(b)));
+            let spawn = VitalsSpawn {
+                vitals_id,
+                level: nearest.map_or(LOWEST_LEVEL, |spawn| spawn.level),
+                position: at,
+                ..VitalsSpawn::default()
+            };
+            (spawn, None)
+        })
     }
 
     /// The gates of the instance that ended go, and their solids with them.
     pub(super) fn stop_gates(&mut self) {
         if let Some(gates) = self.dungeon_gates.take() {
+            for mob in gates.gates.iter().filter_map(|live| live.mob) {
+                self.mobs.remove_gm(mob);
+            }
             for number in gates.numbers() {
                 self.stations.remove_camp(number);
             }
@@ -758,19 +1401,173 @@ impl SimWorld {
         }
     }
 
-    /// The gates' part of the tick at `now_ms`, after `run`'s step.
+    /// The gates' part of the tick at `now_ms`, after `run`'s step: what the players did with
+    /// the gates, then the level's scripts.
     pub(super) fn tick_gates(&mut self, run: &DungeonRun, now_ms: u64) {
         let Some(mut gates) = self.dungeon_gates.take() else {
             return;
         };
-        let events = gates.watch.events(run);
-        let changes = gates.step(&events, now_ms);
+        let people = self.level_people();
+        let participant = |number: u64| {
+            let index = people.iter().position(|person| person.number == number)?;
+            u32::try_from(index).ok()
+        };
+        let standing: Vec<[f32; 3]> = people
+            .iter()
+            .filter(|person| !person.dead)
+            .map(|person| person.at)
+            .collect();
+        let mobs = &self.mobs;
+        let fell = |mob: u64| mobs.get(mob).is_none_or(|mob| mob.health.is_dead());
+        let (mut changes, mut events) = gates.happened(&standing, &participant, &fell, now_ms);
+        let first_states = gates.first_states();
+        let strikes = std::mem::take(&mut gates.strikes);
+        let mut level_members = Vec::new();
+        if let Some(scripts) = gates.scripts() {
+            let mut sight = self.level_sight(run, &people, &strikes);
+            sight.first_states = first_states;
+            events.extend(
+                scripts
+                    .encounter_events(run)
+                    .into_iter()
+                    .map(|event| (None, event)),
+            );
+            let step = scripts.step(&sight, &events, now_ms);
+            if self.level_object_ref().is_some() {
+                level_members = scripts.changed_members();
+            }
+            changes.extend(match step {
+                Ok(actions) => gates.act(&actions, now_ms),
+                Err(error) => {
+                    tracing::error!(%error, "the level script failed: every gate opens");
+                    gates.open_all(now_ms)
+                }
+            });
+        }
         self.dungeon_gates = Some(gates);
         self.apply_gate_changes(changes);
+        self.change_level_object(level_members);
         self.sync_gate_solids();
     }
 
-    /// The slot key of the switch with `GdeRef` `gde_ref` within `reach_m` of `position`.
+    /// Player `entity` (`number`) starts interaction `request` with a gate without a gatherable or
+    /// a puzzle's piece, and its client gets the answer. Whether the object is one.
+    pub(super) fn gate_interaction(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) -> bool {
+        let level_object = self.level_object_ref();
+        let Some(at) = self
+            .world
+            .get::<super::Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return false;
+        };
+        let interaction = (number, request.interaction);
+        let reach = (at, GATHER_REACH_M);
+        let started = self.dungeon_gates.as_mut().is_some_and(|gates| {
+            gates.start_plain_use(interaction, &request.target, level_object, reach)
+        });
+        if started {
+            let answer = gather_answer(number, request, INTERACTION_ACCEPTED, name);
+            self.send_to(entity, &[answer]);
+        }
+        started
+    }
+
+    /// Interaction `interaction` of player `entity` ended, that of a gate too.
+    pub(super) fn gate_interaction_ended(&mut self, entity: Entity, interaction: u64) {
+        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return;
+        };
+        if let Some(gates) = &mut self.dungeon_gates {
+            gates.end_plain_use(number, interaction);
+        }
+    }
+
+    /// The things of the level script that an attack from `from` can meet, by target number.
+    pub(super) fn gate_places(&self, from: Position) -> Vec<(u64, Position, Capsule)> {
+        let gates = self.dungeon_gates.as_ref();
+        gates.map_or_else(Vec::new, |gates| gates.struck_places(from))
+    }
+
+    /// The same within `radius_m` of `centre` (a spell area's pass).
+    pub(super) fn gates_within(&self, centre: Position, radius_m: f32) -> Vec<u64> {
+        self.gate_places(centre)
+            .into_iter()
+            .filter(|(_, at, body)| at.horizontal_distance(centre) <= radius_m + body.radius_m)
+            .map(|(number, ..)| number)
+            .collect()
+    }
+
+    /// The hit box of the target `target`: a mob's, or a gate's.
+    pub(super) fn hit_box_of(&self, target: u64) -> Option<HitBox> {
+        let gate = || {
+            let gate = usize::try_from(target.checked_sub(STRUCK_GATE_BASE)?).ok()?;
+            self.dungeon_gates.as_ref()?.gates.get(gate)?.hit_box()
+        };
+        self.mobs.hit_box(target).or_else(gate)
+    }
+
+    /// The target number of the gate that takes hits with the facet entity `facet`.
+    pub(super) fn gate_target_of(&self, facet: u64) -> Option<u64> {
+        let gates = &self.dungeon_gates.as_ref()?.gates;
+        (STRUCK_GATE_BASE..)
+            .zip(gates)
+            .find(|(_, live)| live.def.breaks.is_some() && facet_of_raw_id(&live.gde_ref) == facet)
+            .map(|(number, _)| number)
+    }
+
+    /// A hit of the player `number` of `attacker` with its attack `damage_id` on `target` at
+    /// `now_ms`; `None` when `target` is nothing of the level script. A gate loses the hit's
+    /// health, and the player gets the hit's 2071 as on a start object that takes the players'
+    /// hits ([`super::encounter_roots`]); a volume only tells its script.
+    pub(super) fn gate_hit(
+        &mut self,
+        attacker: &ConnectionRef,
+        number: u64,
+        target: u64,
+        damage_id: &str,
+        now_ms: u64,
+    ) -> Option<Result<AttackOutcome, AttackRefusal>> {
+        if !(STRUCK_GATE_BASE..STRUCK_END).contains(&target) {
+            return None;
+        }
+        let Some(row) = self.combat.data.attack(damage_id) else {
+            return Some(Err(AttackRefusal::NotWeaponAttack));
+        };
+        let tag = row.damage_type.unwrap_or(HIT_TAG);
+        let amount = self.level_hit_amount(number, row.coefficient);
+        let gates = self.dungeon_gates.as_mut();
+        let Some(struck) = gates.and_then(|gates| gates.strike((number, amount), target, now_ms))
+        else {
+            return Some(Err(AttackRefusal::TargetDead));
+        };
+        if let Struck::Gate {
+            gde_ref,
+            change,
+            broke,
+        } = struck
+        {
+            self.apply_gate_changes(vec![change]);
+            let item = DamageItem {
+                tag,
+                amount: amount_of(amount),
+                scale: NEUTRAL_SCALE,
+            };
+            let card = (gde_ref, facet_of_raw_id(&gde_ref));
+            let dealt = DamageDealtMsg::on_spawned_object(number, card, item, broke);
+            self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(dealt));
+        }
+        Some(Ok(AttackOutcome::Hit { target, amount }))
+    }
+
+    /// The slot key of the switch with `GdeRef` `gde_ref` within `reach_m` of `position` that a
+    /// player can use now.
     pub(super) fn gate_switch_at(
         &self,
         gde_ref: &[u8; RAW_ID_LEN],
@@ -787,17 +1584,15 @@ impl SimWorld {
         self.dungeon_gates.as_ref()?.switch_place(number)
     }
 
-    /// A player's gather of the gate of slot key `number` ended.
-    pub(super) fn gate_switch_used(&mut self, number: u64) {
-        if let Some(gates) = &mut self.dungeon_gates {
-            gates.switch_used(number);
-        }
-    }
-
-    /// A player's gather of the gate of slot key `number` started.
-    pub(super) fn gate_switch_started(&mut self, number: u64) {
-        if let Some(gates) = &mut self.dungeon_gates {
-            gates.switch_started(number);
+    /// Player `player`'s gather of the gate of slot key `number` started, or is `done`.
+    pub(super) fn gate_switch_used(&mut self, number: u64, player: u64, done: bool) {
+        let at = self
+            .player_by_number(player)
+            .and_then(|entity| self.world.get::<super::Body>(entity))
+            .map(|body| body.motion.position())
+            .or_else(|| self.gate_switch_place(number));
+        if let (Some(gates), Some(at)) = (&mut self.dungeon_gates, at) {
+            gates.switch_used(number, player, at, done);
         }
     }
 
@@ -820,6 +1615,21 @@ impl SimWorld {
                     });
                     gates.set_number(gate, Some(number));
                 }
+                GateChange::Creature { gate } => {
+                    let def = &gates.gates[gate].def;
+                    let (asset, at) = (def.asset, def.position);
+                    let vitals = def.creature.as_deref().map(lowercase_crc32);
+                    let mob = vitals.and_then(|vitals| {
+                        let (spawn, ai) = self.script_spawn(vitals, at);
+                        self.mobs.spawn_gm(spawn, ai, Some(asset))
+                    });
+                    if mob.is_none() {
+                        tracing::warn!(gate, "a script's creature has no combat rows");
+                    }
+                    if let Some(gates) = &mut self.dungeon_gates {
+                        gates.gates[gate].mob = mob;
+                    }
+                }
                 GateChange::Change { gate, members } => {
                     if let Some(number) = gates.number(gate) {
                         self.stations.change_camp(
@@ -834,16 +1644,32 @@ impl SimWorld {
                         self.stations.remove_camp(number);
                     }
                     gates.set_number(gate, None);
+                    if let Some(mob) = gates.gates[gate].mob.take() {
+                        self.mobs.remove_gm(mob);
+                    }
                 }
             }
         }
     }
 }
 
+/// The times of the gatherable `name`. Its respawn time is the shortest (which of the table's
+/// two times a respawn takes is Unknown; those of the gates differ by no more than 2 s, or are
+/// longer than a run).
+fn part_use(gatherables: &Gatherables, name: &str) -> Option<PartUse> {
+    let crc = lowercase_crc32(name);
+    let gatherable = gatherables.get(crc)?;
+    let (shortest, longest) = gatherable.respawn_ms;
+    Some(PartUse {
+        gather_ms: gatherable.gather_ms,
+        needed: gatherables.gatherers_needed(crc).max(ONE_GATHERER),
+        respawn_ms: shortest.min(longest),
+    })
+}
+
 #[cfg(test)]
 pub(in crate::world) mod tests {
-    use nw_content::dungeon_gates::GateRuleSet;
-    use nw_content::dungeon_gates::GateTimeline;
+    use nw_content::dungeon_gates::{GateTimeline, StatePlay, UsePlay};
 
     use super::super::crafting::{CARD_COMPONENT, Stations};
     use super::super::slots::Slot;
@@ -853,6 +1679,11 @@ pub(in crate::world) mod tests {
     const GATE_S: f32 = 8.0;
     const GATE_MS: u64 = 8_000;
     const NAMESPACE: u64 = 7;
+    const ORIGIN: Position = Position {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
     const POSITION: u64 = 1;
     const GATHERABLE: u64 = 2;
     const CLOSE_TIMELINE: u64 = 3;
@@ -861,10 +1692,31 @@ pub(in crate::world) mod tests {
     const EXIT_DOOR: &str = "ChamberExitDoor";
     const BOSS_DOOR: &str = "ObeliskEntryDoor";
     const PORTAL: &str = "PortalStoneArt";
-    const CHAMBER: &str = "EncounterChamber";
-    const BOSS: &str = "EncounterBoss";
     /// The version of a test gate (two timelines) at its spawn: retail's 4 (Amrine 243.836 s).
     const ENTRY: u64 = 4;
+
+    /// The one gatherable part of a test gate: each change plays the timeline of its way.
+    pub(in crate::world) fn part(name: &str, position: [f32; 3]) -> GatePart {
+        let play = |from, to, component| StatePlay {
+            from,
+            to,
+            component,
+            delay_s: 0.0,
+        };
+        GatePart {
+            name: name.to_owned(),
+            position,
+            component: GATHERABLE,
+            gatherable: None,
+            first: HEALTHY_GATHERABLE,
+            plays: vec![
+                play(HEALTHY_GATHERABLE, DEPLETED_GATHERABLE, OPEN_TIMELINE),
+                play(DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, CLOSE_TIMELINE),
+            ],
+            use_plays: Vec::new(),
+            plate_radius_m: None,
+        }
+    }
 
     fn gate(name: &str, at: [f32; 3]) -> Gate {
         Gate {
@@ -875,8 +1727,7 @@ pub(in crate::world) mod tests {
             position: at,
             yaw_deg: 90.0,
             position_component: Some(POSITION),
-            gatherable_component: Some(GATHERABLE),
-            interact_component: None,
+            parts: vec![part(name, at)],
             timelines: vec![
                 GateTimeline {
                     name: "Timeline_Close".to_owned(),
@@ -889,6 +1740,7 @@ pub(in crate::world) mod tests {
                     length_s: GATE_S,
                 },
             ],
+            ..Gate::default()
         }
     }
 
@@ -902,63 +1754,27 @@ pub(in crate::world) mod tests {
                 gate(BOSS_DOOR, [899.7, 861.6, 141.8]),
                 gate(PORTAL, [868.2, 891.9, 142.6]),
             ],
+            ..GateLevel::default()
         }
     }
 
-    fn set(state: u8, timeline: &str) -> GateAction {
-        GateAction::Set {
+    /// The gates of `level` closed, as levers with no door.
+    fn closed(level: &GateLevel) -> (LevelGates, Vec<GateChange>) {
+        LevelGates::new(level, GateRules::Levers(Vec::new()), &|_| None, NAMESPACE)
+    }
+
+    /// What a script does: `object` takes `state`.
+    fn sets(object: &str, state: Name) -> (usize, LevelAction) {
+        let set = LevelAction::SetState {
+            object: lowercase_crc32(object),
+            child: WHOLE,
             state,
-            timeline: Some(timeline.to_owned()),
-        }
+        };
+        (0, set)
     }
 
-    fn rules() -> LevelRules {
-        let succeeded = |encounter: &str| Trigger::EncounterSucceeded {
-            encounter: encounter.to_owned(),
-        };
-        let closed = Entry::Present {
-            state: Some(HEALTHY_GATHERABLE),
-        };
-        let rule = |when, then| GateRule { when, then };
-        LevelRules {
-            script_slice: level().script_slice,
-            ledgers: vec!["test".to_owned()],
-            gates: vec![
-                GateRuleSet {
-                    gate: EXIT_DOOR.to_owned(),
-                    entry: closed,
-                    rules: vec![rule(
-                        succeeded(CHAMBER),
-                        set(DEPLETED_GATHERABLE, "Timeline_Open"),
-                    )],
-                },
-                GateRuleSet {
-                    gate: BOSS_DOOR.to_owned(),
-                    entry: closed,
-                    rules: vec![
-                        rule(
-                            succeeded(CHAMBER),
-                            set(DEPLETED_GATHERABLE, "Timeline_Open"),
-                        ),
-                        rule(
-                            Trigger::EncounterEngaged {
-                                encounter: BOSS.to_owned(),
-                            },
-                            set(HEALTHY_GATHERABLE, "Timeline_Close"),
-                        ),
-                        rule(succeeded(BOSS), set(DEPLETED_GATHERABLE, "Timeline_Open")),
-                    ],
-                },
-                GateRuleSet {
-                    gate: PORTAL.to_owned(),
-                    entry: closed,
-                    rules: vec![rule(
-                        succeeded(BOSS),
-                        set(DEPLETED_GATHERABLE, "Timeline_Open"),
-                    )],
-                },
-            ],
-        }
+    fn quiet(gates: &mut LevelGates, now_ms: u64) -> Vec<GateChange> {
+        gates.happened(&[], &|_| None, &|_| false, now_ms).0
     }
 
     fn body_of(members: &[BundleMember], component: u64) -> Option<Vec<u8>> {
@@ -987,23 +1803,19 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
-    fn an_encounter_success_opens_its_door_in_the_same_tick_and_ends_the_timeline_later() {
-        let rules = rules();
-        let (mut gates, spawns) = LevelGates::new(&level(), Some(&rules), NAMESPACE);
-        assert_eq!(spawns.len(), 3, "every mined gate spawns closed");
-        let changes = gates.step(&[ScriptEvent::EncounterSucceeded(CHAMBER.to_owned())], NOW);
+    fn a_script_opens_a_door_and_its_timeline_ends_later() {
+        let (mut gates, spawns) = closed(&level());
+        assert_eq!(spawns.len(), 3, "every gate stands closed");
+        let changes = gates.act(&[sets(EXIT_DOOR, DEPLETED)], NOW);
         let opened = change_of(&changes, 0).expect("the exit door changes");
         assert_eq!(gatherable_of(opened), Some(DEPLETED_GATHERABLE));
         assert_eq!(
             body_of(opened, OPEN_TIMELINE),
             Some(TimelineState::start(ENTRY + 2).body().expect("start"))
         );
-        assert!(
-            change_of(&changes, 1).is_some(),
-            "the boss door opens with it"
-        );
-        assert!(gates.step(&[], NOW + GATE_MS - 1).is_empty());
-        let ended = gates.step(&[], NOW + GATE_MS);
+        assert!(change_of(&changes, 1).is_none(), "only the named door");
+        assert!(quiet(&mut gates, NOW + GATE_MS - 1).is_empty());
+        let ended = quiet(&mut gates, NOW + GATE_MS);
         assert_eq!(
             body_of(change_of(&ended, 0).expect("end"), OPEN_TIMELINE),
             Some(TimelineState::end(ENTRY + 3, GATE_S).body().expect("end"))
@@ -1011,65 +1823,168 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
-    fn the_boss_door_closes_at_engage_and_opens_with_the_portal_stone_at_success() {
-        let rules = rules();
-        let (mut gates, _) = LevelGates::new(&level(), Some(&rules), NAMESPACE);
-        gates.step(&[ScriptEvent::EncounterSucceeded(CHAMBER.to_owned())], NOW);
-        let closed = gates.step(&[ScriptEvent::EncounterEngaged(BOSS.to_owned())], NOW + 1);
+    fn a_place_a_script_fills_takes_the_look_and_the_parts_of_the_slice() {
+        const LOOK: u64 = 6;
+        const ROW: u16 = 3;
+        const ASSET: [u8; 16] = [4; 16];
+        const PART_EAST_M: f32 = 2.0;
+        let at = [100.0, 200.0, 10.0];
+        let mut place = gate(EXIT_DOOR, at);
+        place.slice = String::new();
+        place.parts.clear();
+        place.timelines.clear();
+        let mut given = gate("Slice", [0.0; 3]);
+        given.asset = ASSET;
+        given.yaw_deg = 0.0;
+        given.parts = vec![part("Seed", [PART_EAST_M, 0.0, 0.0])];
+        given.variation = Some(nw_content::dungeon_gates::GateVariation {
+            component: LOOK,
+            row: ROW,
+        });
+        let slice = "slices/test/seed.dynamicslice".to_owned();
+        let level = GateLevel {
+            gates: vec![place],
+            script_slices: [(slice, vec![given])].into(),
+            ..level()
+        };
+        let (mut gates, _) = closed(&level);
+        gates.gates[0].present = false;
+        let spawn = LevelAction::Spawn {
+            object: lowercase_crc32(EXIT_DOOR),
+            state: HEALTHY,
+            slice: Some(ASSET),
+        };
+        let changes = gates.act(&[(0, spawn)], NOW);
+        let [GateChange::Spawn { gate: 0, members }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(body_of(members, LOOK), Some(variation_body(ROW)));
+        let [x, y, _] = gates.gates[0].def.parts[0].position;
+        // The place faces 90 degrees: the slice's east is its north.
+        assert!((x - at[0]).abs() < 1e-3, "{x}");
+        assert!((y - at[1] - PART_EAST_M).abs() < 1e-3, "{y}");
+        assert_eq!(gates.gates[0].def.name, EXIT_DOOR);
+    }
+
+    #[test]
+    fn a_change_before_the_last_timeline_ended_drops_its_end() {
+        let (mut gates, _) = closed(&level());
+        gates.act(&[sets(BOSS_DOOR, DEPLETED)], NOW);
+        let closed = gates.act(&[sets(BOSS_DOOR, HEALTHY)], NOW + 1);
         let door = change_of(&closed, 1).expect("the boss door closes");
         assert_eq!(gatherable_of(door), Some(HEALTHY_GATHERABLE));
         assert!(body_of(door, CLOSE_TIMELINE).is_some());
-        let opened = gates.step(
-            &[ScriptEvent::EncounterSucceeded(BOSS.to_owned())],
-            NOW + GATE_MS,
-        );
-        assert_eq!(
-            gatherable_of(change_of(&opened, 1).expect("door")),
-            Some(DEPLETED_GATHERABLE)
-        );
-        assert_eq!(
-            gatherable_of(change_of(&opened, 2).expect("portal stone")),
-            Some(DEPLETED_GATHERABLE)
-        );
-        assert!(
-            body_of(change_of(&opened, 1).expect("door"), CLOSE_TIMELINE).is_none(),
-            "the close's end is dropped: the open came before it"
-        );
+        let ended = quiet(&mut gates, NOW + 1 + GATE_MS);
+        let door = change_of(&ended, 1).expect("the close ends");
+        assert!(body_of(door, CLOSE_TIMELINE).is_some());
+        assert!(body_of(door, OPEN_TIMELINE).is_none(), "no end of the open");
     }
 
     #[test]
-    fn a_reset_reopens_the_door_its_encounter_closed() {
-        let rules = rules();
-        let (mut gates, _) = LevelGates::new(&level(), Some(&rules), NAMESPACE);
-        gates.step(&[ScriptEvent::EncounterSucceeded(CHAMBER.to_owned())], NOW);
-        gates.step(&[ScriptEvent::EncounterEngaged(BOSS.to_owned())], NOW + 1);
-        let reset = gates.step(&[ScriptEvent::EncounterReset(BOSS.to_owned())], NOW + 2);
-        assert_eq!(
-            gatherable_of(change_of(&reset, 1).expect("door")),
-            Some(DEPLETED_GATHERABLE)
-        );
-    }
-
-    #[test]
-    fn a_level_without_mined_rules_is_open_from_the_start() {
-        let (mut gates, spawns) = LevelGates::new(&level(), None, NAMESPACE);
+    fn a_level_without_a_script_is_open_from_the_start() {
+        let (_, spawns) = LevelGates::new(&level(), GateRules::Open, &|_| None, NAMESPACE);
+        assert_eq!(spawns.len(), 3);
         for spawn in &spawns {
             let GateChange::Spawn { members, .. } = spawn else {
                 panic!("a spawn");
             };
             assert_eq!(gatherable_of(members), Some(DEPLETED_GATHERABLE));
         }
-        assert!(
-            gates
-                .step(&[ScriptEvent::EncounterSucceeded(BOSS.to_owned())], NOW)
-                .is_empty()
+    }
+
+    #[test]
+    fn a_failed_script_opens_every_gate_and_takes_the_blocker() {
+        const BLOCKER: &str = "BossArenaBlocker";
+        let mut level = level();
+        let mut blocker = gate(BLOCKER, [1.0, 2.0, 3.0]);
+        blocker.parts.clear();
+        blocker.timelines.clear();
+        level.gates.push(blocker);
+        let (mut gates, _) = closed(&level);
+        gates.act(
+            &[(
+                0,
+                LevelAction::Spawn {
+                    object: lowercase_crc32(BLOCKER),
+                    state: HEALTHY,
+                    slice: None,
+                },
+            )],
+            NOW,
         );
+        let changes = gates.open_all(NOW);
+        assert!(changes.contains(&GateChange::Remove { gate: 3 }));
+        for gate in 0..3 {
+            let members = change_of(&changes, gate).expect("it opens");
+            assert_eq!(gatherable_of(members), Some(DEPLETED_GATHERABLE));
+        }
+    }
+
+    /// A plate that takes one player 100 ms is depleted while a player stands on it, plays the
+    /// timeline of its use, and is healthy again after its respawn time; a script hears both. A
+    /// locked plate does nothing.
+    #[test]
+    fn a_player_on_a_plate_presses_it_until_it_comes_back() {
+        const PLATE: &str = "PressurePlate01";
+        const SEALED: &str = "PressurePlate02";
+        const KIND: &str = "PressurePlate_Test";
+        const AT: [f32; 3] = [10.0, 20.0, 30.0];
+        const FAR: [f32; 3] = [10.0, 30.0, 30.0];
+        const PRESS_MS: u64 = 100;
+        const BACK_MS: u64 = 750;
+        let plate = |name: &str, first: u8| {
+            let mut plate = gate(name, AT);
+            plate.parts[0].gatherable = Some(KIND.to_owned());
+            plate.parts[0].first = first;
+            plate.parts[0].plate_radius_m = Some(1.5);
+            plate.parts[0].use_plays = vec![UsePlay {
+                component: CLOSE_TIMELINE,
+                delay_s: 0.0,
+            }];
+            plate
+        };
+        let level = GateLevel {
+            gates: vec![
+                plate(PLATE, HEALTHY_GATHERABLE),
+                plate(SEALED, LOCKED_GATHERABLE),
+            ],
+            ..GateLevel::default()
+        };
+        let uses = |kind: &str| {
+            (kind == KIND).then_some(PartUse {
+                gather_ms: PRESS_MS,
+                needed: 1,
+                respawn_ms: BACK_MS,
+            })
+        };
+        let (mut gates, _) =
+            LevelGates::new(&level, GateRules::Levers(Vec::new()), &uses, NAMESPACE);
+        let mut at =
+            |players: &[[f32; 3]], now_ms| gates.happened(players, &|_| None, &|_| false, now_ms);
+        let changed = |state: Name| LevelEvent::StateChanged {
+            object: lowercase_crc32(PLATE),
+            child: WHOLE,
+            state,
+        };
+        assert!(at(&[FAR], NOW).0.is_empty(), "nobody on it");
+        let (pressed, events) = at(&[AT], NOW);
+        assert!(events.is_empty());
+        let members = change_of(&pressed, 0).expect("its use starts");
+        assert!(body_of(members, CLOSE_TIMELINE).is_some());
+        let (down, events) = at(&[AT], NOW + PRESS_MS);
+        assert_eq!(events, [(Some(0), changed(DEPLETED))]);
+        assert_eq!(
+            gatherable_of(change_of(&down, 0).expect("down")),
+            Some(DEPLETED_GATHERABLE)
+        );
+        let (_, events) = at(&[AT], NOW + PRESS_MS + BACK_MS);
+        assert_eq!(events, [(Some(0), changed(HEALTHY))]);
+        assert!(change_of(&down, 1).is_none(), "the locked plate");
     }
 
     #[test]
     fn a_new_viewer_gets_card_position_gatherable_and_timelines_on_the_slice_components() {
-        let rules = rules();
-        let (gates, spawns) = LevelGates::new(&level(), Some(&rules), NAMESPACE);
+        let (gates, spawns) = closed(&level());
         let GateChange::Spawn { gate, members } = spawns[0].clone() else {
             panic!("a spawn");
         };
@@ -1124,40 +2039,24 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
-    fn an_arena_blocker_spawns_at_the_fight_stage_and_its_slot_stops_at_success() {
+    fn an_arena_blocker_comes_and_goes_with_its_script() {
         const BLOCKER: &str = "BossArenaBlockerInivs";
-        const FIGHT_STAGE: &str = "Phase 1 - Wait";
+        let object = lowercase_crc32(BLOCKER);
         let mut level = level();
         let mut blocker = gate(BLOCKER, [401.2, 575.0, 335.8]);
-        blocker.gatherable_component = None;
+        blocker.parts.clear();
         blocker.timelines.clear();
         level.gates.push(blocker);
-        let mut rules = rules();
-        rules.gates.push(GateRuleSet {
-            gate: BLOCKER.to_owned(),
-            entry: Entry::Absent,
-            rules: vec![
-                GateRule {
-                    when: Trigger::StageStarted {
-                        encounter: BOSS.to_owned(),
-                        stage: FIGHT_STAGE.to_owned(),
-                    },
-                    then: GateAction::Spawn,
+        let (mut gates, spawns) = closed(&level);
+        assert_eq!(spawns.len(), 3, "the blocker waits for its script");
+        let spawned = gates.act(
+            &[(
+                0,
+                LevelAction::Spawn {
+                    object,
+                    state: HEALTHY,
+                    slice: None,
                 },
-                GateRule {
-                    when: Trigger::EncounterSucceeded {
-                        encounter: BOSS.to_owned(),
-                    },
-                    then: GateAction::Remove,
-                },
-            ],
-        });
-        let (mut gates, spawns) = LevelGates::new(&level, Some(&rules), NAMESPACE);
-        assert_eq!(spawns.len(), 3, "the blocker waits for its rule");
-        let spawned = gates.step(
-            &[ScriptEvent::StageStarted(
-                BOSS.to_owned(),
-                FIGHT_STAGE.to_owned(),
             )],
             NOW,
         );
@@ -1172,39 +2071,29 @@ pub(in crate::world) mod tests {
             [CARD_COMPONENT, POSITION],
             "Starstone form: card and position only"
         );
-        gates.set_number(3, Some(43));
-        let removed = gates.step(&[ScriptEvent::EncounterSucceeded(BOSS.to_owned())], NOW + 1);
-        assert!(removed.contains(&GateChange::Remove { gate: 3 }));
+        let removed = gates.act(&[(0, LevelAction::Despawn(object))], NOW + 1);
+        assert_eq!(removed, [GateChange::Remove { gate: 3 }]);
     }
 
     #[test]
-    fn a_switch_use_opens_what_names_it() {
-        const SWITCH: &str = "PressureGlyphVestibule";
-        let mut level = level();
-        level.gates.push(gate(SWITCH, [855.1, 604.2, 141.0]));
-        let mut rules = rules();
-        rules.gates.push(GateRuleSet {
-            gate: SWITCH.to_owned(),
-            entry: Entry::Present {
-                state: Some(HEALTHY_GATHERABLE),
-            },
-            rules: vec![GateRule {
-                when: Trigger::SwitchUsed {
-                    switch: SWITCH.to_owned(),
-                },
-                then: set(DEPLETED_GATHERABLE, "Timeline_Open"),
-            }],
-        });
-        let (mut gates, _) = LevelGates::new(&level, Some(&rules), NAMESPACE);
-        gates.set_number(3, Some(42));
-        let (gde_ref, position) = gates.identity(3).expect("switch");
-        assert_eq!(gates.switch_at(&gde_ref, position, 3.0), Some(42));
-        gates.switch_used(42);
-        let changes = gates.step(&[], NOW);
+    fn a_player_can_use_only_a_healthy_switch_in_reach() {
+        const REACH_M: f32 = 3.0;
+        let (mut gates, _) = closed(&level());
+        gates.set_number(0, Some(42));
+        let (gde_ref, position) = gates.identity(0).expect("switch");
+        assert_eq!(gates.switch_at(&gde_ref, position, REACH_M), Some(42));
+        let far = Position {
+            x: position.x + REACH_M + 1.0,
+            ..position
+        };
+        assert_eq!(gates.switch_at(&gde_ref, far, REACH_M), None);
+        gates.switch_used(42, 1, position, true);
+        let changes = quiet(&mut gates, NOW);
         assert_eq!(
-            gatherable_of(change_of(&changes, 3).expect("the switch")),
+            gatherable_of(change_of(&changes, 0).expect("the switch")),
             Some(DEPLETED_GATHERABLE)
         );
+        assert_eq!(gates.switch_at(&gde_ref, position, REACH_M), None, "used");
     }
 
     /// The retail lever pull (`CATACOMBS2` 431.572 to 436.938 s): the lever (one timeline)
@@ -1224,27 +2113,18 @@ pub(in crate::world) mod tests {
             component: CLOSE_TIMELINE,
             length_s: LEVER_S,
         }];
+        lever.parts[0].plays = vec![StatePlay {
+            from: HEALTHY_GATHERABLE,
+            to: DEPLETED_GATHERABLE,
+            component: CLOSE_TIMELINE,
+            delay_s: 0.0,
+        }];
+        let at = position(lever.position);
         let level = GateLevel {
             gates: vec![lever],
             ..level()
         };
-        let rules = LevelRules {
-            script_slice: level.script_slice.clone(),
-            ledgers: Vec::new(),
-            gates: vec![GateRuleSet {
-                gate: LEVER.to_owned(),
-                entry: Entry::Present {
-                    state: Some(HEALTHY_GATHERABLE),
-                },
-                rules: vec![GateRule {
-                    when: Trigger::SwitchUsed {
-                        switch: LEVER.to_owned(),
-                    },
-                    then: set(DEPLETED_GATHERABLE, "Timeline_Lever"),
-                }],
-            }],
-        };
-        let (mut gates, spawns) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        let (mut gates, spawns) = closed(&level);
         let GateChange::Spawn { members, .. } = &spawns[0] else {
             panic!("the lever spawns");
         };
@@ -1257,8 +2137,8 @@ pub(in crate::world) mod tests {
             "no interact state at the spawn"
         );
         gates.set_number(0, Some(7));
-        gates.switch_started(7);
-        let started = gates.step(&[], NOW);
+        gates.switch_used(7, 1, at, false);
+        let started = quiet(&mut gates, NOW);
         let interact = |changes: &[GateChange]| {
             change_of(changes, 0).and_then(|members| {
                 members.iter().find_map(|member| match &member.state {
@@ -1274,8 +2154,8 @@ pub(in crate::world) mod tests {
                 has_interactors: Some(1),
             })
         );
-        gates.switch_used(7);
-        let used = gates.step(&[], NOW + 2_000);
+        gates.switch_used(7, 1, at, true);
+        let used = quiet(&mut gates, NOW + 2_000);
         let members: Vec<BundleMember> = used
             .iter()
             .filter_map(|change| match change {
@@ -1296,7 +2176,7 @@ pub(in crate::world) mod tests {
             body_of(&members, CLOSE_TIMELINE),
             Some(TimelineState::start(6).body().expect("start"))
         );
-        let ended = gates.step(&[], NOW + 2_000 + LEVER_MS);
+        let ended = quiet(&mut gates, NOW + 2_000 + LEVER_MS);
         assert_eq!(
             body_of(change_of(&ended, 0).expect("end"), CLOSE_TIMELINE),
             Some(TimelineState::end(7, LEVER_S).body().expect("end"))
@@ -1333,6 +2213,149 @@ pub(in crate::world) mod tests {
     }
 
     #[test]
+    fn a_gate_that_takes_hits_breaks_once_and_its_script_hears_it() {
+        const VITALS: u64 = 6;
+        const HEALTH: u32 = 100;
+        const PLAYER: u64 = 9;
+        const TARGET: u64 = STRUCK_GATE_BASE;
+        let mut level = level();
+        level.gates.truncate(1);
+        level.gates[0].breaks = Some(GateBreak {
+            component: VITALS,
+            vitals: "TestIce".to_owned(),
+            hit_box: None,
+            plays: vec![UsePlay {
+                component: OPEN_TIMELINE,
+                delay_s: 0.0,
+            }],
+        });
+        let (mut gates, _) = closed(&level);
+        assert!(
+            gates.struck_places(ORIGIN).is_empty(),
+            "no health, no target"
+        );
+        gates.gates[0].health = Some(GateHealth {
+            vitals_id: 1,
+            level: 1,
+            max: HEALTH,
+            now: HEALTH,
+        });
+        assert_eq!(gates.struck_places(ORIGIN).len(), 1);
+        let hit = |gates: &mut LevelGates, amount| gates.strike((PLAYER, amount), TARGET, NOW);
+        let Some(Struck::Gate { broke: false, .. }) = hit(&mut gates, HEALTH - 1) else {
+            panic!("it holds");
+        };
+        assert!(gates.happened(&[], &|_| None, &|_| false, NOW).1.is_empty());
+        let Some(Struck::Gate {
+            change: GateChange::Change { members, .. },
+            broke: true,
+            ..
+        }) = hit(&mut gates, HEALTH)
+        else {
+            panic!("it breaks");
+        };
+        assert!(
+            body_of(&members, OPEN_TIMELINE).is_some(),
+            "its break plays"
+        );
+        assert!(hit(&mut gates, 1).is_none(), "it is broken");
+        assert!(gates.struck_places(ORIGIN).is_empty());
+        let killed = LevelEvent::Killed(lowercase_crc32(EXIT_DOOR));
+        let heard = |gates: &mut LevelGates| gates.happened(&[], &|_| None, &|_| false, NOW).1;
+        assert_eq!(heard(&mut gates), [(Some(0), killed)]);
+        assert!(heard(&mut gates).is_empty(), "once");
+    }
+
+    /// Two scripts of a level each have an object of one name.
+    #[test]
+    fn a_script_changes_only_the_gates_under_its_own_entity() {
+        let mut level = level();
+        let mut other = level.gates[0].clone();
+        other.script = 1;
+        level.gates.push(other);
+        let (mut gates, _) = closed(&level);
+        let (_, opens) = sets(EXIT_DOOR, DEPLETED);
+        let changes = gates.act(&[(1, opens)], NOW);
+        assert!(change_of(&changes, 0).is_none());
+        assert!(change_of(&changes, 3).is_some());
+    }
+
+    #[test]
+    fn an_object_without_a_gatherable_is_used_until_its_script_closes_it() {
+        const INTERACT: u64 = 5;
+        const PLAYER: u64 = 9;
+        const INTERACTION: u64 = 77;
+        const REACH_M: f32 = 3.0;
+        let mut level = level();
+        let relic = &mut level.gates[0];
+        relic.parts.clear();
+        relic.interact_component = Some(INTERACT);
+        let at = position(relic.position);
+        let object = lowercase_crc32(EXIT_DOOR);
+        let (mut gates, _) = closed(&level);
+        let (target, _) = gates.identity(0).expect("the relic");
+        let start = |gates: &mut LevelGates| {
+            gates.start_plain_use((PLAYER, INTERACTION), &target, None, (at, REACH_M))
+        };
+        assert!(!start(&mut gates), "it does not stand yet");
+        let spawn = LevelAction::Spawn {
+            object,
+            state: HEALTHY,
+            slice: None,
+        };
+        gates.act(&[(0, spawn)], NOW);
+        assert!(start(&mut gates));
+        gates.end_plain_use(PLAYER, INTERACTION);
+        let participant = 0;
+        let (changes, events) = gates.happened(&[], &|_| Some(participant), &|_| false, NOW);
+        assert_eq!(
+            events,
+            [
+                LevelEvent::Interact {
+                    object,
+                    participant
+                },
+                LevelEvent::InteractEnd {
+                    object,
+                    participant
+                },
+            ]
+            .map(|event| (Some(0), event))
+        );
+        assert!(change_of(&changes, 0).is_some(), "its interact state");
+        let close = LevelAction::SetUsable { object, on: false };
+        gates.act(&[(0, close)], NOW);
+        assert!(!start(&mut gates), "closed");
+    }
+
+    #[test]
+    fn a_script_hears_the_death_of_the_creature_it_made() {
+        const MOB: u64 = 31;
+        let mut level = level();
+        level.gates.truncate(1);
+        level.gates[0].parts.clear();
+        level.gates[0].creature = Some("TestCreature".to_owned());
+        let object = lowercase_crc32(EXIT_DOOR);
+        let (mut gates, _) = closed(&level);
+        let spawn = LevelAction::Spawn {
+            object,
+            state: HEALTHY,
+            slice: None,
+        };
+        let made = gates.act(&[(0, spawn)], NOW);
+        assert_eq!(made, [GateChange::Creature { gate: 0 }]);
+        gates.gates[0].mob = Some(MOB);
+        let mut heard = |dead: bool| {
+            gates
+                .happened(&[], &|_| None, &|mob| dead && mob == MOB, NOW)
+                .1
+        };
+        assert!(heard(false).is_empty());
+        assert_eq!(heard(true), [(Some(0), LevelEvent::Killed(object))]);
+        assert!(heard(true).is_empty(), "once");
+    }
+
+    #[test]
     fn a_standing_gate_s_solids_are_those_of_its_state() {
         use nw_world::collision_index::CollisionIndex;
         let level = level();
@@ -1340,7 +2363,7 @@ pub(in crate::world) mod tests {
         let collision = gate_collision(at);
         let index = Arc::new(CollisionIndex::new(collision.clone()));
         let solids = SliceSolids::of(&collision, &index);
-        let (mut gates, _) = LevelGates::new(&level, None, NAMESPACE);
+        let (mut gates, _) = LevelGates::new(&level, GateRules::Open, &|_| None, NAMESPACE);
         let geometries = |gates: &LevelGates| {
             gates
                 .standing_bodies(&solids)
@@ -1351,9 +2374,9 @@ pub(in crate::world) mod tests {
         assert_eq!(
             geometries(&gates),
             [0, 2],
-            "open: depleted, as no rule mined"
+            "open: depleted, as no script runs"
         );
-        gates.gates[0].set(HEALTHY_GATHERABLE, Play::OfRole, NOW);
+        gates.gates[0].set(0, HEALTHY_GATHERABLE, NOW);
         assert_eq!(geometries(&gates), [0, 1], "closed: healthy");
         gates.gates[0].present = false;
         assert!(geometries(&gates).is_empty(), "a gate out of the world");
@@ -1383,14 +2406,14 @@ pub(in crate::world) mod tests {
                 .and_then(|player| player.solids.clone())
                 .and_then(|solids| solids.floor_at(x, y, z + 4.0))
         };
-        world.spawn_gates(&level, None, 0);
+        world.spawn_gates(&level, GateRules::Open, 0);
         let open = floor(&mut world).expect("the open gate's solids");
         assert!(
             (open - (z + 3.0)).abs() < 1e-3,
             "the depleted ledge: {open}"
         );
         if let Some(gates) = &mut world.dungeon_gates {
-            gates.gates[0].set(HEALTHY_GATHERABLE, Play::OfRole, NOW);
+            gates.gates[0].set(0, HEALTHY_GATHERABLE, NOW);
         }
         world.sync_gate_solids();
         let closed = floor(&mut world).expect("the closed gate's solids");

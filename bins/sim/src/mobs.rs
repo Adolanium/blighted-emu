@@ -1413,6 +1413,17 @@ impl Mobs {
         Ok((kind, level))
     }
 
+    /// The full health of a thing of vitals id `vitals_id` at level `level`, or `None` without
+    /// its rows.
+    pub fn full_health_of(&self, vitals_id: u32, level: u32) -> Option<u32> {
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
+        Some(mob_max_health(
+            level.base_max_health,
+            kind.health_mod,
+            kind.category_health_mod,
+        ))
+    }
+
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
@@ -1446,7 +1457,7 @@ impl Mobs {
         spawn: &VitalsSpawn,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<Mob> {
-        let (kind, level) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
+        let (kind, _) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
         let at = position_of(spawn);
         let overrides = self
             .overrides
@@ -1478,11 +1489,7 @@ impl Mobs {
             });
         Some(Mob {
             position: at,
-            health: Health::full(mob_max_health(
-                level.base_max_health,
-                kind.health_mod,
-                kind.category_health_mod,
-            )),
+            health: Health::full(self.full_health_of(spawn.vitals_id, spawn.level)?),
             attack: self.attack_of(spawn.vitals_id, spawn.level)?,
             mind,
             dead_since_ms: None,

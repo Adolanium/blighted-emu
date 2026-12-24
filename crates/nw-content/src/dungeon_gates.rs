@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gates, doors, light bridges, portal stones, switches and arena blockers of the instance
-//! levels, and the rules that open and close them (dungeon gates note 2026-11-11).
+//! levels (dungeon gates note 2026-11-11). What opens and closes them is the level's own script
+//! ([`crate::level_scripts`]).
 //!
 //! Observed (retail captures): each of these is a slice that a spawner entity of the level
 //! script (`slices/dungeon/levelscripts/<x>.dynamicslice`) places, and a network entity of its
@@ -15,18 +16,13 @@
 //! numbers, and each timeline's name and length; and, per encounter slice, the component numbers
 //! of its own timelines, delayed events and placement obstructions (the targets of its stages'
 //! entity events).
-//!
-//! The rules file ([`GateRules`]) is mined from the retail captures (`gaterules.py` of the
-//! capture tools): per level, what opens and what closes each gate. The retail rule source is
-//! Unknown: no client data names the doors (the note, part 1), so a level with no capture has no
-//! rule here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{ContentLayout, DUNGEON_GATE_RULES, DUNGEON_GATES, write_atomic};
+use crate::layout::{ContentLayout, DUNGEON_GATES, write_atomic};
 use crate::town_props::ASSET_ID_LEN;
 
 /// The name parts of a gate's open and close timelines (Observed: `Timeline_Open` and
@@ -35,7 +31,7 @@ use crate::town_props::ASSET_ID_LEN;
 const OPEN_TIMELINE_PARTS: [&str; 2] = ["open", "todepleted"];
 const CLOSE_TIMELINE_PARTS: [&str; 2] = ["close", "tohealthy"];
 
-/// A bad gates or rules file.
+/// A bad gates file.
 #[derive(Debug, thiserror::Error)]
 pub enum DungeonGatesError {
     /// The file cannot be read or written.
@@ -112,7 +108,7 @@ impl GateTimeline {
 }
 
 /// One gate-like object of a level script.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
     /// The level-script entity that spawns it (`ObeliskEntryDoor`).
     pub name: String,
@@ -129,16 +125,138 @@ pub struct Gate {
     pub yaw_deg: f32,
     /// The component of its position state.
     pub position_component: Option<u64>,
-    /// The component of its gatherable state; `None` for a blocker without one.
-    pub gatherable_component: Option<u64>,
     /// Its timelines.
     pub timelines: Vec<GateTimeline>,
     /// The component of its interact state (a switch's); `None` for a gate without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interact_component: Option<u64>,
+    /// Its gatherable parts: a door and its trigger, or the plates of a group, which a level
+    /// script names one by one. A blocker has none.
+    pub parts: Vec<GatePart>,
+    /// The script that spawns it, by its place in [`GateLevel::scripts`].
+    #[serde(default, skip_serializing_if = "is_main")]
+    pub script: usize,
+    /// How the players destroy it; `None` for a gate that takes no hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<GateBreak>,
+    /// The variant its slice shows, for a gathering node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation: Option<GateVariation>,
+    /// The vitals row of the creature it is; `None` for an object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creature: Option<String>,
+}
+
+/// The variant that a gathering node shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateVariation {
+    /// The component of its variation state.
+    pub component: u64,
+    /// The row of its variation table.
+    pub row: u16,
+}
+
+/// Whether `script` is the level's main script.
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "the form serde calls")]
+const fn is_main(script: &usize) -> bool {
+    *script == 0
+}
+
+/// How a gate that takes hits breaks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateBreak {
+    /// The component of its vitals state.
+    pub component: u64,
+    /// Its vitals row, which gives its health.
+    pub vitals: String,
+    /// The box a hit meets; `None` when its slice gives none.
+    pub hit_box: Option<GateBox>,
+    /// The timelines its death starts.
+    pub plays: Vec<UsePlay>,
+}
+
+/// The upright box of a gate that takes hits, in the world.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GateBox {
+    /// Its middle, metres.
+    pub centre: [f32; 3],
+    /// Its half size along its own x, y and z, metres.
+    pub half_extents: [f32; 3],
+    /// Its turn, degrees counter-clockwise from the x axis.
+    pub yaw_deg: f32,
+}
+
+/// An entity of a level script slice that runs a script.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptOwner {
+    /// The script's name ([`crate::level_scripts::LevelScripts::module`] by the CRC-32).
+    pub script: String,
+    /// The entity's name: how the script above it names it.
+    pub name: String,
+    /// The script above it, by its place in [`GateLevel::scripts`]; `None` for one that stands
+    /// alone.
+    pub parent: Option<usize>,
+    /// The component of its replicated state on the level's own object; `None` when the clients
+    /// do not get it.
+    pub component: Option<u64>,
+    /// The component of its interact state; `None` for one no player uses.
+    pub interact_component: Option<u64>,
+    /// Its world place, metres.
+    pub position: [f32; 3],
+}
+
+/// A gatherable part of a gate slice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GatePart {
+    /// The name of its entity in the slice.
+    pub name: String,
+    /// Its world place, metres.
+    pub position: [f32; 3],
+    /// The component of its gatherable state.
+    pub component: u64,
+    /// The gatherable it is (`javelindata_gatherables`): how long its use takes, by how many
+    /// players, and when it comes back.
+    pub gatherable: Option<String>,
+    /// Its first state, unless a script sets another at its spawn.
+    pub first: u8,
+    /// The timelines each change of its state starts.
+    pub plays: Vec<StatePlay>,
+    /// The timelines the start of a player's use starts.
+    pub use_plays: Vec<UsePlay>,
+    /// A pressure plate's radius, metres: a player on it uses it. `None` for a part that a
+    /// player uses by hand.
+    pub plate_radius_m: Option<f32>,
+}
+
+/// A timeline that a change of a part's state starts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StatePlay {
+    /// The state before.
+    pub from: u8,
+    /// The state after.
+    pub to: u8,
+    /// The timeline's component.
+    pub component: u64,
+    /// How long after the change it starts, seconds.
+    pub delay_s: f32,
+}
+
+/// A timeline that the start of a use starts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UsePlay {
+    /// The timeline's component.
+    pub component: u64,
+    /// How long after the start of the use it starts, seconds.
+    pub delay_s: f32,
 }
 
 impl Gate {
+    /// The vitals row of the creature it is or of the thing the players break.
+    pub fn vitals(&self) -> Option<&str> {
+        let breaks = || self.breaks.as_ref().map(|breaks| breaks.vitals.as_str());
+        self.creature.as_deref().or_else(breaks)
+    }
+
     /// Its timeline that plays at `role`.
     pub fn timeline(&self, role: TimelineRole) -> Option<&GateTimeline> {
         self.timelines
@@ -158,6 +276,20 @@ pub struct GateLevel {
     pub game_modes: Vec<String>,
     /// Its gate-like spawners, in level-script order.
     pub gates: Vec<Gate>,
+    /// The entity id of the capital that places the script slice, the level's own object; 0
+    /// when no capital does.
+    #[serde(default)]
+    pub capital: u64,
+    /// Its scripts, the main one first.
+    #[serde(default)]
+    pub scripts: Vec<ScriptOwner>,
+    /// The name lists the slice gives its scripts (`m_scriptData`), by field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub script_names: BTreeMap<String, Vec<String>>,
+    /// The slice lists it gives them, by field: each slice as a gate at the origin, for the
+    /// gates the script spawns with a slice of its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub script_slices: BTreeMap<String, Vec<Gate>>,
 }
 
 impl GateLevel {
@@ -303,163 +435,6 @@ impl DungeonGates {
     }
 }
 
-/// A gate's state when the instance starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Entry {
-    /// Not spawned: a rule spawns it (an arena blocker).
-    Absent,
-    /// Spawned with the level.
-    Present {
-        /// Its gatherable value (4 closed, 8 open; Observed also 128 on the Amrine pressure
-        /// plates, meaning Unknown); `None` for a blocker without one.
-        state: Option<u8>,
-    },
-}
-
-/// What makes a rule fire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Trigger {
-    /// The encounter of that level-script name succeeded (6786 = 3).
-    EncounterSucceeded {
-        /// Its level-script name.
-        encounter: String,
-    },
-    /// The encounter started (6786 = 2).
-    EncounterStarted {
-        /// Its level-script name.
-        encounter: String,
-    },
-    /// A living player came into the encounter's volume while it ran (the stand-in for the
-    /// level script's boss area: Inferred, the retail close had no event in the stream).
-    EncounterEngaged {
-        /// Its level-script name.
-        encounter: String,
-    },
-    /// A stage of the encounter started (2133 in progress).
-    StageStarted {
-        /// Its level-script name.
-        encounter: String,
-        /// The stage's entity name.
-        stage: String,
-    },
-    /// A player used the switch, the gate of that level-script name (its gather ended).
-    SwitchUsed {
-        /// The switch's level-script name.
-        switch: String,
-    },
-    /// A player began to use the switch of that name (its gather started). Observed: the
-    /// catacombs' hidden gate opened in the tick its lever's pull began (`CATACOMBS2`
-    /// 431.572 s), the lever itself changed at the pull's end (433.574 s).
-    SwitchStarted {
-        /// The switch's name.
-        switch: String,
-    },
-}
-
-/// What a rule does to its gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GateAction {
-    /// Its gatherable takes `state` (8 opens, 4 closes) and, in the same tick, `timeline` starts
-    /// (the timeline retail played with the change; `None` when it played none).
-    Set {
-        /// The gatherable value.
-        state: u8,
-        /// The name of the timeline entity that plays.
-        timeline: Option<String>,
-    },
-    /// The entity comes (card and states).
-    Spawn,
-    /// The entity's slot stops.
-    Remove,
-}
-
-/// One rule of a gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GateRule {
-    /// When it fires.
-    pub when: Trigger,
-    /// What it does.
-    pub then: GateAction,
-}
-
-/// The rules of one gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GateRuleSet {
-    /// The gate's level-script name.
-    pub gate: String,
-    /// Its state at the instance's start.
-    pub entry: Entry,
-    /// Its rules.
-    pub rules: Vec<GateRule>,
-}
-
-/// The mined rules of one level script.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LevelRules {
-    /// The level script's pak path.
-    pub script_slice: String,
-    /// The retail ledgers the rules come from.
-    pub ledgers: Vec<String>,
-    /// The rules of each gate the captures show.
-    pub gates: Vec<GateRuleSet>,
-}
-
-impl LevelRules {
-    /// The rules of gate `gate`.
-    pub fn of_gate(&self, gate: &str) -> Option<&GateRuleSet> {
-        self.gates.iter().find(|rules| rules.gate == gate)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct RulesFile {
-    source: String,
-    levels: Vec<LevelRules>,
-}
-
-/// The rules file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GateRules {
-    /// Where it was mined from.
-    pub source: String,
-    /// The rules of each level script the captures show.
-    pub levels: Vec<LevelRules>,
-}
-
-impl GateRules {
-    /// The gate rules file of `layout`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DungeonGatesError`] when the file cannot be read or is not the table.
-    pub fn load(layout: &ContentLayout) -> Result<Self, DungeonGatesError> {
-        Self::parse(&read(&layout.file(DUNGEON_GATE_RULES))?)
-    }
-
-    /// The file in `text`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DungeonGatesError`] when the text is not the table.
-    pub fn parse(text: &str) -> Result<Self, DungeonGatesError> {
-        let file: RulesFile = serde_json::from_str(text)?;
-        Ok(Self {
-            source: file.source,
-            levels: file.levels,
-        })
-    }
-
-    /// The rules of level script `script_slice`.
-    pub fn of_level(&self, script_slice: &str) -> Option<&LevelRules> {
-        self.levels
-            .iter()
-            .find(|level| level.script_slice == script_slice)
-    }
-}
-
 fn read(path: &Path) -> Result<String, DungeonGatesError> {
     std::fs::read_to_string(path).map_err(|source| DungeonGatesError::Io {
         path: path.to_owned(),
@@ -489,11 +464,16 @@ mod tests {
                 "name": "ObeliskEntryDoor", "entity": 1324, "slice": "slices/test/gate.dynamicslice",
                 "asset": "00112233445566778899aabbccddeeff", "position": [899.7, 861.6, 141.8],
                 "yaw_deg": 90.0, "position_component": 1,
-                "gatherable_component": 2,
                 "timelines": [
                     {"name": "Timeline_Close", "component": 3, "length_s": 8.0},
                     {"name": "Timeline_Open", "component": 4, "length_s": 8.0}
-                ]
+                ],
+                "parts": [{
+                    "name": "Gate", "position": [899.7, 861.6, 141.8], "component": 2,
+                    "gatherable": null, "first": 4,
+                    "plays": [{"from": 4, "to": 8, "component": 4, "delay_s": 0.0}],
+                    "use_plays": [], "plate_radius_m": null
+                }]
             }]
         }],
         "encounter_entities": {
@@ -502,23 +482,6 @@ mod tests {
                 "components": [{"delayed_event": {"component": 5, "delay_s": 3.5}}]
             }]
         }
-    }"#;
-
-    const RULES: &str = r#"{
-        "source": "test",
-        "levels": [{
-            "script_slice": "slices/dungeon/levelscripts/testdungeon.dynamicslice",
-            "ledgers": ["test ledger"],
-            "gates": [{
-                "gate": "ObeliskEntryDoor", "entry": {"present": {"state": 4}},
-                "rules": [
-                    {"when": {"encounter_succeeded": {"encounter": "EncounterChamber"}},
-                     "then": {"set": {"state": 8, "timeline": "Timeline_Open"}}},
-                    {"when": {"encounter_engaged": {"encounter": "EncounterBoss"}},
-                     "then": {"set": {"state": 4, "timeline": "Timeline_Close"}}}
-                ]
-            }]
-        }]
     }"#;
 
     #[test]
@@ -537,6 +500,7 @@ mod tests {
             door.timeline(TimelineRole::Close).map(|t| t.component),
             Some(3)
         );
+        assert_eq!(door.parts[0].plays[0].component, 4);
         assert!(gates.of_mode("DungeonOther").is_none());
         assert_eq!(
             gates.slice_entities("slices/test/encounter.dynamicslice")[0].components,
@@ -567,28 +531,6 @@ mod tests {
         assert_eq!(timeline("TimelineToDepleted").role(), TimelineRole::Open);
         assert_eq!(timeline("TimelineToHealthy").role(), TimelineRole::Close);
         assert_eq!(timeline("Timeline_Death").role(), TimelineRole::Other);
-    }
-
-    #[test]
-    fn a_level_s_rules_name_their_triggers() {
-        let rules = GateRules::parse(RULES).expect("rules");
-        let level = rules
-            .of_level("slices/dungeon/levelscripts/testdungeon.dynamicslice")
-            .expect("level");
-        let door = level.of_gate("ObeliskEntryDoor").expect("door");
-        assert_eq!(door.entry, Entry::Present { state: Some(4) });
-        assert_eq!(
-            door.rules[1],
-            GateRule {
-                when: Trigger::EncounterEngaged {
-                    encounter: "EncounterBoss".to_owned()
-                },
-                then: GateAction::Set {
-                    state: 4,
-                    timeline: Some("Timeline_Close".to_owned()),
-                },
-            }
-        );
     }
 
     #[test]

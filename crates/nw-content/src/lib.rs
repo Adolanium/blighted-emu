@@ -55,6 +55,7 @@ pub mod layout;
 pub mod leaderboard_table;
 pub mod leaderboards;
 pub mod level_doors;
+pub mod level_scripts;
 pub mod loot;
 pub mod loot_limits;
 pub mod manifest;

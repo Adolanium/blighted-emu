@@ -487,6 +487,11 @@ pub struct Detector {
 }
 
 impl Detector {
+    /// The world place of its shape's origin.
+    pub const fn place_m(&self) -> [f32; 3] {
+        [self.place[0][3], self.place[1][3], self.place[2][3]]
+    }
+
     /// Whether the world point `point` is inside it.
     pub fn contains(&self, point: [f32; 3]) -> bool {
         shape_contains(&self.shape, &self.place, point)
@@ -788,8 +793,8 @@ pub struct LevelScript {
     pub encounters: Vec<Encounter>,
     /// Its loot containers.
     pub chests: Vec<Chest>,
-    /// Its trigger areas: each entity with a `TriggerAreaComponent` and an engine shape, in
-    /// the world. An expedition's script reads them by name (findings
+    /// Its trigger areas: each entity with a `TriggerAreaComponent` or a detection component,
+    /// in the world. An expedition's script reads them by name (findings
     /// `2026-11-13-catacomb-erosion.md` section C16): the first player in
     /// [`START_AREA_ENTITY`] starts the run's clock, and a player in a task's area ends it.
     #[serde(default)]
@@ -801,8 +806,24 @@ pub struct LevelScript {
 pub struct TriggerArea {
     /// The entity's name.
     pub name: String,
-    /// Its volume in the world: the entity's engine shape at the entity's place.
+    /// Its volume in the world: the entity's detection shape, else its engine shape, at the
+    /// entity's place.
     pub volume: Detector,
+    /// It is off at the start, and only the level's script switches it on.
+    #[serde(default)]
+    pub off: bool,
+    /// The script whose volume it is, by its place in the level's scripts
+    /// ([`nw_content::dungeon_gates::GateLevel::scripts`]): 0 for the main one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub script: usize,
+    /// The players' attacks are in it, never the players themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub struck: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "the form serde calls")]
+const fn is_zero(script: &usize) -> bool {
+    *script == 0
 }
 
 impl LevelScript {
@@ -810,7 +831,7 @@ impl LevelScript {
     pub fn trigger_area(&self, name: &str) -> Option<&Detector> {
         self.trigger_areas
             .iter()
-            .find(|area| area.name == name)
+            .find(|area| area.script == 0 && area.name == name)
             .map(|area| &area.volume)
     }
 }

@@ -529,7 +529,7 @@ impl SimWorld {
         let direction = (-aim.yaw.sin(), aim.yaw.cos());
         places
             .iter()
-            .map(|(mob, at, body)| match self.mobs.hit_box(*mob) {
+            .map(|(mob, at, body)| match self.hit_box_of(*mob) {
                 Some(hit_box) => (
                     *mob,
                     hit_box.on_line(from, direction),

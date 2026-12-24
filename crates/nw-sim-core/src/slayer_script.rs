@@ -18,6 +18,7 @@ mod hands;
 pub mod homing;
 pub mod items;
 pub mod layers;
+pub mod levels;
 mod library;
 mod machine;
 mod memory;
@@ -525,10 +526,10 @@ mod tests {
         );
         PlayerScript {
             texts: vec!["dec".to_owned(), "add".to_owned(), "add".to_owned()],
-            data: vec![DataBytes {
+            data: std::sync::Arc::new(vec![DataBytes {
                 address: PROGRAM_DATA,
                 bytes: vec![0x11, 0x22, 0x33, 0x44],
-            }],
+            }]),
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),
@@ -687,7 +688,8 @@ mod tests {
         assert_eq!(returned.integer, Value::Bits(SIXTH));
         let script = jump_script(false);
         let mut machine = Machine::new(&script, TestHost::default()).unwrap();
-        assert!(machine.run(0x1418_2000, &arguments).is_err());
+        let returned = machine.run(0x1418_2000, &arguments).unwrap();
+        assert_eq!(returned.integer, Value::Unset, "never the caller's own");
     }
 
     /// The rest of an address that a smaller store left in a stack slot: gone from the bytes it

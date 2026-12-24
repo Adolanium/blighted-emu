@@ -760,7 +760,7 @@ mod tests {
         PlayerScript {
             texts: Vec::new(),
             functions: Vec::new(),
-            data: Vec::new(),
+            data: std::sync::Arc::default(),
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),

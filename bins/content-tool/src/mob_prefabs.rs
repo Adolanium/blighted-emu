@@ -301,14 +301,14 @@ fn affiliations(component: &ReplicatedComponent<'_>) -> Option<MemberState> {
             })
         })
         .collect();
-    (!elements.is_empty()).then(|| {
-        MemberState::TemporaryAffiliation(TemporaryAffiliationState {
+    (!elements.is_empty()).then_some(MemberState::TemporaryAffiliation(
+        TemporaryAffiliationState {
             affiliations: Some(ReplicatedList::Full(FullList {
                 version: Some(FIRST_LIST_VERSION),
                 elements,
             })),
-        })
-    })
+        },
+    ))
 }
 
 /// The death members of `slice`: each delayed event of its [`ON_DEATH_ENTITY`] starts with its

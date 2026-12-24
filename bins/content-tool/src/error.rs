@@ -230,6 +230,9 @@ pub enum ToolError {
     /// The player script table cannot be read, written or listed.
     #[error(transparent)]
     PlayerScript(#[from] crate::player_script::PlayerScriptError),
+    /// The level script table cannot be written.
+    #[error(transparent)]
+    LevelScriptsTable(#[from] nw_content::level_scripts::LevelScriptsError),
     /// The player script table file cannot be read.
     #[error(transparent)]
     PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),

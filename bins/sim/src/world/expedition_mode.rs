@@ -173,9 +173,10 @@ use super::expedition_scripts::{
     AreaTask, ExpeditionScript, ScriptObjective, TaskEvent, expedition_script,
 };
 use super::game_mode_entity::{
-    FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, full, left_state,
-    match_joined_state, mode_facet, participant_lists,
+    FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, ModeId, full,
+    left_state, match_joined_state, mode_facet, participant_lists,
 };
+use super::gates::merge_members;
 use super::spell_areas::SpellArea;
 use super::trial_scripts::{BossFight, TrialScript, quest_twin, trial_script};
 use super::{Body, Player, SimWorld, Vitals, unix_ns};
@@ -779,9 +780,14 @@ impl SimWorld {
             entry_values(script)
         };
         let state = first_state(mode.crc, &values, &timers);
+        let capital = content
+            .dungeon_gates
+            .of_mode(&mode.id)
+            .map(|gates| gates.capital)
+            .filter(|capital| *capital != 0);
         let entity = self.place_game_mode_entity_with(
             GAME_MODE_COMPONENT,
-            NAMESPACE,
+            capital.map_or(ModeId::Made(NAMESPACE), ModeId::Capital),
             None,
             Position { x, y, z },
             state,
@@ -823,6 +829,22 @@ impl SimWorld {
                 curse: None,
                 end_chest_openers: Vec::new(),
             });
+        }
+    }
+
+    /// The raw id of the level's own object, the game mode entity: it carries the states of the
+    /// scripts under the level's main one ([`super::level_scripts`]).
+    pub(super) fn level_object_ref(&self) -> Option<[u8; RAW_ID_LEN]> {
+        Some(self.expedition()?.entity.1)
+    }
+
+    /// The states `changed` of the level's own object go to its viewers, now and later.
+    pub(super) fn change_level_object(&mut self, changed: Vec<BundleMember>) {
+        if let Some(entity) = self.expedition().map(|expedition| expedition.entity.0)
+            && !changed.is_empty()
+        {
+            let merge = |members: &mut Vec<BundleMember>| merge_members(members, &changed);
+            self.stations.change_camp(entity, merge, changed.clone());
         }
     }
 

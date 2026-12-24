@@ -104,8 +104,8 @@ pub const FIRST_LIST_VERSION: u64 = 2;
 const STARTED_LIST_VERSION: u64 = 3;
 /// A timeline's `Environment`: the client runs it with the server, or the server alone does.
 const ENVIRONMENT_BOTH: u32 = 2;
-const ENVIRONMENT_SERVER_CONTROLLED: u32 = 3;
-const ENVIRONMENT_SERVER_STRICT: u32 = 4;
+pub(crate) const ENVIRONMENT_SERVER_CONTROLLED: u32 = 3;
+pub(crate) const ENVIRONMENT_SERVER_STRICT: u32 = 4;
 /// The start of a beam attack's body: slot 0, its first child, a full list with a version.
 const BEAM_LIST_HEAD: [u8; 4] = [0x01, 0x01, 0x00, 0x01];
 /// Bytes of one beam element, all zero until a beam fires.
@@ -344,7 +344,7 @@ pub(crate) mod tests {
     use nw_world::travel_slices::ENTITY;
 
     /// An element of field `name`.
-    fn element(name: &str, value: &[u8], children: Vec<Element>) -> Element {
+    pub(crate) fn element(name: &str, value: &[u8], children: Vec<Element>) -> Element {
         Element {
             name_crc: Some(lowercase_crc32(name)),
             version: None,

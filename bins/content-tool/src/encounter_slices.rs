@@ -39,7 +39,7 @@ use nw_sim_core::combat::{first_vitals, mob_max_health};
 use nw_world::camps::{POSITION, VITALS};
 use nw_world::catacomb_tiles::CatacombTiles;
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
-use nw_world::level_script::SPAWNER_SETTINGS_TYPE;
+use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, VARIATION_DATA_TYPE};
 use nw_world::prefab_slices::ALC;
 use nw_world::seasonal_spawns::SeasonalSpawns;
 use nw_world::slice_components::{ReplicatedComponent, replicated_components};
@@ -50,9 +50,6 @@ use crate::error::ToolError;
 use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state};
 use crate::war_forts::Slice;
-
-/// The variation component (member class 14).
-const VARIATION: [u8; 16] = 0x4a2d_9c0a_b147_4186_a9e0_5805_b610_d3cc_u128.to_be_bytes();
 
 /// A quaternion that turns nothing.
 const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -300,7 +297,7 @@ fn first_state(
             }
             recorded(STAGE_CLASS, history.body())
         }
-        VARIATION => {
+        VARIATION_DATA_TYPE => {
             let row = rows.variants.row(
                 component.text("m_variationTableUniqueName")?,
                 component.text("m_selectedVariant")?,

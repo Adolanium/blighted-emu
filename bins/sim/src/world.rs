@@ -146,6 +146,7 @@ mod level_assets;
 mod level_boards;
 mod level_doors;
 mod level_flow;
+mod level_scripts;
 mod linked_bosses;
 mod live_stats;
 pub mod locked_doors;
@@ -4628,7 +4629,7 @@ impl SimWorld {
                         run.script()
                             .trigger_areas
                             .iter()
-                            .filter(|area| area.volume.contains(at))
+                            .filter(|area| !area.struck && area.volume.contains(at))
                             .map(|area| area.name.as_str()),
                     );
                 }
@@ -5056,6 +5057,7 @@ impl SimWorld {
         self.cancel_camp_build(entity, interaction);
         self.rest_interaction_ended(entity, interaction);
         self.turret_interaction_ended(entity, interaction);
+        self.gate_interaction_ended(entity, interaction);
         self.outpost_rush_shed_closed(entity, Some(interaction));
         self.leave_station(entity, interaction);
         self.close_container(entity);
@@ -5186,6 +5188,10 @@ impl SimWorld {
             .of_interaction(request.target_entity, request.gatherable);
         player.open_interaction = (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
         self.mount_interaction(entity, now_ms);
+        // An object of an instance's level script can have any kind (its NPCs are talked to).
+        if self.gate_interaction(entity, number, request, name) {
+            return;
+        }
         match request.kind {
             TALK_KIND => self.talk(entity, number, request, name, now_ms),
             TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
