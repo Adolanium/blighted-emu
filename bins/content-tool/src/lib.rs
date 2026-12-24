@@ -82,6 +82,7 @@ pub mod town_stations;
 pub mod tutorial_entities;
 pub mod war_forts;
 pub mod water;
+mod way_gaps;
 pub mod way_map;
 mod way_pads;
 pub mod world;

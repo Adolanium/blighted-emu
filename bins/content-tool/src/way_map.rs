@@ -7,7 +7,8 @@
 //!
 //! The map says where to try to walk and judges nothing. A gate or a barrier that opens is no
 //! wall in it, and a door that a player passes by its use joins its two sides ([`WayDoor`]): the
-//! bot opens both as a player does. A jump pad joins its place to its landings ([`pads_of`]).
+//! bot opens both as a player does. A jump pad joins its place to its landings ([`pads_of`]), and
+//! a narrow opening joins two floors that no straight step joins ([`gaps_of`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ use nw_world::water::WaterMap;
 use crate::effect_areas::EffectAreasBuildError;
 use crate::error::ToolError;
 use crate::level_doors::LevelDoorsBuildError;
+use crate::way_gaps::gaps_of;
 use crate::way_pads::pads_of;
 
 /// The side of a cell of the open world and of every other level, m: a room's door is about 2 m
@@ -69,7 +71,7 @@ pub(crate) const WALL_HEIGHTS_M: [f32; 2] = [AUTO_STEP_UP_M + 0.1, BODY_HEIGHT_M
 /// open world are flatter).
 const MAX_RISE_PER_M: f32 = 1.0;
 /// The deepest ledge a walk goes down at once, m (Inferred: a low wall's height).
-const MAX_DROP_M: f32 = 1.5;
+pub(crate) const MAX_DROP_M: f32 = 1.5;
 /// The floor is looked at this often along a step, m.
 const SAMPLE_M: f32 = 0.5;
 /// How far the feet of a swimmer are under the water's surface, m (Observed: the retail feet at
@@ -105,6 +107,8 @@ pub struct WayMapReport {
     pub water: usize,
     /// The climbs over an edge.
     pub climbs: usize,
+    /// The narrow openings.
+    pub gaps: usize,
     /// The doors.
     pub doors: usize,
     /// The jump pads.
@@ -359,6 +363,8 @@ pub fn write_way_map(layout: &ContentLayout, level: &str) -> Result<WayMapReport
     let doors = doors_of(layout, level, &world)?;
     let land = LevelLand::load(layout, level, world)?;
     let map = way_map(&land, &regions, region_m, cell_m).with_doors(doors);
+    let gaps = gaps_of(&land, &map);
+    let map = map.with_gaps(gaps);
     let areas = EffectAreas::load(layout).map_err(EffectAreasBuildError::from)?;
     let pads = pads_of(areas.of_level(level), &land, &map);
     let map = map.with_pads(pads);
@@ -379,6 +385,7 @@ pub(crate) fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport 
         roads: 0,
         water: 0,
         climbs: 0,
+        gaps: map.gaps().values().map(Vec::len).sum(),
         doors: map.doors().len(),
         pads: map.pads().len(),
         landings: map.pads().iter().map(|pad| pad.landings.len()).sum(),
@@ -449,7 +456,7 @@ pub(crate) fn way_map(
 }
 
 /// `work` on every one of `keys`, on some threads.
-fn on_threads<T: Send>(
+pub(crate) fn on_threads<T: Send>(
     keys: &[[u16; 2]],
     work: impl Fn([u16; 2]) -> T + Sync,
 ) -> Vec<([u16; 2], T)> {
@@ -485,11 +492,7 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
         GroundKind::Land
     };
     let swim = swim_floor(land, at);
-    let fits = |height: f32| {
-        let over = |above: f32| [x, y, height + above];
-        !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
-            && !land.inside_solid(over(BODY_HEIGHT_M / 2.0))
-    };
+    let fits = |height: f32| stands(land, [x, y, height]);
     let mut floors: Vec<Floor> = Vec::new();
     let mut under = LEVEL_TOP_M;
     while floors.len() < MAX_FLOORS
@@ -514,8 +517,15 @@ fn floors_at(land: &impl Land, at: [f32; 2]) -> Vec<Floor> {
     floors
 }
 
+/// Whether a standing player with the feet at `feet` fits.
+pub(crate) fn stands(land: &impl Land, [x, y, height]: Vec3) -> bool {
+    let over = |above: f32| [x, y, height + above];
+    !land.solid_between(over(WALL_HEIGHTS_M[0]), over(BODY_HEIGHT_M))
+        && !land.inside_solid(over(BODY_HEIGHT_M / 2.0))
+}
+
 /// Where the feet of a swimmer at `at` are, where there is water.
-fn swim_floor(land: &impl Land, at: [f32; 2]) -> Option<f32> {
+pub(crate) fn swim_floor(land: &impl Land, at: [f32; 2]) -> Option<f32> {
     land.water_at(at[0], at[1])
         .map(|surface| surface - SWIM_DEPTH_M)
 }
@@ -586,7 +596,7 @@ fn climbs(land: &impl Land, foot: ([f32; 2], f32), top: ([f32; 2], f32)) -> bool
 
 /// Whether a player walks straight from the floor `from` to the floor `to` (each a place, east
 /// and north, and a height, m).
-fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
+pub(crate) fn walks(land: &impl Land, from: ([f32; 2], f32), to: ([f32; 2], f32)) -> bool {
     let ([x, y], start_m) = from;
     let (dx, dy) = (to.0[0] - x, to.0[1] - y);
     let length = dx.hypot(dy);

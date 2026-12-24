@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use nw_formats::way_map::{AUTO_STEP_UP_M, Cell, FloorRef, GroundKind, STEPS, WayDoor, WayMap};
+use nw_formats::way_map::{
+    AUTO_STEP_UP_M, Cell, FloorRef, GroundKind, STEPS, WayDoor, WayGap, WayMap,
+};
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
 
 use crate::brain::distance;
@@ -83,8 +85,13 @@ const PAUSE_MS: u64 = 1_000;
 const MAX_LOOKED_AT: usize = 2_000_000;
 /// How far around a place with no floor the nearest floor is looked for, cells.
 const SNAP_CELLS: i32 = 4;
-/// A goal nearer than this needs no way, m.
+/// A goal nearer than this needs no way, m, and a goal that near with a way left that is more than
+/// [`ROUND_M`] long is behind a wall.
 const DIRECT_M: f32 = 3.0;
+const ROUND_M: f32 = 6.0;
+/// A bot that goes straight to a near goal and is not there after this long looks for a way, ms
+/// (Inferred: it runs [`DIRECT_M`] in 0.6 s).
+const DIRECT_MS: u64 = 2_000;
 /// A goal that moved less than this keeps its way, m.
 const SAME_GOAL_M: f32 = 2.0;
 /// A bot this far from its way looks for a new one, m.
@@ -94,6 +101,8 @@ const LOOK_AHEAD_M: f32 = 4.0;
 /// How far off its way a straight walk to a point ahead may lead, m: a cell of the map is 1 m, and
 /// only the ground of the way itself was looked at.
 const CORNER_M: f32 = 0.75;
+/// The same in a narrow opening, m (Inferred: a door is some decimetres wider than the body).
+const NARROW_CORNER_M: f32 = 0.2;
 /// How many points of its way after the last one the bot looks for its own place among.
 const POINTS_AHEAD: usize = 12;
 /// How long a bot may come no farther on its way before the cell ahead is closed, ms: longer
@@ -160,6 +169,8 @@ enum Question {
 pub enum By {
     /// On foot, or as a swimmer.
     Walk,
+    /// On foot through a narrow opening: the bot goes to the point itself and cuts no corner.
+    Narrow,
     /// Over an edge.
     Climb,
     /// Through this door.
@@ -171,6 +182,22 @@ pub enum By {
         /// The height of the landing, m.
         landing_m: f32,
     },
+}
+
+impl By {
+    /// Whether the bot only walks there.
+    fn on_foot(self) -> bool {
+        matches!(self, Self::Walk | Self::Narrow)
+    }
+
+    /// How far off its way a straight walk past a point may lead, m.
+    fn corner_m(self) -> f32 {
+        if self == Self::Narrow {
+            NARROW_CORNER_M
+        } else {
+            CORNER_M
+        }
+    }
 }
 
 /// A point of a way.
@@ -392,7 +419,14 @@ fn floor_beside(
 
 /// Whether a player walks on from a floor of `cell`.
 fn leads_on(map: &WayMap, cell: Cell) -> bool {
-    map.floors(cell).iter().any(|floor| floor.steps != 0)
+    map.floors(cell).iter().zip(0..).any(|(floor, index)| {
+        floor.steps != 0 || !gaps_from(map, FloorRef { cell, floor: index }).is_empty()
+    })
+}
+
+/// The narrow openings from the floor `from` of `map`.
+fn gaps_from(map: &WayMap, from: FloorRef) -> &[WayGap] {
+    map.gaps().get(&from).map_or(&[], Vec::as_slice)
 }
 
 /// Whether `map` lets a player walk from the feet `from` to the feet `to`, some metres away.
@@ -471,7 +505,15 @@ fn search(
             };
             Some((map.climb(at, step)?, extra))
         });
-        let others = steps.map(|next| (next, 0.0)).chain(climbs);
+        let gaps = gaps_from(map, at)
+            .iter()
+            .filter(|gap| {
+                !gap.through
+                    .iter()
+                    .any(|corner| closed.contains(&map.cell_at(*corner)))
+            })
+            .map(|gap| (gap.to, 0.0));
+        let others = steps.map(|next| (next, 0.0)).chain(climbs).chain(gaps);
         for (next, extra) in linked.chain(others) {
             if closed.contains(&next.cell) {
                 continue;
@@ -510,15 +552,27 @@ fn search(
             .flatten()
             .find(|(next, _)| *next == at);
         let climb = (0..STEPS.len()).any(|step| map.climb(before, step) == Some(at));
+        let walked = (0..STEPS.len()).any(|step| map.next(before, step) == Some(at));
+        let narrow = gaps_from(map, before)
+            .iter()
+            .find(|gap| gap.to == at && link.is_none() && !walked);
         points.push(WayPoint {
             place: map.middle(at.cell),
             height_m: height_of(at),
             by: match link {
                 Some((_, by)) => *by,
+                None if narrow.is_some() => By::Narrow,
                 None if climb => By::Climb,
                 None => By::Walk,
             },
         });
+        if let Some(gap) = narrow {
+            points.extend(gap.through.iter().rev().map(|corner| WayPoint {
+                place: *corner,
+                height_m: height_of(at),
+                by: By::Narrow,
+            }));
+        }
         at = before;
     }
     points.push(WayPoint {
@@ -565,6 +619,8 @@ pub struct Way {
     stepped_ms: Option<u64>,
     /// When the bot asked for its way last, ms.
     asked_ms: u64,
+    /// The near goal the bot goes straight to, and since when, ms.
+    direct: Option<([f32; 2], u64)>,
     /// Where the piece of the walk under way began, and when, ms.
     piece: Option<([f32; 3], u64)>,
     /// The pieces the way finder still checks.
@@ -588,6 +644,7 @@ impl Way {
             used_ms: None,
             stepped_ms: None,
             asked_ms: 0,
+            direct: None,
             piece: None,
             checks: Vec::new(),
             leads: BTreeSet::new(),
@@ -675,13 +732,28 @@ impl Way {
         }
         self.asked_ms = now_ms;
         let here = [feet[0], feet[1]];
-        if distance(here, goal) <= DIRECT_M {
-            return Heading::Toward(goal);
-        }
         let new_goal = self.ground.level != level
             || self
                 .goal
                 .is_none_or(|known| distance(known, goal) > SAME_GOAL_M);
+        if distance(here, goal) > DIRECT_M {
+            self.direct = None;
+        } else if new_goal || self.left_m(here) <= ROUND_M {
+            let direct = self
+                .direct
+                .filter(|(to, _)| distance(*to, goal) <= SAME_GOAL_M);
+            let (_, since_ms) = *self.direct.insert(direct.unwrap_or((goal, now_ms)));
+            let walled =
+                distance(here, goal) > USE_REACH_M && now_ms.saturating_sub(since_ms) > DIRECT_MS;
+            if !walled {
+                self.at.1 = now_ms;
+                return Heading::Toward(goal);
+            }
+            self.direct = None;
+            if !new_goal {
+                self.ask(feet, goal);
+            }
+        }
         if new_goal {
             level.clone_into(&mut self.ground.level);
             self.closed.clear();
@@ -699,6 +771,25 @@ impl Way {
             self.search = None;
         }
         self.follow(feet, goal, now_ms)
+    }
+
+    /// The length of the way left from `here`, m; without an end while the search runs.
+    fn left_m(&self, here: [f32; 2]) -> f32 {
+        if self.search.is_some() {
+            return f32::INFINITY;
+        }
+        let ahead = self
+            .points
+            .iter()
+            .skip(self.at.0 + 1)
+            .map(|point| point.place);
+        ahead
+            .scan(here, |from, to| {
+                let length = distance(*from, to);
+                *from = to;
+                Some(length)
+            })
+            .sum()
     }
 
     fn ask(&mut self, feet: [f32; 3], goal: [f32; 2]) {
@@ -723,7 +814,7 @@ impl Way {
         // The far side of a door counts once the bot is nearer to it than to the near side, and
         // the top of a climb once the feet are up there.
         let passed = |index: usize| match self.points[index].by {
-            By::Walk => true,
+            By::Walk | By::Narrow => true,
             By::Climb => feet[2] >= self.points[index].height_m - AUTO_STEP_UP_M,
             By::Door(_) => off(index) < off(index.saturating_sub(1)),
             By::Leap { landing_m, .. } => {
@@ -735,7 +826,7 @@ impl Way {
             && let Some(point) = self
                 .points
                 .get(last + 1..)
-                .and_then(|ahead| ahead.iter().find(|point| point.by != By::Walk))
+                .and_then(|ahead| ahead.iter().find(|point| !point.by.on_foot()))
             && matches!(point.by, By::Leap { landing_m, .. } if (feet[2] - landing_m).abs() > LANDED_M
                 || distance(here, point.place) > LOOK_AHEAD_M)
             && now_ms.saturating_sub(used_ms) < LEAP_ANSWER_MS
@@ -761,7 +852,7 @@ impl Way {
         }
         let to_act = ahead
             .iter()
-            .position(|point| point.by != By::Walk)
+            .position(|point| !point.by.on_foot())
             .unwrap_or(ahead.len());
         let next = self.points[index..=index + to_act]
             .iter()
@@ -793,7 +884,7 @@ impl Way {
                     "a jump did not bring the bot to its landing at {landing_m:.1} m: {} {at}",
                     self.ground.level
                 ),
-                Some(By::Walk) | None => format!(
+                Some(By::Walk | By::Narrow) | None => format!(
                     "stopped on a way that the way map calls open: {} {at}",
                     self.ground.level
                 ),
@@ -823,7 +914,7 @@ impl Way {
             return Heading::Toward(goal);
         };
         let (at, reach_m, answer_ms) = match point.by {
-            By::Walk => return Heading::Toward(point.place),
+            By::Walk | By::Narrow => return Heading::Toward(point.place),
             By::Climb if steps_up(feet, &point) => (foot, CLIMB_REACH_M, STEP_UP_AGAIN_MS),
             By::Climb => (foot, CLIMB_REACH_M, CLIMB_ANSWER_MS),
             By::Leap { pad, .. } => (pad, LEAP_REACH_M, LEAP_ANSWER_MS),
@@ -850,7 +941,7 @@ impl Way {
         match point.by {
             By::Door(door) => Heading::Pass(door, self.ids.next()),
             By::Leap { .. } => Heading::Leap(point.place),
-            By::Walk | By::Climb => Heading::Climb(top_of(&point)),
+            By::Walk | By::Narrow | By::Climb => Heading::Climb(top_of(&point)),
         }
     }
 }
@@ -869,17 +960,33 @@ const fn top_of(point: &WayPoint) -> [f32; 3] {
 /// The point of the way `ahead` that the bot at `here` goes to first, because a straight walk to
 /// the points after it, up to [`LOOK_AHEAD_M`] off, leaves the way; `None` when none does.
 fn corner_before(here: [f32; 2], ahead: &[WayPoint]) -> Option<[f32; 2]> {
-    // The nearest point may lie beside or behind the bot.
+    // The nearest point may lie beside or behind the bot, but a narrow one is passed first.
+    if let [first, next, ..] = ahead
+        && first.by == By::Narrow
+        && distance(here, first.place) > NARROW_CORNER_M
+        && is_before(here, first.place, next.place)
+    {
+        return Some(first.place);
+    }
     let ahead = ahead.get(1..)?;
     let last = ahead
         .iter()
         .position(|point| distance(here, point.place) >= LOOK_AHEAD_M)
         .unwrap_or(ahead.len().checked_sub(1)?);
     let corner = (1..=last).find(|to| {
-        let cut = |point: &WayPoint| off_line(point.place, here, ahead[*to].place) > CORNER_M;
+        let cut =
+            |point: &WayPoint| off_line(point.place, here, ahead[*to].place) > point.by.corner_m();
         ahead[..*to].iter().any(cut)
     })?;
     Some(ahead[corner - 1].place)
+}
+
+/// Whether `here` is still before `place` for a bot that goes on from there to `next`.
+fn is_before(here: [f32; 2], place: [f32; 2], next: [f32; 2]) -> bool {
+    (0..2)
+        .map(|axis| (here[axis] - place[axis]) * (next[axis] - place[axis]))
+        .sum::<f32>()
+        < 0.0
 }
 
 /// How far `place` is from the straight line between `from` and `to`, m.
@@ -1125,6 +1232,81 @@ mod tests {
             "the search ran first"
         );
         assert_eq!(way.leads().count(), 0, "the map and the walk agree");
+    }
+
+    #[test]
+    fn a_bot_walks_over_the_corners_of_a_narrow_door() {
+        const DOOR_Y: f32 = 32.0;
+        const ROW: i32 = 15;
+        let floor = |column| FloorRef {
+            cell: [column, ROW],
+            floor: 0,
+        };
+        let gap = WayGap {
+            to: floor(WALL + 1),
+            through: vec![[20.0, DOOR_Y], [22.0, DOOR_Y]],
+        };
+        let map = land(&[]).with_gaps([(floor(WALL - 1), vec![gap])].into());
+        let way = find_way(&map, FROM, TO, &[]);
+        let narrow: Vec<[f32; 2]> = way
+            .iter()
+            .filter(|point| point.by == By::Narrow)
+            .map(|point| point.place)
+            .collect();
+        assert_eq!(narrow, [[20.0, DOOR_Y], [22.0, DOOR_Y], [23.0, 31.0]]);
+        let before = way
+            .iter()
+            .position(|point| point.by == By::Narrow)
+            .expect("the door");
+        assert_eq!(
+            corner_before([19.0, 31.0], &way[before - 1..]),
+            Some([20.0, DOOR_Y]),
+            "no corner is cut"
+        );
+        assert_eq!(
+            corner_before([19.6, 31.7], &way[before..]),
+            Some([20.0, DOOR_Y]),
+            "the bot is not there yet"
+        );
+        assert_eq!(
+            corner_before([20.3, DOOR_Y], &way[before..]),
+            Some([22.0, DOOR_Y]),
+            "it never goes back"
+        );
+        assert_eq!(
+            find_way(&map, FROM, TO, &[[20.0, DOOR_Y]])
+                .last()
+                .map(|point| map.cell_at(point.place)[0]),
+            Some(WALL - 1),
+            "a closed door"
+        );
+    }
+
+    #[test]
+    fn a_bot_goes_round_the_wall_before_a_near_goal() {
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[DOOR]));
+        let goal = [22.7, 5.0];
+        let mut feet = [19.9, 5.0, FLOOR_M];
+        let arrives = (0..4_000).any(|tick| {
+            match way.heading(OPEN_WORLD_LEVEL.folder, feet, goal, tick * 30) {
+                Heading::Toward(at) => {
+                    let off = distance([feet[0], feet[1]], at).max(f32::EPSILON);
+                    let step = (0.2 / off).min(1.0);
+                    let to = [0, 1].map(|axis| feet[axis] + (at[axis] - feet[axis]) * step);
+                    let in_wall = (20.0..22.0).contains(&to[0]) && !(48.5..53.5).contains(&to[1]);
+                    // The body slides along the wall.
+                    feet[1] = to[1];
+                    if !in_wall {
+                        feet[0] = to[0];
+                    }
+                }
+                Heading::Wait => std::thread::sleep(Duration::from_millis(1)),
+                other => panic!("{other:?}"),
+            }
+            distance([feet[0], feet[1]], goal) < 0.5
+        });
+        assert!(arrives, "the bot stands at {feet:?}");
     }
 
     #[test]
