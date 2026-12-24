@@ -1142,6 +1142,8 @@ pub struct Played {
     expects: Vec<Expect>,
     /// Why a missing result is Unknown and not a failure, when it is.
     doubt: Option<String>,
+    /// How long the action takes to its last message, ms: the wait for a result starts there.
+    last_message_ms: u64,
 }
 
 impl Played {
@@ -1157,7 +1159,14 @@ impl Played {
                 Expect::Journal(journal(world)),
             ],
             doubt: None,
+            last_message_ms: 0,
         }
+    }
+
+    /// This action, whose last message goes out `last_message_ms` after its start.
+    pub const fn lasting(mut self, last_message_ms: u64) -> Self {
+        self.last_message_ms = last_message_ms;
+        self
     }
 
     /// Whether the result of `recipe` counts from its last message on ([`Self::scene_over`]): the
@@ -1175,6 +1184,7 @@ impl Played {
             recipe,
             expects: vec![Expect::TasksMoved(world.own_tasks().to_vec())],
             doubt: None,
+            last_message_ms: 0,
         }
     }
 
@@ -1211,6 +1221,7 @@ impl Played {
             recipe: recipe.name.clone(),
             expects,
             doubt: doubt_of(recipe, world),
+            last_message_ms: 0,
         })
     }
 }
@@ -1263,7 +1274,9 @@ impl Judge {
         for mut open in std::mem::take(&mut self.open) {
             // Each expected result counts once it was seen: a later action may undo it.
             open.played.expects.retain(|expect| !expect.met(world));
-            let waited_ms = now_ms.saturating_sub(open.from_ms);
+            let waited_ms = now_ms
+                .saturating_sub(open.from_ms)
+                .saturating_sub(open.played.last_message_ms);
             let late = open
                 .played
                 .expects
@@ -1370,6 +1383,7 @@ mod tests {
             recipe: "talk".to_owned(),
             expects: vec![Expect::Quest(QUEST)],
             doubt: None,
+            last_message_ms: 0,
         }
     }
 
@@ -1389,6 +1403,18 @@ mod tests {
         let lines = judge.lines();
         assert_eq!(lines[0], "talk: pass 1 fail 1 unknown 0");
         assert!(lines[1].ends_with("talk: not seen: objective 11 is in the journal"));
+    }
+
+    #[test]
+    fn the_wait_for_a_result_starts_at_the_last_message() {
+        const LAST_MESSAGE_MS: u64 = 14_000;
+        let without = World::default();
+        let mut judge = Judge::default();
+        judge.look([accept().lasting(LAST_MESSAGE_MS)], &without, 0);
+        judge.look([], &without, LAST_MESSAGE_MS + RESULT_MS - 1);
+        assert_eq!(judge.lines(), ["talk: pass 0 fail 0 unknown 1"]);
+        judge.look([], &without, LAST_MESSAGE_MS + RESULT_MS);
+        assert_eq!(judge.lines()[0], "talk: pass 0 fail 1 unknown 0");
     }
 
     #[test]
@@ -1421,6 +1447,7 @@ mod tests {
             recipe: "open_screen".to_owned(),
             expects: Vec::new(),
             doubt: None,
+            last_message_ms: 0,
         };
         judge.look([silent, accept()], &world, 0);
         judge.cut();
@@ -1441,6 +1468,7 @@ mod tests {
             recipe: "repair_kit".to_owned(),
             expects: vec![Expect::KitsBelow(1), Expect::Repaired(vec![7])],
             doubt: Some(NOT_FROM_RETAIL.to_owned()),
+            last_message_ms: 0,
         };
         judge.look([repair], &world, 0);
         judge.look([], &world, RESULT_MS);

@@ -317,14 +317,29 @@ impl Body {
             .iter()
             .filter(|(type_index, _)| choices.sends(*type_index))
             .map(|(type_index, fill)| (*type_index, fill));
+        let last_message_ms = self.last_message_ms(&queued);
         let last = queued.iter_mut().rfind(|frame| !frame.sends.is_empty());
         match last {
             Some(last) if Played::is_scene(recipe) => last.ends_scene = Some(recipe.name.clone()),
-            _ => self.played.extend(Played::of(recipe, sent, &self.world)),
+            _ => self.played.extend(
+                Played::of(recipe, sent, &self.world)
+                    .map(|played| played.lasting(last_message_ms)),
+            ),
         }
         self.interaction.clone_from(&choices.interaction);
         self.queue.extend(queued);
         Ok(())
+    }
+
+    /// How long the last message of the frames `queued` takes to go out, ms, behind the frames
+    /// that already wait and at the slower input rate: never less than it really takes.
+    fn last_message_ms(&self, queued: &[QueuedFrame]) -> u64 {
+        let last = queued
+            .iter()
+            .rposition(|frame| !frame.sends.is_empty())
+            .unwrap_or_default();
+        let frames = u64::try_from(self.queue.len() + last).unwrap_or(u64::MAX);
+        frames.saturating_mul(MICROS_PER_SECOND / MICROS_PER_MS / u64::from(THROTTLED_RATE_HZ))
     }
 
     /// Plays the frames of `recipe` with the bot's own messages `own` in place of the recipe's
@@ -363,7 +378,10 @@ impl Body {
         let sent = own
             .iter()
             .filter_map(|send| Some((send.type_index, send.fill.as_ref()?)));
-        self.played.extend(Played::of(recipe, sent, &self.world));
+        let last_message_ms = self.last_message_ms(&queued);
+        self.played.extend(
+            Played::of(recipe, sent, &self.world).map(|played| played.lasting(last_message_ms)),
+        );
         self.queue.extend(queued);
         Ok(())
     }
