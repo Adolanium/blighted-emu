@@ -26,7 +26,9 @@ use nw_messages::fishing::{FishingState, StateTransition};
 use nw_messages::game_events::GameEventEntry;
 use nw_messages::game_mode::GameModeServerMsg;
 use nw_messages::game_mode_participant::{MatchmakingService, NO_TEAM};
-use nw_messages::game_mode_state::{GAME_MODE_TYPE_INDEX, GameModeChanges, GameModeState};
+use nw_messages::game_mode_state::{
+    GAME_MODE_TYPE_INDEX, GameModeChanges, GameModeState, ParticipantRef,
+};
 use nw_messages::global_map_data::{
     GLOBAL_MAP_DATA_COMPONENT, GLOBAL_MAP_DATA_TYPE_INDEX, GlobalMapDataState, MapPoint,
 };
@@ -89,6 +91,13 @@ const SWIM_WATER_DEPTH: u8 = 2;
 /// `20261010-141015-226-f4bd500f080cdcd4`): 32 swim records are missed and 8 are too many, at the
 /// start and the end of a swim.
 const SWIM_START_DISTANCE: u8 = 8;
+/// The class of an encounter's state (`MB::EncounterComponentReplicatedState`).
+const ENCOUNTER_TYPE_INDEX: u64 = 2133;
+/// The bit of a participant's status in a match that says it is ready (Observed: 3 becomes 35
+/// after the call 6824, 19 of 19, and 3 again after a second one; CAP-0009 1793933633793 ms. The
+/// changed status is the one at the place of the own player in the participants, 4 of 4 ledgers:
+/// `3v3_arena_group_2`, `CTF_QueueAndJoin`, `20261010-125035-658`, `Hive_3v3_group`).
+const READY_STATUS: u8 = 0x20;
 /// The mount id of a character with no mount.
 const NO_MOUNT: u32 = 0;
 /// The categorical progression that holds the repair parts.
@@ -213,6 +222,8 @@ pub struct Seen {
     pub song: Option<u32>,
     /// The stage of that performance.
     pub stage: Option<PerformanceStage>,
+    /// The reward chosen in that performance (CRC-32 of its lowercase id).
+    pub reward: Option<u32>,
     /// Its facing about the up axis, radians (yaw 0 faces north), from its place state.
     pub yaw: Option<f32>,
     /// Of a siege turret: what its state (4276) said last.
@@ -280,6 +291,7 @@ impl Seen {
                 MemberState::MusicalPerformance(state) => {
                     self.song = state.selected_song.or(self.song);
                     self.stage = state.stage.and_then(PerformanceStage::of).or(self.stage);
+                    self.reward = state.selected_reward.or(self.reward);
                 }
                 MemberState::Position(state) => {
                     self.yaw = state.rotation.map(|turn| yaw_of(&turn)).or(self.yaw);
@@ -512,6 +524,9 @@ pub struct World {
     match_view: MatchView,
     /// The bot's war.
     war_news: WarNews,
+    /// The participants of that match and the status of each, in the same order.
+    participants: Vec<ParticipantRef>,
+    statuses: Vec<u8>,
     /// The arena answers (5038, 6776) not taken yet.
     arena_answers: Vec<ArenaServerMsg>,
     /// A game mode state in view set its run's end time since the last take.
@@ -547,6 +562,7 @@ impl World {
         let type_index = envelope.type_index().unwrap_or_default();
         if let RECEIVE_CHAT_MESSAGE_TYPE_INDEX | RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX =
             type_index
+        self.holdings.read_message(type_index);
             && let Some(push) = SocialPush::decode(type_index, &envelope.body)
         {
             let lines = match push.map_err(|source| WorldError::Message { type_index, source })? {
@@ -626,6 +642,8 @@ impl World {
                 self.match_view = MatchView::default();
                 self.social.enter();
             }
+                self.participants.clear();
+                self.statuses.clear();
             ServerMessage::LevelInfoChanged(level) => {
                 self.level_folder = Some(level.level.folder);
                 answers.push(Answer::LevelInfo {
@@ -645,6 +663,7 @@ impl World {
             ServerMessage::WarSignup(WarSignupServerMsg::SignupResponseReceived {
                 result, ..
             }) => {
+                self.holdings.read_interaction(answer.status);
                 let done = result.result == RESULT_DONE;
                 self.war_news = WarNews {
                     signup: Some(if done { Ok(()) } else { Err(result.reason) }),
@@ -667,7 +686,6 @@ impl World {
             ServerMessage::Travel(answer) => self.holdings.read_travel(&answer),
             ServerMessage::AvailableTitles(titles) => self.holdings.read_titles(titles.available),
             ServerMessage::GameMode(push) => {
-                self.holdings.read_matchmaking(&push);
                 if matches!(push, GameModeServerMsg::MatchmakingLoginRequested { .. }) {
                     answers.push(Answer::MatchmakingLogin);
                 }
@@ -675,6 +693,9 @@ impl World {
             _ => {}
         }
         Ok(answers)
+            ServerMessage::TerritoryFacetReady(ready) => {
+                self.holdings.read_access(ready.territory, ready.access);
+            }
     }
 
     /// The siege turrets in view that `slices` knows.
@@ -796,6 +817,9 @@ impl World {
     }
 
     /// Keeps the own objectives, their task states and their POIs (a full list replaces them;
+                if member.state.type_index() == ENCOUNTER_TYPE_INDEX {
+                    self.holdings.read_encounter();
+                }
     /// a change sets or removes one index) and the own team of `update`.
     fn read_own_goals(&mut self, update: &SlotUpdate) {
         for member in &update.members {
@@ -1269,6 +1293,34 @@ impl World {
     }
 
     /// The own mount (CRC-32 of its lowercase id); `None` with no mount.
+    /// A world whose character is signed up for the war of `territory` as a defender.
+    #[cfg(test)]
+    pub(crate) fn signed_up_for(territory: u16, on_roster: u8) -> Self {
+        use nw_messages::keyed_list::KeyedList;
+        use nw_messages::war_roster::{SignupData, TerritoryInteractorState};
+        use nw_messages::war_signup::SIDE_DEFENDER;
+
+        let signup = SignupData {
+            company: [1; RAW_ID_LEN],
+            side: SIDE_DEFENDER,
+            on_roster,
+            flag: 0,
+        };
+        let state = MemberState::TerritoryInteractor(Box::new(TerritoryInteractorState {
+            signups: Some(KeyedList::full(1, vec![(territory, signup)])),
+            ..TerritoryInteractorState::default()
+        }));
+        Self::with_own_states([1; RAW_ID_LEN], &[state])
+    }
+
+    /// A world whose character has the access `access` to `territory`.
+    #[cfg(test)]
+    pub(crate) fn with_access(territory: u16, access: u32) -> Self {
+        let mut world = Self::default();
+        world.holdings.read_access(territory, access);
+        world
+    }
+
     pub fn own_mount(&self) -> Option<u32> {
         self.mount_id.filter(|mount| *mount != NO_MOUNT)
     }
@@ -1982,10 +2034,26 @@ impl World {
         &self.match_view
     }
 
+            if let Some(participants) = state.participants {
+                participants.apply_to(&mut self.participants);
+            }
+            if let Some(statuses) = state.statuses {
+                statuses.apply_to(&mut self.statuses);
+            }
     /// The places (east and north, m) of the capture points in view that are not locked and that
     /// the raid `own` neither holds nor takes.
     pub fn open_capture_points(&self, own: Option<u64>) -> Vec<[f32; 2]> {
         self.entities
+    /// Whether the match shows that the bot is ready.
+    pub fn own_ready(&self) -> bool {
+        self.participants
+            .iter()
+            .zip(&self.statuses)
+            .any(|(player, status)| {
+                Some(player.facet) == self.own_entity && status & READY_STATUS != 0
+            })
+    }
+
             .values()
             .filter(|seen| {
                 seen.capture
@@ -2266,7 +2334,9 @@ pub(crate) mod tests {
     use nw_messages::objectives::ObjectivesState;
     use nw_messages::social::CharacterRef;
     use nw_messages::social::states::GroupInviteData;
-    use nw_messages::{BundleMember, FullList};
+    use nw_messages::territory_upkeep::{ACCESS_OF_A_MEMBER, TERRITORY_FACET_READY_TYPE_INDEX};
+    use nw_messages::{BodyCodec, BundleMember, FullList, ReplicatedList};
+    use nw_reflect::{Envelope, TypeId};
 
     use super::*;
 
@@ -2290,15 +2360,20 @@ pub(crate) mod tests {
             "it stands in the water"
         );
         assert!(swims_after(false, &state(HIGH, SWIM_WATER_DEPTH)));
+    use nw_messages::facet::{
+        FacetHeader, INTERACTION_VALIDATED_TYPE_INDEX, InteractionValidatedMsg,
+    };
         assert!(swims_after(false, &state(HIGH, DEEP)));
         assert!(
             swims_after(true, &state(1, SWIM_WATER_DEPTH)),
+    use nw_messages::music::MusicalPerformanceState;
             "near the floor"
         );
         assert!(
             !swims_after(true, &state(0, SWIM_WATER_DEPTH)),
             "on the floor"
         );
+    use crate::holdings::Sign;
         assert!(
             !swims_after(true, &state(HIGH, VERY_SHALLOW)),
             "out of the water"
@@ -2553,6 +2628,133 @@ pub(crate) mod tests {
                 details: None,
             }),
         ]));
+    #[test]
+    fn the_ready_bit_is_read_at_the_place_of_the_own_player() {
+        const OWN: u64 = 5;
+        const OTHER: u64 = 6;
+        const WAITS: u8 = 3;
+        const READY: u8 = 35;
+        let mut world = World {
+            own_entity: Some(OWN),
+            ..World::default()
+        };
+        for (statuses, is) in [
+            ([WAITS, WAITS], false),
+            ([READY, WAITS], false),
+            ([READY, READY], true),
+            ([READY, WAITS], false),
+        ] {
+            let state = GameModeState {
+                participants: Some(ReplicatedList::Full(FullList::first(
+                    [OTHER, OWN]
+                        .map(|facet| ParticipantRef {
+                            facet,
+                            ..ParticipantRef::default()
+                        })
+                        .to_vec(),
+                ))),
+                statuses: Some(ReplicatedList::Full(FullList::first(statuses.to_vec()))),
+                ..GameModeState::default()
+            };
+            world
+                .read_match(&match_update(&state, &GameModeChanges::default()))
+                .expect("the state reads");
+            assert_eq!(world.own_ready(), is, "{statuses:?}");
+        }
+    }
+
+    #[test]
+    fn a_reward_of_a_performance_stays_until_another_one_comes() {
+        const REWARD: u32 = 7;
+        let mut seen = Seen::default();
+        for selected_reward in [Some(REWARD), None] {
+            seen.read(&own_update(vec![MemberState::MusicalPerformance(
+                MusicalPerformanceState {
+                    selected_reward,
+                    ..MusicalPerformanceState::default()
+                },
+            )]));
+            assert_eq!(seen.reward, Some(REWARD));
+        }
+    }
+
+    /// The state `state` of an entity that is not the own one.
+    fn other_state(state: MemberState) -> SlotRead {
+        SlotRead {
+            stops: Vec::new(),
+            updates: vec![SlotUpdate {
+                interest: LOCAL_PLAYER_INTEREST + 1,
+                entity: Some(1),
+                ..own_update(vec![state])
+            }],
+        }
+    }
+
+    #[test]
+    fn a_state_of_an_encounter_counts_and_another_state_does_not() {
+        let mut world = World::default();
+        for (class, count) in [(ENCOUNTER_TYPE_INDEX, 1), (ENCOUNTER_TYPE_INDEX + 1, 1)] {
+            let state = MemberState::Recorded {
+                class,
+                body: Vec::new(),
+            };
+            world
+                .read_bundle(&mut other_state(state))
+                .expect("the state reads");
+            assert_eq!(world.holdings().signs(Sign::Encounter), count);
+        }
+    }
+
+    /// What a new world shows after the message `body` of the type `type_index`.
+    fn after_message(type_index: u64, body: Vec<u8>) -> World {
+        let mut world = World::default();
+        world
+            .read(&Received {
+                channel: 0,
+                envelope: Envelope::message(TypeId::FileSlot(type_index), body),
+            })
+            .expect("the message reads");
+        world
+    }
+
+    /// The 2722 of CAP-0089 1793943093613 ms, with a header of zeros.
+    #[test]
+    fn the_access_to_a_territory_is_that_of_the_retail_message() {
+        const TERRITORY: u16 = 14;
+        const ARGS: [u8; 6] = [0, 14, 0, 0, 0, 2];
+        let mut body = vec![0; size_of::<FacetHeader>()];
+        body.extend(ARGS);
+        let world = after_message(TERRITORY_FACET_READY_TYPE_INDEX, body);
+        let held = world.holdings();
+        assert_eq!(held.access(TERRITORY), Some(ACCESS_OF_A_MEMBER));
+        assert_eq!(
+            held.signs(Sign::Message(TERRITORY_FACET_READY_TYPE_INDEX)),
+            1
+        );
+    }
+
+    #[test]
+    fn a_taken_interaction_counts() {
+        const TAKEN: u8 = 1;
+        let answer = InteractionValidatedMsg {
+            header: FacetHeader {
+                target: 0,
+                entity: 0,
+            },
+            target: [0; RAW_ID_LEN],
+            target_entity: 0,
+            interaction: 1,
+            kind: 14,
+            status: TAKEN,
+            name: Vec::new(),
+            extra: 0,
+            id: [0; RAW_ID_LEN],
+        };
+        let body = answer.encode().expect("the answer encodes");
+        let world = after_message(INTERACTION_VALIDATED_TYPE_INDEX, body);
+        assert_eq!(world.holdings().signs(Sign::Interaction), 1);
+    }
+
         assert_eq!(world.group_invite(), Some(INVITE));
         assert!(world.generic_invite());
         world.read_own_invites(&own_update(vec![

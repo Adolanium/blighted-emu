@@ -54,6 +54,7 @@ use nw_messages::social::guilds::{
     LIST_BY_CLAIMS_TYPE_INDEX, LIST_BY_MEMBERS_TYPE_INDEX, LIST_BY_NAME_TYPE_INDEX, ListOrder,
     NAME_AVAILABILITY_TYPE_INDEX, WITHDRAW_TYPE_INDEX,
 };
+use nw_messages::territory_upkeep::ACCESS_OF_A_MEMBER;
 use nw_messages::title_choice::SET_TITLE_TYPE_INDEX;
 use nw_messages::travel::{
     ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
@@ -62,7 +63,9 @@ use nw_messages::travel::{
     SET_WAYPOINT_TYPE_INDEX, TAXES_DUE_REQUEST_TYPE_INDEX,
 };
 use nw_messages::travel_states::OwnedHouse;
-use nw_messages::war_signup::REQUEST_SIGNUP_LIST_TYPE_INDEX;
+use nw_messages::war_signup::{
+    REQUEST_LEAVE_TYPE_INDEX, REQUEST_SIGNUP_LIST_TYPE_INDEX, REQUEST_SIGNUP_TYPE_INDEX,
+};
 use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
@@ -72,6 +75,7 @@ use crate::fish::{self, POLE_RECIPE};
 use crate::quest::{ItemAct, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
+use crate::world::World;
 
 /// The time between two acts of a stop, ms: the answer of the first one must come.
 const ACT_PAUSE_MS: u64 = 3_000;
@@ -140,6 +144,8 @@ pub(crate) struct Notes {
     cards_done: u16,
     /// The furniture the bot placed last before its last placement.
     furniture: Option<u16>,
+    /// The war the bot left: its territory and the own side.
+    left_war: Option<(u16, u32)>,
 }
 
 impl Notes {
@@ -262,6 +268,22 @@ const WAR_BOARD: LevelObject = LevelObject {
     kind: 61,
     name: "@ui_territory_board_war",
 };
+/// The planning board and the governor desk of the town of territory 14 (CAP-0089
+/// 1793943093445 ms).
+const DESK_BOARD: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0xa7, 0xa2, 0x6a, 0xa5, 0x9e, 0x6c, 0x59, 0x12]),
+    place: [10_890.0, 7_847.96],
+    ..TERRITORY_BOARD
+};
+const GOVERNOR_DESK: LevelObject = LevelObject {
+    id: u64::from_le_bytes([0x77, 0xa2, 0xaa, 0xac, 0x9e, 0x6c, 0xc1, 0xaf]),
+    place: [10_889.37, 7_851.14],
+    kind: 54,
+    name: "@ui_governorsdesk",
+};
+pub(crate) const DESK_TERRITORY: u16 = 14;
+/// The recipe of the use of a governor desk.
+pub(crate) const DESK_RECIPE: &str = "governor_desk";
 /// The first page of the war signup list (the retail opening of `war_board` asks for it).
 const FIRST_PAGE: u32 = 1;
 /// A lore note of Everfall (`20261004-195344-677` 1791139460001 ms, and one more ledger). It has
@@ -570,6 +592,16 @@ const STOPS: &[Stop] = &[
             song_abort,
             song_leave,
         ],
+    },
+    Stop {
+        name: "governor desk",
+        at: At::Place(DESK_BOARD.place),
+        acts: &[desk_board, governor_desk],
+    },
+    Stop {
+        name: "war sign-up",
+        at: At::Anywhere,
+        acts: &[war_leave, war_left, war_join_again, war_joined],
     },
     Stop {
         name: "territory boards",
@@ -940,6 +972,43 @@ fn loadout_rename(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 fn loadout_use(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let worn = (SWITCH_TO_LOADOUT_TYPE_INDEX, Fill::Loadout(LOADOUT));
     Ok(play("loadout_use", vec![worn]))
+/// The paperdoll slot of the armor `item`; `None` for an item that is no armor.
+fn armor_slot(items: &PlayerBuilds, item: &ItemRecord) -> Option<u32> {
+    let gear = items.gear.get(&item.item_index)?;
+    ArmorSlot::ALL
+        .into_iter()
+        .zip(ARMOR_SLOTS)
+        .find_map(|(kind, slot)| (gear.slot == GearSlot::Armor(kind)).then_some(slot))
+}
+
+/// The item table, when the bot may salvage gear of its bag, which is lost: only while it wears
+/// the armor it took off, and no armor of the bag is better than what it wears.
+fn salvage_table(scene: &Scene<'_>, notes: &Notes) -> Result<Arc<PlayerBuilds>, String> {
+    let items = notes
+        .items
+        .as_ref()
+        .ok_or("the bot has no item table with the kinds of gear")?;
+    let world = scene.world;
+    if let Some((slot, instance)) = notes.taken_off
+        && world
+            .worn(slot)
+            .is_none_or(|item| item.instance != instance)
+    {
+        return Err("the bot does not wear the item it took off".to_owned());
+    }
+    let better = |item: &ItemRecord| {
+        armor_slot(items, item).is_some_and(|slot| {
+            world
+                .worn(slot)
+                .is_none_or(|worn| worn.gear_score < item.gear_score)
+        })
+    };
+    if bag_stack(scene, better).is_some() {
+        return Err("the bag has better armor than the bot wears".to_owned());
+    }
+    Ok(Arc::clone(items))
+}
+
 }
 
 fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
@@ -951,7 +1020,8 @@ fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 }
 
 /// The salvage of the bag's gear of the lowest gear score.
-fn salvage(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+fn salvage(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    salvage_table(scene, notes)?;
     let gear = |item: &ItemRecord| item.max_durability > 0;
     let lowest = scene
         .world
@@ -975,7 +1045,8 @@ fn salvage(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 }
 
 /// The salvage of the bag slots of the gear of the lowest gear scores.
-fn salvage_slots(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+fn salvage_slots(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    salvage_table(scene, notes)?;
     let mut gear: Vec<(u32, u32)> = (0..)
         .zip(scene.world.bag())
         .filter(|(_, item)| item.quantity > 0 && item.max_durability > 0)
@@ -994,39 +1065,11 @@ fn salvage_slots(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("salvage_slots", vec![slots]))
 }
 
-/// The salvage of all the armor of the bag, which is lost: only while the bot wears the armor it
-/// took off, and nothing in the bag is better than what it wears.
+/// The salvage of all the armor of the bag.
 fn salvage_class(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
-    let items = notes
-        .items
-        .as_ref()
-        .ok_or("the bot has no item table with the kinds of gear")?;
-    let world = scene.world;
-    if let Some((slot, instance)) = notes.taken_off
-        && world
-            .worn(slot)
-            .is_none_or(|item| item.instance != instance)
-    {
-        return Err("the bot does not wear the item it took off".to_owned());
-    }
-    let armor_slot = |item: &ItemRecord| {
-        let gear = items.gear.get(&item.item_index)?;
-        ArmorSlot::ALL
-            .into_iter()
-            .zip(ARMOR_SLOTS)
-            .find_map(|(kind, slot)| (gear.slot == GearSlot::Armor(kind)).then_some(slot))
-    };
-    bag_stack(scene, |item| armor_slot(item).is_some()).ok_or("the bag has no armor to salvage")?;
-    let better = |item: &ItemRecord| {
-        armor_slot(item).is_some_and(|slot| {
-            world
-                .worn(slot)
-                .is_none_or(|worn| worn.gear_score < item.gear_score)
-        })
-    };
-    if bag_stack(scene, better).is_some() {
-        return Err("the bag has better armor than the bot wears".to_owned());
-    }
+    let items = salvage_table(scene, notes)?;
+    bag_stack(scene, |item| armor_slot(&items, item).is_some())
+        .ok_or("the bag has no armor to salvage")?;
     let class = Fill::SalvageClass {
         class: ARMOR_CLASS,
         rarities: SALVAGED_RARITIES,
@@ -1704,6 +1747,73 @@ fn song_abort(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
 
 fn song_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(if scene.world.own_performance().is_some() {
+/// The use of the planning board of the desk's town: the server names the access to its territory.
+fn desk_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    use_level_object(scene, "territory_board", DESK_BOARD, Vec::new())
+}
+
+/// Whether the character may open the governor desk. Inferred: retail players opened one with the
+/// access 2 only (3 uses, CAP-0089 1793943093445 ms), and 2 players in no company had the access 0
+/// at the board (CAP-0139 1793850408220 ms, CAP-0196 1793962391305 ms).
+pub(crate) fn desk_access(world: &World) -> Result<(), String> {
+    match world.holdings().access(DESK_TERRITORY) {
+        Some(ACCESS_OF_A_MEMBER) => Ok(()),
+        Some(access) => Err(format!(
+            "the access to territory {DESK_TERRITORY} is {access}; the desk opens with \
+             {ACCESS_OF_A_MEMBER} (Inferred)"
+        )),
+        None => Err(format!(
+            "the server named no access to territory {DESK_TERRITORY}"
+        )),
+    }
+}
+
+fn governor_desk(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    desk_access(scene.world)?;
+    use_level_object(scene, DESK_RECIPE, GOVERNOR_DESK, Vec::new())
+}
+
+/// Takes the own sign-up for a war back. A player on the roster stays signed up, to keep its place
+/// in the war.
+fn war_leave(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (territory, signup) = scene
+        .world
+        .holdings()
+        .signups()
+        .first_key_value()
+        .ok_or("the bot is signed up for no war")?;
+    if signup.on_roster != 0 {
+        return Err("the bot is on the roster of its war".to_owned());
+    }
+    notes.left_war = Some((*territory, signup.side));
+    let leave = (REQUEST_LEAVE_TYPE_INDEX, Fill::Territory(*territory));
+    Ok(play("war_signup_leave", vec![leave]))
+}
+
+/// Whether the bot is signed up for the war it left.
+fn signed_up(scene: &Scene<'_>, notes: &Notes) -> Result<bool, String> {
+    let (territory, _) = notes.left_war.ok_or("the bot left no war")?;
+    Ok(scene.world.holdings().signups().contains_key(&territory))
+}
+
+fn war_left(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let left = !signed_up(scene, notes)?;
+    Ok(result(scene, notes, left, "the war sign-up stays"))
+}
+
+/// Signs up for the same side again, as retail players do (CAP-0088 1793941081115 ms, 7 s after the
+/// leave): the war of the bot goes on.
+fn war_join_again(_: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let (territory, side) = notes.left_war.ok_or("the bot left no war")?;
+    let join = (REQUEST_SIGNUP_TYPE_INDEX, Fill::WarSide { side, territory });
+    Ok(play("war_join", vec![join]))
+}
+
+fn war_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let joined = signed_up(scene, notes)?;
+    Ok(result(scene, notes, joined, "the war sign-up did not come"))
+}
+
         play("song_leave", Vec::new())
     } else {
         Doing::Failed("the bot is in no performance".to_owned())
@@ -2385,8 +2495,10 @@ impl Tour {
         STOPS
             .iter()
             .zip(&self.visits)
+    use nw_messages::territory_upkeep::ACCESS_OF_NO_MEMBER;
             .map(|(stop, visit)| visit.line(stop.name, stop.acts.len()))
             .collect()
+    use nw_messages::war_signup::SIDE_DEFENDER;
     }
 }
 
@@ -2409,7 +2521,6 @@ mod tests {
     use super::*;
     use crate::brain::ACTIONS;
     use crate::recipe::{RECIPES_DIR, read_recipes};
-    use crate::world::World;
 
     /// The trophies are housing items: 68 of them have a status effect in the client's tables.
     #[test]
@@ -2529,6 +2640,13 @@ mod tests {
 
     const NO_ITEM_TABLE: &str = "the bot has no item table with the kinds of gear";
 
+    /// The acts that salvage gear of the bag, with their recipes.
+    const SALVAGES: [(ActOf, &str); 3] = [
+        (salvage, "salvage"),
+        (salvage_slots, "salvage_slots"),
+        (salvage_class, "salvage_class"),
+    ];
+
     /// The helmet of the instance `instance` with the gear score `gear_score`.
     fn scored(instance: u8, gear_score: u32) -> ItemRecord {
         ItemRecord {
@@ -2551,26 +2669,29 @@ mod tests {
     fn worse_armor_is_salvaged_while_the_own_armor_is_back_on() {
         let own = scored(1, 500);
         let world = World::with_items([(slot::HEAD, own)], vec![scored(2, 500)]);
-        let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
-        assert!(matches!(
-            act_in(salvage_class, &world, &mut notes),
-            Ok(Doing::Play(played)) if played.recipe == "salvage_class"
-        ));
-        assert_eq!(
-            act_in(salvage_class, &world, &mut Notes::default()),
-            Err(NO_ITEM_TABLE.to_owned())
-        );
+        for (act, recipe) in SALVAGES {
+            let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
+            assert!(matches!(
+                act_in(act, &world, &mut notes),
+                Ok(Doing::Play(played)) if played.recipe == recipe
+            ));
+            assert_eq!(
+                act_in(act, &world, &mut Notes::default()),
+                Err(NO_ITEM_TABLE.to_owned())
+            );
+        }
     }
 
     #[test]
     fn no_armor_is_salvaged_while_the_own_armor_is_off() {
         let own = scored(1, 500);
-        let bag = vec![own];
         let not_worn = Err("the bot does not wear the item it took off".to_owned());
         for worn in [vec![], vec![(slot::HEAD, scored(3, 600))]] {
-            let world = World::with_items(worn, bag.clone());
-            let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
-            assert_eq!(act_in(salvage_class, &world, &mut notes), not_worn);
+            let world = World::with_items(worn, vec![own]);
+            for (act, _) in SALVAGES {
+                let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
+                assert_eq!(act_in(act, &world, &mut notes), not_worn);
+            }
         }
     }
 
@@ -2579,14 +2700,65 @@ mod tests {
         let better = Err("the bag has better armor than the bot wears".to_owned());
         for worn in [vec![], vec![(slot::HEAD, scored(1, 500))]] {
             let world = World::with_items(worn, vec![scored(3, 400), scored(2, 501)]);
-            let mut notes = salvage_notes(None);
-            assert_eq!(act_in(salvage_class, &world, &mut notes), better);
+            for (act, _) in SALVAGES {
+                assert_eq!(act_in(act, &world, &mut salvage_notes(None)), better);
+            }
         }
         let empty = World::with_items([], vec![ItemRecord::EMPTY_SLOT]);
         assert_eq!(
             act_in(salvage_class, &empty, &mut salvage_notes(None)),
             Err("the bag has no armor to salvage".to_owned())
         );
+    }
+
+    /// The desk is used only with the access of a member, and the reason names another access.
+    #[test]
+    fn the_governor_desk_needs_the_access_of_a_member() {
+        let desk = |world: &World| act_in(governor_desk, world, &mut Notes::default());
+        let none = desk(&World::default()).expect_err("no access is known");
+        assert!(none.contains("named no access"), "{none}");
+        let refused = desk(&World::with_access(DESK_TERRITORY, ACCESS_OF_NO_MEMBER));
+        let refused = refused.expect_err("the access of no member");
+        assert!(refused.contains("is 0;"), "{refused}");
+        assert_eq!(
+            desk(&World::with_access(DESK_TERRITORY, ACCESS_OF_A_MEMBER)),
+            Ok(Doing::Walk(GOVERNOR_DESK.place, USE_REACH_M))
+        );
+    }
+
+    /// The bot leaves the war of its sign-up and signs up for the same side again.
+    #[test]
+    fn a_war_sign_up_is_taken_back_and_made_again() {
+        const TERRITORY: u16 = 15;
+        let without = World::default();
+        let with = World::signed_up_for(TERRITORY, 0);
+        let mut notes = Notes::default();
+        assert_eq!(
+            act_in(war_leave, &without, &mut notes),
+            Err("the bot is signed up for no war".to_owned())
+        );
+        assert_eq!(
+            act_in(war_leave, &World::signed_up_for(TERRITORY, 1), &mut notes),
+            Err("the bot is on the roster of its war".to_owned())
+        );
+        assert_eq!(
+            act_in(war_leave, &with, &mut notes),
+            Ok(play(
+                "war_signup_leave",
+                vec![(REQUEST_LEAVE_TYPE_INDEX, Fill::Territory(TERRITORY))]
+            ))
+        );
+        assert_eq!(act_in(war_left, &with, &mut notes), Ok(Doing::Wait));
+        assert_eq!(act_in(war_left, &without, &mut notes), Ok(Doing::Seen));
+        let side = Fill::WarSide {
+            side: SIDE_DEFENDER,
+            territory: TERRITORY,
+        };
+        assert_eq!(
+            act_in(war_join_again, &without, &mut notes),
+            Ok(play("war_join", vec![(REQUEST_SIGNUP_TYPE_INDEX, side)]))
+        );
+        assert_eq!(act_in(war_joined, &with, &mut notes), Ok(Doing::Seen));
     }
 
     #[test]
@@ -2596,8 +2768,9 @@ mod tests {
             ..scored(9, 0)
         };
         let bag = vec![no_gear, scored(1, 500), scored(2, 100), scored(3, 300)];
-        let world = World::with_items([], bag);
-        let Ok(Doing::Play(played)) = act_in(salvage_slots, &world, &mut Notes::default()) else {
+        let world = World::with_items([(slot::HEAD, scored(4, 500))], bag);
+        let Ok(Doing::Play(played)) = act_in(salvage_slots, &world, &mut salvage_notes(None))
+        else {
             panic!("the salvage plays");
         };
         assert_eq!(
@@ -2967,34 +3140,29 @@ mod tests {
         ),
         (
             "furniture_storage",
-            "the object id of placed furniture is not read",
+            "how the client makes the object id of placed furniture is Unknown",
         ),
         (
             "furniture_use",
-            "the object id of placed furniture is not read",
-        ),
-        (
-            "governor_desk",
-            "the company that owns the territory is not read",
+            "how the client makes the object id of placed furniture is Unknown",
         ),
         (
             "project_take",
             "how the client picks the missions of a project is Unknown",
         ),
-        ("siege_pick_up", "no recipe places a deployable"),
+        (
+            "siege_pick_up",
+            "no recipe places a siege weapon, and only its owner picks it up",
+        ),
         (
             "spectate_stop",
             "when the client starts to spectate is Unknown",
         ),
         (
             "summoning_circle",
-            "one retail use only, and no place in the guide",
+            "one retail use only; the place of the other team's circle is Unknown",
         ),
         ("track_reward", "the track state 4913 has no reader"),
-        (
-            "war_signup_leave",
-            "the territories that take sign-ups are not read",
-        ),
         (
             "watch_object_cinematic",
             "the film value and the quest step are Unknown",

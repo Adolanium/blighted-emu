@@ -10,17 +10,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nw_messages::RAW_ID_LEN;
 use nw_messages::arena::PLAYER_ARENA_TYPE_INDEX;
-use nw_messages::contracts::{CONTRACTS_FOUND_TYPE_INDEX, ContractKind, reason};
-use nw_messages::facet::ACCEPT_OBJECTIVE_TYPE_INDEX;
+use nw_messages::combat_effects::{
+    AUTHORITATIVE_PROJECTILE_TYPE_INDEX, TURRET_HITSCAN_RESULT_TYPE_INDEX,
+};
+use nw_messages::contracts::{
+    CONTRACT_CREATED_TYPE_INDEX, CONTRACT_RESOLVED_TYPE_INDEX, CONTRACTS_FOUND_TYPE_INDEX, reason,
+};
+use nw_messages::facet::{
+    ACCEPT_OBJECTIVE_TYPE_INDEX, CUTSCENE_END_FINALIZED_TYPE_INDEX,
+    RECEIVE_STORAGE_SEARCH_ITEMS_TYPE_INDEX,
+};
 use nw_messages::faction_state::FACTION_TYPE_INDEX;
 use nw_messages::fishing::FISHING_TYPE_INDEX;
 use nw_messages::game_mode::START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX;
-use nw_messages::lookups::CONTRACTS_LOOKED_UP_TYPE_INDEX;
+use nw_messages::interactor::INTERACTOR_TYPE_INDEX;
+use nw_messages::lookups::{CONTRACTS_LOOKED_UP_TYPE_INDEX, LOBBY_COUNTS_TYPE_INDEX};
 use nw_messages::loot::GLOBAL_STORAGE_TYPE_INDEX;
 use nw_messages::mount::MOUNT_TYPE_INDEX;
 use nw_messages::music::PerformanceStage;
 use nw_messages::objectives::TaskEntry;
-use nw_messages::p2p_trade::OfferedStack;
+use nw_messages::p2p_trade::{ITEMS_RESPONSE_TYPE_INDEX, OfferedStack};
 use nw_messages::seasons::SEASONS_REWARDS_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::social::chat::ChatCall;
@@ -34,13 +43,16 @@ use nw_messages::social::group_finder::{
     UPDATE_MEMBER_SUCCESS_TYPE_INDEX,
 };
 use nw_messages::social::groups::{GroupCall, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER};
-use nw_messages::social::guilds::GuildCall;
+use nw_messages::social::guilds::{
+    GuildCall, NAME_AVAILABLE_TYPE_INDEX, ORDERED_GUILDS_TYPE_INDEX,
+};
 use nw_messages::social::players::PlayerCall;
 use nw_messages::titles::RECEIVE_AVAILABLE_TITLES_TYPE_INDEX;
 use nw_messages::travel::{
     MOVE_ITEM_RESULT_TYPE_INDEX, PLACE_ITEM_RESULT_TYPE_INDEX, TAXES_DUE_TYPE_INDEX,
     UNSTUCK_ACCEPTED_TYPE_INDEX, WAYPOINTS_TYPE_INDEX,
 };
+use nw_messages::war_signup::{REQUEST_LEAVE_TYPE_INDEX, SIGNUP_COUNT_RECEIVED_TYPE_INDEX};
 
 use crate::brain::{DISMOUNT, RESPAWN, SUMMON, USE_CONSUMABLE, distance};
 use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
@@ -51,8 +63,10 @@ use crate::loot::LOOT_RECIPE;
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
 use crate::sends::Fill;
+use crate::tour::{DESK_RECIPE, desk_access};
+use crate::turret_slices::TURRET_SLICES;
 use crate::wardrobe::POTION_SLOT;
-use crate::world::World;
+use crate::world::{TurretUser, World};
 
 /// How long the bot waits for the result of an action, ms (Inferred: the retail answers come
 /// within a second; a craft of many items and a lost datagram take longer).
@@ -227,8 +241,14 @@ enum Expect {
     InQueue(bool),
     /// The bot entered a world more often than this.
     EntriesAbove(u32),
-    /// The sign-up for the war is taken.
-    SignedUp,
+    /// Whether the bot is signed up for the war of this territory.
+    WarSignup { territory: u16, signed: bool },
+    /// Whether the bot uses a siege turret.
+    Gunning(bool),
+    /// The reward chosen in the own performance (CRC-32 of its id).
+    Reward(u32),
+    /// The match shows that the bot is ready.
+    Ready,
 }
 
 impl Expect {
@@ -360,7 +380,20 @@ impl Expect {
                 .is_some_and(|performance| performance.song == Some(*song)),
             Self::InQueue(waits) => world.holdings().queues().is_empty() != *waits,
             Self::EntriesAbove(entries) => world.entries() > *entries,
-            Self::SignedUp => world.war_news().signup == Some(Ok(())),
+            Self::WarSignup { territory, signed } => {
+                world.holdings().signups().contains_key(territory) == *signed
+            }
+            Self::Gunning(uses) => {
+                world
+                    .turrets(TURRET_SLICES)
+                    .iter()
+                    .any(|turret| turret.user == TurretUser::Own)
+                    == *uses
+            }
+            Self::Reward(reward) => world
+                .own_performance()
+                .is_some_and(|performance| performance.reward == Some(*reward)),
+            Self::Ready => world.own_ready(),
         }
     }
 
@@ -480,7 +513,15 @@ impl fmt::Display for Expect {
             Self::Song(song) => write!(out, "the song is {song:08x}"),
             Self::InQueue(waits) => write!(out, "in a queue: {waits}"),
             Self::EntriesAbove(entries) => write!(out, "more than {entries} entries"),
-            Self::SignedUp => write!(out, "the sign-up is taken"),
+            Self::WarSignup { territory, signed } => {
+                write!(
+                    out,
+                    "signed up for the war of territory {territory}: {signed}"
+                )
+            }
+            Self::Gunning(uses) => write!(out, "the bot uses a turret: {uses}"),
+            Self::Reward(reward) => write!(out, "the reward is {reward:08x}"),
+            Self::Ready => write!(out, "the match shows the bot as ready"),
         }
     }
 }
@@ -600,14 +641,25 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
             square: [_, row, column, _],
             ..
         } => vec![Expect::Stamped([*row, *column])],
-        // CAP-0032 1793489292898 ms, 102 ms: a buy order takes its coins.
-        Fill::Order { order, .. } if order.kind == ContractKind::Buy.value() => {
-            vec![Expect::CoinsBelow(world.coins())]
-        }
+        // `tradepost_post_sell_cancel_buyorder_sellorder` 1781362259099 ms, both 20 of 20 orders
+        // (to buy and to sell), 84 and 126 ms.
+        Fill::Order { .. } => vec![
+            Expect::CoinsBelow(world.coins()),
+            more_of(Sign::Message(CONTRACT_CREATED_TYPE_INDEX), world),
+        ],
         // `tradepost_post_sell_cancel_buyorder_sellorder` 87.406 s: a cancel ends the order.
         Fill::Deal {
             contract, reason, ..
         } if *reason == reason::CANCELED => vec![Expect::OrderGone(*contract)],
+        // CAP-0030 1793488651427 ms, 60 of 60, 1166 ms.
+        Fill::Deal { .. } => vec![more_of(Sign::Message(CONTRACT_RESOLVED_TYPE_INDEX), world)],
+        // `army-management` 1782934973919 ms, 15 of the 15 sign-ups that were not refused, 101 ms.
+        Fill::WarSide { territory, .. } => vec![Expect::WarSignup {
+            territory: *territory,
+            signed: true,
+        }],
+        // `08_07_2026_03_52_44` 1783471535648 ms, 10 of 10, 66 ms.
+        Fill::SongReward(reward) => vec![Expect::Reward(*reward)],
         // `pvp_track_unlocked` 1781926409151 ms, 48 ms.
         Fill::TrackReward { .. } => vec![gain(world)],
         // `20261008-145727-200` 1791465016210 ms, 34 ms; `20261002-184508-050` 1790964298641
@@ -801,6 +853,14 @@ fn of_social(call: &SocialCall, world: &World) -> Vec<Expect> {
     vec![expect]
 }
 
+/// `sign` comes once more than it did in `world`.
+fn more_of(sign: Sign, world: &World) -> Expect {
+    Expect::Came {
+        sign,
+        above: world.holdings().signs(sign),
+    }
+}
+
 /// The bag or the coins of `world` grow.
 fn gain(world: &World) -> Expect {
     Expect::Gain {
@@ -837,12 +897,7 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         return expects;
     }
     let held_things = world.holdings();
-    let came = |sign| {
-        vec![Expect::Came {
-            sign,
-            above: held_things.signs(sign),
-        }]
-    };
+    let came = |sign| vec![more_of(sign, world)];
     match recipe.name.as_str() {
         // Each count below: how many of the retail calls read show it.
         // `Playthrough_Part_13` 1793307893237 ms, 14 of 14, 36 ms.
@@ -911,8 +966,6 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "dungeon_ask" => return came(Sign::State(PLAYER_ARENA_TYPE_INDEX)),
         // `99a_msq_15` 1790416408041 ms, 14 of 14, 488 ms.
         "dungeon_activate" | "dungeon_teleport" => return came(Sign::GroupActivity),
-        // `army-management` 1782934973919 ms, 13 of 14, 51 ms.
-        "war_join" => return vec![Expect::SignedUp],
         // CAP-0033 1793676372519 ms, 50 ms; `storagecapture` 1786898190267 ms, 52 ms.
         "storage_put" | "storage_put_class" => return vec![Expect::Loss(world.held_items())],
         // `drop_equipped_item` 1783362638251 ms, 138 ms; `20261008-121226-868` 1791455586805
@@ -980,6 +1033,76 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         }
         // 69 ms: the own participant state.
         "duel_accept" => return vec![Expect::Mode(*DUEL_MODE)],
+        // The server takes the interaction (3743 with the status 1), by its kind:
+        // 63 `EXP-The-Original-Guardian` 1792006108551 ms, 40 of 40, 26 ms;
+        // 70 `fast_travel_discover_shrine` 1781366244458 ms, 23 of 23, 33 ms;
+        // 14 `Arcana-Card-18` 1793365916492 ms, 20 of 20, 24 ms;
+        // 16 `12a_msq_12_camptutorial` 1790520029897 ms, 37 of 39, 563 ms;
+        // 26 `drop_equipped_item` 1783362622973 ms, 40 of 40, 41 ms;
+        // 51 `join_covenant` 1781380002788 ms, 37 of 40, 35 ms;
+        // 21 CAP-0030 1793488632408 ms, 40 of 40, 38 ms;
+        // 55 CAP-0139 1793850408220 ms, 5 of 5, 65 ms;
+        // 79 `Hive_camping` 1782809420244 ms, 4 of 4, 35 ms;
+        // 50 `fast_travel_discover_shrine` 1781366325877 ms, 40 of 40, 25 ms;
+        // 47 `Arcana-Card-18` 1793365921857 ms, 40 of 40, 40 ms;
+        // 54 CAP-0089 1793943093445 ms, 3 of 3, 167 ms ([`desk_access`]).
+        "interact" | "talk" | "talk_topic" | "use_inn" | "use_object" | "give_resources"
+        | "storage_open" | "use_storage" | "town_board_open" | "use_town_board"
+        | "faction_board_open" | "trading_post_open" | "use_trading_post" | "territory_board"
+        | "camp_edit" | "add_to_journal" | "read_lore" | DESK_RECIPE => {
+            return came(Sign::Interaction);
+        }
+        // `99a_msq_15` 1790416404307 ms, 34 of 34, 36 ms; the lobby counts: `join_covenant`
+        // 1781379987656 ms, 40 of 40, 48 ms.
+        "use_door" => {
+            return vec![
+                more_of(Sign::Interaction, world),
+                more_of(Sign::Message(LOBBY_COUNTS_TYPE_INDEX), world),
+            ];
+        }
+        // CAP-0089 1793942736061 ms, 11 of 11, 51 ms; the sign-up counts: `army-management`
+        // 1782934970650 ms, 38 of 40, 107 ms.
+        "war_board" => {
+            return vec![
+                more_of(Sign::Interaction, world),
+                more_of(Sign::Message(SIGNUP_COUNT_RECEIVED_TYPE_INDEX), world),
+            ];
+        }
+        // CAP-0067 1793893990762 ms, 39 of 40, 66 ms.
+        "take_all" => return vec![gain(world)],
+        // CAP-0067 1793893933065 ms, 37 of 40, 91 ms.
+        "storage_close" => {
+            return came(Sign::Message(RECEIVE_STORAGE_SEARCH_ITEMS_TYPE_INDEX));
+        }
+        // The answer to the 6705 of the close: `EXP-The-Original-Guardian` 1792006113939 ms, 40 of
+        // 40, 26 ms.
+        "board_close" => return came(Sign::Message(CUTSCENE_END_FINALIZED_TYPE_INDEX)),
+        // CAP-0067 1793894022511 ms, 38 of 38, 44 ms.
+        "trade_open" => return came(Sign::Message(ITEMS_RESPONSE_TYPE_INDEX)),
+        // `company_actions` 1782860710657 ms, 19 of 19, 364 ms.
+        "company_name_check" => return came(Sign::Message(NAME_AVAILABLE_TYPE_INDEX)),
+        // `company_actions`, by name 1782860883414 ms, 4 of 4, 330 ms; by members 1782860876013
+        // ms, 4 of 4, 613 ms; by claims 1782860787604 ms, 9 of 9, 754 ms.
+        "company_list_name" | "company_list_members" | "company_list_claims" => {
+            return came(Sign::Message(ORDERED_GUILDS_TYPE_INDEX));
+        }
+        // `M2-TEMPEST-HEART` 1790962964807 ms, 23 of 25, 53 ms.
+        "turret_use" | "repeater_use" => return vec![Expect::Gunning(true)],
+        // `Hive Sheeds Revenge` 1781616002700 ms, 11 of 11, 102 ms; `M2-TEMPEST-HEART`
+        // 1790962972045 ms, 11 of 11, 120 ms.
+        "turret_leave" | "repeater_leave" => return vec![Expect::Gunning(false)],
+        // `Hive Sheeds Revenge` 1781615927255 ms, 21 of 21, 46 ms.
+        "turret_fire" => return came(Sign::Message(AUTHORITATIVE_PROJECTILE_TYPE_INDEX)),
+        // `joining_defending_war_2` 1781982110847 ms, 10 of 11, 640 ms.
+        "repeater_fire" => return came(Sign::Message(TURRET_HITSCAN_RESULT_TYPE_INDEX)),
+        // `20261004-195344-677` 1791139857196 ms, 13 of 13, 517 ms: the instrument is worn.
+        "song_sheet" => return came(Sign::WornItems),
+        // CAP-0009 1793933633793 ms, 19 of 19, 68 ms.
+        "match_ready" => return vec![Expect::Ready],
+        // `Valoth Retail Fight` 1793044282686 ms, 18 of 18, 55 ms.
+        "tutorial_lesson" => return came(Sign::Encounter),
+        // `MSQ22-lv67` 1789827970381 ms, 4 of 4, 134 ms: the own interactions work again.
+        "camp_cancel" => return came(Sign::State(INTERACTOR_TYPE_INDEX)),
         // `furniture` 1782304232379 ms, 21 ms: the result 3046.
         "house_item_remove" => return vec![Expect::PickedUp],
         // `Mount-quest` 1789833485568 ms, 44 ms: a mount is no bag item.
@@ -1002,14 +1125,23 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
     }
 }
 
+/// Why a missing result of `recipe` in `world` is no fault of the server; `None` when it is one.
+fn doubt_of(recipe: &Recipe, world: &World) -> Option<String> {
+    if recipe.status == RecipeStatus::Catalog {
+        return Some(NOT_FROM_RETAIL.to_owned());
+    }
+    (recipe.name == DESK_RECIPE)
+        .then(|| desk_access(world).err())
+        .flatten()
+}
+
 /// An action the bot played, with what it must bring.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Played {
     recipe: String,
     expects: Vec<Expect>,
-    /// Whether the shape of its message is not from a retail capture: a missing result is then
-    /// Unknown, not a failure.
-    catalog: bool,
+    /// Why a missing result is Unknown and not a failure, when it is.
+    doubt: Option<String>,
 }
 
 impl Played {
@@ -1024,7 +1156,7 @@ impl Played {
                 Expect::Faction(world.faction()),
                 Expect::Journal(journal(world)),
             ],
-            catalog: false,
+            doubt: None,
         }
     }
 
@@ -1042,7 +1174,7 @@ impl Played {
         Self {
             recipe,
             expects: vec![Expect::TasksMoved(world.own_tasks().to_vec())],
-            catalog: false,
+            doubt: None,
         }
     }
 
@@ -1065,13 +1197,20 @@ impl Played {
                     vec![Expect::Raised(*target_entity)]
                 }
                 Fill::ShopBuy { .. } if recipe.name == HORSE_SHOP_RECIPE => Vec::new(),
+                // `army-management` 1782935041829 ms, 10 of 10, 100 ms.
+                Fill::Territory(territory) if type_index == REQUEST_LEAVE_TYPE_INDEX => {
+                    vec![Expect::WarSignup {
+                        territory: *territory,
+                        signed: false,
+                    }]
+                }
                 _ => of_fill(fill, world),
             });
         }
         (!expects.is_empty() || !recipe.sends().is_empty()).then(|| Self {
             recipe: recipe.name.clone(),
             expects,
-            catalog: recipe.status == RecipeStatus::Catalog,
+            doubt: doubt_of(recipe, world),
         })
     }
 }
@@ -1083,8 +1222,8 @@ pub enum Verdict {
     Pass,
     /// An expected result did not come in time.
     Fail,
-    /// No expected result is known, the run ended before it could come, or it did not come for a
-    /// message whose shape is not from a retail capture.
+    /// No expected result is known, the run ended before it could come, or it did not come for an
+    /// action that may have none ([`doubt_of`]).
     Unknown,
 }
 
@@ -1131,10 +1270,9 @@ impl Judge {
                 .iter()
                 .find(|expect| waited_ms >= expect.wait_ms());
             if let Some(late) = late {
-                let (verdict, side) = if open.played.catalog {
-                    (Verdict::Unknown, format!(" ({NOT_FROM_RETAIL})"))
-                } else {
-                    (Verdict::Fail, String::new())
+                let (verdict, side) = match &open.played.doubt {
+                    Some(doubt) => (Verdict::Unknown, format!(" ({doubt})")),
+                    None => (Verdict::Fail, String::new()),
                 };
                 self.failures.push(format!(
                     "{} UTC {}: not seen: {late}{side}",
@@ -1213,12 +1351,15 @@ mod tests {
     use nw_messages::objective_interactor::MissionParams;
     use nw_messages::objectives::{ObjectiveRecord, TaskWireState};
     use nw_messages::p2p_trade::P2PTradeState;
+    use nw_messages::territory_upkeep::{ACCESS_OF_A_MEMBER, ACCESS_OF_NO_MEMBER};
+    use nw_messages::war_signup::{REQUEST_SIGNUP_TYPE_INDEX, SIDE_DEFENDER};
     use nw_messages::{ItemRecord, MemberState};
 
     use super::*;
     use crate::holdings::Holdings;
     use crate::recipe::{RECIPE_EXTENSION, RECIPES_DIR};
     use crate::social::Social;
+    use crate::tour::DESK_TERRITORY;
 
     const OTHER: &str = "07070707-0707-0707-0707-070707070707";
     const QUEST: u32 = 11;
@@ -1228,7 +1369,7 @@ mod tests {
         Played {
             recipe: "talk".to_owned(),
             expects: vec![Expect::Quest(QUEST)],
-            catalog: false,
+            doubt: None,
         }
     }
 
@@ -1279,7 +1420,7 @@ mod tests {
         let silent = Played {
             recipe: "open_screen".to_owned(),
             expects: Vec::new(),
-            catalog: false,
+            doubt: None,
         };
         judge.look([silent, accept()], &world, 0);
         judge.cut();
@@ -1299,7 +1440,7 @@ mod tests {
         let repair = Played {
             recipe: "repair_kit".to_owned(),
             expects: vec![Expect::KitsBelow(1), Expect::Repaired(vec![7])],
-            catalog: true,
+            doubt: Some(NOT_FROM_RETAIL.to_owned()),
         };
         judge.look([repair], &world, 0);
         judge.look([], &world, RESULT_MS);
@@ -1376,7 +1517,13 @@ mod tests {
             Expect::Song(1),
             Expect::InQueue(true),
             Expect::EntriesAbove(0),
-            Expect::SignedUp,
+            Expect::WarSignup {
+                territory: 1,
+                signed: true,
+            },
+            Expect::Gunning(true),
+            Expect::Reward(1),
+            Expect::Ready,
         ] {
             assert!(!missing.met(&world), "{missing}");
         }
@@ -1392,7 +1539,7 @@ mod tests {
     #[test]
     fn an_answer_counts_from_the_action_on() {
         let mut held = Holdings::default();
-        held.read_titles(vec![1]);
+        held.read_message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX);
         let expects = |held: &Holdings| Expect::Came {
             sign: Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX),
             above: held.signs(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX)),
@@ -1408,6 +1555,48 @@ mod tests {
             of_recipe(&recipe("titles_ask"), &World::default()),
             [expects(&Holdings::default())]
         );
+    }
+
+    /// The leave of a war must take the sign-up away, and a new sign-up must bring it back.
+    #[test]
+    fn a_war_sign_up_is_in_the_own_state_until_the_leave() {
+        const TERRITORY: u16 = 15;
+        let without = World::default();
+        let with = World::signed_up_for(TERRITORY, 0);
+        let leave = Fill::Territory(TERRITORY);
+        let join = Fill::WarSide {
+            side: SIDE_DEFENDER,
+            territory: TERRITORY,
+        };
+        let of = |name, type_index, fill| {
+            Played::of(&recipe(name), [(type_index, fill)], &without).expect("it sends a message")
+        };
+        let left = of("war_signup_leave", REQUEST_LEAVE_TYPE_INDEX, &leave).expects;
+        let joined = of("war_join", REQUEST_SIGNUP_TYPE_INDEX, &join).expects;
+        for (expects, met, not_met) in [(left, &without, &with), (joined, &with, &without)] {
+            assert_eq!(expects.len(), 1);
+            assert!(expects[0].met(met), "{}", expects[0]);
+            assert!(!expects[0].met(not_met), "{}", expects[0]);
+        }
+    }
+
+    /// The desk may stay closed to a player whose access is not that of a member.
+    #[test]
+    fn a_closed_desk_is_unknown_with_the_access_and_a_fault_for_a_member() {
+        let desk = recipe(DESK_RECIPE);
+        for (access, line) in [
+            (ACCESS_OF_NO_MEMBER, "pass 0 fail 0 unknown 1"),
+            (ACCESS_OF_A_MEMBER, "pass 0 fail 1 unknown 0"),
+        ] {
+            let world = World::with_access(DESK_TERRITORY, access);
+            let mut judge = Judge::default();
+            judge.look(Played::of(&desk, [], &world), &world, 0);
+            judge.look([], &world, RESULT_MS);
+            let lines = judge.lines();
+            assert_eq!(lines[0], format!("{DESK_RECIPE}: {line}"));
+            let named = lines[1].contains(&format!("is {access}"));
+            assert_eq!(named, access != ACCESS_OF_A_MEMBER, "{}", lines[1]);
+        }
     }
 
     /// An offer that the bot did not take shows no time.

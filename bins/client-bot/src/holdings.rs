@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the own character holds besides its bag and its gear, as the server's own states and the
 //! trading post's answers tell it: the storages it asked for, its houses, its company, its camp,
-//! its orders, its titles and its season.
+//! its orders, its titles, its season and its war sign-ups.
 
 use std::collections::BTreeMap;
 
 use nw_messages::contracts::{Contract, ContractMessage, status};
 use nw_messages::facet::component;
-use nw_messages::game_mode::GameModeServerMsg;
 use nw_messages::item_calls::ContainerRef;
 use nw_messages::player_data::NO_GUILD;
 use nw_messages::seasons::{
     SEASONS_REWARDS_TYPE_INDEX, SeasonsMessage, SeasonsRewardsState, response,
 };
-use nw_messages::titles::RECEIVE_AVAILABLE_TITLES_TYPE_INDEX;
 use nw_messages::travel::TravelServerMsg;
 use nw_messages::travel_states::{NO_PHASED_ENTITY, OwnedHouse};
+use nw_messages::war_roster::SignupData;
 use nw_messages::{ItemRecord, MemberState, RAW_ID_LEN, Reader, facet_of_raw_id};
 
+/// The status of an interaction the server took (Observed: 1 in the answers to 351 retail uses of
+/// the kinds the bot plays; `99a_msq_15` 1790416404307 ms).
+const INTERACTION_TAKEN: u8 = 1;
 /// The result of a furniture call that was carried out.
 const FURNITURE_DONE: u8 = 0;
 /// The columns of a season card.
@@ -48,6 +50,10 @@ pub enum Sign {
     HomeTravel,
     /// The flag of the matchmaking that the group's activity is made ready.
     GroupActivity,
+    /// An interaction of the character that the server took.
+    Interaction,
+    /// A state of an encounter in view.
+    Encounter,
 }
 
 /// The own season card and season pass, as the own season state tells them.
@@ -173,6 +179,10 @@ pub struct Holdings {
     travels_home: bool,
     /// The game modes the character is in a queue for (CRC-32 of each lowercase id).
     queues: Vec<u32>,
+    /// The wars the character is signed up for, by territory.
+    signups: BTreeMap<u16, SignupData>,
+    /// The last territory whose access the server named, and that access.
+    access: Option<(u16, u32)>,
     /// How often each sign came.
     signs: BTreeMap<Sign, u32>,
 }
@@ -237,6 +247,11 @@ impl Holdings {
                     }
                 }
             }
+            MemberState::TerritoryInteractor(interactor) => {
+                if let Some(signups) = &interactor.signups {
+                    signups.apply_to(&mut self.signups);
+                }
+            }
             MemberState::Social(social) => self.title = social.title.or(self.title),
             MemberState::Attributes(attributes) => {
                 if let Some(points) = &attributes.persistent {
@@ -267,14 +282,30 @@ impl Holdings {
         }
     }
 
-    /// Counts one push of the matchmaking.
-    pub fn read_matchmaking(&mut self, push: &GameModeServerMsg) {
-        self.came(Sign::Message(push.type_index()));
+    /// Counts one message of the type `type_index`.
+    pub fn read_message(&mut self, type_index: u64) {
+        self.came(Sign::Message(type_index));
+    }
+
+    /// Counts the answer `status` to an interaction when the server took it.
+    pub fn read_interaction(&mut self, status: u8) {
+        if status == INTERACTION_TAKEN {
+            self.came(Sign::Interaction);
+        }
+    }
+
+    /// Counts one state of an encounter in view.
+    pub fn read_encounter(&mut self) {
+        self.came(Sign::Encounter);
+    }
+
+    /// Takes the access of the character to the territory `territory`.
+    pub const fn read_access(&mut self, territory: u16, access: u32) {
+        self.access = Some((territory, access));
     }
 
     /// Reads one answer or notice of the trading post.
     pub fn read_contracts(&mut self, message: &ContractMessage) {
-        self.came(Sign::Message(message.type_index()));
         match message {
             ContractMessage::SearchResults(answer) => {
                 self.found = answer.contracts.iter().map(|found| found.id).collect();
@@ -298,7 +329,6 @@ impl Holdings {
 
     /// Reads one answer to a housing or travel call.
     pub fn read_travel(&mut self, answer: &TravelServerMsg) {
-        self.came(Sign::Message(answer.type_index()));
         match answer {
             TravelServerMsg::PlaceItemResult { result, index, .. }
             | TravelServerMsg::MoveItemResult { result, index, .. }
@@ -324,7 +354,6 @@ impl Holdings {
 
     /// Takes the titles the server says the character may show.
     pub fn read_titles(&mut self, titles: Vec<u32>) {
-        self.came(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX));
         self.titles = titles;
     }
 
@@ -408,6 +437,18 @@ impl Holdings {
         &self.queues
     }
 
+    /// The wars the character is signed up for, by territory.
+    pub const fn signups(&self) -> &BTreeMap<u16, SignupData> {
+        &self.signups
+    }
+
+    /// The access of the character to `territory`, when the server named that territory last.
+    pub fn access(&self, territory: u16) -> Option<u32> {
+        self.access
+            .filter(|(named, _)| *named == territory)
+            .map(|(_, access)| access)
+    }
+
     /// The camp skin in use.
     pub const fn camp_skin(&self) -> Option<u32> {
         self.camp_skin
@@ -442,6 +483,8 @@ mod tests {
     use nw_messages::loot::GlobalStorageState;
     use nw_messages::social::states::GuildsState;
     use nw_messages::travel_states::{PLAYER_HOUSING_TYPE_INDEX, PlayerHousingState};
+    use nw_messages::war_roster::TerritoryInteractorState;
+    use nw_messages::war_signup::SIDE_DEFENDER;
 
     use super::*;
 
@@ -564,6 +607,52 @@ mod tests {
         assert_eq!(held.signs(Sign::HomeTravel), 1);
         assert_eq!(held.signs(Sign::State(PLAYER_HOUSING_TYPE_INDEX)), 2);
         assert_eq!(held.signs(Sign::GroupActivity), 0);
+    }
+
+    #[test]
+    fn only_a_taken_interaction_counts() {
+        const REFUSED: u8 = 2;
+        let mut held = Holdings::default();
+        held.read_interaction(REFUSED);
+        assert_eq!(held.signs(Sign::Interaction), 0);
+        held.read_interaction(INTERACTION_TAKEN);
+        assert_eq!(held.signs(Sign::Interaction), 1);
+    }
+
+    #[test]
+    fn a_war_sign_up_stays_until_a_change_removes_it() {
+        const TERRITORY: u16 = 15;
+        let signup = SignupData {
+            company: STORAGE,
+            side: SIDE_DEFENDER,
+            on_roster: 0,
+            flag: 0,
+        };
+        let state = |value| {
+            MemberState::TerritoryInteractor(Box::new(TerritoryInteractorState {
+                signups: Some(KeyedList::Changes(vec![MapChange {
+                    key: TERRITORY,
+                    version: Some(1),
+                    value,
+                }])),
+                ..TerritoryInteractorState::default()
+            }))
+        };
+        let mut held = Holdings::default();
+        held.read(&state(Some(signup)));
+        assert_eq!(held.signups(), &BTreeMap::from([(TERRITORY, signup)]));
+        held.read(&state(None));
+        assert!(held.signups().is_empty());
+    }
+
+    #[test]
+    fn the_access_is_that_of_the_territory_named_last() {
+        const ACCESS: u32 = 2;
+        let mut held = Holdings::default();
+        held.read_access(1, ACCESS);
+        assert_eq!((held.access(1), held.access(2)), (Some(ACCESS), None));
+        held.read_access(2, 0);
+        assert_eq!((held.access(1), held.access(2)), (None, Some(0)));
     }
 
     #[test]
