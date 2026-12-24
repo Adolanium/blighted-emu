@@ -42,6 +42,7 @@ pub mod level_doors;
 pub mod map_cut;
 pub mod map_tiles;
 pub mod melee_shapes;
+mod minions;
 pub mod mob_prefabs;
 pub mod music_charts;
 mod object_scripts;

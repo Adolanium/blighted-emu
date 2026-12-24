@@ -1942,15 +1942,20 @@ fn print_creature_animations(report: &CreatureAnimationsReport, out: &Path) {
         println!("  skipped {asset}: {why}");
     }
     println!(
-        "  {} vitals rows name the creature slice their spawners spawn, {} of them as minions",
-        report.spawned_vitals, report.minion_vitals
+        "  {} vitals rows name the creature slice their spawners spawn",
+        report.spawned_vitals
     );
 }
 
 fn print_mob_prefabs(report: &MobPrefabsReport) {
     println!(
-        "mob prefabs: {} prefabs of {} vitals ids, from {} creature slices ({} slices read)",
-        report.entries, report.vitals_ids, report.creature_slices, report.slices_read
+        "mob prefabs: {} prefabs of {} vitals ids, {} of minion rows alone, from {} creature \
+         slices ({} slices read)",
+        report.entries,
+        report.vitals_ids,
+        report.minions,
+        report.creature_slices,
+        report.slices_read
     );
     if !report.uncatalogued.is_empty() {
         println!(

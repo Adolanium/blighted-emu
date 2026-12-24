@@ -2,10 +2,11 @@
 //! `content-tool mob-prefabs`: the mob prefab table from the creature slices of the paks, a
 //! prefab for each kind of each slice a server can spawn ([`nw_world::prefab_slices`]).
 //!
-//! A slice gives a prefab to the vitals row its vitals component names and to each row whose
-//! point spawners spawn it, alone or as an entry of an alias ([`SpawnerSlices::every_row`]). Its
-//! card names the slice's asset in the asset catalog. Its members are the slice's replicated
-//! components at their `m_replicationIndex`:
+//! A slice gives a prefab to the vitals row its vitals component names, to each row whose
+//! spawners or encounter stages spawn it, alone or as an entry of an alias
+//! ([`SpawnerSlices::every_row`]), and to the minion row of each creature that summons it
+//! ([`minion_rows`]). Its card names the slice's asset in the asset catalog. Its members are the
+//! slice's replicated components at their `m_replicationIndex`:
 //!
 //! - the ALC: a mob at rest at the origin ([`AlcState::mob_at_rest`]) with the stamina segments
 //!   of its slice and row ([`SliceStamina`]); the sim writes each mob's place, time and
@@ -24,7 +25,7 @@
 //! [`ON_DEATH_ENTITY`] start with their delay, and the last of the events they start removes the
 //! body ([`SliceScript::body_s`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nw_content::Tables;
@@ -46,9 +47,10 @@ use nw_world::prefab_slices::{
 use nw_world::slice_components::ReplicatedComponent;
 use serde::Serialize;
 
-use crate::creature_animations::{AssetId, SpawnerSlices, object_root};
+use crate::creature_animations::{AssetId, SpawnerSlices, object_root, read_entries};
 use crate::encounter_slices::object_vitals;
 use crate::error::ToolError;
+use crate::minions::minion_rows;
 use crate::slice_states::{
     BOSS_PHASE, FIRST_LIST_VERSION, INTERACT, TEMPORARY_AFFILIATION, rest_state,
 };
@@ -560,6 +562,8 @@ pub struct MobPrefabsReport {
     pub entries: usize,
     /// Their vitals ids.
     pub vitals_ids: usize,
+    /// The prefabs of minion rows alone.
+    pub minions: usize,
     /// Creature slices without an asset in the catalog: their card could name none.
     pub uncatalogued: Vec<String>,
     /// Visible paperdoll items without an item row, shown as index [`NO_ITEM_INDEX`].
@@ -577,6 +581,60 @@ fn script_of(path: &str, root: &Element) -> Result<SliceScript, MobPrefabsError>
         path: path.to_owned(),
         source,
     })
+}
+
+/// The prefabs of the minion rows of the creatures of `entries` ([`minion_rows`]) that `entries`
+/// lacks; `assets` names the asset of each slice path.
+fn minion_entries(
+    source: &GameSource,
+    tables: &Tables,
+    assets: &HashMap<String, (AssetId, u32)>,
+    rules: &Rules,
+    entries: &[PrefabEntry],
+) -> Result<Vec<PrefabEntry>, ToolError> {
+    let known: HashSet<(u32, String)> = entries.iter().map(key_of).collect();
+    let by_name: HashMap<String, BTreeSet<u32>> =
+        entries.iter().fold(HashMap::new(), |mut rows, entry| {
+            rows.entry(entry.asset.clone())
+                .or_default()
+                .insert(entry.vitals_id);
+            rows
+        });
+    let mut paths = HashMap::new();
+    let mut casters = HashMap::new();
+    for (path, (asset, _)) in assets {
+        paths.insert(path.clone(), *asset);
+        if let Some(rows) = by_name.get(&hex::encode(asset)) {
+            casters.insert(*asset, rows.clone());
+        }
+    }
+    let rows = minion_rows(source, tables, &casters, &paths)?;
+    let summoned: HashSet<String> = paths
+        .into_iter()
+        .filter(|(_, asset)| rows.contains_key(asset))
+        .map(|(path, _)| path)
+        .collect();
+    let mut minions = Vec::new();
+    for (path, bytes) in read_entries(source, &summoned)? {
+        let (Some(root), Some(&(asset, sub_id))) = (object_root(&bytes), assets.get(&path)) else {
+            continue;
+        };
+        let Some(slice) = PrefabSlice::of(&root) else {
+            continue;
+        };
+        let creature = CreatureSlice {
+            asset,
+            sub_id,
+            slice,
+            script: script_of(&path, &root)?,
+        };
+        for row in rows.get(&asset).into_iter().flatten() {
+            if !known.contains(&(lowercase_crc32(row), hex::encode(asset))) {
+                minions.push(slice_entry(&creature, row, RowUse::default(), rules)?);
+            }
+        }
+    }
+    Ok(minions)
 }
 
 /// The prefabs of the creature slices of `source`, by vitals id and asset, and what was read.
@@ -630,6 +688,9 @@ fn mob_prefabs(
             Ok(())
         },
     )?;
+    let minions = minion_entries(source, tables, &assets, &rules, &entries)?;
+    report.minions = minions.len();
+    entries.extend(minions);
     entries.sort_by_cached_key(key_of);
     entries.dedup_by_key(|entry| key_of(entry));
     report.entries = entries.len();
