@@ -383,11 +383,7 @@ fn script_gates(
         .map(|gate| GuideGate {
             name: gate.name.clone(),
             place: gate.position,
-            work: match gatherables.get(&gate.entity) {
-                Some(gatherable) => GateWork::Gather(gatherable.clone()),
-                None if is_plate(gate) => GateWork::Step,
-                None => GateWork::None,
-            },
+            work: work_of(gate, gatherables.get(&gate.entity)),
             opened_by: openers(&placed.script, &gate.name, place_of),
         })
         .collect()
@@ -396,6 +392,16 @@ fn script_gates(
 /// Whether a player steps on `gate` to work it.
 fn is_plate(gate: &Gate) -> bool {
     gate.parts.iter().any(|part| part.plate_radius_m.is_some())
+}
+
+/// How a player works `gate`, whose card shows `gatherable`: a plate has one too, but nobody
+/// gathers it by hand.
+fn work_of(gate: &Gate, gatherable: Option<&String>) -> GateWork {
+    match gatherable {
+        _ if is_plate(gate) => GateWork::Step,
+        Some(gatherable) => GateWork::Gather(gatherable.clone()),
+        None => GateWork::None,
+    }
 }
 
 /// Whether `gate` has a gatherable state and opens, bars or works a way: the gates file also
@@ -909,6 +915,19 @@ mod tests {
         assert!(!is_gate(&vein));
         let pillar = gate("sandwormarena_pillar", Some(1.0));
         assert!(is_gate(&pillar) && is_plate(&pillar));
+    }
+
+    #[test]
+    fn a_plate_with_a_gatherable_is_stepped_on() {
+        let shown = "PressurePlate_Ancient".to_owned();
+        let plate = gate("interactobject_pressure_plate", Some(1.0));
+        assert_eq!(work_of(&plate, Some(&shown)), GateWork::Step);
+        let lever = gate("interactobject_switch", None);
+        assert_eq!(
+            work_of(&lever, Some(&shown)),
+            GateWork::Gather(shown.clone())
+        );
+        assert_eq!(work_of(&lever, None), GateWork::None);
     }
 
     /// Amrine's glyph door opens by its plate and by the fight in front of it.
