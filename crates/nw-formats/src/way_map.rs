@@ -9,13 +9,15 @@
 //! height ([`WayMap::next`]). A climb leads up an edge that a player gets over with the jump and
 //! the forward key ([`WayMap::climb`]).
 //!
-//! A door that a player passes by its use ([`WayDoor`]) joins two places that no step joins.
+//! A door that a player passes by its use ([`WayDoor`]) joins two places that no step joins, and
+//! so does a jump pad ([`WayPad`]).
 //!
 //! The file is [`WAY_MAP_MAGIC`], [`WAY_MAP_VERSION`], then a zlib stream: the number of doors,
-//! and per door its id, its name ([`DoorName`]), its place and the places on its two sides; then the cell size, the
-//! number of chunks, and per chunk its column and row, the number of floors of each cell, row by
-//! row from the south, and the floors (height in decimetres, step bits, climb bits, [`GroundKind`]). All
-//! numbers are little-endian.
+//! and per door its id, its name ([`DoorName`]), its place and the places on its two sides; the
+//! number of jump pads, and per pad its place, the number of its landings and each of them; then
+//! the cell size, the number of chunks, and per chunk its column and row, the number of floors of
+//! each cell, row by row from the south, and the floors (height in decimetres, step bits, climb
+//! bits, [`GroundKind`]). All numbers are little-endian.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -28,7 +30,7 @@ use thiserror::Error;
 /// The first 4 bytes of a way map file.
 pub const WAY_MAP_MAGIC: [u8; 4] = *b"NWWY";
 /// The version of the file format.
-pub const WAY_MAP_VERSION: u16 = 5;
+pub const WAY_MAP_VERSION: u16 = 6;
 /// Cells on a side of a chunk.
 pub const CHUNK_SIDE: usize = 32;
 /// Cells of a chunk.
@@ -216,6 +218,16 @@ pub struct WayDoor {
     pub sides: [[f32; 2]; 2],
 }
 
+/// A jump pad: it throws a player who runs over it with the jump key pressed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WayPad {
+    /// Where a player leaves the ground, east, north and height, m.
+    pub place: [f32; 3],
+    /// Where a player lands who keeps the forward key held, one place per direction, east, north
+    /// and height, m.
+    pub landings: Vec<[f32; 3]>,
+}
+
 /// The way map of a level.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WayMap {
@@ -223,6 +235,7 @@ pub struct WayMap {
     cell_m: f32,
     chunks: BTreeMap<[u16; 2], Chunk>,
     doors: Vec<WayDoor>,
+    pads: Vec<WayPad>,
 }
 
 /// The chunk of `cell` and the cell's index in it; `None` for a cell outside every map.
@@ -252,6 +265,7 @@ impl WayMap {
             cell_m,
             chunks: BTreeMap::new(),
             doors: Vec::new(),
+            pads: Vec::new(),
         }
     }
 
@@ -264,6 +278,17 @@ impl WayMap {
     /// The doors.
     pub fn doors(&self) -> &[WayDoor] {
         &self.doors
+    }
+
+    /// The same map with the jump pads `pads`.
+    #[must_use]
+    pub fn with_pads(self, pads: Vec<WayPad>) -> Self {
+        Self { pads, ..self }
+    }
+
+    /// The jump pads.
+    pub fn pads(&self) -> &[WayPad] {
+        &self.pads
     }
 
     /// Sets the floors of the chunk `key`: those of each cell of [`cells_of`], lowest first, at
@@ -398,6 +423,18 @@ impl WayMap {
                 out.write_all(&part.to_le_bytes())?;
             }
         }
+        let pads = u32::try_from(self.pads.len()).unwrap_or(u32::MAX);
+        out.write_all(&pads.to_le_bytes())?;
+        for pad in &self.pads {
+            let landings = u32::try_from(pad.landings.len()).unwrap_or(u32::MAX);
+            for part in pad.place {
+                out.write_all(&part.to_le_bytes())?;
+            }
+            out.write_all(&landings.to_le_bytes())?;
+            for part in pad.landings.as_flattened() {
+                out.write_all(&part.to_le_bytes())?;
+            }
+        }
         out.write_all(&self.cell_m.to_le_bytes())?;
         let count = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
         out.write_all(&count.to_le_bytes())?;
@@ -441,7 +478,17 @@ impl WayMap {
                 sides: [[east, north], [other_east, other_north]],
             });
         }
-        let mut map = Self::new(f32::from_le_bytes(array(&mut stream)?)).with_doors(doors);
+        let mut pads = Vec::new();
+        for _ in 0..u32::from_le_bytes(array(&mut stream)?) {
+            let place = floats(&mut stream)?;
+            let landings = (0..u32::from_le_bytes(array(&mut stream)?))
+                .map(|_| floats(&mut stream))
+                .collect::<io::Result<_>>()?;
+            pads.push(WayPad { place, landings });
+        }
+        let mut map = Self::new(f32::from_le_bytes(array(&mut stream)?))
+            .with_doors(doors)
+            .with_pads(pads);
         let count = u32::from_le_bytes(array(&mut stream)?);
         for _ in 0..count {
             let key = [
@@ -520,6 +567,10 @@ mod tests {
             name: DoorName::Enter,
             place: [66.0, 1.0, 10.0],
             sides: [[63.0, 1.0], [69.0, 1.0]],
+        }])
+        .with_pads(vec![WayPad {
+            place: [65.0, 1.0, 10.0],
+            landings: vec![[67.0, 1.0, 10.4], [69.0, 1.0, 12.9]],
         }])
     }
 

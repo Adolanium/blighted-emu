@@ -14,6 +14,7 @@ pub mod chunk_file;
 pub mod datasheet;
 pub mod dds;
 pub mod heightmap;
+pub mod hit_volumes;
 pub mod input_profile;
 pub mod loc;
 #[cfg(feature = "local-data")]
@@ -28,4 +29,5 @@ pub mod quest_guide;
 pub mod rigid;
 pub mod rnr;
 pub mod skeleton;
+pub mod tile_ways;
 pub mod way_map;
