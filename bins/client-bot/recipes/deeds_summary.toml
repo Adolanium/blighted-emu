@@ -1,0 +1,30 @@
+name = "deeds_summary"
+action = "deeds_summary"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/company_ranks-4a40d5f1d3f802ca/company_ranks/dtls/ledger.bin"
+connection = "2720185108256:0"
+from_ms = 1782067221522
+to_ms = 1782067221822
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the journal asks for the summary of the deeds (3092, no field)"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3092
+record = 1135
+after_frame = 2

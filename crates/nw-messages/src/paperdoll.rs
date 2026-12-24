@@ -92,6 +92,13 @@ impl SlotBits {
         }
         Self(bits)
     }
+
+    /// Whether slot `slot` is in the set.
+    pub fn holds(&self, slot: u32) -> bool {
+        self.0
+            .get((slot / u8::BITS) as usize)
+            .is_some_and(|byte| byte & (1 << (slot % u8::BITS)) != 0)
+    }
 }
 
 /// Ammo loaded in a main-hand option (`FUN_146951510`, `LoadedAmmo`; client-gates note: retail

@@ -12,19 +12,30 @@
 //! (`javelin.disabled-item-classes`, the remote config every client gets; the client checks it in
 //! `FUN_14443ea80`) is left out: a player cannot wear it. Each item gets its client item index
 //! ([`crate::starter::StarterKits`]); an item with none is left out.
+//!
+//! The gear list has every item a character can wear, of any tier, and the healing list every
+//! potion that gives health: a player that finds an item
+//! sees in its tooltip what it is.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::player_builds::{
-    ArmorItem, ArmorSlot, ArmorWeight, Attribute, PlayerBuilds, TreeNode, WeaponMastery,
+    ArmorItem, ArmorSkin, ArmorSlot, ArmorWeight, Attribute, GearItem, GearSlot, HealingItem,
+    MOUNT_DYE_CHANNELS, PlayerBuilds, ScoreUpgrade, TreeNode, WeaponMastery,
 };
 
 use crate::Tables;
+use crate::charms::empty_perk;
 use crate::gameplay_config::GameplayConfig;
+use crate::mounts::MountRules;
+use crate::perks::PerkTable;
 use crate::progression::Progression;
 use crate::service_table::{self, ServiceTableError};
+use crate::skins::SkinCatalog;
 use crate::starter::StarterKits;
+use crate::status_effects::StatusEffectRules;
 
 /// The rank table of the weapon masteries (`CategoricalProgressionData.RankTableId`).
 const WEAPON_MASTERY_RANK_TABLE: &str = "WeaponMastery";
@@ -45,6 +56,11 @@ const SCALED_ATTRIBUTES: [Attribute; 4] = [
     Attribute::Focus,
 ];
 
+/// Milliseconds in a second.
+const MS_PER_S: u64 = 1_000;
+/// The effect that gives a blunderbuss shot more pellets.
+const BLUNDERBUSS_NINE: &str = "Blunderbuss_Nine";
+
 /// The offset of a level or rank as the client shows it from its zero-based value.
 const SHOWN_OFFSET: u32 = 1;
 
@@ -52,10 +68,14 @@ const SHOWN_OFFSET: u32 = 1;
 pub type MasteryRow<'a> = (&'a str, u32, u16);
 /// A progression point row: its id, its pool and the point it requires.
 pub type PointRow<'a> = (&'a str, &'a str, Option<&'a str>);
-/// Where an `AbilityData` row sits: its tree, its row and whether a slot can hold it.
-pub type NodePlace = (u8, u8, bool);
-/// A weapon row: its id, its mastery, whether it takes a shield and its four scalings.
-pub type WeaponRow<'a> = (&'a str, &'a str, bool, [f64; 4]);
+/// Where an `AbilityData` row sits: its tree, its row, whether a slot can hold it, whether it
+/// heals and its cooldown, s.
+pub type NodePlace = (u8, u8, bool, bool, u32);
+/// The `UICategory` of an ability that heals.
+const HEAL_CATEGORY: &str = "Heal";
+/// A weapon row: its id, its mastery, whether it takes a shield, whether it shoots and its four
+/// scalings.
+pub type WeaponRow<'a> = (&'a str, &'a str, bool, bool, [f64; 4]);
 /// A crafted item row: its id, its item classes, its weapon row and its tier.
 pub type ItemRow<'a> = (&'a str, &'a str, Option<&'a str>, i64);
 
@@ -97,6 +117,12 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
                 row.required_progression_point_id.as_deref(),
             ))
         });
+    let cooldowns: HashMap<String, u32> = tables
+        .cooldown_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| Some((row.ability_id.to_lowercase(), u32::try_from(row.time).ok()?)))
+        .collect();
     let places: HashMap<&str, NodePlace> = tables
         .ability_data
         .iter()
@@ -109,6 +135,11 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
                     u8::try_from(row.tree_id?).ok()?,
                     u8::try_from(row.tree_row_position?).ok()?,
                     row.is_active_ability == Some(true),
+                    row.ui_category.as_deref() == Some(HEAL_CATEGORY),
+                    cooldowns
+                        .get(&row.ability_id.to_lowercase())
+                        .copied()
+                        .unwrap_or_default(),
                 ),
             ))
         })
@@ -122,6 +153,10 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
                 row.weapon_id.as_str(),
                 row.weapon_mastery_category_id.as_deref()?,
                 row.is_shield_compatible == Some(true),
+                row.ammo_type
+                    .as_deref()
+                    .or(row.ranged_attack_profile.as_deref())
+                    .is_some_and(|cell| !cell.is_empty()),
                 [
                     row.scaling_strength.unwrap_or_default(),
                     row.scaling_dexterity.unwrap_or_default(),
@@ -149,7 +184,8 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
             ))
         });
     let kits = StarterKits::from_tables(tables);
-    with_item_indexes(
+    let index_of = |item: &str| kits.item(item).map(|kit| kit.item_index);
+    let builds = with_item_indexes(
         build(
             shown(progression.max_level()),
             masteries,
@@ -158,8 +194,210 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
             weapons,
             items,
         ),
-        |item| kits.item(item).map(|kit| kit.item_index),
-    )
+        index_of,
+    );
+    PlayerBuilds {
+        gear: gear(tables, gameplay, index_of),
+        healing: healing(tables, index_of),
+        charms: charms(tables, index_of),
+        dyes: dyes(tables, index_of),
+        armor_skins: armor_skins(tables),
+        score_upgrades: score_upgrades(tables),
+        mount_dyes: mount_dyes(tables),
+        undyed_channels: undyed_channels(tables),
+        blunderbuss_nine: StatusEffectRules::from_tables(tables)
+            .get(lowercase_crc32(BLUNDERBUSS_NINE))
+            .map(|rule| rule.key),
+        ..builds
+    }
+}
+
+/// Every item of `tables` a character can wear, of no class `gameplay` disables, by the client
+/// item index `index_of` gives it.
+fn gear(
+    tables: &Tables,
+    gameplay: &GameplayConfig,
+    index_of: impl Fn(&str) -> Option<u32>,
+) -> BTreeMap<u32, GearItem> {
+    let masteries: HashMap<String, &str> = tables
+        .weapon_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                row.weapon_id.to_ascii_lowercase(),
+                row.weapon_mastery_category_id.as_deref()?,
+            ))
+        })
+        .collect();
+    tables
+        .master_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let classes = row.item_class.as_deref()?;
+            if gameplay.is_class_disabled(classes) {
+                return None;
+            }
+            let slot = classes
+                .split(CLASS_SEPARATOR)
+                .find_map(GearSlot::of_class)?;
+            let mastery = (slot == GearSlot::Weapon)
+                .then(|| masteries.get(&row.item_stats_ref.as_deref()?.to_ascii_lowercase()))
+                .flatten();
+            let gear = GearItem {
+                item: row.item_id.clone(),
+                slot,
+                level: whole(row.required_level),
+                tier: whole(row.tier),
+                weight: classes
+                    .split(CLASS_SEPARATOR)
+                    .find_map(ArmorWeight::of_class),
+                mastery: mastery.map(|pool| (*pool).to_owned()),
+            };
+            Some((index_of(&row.item_id)?, gear))
+        })
+        .collect()
+}
+
+/// The items of `tables` whose use puts an effect on the player that gives health, by the client
+/// item index `index_of` gives them.
+fn healing(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<u32, HealingItem> {
+    let effects: HashMap<String, u32> = tables
+        .status_effect_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let health = u32::try_from(row.health?)
+                .ok()
+                .filter(|health| *health > 0)?;
+            Some((row.status_id.to_ascii_lowercase(), health))
+        })
+        .collect();
+    // A potion has a wait before the next one; raw food heals a little and has none.
+    let potions: HashMap<String, (u32, u64)> = tables
+        .consumable_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.disable_use_in_combat != Some(true))
+        .filter_map(|row| {
+            let wait_s = u64::try_from(row.cooldown_duration?).ok()?;
+            let health = row
+                .add_status_effects
+                .as_deref()?
+                .split(CLASS_SEPARATOR)
+                .filter_map(|effect| effects.get(&effect.trim().to_ascii_lowercase()))
+                .max()?;
+            (wait_s > 0).then(|| {
+                (
+                    row.consumable_id.to_ascii_lowercase(),
+                    (*health, wait_s * MS_PER_S),
+                )
+            })
+        })
+        .collect();
+    tables
+        .master_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let stats = row.item_stats_ref.as_ref().unwrap_or(&row.item_id);
+            let (health, cooldown_ms) = *potions.get(&stats.to_ascii_lowercase())?;
+            let healing = HealingItem {
+                item: row.item_id.clone(),
+                level: whole(row.required_level),
+                health,
+                cooldown_ms,
+            };
+            Some((index_of(&row.item_id)?, healing))
+        })
+        .collect()
+}
+
+/// The wire index of the empty perk that each gem and charm of `tables` fills
+/// (`ResourceItemDefinitions.SocketType`), by the client item index `index_of` gives them.
+fn charms(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<u32, u32> {
+    let perks = PerkTable::from_tables(tables);
+    tables
+        .resource_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let perk = empty_perk(row.socket_type.as_deref()?)?;
+            Some((index_of(&row.resource_id)?, perks.wire_index(perk)?))
+        })
+        .collect()
+}
+
+/// The color of each dye of `tables`, by the client item index `index_of` gives it.
+fn dyes(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<u32, u8> {
+    tables
+        .dye_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                index_of(&row.dye_item_id)?,
+                u8::try_from(row.color_index).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// The armor skins of `tables`, by the id of the account's collection.
+fn armor_skins(tables: &Tables) -> BTreeMap<u32, ArmorSkin> {
+    SkinCatalog::from_tables(tables)
+        .armor_skins()
+        .filter_map(|(skin, slot, looks)| {
+            let slot = *ArmorSlot::ALL.get(slot)?;
+            Some((skin, ArmorSkin { slot, looks }))
+        })
+        .collect()
+}
+
+/// What one more gear score costs (`GearScoreUpgradeDefinition`).
+fn score_upgrades(tables: &Tables) -> BTreeMap<u32, ScoreUpgrade> {
+    tables
+        .gear_score_upgrade_definition
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let upgrade = ScoreUpgrade {
+                currency: row.required_currency_id.clone(),
+                quantity: u64::try_from(row.required_currency_quantity).ok()?,
+            };
+            Some((u32::try_from(row.level).ok()?, upgrade))
+        })
+        .collect()
+}
+
+/// The colors of the mount dyes (`MountDyeItemDefinitions`).
+fn mount_dyes(tables: &Tables) -> Vec<u8> {
+    tables
+        .mount_dye_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| u8::try_from(row.color_index).ok())
+        .collect()
+}
+
+/// The dye channels that the mounts turn off (`MountData`), of the mounts that turn one off.
+fn undyed_channels(tables: &Tables) -> BTreeMap<u32, [bool; MOUNT_DYE_CHANNELS]> {
+    let rules = MountRules::from_tables(tables);
+    tables
+        .mount_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| rules.mount(lowercase_crc32(&row.mount_id)))
+        .filter(|mount| mount.disabled_dye_channels.contains(&true))
+        .map(|mount| (mount.crc, mount.disabled_dye_channels))
+        .collect()
+}
+
+/// A cell's count (none or below zero: 0).
+fn whole(cell: Option<i64>) -> u32 {
+    cell.and_then(|count| u32::try_from(count).ok())
+        .unwrap_or_default()
 }
 
 /// `builds` with the client item index `index_of` gives each item; an item with none is left
@@ -206,12 +444,14 @@ pub fn build<'a>(
         .collect();
     let mut nodes: BTreeMap<&str, Vec<TreeNode>> = BTreeMap::new();
     for (id, pool, requires) in points {
-        if let Some(&(tree, row, active)) = places.get(id) {
+        if let Some(&(tree, row, active, heals, cooldown_s)) = places.get(id) {
             nodes.entry(pool).or_default().push(TreeNode {
                 id: id.to_owned(),
                 tree,
                 row,
                 active,
+                heals,
+                cooldown_s,
                 requires: requires.filter(|text| !text.is_empty()).map(str::to_owned),
             });
         }
@@ -240,7 +480,8 @@ pub fn build<'a>(
                 point_cap,
                 items: sorted(trained.iter().map(|(item, _)| *item)),
                 takes_shield: first.2,
-                attribute: scaled_attribute(first.3),
+                ranged: first.3,
+                attribute: scaled_attribute(first.4),
                 nodes,
             })
         })
@@ -266,6 +507,8 @@ pub fn build<'a>(
         shields,
         armor,
         item_indexes: BTreeMap::new(),
+        gear: BTreeMap::new(),
+        ..PlayerBuilds::default()
     }
 }
 
@@ -328,9 +571,9 @@ mod tests {
 
     fn places() -> HashMap<&'static str, NodePlace> {
         HashMap::from([
-            ("Ability_Greatsword_Combo", (0, 0, true)),
-            ("Upgrade_Greatsword_Combo_1", (0, 1, false)),
-            ("Ability_Sword_Leap", (1, 2, true)),
+            ("Ability_Greatsword_Combo", (0, 0, true, false, 20)),
+            ("Upgrade_Greatsword_Combo_1", (0, 1, false, false, 0)),
+            ("Ability_Sword_Leap", (1, 2, true, false, 0)),
         ])
     }
 
@@ -356,10 +599,16 @@ mod tests {
             ],
             &places(),
             [
-                ("2hGreatSwordT5", GREAT_SWORD, false, [1.0, 0.0, 0.0, 0.0]),
-                ("SwordT5", SWORD, true, [0.65, 0.65, 0.0, 0.0]),
-                ("SwordT4", SWORD, true, [0.65, 0.65, 0.0, 0.0]),
-                ("ShieldT5", SWORD, true, [0.0, 0.0, 0.0, 0.0]),
+                (
+                    "2hGreatSwordT5",
+                    GREAT_SWORD,
+                    false,
+                    false,
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+                ("SwordT5", SWORD, true, false, [0.65, 0.65, 0.0, 0.0]),
+                ("SwordT4", SWORD, true, false, [0.65, 0.65, 0.0, 0.0]),
+                ("ShieldT5", SWORD, true, false, [0.0, 0.0, 0.0, 0.0]),
             ],
             [
                 (
@@ -417,6 +666,8 @@ mod tests {
                     tree: 0,
                     row: 0,
                     active: true,
+                    heals: false,
+                    cooldown_s: 20,
                     requires: None,
                 },
                 TreeNode {
@@ -424,6 +675,8 @@ mod tests {
                     tree: 0,
                     row: 1,
                     active: false,
+                    heals: false,
+                    cooldown_s: 0,
                     requires: Some("Ability_Greatsword_Combo".to_owned()),
                 },
             ]

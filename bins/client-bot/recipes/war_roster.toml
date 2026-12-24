@@ -1,0 +1,45 @@
+name = "war_roster"
+action = "war_roster"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/banned_from_warleader_to_join_war-3eee8a12e528d2be/banned_from_warleader_to_join_war/dtls/ledger.bin"
+connection = "2007403163888:0"
+from_ms = 1781978521412
+to_ms = 1781978521712
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the page (checked by the gate)",
+]
+note = "the war screen asks for the roster (2772, no field) and a page of the signup list (2767); recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2772
+record = 2789
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2767
+record = 2789
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

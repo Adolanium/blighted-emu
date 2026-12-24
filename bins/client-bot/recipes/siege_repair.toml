@@ -1,0 +1,241 @@
+name = "siege_repair"
+action = "siege_repair"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0062 - War or siege battle + War or invasion sign-up and roster + Match with a scoreboard (outpost rush, arena or war)/ledger.bin"
+connection = "2339219098928:0"
+from_ms = 1794027785672
+to_ms = 1794027790935
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2617 is read and written back by nw-messages; the bot fills the screen",
+]
+note = "the player repairs a siege structure: the second interact key (574) opens its menu (2617), the repair is chosen (interaction kind 3, mask bit 8 names the object) and goes on by itself (72 Apply_Resources_To_Structure) until it is full; then 2617 names the game view; recorded inputs: 7 rotateyaw, 72 Apply_Resources_To_Structure, 107 rotate_yaw_mouse, 138 mode_cycle, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 380 teleport_player, 439 rotate_character, 574 ui_interact_sec"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [138, 344, 380, 574]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 166585
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 13
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 16
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 53
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 344]
+stretch = true
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 22
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 15
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 167053
+after_frame = 153
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

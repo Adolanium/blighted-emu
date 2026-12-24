@@ -1,0 +1,62 @@
+name = "song_start"
+action = "song_start"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/music_abort_current_song-c568d483e3b29972/music_abort_current_song/dtls/ledger.bin"
+connection = "2068434148816:0"
+from_ms = 1783361788210
+to_ms = 1783361788610
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the length of the song (checked by the gate)",
+]
+note = "a performance starts: its length (4865) and the ready mark (5091); recorded inputs: 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4865
+record = 3752
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5091
+record = 3760
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false

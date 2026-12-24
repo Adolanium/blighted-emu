@@ -1,0 +1,48 @@
+name = "raid_swap"
+action = "raid_swap"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_gorgon_raid_third_boss-4d19a71761d97d6f/Hive gorgon raid third boss/dtls/ledger.bin"
+connection = "2941147011760:0"
+from_ms = 1782933553238
+to_ms = 1782933553538
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "two raid members change places; recorded inputs: 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 541
+record = 18335
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false

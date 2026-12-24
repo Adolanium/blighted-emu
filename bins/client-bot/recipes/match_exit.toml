@@ -1,0 +1,39 @@
+name = "match_exit"
+action = "match_exit"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3-dca09bb2aac4aa87/ledger.bin"
+connection = "844558944:0"
+from_ms = 1789910831240
+to_ms = 1789910831470
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "the Leave button of a finished match: the client event 1980 with 9bb080d0 (13 of 13 bodies; arena 4, Outpost Rush 6, the catacombs 3 times); recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1980
+record = 58563
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

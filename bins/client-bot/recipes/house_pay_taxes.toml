@@ -1,0 +1,39 @@
+name = "house_pay_taxes"
+action = "house_pay_taxes"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/entering_disabled_house-510a315a17189df9/login_into_an_expired_upkeep_house/dtls/ledger.bin"
+connection = "2183401657760:0"
+from_ms = 1783297310093
+to_ms = 1783297310393
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the plot: id, facet entity and target (checked by the gate)",
+]
+note = "the house taxes are paid; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3716
+record = 2547
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

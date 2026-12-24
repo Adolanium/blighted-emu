@@ -1,0 +1,57 @@
+name = "drop_class"
+action = "drop_class"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0067 - Trade between players + Sending a player invite (duel or trade) + Answering a player invite (duel or trade)/ledger.bin"
+connection = "1908522553680:0"
+from_ms = 1793893981458
+to_ms = 1793893981758
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the class (checked by the gate)",
+]
+note = "every bag stack of one class is dropped on the ground; recorded inputs: 7 rotateyaw, 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3938
+record = 5553
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344, 578]
+stretch = false

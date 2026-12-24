@@ -1,0 +1,48 @@
+name = "company_siege_window"
+action = "company_siege_window"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/company_actions-81cbfca7e2094ee5/company_actions/dtls/ledger.bin"
+connection = "1642491849936:0"
+from_ms = 1782860742453
+to_ms = 1782860742753
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the governor sets the hour the company's sieges start (3615); recorded inputs: 59 ui_click, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3615
+record = 7630
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false

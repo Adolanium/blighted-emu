@@ -1,0 +1,54 @@
+name = "chat_line"
+action = "chat_line"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0049 - House taxes + War or invasion sign-up and roster + In-game store used/ledger.bin"
+connection = "2091541613152:0"
+from_ms = 1793930796523
+to_ms = 1793930796763
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a chat line goes out (1291): its channel, its text, the receiver's name of a whisper and its item links are the bot's own; recorded inputs: 413 frontEndContinue_CC"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1291
+record = 116173
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [413]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

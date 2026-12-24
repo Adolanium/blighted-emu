@@ -308,14 +308,67 @@ fn attributes(first: Attribute, second: Attribute, rng: &mut Rng) -> Vec<(Attrib
     shares
 }
 
+/// The attribute shares of a player that levels up with weapons of `first` and `second`: their
+/// weights and constitution's.
+pub(crate) fn attribute_shares(first: Attribute, second: Attribute) -> Vec<(Attribute, u32)> {
+    let weight = |weight: u64| u32::try_from(weight).unwrap_or_default();
+    let mut shares = vec![(first, weight(FIRST_WEAPON_WEIGHT))];
+    if second == first {
+        shares[0].1 += weight(SECOND_WEAPON_WEIGHT);
+    } else {
+        shares.push((second, weight(SECOND_WEAPON_WEIGHT)));
+    }
+    shares.push((Attribute::Constitution, weight(CONSTITUTION_WEIGHT)));
+    shares
+}
+
 /// The rows of one weapon's trees.
-struct Tree<'a> {
+pub(crate) struct Tree<'a> {
     nodes: &'a [TreeNode],
 }
 
 impl<'a> Tree<'a> {
-    fn of(nodes: &'a [TreeNode]) -> Self {
+    pub(crate) fn of(nodes: &'a [TreeNode]) -> Self {
         Self { nodes }
+    }
+
+    /// The next `points` nodes to buy, in order, with `owned` owned: the shortest way to an
+    /// ability while fewer than [`ABILITY_SLOTS`] are owned, then open nodes at random. Fewer
+    /// when no node is open.
+    pub(crate) fn grow(
+        &self,
+        owned: &[&'a TreeNode],
+        points: usize,
+        rng: &mut Rng,
+    ) -> Vec<&'a TreeNode> {
+        let mut held = owned.to_vec();
+        while held.len() < owned.len() + points {
+            let abilities = held.iter().filter(|node| node.active).count();
+            let mut way: Vec<&'a TreeNode> = Vec::new();
+            if abilities < ABILITY_SLOTS {
+                way = self
+                    .nodes
+                    .iter()
+                    .filter(|node| node.active && !held.iter().any(|known| known.id == node.id))
+                    .filter_map(|node| self.path_to(node, &held, rng))
+                    .min_by_key(Vec::len)
+                    .unwrap_or_default();
+            }
+            if way.is_empty() {
+                let open: Vec<&'a TreeNode> = self
+                    .nodes
+                    .iter()
+                    .filter(|node| self.can_buy(node, &held))
+                    .collect();
+                way.extend(rng.pick(&open).copied());
+            }
+            if way.is_empty() {
+                break;
+            }
+            way.truncate(owned.len() + points - held.len());
+            held.extend(way);
+        }
+        held.split_off(owned.len())
     }
 
     /// The last row of tree `tree`.
@@ -423,6 +476,8 @@ mod tests {
             tree,
             row,
             active,
+            heals: false,
+            cooldown_s: 0,
             requires,
         }
     }
@@ -459,6 +514,7 @@ mod tests {
             point_cap: POINT_CAP,
             items: vec![format!("{pool}_A"), format!("{pool}_B")],
             takes_shield,
+            ranged: false,
             attribute,
             nodes: nodes(pool),
         }
@@ -485,6 +541,7 @@ mod tests {
             ],
             shields: vec!["Shield_A".to_owned()],
             armor,
+            ..PlayerBuilds::default()
         }
     }
 

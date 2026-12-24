@@ -1,0 +1,45 @@
+name = "company_refresh"
+action = "company_refresh"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/company_actions-81cbfca7e2094ee5/company_actions/dtls/ledger.bin"
+connection = "1642491849936:0"
+from_ms = 1782860671308
+to_ms = 1782860671608
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the bodies and writes the same bytes back (checked by the gate)",
+]
+note = "the company screen opens and asks for the company data again (5492); recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5492
+record = 1748
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 1748
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

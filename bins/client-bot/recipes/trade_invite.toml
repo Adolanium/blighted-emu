@@ -1,0 +1,63 @@
+name = "trade_invite"
+action = "trade_invite"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/trading_between_players-0daabf7f0336d268/dtls/ledger.bin"
+connection = "2200648661632:0"
+from_ms = 1781818517141
+to_ms = 1781818517541
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot puts its partner's character id in the target field (checked by the gate)",
+]
+note = "the first bot of a pair: the trade invite (3404, activity trade, 21 of 21 retail trade invites) to its partner; the partner answers with duel_accept, whose answer (3406) names no activity; recorded inputs: 59 ui_click, 159 fishing_primary_release, 315 aim_shoot_hold, 359 aim_shoot_depressed, 536 fishing_primary_hold, 567 attack_primary_release, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3404
+record = 1936
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

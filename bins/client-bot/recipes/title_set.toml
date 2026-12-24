@@ -1,0 +1,57 @@
+name = "title_set"
+action = "title_set"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_04-043a6cc22d156650/ledger.bin"
+connection = "847912128:0"
+from_ms = 1792778799111
+to_ms = 1792778799441
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the title (checked by the gate)",
+]
+note = "another title is chosen in the open player screen; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2474
+record = 476165
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

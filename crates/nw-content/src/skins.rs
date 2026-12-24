@@ -256,6 +256,16 @@ impl SkinCatalog {
         self.by_item.get(&item_id.to_lowercase()).copied()
     }
 
+    /// Every armor skin: its id in the collection, the place of its slot in [`PUBLISHED_SLOTS`]
+    /// and the gendered ids that put it on (male, female).
+    pub fn armor_skins(&self) -> impl Iterator<Item = (u32, usize, [u32; 2])> {
+        self.armor_looks.iter().filter_map(|(item_id, (slot, _))| {
+            let skin = self.by_item.get(item_id)?;
+            let look = self.skin_looks.get(skin)?;
+            Some((*skin, *slot, [look.male, look.female]))
+        })
+    }
+
     /// The skins every character has.
     pub fn free(&self) -> &[u32] {
         &self.free

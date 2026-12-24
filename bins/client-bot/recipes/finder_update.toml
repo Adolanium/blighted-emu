@@ -1,0 +1,63 @@
+name = "finder_update"
+action = "finder_update"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0045 - Group finder + Trading post - buying or selling + Trading post - searching/ledger.bin"
+connection = "2397480165504:0"
+from_ms = 1793899894614
+to_ms = 1793899894914
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call of each type (checked by the gate)",
+]
+note = "the own role (3518) and the data of the own group finder group (2872) change with one press; one retail press in one ledger; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3518
+record = 10122
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2872
+record = 10122
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false

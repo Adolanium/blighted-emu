@@ -1,0 +1,91 @@
+name = "turret_fire"
+action = "turret_fire"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0062 - War or siege battle + War or invasion sign-up and roster + Match with a scoreboard (outpost rush, arena or war)/ledger.bin"
+connection = "2339219098928:0"
+from_ms = 1794027740850
+to_ms = 1794027741080
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages (turrets) reads the call and writes it back; the bot fills the turret, the aim, the server clock, its frame time and the number of the shot",
+]
+note = "one shot of a turret: the attack key and in that frame 4274 before its 4273; the last byte of 4274 is the number of the shot (1 for each of 25 cannon shots, 1 to 4 and again 1 for a ballista)"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162475
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162479
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4274
+record = 162482
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162482
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162486
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162490
+after_frame = 4

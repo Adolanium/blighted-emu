@@ -1,0 +1,39 @@
+name = "salvage_slots"
+action = "salvage_slots"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261008-145727-200-4c1b7ec9fe587307/20261008-145727-200/dtls/ledger.bin"
+connection = "2523690034256:0"
+from_ms = 1791465016060
+to_ms = 1791465016360
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the bag slots (checked by the gate)",
+]
+note = "several bag slots are salvaged from the open inventory; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6188
+record = 68155
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false

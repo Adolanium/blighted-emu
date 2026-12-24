@@ -1,0 +1,80 @@
+name = "camp_skin"
+action = "camp_skin"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_camping-f78a4ad5ebd63083/Hive camping/dtls/ledger.bin"
+connection = "1855309918768:0"
+from_ms = 1782809426481
+to_ms = 1782809426661
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the skin (checked by the gate)",
+]
+note = "a camp skin is chosen (742) and the screen closes; recorded inputs: 171 rotate_pitch_mouse, 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 536 fishing_primary_hold, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 742
+record = 5048
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 5302
+record = 5048
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 5048
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 5051
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 5051
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 315, 359, 536, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false

@@ -1,0 +1,47 @@
+name = "spectate_stop"
+action = "spectate_stop"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0066 - Entering an expedition, trial or arena + Group invites + Friends or player search/ledger.bin"
+connection = "2881579651872:2"
+from_ms = 1794161707055
+to_ms = 1794161707355
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the spectator view stops (6845, no field); recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 239 pvp_spectatorcam_return_to_self, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 239, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6845
+record = 56289
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

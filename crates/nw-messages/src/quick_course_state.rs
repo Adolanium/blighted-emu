@@ -9,14 +9,16 @@
 //! body ([`MemberState::Recorded`]): the bundle walk passes the class by its layout.
 
 use crate::items::FullList;
+use crate::keyed_list::KeyedList;
 use crate::payload::{BundleMember, MemberState};
-use crate::slots::{SLOT_0, children_mask, write_children};
-use crate::wire::{MessageError, Writer};
+use crate::slots::{SLOT_0, children_mask, read_slot_0, write_children};
+use crate::wire::{MessageError, Reader, Writer};
 
 /// `MB::PlayerQuickCourseComponentReplicatedState`.
 pub const QUICK_COURSE_STATE_TYPE_INDEX: u64 = 6044;
 /// The own component of the state.
 pub const QUICK_COURSE_STATE_COMPONENT: u64 = 38;
+const FIELD: &str = "quick course sections";
 /// The children of its slot 0.
 const CHILDREN: u8 = 1;
 
@@ -48,6 +50,20 @@ impl QuickCourseState {
             },
         )?;
         Ok(writer.finish())
+    }
+
+    /// The next section of each active course in the retail state body `body`, by the course.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not read.
+    pub fn sections_in(body: &[u8]) -> Result<Option<KeyedList<u32, u8>>, MessageError> {
+        let mut sections = None;
+        read_slot_0(&mut Reader::new(body), FIELD, CHILDREN, |reader, _| {
+            sections = Some(KeyedList::read(reader, |reader| reader.u8())?);
+            Ok(())
+        })?;
+        Ok(sections)
     }
 
     /// The own member of the state.

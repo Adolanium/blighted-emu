@@ -1,0 +1,39 @@
+name = "storage_open_other"
+action = "storage_open_other"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/storagecapture-2eabe0030f2fe2ac/inventorycapture/dtls/ledger.bin"
+connection = "1892840923920:0"
+from_ms = 1786898201702
+to_ms = 1786898202002
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the storage (checked by the gate)",
+]
+note = "the open storage screen changes to another storage; the interaction stays; recorded inputs: 344 PlayerActionMapDisabled, 452 Player_InteractingStorage, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1512
+record = 5286
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false

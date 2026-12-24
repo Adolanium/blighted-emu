@@ -28,7 +28,9 @@ fn every_plan_action_has_a_recipe_and_each_unknown_one_says_why() {
             recipe.name
         );
         match recipe.status {
-            RecipeStatus::Built => assert!(!recipe.steps.is_empty(), "{}: no step", recipe.name),
+            RecipeStatus::Built | RecipeStatus::Catalog => {
+                assert!(!recipe.steps.is_empty(), "{}: no step", recipe.name)
+            }
             RecipeStatus::Unknown => assert!(
                 recipe.unknown.as_deref().is_some_and(|why| !why.is_empty()),
                 "{}: an unknown recipe names what is Unknown",
@@ -47,10 +49,7 @@ fn every_built_recipe_equals_its_retail_stretch() {
 
     let captures = common::captures_dir();
     let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
-    for recipe in recipes
-        .iter()
-        .filter(|recipe| recipe.status == RecipeStatus::Built)
-    {
+    for recipe in recipes.iter().filter(|recipe| recipe.status.plays()) {
         let mismatches = check_against_capture(recipe, &captures).expect("the proof reads");
         assert!(mismatches.is_empty(), "{}: {mismatches:?}", recipe.name);
     }

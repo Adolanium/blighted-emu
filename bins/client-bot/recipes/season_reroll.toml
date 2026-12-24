@@ -1,0 +1,66 @@
+name = "season_reroll"
+action = "season_reroll"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Seasons_Rewards-e58ace25200f8f38/Hive Seasons Rewards/dtls/ledger.bin"
+connection = "2419063728880:0"
+from_ms = 1782814222734
+to_ms = 1782814223034
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the season card is rolled again (5648, no field); recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5648
+record = 4476
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false

@@ -1,0 +1,37 @@
+name = "mission_hand_in"
+action = "mission_hand_in"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/covenant_templar-0bb60ef8c3ad09f0/covenant_hitting_templar_requirements/dtls/ledger.bin"
+connection = "2816680020144:0"
+from_ms = 1781461394658
+to_ms = 1781461394958
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the instance of the mission (checked by the gate)",
+]
+note = "one finished mission is handed in at the open board (interaction kind 51); the board stays open before and after"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2461
+record = 1184
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false

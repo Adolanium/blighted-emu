@@ -1,0 +1,48 @@
+name = "song_note_4"
+action = "song_note_4"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_music_abort_current_song-3a67ea6625d12108/Hive  music abort current song/dtls/ledger.bin"
+connection = "2240634645696:0"
+from_ms = 1782813781953
+to_ms = 1782813782178
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the note, the key and the time (checked by the gate)",
+]
+note = "the note of key 4 is played (the 4892 of the capture names key 4); recorded inputs: 109 moveright_onpress, 173 musicnote_right, 257 move_right, 344 PlayerActionMapDisabled, 390 nextPage, 568 debug_moveright"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [109, 173, 257, 344, 390, 568]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4892
+record = 4420
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [257, 344]
+stretch = false

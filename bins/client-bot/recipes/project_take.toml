@@ -1,0 +1,30 @@
+name = "project_take"
+action = "project_take"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0058 - Entering an expedition, trial or arena + Queue for a game mode + Trading post - buying or selling/ledger.bin"
+connection = "1759686167776:0"
+from_ms = 1794066367118
+to_ms = 1794066367298
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the mission and the project (checked by the gate)",
+]
+note = "one mission of the open town project board (interaction kind 51) is taken; the board stays open before and after; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3819
+record = 20320
+after_frame = 3

@@ -1,0 +1,55 @@
+name = "target_next"
+action = "target_next"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/Valoth Retail Fight/ledger.bin"
+connection = "1302522864:0"
+from_ms = 1792965596564
+to_ms = 1792965596739
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the next-target key moves the lock: row 3 of the input holds the target's id, its facet entity and a point of its body, those of the other target from the frame of the press on; recorded inputs: 51 ui_radial_hotkey3, 103 cam_zoom_out, 153 ui_scroll_down, 206 ui_genpop_left_slider, 215 debug_moveleft, 219 quickslot-cycle-down, 225 zoom_out, 248 move_left, 288 moveleft, 316 switch_buildable_dn, 438 ui_left_slider, 495 camera_lock_next_target_ccw, 510 lifestaff_next_target_ccw, 576 distfromtarget_increase"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [103, 153, 215, 225, 248, 288, 576]
+left_out = [43]
+stretch = false
+lock = "held"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [215, 248, 288]
+stretch = false
+lock = "held"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [51, 103, 153, 206, 215, 219, 225, 248, 288, 316, 438, 495, 510, 576]
+stretch = false
+lock = "new"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [215, 248, 288]
+stretch = false
+lock = "new"

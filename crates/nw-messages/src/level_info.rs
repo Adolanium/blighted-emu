@@ -139,6 +139,11 @@ pub struct PhasingEntry {
 }
 
 impl PhasingEntry {
+    /// Whether the entry is for the whole private instance the player is in.
+    pub const fn is_instance(&self) -> bool {
+        self.key_type == INSTANCE_KEY_TYPE
+    }
+
     /// The start beach's area entry in `phase_id`.
     pub const fn start_beach(phase_id: u64) -> Self {
         Self::area(START_BEACH_AREA, phase_id)

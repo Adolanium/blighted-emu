@@ -1,0 +1,39 @@
+name = "trigger_area"
+action = "trigger_area"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0123 - New character tutorial + Storage or container items + Changing gear or loadouts/ledger.bin"
+connection = "2874413776784:0"
+from_ms = 1793845048816
+to_ms = 1793845049116
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the area: id, facet entity and component target (checked by the gate)",
+]
+note = "the client reports that the player passed a trigger area"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 560
+record = 12111
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false

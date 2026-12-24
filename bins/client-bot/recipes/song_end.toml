@@ -1,0 +1,48 @@
+name = "song_end"
+action = "song_end"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_music_abort_current_song-3a67ea6625d12108/Hive  music abort current song/dtls/ledger.bin"
+connection = "2240634645696:0"
+from_ms = 1782813850315
+to_ms = 1782813850615
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the screen after a performance is closed (5233, no field); recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 321 move_up, 344 PlayerActionMapDisabled, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5233
+record = 10057
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 321, 344, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 321, 344, 439]
+stretch = false

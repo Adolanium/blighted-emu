@@ -1,0 +1,124 @@
+name = "use_storage"
+action = "use_storage"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_03_vaulttutorial-Friends-with-Coin/ledger.bin"
+connection = "831049904:0"
+from_ms = 1790517460829
+to_ms = 1790517461952
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "a storage opens and closes with no item moved (interaction kind 26; mask bit 8 names the storage): 2617 container and the loadout marks 3970 and 5578, then 2473 and the game view; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 239 pvp_spectatorcam_return_to_self, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 377 ui_cancel, 436 ui_tooltip_scroll_down, 452 Player_InteractingStorage, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 578 Player_LoadoutOpen, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 452, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4726
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4726
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321, 344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 344, 452, 578, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 17
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4806
+after_frame = 19
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 4806
+after_frame = 19
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5578
+record = 4808
+after_frame = 20
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4808
+after_frame = 20
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4808
+after_frame = 20
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4811
+after_frame = 21
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

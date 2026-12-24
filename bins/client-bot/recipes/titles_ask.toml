@@ -1,0 +1,30 @@
+name = "titles_ask"
+action = "titles_ask"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_04-043a6cc22d156650/ledger.bin"
+connection = "847912128:0"
+from_ms = 1792777253828
+to_ms = 1792777254068
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the client asks for the titles it may show (4143, no field)"
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4143
+record = 334618
+after_frame = 5

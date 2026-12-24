@@ -1,0 +1,39 @@
+name = "song_sheet"
+action = "song_sheet"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/SQ-Everfall-1-c07a6679d9babfbc/04a_side05_02_playfortown-SQ-Reputation-is-Everything/ledger.bin"
+connection = "2388344800:0"
+from_ms = 1790795600659
+to_ms = 1790795600959
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the sheet (checked by the gate)",
+]
+note = "a music sheet is chosen; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4879
+record = 10148
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

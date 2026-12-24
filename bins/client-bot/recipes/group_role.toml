@@ -1,0 +1,54 @@
+name = "group_role"
+action = "group_role"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/raid_group_influence_race-08d50d55f4fd00a4/raid_group_influence_race/dtls/ledger.bin"
+connection = "1410418968832:0"
+from_ms = 1781970783722
+to_ms = 1781970784022
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the own role is chosen, and the screen closes; recorded inputs: 59 ui_click, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5390
+record = 6401
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6401
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false

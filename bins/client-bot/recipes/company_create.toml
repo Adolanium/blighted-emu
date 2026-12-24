@@ -1,0 +1,39 @@
+name = "company_create"
+action = "company_create"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/creating_a_company-d4284c0680d545e6/dtls/ledger.bin"
+connection = "1592716500496:0"
+from_ms = 1781656399339
+to_ms = 1781656399639
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a company is made; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3611
+record = 5331
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -1,0 +1,78 @@
+name = "store_open"
+action = "store_open"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3-dca09bb2aac4aa87/ledger.bin"
+connection = "844558944:0"
+from_ms = 1789910281614
+to_ms = 1789910281914
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the flag stays as recorded (checked by the gate)",
+]
+note = "the store screen opens; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5255
+record = 8082
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4908
+record = 8086
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 8086
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

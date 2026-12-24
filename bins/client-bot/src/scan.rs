@@ -7,10 +7,14 @@
 
 use nw_capture::{CLIENT_TO_SERVER, RawMessage};
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
+use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
+use nw_messages::player_data::REQUEST_GET_PLAYERS_TYPE_INDEX;
+use nw_messages::social::players::PLAYER_PHASE_DATA_TYPE_INDEX;
 use nw_messages::{
     Bit8, BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice,
     InputRecord, KeySets, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
+use nw_messages::{fishing, game_mode};
 use nw_rep_client::rewrite::{MessageClass, class_of, client_message};
 
 /// Bits of one slot value.
@@ -65,10 +69,21 @@ pub struct ClientSend {
 
 /// Whether the client sends messages of `type_index` in answer to the server, from what it
 /// read, and never as a part of an action: the ping echo, the level and phasing acks, the
-/// throttle flag, the anti-cheat answer (`nw_rep_client::rewrite::class_of`), and the time ask
-/// after each level entry.
+/// throttle flag, the anti-cheat answer (`nw_rep_client::rewrite::class_of`), the time ask after
+/// each level entry, the next sequence the client expects after each new fishing step (5339;
+/// `nw_messages::fishing`), and the answer to a match login (5450, 10 to 25 ms after the
+/// server's 5449; `nw_messages::game_mode`), and the asks for the data of the players and
+/// companies the server showed (4150, 3639, 6676).
 pub fn is_answer_type(type_index: u64) -> bool {
-    type_index == TIME_SYNC_REQUEST_TYPE_INDEX
+    [
+        TIME_SYNC_REQUEST_TYPE_INDEX,
+        fishing::STATE_RECEIVED_TYPE_INDEX,
+        game_mode::MATCHMAKING_LOGIN_CONFIRMED_TYPE_INDEX,
+        REQUEST_GET_PLAYERS_TYPE_INDEX,
+        REQUEST_GET_GUILDS_TYPE_INDEX,
+        PLAYER_PHASE_DATA_TYPE_INDEX,
+    ]
+    .contains(&type_index)
         || matches!(
             class_of(type_index),
             Some(MessageClass::Live | MessageClass::Echo(_) | MessageClass::Dropped)
@@ -99,6 +114,10 @@ pub struct Frame {
     pub object: Option<String>,
     /// The record flags (mask bit 0).
     pub flags: Option<u64>,
+    /// The emote the frame asks for or plays ([`InputRecord::emote_id`]).
+    pub emote: Option<u32>,
+    /// The facet entity of the target the player is locked on (row 3 of the record).
+    pub lock: Option<u64>,
 }
 
 impl Frame {
@@ -116,6 +135,8 @@ impl Frame {
             interaction: newest.bit_8.is_some(),
             object: newest.bit_8.as_ref().and_then(object_of),
             flags: newest.bit_0,
+            emote: newest.emote_id(),
+            lock: newest.row_3_id.map(|(_, facet)| facet),
         })
     }
 
@@ -141,7 +162,7 @@ fn object_of(body: &Bit8) -> Option<String> {
 }
 
 /// `bytes` as lowercase hex.
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -344,6 +365,8 @@ mod tests {
             interaction: false,
             object: None,
             flags: Some(controls.device.record_flags()),
+            emote: None,
+            lock: None,
         }
     }
 
@@ -367,6 +390,15 @@ mod tests {
                     .contains(&ClientKey::Jump)
             );
         }
+    }
+
+    #[test]
+    fn an_answer_to_the_server_is_no_part_of_an_action_and_a_bait_is() {
+        assert!(is_answer_type(
+            game_mode::MATCHMAKING_LOGIN_CONFIRMED_TYPE_INDEX
+        ));
+        assert!(is_answer_type(fishing::STATE_RECEIVED_TYPE_INDEX));
+        assert!(!is_answer_type(fishing::APPLY_BAIT_TYPE_INDEX));
     }
 
     #[test]

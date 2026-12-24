@@ -1,0 +1,56 @@
+name = "company_answer"
+action = "company_answer"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/ranks-rights-compagny-3c53f9ed2cc46577/ranks-rights-compagny/dtls/ledger.bin"
+connection = "1729708446784:0"
+from_ms = 1782905328311
+to_ms = 1782905328611
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a company invite is answered; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 536 fishing_primary_hold"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 118
+record = 9609
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false

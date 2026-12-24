@@ -1,0 +1,48 @@
+name = "company_rename"
+action = "company_rename"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/company_actions-81cbfca7e2094ee5/company_actions/dtls/ledger.bin"
+connection = "1642491849936:0"
+from_ms = 1782860727304
+to_ms = 1782860727604
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the governor gives the company a new name (3614); recorded inputs: 107 rotate_yaw_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3614
+record = 6375
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false

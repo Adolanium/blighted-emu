@@ -1,0 +1,39 @@
+name = "waypoint"
+action = "waypoint"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Mount-quest-572cb4716e03dda4/ledger.bin"
+connection = "942275584:0"
+from_ms = 1789834467656
+to_ms = 1789834467956
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the place (checked by the gate)",
+]
+note = "a waypoint is set on the open map; recorded inputs: 344 PlayerActionMapDisabled, 490 rotate_character_start_hold"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 490]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2728
+record = 142959
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

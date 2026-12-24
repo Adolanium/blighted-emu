@@ -1,0 +1,87 @@
+name = "opr_queue"
+action = "opr_queue"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0011 - Queue for a game mode + Trading post - buying or selling + Trading post - searching/ledger.bin"
+connection = "2466735974544:0"
+from_ms = 1793934439073
+to_ms = 1793934439370
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a solo queue request for Outpost Rush (6254, activity 0x3116) and the first role of every join (6272 with 1), 67 ms later; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6254
+record = 8646
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6272
+record = 8652
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 8652
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

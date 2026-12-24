@@ -1,0 +1,39 @@
+name = "charm_clear"
+action = "charm_clear"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0083 - Putting gems into items + Storage or container items/ledger.bin"
+connection = "3037507071440:0"
+from_ms = 1793489802968
+to_ms = 1793489803268
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the charm screen is closed (7038, no field); recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 7038
+record = 6292
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false

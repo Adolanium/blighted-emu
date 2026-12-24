@@ -1,0 +1,99 @@
+name = "horse_shop_buy"
+action = "horse_shop_buy"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Mount-quest-572cb4716e03dda4/ledger.bin"
+connection = "942275584:0"
+from_ms = 1789833474807
+to_ms = 1789833486416
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "a mount is bought from the horse trader (interaction kind 85; mask bit 8 names the object): 2617, 3741, then 2473, 6705 and the game view; the only retail use; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 52034
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 52035
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 52049
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 317
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3741
+record = 53029
+after_frame = 322
+
+[[steps]]
+kind = "frames"
+frames = 22
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 53099
+after_frame = 344
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 53099
+after_frame = 344
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 53100
+after_frame = 344
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

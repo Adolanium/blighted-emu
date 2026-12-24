@@ -33,6 +33,7 @@ pub mod encounter_slices;
 pub mod error;
 pub mod extra_members;
 mod gatherable_states;
+pub mod hit_volumes;
 pub mod install_build;
 pub mod interaction_animations;
 pub mod invasion_forts;
@@ -76,10 +77,13 @@ pub mod structure_boxes;
 pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
+pub mod tile_ways;
 pub mod town_stations;
 pub mod tutorial_entities;
 pub mod war_forts;
 pub mod water;
+pub mod way_map;
+mod way_pads;
 pub mod world;
 
 #[cfg(all(test, feature = "local-data"))]

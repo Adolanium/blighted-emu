@@ -1,0 +1,37 @@
+name = "faction_board_open"
+action = "faction_board_open"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hivefactionquests-5b1561d0685360a4/Hivefactionquests/dtls/ledger.bin"
+connection = "2698046289472:0"
+from_ms = 1781367036860
+to_ms = 1781367037600
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a faction representative's board opens (interaction kind 51; mask bit 8 names the representative): 2617 board screen; the board is still open at the end; the talk with the same person (kind 63) ended with a 2473 of the same interaction id 151 ms before; the held run is marked for the wait for the server's missions"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 3940
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = []
+activity = "interaction"
+interaction = true
+stretch = true

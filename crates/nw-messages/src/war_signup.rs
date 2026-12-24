@@ -72,6 +72,8 @@ pub const REQUEST_MOVE_PLAYER_TYPE_INDEX: u64 = 1676;
 pub const REQUEST_KICK_PLAYER_TYPE_INDEX: u64 = 1892;
 /// Type index of `TerritoryInteractorComponentServerFacet_RequestFillRoster`.
 pub const REQUEST_FILL_ROSTER_TYPE_INDEX: u64 = 2777;
+/// Type index of the call that turns the backfill of the own army on or off.
+pub const REQUEST_SET_BACKFILL_TYPE_INDEX: u64 = 2775;
 /// Type index of `TerritoryInteractorComponentClientFacet_OnSetRosterResponseReceived`.
 pub const SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX: u64 = 2733;
 
@@ -194,6 +196,39 @@ impl CallResult {
 
     fn write(self, writer: &mut Writer) {
         writer.u8(self.result).u32(self.reason);
+    }
+}
+
+/// 2775: whether standby players take a place of the army that gets free in the war (Observed:
+/// `00` or `01` after the header in 9 of 9 retail bodies; Inferred: child 61 of the 1880 state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetBackfillMsg {
+    /// The header.
+    pub header: FacetHeader,
+    /// Whether they do.
+    pub on: bool,
+}
+
+impl SetBackfillMsg {
+    /// Decodes `body` when `type_index` is 2775; `None` otherwise.
+    pub fn decode(type_index: u64, body: &[u8]) -> Option<Result<Self, MessageError>> {
+        (type_index == REQUEST_SET_BACKFILL_TYPE_INDEX).then(|| {
+            let mut reader = Reader::new(body);
+            let call = Self {
+                header: FacetHeader::read(&mut reader)?,
+                on: reader.boolean()?,
+            };
+            reader.finish()?;
+            Ok(call)
+        })
+    }
+
+    /// The body bytes, as the client sends them.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new();
+        self.header.write(&mut writer);
+        writer.boolean(self.on);
+        writer.finish()
     }
 }
 
@@ -701,6 +736,19 @@ mod tests {
         WarSignupClientMsg::decode(type_index, &hex(&format!("{HEADER}{args}")))
             .expect("a sign-up call")
             .expect("reads")
+    }
+
+    #[test]
+    fn the_backfill_call_reads_and_writes_back() {
+        for (args, on) in [("00", false), ("01", true)] {
+            let body = hex(&format!("{HEADER}{args}"));
+            let call = SetBackfillMsg::decode(REQUEST_SET_BACKFILL_TYPE_INDEX, &body)
+                .expect("the call")
+                .expect("reads");
+            assert_eq!(call.on, on);
+            assert_eq!(call.encode(), body);
+        }
+        assert!(SetBackfillMsg::decode(REQUEST_ROSTER_TYPE_INDEX, &[]).is_none());
     }
 
     /// The retail forms of every call (`army-management`, `joining_defending_war_2`,

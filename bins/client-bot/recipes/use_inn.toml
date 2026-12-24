@@ -1,0 +1,92 @@
+name = "use_inn"
+action = "use_inn"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/A-Special-Friend-1b949b8315d0239b/ledger.bin"
+connection = "1509734368:0"
+from_ms = 1789672849959
+to_ms = 1789672855283
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "the inn screen of an innkeeper (interaction kind 70, which follows the kind 63 talk with the same innkeeper; mask bit 8 names the innkeeper): inninteractmenu opens (2617), then the player closes it (2473, 6705, 2617); recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 9103
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 9105
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 9115
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 152
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 9656
+after_frame = 156
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 9656
+after_frame = 156
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 9657
+after_frame = 156
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

@@ -1,0 +1,63 @@
+name = "storage_open"
+action = "storage_open"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_03_vaulttutorial-Friends-with-Coin/ledger.bin"
+connection = "831049904:0"
+from_ms = 1790517460761
+to_ms = 1790517461531
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a storage opens (interaction kind 26, @ui_global_storage; mask bit 8 names the object): the container screen (2617) and the loadout mark (3970); the storage is still open at the end; the held run is marked for the wait for the contents; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 436 ui_tooltip_scroll_down, 452 Player_InteractingStorage, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 578 Player_LoadoutOpen, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 452, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 4726
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 4726
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321, 344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 344, 452, 578, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 12
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = true

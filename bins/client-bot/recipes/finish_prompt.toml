@@ -1,0 +1,38 @@
+name = "finish_prompt"
+action = "finish_prompt"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0123 - New character tutorial + Storage or container items + Changing gear or loadouts/ledger.bin"
+connection = "2874413776784:0"
+from_ms = 1793845080543
+to_ms = 1793845080843
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the prompt sequence (checked by the gate)",
+]
+note = "a tutorial key prompt is finished; recorded inputs: 14 ForwardNav, 43 move_forward, 126 aim_draw, 135 aim_draw_active_virtual, 307 block_active_virtual, 416 moveforward, 466 block_depressed, 468 mount_stop, 490 rotate_character_start_hold, 542 debug_moveforward, 586 mount_stop_virtual"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6638
+record = 14895
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 43, 126, 135, 307, 416, 466, 468, 490, 542, 586]
+stretch = false

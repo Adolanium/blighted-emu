@@ -1,0 +1,39 @@
+name = "charm"
+action = "charm"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0083 - Putting gems into items + Storage or container items/ledger.bin"
+connection = "3037507071440:0"
+from_ms = 1793489802735
+to_ms = 1793489803035
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item, the charm and the perk (checked by the gate)",
+]
+note = "a perk charm goes into an item; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6983
+record = 6271
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

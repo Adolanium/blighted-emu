@@ -1,0 +1,71 @@
+name = "siege_item_use"
+action = "siege_item_use"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/08-Barnacles_and_Black_Powder-4bbc3d8cdf9d356c/EXP-Barnacles-and-Black-Powder/ledger.bin"
+connection = "1202683424:0"
+from_ms = 1792086310256
+to_ms = 1792086310572
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "an object takes an item (interaction kind 53; mask bit 8 names the object): the press, then 2473; recorded inputs: 138 mode_cycle, 380 teleport_player, 574 ui_interact_sec"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [138, 380, 574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 51916
+after_frame = 6
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

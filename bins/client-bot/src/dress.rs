@@ -36,9 +36,12 @@ pub const NEED_TIMEOUT_MS: u64 = 10_000;
 /// Time a task waits for its proof after it sent, ms.
 pub const PROOF_TIMEOUT_MS: u64 = 10_000;
 
+/// The ability of an empty slot.
+pub(crate) const EMPTY_ABILITY: u32 = 0;
+
 /// One task of the build step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Task {
+pub(crate) enum Task {
     /// Wear `item` (client item index `index`, when the table has one) in paperdoll `slot`.
     Equip {
         item: String,
@@ -47,16 +50,25 @@ enum Task {
     },
     /// Buy `nodes` of weapon `pool`, in order, and map its abilities.
     Points { pool: String, nodes: Vec<TreeNode> },
+    /// Buy `nodes` of weapon `pool`, in order, for a player that owns `owned` nodes of it, and map
+    /// the abilities among them into the slots that are free.
+    Grow {
+        pool: String,
+        owned: usize,
+        nodes: Vec<TreeNode>,
+    },
     /// Spend the attribute points by `shares`.
     Attributes { shares: Vec<(Attribute, u32)> },
 }
 
 impl Task {
     /// The task's name for a refusal.
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         match self {
             Self::Equip { item, slot, .. } => format!("equip {item} in slot {slot}"),
-            Self::Points { pool, .. } => format!("spend the points of {pool}"),
+            Self::Points { pool, .. } | Self::Grow { pool, .. } => {
+                format!("spend the points of {pool}")
+            }
             Self::Attributes { .. } => "spend the attribute points".to_owned(),
         }
     }
@@ -146,6 +158,18 @@ impl Dress {
         };
         Self {
             tasks: equips.chain(points).chain([attributes]).collect(),
+            task_ms: None,
+            waiting: None,
+            refusal: None,
+        }
+    }
+
+    /// The step of the one task `task`: something the bot does between fights
+    /// ([`crate::wardrobe::Wardrobe`]).
+    #[must_use]
+    pub(crate) fn one(task: Task) -> Self {
+        Self {
+            tasks: VecDeque::from([task]),
             task_ms: None,
             waiting: None,
             refusal: None,
@@ -268,7 +292,7 @@ fn next(task: &Task, world: &World) -> Next {
             // A bot of an earlier run with the same build owns its tree already: its abilities
             // are mapped and it spent every node its points buy (a player spends the points it
             // has, which can be fewer than the build's nodes).
-            let (_, all_mapped) = tree_burst(pool, table, nodes);
+            let (_, all_mapped) = tree_burst(pool, table, nodes, 0);
             let owned = Proof::Spent {
                 pool,
                 spent: nodes
@@ -283,7 +307,7 @@ fn next(task: &Task, world: &World) -> Next {
             if bought == 0 {
                 return Next::Wait("the weapon has no unspent points");
             }
-            let (sends, mapped) = tree_burst(pool, table, &nodes[..bought]);
+            let (sends, mapped) = tree_burst(pool, table, &nodes[..bought], 0);
             Next::Send {
                 action: SPEND_WEAPON_POINTS,
                 sends,
@@ -291,6 +315,28 @@ fn next(task: &Task, world: &World) -> Next {
                     pool,
                     spent: bought,
                     mapped,
+                },
+            }
+        }
+        Task::Grow { pool, owned, nodes } => {
+            let pool = lowercase_crc32(pool);
+            let Some(table) = world.ability_table(pool) else {
+                return Next::Wait("the weapon has no ability table");
+            };
+            let mut held = world.mapped(pool);
+            held.truncate(ABILITY_SLOTS);
+            while held.last() == Some(&EMPTY_ABILITY) {
+                held.pop();
+            }
+            let (sends, mapped) = tree_burst(pool, table, nodes, held.len());
+            held.extend(mapped);
+            Next::Send {
+                action: SPEND_WEAPON_POINTS,
+                sends,
+                proof: Proof::Spent {
+                    pool,
+                    spent: owned + nodes.len(),
+                    mapped: held,
                 },
             }
         }
@@ -313,7 +359,7 @@ fn next(task: &Task, world: &World) -> Next {
 }
 
 /// The bag slot and instance of the first stack of client item index `index` in `bag`.
-fn bag_place(bag: &[ItemRecord], index: u32) -> Option<(u32, [u8; RAW_ID_LEN])> {
+pub(crate) fn bag_place(bag: &[ItemRecord], index: u32) -> Option<(u32, [u8; RAW_ID_LEN])> {
     bag.iter()
         .enumerate()
         .find(|(_, record)| record.quantity > 0 && record.item_index == index)
@@ -322,8 +368,9 @@ fn bag_place(bag: &[ItemRecord], index: u32) -> Option<(u32, [u8; RAW_ID_LEN])> 
 
 /// The retail burst of an accepted tree for `nodes` of pool `pool` (ability table `table`):
 /// a 1112 for each node; after an ability's 1112 a 2701 into the next free slot, while one is
-/// free; a 2857 after the last node of each row. Also the abilities mapped, in slot order.
-fn tree_burst(pool: u32, table: u16, nodes: &[TreeNode]) -> (Vec<OwnSend>, Vec<u32>) {
+/// free; a 2857 after the last node of each row. The first `held` slots hold abilities already.
+/// Also the abilities mapped, in slot order.
+fn tree_burst(pool: u32, table: u16, nodes: &[TreeNode], held: usize) -> (Vec<OwnSend>, Vec<u32>) {
     let mut sends = Vec::new();
     let mut mapped = Vec::new();
     for (at, node) in nodes.iter().enumerate() {
@@ -332,12 +379,12 @@ fn tree_burst(pool: u32, table: u16, nodes: &[TreeNode]) -> (Vec<OwnSend>, Vec<u
             type_index: ASSIGN_POOL_POINTS_TYPE_INDEX,
             fill: Some(Fill::Point { pool, point }),
         });
-        if node.active && mapped.len() < ABILITY_SLOTS {
+        if node.active && held + mapped.len() < ABILITY_SLOTS {
             sends.push(OwnSend {
                 type_index: CHANGE_MAPPED_ABILITY_TYPE_INDEX,
                 fill: Some(Fill::Mapped {
                     table,
-                    slot: u32::try_from(mapped.len()).unwrap_or_default(),
+                    slot: u32::try_from(held + mapped.len()).unwrap_or_default(),
                     ability: point,
                 }),
             });
@@ -403,6 +450,8 @@ mod tests {
             tree,
             row,
             active,
+            heals: false,
+            cooldown_s: 0,
             requires: None,
         }
     }
@@ -423,7 +472,7 @@ mod tests {
             node("e", 1, 0, true),
             node("f", 1, 1, true),
         ];
-        let (sends, mapped) = tree_burst(POOL, TABLE, &nodes);
+        let (sends, mapped) = tree_burst(POOL, TABLE, &nodes, 0);
         assert_eq!(
             type_order(&sends),
             [

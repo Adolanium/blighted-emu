@@ -1,0 +1,39 @@
+name = "loadout_remove_all"
+action = "loadout_remove_all"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Equipment-bafbfecd6064ed91/Hive Equipment/dtls/ledger.bin"
+connection = "2506450541648:0"
+from_ms = 1782815992809
+to_ms = 1782815993109
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item key (checked by the gate)",
+]
+note = "an item leaves every gear set; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5443
+record = 25264
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

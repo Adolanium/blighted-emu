@@ -106,7 +106,7 @@ impl Looter {
                     interaction,
                 },
             )],
-            left_out: Vec::new(),
+            ..Choices::default()
         }
     }
 }

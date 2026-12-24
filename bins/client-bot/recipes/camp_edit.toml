@@ -1,0 +1,72 @@
+name = "camp_edit"
+action = "camp_edit"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_camping-f78a4ad5ebd63083/Hive camping/dtls/ledger.bin"
+connection = "1855309918768:0"
+from_ms = 1782809458053
+to_ms = 1782809458200
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "the skin screen of the own camp opens (interaction kind 79; mask bit 8 names the object); the screen is still open at the end; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5302
+record = 7972
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 7974
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false

@@ -1,0 +1,39 @@
+name = "war_signup_list"
+action = "war_signup_list"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/CK_won_offensive_war-f95870b763236f38/CK_offensive_war/dtls/ledger.bin"
+connection = "2824817379808:0"
+from_ms = 1785437560859
+to_ms = 1785437561159
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the page (checked by the gate)",
+]
+note = "a page of the war signup list is read; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2767
+record = 43996
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

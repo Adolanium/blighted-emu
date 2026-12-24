@@ -1,0 +1,39 @@
+name = "war_move"
+action = "war_move"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0089 - War or invasion sign-up and roster + Fast travel/ledger.bin"
+connection = "2589746809344:0"
+from_ms = 1793942742111
+to_ms = 1793942742411
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a player moves in the war roster; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1676
+record = 10226
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

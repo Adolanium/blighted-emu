@@ -1,0 +1,44 @@
+name = "house_travel"
+action = "house_travel"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0050 - Removing furniture or giving up a house + House taxes + Character server transfer/ledger.bin"
+connection = "2479312679712:0"
+from_ms = 1793932747615
+to_ms = 1793932747825
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the plot: id, facet entity and target (checked by the gate)",
+]
+note = "a fast travel to the own house from the map; the map closes; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3712
+record = 15675
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 15679
+after_frame = 2

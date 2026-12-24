@@ -44,6 +44,17 @@ pub enum ToolError {
     /// A catacombs tile does not read, or the tile file cannot be written.
     #[error(transparent)]
     CatacombTiles(#[from] nw_world::catacomb_tiles::CatacombTilesError),
+    /// The collision file of the catacombs level holds none of its tiles.
+    #[error(
+        "the collision file of the catacombs level holds no tile: run `content-tool catacomb-tiles`"
+    )]
+    NoTileSolids,
+    /// A way map does not write.
+    #[error(transparent)]
+    WayMap(#[from] nw_formats::way_map::WayMapError),
+    /// The town station table does not read.
+    #[error(transparent)]
+    TownStations(#[from] nw_content::town_stations::TownStationsError),
     /// The dungeon script file cannot be read or written.
     #[error(transparent)]
     DungeonScriptFile(#[from] nw_world::dungeon_scripts::DungeonScriptsError),

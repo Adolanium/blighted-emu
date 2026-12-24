@@ -1,0 +1,84 @@
+name = "watch_cutscene"
+action = "watch_cutscene"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator/ledger.bin"
+connection = "952094720:0"
+from_ms = 1796058193590
+to_ms = 1796058197464
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back; the bot fills the scene of 6703 and 6706",
+]
+note = "a cutscene: the ask (6703), its screen (2617), its start (6706), the game view (2617) and its end (6705); the start follows the server's grant 6707, 80 ms after the ask, and the recorded pause stays; no interaction; recorded inputs: 14 ForwardNav, 43 move_forward, 416 moveforward, 542 debug_moveforward"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 533983
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 6703
+record = 533983
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 43, 416, 542]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 533992
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6706
+record = 533993
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 109
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 534276
+after_frame = 111
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 534277
+after_frame = 111
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

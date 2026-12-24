@@ -1,0 +1,39 @@
+name = "salvage_class"
+action = "salvage_class"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261002-184508-050-fc1438439b82584a/20261002-184508-050/dtls/ledger.bin"
+connection = "1601551321472:0"
+from_ms = 1790964298491
+to_ms = 1790964298791
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item class and the rarities (checked by the gate)",
+]
+note = "every bag item of one class is salvaged from the open inventory; the first number (container): its meaning is Unknown, 1 in 31 of 31 bodies of 13 ledgers, sent as recorded; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 439, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6024
+record = 471550
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

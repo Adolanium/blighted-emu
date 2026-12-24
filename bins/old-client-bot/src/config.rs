@@ -411,6 +411,7 @@ impl BotConfig {
             udp_buffer_bytes: swarm.udp_buffer_bytes,
             // the old bot ends a run when the server closes it
             reconnect: false,
+            relog_after: None,
         })
     }
 }

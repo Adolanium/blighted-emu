@@ -1,0 +1,39 @@
+name = "respec_mastery"
+action = "respec_mastery"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261003-212544-492-39f0f1fc43156024/20261003-212544-492/dtls/ledger.bin"
+connection = "1504964748768:0"
+from_ms = 1791055566570
+to_ms = 1791055566870
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the ability table (checked by the gate)",
+]
+note = "the weapon mastery points of one weapon are reset; the last byte: its meaning is Unknown, 0 in 47 of 47 bodies of 20 ledgers, sent as recorded; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 186
+record = 2086
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

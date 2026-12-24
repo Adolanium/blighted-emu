@@ -1,0 +1,46 @@
+name = "pvp_flag"
+action = "pvp_flag"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/pvp_toogle-e4570cbf429b0169/dtls/ledger.bin"
+connection = "2273443569888:0"
+from_ms = 1781568442850
+to_ms = 1781568443150
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the player-against-player flag is switched (2525, no field); recorded inputs: 273 togglePvpFlag, 311 cycleui"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [273, 311]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2525
+record = 5525
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

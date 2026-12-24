@@ -22,6 +22,8 @@ use reqwest::Client;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::store::Catalog;
+
 /// Check: 99 % of the ticks took at most one tick.
 pub const TICKS_FAST: &str = "tick p99 within one tick";
 /// Check: no sim refused a move.
@@ -94,6 +96,8 @@ pub struct FleetSettings {
     /// Whether a bot that the server closed, or whose run failed, logs in again while its time
     /// in the world lasts ([`RECONNECT_PAUSE`]).
     pub reconnect: bool,
+    /// How long a bot stays in the game before it logs out and in again; `None`: to the end.
+    pub relog_after: Option<Duration>,
 }
 
 /// The pause from a closed connection, or a failed login, to the next login of a bot that
@@ -112,6 +116,14 @@ pub trait FleetBot: Send + 'static {
     /// answer names one). A bot that needs no character id ignores it.
     fn admitted(&mut self, _character: Option<&str>) {}
 
+    /// Whether the bot wants the offers of the store ([`Self::read_store`]).
+    fn wants_store(&self) -> bool {
+        false
+    }
+
+    /// The offers of the store, or why the client got none.
+    fn read_store(&mut self, _store: Result<Catalog, String>) {}
+
     /// One tick of the REP run, `since` the registration.
     ///
     /// # Errors
@@ -127,6 +139,11 @@ pub trait FleetBot: Send + 'static {
     /// The connection ended (`why`) and the bot logs in again: it starts from a new world, as
     /// a client that came back. A bot that keeps nothing ignores it.
     fn reconnecting(&mut self, _why: &str) {}
+
+    /// Whether the bot stopped itself: it reports and does not log in again.
+    fn stopped(&self) -> bool {
+        false
+    }
 
     /// The report of a run that ended.
     fn report(self, outcome: &RepOutcome) -> Self::Report;
@@ -239,6 +256,17 @@ pub struct FleetRun<R> {
     pub sims: SimTotals,
     /// Metrics pages that could not be read, before and after the run.
     pub unread_metrics: usize,
+}
+
+impl<R> FleetRun<R> {
+    /// The checks of the sims, read from `metrics_urls`; none with no page asked, for a run
+    /// without metrics says nothing of the sims.
+    pub fn sim_checks(&self, metrics_urls: &[String]) -> Vec<Check> {
+        if metrics_urls.is_empty() {
+            return Vec::new();
+        }
+        self.sims.checks(self.unread_metrics, metrics_urls).into()
+    }
 }
 
 /// How many bots stopped with each error, by error text.
@@ -390,9 +418,21 @@ async fn run_bot<B: FleetBot>(
                 ends.saturating_duration_since(Instant::now())
             })),
         };
+        let (this_hold, relogs) = match (this_hold, fleet.relog_after) {
+            (Hold::For(left), Some(stay)) if stay + RECONNECT_PAUSE < left => {
+                (Hold::For(stay), true)
+            }
+            (hold, _) => (hold, false),
+        };
         let ran =
             connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
+        if bot.stopped() {
+            return bot.report(&ran.unwrap_or_default());
+        }
         let why = match after_run(ran, fleet.reconnect, !got_in) {
+            AfterRun::Report(outcome) if relogs && !outcome.closed_by_server => {
+                LOGGED_OUT.to_owned()
+            }
             AfterRun::Report(outcome) => return bot.report(&outcome),
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
@@ -411,6 +451,9 @@ async fn run_bot<B: FleetBot>(
 
 /// The reason a bot logs in again after a connection the server closed.
 pub const CLOSED_BY_SERVER: &str = "closed by the server";
+
+/// The reason after a logout of its own.
+pub const LOGGED_OUT: &str = "logged out";
 
 /// What a bot does after one connection.
 #[derive(Debug)]
@@ -461,6 +504,15 @@ async fn connect_and_run<B: FleetBot>(
         .await
         .map_err(|error| error.to_string())?;
     bot.admitted(admission.token.character_id.as_deref());
+    if bot.wants_store() {
+        let store = match &admission.token.persona_id {
+            Some(persona) => Catalog::load(http, &fleet.game_url, persona)
+                .await
+                .map_err(|error| format!("the store was not read: {}", error.without_url())),
+            None => Err("the login answer names no persona".to_owned()),
+        };
+        bot.read_store(store);
+    }
     let client = new_client(login_token(&admission.token)).map_err(|error| error.to_string())?;
     let socket = socket(fleet.udp_buffer_bytes).map_err(|error| error.to_string())?;
     run_rep_on(
@@ -539,6 +591,7 @@ pub mod test_support {
             metrics_urls: vec!["http://127.0.0.1:9102/metrics".to_owned()],
             udp_buffer_bytes: 1 << 20,
             reconnect: false,
+            relog_after: None,
         }
     }
 }
@@ -550,6 +603,25 @@ mod tests {
 
     use super::test_support::test_fleet;
     use super::*;
+
+    #[test]
+    fn a_run_with_no_metrics_page_has_no_check_of_the_sims() {
+        let run = |unread_metrics| FleetRun::<()> {
+            unread_metrics,
+            ..FleetRun::default()
+        };
+        assert!(run(0).sim_checks(&[]).is_empty());
+        let urls = ["http://127.0.0.1:1/metrics".to_owned()];
+        let read = |unread| {
+            run(unread)
+                .sim_checks(&urls)
+                .into_iter()
+                .find(|check| check.name == METRICS_READ)
+                .map(|check| check.passed)
+        };
+        assert_eq!(read(0), Some(true));
+        assert_eq!(read(1), Some(false));
+    }
 
     #[test]
     fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_failure_once_in() {

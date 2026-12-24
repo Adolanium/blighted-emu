@@ -1,0 +1,50 @@
+name = "use_device"
+action = "use_device"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures og/Open World - file-sharing - HATCHET - BOW cap [1528781052771041292].html_Files/ledger-b8d20d480257f6d3.bin"
+connection = "2651606896848:0"
+from_ms = 1784559768984
+to_ms = 1784559769794
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the held use of a device (interaction kind 67; the brain names the object and the kind, mask bit 8): the key is held for 15 frames, the interaction goes out in the input frames, and no other message goes out; kinds 73 (35 of 36 uses), 82 (all 49) and 67 (127 of 134) send none; kind 33 with a hold sends none (8 uses); recorded inputs: 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false

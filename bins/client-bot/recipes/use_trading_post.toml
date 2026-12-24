@@ -1,0 +1,99 @@
+name = "use_trading_post"
+action = "use_trading_post"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/tradepost_post_sell_cancel_buyorder_sellor-fc00b8ed644d1805/tradepost_post_sell_cancel_buyorder_sellorder/dtls/ledger.bin"
+connection = "1985941323104:0"
+from_ms = 1781362762799
+to_ms = 1781362765659
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate); the bot fills the search or leaves it out",
+]
+note = "a trading post opens and closes with no contract made (interaction kind 21; mask bit 8 names the post): 2617 contracts, the search the screen makes when it opens (832), 2473 and the game view; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 239 pvp_spectatorcam_return_to_self, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 377 ui_cancel, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 39766
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 832
+record = 39805
+after_frame = 10
+
+[[steps]]
+kind = "frames"
+frames = 44
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 39998
+after_frame = 54
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 39999
+after_frame = 55
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

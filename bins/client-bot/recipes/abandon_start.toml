@@ -1,0 +1,39 @@
+name = "abandon_start"
+action = "abandon_start"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0029 - Entering an expedition, trial or arena + Queue for a game mode + Turning PvP on or off/ledger.bin"
+connection = "3032315767984:0"
+from_ms = 1794131834293
+to_ms = 1794131834593
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a vote to leave the match starts; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6305
+record = 60193
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

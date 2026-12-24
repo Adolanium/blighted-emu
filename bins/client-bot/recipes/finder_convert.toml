@@ -1,0 +1,39 @@
+name = "finder_convert"
+action = "finder_convert"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0046 - Entering an expedition, trial or arena + Group finder + Group invites/ledger.bin"
+connection = "2114627487808:0"
+from_ms = 1793925485110
+to_ms = 1793925485410
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the group finder group becomes a group (4723, no field); recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4723
+record = 7677
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

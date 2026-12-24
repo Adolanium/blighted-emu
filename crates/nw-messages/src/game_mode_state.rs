@@ -10,7 +10,8 @@
 //!   and values, its timers, the empty global affliction data and the linked mode 0;
 //! - a later state holds the children that changed: a list in its full form with its new
 //!   version (the timers and the values of a duel), or the changed elements of a list (one
-//!   participant's status).
+//!   participant's status), or the changed entries of the values and the timers
+//!   ([`GameModeChanges`]).
 //!
 //! - the state of a catacombs run (retail `CATACOMBS2` 17.409 s) also holds the map of its
 //!   generated level (children 23 to 28, [`GeneratedMap`]): the map origin and the tile size,
@@ -25,7 +26,8 @@
 //! The sim writes this state; the captures' own states read through the member table.
 
 use crate::afflictions::GlobalAffliction;
-use crate::items::FullList;
+use crate::items::{FULL_FORM, FullList};
+use crate::keyed_list::{MapChange, read_changes, write_changes};
 use crate::list_delta::{ReplicatedList, write_child};
 use crate::slots::{SLOT_0, read_slot_byte, read_wide_children, write_known_wide_children};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
@@ -160,6 +162,29 @@ pub struct GameModeState {
     pub linked_mode: Option<u8>,
 }
 
+/// The changed entries of a later state's `values` and `syncedTimers` (Observed: capture the
+/// flag, Outpost Rush and arena matches; `CTF01` 535.957 s on). An empty list is not sent. A
+/// changed value is a wide prefixed integer; the full form holds a fixed 64-bit one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameModeChanges {
+    /// The changes of child 10, `values`.
+    pub values: Vec<MapChange<u32, u64>>,
+    /// The changes of child 11, `syncedTimers`.
+    pub timers: Vec<MapChange<u32, u64>>,
+}
+
+fn write_changed(writer: &mut Writer, changes: &[MapChange<u32, u64>]) -> Result<(), MessageError> {
+    write_changes(writer, changes, |writer, value| {
+        writer.wide_prefixed(*value);
+        Ok(())
+    })
+}
+
+/// Whether the map child that comes next is in its change form.
+fn is_changed(reader: &Reader<'_>) -> Result<bool, MessageError> {
+    Ok(Reader::new(reader.rest()).wide_prefixed()? != FULL_FORM)
+}
+
 fn write_keyed(writer: &mut Writer, (key, value): &Keyed) {
     writer.u32(*key).u64(*value);
 }
@@ -180,6 +205,17 @@ fn write_keyed_list(
     })
 }
 
+/// Reads the slot of a state; `read_child` reads each child it holds.
+fn read_state(
+    reader: &mut Reader<'_>,
+    read_child: impl FnMut(&mut Reader<'_>, u8) -> Result<(), MessageError>,
+) -> Result<(), MessageError> {
+    if read_slot_byte(reader, FIELD, SLOTS)? != 0 {
+        read_wide_children(reader, FIELD, CHILDREN, read_child)?;
+    }
+    Ok(())
+}
+
 impl GameModeState {
     /// Writes the state for the bundle path.
     ///
@@ -187,6 +223,20 @@ impl GameModeState {
     ///
     /// Returns [`MessageError`] when a list does not write.
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+        self.write_changes(&GameModeChanges::default(), writer)
+    }
+
+    /// Writes the state with the changed entries `changes`; a changed child takes the place of
+    /// its full form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a list does not write.
+    pub fn write_changes(
+        &self,
+        changes: &GameModeChanges,
+        writer: &mut Writer,
+    ) -> Result<(), MessageError> {
         let present = [
             (SCRIPT_STATE_CHILD, self.script_state.is_some()),
             (SPAWNED_CHILD, self.spawned.is_some()),
@@ -197,8 +247,14 @@ impl GameModeState {
             (TEAMS_CHILD, self.teams.is_some()),
             (CHARACTERS_CHILD, self.characters.is_some()),
             (RAIDS_CHILD, self.raids.is_some()),
-            (VALUES_CHILD, self.values.is_some()),
-            (TIMERS_CHILD, self.timers.is_some()),
+            (
+                VALUES_CHILD,
+                self.values.is_some() || !changes.values.is_empty(),
+            ),
+            (
+                TIMERS_CHILD,
+                self.timers.is_some() || !changes.timers.is_empty(),
+            ),
             (
                 AFFLICTION_CHILD,
                 self.no_affliction || self.affliction.is_some(),
@@ -265,6 +321,12 @@ impl GameModeState {
                 RAIDS_CHILD => write_child(writer, self.raids.as_ref(), |writer, raid| {
                     writer.u64(*raid);
                 }),
+                VALUES_CHILD if !changes.values.is_empty() => {
+                    write_changed(writer, &changes.values)
+                }
+                TIMERS_CHILD if !changes.timers.is_empty() => {
+                    write_changed(writer, &changes.timers)
+                }
                 VALUES_CHILD => write_keyed_list(writer, self.values.as_ref()),
                 TIMERS_CHILD => write_keyed_list(writer, self.timers.as_ref()),
                 AFFLICTION_CHILD => {
@@ -333,16 +395,36 @@ impl GameModeState {
     /// # Errors
     ///
     /// Returns [`MessageError`] when the body ends early, sets a slot or child the class does not
-    /// have, or a participant's character id is not in its raw form.
+    /// have, holds changed values or timers ([`Self::read_changes`] reads them), or a
+    /// participant's character id is not in its raw form.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut state = Self::default();
-        if read_slot_byte(reader, FIELD, SLOTS)? == 0 {
-            return Ok(state);
-        }
-        read_wide_children(reader, FIELD, CHILDREN, |reader, child| {
-            state.read_child(reader, child)
-        })?;
+        read_state(reader, |reader, child| state.read_child(reader, child))?;
         Ok(state)
+    }
+
+    /// Reads a state whose values and timers are in either form: the state with its full
+    /// children, and the changed entries. The inverse of [`Self::write_changes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`], but for the changed values and timers.
+    pub fn read_changes(reader: &mut Reader<'_>) -> Result<(Self, GameModeChanges), MessageError> {
+        let mut state = Self::default();
+        let mut changes = GameModeChanges::default();
+        read_state(reader, |reader, child| {
+            let changed = match child {
+                VALUES_CHILD => &mut changes.values,
+                TIMERS_CHILD => &mut changes.timers,
+                _ => return state.read_child(reader, child),
+            };
+            if !is_changed(reader)? {
+                return state.read_child(reader, child);
+            }
+            *changed = read_changes(reader, |reader| reader.wide_prefixed())?;
+            Ok(())
+        })?;
+        Ok((state, changes))
     }
 
     /// Reads child `child` of the slot into this state.
@@ -512,6 +594,81 @@ mod tests {
         ]
         .concat();
         assert_eq!(hex(&first), expected);
+    }
+
+    fn bytes_of(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("a hex byte"))
+            .collect()
+    }
+
+    /// The state and the changes of the retail body `body`, which write the same bytes back.
+    fn changes_of(body: &str) -> (GameModeState, GameModeChanges) {
+        let bytes = bytes_of(body);
+        let mut reader = Reader::new(&bytes);
+        let (state, changes) = GameModeState::read_changes(&mut reader).expect("the body reads");
+        reader.finish().expect("the read uses every byte");
+        let mut writer = Writer::new();
+        state
+            .write_changes(&changes, &mut writer)
+            .expect("the body writes");
+        assert_eq!(writer.finish(), bytes);
+        assert!(
+            GameModeState::read(&mut Reader::new(&bytes)).is_err(),
+            "the full reader refuses a change"
+        );
+        (state, changes)
+    }
+
+    fn change(key: u32, version: u64, value: Option<u64>) -> MapChange<u32, u64> {
+        MapChange {
+            key,
+            version: Some(version),
+            value,
+        }
+    }
+
+    /// Retail `CTF01` at 561.820 s: a carrier drops the red flag. Three values change, two
+    /// timers are set and one is removed.
+    #[test]
+    fn a_retail_change_of_values_and_timers_writes_the_same_bytes() {
+        const DROPPED: u64 = 2;
+        const NO_HOLDER: u64 = 0xffff_ffff;
+        let (state, changes) = changes_of(concat!(
+            "0180180307b9493120011c00f5c0e5d2010002f870d9720100f7ffffff1f",
+            "03050e7b3c84011cfa88dc123631e0f436030100cf6b25c10100fbfcca123631",
+        ));
+        assert_eq!(state, GameModeState::default());
+        assert_eq!(
+            changes.values,
+            [
+                change(0xb949_3120, 0x1c, Some(0)),
+                change(0xf5c0_e5d2, 0, Some(DROPPED)),
+                change(0xf870_d972, 0, Some(NO_HOLDER)),
+            ]
+        );
+        assert_eq!(
+            changes.timers,
+            [
+                change(0x0e7b_3c84, 0x1c, Some(845_442_413_090)),
+                change(0xe0f4_3603, 0, None),
+                change(0xcf6b_25c1, 0, Some(845_442_395_123)),
+            ]
+        );
+    }
+
+    /// Retail `arena-4165c8761c29c499` at 159.741 s: the match ends and names the winning team
+    /// (`WinningTeamIdx`, the key of a duel's end value).
+    #[test]
+    fn a_retail_change_names_the_winning_team_of_an_arena_match() {
+        let (state, changes) = changes_of(concat!(
+            "018102180203b08a6e7b011800428ad20201000100011801",
+            "ca4834d9000000c431c7d821",
+        ));
+        assert_eq!(state.script_state, Some(2));
+        assert_eq!(changes.values[1], change(END_VALUE, 0, Some(1)));
+        assert!(state.timers.is_some() && changes.timers.is_empty());
     }
 
     #[test]

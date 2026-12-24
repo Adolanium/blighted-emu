@@ -1,0 +1,180 @@
+name = "house_enter"
+action = "house_enter"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_house_plot-e0f6b2e4e4eafb56/Hive house plot/dtls/ledger.bin"
+connection = "2178399879616:0"
+from_ms = 1782815046970
+to_ms = 1782815049142
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "the plot screen opens and the player enters the own house (interaction kind 58; mask bit 8 names the object): 3717, 2617, then 544 with the plot, 2473 and the game view; recorded inputs: 107 rotate_yaw_mouse, 138 mode_cycle, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 574 ui_interact_sec, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [138, 574]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3717
+record = 11590
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 11590
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 574]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 10
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 544
+record = 11772
+after_frame = 42
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 11772
+after_frame = 42
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 11772
+after_frame = 42

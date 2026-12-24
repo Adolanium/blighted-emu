@@ -71,6 +71,9 @@ pub const CONTRACT_ENTITY_IDS: usize = 6;
 pub const INVALID_ENTITY_ID: u64 = 0x0000_0000_ffff_ffff;
 /// The participant type of no participant (`-1`; every retail event participant).
 pub const NO_PARTICIPANT_TYPE: u32 = u32::MAX;
+/// The participant type of a character (retail: 0 in each 2556 a client sent for its own
+/// contracts).
+pub const CHARACTER_PARTICIPANT_TYPE: u32 = 0;
 /// The status and role of the invalid event (`-1`, retail).
 pub const INVALID_EVENT_FIELD: u32 = u32::MAX;
 /// The marker of a set participant event (`01 00` on every retail event of a contract; the

@@ -1,0 +1,132 @@
+name = "mount_dye"
+action = "mount_dye"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hivemountdyes-67c2875f78f1ac9c/Hivemountdyes/dtls/ledger.bin"
+connection = "2149004863584:0"
+from_ms = 1781419098952
+to_ms = 1781419099252
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back; the bot fills the mount and its colors (6026) (checked by the gate)",
+]
+note = "the mount gets new colors (6026), then the dye screen closes (3970, 6463, 6105, 6392, 6486, 6066) and the next screens open (2617); recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6026
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6463
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6105
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6392
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6486
+record = 6607
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 6609
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6066
+record = 6609
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6609
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 6066
+record = 6609
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 6611
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

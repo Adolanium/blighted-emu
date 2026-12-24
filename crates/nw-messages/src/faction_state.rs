@@ -27,13 +27,16 @@
 //! ([`MemberState::Recorded`]): the bundle walk passes the class by its layout.
 
 use crate::payload::{BundleMember, MemberState};
-use crate::slots::{children_mask, write_children};
-use crate::wire::{MessageError, Writer};
+use crate::slots::{children_mask, read_children, read_slot_byte, write_children};
+use crate::wire::{MessageError, Reader, Writer};
 
 /// `MB::FactionComponentReplicatedState`.
 pub const FACTION_TYPE_INDEX: u64 = 3152;
 /// The own component of the state.
 pub const FACTION_COMPONENT: u64 = 49;
+const FIELD: &str = "faction";
+/// The slots of the class.
+const SLOTS: u8 = 3;
 /// Slot byte bit of slot 1 (the owner's).
 const OWNER_SLOT: u8 = 0x02;
 /// Slot byte bit of slot 2 (the public one).
@@ -174,6 +177,43 @@ impl FactionStateChange {
         Ok(writer.finish())
     }
 
+    /// `faction` of the recorded state `body` ([`FACTION_TYPE_INDEX`]); `None` when it sends none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body ends early or sets another slot or child.
+    pub fn faction_in(body: &[u8]) -> Result<Option<u8>, MessageError> {
+        let mut reader = Reader::new(body);
+        let slots = read_slot_byte(&mut reader, FIELD, SLOTS)?;
+        if slots & OWNER_SLOT != 0 {
+            read_children(&mut reader, FIELD, OWNER_CHILDREN, |reader, child| {
+                match child {
+                    PVP_PENDING_END_CHILD | CHANGED_AT_CHILD | FFA_PENDING_END_CHILD => {
+                        reader.u64()?;
+                    }
+                    CHANGES_CHILD => {
+                        reader.u16()?;
+                    }
+                    _ => {
+                        reader.u8()?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let mut faction = None;
+        if slots & PUBLIC_SLOT != 0 {
+            read_children(&mut reader, FIELD, PUBLIC_CHILDREN, |reader, child| {
+                let value = reader.u8()?;
+                if child == FACTION_CHILD {
+                    faction = Some(value);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(faction)
+    }
+
     /// The own member of the change.
     ///
     /// # Errors
@@ -300,6 +340,19 @@ impl FactionChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The retail bodies of the module doc: the first join, a switch, and two logins.
+    #[test]
+    fn the_faction_reads_from_the_retail_bodies() {
+        let read = |body: &[u8]| FactionStateChange::faction_in(body).expect("reads");
+        assert_eq!(read(&[0x04, 0x01, 0x03]), Some(3));
+        assert_eq!(
+            read(&[0x06, 0x18, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 1, 1]),
+            Some(1)
+        );
+        assert_eq!(read(&[0x06, 0x41, 0, 0, 0x0b, 2, 0, 0]), Some(2));
+        assert_eq!(read(&[0x04, 0x0a, 0, 0]), None);
+    }
 
     #[test]
     fn a_join_and_a_switch_are_the_retail_bodies() {

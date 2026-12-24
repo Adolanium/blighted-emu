@@ -1,0 +1,39 @@
+name = "song_note_6"
+action = "song_note_6"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0069 - Playing music + Trade between players + Sending a player invite (duel or trade)/ledger.bin"
+connection = "1998783600576:0"
+from_ms = 1795857643538
+to_ms = 1795857643748
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the note, the key and the time (checked by the gate)",
+]
+note = "the note of key 6 is played (the 4892 of the capture names key 6); recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 168 musicnote_chord_1, 344 PlayerActionMapDisabled, 439 rotate_character, 442 selectplayer"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 168, 344, 442]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4892
+record = 32216
+after_frame = 3

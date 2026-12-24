@@ -35,6 +35,7 @@ use std::time::Duration;
 
 pub use crate::client_keys::GAMEPAD_FLAG_BIT;
 use crate::client_keys::{ClientControls, ClientKey};
+use crate::entity_ids::facet_of_raw_id;
 use crate::position::{height_from_raw, height_to_raw};
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
 
@@ -72,7 +73,7 @@ pub const ELEMENT_LENS: [usize; 3] = [104, 192, 96];
 /// Binary16 values of row 11.
 const ROW_11_VALUES: usize = 3;
 /// The emote id of row 15 that names no emote (a full record carries it).
-const NO_EMOTE: u32 = 0;
+pub const NO_EMOTE: u32 = 0;
 /// The cursor of the rows after bit 8.
 const FIRST_CURSOR: u32 = 9;
 /// The cursor after row 2.
@@ -314,6 +315,9 @@ pub const TOWN_BOARD_KIND: u8 = 51;
 /// The interaction name of a town project board (the same retail capture). A faction
 /// representative's board has the same kind and the representative's NPC name.
 pub const TOWN_BOARD_NAME: &[u8] = b"@ui_territory_board_town_project";
+/// The interaction kind of a door that puts the player who uses it on its other side
+/// (`TeleportToOtherSideOfDoor`).
+pub const DOOR_PASS_KIND: u8 = 67;
 /// The interaction kind of a revive of a downed player (the client's `InteractionUIActions`
 /// value 30, `RevivePlayer`, registered by `FUN_1435eaa20`).
 pub const REVIVE_PLAYER_KIND: u8 = 30;
@@ -1366,6 +1370,17 @@ impl InputRecord {
         };
         record.mask = record.mask_of_fields(Carried::default());
         record
+    }
+
+    /// This record locked on the target with the raw id `target`, at the point `point` of its
+    /// body: the flag bit that gates row 3, and the row (Observed: `own/target-lock-test`, in
+    /// each frame while the lock is on; the row's number is the target's facet entity).
+    #[must_use]
+    pub fn locked_on(mut self, target: [u8; RAW_ID_LEN], point: InputPosition) -> Self {
+        self.bit_0 = Some(self.bit_0.unwrap_or_default() | 1 << PREFIX_ROW_3);
+        self.row_3_position = Some(point);
+        self.row_3_id = Some((target, facet_of_raw_id(&target)));
+        self
     }
 
     /// Record `counter` of a client whose controls are `controls` after its record `before`,
@@ -2932,6 +2947,37 @@ mod tests {
         };
         assert_eq!(locked.lock_target(), Some(MOB));
         assert_eq!(InputRecord::default().lock_target(), None);
+    }
+
+    #[test]
+    fn a_locked_record_reads_back_in_a_history_with_records_that_are_not_locked() {
+        const TARGET: [u8; RAW_ID_LEN] = [0x32; RAW_ID_LEN];
+        let point = InputPosition::from_metres(7_362.9, 5_324.4, 73.2).expect("a finite place");
+        let rest = ClientControls::new(InputDevice::Keys);
+        let free = |counter| InputRecord::of_controls(counter, &rest, &rest);
+        let locked = |counter| free(counter).locked_on(TARGET, point);
+        // The flag bit says whether a record is locked: without it the row is not on the wire,
+        // and the copied one means nothing.
+        let row_of = |record: &InputRecord| {
+            let flags = record.bit_0.expect("each record has its flags");
+            (flags & 1 << PREFIX_ROW_3 != 0).then_some((record.row_3_position, record.row_3_id))
+        };
+        for records in [
+            vec![locked(3), locked(2), free(1)],
+            vec![free(3), locked(2)],
+        ] {
+            let rows: Vec<_> = records.iter().map(row_of).collect();
+            let input = ClientInputMsg::history(records);
+            let read = ClientInputMsg::decode(&input.encode().expect("encodes")).expect("reads");
+            let filled = read.filled_records();
+            let read_rows: Vec<_> = filled.iter().map(row_of).collect();
+            assert_eq!(read_rows, rows);
+        }
+        assert_eq!(
+            locked(1).row_3_id,
+            Some((TARGET, 0x3232_3232_3232_3232)),
+            "the number is the facet entity"
+        );
     }
 
     #[test]

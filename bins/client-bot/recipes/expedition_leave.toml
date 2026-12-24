@@ -1,0 +1,48 @@
+name = "expedition_leave"
+action = "expedition_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/05-Garden_of_Genesis-58d803fc3701e708/EXP-Garden-of-Genesis/ledger.bin"
+connection = "2224433392:0"
+from_ms = 1792949212584
+to_ms = 1792949212720
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "the exit of an expedition (interaction kind 74; mask bit 8 names the object): 3309 with the instance id in the frame of the press (7 of 63 uses); recorded inputs: 321 move_up"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3309
+record = 63909
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false

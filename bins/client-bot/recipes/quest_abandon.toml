@@ -1,0 +1,38 @@
+name = "quest_abandon"
+action = "quest_abandon"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0038 - Faction missions + Visiting a house + Combat/ledger.bin"
+connection = "2727270038000:0"
+from_ms = 1793772104726
+to_ms = 1793772105026
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the quest (checked by the gate)",
+]
+note = "a running quest is dropped; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3836
+record = 18229
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false

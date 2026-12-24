@@ -1,0 +1,39 @@
+name = "storage_take"
+action = "storage_take"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/drop_equipped_item-b03532be2b563865/drop_equipped_item/dtls/ledger.bin"
+connection = "1405480841456:0"
+from_ms = 1783362638101
+to_ms = 1783362638401
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the container, the stack and the quantity (checked by the gate)",
+]
+note = "one stack goes from the open storage to the bag; the interaction stays open before and after; recorded inputs: 344 PlayerActionMapDisabled, 452 Player_InteractingStorage, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2942
+record = 3473
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false

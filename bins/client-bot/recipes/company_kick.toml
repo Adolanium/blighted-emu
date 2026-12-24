@@ -1,0 +1,39 @@
+name = "company_kick"
+action = "company_kick"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/ranks-rights-compagny-3c53f9ed2cc46577/ranks-rights-compagny/dtls/ledger.bin"
+connection = "1729708446784:0"
+from_ms = 1782905280884
+to_ms = 1782905281184
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a member is removed from the company; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2485
+record = 5677
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

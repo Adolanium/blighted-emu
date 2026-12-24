@@ -1,0 +1,48 @@
+name = "queue_leave"
+action = "queue_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3_arena_group_2-de58623493a50878/3v3_arena_group_2/dtls/ledger.bin"
+connection = "2231615508256:0"
+from_ms = 1781893752423
+to_ms = 1781893752653
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the game mode (checked by the gate)",
+]
+note = "the queue of a game mode is left: 1066 (the last byte 0 in 15 of 16 bodies, 1 for a group's queue); recorded inputs: 59 ui_click, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1066
+record = 41748
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false

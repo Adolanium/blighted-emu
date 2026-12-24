@@ -194,7 +194,7 @@ impl MatchmakingService {
 
 impl MatchmakingService {
     /// Takes each child that `later` sets over this one's.
-    fn merge(&mut self, later: Self) {
+    pub fn merge(&mut self, later: Self) {
         self.activity = later.activity.or(self.activity);
         self.status = later.status.or(self.status);
         self.match_id = later.match_id.or(self.match_id.take());

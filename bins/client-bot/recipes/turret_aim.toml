@@ -1,0 +1,57 @@
+name = "turret_aim"
+action = "turret_aim"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0062 - War or siege battle + War or invasion sign-up and roster + Match with a scoreboard (outpost rush, arena or war)/ledger.bin"
+connection = "2339219098928:0"
+from_ms = 1794027741100
+to_ms = 1794027741210
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages (turrets) reads the call and writes it back; the bot fills the turret, the aim, the server clock, its frame time and the number of the shot",
+]
+note = "the player holds the aim of a turret: one 4273 each frame while the interaction (kind 52) goes on"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162496
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162499
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4273
+record = 162503
+after_frame = 2

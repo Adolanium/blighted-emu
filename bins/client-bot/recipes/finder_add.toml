@@ -1,0 +1,48 @@
+name = "finder_add"
+action = "finder_add"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0050 - Removing furniture or giving up a house + House taxes + Character server transfer/ledger.bin"
+connection = "2477510836352:0"
+from_ms = 1793933057656
+to_ms = 1793933057956
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the leader of a listing invites a player into it; recorded inputs: 59 ui_click, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3517
+record = 32075
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false

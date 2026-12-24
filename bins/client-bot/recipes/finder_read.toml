@@ -1,0 +1,39 @@
+name = "finder_read"
+action = "finder_read"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0044 - Group finder + Group invites + Sending chat messages/ledger.bin"
+connection = "1475322676624:0"
+from_ms = 1793896084137
+to_ms = 1793896084437
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "one group finder group is read; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1147
+record = 27563
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

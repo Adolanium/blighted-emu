@@ -1,0 +1,39 @@
+name = "trade_lock"
+action = "trade_lock"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/trading_captures-6d9aa6a702bacf7c/trading_between_players_8/dtls/ledger.bin"
+connection = "2713508022496:0"
+from_ms = 1781886605929
+to_ms = 1781886606229
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the own trade offer is locked (4202, no field); recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4202
+record = 3839
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

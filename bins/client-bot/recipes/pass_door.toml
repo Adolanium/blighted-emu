@@ -1,0 +1,58 @@
+name = "pass_door"
+action = "pass_door"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/NH-MSQ-9-5fc5535d8ef65cc6/ledger.bin"
+connection = "1217310336:0"
+from_ms = 1789579219448
+to_ms = 1789579219948
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "a pass through a teleport door (interaction kind 67; the door is named by the brain, mask bit 8): a short press, no hold and no message of its own; the server answers 3743 status 1 and puts the player on the other side; recorded inputs: 64 ui_interact, 252 ui_tooltip_scroll_down_released, 321 move_up, 580 musicalactions_end_tipping_release"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [64, 252, 321, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

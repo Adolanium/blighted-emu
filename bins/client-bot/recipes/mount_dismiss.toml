@@ -1,0 +1,38 @@
+name = "mount_dismiss"
+action = "mount_dismiss"
+status = "built"
+pad = false
+held = ["Forward"]
+
+[proof]
+ledger = "ow captures extracted/SQ-Elysian-Wilds-1-198bcf44f7976fce/09a_s14_fightelitebeasts-SQ-The-Tribunal-Highmound/ledger.bin"
+connection = "1204318656:0"
+from_ms = 1792833768007
+to_ms = 1792833768307
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the player gets off the mount by a call"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5751
+record = 39525
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false

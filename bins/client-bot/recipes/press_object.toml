@@ -1,0 +1,32 @@
+name = "press_object"
+action = "press_object"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/NH-MSQ-0-b923d7367c3fb8ae/ledger.bin"
+connection = "1202437072:0"
+from_ms = 1789557885017
+to_ms = 1789557885197
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "an object with an instant press (here a teleporter, interaction kind 82; mask bit 8 names the object); no message goes out; the same press serves kinds 59, 60, 67, 73, 82 and 84 (the most uses of each hold no message); recorded inputs: 321 move_up"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false

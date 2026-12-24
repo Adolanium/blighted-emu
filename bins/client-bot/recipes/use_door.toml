@@ -1,0 +1,170 @@
+name = "use_door"
+action = "use_door"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/multiple_captures-1c78cd9e1f17c976/path_of_thorns_in_quest/dtls/ledger.bin"
+connection = "1859982378720:0"
+from_ms = 1781376780652
+to_ms = 1781376782122
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back; the bot fills the door and the interaction id of 2473 (checked by the gate)",
+]
+note = "the door of a solo instance (interaction kind 71, name @arena_solo_enter; the brain names the door, mask bit 8): the screen opens (2617), the group data starts (6211 on) with the lobby counts (5463), then the player closes it (6211 off, 2473 end, 2617); the enter press after it is dungeon_teleport; recorded inputs: 47 pvp_spectatorcam_next_target, 64 ui_interact, 95 musicalactions_start_performance, 107 rotate_yaw_mouse, 132 ui_interact_press_only, 171 rotate_pitch_mouse, 233 crossbar_option1, 252 ui_tooltip_scroll_down_released, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 PlayerActionMapDisabled, 436 ui_tooltip_scroll_down, 439 rotate_character, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold, 580 musicalactions_end_tipping_release; left-out inputs: 43 move_forward"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+left_out = [43]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 898
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 898
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [47, 64, 252, 321, 580]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6211
+record = 917
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 5463
+record = 917
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 920
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 10
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6211
+record = 1017
+after_frame = 27
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 1019
+after_frame = 27
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 1019
+after_frame = 27
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

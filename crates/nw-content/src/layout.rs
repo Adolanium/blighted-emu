@@ -92,18 +92,19 @@ const COLLISION_LEVEL_COUNT: usize =
 /// The levels whose collision file `collision` builds: the tutorial, the open world, the
 /// expeditions, the trial and raid levels and the player-versus-player levels (the catacombs
 /// file comes from `catacomb-tiles`).
-pub const COLLISION_LEVELS: [&str; COLLISION_LEVEL_COUNT] = collision_levels();
+pub const COLLISION_LEVELS: [&str; COLLISION_LEVEL_COUNT] = joined([
+    &WORLD_COLLISION_LEVELS,
+    &EXPEDITION_LEVELS,
+    &TRIAL_LEVELS,
+    &PVP_LEVELS,
+]);
 
-/// [`WORLD_COLLISION_LEVELS`], then [`EXPEDITION_LEVELS`], [`TRIAL_LEVELS`] and [`PVP_LEVELS`].
-const fn collision_levels() -> [&'static str; COLLISION_LEVEL_COUNT] {
-    let mut levels = [""; COLLISION_LEVEL_COUNT];
+/// The `COUNT` levels of `groups`, one group after the other.
+const fn joined<const COUNT: usize, const GROUPS: usize>(
+    groups: [&[&'static str]; GROUPS],
+) -> [&'static str; COUNT] {
+    let mut levels = [""; COUNT];
     let mut at = 0;
-    let groups: [&[&str]; 4] = [
-        &WORLD_COLLISION_LEVELS,
-        &EXPEDITION_LEVELS,
-        &TRIAL_LEVELS,
-        &PVP_LEVELS,
-    ];
     let mut group = 0;
     while group < groups.len() {
         let mut index = 0;
@@ -120,7 +121,9 @@ const fn collision_levels() -> [&'static str; COLLISION_LEVEL_COUNT] {
 pub const WATER_LEVELS: [&str; 2] = [TUTORIAL_LEVEL, OPEN_WORLD_LEVEL];
 /// The levels whose road file `roads` builds: the open world, whose tract maps hold the roads.
 pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
-/// The levels whose doors file `level-doors` builds.
+/// The levels whose doors file `level-doors` builds: the open world. The capitals of the other
+/// [`COLLISION_LEVELS`] have no door slice (Observed: 0 in the 27 levels but for the
+/// player-versus-player ones); their gates are in the level scripts.
 pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose quest volume file `quest-volumes` builds: every level with a collision
 /// file from its capitals and chunks.
@@ -128,14 +131,13 @@ pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS
 /// The level whose territory area file `territory-areas` builds: the open world, whose
 /// `slices/pois/` slices hold the territory shapes.
 const TERRITORY_AREAS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
-/// The level of the collision file `catacomb-tiles` builds.
+/// The level of the collision file `catacomb-tiles` builds and of the way map file `tile-ways`
+/// builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 /// The level whose world file names the slices of `interaction-animations`.
 const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level whose world file names the capitals of `alias-spawners`.
 const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
-/// The level whose world and quest volume files place the quests of `quest-guide`.
-const QUEST_GUIDE_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels of the map cut: the sims share only the open world.
 const MAP_CUT_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
@@ -337,6 +339,10 @@ content_files! {
     LEVEL_DOORS: LevelFile = "level-doors", Levels, "doors.json", Scope::Level, Install;
     /// The quest trigger volumes of a level.
     QUEST_VOLUMES: LevelFile = "quest-volumes", Levels, "quest-volumes.json", Scope::Level, Install;
+    /// The quests with their tasks, givers and places in the level (the light client bot).
+    QUEST_GUIDE: LevelFile = "quest-guide", Levels, "quest-guide.json", Scope::Level, Derived;
+    /// Where a player can stand and step in a level (the light client bot).
+    WAY_MAP: LevelFile = "way-map", Levels, "way-map.bin", Scope::Level, Derived;
     /// The territory shapes of a level.
     TERRITORY_AREAS: LevelFile = "territory-areas", Levels, "territory-areas.json", Scope::Level, Install;
     /// The tutorial's level entities.
@@ -345,6 +351,8 @@ content_files! {
     PLAYER_ATTACKS: BuildFile = "player-attacks", Combat, "player-attacks.json", Scope::Build, Install;
     /// The weapon abilities.
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
+    /// The hit volumes of the creatures (the light client bot).
+    HIT_VOLUMES: BuildFile = "hit-volumes", Combat, "hit-volumes.json", Scope::Build, Install;
     /// What a character can wear and spend its weapon points on (the light client bot).
     PLAYER_BUILDS: BuildFile = "player-builds", Combat, "player-builds.json", Scope::Build, Derived;
     /// The recipes of the client's player Slayer sequences, read out of the game program.
@@ -403,8 +411,6 @@ content_files! {
     SEASONAL_SPAWNS: BuildFile = "seasonal-spawns", OpenWorld, "seasonal-spawns.json", Scope::Build, Install;
     /// The hit boxes of the damageable structures that the open world's spawn groups spawn.
     STRUCTURE_BOXES: BuildFile = "structure-boxes", OpenWorld, "structure-boxes.json", Scope::Build, Install;
-    /// The quests of the open world with their tasks, givers and places (the light client bot).
-    QUEST_GUIDE: BuildFile = "quest-guide", OpenWorld, "quest-guide.json", Scope::Build, Derived;
     /// The war instances of every fort.
     WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Install;
     /// The invasions of every fort.
@@ -482,10 +488,14 @@ pub enum Step {
     PlayerAttacks,
     /// `player-abilities`.
     PlayerAbilities,
+    /// `hit-volumes`.
+    HitVolumes,
     /// `player-builds`.
     PlayerBuilds,
     /// `quest-guide`.
     QuestGuide,
+    /// `way-map`.
+    WayMap,
     /// `slayer-recipes`.
     SlayerRecipes,
     /// `player-slayer`.
@@ -544,6 +554,8 @@ pub enum Step {
     CreatureAnimations,
     /// `catacomb-tiles`.
     CatacombTiles,
+    /// `tile-ways`.
+    TileWays,
     /// `dungeon-scripts`.
     DungeonScripts,
     /// `encounter-slices`.
@@ -629,7 +641,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 49] = [
+pub const STEPS: [StepSpec; 52] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -945,25 +957,19 @@ pub const STEPS: [StepSpec; 49] = [
         needs_game_dir: false,
         needs_server_pak: false,
     },
-    StepSpec {
-        step: Step::QuestGuide,
-        command: "quest-guide",
-        levels: StepLevels::Named(&QUEST_GUIDE_LEVELS),
-        outputs: &[StepFile::Build(QUEST_GUIDE)],
-        inputs: &[
-            StepFile::Build(BUNDLE),
-            StepFile::Level(WORLD),
-            StepFile::Level(QUEST_VOLUMES),
-        ],
-        needs_game_dir: false,
-        needs_server_pak: false,
-    },
     install_step(
         Step::CreatureAnimations,
         "creature-animations",
         StepLevels::None,
         &[StepFile::Build(CREATURE_ANIMATIONS)],
         &[StepFile::Build(MOB_PREFABS), StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::HitVolumes,
+        "hit-volumes",
+        StepLevels::None,
+        &[StepFile::Build(HIT_VOLUMES)],
+        &[StepFile::Build(MOB_PREFABS)],
     ),
     install_step(
         Step::CatacombTiles,
@@ -983,6 +989,24 @@ pub const STEPS: [StepSpec; 49] = [
             StepFile::Build(BUNDLE),
         ],
     ),
+    StepSpec {
+        step: Step::QuestGuide,
+        command: "quest-guide",
+        levels: StepLevels::Named(&COLLISION_LEVELS),
+        outputs: &[StepFile::Level(QUEST_GUIDE)],
+        inputs: &[
+            StepFile::Build(BUNDLE),
+            StepFile::Build(TOWN_STATIONS),
+            StepFile::Build(MUSIC_CHARTS),
+            StepFile::Build(DUNGEON_GATES),
+            StepFile::Build(DUNGEON_SCRIPTS),
+            StepFile::Build(QUICK_COURSES),
+            StepFile::Level(WORLD),
+            StepFile::Level(QUEST_VOLUMES),
+        ],
+        needs_game_dir: true,
+        needs_server_pak: false,
+    },
     install_step(
         Step::EncounterSlices,
         "encounter-slices",
@@ -1027,6 +1051,31 @@ pub const STEPS: [StepSpec; 49] = [
         inputs: &[StepFile::Build(CREATURE_ANIMATIONS)],
         needs_game_dir: true,
         needs_server_pak: true,
+    },
+    StepSpec {
+        step: Step::TileWays,
+        command: "tile-ways",
+        levels: StepLevels::Named(&CATACOMB_TILES_LEVELS),
+        outputs: &[StepFile::Level(WAY_MAP)],
+        inputs: &[StepFile::Build(CATACOMB_TILES), StepFile::Level(COLLISION)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::WayMap,
+        command: "way-map",
+        levels: StepLevels::Named(&COLLISION_LEVELS),
+        outputs: &[StepFile::Level(WAY_MAP)],
+        inputs: &[
+            StepFile::Level(WORLD),
+            StepFile::Level(COLLISION),
+            StepFile::Level(WATER),
+            StepFile::Level(ROADS),
+            StepFile::Level(LEVEL_DOORS),
+            StepFile::Build(EFFECT_AREAS),
+        ],
+        needs_game_dir: false,
+        needs_server_pak: false,
     },
 ];
 

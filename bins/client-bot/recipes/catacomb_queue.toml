@@ -1,0 +1,60 @@
+name = "catacomb_queue"
+action = "catacomb_queue"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/CATACOMBS2-c5bd1a135236b9ee/ledger.bin"
+connection = "1174053264:0"
+from_ms = 1790337354500
+to_ms = 1790337354760
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back",
+]
+note = "a solo queue request for the catacombs (6254, activity 0x0c16) and the first role of every join (6272 with 1), 51 ms later; the ask of the screen (5039) goes out 911 ms before it; a group sends the same values with the last byte 1 (CATACOMBS6 1790419943030 ms); recorded inputs: 107 rotate_yaw_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6254
+record = 357
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6272
+record = 363
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 364
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

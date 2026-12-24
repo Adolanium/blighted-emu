@@ -1,0 +1,39 @@
+name = "song_reward"
+action = "song_reward"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_music_abort_current_song-3a67ea6625d12108/Hive  music abort current song/dtls/ledger.bin"
+connection = "2240634645696:0"
+from_ms = 1782813764753
+to_ms = 1782813765053
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the reward (checked by the gate)",
+]
+note = "the reward of a performance is chosen; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5022
+record = 2997
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

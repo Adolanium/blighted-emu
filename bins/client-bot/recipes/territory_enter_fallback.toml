@@ -1,0 +1,39 @@
+name = "territory_enter_fallback"
+action = "territory_enter_fallback"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/MSQ22-lv67-6dc8f8fcd2af4032/ledger.bin"
+connection = "942275584:0"
+from_ms = 1789828506199
+to_ms = 1789828506499
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the territory (checked by the gate)",
+]
+note = "the objectives screen enters a territory; recorded inputs: 14 ForwardNav"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6733
+record = 159790
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14]
+stretch = false

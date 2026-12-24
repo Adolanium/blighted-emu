@@ -1,0 +1,39 @@
+name = "house_taxes_due"
+action = "house_taxes_due"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/paying_house_upkeep_abroad-a3e9ef61b197a4c4/paying_house_upkeep_abroad/dtls/ledger.bin"
+connection = "1569497824304:0"
+from_ms = 1782065234930
+to_ms = 1782065235230
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the plot: id, facet entity and target (checked by the gate)",
+]
+note = "the due house taxes are asked for; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3081
+record = 2011
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

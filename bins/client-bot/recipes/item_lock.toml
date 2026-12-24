@@ -1,0 +1,39 @@
+name = "item_lock"
+action = "item_lock"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0104 - Storage or container items + Dropping items + Salvaging items/ledger.bin"
+connection = "2127291002144:0"
+from_ms = 1793973878556
+to_ms = 1793973878856
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item and the lock (checked by the gate)",
+]
+note = "an item is locked, or its lock is taken off; recorded inputs: 36 dof_range_increase, 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [36, 344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2549
+record = 4512
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [36, 344, 578]
+stretch = false

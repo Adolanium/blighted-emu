@@ -1,0 +1,257 @@
+name = "leave_tutorial"
+action = "leave_tutorial"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792696131691
+to_ms = 1792696137560
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the video (checked by the gate)",
+]
+note = "the last video of the tutorial and the way out: 6606 and the video screen (2617), the skip key, 6542, 502 with its flag 0, the game view (2617), then the messages of the closed screens; the loading screen of the open world comes next; the flag of 502 is 0 in 6 of 6 bodies of 6 ledgers after a last video; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 239 pvp_spectatorcam_return_to_self, 377 ui_cancel"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6606
+record = 40125
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 40125
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 27
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 35
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [239, 377]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 67
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6542
+record = 40622
+after_frame = 159
+
+[[steps]]
+kind = "send"
+type_index = 502
+record = 40623
+after_frame = 159
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 40623
+after_frame = 159
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4143
+record = 40705
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 4908
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 6066
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 6463
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 6105
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 6392
+record = 40708
+after_frame = 173
+
+[[steps]]
+kind = "send"
+type_index = 6486
+record = 40708
+after_frame = 173

@@ -15,23 +15,31 @@
 //!    time; after [`LEAVE_AFTER_END_MS`] (the end
 //!    chest and the last loot) the bot leaves with [`DUNGEON_LEAVE`] (926).
 //!
+//! A run that the matchmaker made ([`WayIn::Matched`]) starts at step 5: the bot stands in it
+//! already, and leaves it with [`EXPEDITION_LEAVE`] (3309).
+//!
 //! Every wait reads only what the server sent; the bot keeps no rule of the server's.
 
 use std::path::Path;
 
 use nw_capture::{SERVER_TO_CLIENT, connection_messages, connections, is_retail_capture_path};
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::arena::{ActivateResponse, ArenaServerMsg};
+use nw_messages::arena::{
+    ActivateResponse, ArenaServerMsg, REQUEST_REMOTE_ENTER_DUNGEON_TYPE_INDEX,
+};
+use nw_messages::game_mode::LEAVE_GAME_MODE_TYPE_INDEX;
 use nw_rep_client::own_state::server_envelopes;
 use nw_rep_client::rep::Received;
 
 use crate::body::{Body, BodyError};
 use crate::brain::{
-    DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT, built_recipe, distance,
-    no_recipe_for_device,
+    DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT, EXPEDITION_LEAVE, built_recipe,
+    distance, no_recipe_for_device,
 };
+use crate::leave_vote::{LeaveVote, VoteNext};
+use crate::quest::flat;
 use crate::recipe::Recipe;
-use crate::sends::{Choices, Fill, Known, OwnSend, PreparedSends};
+use crate::sends::{Choices, Fill, Known, ObjectRef, OwnSend, PreparedSends};
 use crate::world::World;
 
 /// The longest wait for an arena answer, ms: the server asks its group service before it
@@ -256,6 +264,16 @@ impl Route {
             .any(|index| index + PACK_LEAD_POINTS < self.next_point)
     }
 
+    /// The next [`WALK_LOOKAHEAD`] points of the walk, east and north, m.
+    fn ahead(&self) -> Vec<[f32; 2]> {
+        self.walk
+            .iter()
+            .skip(self.next_point)
+            .take(WALK_LOOKAHEAD)
+            .map(|point| flat(*point))
+            .collect()
+    }
+
     /// How many encounters were reached.
     pub fn reached(&self) -> usize {
         self.reached.iter().filter(|reached| **reached).count()
@@ -366,9 +384,24 @@ fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 3]>>, String> {
     Ok(legs)
 }
 
-/// The east and north of `point` (east, north and height), m.
-const fn flat(point: [f32; 3]) -> [f32; 2] {
-    [point[0], point[1]]
+/// How a bot comes into a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WayIn {
+    /// It asks for the run from afar.
+    #[default]
+    Afar,
+    /// It used the door and stands at the entry screen.
+    Door,
+    /// The matchmaker put it in.
+    Matched,
+}
+
+/// The leave of the run `run` that the matchmaker made: the recipe and its values.
+pub fn matched_leave(run: ObjectRef) -> (&'static str, Vec<(u64, Fill)>) {
+    (
+        EXPEDITION_LEAVE,
+        vec![(LEAVE_GAME_MODE_TYPE_INDEX, Fill::Object(run))],
+    )
 }
 
 /// Where a run stands.
@@ -422,11 +455,17 @@ pub enum RunNext {
 pub struct Run {
     game_mode_id: String,
     game_mode: u32,
-    grouped: bool,
+    /// The mutation difficulty the bot asks for; 0: a normal run.
+    difficulty: u8,
+    /// The mutation difficulty the server gave the run.
+    difficulty_given: Option<u8>,
+    /// Bots of the group that goes.
+    group_size: usize,
     stage: Stage,
     since_ms: Option<u64>,
     refusal: Option<String>,
     entered: bool,
+    way_in: WayIn,
     route: Route,
     /// Since when the bot waits for its group, ms.
     pack_wait_since: Option<u64>,
@@ -444,20 +483,27 @@ pub struct Run {
     unstuck_ms: Option<u64>,
     /// How many times the bot asked to be unstuck in this run.
     unstucks: u32,
+    /// Whether the group leaves each run by a vote, and whether this bot starts it.
+    votes: Option<bool>,
+    /// The part of the bot in the vote of this run.
+    vote: Option<LeaveVote>,
 }
 
 impl Run {
-    /// The run of the game mode `game_mode_id` along `route`; `grouped`: the bot waits for its
-    /// group first.
-    pub fn new(game_mode_id: &str, grouped: bool, route: Route) -> Self {
+    /// The run of the game mode `game_mode_id` along `route`; the bot waits for its whole
+    /// group of `group_size` first.
+    pub fn new(game_mode_id: &str, group_size: usize, route: Route) -> Self {
         Self {
             game_mode_id: game_mode_id.to_owned(),
             game_mode: lowercase_crc32(game_mode_id),
-            grouped,
+            difficulty: 0,
+            difficulty_given: None,
+            group_size,
             stage: Stage::Grouping,
             since_ms: None,
             refusal: None,
             entered: false,
+            way_in: WayIn::Afar,
             route,
             pack_wait_since: None,
             runs_wanted: 1,
@@ -467,6 +513,56 @@ impl Run {
             under_since_ms: None,
             unstuck_ms: None,
             unstucks: 0,
+            votes: None,
+            vote: None,
+        }
+    }
+
+    /// This run, which the group leaves by a vote; `starts`: this bot starts it.
+    #[must_use]
+    pub const fn left_by_vote(mut self, starts: bool) -> Self {
+        self.votes = Some(starts);
+        self
+    }
+
+    /// This run with the way in `way_in`.
+    #[must_use]
+    pub const fn by(mut self, way_in: WayIn) -> Self {
+        self.way_in = way_in;
+        self
+    }
+
+    /// Whether the character of `world` stands in the run.
+    fn holds(&self, world: &World) -> bool {
+        match self.way_in {
+            WayIn::Matched => world.matched_run().is_some(),
+            WayIn::Afar | WayIn::Door => world.in_arena(),
+        }
+    }
+
+    /// The recipe of the leave and its values.
+    fn leave(&self, world: &World) -> (&'static str, Vec<(u64, Fill)>) {
+        world
+            .matched_run()
+            .filter(|_| self.way_in == WayIn::Matched)
+            .map_or_else(|| (DUNGEON_LEAVE, Vec::new()), matched_leave)
+    }
+
+    /// This run at the mutation `difficulty`; 0: a normal run.
+    #[must_use]
+    pub const fn mutated(mut self, difficulty: u8) -> Self {
+        self.difficulty = difficulty;
+        self
+    }
+
+    /// The bot's value in each entry message (5037).
+    fn entry_choices(&self) -> Choices {
+        Choices {
+            fills: vec![(
+                REQUEST_REMOTE_ENTER_DUNGEON_TYPE_INDEX,
+                Fill::MutationDifficulty(self.difficulty),
+            )],
+            ..Choices::default()
         }
     }
 
@@ -519,6 +615,7 @@ impl Run {
             self.refusals_in_row = 0;
         }
         self.entered = false;
+        self.difficulty_given = None;
         self.unstucks = 0;
         self.route.restart();
         self.pack_wait_since = None;
@@ -559,6 +656,13 @@ impl Run {
             .flatten()
     }
 
+    /// The game mode of the run while the bot is inside, and the next points of its route from
+    /// where it is (none without a route).
+    pub fn inside(&self) -> Option<(&str, Vec<[f32; 2]>)> {
+        matches!(self.stage, Stage::Inside | Stage::Ended)
+            .then(|| (self.game_mode_id.as_str(), self.route.ahead()))
+    }
+
     /// Where the run stands.
     pub const fn stage(&self) -> Stage {
         self.stage
@@ -590,6 +694,17 @@ impl Run {
             self.route.reached(),
             self.route.len()
         );
+        let line = if self.difficulty > 0 {
+            let given = self
+                .difficulty_given
+                .map_or_else(|| "none".to_owned(), |given| given.to_string());
+            format!(
+                "{line}; difficulty {} asked, {given} given",
+                self.difficulty
+            )
+        } else {
+            line
+        };
         let line = if self.unstucks > 0 {
             format!("{line}; unstuck {} times", self.unstucks)
         } else {
@@ -615,6 +730,10 @@ impl Run {
         known: &Known,
         now_ms: u64,
     ) -> Result<RunNext, BodyError> {
+        if self.stage == Stage::Grouping {
+            body.world_mut().forget_vote();
+            self.vote = self.votes.map(LeaveVote::new);
+        }
         let answers = body.world_mut().take_arena_answers();
         let ended = body.world_mut().take_run_end();
         if self.ended() {
@@ -628,11 +747,25 @@ impl Run {
         let waited = now_ms.saturating_sub(since);
         let world = body.world();
         match self.stage {
+            Stage::Grouping if self.way_in == WayIn::Matched => {
+                self.enter(now_ms);
+                return Ok(RunNext::Hunt);
+            }
             Stage::Grouping => {
-                if self.grouped && world.own_group().is_none() {
+                if !world.social().group_is_whole(self.group_size) {
                     if waited >= GROUP_TIMEOUT_MS {
-                        self.refuse("the own groups state names no group");
+                        self.refuse(&format!(
+                            "{} of {} players are in the group",
+                            world.social().group_size(),
+                            self.group_size
+                        ));
                     }
+                    return Ok(RunNext::Wait);
+                }
+                if self.way_in == WayIn::Door {
+                    let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
+                    body.play(recipe, sends, known, None, &self.entry_choices())?;
+                    self.next(Stage::Activating, now_ms);
                     return Ok(RunNext::Wait);
                 }
                 let recipe = recipe_of(recipes, DUNGEON_ASK, body)?;
@@ -653,7 +786,7 @@ impl Run {
                 match answer {
                     Some(true) => {
                         let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
-                        body.play(recipe, sends, known, None, &Choices::default())?;
+                        body.play(recipe, sends, known, None, &self.entry_choices())?;
                         self.next(Stage::Activating, now_ms);
                     }
                     Some(false) => self.refuse("the server does not allow the game mode"),
@@ -676,7 +809,7 @@ impl Run {
                     self.enter(now_ms);
                 } else if world.queued() {
                     let recipe = recipe_of(recipes, DUNGEON_TELEPORT, body)?;
-                    body.play(recipe, sends, known, None, &Choices::default())?;
+                    body.play(recipe, sends, known, None, &self.entry_choices())?;
                     self.next(Stage::Teleporting, now_ms);
                 } else if waited >= ANSWER_TIMEOUT_MS {
                     self.refuse("the own arena state never queued the instance");
@@ -690,32 +823,51 @@ impl Run {
                 }
             }
             Stage::Inside => {
+                self.difficulty_given = world.mutation_difficulty();
                 if ended {
                     self.next(Stage::Ended, now_ms);
                     return Ok(RunNext::Hunt);
                 }
-                if !world.in_arena() {
+                if !self.holds(world) {
                     self.refuse("put out of the instance before the run's end");
+                    return Ok(RunNext::Wait);
+                }
+                if let Some(vote) = &mut self.vote {
+                    let clock_ns = world.synced_clock().map(|clock| clock.now_ns());
+                    match vote.step(world.vote_news(), clock_ns, waited) {
+                        VoteNext::Play(action) => {
+                            let recipe = recipe_of(recipes, action, body)?;
+                            body.play(recipe, sends, known, None, &Choices::default())?;
+                        }
+                        VoteNext::Wait => {}
+                        VoteNext::Passed => self.next(Stage::Leaving, now_ms),
+                        VoteNext::Failed(reason) => self.refuse(&reason),
+                    }
                     return Ok(RunNext::Wait);
                 }
                 return Ok(RunNext::Hunt);
             }
             Stage::Ended => {
-                if !world.in_arena() {
+                if !self.holds(world) {
                     self.next(Stage::Over, now_ms);
                 } else if waited >= LEAVE_AFTER_END_MS {
-                    let recipe = recipe_of(recipes, DUNGEON_LEAVE, body)?;
-                    body.play(recipe, sends, known, None, &Choices::default())?;
+                    let (action, fills) = self.leave(world);
+                    let choices = Choices {
+                        fills,
+                        ..Choices::default()
+                    };
+                    let recipe = recipe_of(recipes, action, body)?;
+                    body.play(recipe, sends, known, None, &choices)?;
                     self.next(Stage::Leaving, now_ms);
                 } else {
                     return Ok(RunNext::Hunt);
                 }
             }
             Stage::Leaving => {
-                if !world.in_arena() {
+                if !self.holds(world) {
                     self.next(Stage::Over, now_ms);
                 } else if waited >= ENTRY_TIMEOUT_MS {
-                    self.refuse("the own arena state still says in the instance");
+                    self.refuse("the server kept the bot in the ended run");
                 }
             }
             Stage::Over => {}
@@ -749,9 +901,12 @@ fn recipe_of<'a>(
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::entity_ids::RAW_ID_LEN;
     use nw_messages::{InputDevice, InputHead};
 
     use super::*;
+    use crate::leave_vote::{RESULT_TIMEOUT_MS, START_AFTER_MS};
+    use crate::pairs::{ALONE, PAIR_SIZE};
 
     const GAME_MODE: &str = "DungeonShatteredObelisk";
 
@@ -761,7 +916,7 @@ mod tests {
 
     #[test]
     fn a_group_run_waits_for_the_group_and_stops_after_its_timeout() {
-        let mut run = Run::new(GAME_MODE, true, Route::default());
+        let mut run = Run::new(GAME_MODE, PAIR_SIZE, Route::default());
         let mut body = body();
         let known = Known::default();
         let sends = PreparedSends::default();
@@ -777,15 +932,15 @@ mod tests {
         assert_eq!(
             run.line(),
             format!(
-                "run 1 {GAME_MODE} grouping: never entered; route 0 of 0; refused: the own \
-                 groups state names no group"
+                "run 1 {GAME_MODE} grouping: never entered; route 0 of 0; refused: 0 \
+                 of {PAIR_SIZE} players are in the group"
             )
         );
     }
 
     #[test]
     fn a_bot_that_runs_again_and_again_stops_after_repeated_refusals() {
-        let mut run = Run::new(GAME_MODE, true, Route::default()).times(0);
+        let mut run = Run::new(GAME_MODE, PAIR_SIZE, Route::default()).times(0);
         let mut body = body();
         let known = Known::default();
         let sends = PreparedSends::default();
@@ -816,7 +971,7 @@ mod tests {
     fn a_bot_under_its_path_asks_to_be_unstuck_after_a_wait_and_not_again_soon() {
         const FLOOR_Z: f32 = 100.0;
         let walk = vec![[0.0, 0.0, FLOOR_Z], [0.0, WALK_STEP_M, FLOOR_Z]];
-        let mut run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        let mut run = Run::new(GAME_MODE, ALONE, Route::new(walk, Vec::new()));
         let fallen = [0.0, 1.0, FLOOR_Z - FALL_DROP_M * 2.0];
         assert!(!run.asks_unstuck(fallen, FALL_WAIT_MS), "not inside yet");
         run.enter(0);
@@ -830,8 +985,76 @@ mod tests {
     }
 
     #[test]
+    fn a_mutated_run_asks_for_its_difficulty_and_reports_the_given_one() {
+        const DIFFICULTY: u8 = 3;
+        let mut run = Run::new(GAME_MODE, ALONE, Route::default()).mutated(DIFFICULTY);
+        assert_eq!(
+            run.entry_choices()
+                .fill(REQUEST_REMOTE_ENTER_DUNGEON_TYPE_INDEX),
+            Some(&Fill::MutationDifficulty(DIFFICULTY))
+        );
+        assert!(run.line().ends_with("difficulty 3 asked, none given"));
+        run.difficulty_given = Some(DIFFICULTY);
+        assert!(run.line().ends_with("difficulty 3 asked, 3 given"));
+    }
+
+    #[test]
+    fn a_matched_run_starts_inside_and_leaves_with_its_own_ids() {
+        const RUN: ObjectRef = ObjectRef {
+            id: [1; RAW_ID_LEN],
+            entity: 2,
+            target: 3,
+        };
+        let matched = World::in_matched_run(RUN);
+        let mut run = Run::new(GAME_MODE, PAIR_SIZE, Route::default()).by(WayIn::Matched);
+        let next = run
+            .step(
+                &mut body(),
+                &[],
+                &PreparedSends::default(),
+                &Known::default(),
+                0,
+            )
+            .expect("no recipe is needed to be inside");
+        assert_eq!((next, run.stage()), (RunNext::Hunt, Stage::Inside));
+        assert!(run.holds(&matched) && !run.holds(&World::default()));
+        assert_eq!(
+            run.leave(&matched),
+            (
+                EXPEDITION_LEAVE,
+                vec![(LEAVE_GAME_MODE_TYPE_INDEX, Fill::Object(RUN))]
+            )
+        );
+        let asked = Run::new(GAME_MODE, ALONE, Route::default());
+        assert_eq!(asked.leave(&matched).0, DUNGEON_LEAVE);
+    }
+
+    #[test]
+    fn a_vote_run_starts_the_vote_inside_and_reports_a_failed_one() {
+        let mut run = Run::new(GAME_MODE, PAIR_SIZE, Route::default())
+            .by(WayIn::Matched)
+            .left_by_vote(false);
+        let mut body = body();
+        *body.world_mut() = World::in_matched_run(ObjectRef {
+            id: [1; RAW_ID_LEN],
+            entity: 2,
+            target: 3,
+        });
+        let (known, sends) = (Known::default(), PreparedSends::default());
+        let mut step = |run: &mut Run, now_ms| {
+            run.step(&mut body, &[], &sends, &known, now_ms)
+                .expect("a waiting voter plays no recipe")
+        };
+        step(&mut run, 0);
+        assert_eq!(step(&mut run, 1), RunNext::Wait, "a vote run does not hunt");
+        assert_eq!(run.stage(), Stage::Inside);
+        step(&mut run, START_AFTER_MS + RESULT_TIMEOUT_MS);
+        assert_eq!(run.refusal(), Some("no vote was open"));
+    }
+
+    #[test]
     fn a_solo_run_asks_at_once_and_needs_its_recipe() {
-        let mut run = Run::new(GAME_MODE, false, Route::default());
+        let mut run = Run::new(GAME_MODE, ALONE, Route::default());
         let error = run
             .step(
                 &mut body(),
@@ -852,7 +1075,7 @@ mod tests {
             .map(|point| [0.0, f32::from(point) * WALK_STEP_M, FLOOR_Z])
             .collect();
         let ahead = walk[walk.len() - 2];
-        let mut run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        let mut run = Run::new(GAME_MODE, ALONE, Route::new(walk, Vec::new()));
         run.route.next([ahead[0], ahead[1]]);
         let start = [0.0, 0.0, FLOOR_Z];
         let near = [ahead[0], ahead[1] - WALK_STEP_M, FLOOR_Z];
@@ -883,7 +1106,7 @@ mod tests {
             [0.0, 2.0, FLOOR_Z],
             [0.0, FAR_N, FLOOR_Z],
         ];
-        let run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        let run = Run::new(GAME_MODE, ALONE, Route::new(walk, Vec::new()));
         assert_eq!(
             run.stand_for([PATH_WIDTH_M, 2.0, FLOOR_Z + PATH_HEIGHT_M], FEET),
             Some([0.0, 2.0]),
@@ -910,7 +1133,7 @@ mod tests {
         };
         let held = Run::new(
             GAME_MODE,
-            false,
+            ALONE,
             Route::new(run.route.walk.clone(), vec![area]),
         );
         assert_eq!(
@@ -973,7 +1196,7 @@ mod tests {
         );
         let mut outside = Run::new(
             GAME_MODE,
-            false,
+            ALONE,
             Route::new(vec![[1.0, 1.0, 0.0]], Vec::new()),
         );
         assert_eq!(
@@ -985,7 +1208,7 @@ mod tests {
 
     #[test]
     fn the_game_mode_goes_out_as_the_crc_of_its_lowercase_id() {
-        let run = Run::new(GAME_MODE, false, Route::default());
+        let run = Run::new(GAME_MODE, ALONE, Route::default());
         assert_eq!(run.game_mode, lowercase_crc32(&GAME_MODE.to_lowercase()));
         assert_eq!(Stage::Over.name(), "over");
     }

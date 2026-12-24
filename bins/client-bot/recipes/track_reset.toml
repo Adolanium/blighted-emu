@@ -1,0 +1,39 @@
+name = "track_reset"
+action = "track_reset"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/pvp_track_unlocked-f5848b3415780f21/pvp_track/dtls/ledger.bin"
+connection = "1365347896000:0"
+from_ms = 1781926433698
+to_ms = 1781926433998
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the player-against-player track is rolled again; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4910
+record = 5457
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

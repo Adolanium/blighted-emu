@@ -1,0 +1,39 @@
+name = "deeds_category"
+action = "deeds_category"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_achievements-53b468388749641c/Hive achievements/dtls/ledger.bin"
+connection = "2139926939600:0"
+from_ms = 1782811760640
+to_ms = 1782811760940
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the category (checked by the gate)",
+]
+note = "the journal asks for the deeds of one category; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3794
+record = 3741
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -1,0 +1,57 @@
+name = "group_leave"
+action = "group_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3_arena_group_2-de58623493a50878/3v3_arena_group_2/dtls/ledger.bin"
+connection = "2221327919696:0"
+from_ms = 1781893530855
+to_ms = 1781893531155
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the group is left; the number of the body: its meaning is Unknown, 0 in 18 of 18 bodies of 15 ledgers, sent as recorded; recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2252
+record = 25240
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

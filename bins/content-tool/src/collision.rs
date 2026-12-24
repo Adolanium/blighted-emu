@@ -78,6 +78,7 @@ use nw_formats::datasheet::{DATASHEET_EXTENSION, Datasheet, DatasheetError};
 use nw_formats::objectstream::UUID_SIZE;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakEntry, PakError, find_paks};
+use nw_formats::quest_guide::AreaSwitch;
 use nw_formats::rnr::{RNR_EXTENSION, RnrError, Shape, ShapeKind, parse_rnr};
 use nw_oodle::KrakenDecompressor;
 use nw_world::capitals::{capital_asset, capital_id, parse_capitals};
@@ -102,8 +103,43 @@ use crate::distribution::{
     DISTRIBUTION_FILE, DistributionError, parse_distribution, region_cell, region_origin,
 };
 use crate::slice_meta::{SliceMeta, SliceMetaError, SliceVariant, parse_slice_meta};
+use nw_world::level_script::SLAYER_SCRIPT_TYPE;
 
 use crate::world::{LEVELS_PREFIX, in_parallel};
+
+/// The members of an `AchievementEvents` script (`FUN_14620ecd0`), by the CRC-32 of their names.
+mod achievement_events {
+    /// `events`.
+    pub const EVENTS: u32 = 0x5387_574a;
+    /// `requiredAchievementConditional`.
+    pub const NEEDED: u32 = 0xe029_a434;
+    /// `RunEventsOnEnterAOI`.
+    pub const AT_LOAD: u32 = 0x7afe_9f51;
+    /// `reverseEventsOnConditionalUnsatisfied`.
+    pub const REVERSED: u32 = 0xc37c_0671;
+    /// `entityEvents`.
+    pub const ENTITY_EVENTS: u32 = 0x754b_8e2f;
+    /// `EventType`.
+    pub const EVENT_TYPE: u32 = 0xd07a_8b00;
+    /// `EntityNames`.
+    pub const ENTITY_NAMES: u32 = 0xe7da_8070;
+    /// The text of one of the entity names.
+    pub const ENTITY_NAME: u32 = 0xd42d_e057;
+    /// The `EventType` that turns the entities on (the temple door's).
+    pub const TURN_ON: u32 = 0;
+    /// The `EventType` that turns them off (`Disable if already watched`).
+    pub const TURN_OFF: u32 = 1;
+}
+
+/// The members of a [`types::REPORTED_AREA`] component's `m_entitiesToTrigger`.
+mod area_actions {
+    /// `m_entitiesToTrigger`.
+    pub const ACTIONS: u32 = 0x0415_f0f3;
+    /// The action.
+    pub const ACTION: u32 = 0x1271_6d08;
+    /// The action that turns the entity off (`FUN_145c30670`).
+    pub const TURN_OFF: u32 = 3;
+}
 
 /// The collision filter file.
 const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
@@ -222,6 +258,14 @@ pub(crate) mod types {
         *b"\x41\xbc\x3b\xb3\xef\x30\x41\xe4\xb7\x51\x12\xc4\xea\xb9\x7c\x0e";
     /// `Javelin::VariationDataComponent` ([`nw_world::level_script::VARIATION_DATA_TYPE`]).
     pub const VARIATION_DATA: [u8; 16] = nw_world::level_script::VARIATION_DATA_TYPE;
+    /// `Javelin::TriggerAreaEntityComponent` (`{25FE653B-F9E1-493A-B760-4DBF3ADE560F}`): the
+    /// client tells the server (560) that the player entered the trigger area of its entity.
+    pub const REPORTED_AREA: [u8; 16] =
+        *b"\x25\xfe\x65\x3b\xf9\xe1\x49\x3a\xb7\x60\x4d\xbf\x3a\xde\x56\x0f";
+    /// `TriggerAreaComponent` (`{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}`, `FUN_140d39cd0`):
+    /// `TriggerOnce`.
+    pub const TRIGGER_AREA: [u8; 16] =
+        *b"\xe3\xdf\x57\x90\xf0\xad\x43\xae\x9f\xb2\x0a\x37\xf8\x73\xde\xcb";
     /// The engine's static physics component (`95d89791-6397-41bc-aac5-95282c8ad9d4`:
     /// `EnabledInitially`, `CollisionFilter`).
     pub const STATIC_PHYSICS: [u8; 16] =
@@ -672,6 +716,14 @@ struct SliceEntity {
     detection: Option<Element>,
     /// Its `DetectionVolumeComponent`'s `m_center`.
     detection_offset: [f32; AXES],
+    /// The component id of its [`types::REPORTED_AREA`] component.
+    reported_area: Option<u64>,
+    /// Its trigger area works only once (`TriggerOnce`).
+    triggers_once: bool,
+    /// The entities that its [`types::REPORTED_AREA`] component turns off at the entry.
+    turned_off: Vec<u64>,
+    /// The entities that its `AchievementEvents` script turns on and off, by name.
+    switches: Vec<(String, AreaSwitch)>,
     /// The entity its [`types::TELEPORT`] component names.
     teleport_to: Option<u64>,
     /// Its engine collider parts.
@@ -744,6 +796,7 @@ struct Names {
     id: u32,
     entity_name: u32,
     parent_id: u32,
+    trigger_once: u32,
     entity_id: u32,
     binding_entity: u32,
     binding_action: u32,
@@ -781,6 +834,7 @@ impl Names {
             id: lowercase_crc32("Id"),
             entity_name: lowercase_crc32("name"),
             parent_id: lowercase_crc32("m_parentId"),
+            trigger_once: lowercase_crc32("TriggerOnce"),
             entity_id: lowercase_crc32("EntityId"),
             binding_entity: lowercase_crc32("m_entity"),
             binding_action: lowercase_crc32("m_action"),
@@ -839,19 +893,10 @@ pub(crate) fn transform_of(element: &Element) -> Option<Affine> {
 
 /// The entities of a slice root (`AZ::Entity` > `Components` > `SliceComponent` > `Entities`).
 fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
-    let mut entities = Vec::new();
-    let lists = root
-        .child(names.components)
-        .into_iter()
-        .flat_map(|components| &components.children)
-        .filter_map(|component| component.child(names.entities));
-    for list in lists {
-        for entity in &list.children {
+    entity_elements(root, names)
+        .map(|entity| {
             let mut read = SliceEntity {
-                id: entity
-                    .child(names.id)
-                    .and_then(|id| id.child(names.id))
-                    .and_then(|id| id.as_u64().ok()),
+                id: entity_id(entity, names),
                 name: entity
                     .child(names.entity_name)
                     .and_then(|name| name.as_string().ok())
@@ -863,16 +908,92 @@ fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
                     == Some(false),
                 ..SliceEntity::default()
             };
-            let components = entity
-                .child(names.components)
-                .map_or(&[][..], |list| list.children.as_slice());
-            for component in components {
+            for component in components_of(entity, names) {
                 read_component(component, names, &mut read);
             }
-            entities.push(read);
+            read
+        })
+        .collect()
+}
+
+/// The entity elements of a slice root, in order.
+fn entity_elements<'a>(root: &'a Element, names: &Names) -> impl Iterator<Item = &'a Element> {
+    let entities = names.entities;
+    root.child(names.components)
+        .into_iter()
+        .flat_map(|components| &components.children)
+        .filter_map(move |component| component.child(entities))
+        .flat_map(|list| &list.children)
+}
+
+/// The id of the entity element `entity`.
+fn entity_id(entity: &Element, names: &Names) -> Option<u64> {
+    entity
+        .child(names.id)
+        .and_then(|id| id.child(names.id))
+        .and_then(|id| id.as_u64().ok())
+}
+
+/// The components of the entity element `entity`.
+fn components_of<'a>(entity: &'a Element, names: &Names) -> &'a [Element] {
+    entity
+        .child(names.components)
+        .map_or(&[][..], |list| list.children.as_slice())
+}
+
+/// The entities of one slice, for a reader of its components.
+pub(crate) struct SliceEntities {
+    root: Element,
+    names: Names,
+}
+
+impl SliceEntities {
+    /// The entities of the slice file `bytes` of `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the slice does not read.
+    pub(crate) fn read(path: &str, bytes: &[u8]) -> Result<Self, CollisionError> {
+        Ok(Self {
+            root: stream_of(path, bytes)?,
+            names: Names::new(),
+        })
+    }
+
+    /// The entities of the slice element `root`.
+    #[cfg(test)]
+    pub(crate) fn of(root: Element) -> Self {
+        Self {
+            root,
+            names: Names::new(),
         }
     }
-    entities
+
+    /// The id of the slice's top entity; `None` when it has no single one.
+    pub(crate) fn top(&self) -> Option<u64> {
+        top_entity(&slice_entities(&self.root, &self.names))?.id
+    }
+
+    /// Each component with the id of its entity, in order.
+    pub(crate) fn components(&self) -> impl Iterator<Item = (u64, &Element)> {
+        entity_elements(&self.root, &self.names)
+            .filter_map(|entity| Some((entity_id(entity, &self.names)?, entity)))
+            .flat_map(|(id, entity)| {
+                components_of(entity, &self.names)
+                    .iter()
+                    .map(move |component| (id, component))
+            })
+    }
+
+    /// The id of `component`, as the slice stores it.
+    pub(crate) fn id_of(&self, component: &Element) -> Option<u64> {
+        component_id(component, &self.names)
+    }
+}
+
+/// The id of the component element `component`.
+fn component_id(component: &Element, names: &Names) -> Option<u64> {
+    descendant(component, names.id).and_then(|id| id.as_u64().ok())
 }
 
 /// Reads the parts of `component` this build uses into `entity`.
@@ -911,6 +1032,17 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(DETECTION_OFFSET_NAME)
                 .and_then(|offset| offset.as_vec3().ok())
                 .unwrap_or_default();
+        }
+        types::REPORTED_AREA => {
+            entity.reported_area = component_id(component, names);
+            entity.turned_off = entities_turned_off(component, names);
+        }
+        SLAYER_SCRIPT_TYPE => entity.switches = achievement_switches(component),
+        types::TRIGGER_AREA => {
+            entity.triggers_once = component
+                .child(names.trigger_once)
+                .and_then(|once| once.as_bool().ok())
+                .unwrap_or(false);
         }
         types::TELEPORT => {
             entity.teleport_to = descendant(component, TELEPORT_DESTINATION_NAME)
@@ -1052,6 +1184,68 @@ fn descendant(element: &Element, name: u32) -> Option<&Element> {
             descendant(child, name)
         }
     })
+}
+
+/// The entities that the [`types::REPORTED_AREA`] component `component` turns off.
+fn entities_turned_off(component: &Element, names: &Names) -> Vec<u64> {
+    let turns_off = |entry: &&Element| {
+        descendant(entry, area_actions::ACTION)
+            .and_then(|action| action.as_u32().ok())
+            .is_some_and(|action| action == area_actions::TURN_OFF)
+    };
+    descendant(component, area_actions::ACTIONS)
+        .iter()
+        .flat_map(|actions| &actions.children)
+        .filter(turns_off)
+        .filter_map(|entry| descendant(entry, names.id)?.as_u64().ok())
+        .collect()
+}
+
+/// The entities that the script component `component` turns on and off for an achievement, by
+/// name; none when the script is not an `AchievementEvents`.
+fn achievement_switches(component: &Element) -> Vec<(String, AreaSwitch)> {
+    use achievement_events as member;
+    let flag = |event: &Element, name| {
+        descendant(event, name)
+            .and_then(|flag| flag.as_bool().ok())
+            .unwrap_or(false)
+    };
+    let mut switches = Vec::new();
+    let events = descendant(component, member::EVENTS);
+    for event in events.iter().flat_map(|events| &events.children) {
+        let Some(needed) =
+            descendant(event, member::NEEDED).and_then(|needed| needed.as_string().ok())
+        else {
+            continue;
+        };
+        let entity_events = descendant(event, member::ENTITY_EVENTS);
+        for entity_event in entity_events.iter().flat_map(|events| &events.children) {
+            let on = match descendant(entity_event, member::EVENT_TYPE)
+                .and_then(|kind| kind.as_u32().ok())
+            {
+                Some(member::TURN_ON) => true,
+                Some(member::TURN_OFF) => false,
+                _ => continue,
+            };
+            let named = descendant(entity_event, member::ENTITY_NAMES);
+            switches.extend(
+                named
+                    .iter()
+                    .flat_map(|named| &named.children)
+                    .filter_map(|name| descendant(name, member::ENTITY_NAME)?.as_string().ok())
+                    .map(|name| {
+                        let switch = AreaSwitch {
+                            needed: needed.to_owned(),
+                            on,
+                            at_load: flag(event, member::AT_LOAD),
+                            reversed: flag(event, member::REVERSED),
+                        };
+                        (name.to_owned(), switch)
+                    }),
+            );
+        }
+    }
+    switches
 }
 
 /// The first non-null `m_sliceAsset` under `element`.
@@ -1247,15 +1441,20 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
 /// has an unmoved top entity, and its children hold the values of the groups between them and
 /// it, so adding the groups again put the arena floor 2 m too high).
 fn slice_origin(entities: &[SliceEntity]) -> Affine {
+    top_entity(entities)
+        .and_then(|top| invert(&top.place?))
+        .unwrap_or(IDENTITY_AFFINE)
+}
+
+/// The one entity of a slice with a place and no parent in the slice; `None` when there are
+/// more.
+fn top_entity(entities: &[SliceEntity]) -> Option<&SliceEntity> {
     let ids: HashSet<u64> = entities.iter().filter_map(|entity| entity.id).collect();
-    let mut tops = entities.iter().filter_map(|entity| {
+    let mut tops = entities.iter().filter(|entity| {
         let in_slice = entity.parent.is_some_and(|parent| ids.contains(&parent));
-        entity.place.filter(|_| !in_slice)
+        entity.place.is_some() && !in_slice
     });
-    match (tops.next(), tops.next()) {
-        (Some(top), None) => invert(&top).unwrap_or(IDENTITY_AFFINE),
-        _ => IDENTITY_AFFINE,
-    }
+    tops.next().filter(|_| tops.next().is_none())
 }
 
 /// The ids of `entity`'s parents in its slice, nearest first (`parents`: each entity's parent
@@ -2171,7 +2370,93 @@ struct SliceVolumes {
     /// Each active entity with an `ObjectiveDetectionVolumeComponent` tag: the tag, the
     /// entity's place in the slice, and its detection shape when it is of a kind that is read.
     tagged: Vec<(String, Affine, Option<DetectionShape>)>,
+    /// Each entity whose trigger area the client reports, with its place in the slice.
+    areas: Vec<(Affine, AreaRead)>,
     spawns: Vec<Spawn>,
+}
+
+/// A trigger area that the client reports, as its slice holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct AreaRead {
+    child: u64,
+    component: u64,
+    shape: Geometry,
+    asleep: bool,
+    switches: Vec<AreaSwitch>,
+    once: bool,
+}
+
+/// The entity of an area that the level gives no entity: that of a chunk, or of a slice that
+/// stands in no level.
+const NO_LEVEL_ENTITY: u64 = 0;
+
+impl AreaRead {
+    /// This area in the slice of the level entity `entity`, at `place`.
+    fn reported(self, entity: u64, place: Affine) -> ReportedArea {
+        ReportedArea {
+            entity,
+            child: self.child,
+            component: self.component,
+            place,
+            shape: self.shape,
+            asleep: self.asleep,
+            switches: self.switches,
+            once: self.once,
+        }
+    }
+}
+
+/// A trigger area of a level that the client reports to the server (560) when the player enters
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportedArea {
+    /// The GDE id of the level entity whose slice holds the area; [`NO_LEVEL_ENTITY`] without one.
+    pub entity: u64,
+    /// The XOR of the id of the slice's top entity and of the entity that holds the area.
+    pub child: u64,
+    /// The id of the component that reports it, as the slice stores it.
+    pub component: u64,
+    /// World from the shape's space.
+    pub place: Affine,
+    /// Its shape.
+    pub shape: Geometry,
+    /// It is off as the level loads.
+    pub asleep: bool,
+    /// What turns it on and off, in the order of its script.
+    pub switches: Vec<AreaSwitch>,
+    /// It works only once: its `TriggerOnce`, or the entry turns its own entity off.
+    pub once: bool,
+}
+
+/// The reported trigger areas of every slice of the game that holds one, by the slice's asset,
+/// each in its slice's own space and with no level entity.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when the asset catalog or a slice cannot be read.
+pub fn slice_areas(
+    index: &PakIndex,
+) -> Result<BTreeMap<AssetKey, Vec<ReportedArea>>, CollisionError> {
+    let assets = slice_assets_in(&index.read(ASSET_CATALOG_ENTRY)?, SLICES_FOLDER)?;
+    let assets: HashMap<String, AssetKey> = assets
+        .into_iter()
+        .map(|(path, asset)| (path.to_lowercase(), asset))
+        .collect();
+    let names = Names::new();
+    let paths = index.paths(|path| assets.contains_key(path));
+    let mut found = BTreeMap::new();
+    for (path, areas) in index.read_each(&paths, |path, bytes| {
+        stream_of(path, &bytes).map(|root| slice_volumes(&root, &names).areas)
+    }) {
+        let areas: Vec<ReportedArea> = areas??
+            .into_iter()
+            .map(|(place, area)| area.reported(NO_LEVEL_ENTITY, place))
+            .collect();
+        if !areas.is_empty() {
+            found.insert(assets[&path], areas);
+        }
+    }
+    Ok(found)
 }
 
 /// The first query shape of a `DetectionVolumeComponent`.
@@ -2186,10 +2471,29 @@ struct DetectionShape {
 fn slice_volumes(root: &Element, names: &Names) -> SliceVolumes {
     let entities = slice_entities(root, names);
     let origin = slice_origin(&entities);
+    let top = top_entity(&entities).and_then(|top| top.id);
     let mut volumes = SliceVolumes::default();
     for entity in &entities {
         let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
         volumes.spawns.extend(spawn_of(entity, place));
+        if let (Some(component), Some(shape), Some(top), Some(id)) =
+            (entity.reported_area, &entity.engine.shape, top, entity.id)
+        {
+            let read = AreaRead {
+                child: top ^ id,
+                component,
+                shape: shape.clone(),
+                asleep: entity.inactive,
+                switches: entities
+                    .iter()
+                    .flat_map(|scripted| &scripted.switches)
+                    .filter(|(name, _)| *name == entity.name)
+                    .map(|(_, switch)| switch.clone())
+                    .collect(),
+                once: entity.triggers_once || entity.turned_off.contains(&id),
+            };
+            volumes.areas.push((place, read));
+        }
         if let Some(tag) = entity.volume_tag.as_ref().filter(|_| !entity.inactive) {
             let shape = entity.detection.as_ref().and_then(|shape| {
                 let ShapeSource::Own(geometry, _) = query_shape(shape, [0.0; AXES], names)? else {
@@ -2256,6 +2560,8 @@ pub struct LevelVolumes {
     pub volumes: Vec<QuestVolume>,
     /// The tag of each tagged entity with no detection shape of a kind that is read.
     pub unread: Vec<String>,
+    /// The trigger areas that the client reports, of the slices with a GDE id.
+    pub areas: Vec<ReportedArea>,
     /// Slice placements read (capitals, chunks and the slices they spawn as the level loads).
     pub placements: usize,
     /// Distinct slices read.
@@ -2272,9 +2578,9 @@ pub struct LevelVolumes {
 pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes, CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let names = Names::new();
-    let mut pending: Vec<(AssetKey, Affine, usize)> = level_placements(index, level)?
+    let mut pending: Vec<(AssetKey, Affine, usize, Option<u64>)> = level_placements(index, level)?
         .into_iter()
-        .map(|placed| (placed.slice, placed.place, 0))
+        .map(|placed| (placed.slice, placed.place, 0, placed.entity))
         .collect();
     let mut read_by_slice: HashMap<AssetKey, SliceVolumes> = HashMap::new();
     let mut found = LevelVolumes::default();
@@ -2282,12 +2588,12 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
         read_new_slices(
             index,
             &catalog,
-            pending.iter().map(|(slice, _, _)| *slice),
+            pending.iter().map(|(slice, ..)| *slice),
             &mut read_by_slice,
             |root| slice_volumes(root, &names),
         )?;
         found.placements += pending.len();
-        for (slice, place, depth) in std::mem::take(&mut pending) {
+        for (slice, place, depth, entity) in std::mem::take(&mut pending) {
             let read = &read_by_slice[&slice];
             for (tag, in_slice, shape) in &read.tagged {
                 match shape {
@@ -2298,6 +2604,12 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
                     None => found.unread.push(tag.clone()),
                 }
             }
+            let entity = entity.unwrap_or(NO_LEVEL_ENTITY);
+            found.areas.extend(
+                read.areas.iter().map(|(in_slice, area)| {
+                    area.clone().reported(entity, compose(&place, in_slice))
+                }),
+            );
             if depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
@@ -2305,7 +2617,11 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
                 read.spawns
                     .iter()
                     .filter(|spawn| spawn.on_initialize)
-                    .map(|spawn| (spawn.slice, compose(&place, &spawn.place), depth + 1)),
+                    .map(|spawn| {
+                        let at = compose(&place, &spawn.place);
+                        let entity = spawned_entity(&at, &spawn.slice);
+                        (spawn.slice, at, depth + 1, Some(entity))
+                    }),
             );
         }
     }
@@ -4551,6 +4867,115 @@ mod tests {
         assert_eq!(volume.shape, Geometry::Sphere { radius: 16.0 });
         assert!(volume.contains([7927.9, 2750.0, 92.304]));
         assert!(!volume.contains([7928.1, 2750.0, 92.304]));
+    }
+
+    fn by_crc(name: u32, element: Element) -> Element {
+        Element {
+            name_crc: Some(name),
+            ..element
+        }
+    }
+
+    /// The `Trigger` of the tutorial's temple door: asleep, a sphere of 11 m, turned on by
+    /// `FTUE_AncientRuins_Door`; here it turns itself off, as a telescope's does.
+    #[test]
+    fn a_reported_trigger_area_is_read_with_its_switches_and_its_once() {
+        const COMPONENT: u64 = 0xa917_f2c4_0d3e_a2fa;
+        const REFERENCE: u64 = 5;
+        const TOP: u64 = 4;
+        const TRIGGER: u64 = 2;
+        let id = |value: u64| element("id", [0; 16], value.to_be_bytes().to_vec(), Vec::new());
+        let flag = |name, on| element(name, [0; 16], vec![u8::from(on)], Vec::new());
+        let number = |name, value: u32| {
+            by_crc(
+                name,
+                element("", [0; 16], value.to_be_bytes().to_vec(), Vec::new()),
+            )
+        };
+        let parts = |reported: bool| {
+            let turn_off = number(area_actions::ACTION, area_actions::TURN_OFF);
+            let mut parts = vec![
+                component(types::SPHERE_SHAPE, vec![float("Radius", 11.0)]),
+                component(types::TRIGGER_AREA, vec![flag("TriggerOnce", false)]),
+            ];
+            if reported {
+                parts.push(component(
+                    types::REPORTED_AREA,
+                    vec![
+                        list("BaseClass1", vec![id(COMPONENT)]),
+                        id(REFERENCE),
+                        by_crc(
+                            area_actions::ACTIONS,
+                            list("", vec![list("", vec![id(TRIGGER), turn_off])]),
+                        ),
+                    ],
+                ));
+            }
+            parts
+        };
+        let at = [-13.5, 8.5, 0.0];
+        let mut asleep = tree_entity(TRIGGER, "Trigger", TOP, UNTURNED, at, parts(true));
+        asleep.children.push(flag("IsRuntimeActive", false));
+        let silent = tree_entity(3, "Sound", TOP, UNTURNED, at, parts(false));
+        let name = |name| {
+            let text = by_crc(achievement_events::ENTITY_NAME, string("", name));
+            list("", vec![text])
+        };
+        let entity_event = |kind, names| {
+            let names = by_crc(achievement_events::ENTITY_NAMES, list("", names));
+            list(
+                "",
+                vec![number(achievement_events::EVENT_TYPE, kind), names],
+            )
+        };
+        let event = list(
+            "",
+            vec![
+                by_crc(
+                    achievement_events::NEEDED,
+                    string("", "FTUE_AncientRuins_Door"),
+                ),
+                by_crc(achievement_events::AT_LOAD, flag("", true)),
+                by_crc(achievement_events::REVERSED, flag("", true)),
+                by_crc(
+                    achievement_events::ENTITY_EVENTS,
+                    list(
+                        "",
+                        vec![
+                            entity_event(
+                                achievement_events::TURN_ON,
+                                vec![name("Sound"), name("Trigger")],
+                            ),
+                            entity_event(achievement_events::TURN_OFF, vec![name("Sound")]),
+                        ],
+                    ),
+                ),
+            ],
+        );
+        let events = component(
+            SLAYER_SCRIPT_TYPE,
+            vec![by_crc(achievement_events::EVENTS, list("", vec![event]))],
+        );
+        let top = tree_entity(TOP, "Top", CHUNK_TOP, UNTURNED, [0.0; 3], vec![events]);
+        let slice = slice_volumes(&slice_of(vec![top, asleep, silent]), &Names::new());
+        let [(place, area)] = slice.areas.as_slice() else {
+            panic!("one area: {:?}", slice.areas);
+        };
+        assert_eq!([place[0][AXES], place[1][AXES], place[2][AXES]], at);
+        let expected = AreaRead {
+            child: TOP ^ TRIGGER,
+            component: COMPONENT,
+            shape: Geometry::Sphere { radius: 11.0 },
+            asleep: true,
+            switches: vec![AreaSwitch {
+                needed: "FTUE_AncientRuins_Door".to_owned(),
+                on: true,
+                at_load: true,
+                reversed: true,
+            }],
+            once: true,
+        };
+        assert_eq!(*area, expected);
     }
 
     /// A tagged entity with no detection shape, or one that is not active, gives no volume.

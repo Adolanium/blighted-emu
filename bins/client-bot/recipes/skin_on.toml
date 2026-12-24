@@ -1,0 +1,39 @@
+name = "skin_on"
+action = "skin_on"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0081 - Dyes, skins or looks + Changing gear or loadouts/ledger.bin"
+connection = "2076630604320:0"
+from_ms = 1793775645093
+to_ms = 1793775645393
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item and the skin (checked by the gate)",
+]
+note = "an item gets a skin; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5692
+record = 7398
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

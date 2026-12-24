@@ -1,0 +1,39 @@
+name = "player_mute"
+action = "player_mute"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Social-6b29069d2abe4f34/Hive Social/dtls/ledger.bin"
+connection = "2077689496608:0"
+from_ms = 1782818028391
+to_ms = 1782818028691
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a player is muted in chat; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1015
+record = 9101
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

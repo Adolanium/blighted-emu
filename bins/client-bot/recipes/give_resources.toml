@@ -1,0 +1,84 @@
+name = "give_resources"
+action = "give_resources"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0135 - Placing a camp or structure + Quest steps/ledger.bin"
+connection = "2268330363616:0"
+from_ms = 1793849123172
+to_ms = 1793849128549
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "every resource goes into a camp or a structure (interaction kind 16; mask bit 8 names the object): the key is held for 5.2 s, then 2473; the held run is marked for the build time; recorded inputs: 72 Apply_Resources_To_Structure, 171 rotate_pitch_mouse, 321 move_up, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 15
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 19
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 171, 321, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 122
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [72, 321]
+stretch = true
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 6681
+after_frame = 158
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [72, 321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false

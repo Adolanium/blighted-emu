@@ -1,0 +1,70 @@
+name = "target_lock"
+action = "target_lock"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/target-lock-test/send/ledger.bin"
+connection = "1074019088:0"
+from_ms = 1793191873682
+to_ms = 1793191874142
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the lock key puts the lock on a target: row 3 of the input holds the target's id, its facet entity and a point of its body, in each frame from the press on; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 148 lifestaff_target_lock, 171 rotate_pitch_mouse, 349 camera_lock_toggle, 439 rotate_character, 499 target_tag_shout, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 148, 349, 439, 499]
+stretch = false
+lock = "new"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+lock = "new"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [148, 349, 499]
+stretch = false
+lock = "new"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+lock = "new"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+lock = "new"

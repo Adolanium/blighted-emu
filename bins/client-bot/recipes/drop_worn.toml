@@ -1,0 +1,57 @@
+name = "drop_worn"
+action = "drop_worn"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/drop_equipped_item-b03532be2b563865/drop_equipped_item/dtls/ledger.bin"
+connection = "1405480841456:0"
+from_ms = 1783362622603
+to_ms = 1783362622903
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the paperdoll slot and the quantity (checked by the gate)",
+]
+note = "a worn item is dropped on the ground; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 826
+record = 2181
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 344, 439, 578]
+stretch = false

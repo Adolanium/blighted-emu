@@ -1,0 +1,39 @@
+name = "storage_put"
+action = "storage_put"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/storagecapture-2eabe0030f2fe2ac/inventorycapture/dtls/ledger.bin"
+connection = "1892840923920:0"
+from_ms = 1786898190117
+to_ms = 1786898190417
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the container, the stack and the quantity (checked by the gate)",
+]
+note = "one stack goes from the bag to the open storage; the interaction stays open before and after; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 452 Player_InteractingStorage, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 452, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2801
+record = 4243
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 171, 344, 439, 452, 578, 585]
+stretch = false

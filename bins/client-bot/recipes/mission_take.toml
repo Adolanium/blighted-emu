@@ -1,0 +1,29 @@
+name = "mission_take"
+action = "mission_take"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261121-212159-023-4a8e82f5d47ccde6/20261121-212159-023/dtls/ledger.bin"
+connection = "2283232883328:0"
+from_ms = 1795292547922
+to_ms = 1795292548102
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the place of the mission in the offer (checked by the gate)",
+]
+note = "one mission of the open faction board (interaction kind 51) is taken; the board stays open before and after; the tracked quests message (1458), which follows the server's answer, is not in the stretch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3816
+record = 1609
+after_frame = 3

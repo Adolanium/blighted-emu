@@ -1,0 +1,65 @@
+name = "trade_cancel"
+action = "trade_cancel"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20260927-223955-324-59219bef27b21c82/20260927-223955-324/dtls/ledger.bin"
+connection = "2642837609872:0"
+from_ms = 1790542391614
+to_ms = 1790542391794
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the open trade is cancelled (4252) and the screen closes; the body 00000011: its meaning is Unknown, one value in 7 of 7 bodies of 7 ledgers, sent as recorded; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 536 fishing_primary_hold, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4252
+record = 71075
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 71075
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 71075
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 3970
+record = 71075
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
