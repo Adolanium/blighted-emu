@@ -10,6 +10,7 @@
 //!   a shield, and the crafted items of the highest tier that train it.
 //! - The crafted shields and the crafted armor of the highest tier, by slot and weight.
 //! - Every item a character can wear, with its slot and its needs, and the items that heal.
+//! - The gems and charms, each with the empty perk it fills, and the dyes with their color.
 //! - The client item index of each of those items: the bag and the paperdoll name an item by it.
 
 use std::collections::BTreeMap;
@@ -35,6 +36,50 @@ pub struct PlayerBuilds {
     /// The healing potions, by client item index.
     #[serde(default)]
     pub healing: BTreeMap<u32, HealingItem>,
+    /// The gems and charms, by client item index: the wire index of the empty perk each fills.
+    #[serde(default)]
+    pub charms: BTreeMap<u32, u32>,
+    /// The dyes of worn items, by client item index: the `ColorIndex` of each.
+    #[serde(default)]
+    pub dyes: BTreeMap<u32, u8>,
+    /// The skins of armor, by the id the account's collection holds.
+    #[serde(default)]
+    pub armor_skins: BTreeMap<u32, ArmorSkin>,
+    /// What one more gear score costs, by the gear score an item has.
+    #[serde(default)]
+    pub score_upgrades: BTreeMap<u32, ScoreUpgrade>,
+    /// The `ColorIndex` of each mount dye.
+    #[serde(default)]
+    pub mount_dyes: Vec<u8>,
+    /// The mounts that take no color on some channels (R, G, B, A), by the CRC-32 of the
+    /// lowercase mount id.
+    #[serde(default)]
+    pub undyed_channels: BTreeMap<u32, [bool; MOUNT_DYE_CHANNELS]>,
+    /// The key of the effect that gives a blunderbuss shot more pellets (`Blunderbuss_Nine`) in
+    /// the status effects state.
+    #[serde(default)]
+    pub blunderbuss_nine: Option<u16>,
+}
+
+/// The color channels of a mount dye.
+pub const MOUNT_DYE_CHANNELS: usize = 4;
+
+/// A skin of an armor slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmorSkin {
+    /// Where it is worn.
+    pub slot: ArmorSlot,
+    /// The ids that put it on (CRC-32 of the lowercase appearance id): male and female.
+    pub looks: [u32; 2],
+}
+
+/// The price of one gear score.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoreUpgrade {
+    /// `RequiredCurrencyId`: a progression whose points pay.
+    pub currency: String,
+    /// `RequiredCurrencyQuantity`.
+    pub quantity: u64,
 }
 
 /// One weapon mastery.
@@ -165,6 +210,8 @@ pub enum GearSlot {
     PickAxe,
     /// `FishingPole`.
     FishingPole,
+    /// `AzothStaff`.
+    AzothStaff,
     /// An [`Instrument`].
     Instrument(Instrument),
 }
@@ -185,6 +232,7 @@ impl GearSlot {
             "SkinningKnife" => Some(Self::SkinningKnife),
             "PickAxe" => Some(Self::PickAxe),
             "FishingPole" => Some(Self::FishingPole),
+            "AzothStaff" => Some(Self::AzothStaff),
             _ => ArmorSlot::of_class(class)
                 .map(Self::Armor)
                 .or_else(|| Instrument::of_class(class).map(Self::Instrument)),
@@ -200,6 +248,7 @@ impl GearSlot {
             Self::SkinningKnife => Some("Skinning"),
             Self::PickAxe => Some("Mining"),
             Self::FishingPole => Some("Fishing"),
+            Self::AzothStaff => Some("AzothStaff"),
             Self::Weapon
             | Self::Shield
             | Self::Armor(_)

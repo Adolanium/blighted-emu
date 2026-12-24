@@ -20,16 +20,22 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::player_builds::{
-    ArmorItem, ArmorSlot, ArmorWeight, Attribute, GearItem, GearSlot, HealingItem, PlayerBuilds,
-    TreeNode, WeaponMastery,
+    ArmorItem, ArmorSkin, ArmorSlot, ArmorWeight, Attribute, GearItem, GearSlot, HealingItem,
+    MOUNT_DYE_CHANNELS, PlayerBuilds, ScoreUpgrade, TreeNode, WeaponMastery,
 };
 
 use crate::Tables;
+use crate::charms::empty_perk;
 use crate::gameplay_config::GameplayConfig;
+use crate::mounts::MountRules;
+use crate::perks::PerkTable;
 use crate::progression::Progression;
 use crate::service_table::{self, ServiceTableError};
+use crate::skins::SkinCatalog;
 use crate::starter::StarterKits;
+use crate::status_effects::StatusEffectRules;
 
 /// The rank table of the weapon masteries (`CategoricalProgressionData.RankTableId`).
 const WEAPON_MASTERY_RANK_TABLE: &str = "WeaponMastery";
@@ -52,6 +58,8 @@ const SCALED_ATTRIBUTES: [Attribute; 4] = [
 
 /// Milliseconds in a second.
 const MS_PER_S: u64 = 1_000;
+/// The effect that gives a blunderbuss shot more pellets.
+const BLUNDERBUSS_NINE: &str = "Blunderbuss_Nine";
 
 /// The offset of a level or rank as the client shows it from its zero-based value.
 const SHOWN_OFFSET: u32 = 1;
@@ -191,6 +199,15 @@ pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
     PlayerBuilds {
         gear: gear(tables, gameplay, index_of),
         healing: healing(tables, index_of),
+        charms: charms(tables, index_of),
+        dyes: dyes(tables, index_of),
+        armor_skins: armor_skins(tables),
+        score_upgrades: score_upgrades(tables),
+        mount_dyes: mount_dyes(tables),
+        undyed_channels: undyed_channels(tables),
+        blunderbuss_nine: StatusEffectRules::from_tables(tables)
+            .get(lowercase_crc32(BLUNDERBUSS_NINE))
+            .map(|rule| rule.key),
         ..builds
     }
 }
@@ -294,6 +311,86 @@ fn healing(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<
             };
             Some((index_of(&row.item_id)?, healing))
         })
+        .collect()
+}
+
+/// The wire index of the empty perk that each gem and charm of `tables` fills
+/// (`ResourceItemDefinitions.SocketType`), by the client item index `index_of` gives them.
+fn charms(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<u32, u32> {
+    let perks = PerkTable::from_tables(tables);
+    tables
+        .resource_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let perk = empty_perk(row.socket_type.as_deref()?)?;
+            Some((index_of(&row.resource_id)?, perks.wire_index(perk)?))
+        })
+        .collect()
+}
+
+/// The color of each dye of `tables`, by the client item index `index_of` gives it.
+fn dyes(tables: &Tables, index_of: impl Fn(&str) -> Option<u32>) -> BTreeMap<u32, u8> {
+    tables
+        .dye_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                index_of(&row.dye_item_id)?,
+                u8::try_from(row.color_index).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// The armor skins of `tables`, by the id of the account's collection.
+fn armor_skins(tables: &Tables) -> BTreeMap<u32, ArmorSkin> {
+    SkinCatalog::from_tables(tables)
+        .armor_skins()
+        .filter_map(|(skin, slot, looks)| {
+            let slot = *ArmorSlot::ALL.get(slot)?;
+            Some((skin, ArmorSkin { slot, looks }))
+        })
+        .collect()
+}
+
+/// What one more gear score costs (`GearScoreUpgradeDefinition`).
+fn score_upgrades(tables: &Tables) -> BTreeMap<u32, ScoreUpgrade> {
+    tables
+        .gear_score_upgrade_definition
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let upgrade = ScoreUpgrade {
+                currency: row.required_currency_id.clone(),
+                quantity: u64::try_from(row.required_currency_quantity).ok()?,
+            };
+            Some((u32::try_from(row.level).ok()?, upgrade))
+        })
+        .collect()
+}
+
+/// The colors of the mount dyes (`MountDyeItemDefinitions`).
+fn mount_dyes(tables: &Tables) -> Vec<u8> {
+    tables
+        .mount_dye_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| u8::try_from(row.color_index).ok())
+        .collect()
+}
+
+/// The dye channels that the mounts turn off (`MountData`), of the mounts that turn one off.
+fn undyed_channels(tables: &Tables) -> BTreeMap<u32, [bool; MOUNT_DYE_CHANNELS]> {
+    let rules = MountRules::from_tables(tables);
+    tables
+        .mount_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| rules.mount(lowercase_crc32(&row.mount_id)))
+        .filter(|mount| mount.disabled_dye_channels.contains(&true))
+        .map(|mount| (mount.crc, mount.disabled_dye_channels))
         .collect()
 }
 
@@ -411,7 +508,7 @@ pub fn build<'a>(
         armor,
         item_indexes: BTreeMap::new(),
         gear: BTreeMap::new(),
-        healing: BTreeMap::new(),
+        ..PlayerBuilds::default()
     }
 }
 
