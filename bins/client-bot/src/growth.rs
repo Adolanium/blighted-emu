@@ -34,7 +34,7 @@ const TRADESKILLS: [&str; 19] = [
 ];
 
 /// The rank and the points inside it of one progression.
-type Progress = (u16, u64);
+pub type Progress = (u16, u64);
 
 /// The growth of one bot.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -93,6 +93,12 @@ impl Growth {
         self.achieved = Some((first, held));
     }
 
+    /// Whether the status effect `key` (its place among the client's sorted effect ids) is on the
+    /// character.
+    pub fn has_effect(&self, key: u16) -> bool {
+        self.effects.contains(&key)
+    }
+
     fn read_effects<V>(&mut self, effects: &KeyedList<u16, V>) {
         let mut now = self.effects.clone();
         match effects {
@@ -124,6 +130,22 @@ impl Growth {
         self.progress()
             .find(|(of, _)| *of == id)
             .map_or(0, |(_, (_, points))| points)
+    }
+
+    /// The own progress in the trade skill `skill`: rank 0 with no state of it.
+    pub fn skill(&self, skill: &str) -> Progress {
+        let id = lowercase_crc32(skill);
+        self.progress()
+            .find(|(of, _)| *of == id)
+            .map_or_else(Progress::default, |(_, progress)| progress)
+    }
+
+    /// The progress of each trade skill the character has.
+    pub fn skills(&self) -> BTreeMap<u32, Progress> {
+        let skills = TRADESKILLS.map(lowercase_crc32);
+        self.progress()
+            .filter(|(id, _)| skills.contains(id))
+            .collect()
     }
 
     /// The report lines; `masteries` are the ids of the weapon masteries.
@@ -188,6 +210,14 @@ mod tests {
         assert!(growth.lines(&[]).is_empty());
         growth.read(&own_update(vec![state(1, 5)]));
         assert_eq!(growth.lines(&[]), ["Mining rank 0 (10) -> 1 (5)"]);
+        assert_eq!(
+            (growth.skill("Mining"), growth.skill("Logging")),
+            ((1, 5), (0, 0))
+        );
+        assert_eq!(
+            growth.skills(),
+            [(lowercase_crc32("Mining"), (1, 5))].into()
+        );
     }
 
     #[test]

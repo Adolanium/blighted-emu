@@ -10,7 +10,7 @@
 //!
 //! An item or a pool the server did not take is left alone for [`REFUSED_AGAIN_MS`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -22,9 +22,10 @@ use nw_messages::paperdoll::slot;
 
 use crate::build::{Tree, attribute_shares};
 use crate::dress::{EMPTY_ABILITY, Task};
-use crate::fight::{Hands, Skill};
+use crate::fight::{Gun, Hands, Skill};
 use crate::rng::Rng;
-use crate::world::World;
+use crate::spread::Blast;
+use crate::world::{WEAPON_SLOTS, World};
 
 /// How often the bot looks through its bag and points, ms.
 pub const LOOK_EVERY_MS: u64 = 5_000;
@@ -51,12 +52,17 @@ const HEART_RUNE_SLOT: u32 = 45;
 /// The charge at which the rune is ready, percent (Observed: retail used it at 100).
 const FULL_CHARGE: u8 = 100;
 const FISHING_POLE_SLOT: u32 = 37;
+pub(crate) const AZOTH_STAFF_SLOT: u32 = 38;
 /// The character levels, as the client shows them, that open the ring and the earring slot
 /// (`RewardMilestoneData` `RingSlot` and `EarringSlot`).
 const RING_LEVEL: u32 = 20;
 const EARRING_LEVEL: u32 = 40;
-/// The two weapon slots a player fights with.
-const WEAPON_SLOTS: [u32; 2] = [slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2];
+/// The mastery pool of the blunderbuss, its azoth shrapnel blast and the two upgrades that change
+/// the shot (`rangedattackdatabase.radb` 224, 225 and 226).
+const BLUNDERBUSS_POOL: &str = "BlunderbussAbilityTable";
+const BLAST: &str = "Ability_Blunderbuss_AzothShrapnelBlast";
+const FAR_BLAST: &str = "Blunderbuss_AzothShrapnelBlast_Mod1";
+const WIDE_BLAST: &str = "Blunderbuss_AzothShrapnelBlast_Mod2";
 /// The quick slot the healing potion goes into: the slot of the quick slot key 1.
 pub const POTION_SLOT: u32 = slot::QUICK_SLOT_1;
 
@@ -81,7 +87,27 @@ const fn paperdoll_slot(gear: GearSlot, level: u32) -> Option<u32> {
         GearSlot::SkinningKnife => Some(SKINNING_KNIFE_SLOT),
         GearSlot::PickAxe => Some(PICK_AXE_SLOT),
         GearSlot::FishingPole => Some(FISHING_POLE_SLOT),
+        GearSlot::AzothStaff => Some(AZOTH_STAFF_SLOT),
         GearSlot::Instrument(instrument) => Some(instrument.paperdoll_slot()),
+    }
+}
+
+/// What a player wears one artifact of at a time (Inferred from the game's rule: a weapon or a
+/// shield, a piece of armor, a piece of jewelry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactKind {
+    Weapon,
+    Armor,
+    Jewelry,
+}
+
+impl ArtifactKind {
+    const fn of(slot: GearSlot) -> Self {
+        match slot {
+            GearSlot::Armor(_) => Self::Armor,
+            GearSlot::Amulet | GearSlot::Ring | GearSlot::Earring => Self::Jewelry,
+            _ => Self::Weapon,
+        }
     }
 }
 
@@ -137,6 +163,29 @@ impl Wardrobe {
                     .any(|mastery| mastery.ranged && mastery.pool.eq_ignore_ascii_case(pool))
             }),
             second_weapon: WEAPON_SLOTS.iter().all(|slot| world.worn(*slot).is_some()),
+            gun: mastery
+                .filter(|pool| pool.eq_ignore_ascii_case(BLUNDERBUSS_POOL))
+                .filter(|_| world.loaded_shots() > 0)
+                .map(|pool| self.gun(world, lowercase_crc32(pool))),
+        }
+    }
+
+    /// The loaded blunderbuss of the mastery pool `pool`.
+    fn gun(&self, world: &World, pool: u32) -> Gun {
+        let owns = |point: &str| world.owns_point(pool, lowercase_crc32(point));
+        let blast = if owns(WIDE_BLAST) {
+            Blast::Wide
+        } else if owns(FAR_BLAST) {
+            Blast::Far
+        } else {
+            Blast::Plain
+        };
+        Gun {
+            nine: self
+                .table
+                .blunderbuss_nine
+                .is_some_and(|key| world.has_effect(key)),
+            blast: (lowercase_crc32(BLAST), blast),
         }
     }
 
@@ -176,8 +225,14 @@ impl Wardrobe {
         true
     }
 
-    /// The next thing to do at `now_ms`, once every [`LOOK_EVERY_MS`].
-    pub(crate) fn next(&mut self, world: &World, now_ms: u64) -> Option<Task> {
+    /// The next thing to do at `now_ms`, once every [`LOOK_EVERY_MS`]. `artifacts` gives the
+    /// artifacts (client item index) whose quest is open.
+    pub(crate) fn next(
+        &mut self,
+        world: &World,
+        artifacts: impl FnOnce() -> BTreeSet<u32>,
+        now_ms: u64,
+    ) -> Option<Task> {
         if self
             .looked_ms
             .is_some_and(|looked| now_ms.saturating_sub(looked) < LOOK_EVERY_MS)
@@ -188,7 +243,9 @@ impl Wardrobe {
         self.refused.retain(|_, until| now_ms < *until);
         let table = Arc::clone(&self.table);
         let level = world.level();
-        let mut tasks = better_gear(&table, world, level);
+        let artifacts = artifacts();
+        let mut tasks = self.artifacts(world, &artifacts, level);
+        tasks.extend(better_gear(&table, world, &artifacts, level));
         tasks.extend(potion(&table, world, level));
         tasks.extend(self.weapon_points(&table, world));
         tasks.extend(attribute_points(&table, world));
@@ -209,6 +266,33 @@ impl Wardrobe {
             other => paperdoll_slot(other, world.level())?,
         };
         Some(equip(gear, index, slot))
+    }
+
+    /// The equips of the artifacts of the bag that are in `open`, whatever is worn in their slot:
+    /// one of each kind, while the bot wears none of that kind of them.
+    fn artifacts(&self, world: &World, open: &BTreeSet<u32>, level: u32) -> Vec<Task> {
+        let kind_of = |index: &u32| Some(ArtifactKind::of(self.table.gear.get(index)?.slot));
+        let mut kinds: Vec<ArtifactKind> = open
+            .iter()
+            .filter(|index| world.wears(**index))
+            .filter_map(kind_of)
+            .collect();
+        world
+            .bag()
+            .iter()
+            .filter(|record| record.quantity > 0 && open.contains(&record.item_index))
+            .filter_map(|record| {
+                let index = record.item_index;
+                let gear = self.table.gear.get(&index)?;
+                let kind = ArtifactKind::of(gear.slot);
+                if gear.level > level || kinds.contains(&kind) {
+                    return None;
+                }
+                let task = self.wear(world, index)?;
+                kinds.push(kind);
+                Some(task)
+            })
+            .collect()
     }
 
     /// The nodes that the unspent points of a worn weapon buy: the shortest way to an ability
@@ -271,13 +355,18 @@ fn equip(gear: &GearItem, index: u32, slot: u32) -> Task {
 }
 
 /// The equips that make the bot stronger: for each slot the bag item of the highest gear score
-/// that beats the worn one.
-fn better_gear(table: &PlayerBuilds, world: &World, level: u32) -> Vec<Task> {
+/// that beats the worn one. A worn artifact of `artifacts` stays on: its quest counts only then.
+fn better_gear(
+    table: &PlayerBuilds,
+    world: &World,
+    artifacts: &BTreeSet<u32>,
+    level: u32,
+) -> Vec<Task> {
     let mut best: BTreeMap<u32, (&ItemRecord, &GearItem)> = BTreeMap::new();
     let mut offer = |slot: u32, record, gear| {
-        let beats_worn = world
-            .worn(slot)
-            .is_none_or(|worn| score(record) > score(worn));
+        let beats_worn = world.worn(slot).is_none_or(|worn| {
+            score(record) > score(worn) && !artifacts.contains(&worn.item_index)
+        });
         if beats_worn
             && best
                 .get(&slot)
@@ -453,7 +542,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            slots(&better_gear(&table(), &world, 1)),
+            slots(&better_gear(&table(), &world, &BTreeSet::new(), 1)),
             [
                 (HELMET, slot::HEAD),
                 (NEW_SWORD, slot::MAIN_HAND_OPTION_1),
@@ -472,7 +561,32 @@ mod tests {
             ],
             vec![record(OLD_SWORD, 100), record(HELMET, 100)],
         );
-        assert!(better_gear(&table(), &world, 1).is_empty());
+        assert!(better_gear(&table(), &world, &BTreeSet::new(), 1).is_empty());
+    }
+
+    #[test]
+    fn an_artifact_goes_on_and_stays_on_while_its_quest_is_open() {
+        let open = BTreeSet::from([OLD_SWORD]);
+        let bag = World::with_items(
+            [(slot::MAIN_HAND_OPTION_1, record(NEW_SWORD, 700))],
+            vec![record(OLD_SWORD, 600)],
+        );
+        let mut wardrobe = Wardrobe::new(table(), 1);
+        assert_eq!(
+            slots(&wardrobe.artifacts(&bag, &open, 1)),
+            [(OLD_SWORD, slot::MAIN_HAND_OPTION_2)]
+        );
+        assert!(wardrobe.artifacts(&bag, &BTreeSet::new(), 1).is_empty());
+        let worn = World::with_items(
+            [(slot::MAIN_HAND_OPTION_1, record(OLD_SWORD, 600))],
+            vec![record(NEW_SWORD, 700)],
+        );
+        assert_eq!(wardrobe.next(&worn, || open, 0), None);
+        assert_eq!(
+            slots(&better_gear(&table(), &worn, &BTreeSet::new(), 1)),
+            [(NEW_SWORD, slot::MAIN_HAND_OPTION_1)],
+            "its quest is over"
+        );
     }
 
     #[test]
@@ -491,10 +605,11 @@ mod tests {
     fn a_task_the_server_refused_is_left_alone_for_a_while() {
         let world = World::with_items([], vec![record(HELMET, 100)]);
         let mut wardrobe = Wardrobe::new(table(), 1);
-        let task = wardrobe.next(&world, 0).expect("the helmet");
-        assert_eq!(wardrobe.next(&world, 1), None, "it looks now and then");
+        let next = |wardrobe: &mut Wardrobe, now_ms| wardrobe.next(&world, BTreeSet::new, now_ms);
+        let task = next(&mut wardrobe, 0).expect("the helmet");
+        assert_eq!(next(&mut wardrobe, 1), None, "it looks now and then");
         wardrobe.refuse(task.name(), 1);
-        assert_eq!(wardrobe.next(&world, LOOK_EVERY_MS), None);
-        assert_eq!(wardrobe.next(&world, 1 + REFUSED_AGAIN_MS), Some(task));
+        assert_eq!(next(&mut wardrobe, LOOK_EVERY_MS), None);
+        assert_eq!(next(&mut wardrobe, 1 + REFUSED_AGAIN_MS), Some(task));
     }
 }

@@ -15,6 +15,7 @@ use nw_messages::RAW_ID_LEN;
 use crate::brain::{BLOCK, DODGE, HEAVY_ATTACK, LIGHT_ATTACK, WEAPON_SWAP};
 use crate::build::ABILITY_SLOTS;
 use crate::rng::Rng;
+use crate::spread::{Blast, Shell};
 
 /// The recipes of the three ability keys, in slot order.
 pub const ABILITY_RECIPES: [&str; ABILITY_SLOTS] = ["ability_1", "abilities", "ability_3"];
@@ -81,6 +82,33 @@ pub struct Hands {
     pub ranged: bool,
     /// Whether a heart rune is worn and fully charged.
     pub rune: bool,
+    /// The blunderbuss in the hand, when a shot is loaded.
+    pub gun: Option<Gun>,
+}
+
+/// A loaded blunderbuss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gun {
+    /// The effect that adds pellets is on.
+    pub nine: bool,
+    /// The ability that fires a blast of shrapnel, and how far it is upgraded.
+    pub blast: (u32, Blast),
+}
+
+impl Gun {
+    /// What the client itself fires for `press` with the abilities `abilities` on the keys;
+    /// `None` for a press that fires no shell.
+    pub fn shell(self, press: Press, abilities: &[Option<Skill>; ABILITY_SLOTS]) -> Option<Shell> {
+        match press {
+            Press::Action(LIGHT_ATTACK | HEAVY_ATTACK) => Some(Shell::Primary { nine: self.nine }),
+            Press::Action(_) => None,
+            Press::Named(name) => {
+                let key = ABILITY_RECIPES.iter().position(|recipe| *recipe == name)?;
+                let (ability, blast) = self.blast;
+                (abilities[key]?.ability == ability).then_some(Shell::Blast(blast))
+            }
+        }
+    }
 }
 
 impl Hands {
@@ -95,6 +123,7 @@ impl Hands {
         second_weapon: true,
         ranged: false,
         rune: false,
+        gun: None,
     };
 }
 
@@ -166,6 +195,11 @@ impl Fight {
                 (on == Some(true)).then_some(LOCK_RECIPE)
             }
         }
+    }
+
+    /// The seed of the next shot.
+    pub fn shot_seed(&mut self) -> u64 {
+        self.rng.next()
     }
 
     /// The next press at `now_ms` with `hands`: no key of an empty ability slot and no swap to a
@@ -298,6 +332,7 @@ mod tests {
             second_weapon: false,
             ranged: false,
             rune: false,
+            gun: None,
         };
         let mut fight = Fight::new(1);
         for at in 0..PRESSES {
@@ -335,6 +370,24 @@ mod tests {
             .filter(|now| matches!(fight.next(hurt, *now), Press::Named(_)))
             .collect();
         assert_eq!(healed, [0, 20_000]);
+    }
+
+    #[test]
+    fn a_gun_fires_for_an_attack_and_for_the_key_of_its_blast() {
+        const BLAST: u32 = 2;
+        let gun = Gun {
+            nine: true,
+            blast: (BLAST, Blast::Far),
+        };
+        let shell = |press| gun.shell(press, &Hands::FULL.abilities);
+        let primary = Some(Shell::Primary { nine: true });
+        assert_eq!(shell(Press::Action(LIGHT_ATTACK)), primary);
+        assert_eq!(shell(Press::Action(HEAVY_ATTACK)), primary);
+        assert_eq!(shell(Press::Action(DODGE)), None);
+        let blast = Some(Shell::Blast(Blast::Far));
+        assert_eq!(shell(Press::Named(ABILITY_RECIPES[1])), blast);
+        assert_eq!(shell(Press::Named(ABILITY_RECIPES[0])), None);
+        assert_eq!(shell(Press::Named(RUNE_RECIPE)), None);
     }
 
     #[test]

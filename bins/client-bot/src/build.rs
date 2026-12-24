@@ -541,8 +541,7 @@ mod tests {
             ],
             shields: vec!["Shield_A".to_owned()],
             armor,
-            gear: BTreeMap::new(),
-            healing: BTreeMap::new(),
+            ..PlayerBuilds::default()
         }
     }
 

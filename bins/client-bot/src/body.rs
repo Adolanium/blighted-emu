@@ -28,19 +28,22 @@ use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORD
 use nw_messages::facet::component;
 use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
 use nw_messages::game_mode::GameModeClientMsg;
+use nw_messages::item_calls::ItemCallMsg;
 use nw_messages::social::SocialFacet;
 use nw_messages::social::chat::{ChatCall, ChatChannel};
 use nw_messages::{
     Bit8, BodyCodec, ClientControls, ClientFacetMsg, ClientInputMsg, ClientOptionMsg, FacetHeader,
     InputDevice, InputHead, InputPosition, InputRecord, MessageError, RAW_ID_LEN,
-    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WarClientMsg,
 };
 use nw_rep_client::rep::{Received, RepClient, RepError};
 use thiserror::Error;
 
 use crate::camera::camera_of;
+use crate::options::entry_options;
 use crate::recipe::{LockTarget, Recipe, RecipeError, Step};
-use crate::sends::{Choices, Known, ObjectRef, OwnSend, Prepared, PreparedSends, SendError};
+use crate::sends::{Choices, Fill, Known, ObjectRef, OwnSend, Prepared, PreparedSends, SendError};
+use crate::spread::{Blast, ShotPlan, View};
 use crate::verdict::Played;
 use crate::world::{Answer, World, WorldError};
 
@@ -120,6 +123,10 @@ pub enum BodyError {
     Hangs(String),
 }
 
+/// How often the client asks for the results of a storage search that is ready (Observed: 18 of 19
+/// searches; `raft_one_and_batch_craft` 1781363477764 ms is one).
+const SEARCH_RESULT_ASKS: usize = 2;
+
 /// The record flags `flags` of a client that swims.
 const fn swim_flags(flags: u64) -> u64 {
     (flags & !FLOOR_FLAG) | SWIM_FLAG
@@ -163,6 +170,20 @@ struct QueuedFrame {
     sends: Vec<Prepared>,
     /// The recipe of the quest scene that ends with these messages.
     ends_scene: Option<String>,
+}
+
+impl QueuedFrame {
+    /// A frame that holds `controls` and does nothing more.
+    fn still(controls: &ClientControls) -> Self {
+        Self {
+            controls: controls.clone(),
+            interaction: false,
+            emote: NO_EMOTE,
+            lock: LockStep::Keep,
+            sends: Vec::new(),
+            ends_scene: None,
+        }
+    }
 }
 
 /// What a frame does to the lock of the bot.
@@ -327,6 +348,46 @@ impl Body {
         }
         self.interaction.clone_from(&choices.interaction);
         self.queue.extend(queued);
+        Ok(())
+    }
+
+    /// Queues the ability recipe `ability` and the shot `plan` of its blast, the message of the
+    /// recipe `shot`, as long after its key press as the client fires it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::play`], and when `ability` presses no key or `shot` sends no message.
+    pub fn play_blast(
+        &mut self,
+        ability: &Recipe,
+        shot: &Recipe,
+        sends: &PreparedSends,
+        known: &Known,
+        blast: Blast,
+        plan: ShotPlan,
+    ) -> Result<(), BodyError> {
+        let press = ability
+            .first_press()
+            .ok_or_else(|| refused(ability, "the recipe presses no key"))?;
+        let (type_index, record, _) = *shot
+            .sends()
+            .first()
+            .ok_or_else(|| refused(shot, "the recipe sends no message"))?;
+        let template = sends
+            .get(shot, record, type_index)
+            .ok_or_else(|| refused(shot, "a message of the recipe was not prepared"))?;
+        let place = self.queue.len() + press + blast.frames() - 1;
+        self.play(ability, sends, known, None, &Choices::default())?;
+        while self.queue.len() <= place {
+            self.queue
+                .push_back(QueuedFrame::still(&self.steady.controls));
+        }
+        let fill = Fill::ShotPlan(plan);
+        let played = Played::of(shot, [(type_index, &fill)], &self.world);
+        self.queue[place].sends.push(template.with_fill(fill));
+        let last_message_ms = self.last_message_ms(&[]);
+        self.played
+            .extend(played.map(|played| played.lasting(last_message_ms)));
         Ok(())
     }
 
@@ -528,49 +589,76 @@ impl Body {
             entity,
         };
         for answer in std::mem::take(&mut self.owed) {
-            let (type_index, body) = match answer {
+            let calls = match answer {
                 Answer::LevelInfo { client_context } => {
                     let call = ClientFacetMsg::AckLevelInfo {
                         header: header(component::PLAYER),
                         client_context,
                     };
-                    (call.type_index(), call.encode()?)
+                    vec![(call.type_index(), call.encode()?)]
                 }
                 Answer::Phasing { sequence } => {
                     let call = ClientOptionMsg::PhasingAck {
                         header: header(component::GRID_TRACKING),
                         sequence,
                     };
-                    (call.type_index(), call.encode())
+                    vec![(call.type_index(), call.encode())]
                 }
                 Answer::InGame => {
                     let call = ClientFacetMsg::TimeSyncRequest {
                         header: header(component::TIME),
                     };
-                    (call.type_index(), call.encode()?)
+                    let mut calls = vec![(call.type_index(), call.encode()?)];
+                    calls.extend(entry_options(entity)?);
+                    calls
                 }
                 Answer::Throttle { throttled } => {
                     let call = ClientFacetMsg::SetInputsThrottled {
                         header: header(component::ACTION_LIST),
                         throttled,
                     };
-                    (call.type_index(), call.encode()?)
+                    vec![(call.type_index(), call.encode()?)]
                 }
                 Answer::MatchmakingLogin => {
                     let call = GameModeClientMsg::MatchmakingLoginConfirmed {
                         header: header(component::GAME_MODE_PARTICIPANT),
                     };
-                    (call.type_index(), call.encode()?)
+                    vec![(call.type_index(), call.encode()?)]
+                }
+                Answer::BoardOn => {
+                    let call = WarClientMsg::WarboardEnabled {
+                        header: header(component::PLAYER_DATA_BROADCAST),
+                    };
+                    vec![(call.type_index(), call.encode())]
+                }
+                Answer::BoardList => {
+                    let call = WarClientMsg::WarboardManifestReceived {
+                        header: header(component::PLAYER_DATA_BROADCAST),
+                    };
+                    vec![(call.type_index(), call.encode())]
                 }
                 Answer::Fishing { next_sequence } => {
                     let call = FishingClientMsg::StateReceived {
                         header: header(FISHING_FACET),
                         next_sequence,
                     };
-                    (call.type_index(), call.encode())
+                    vec![(call.type_index(), call.encode())]
+                }
+                Answer::Whisper(whisper) => {
+                    let call = ClientFacetMsg::WhisperStarted {
+                        header: whisper.header,
+                        whisper: whisper.whisper,
+                    };
+                    vec![(call.type_index(), call.encode()?)]
+                }
+                Answer::SearchResults { header } => {
+                    let call = ItemCallMsg::ReplicateSearchResults { header };
+                    vec![(call.type_index(), call.encode()?); SEARCH_RESULT_ASKS]
                 }
             };
-            client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
+            for (type_index, body) in calls {
+                client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
+            }
         }
         Ok(())
     }
@@ -644,7 +732,14 @@ impl Body {
         if self.world.swims() {
             record.bit_0 = record.bit_0.map(swim_flags);
         }
-        if let Some((target, point)) = self.lock_after(lock) {
+        let locked_on = self.lock_after(lock);
+        let shown = View {
+            frame: self.counter,
+            feet: [place.x, place.y, place.z()],
+            turn: view,
+            locked: locked_on.is_some(),
+        };
+        if let Some((target, point)) = locked_on {
             record = record.locked_on(target, point);
         }
         self.before = controls;
@@ -671,7 +766,7 @@ impl Body {
         self.counter = self.counter.wrapping_add(1);
         self.frames_sent += 1;
         for send in sends {
-            send.send(client, entity)?;
+            send.in_frame(shown, &self.world).send(client, entity)?;
         }
         Ok(())
     }
@@ -786,6 +881,7 @@ mod tests {
             status: RecipeStatus::Built,
             unknown: None,
             pad: false,
+            held: Vec::new(),
             proof: crate::recipe::Proof {
                 ledger: "own/a/ledger.bin".to_owned(),
                 connection: "1:0".to_owned(),
