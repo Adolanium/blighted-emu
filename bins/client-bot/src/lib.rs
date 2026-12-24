@@ -13,6 +13,7 @@
 //! bring against what the bot then sees: pass, fail or Unknown.
 
 pub mod answers;
+pub mod areas;
 pub mod armory;
 pub mod boards;
 pub mod body;

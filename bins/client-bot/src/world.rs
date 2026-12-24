@@ -483,6 +483,8 @@ pub struct World {
     own_level: Option<u32>,
     /// The folder name of the level the character is in (`ftue_v2`), once a 1635 named it.
     level_folder: Option<&'static str>,
+    /// The phase of the private instance the character is in; 0 outside one.
+    instance_phase: u64,
     /// Whether the own character rides.
     mounted: bool,
     /// The own mount (CRC-32 of its lowercase id; 0: none), once a state named it.
@@ -522,11 +524,11 @@ pub struct World {
     running_mode: Option<u32>,
     /// The match of the bot, from the game mode entity in view.
     match_view: MatchView,
-    /// The bot's war.
-    war_news: WarNews,
     /// The participants of that match and the status of each, in the same order.
     participants: Vec<ParticipantRef>,
     statuses: Vec<u8>,
+    /// The bot's war.
+    war_news: WarNews,
     /// The arena answers (5038, 6776) not taken yet.
     arena_answers: Vec<ArenaServerMsg>,
     /// A game mode state in view set its run's end time since the last take.
@@ -560,9 +562,9 @@ impl World {
         self.received += 1;
         let envelope = &received.envelope;
         let type_index = envelope.type_index().unwrap_or_default();
+        self.holdings.read_message(type_index);
         if let RECEIVE_CHAT_MESSAGE_TYPE_INDEX | RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX =
             type_index
-        self.holdings.read_message(type_index);
             && let Some(push) = SocialPush::decode(type_index, &envelope.body)
         {
             let lines = match push.map_err(|source| WorldError::Message { type_index, source })? {
@@ -640,20 +642,28 @@ impl World {
                 }
                 self.slots = EntitySlots::default();
                 self.match_view = MatchView::default();
-                self.social.enter();
-            }
                 self.participants.clear();
                 self.statuses.clear();
+                self.social.enter();
+            }
             ServerMessage::LevelInfoChanged(level) => {
                 self.level_folder = Some(level.level.folder);
                 answers.push(Answer::LevelInfo {
                     client_context: level.client_context,
                 });
             }
-            ServerMessage::UpdatePhasing(phasing) => answers.push(Answer::Phasing {
-                sequence: phasing.sequence,
-            }),
+            ServerMessage::UpdatePhasing(phasing) => {
+                self.instance_phase = phasing
+                    .entries
+                    .iter()
+                    .find(|entry| entry.is_instance())
+                    .map_or(0, |entry| entry.phase_id);
+                answers.push(Answer::Phasing {
+                    sequence: phasing.sequence,
+                });
+            }
             ServerMessage::InteractionValidated(answer) => {
+                self.holdings.read_interaction(answer.status);
                 self.interactions.push(InteractionAnswer::Validated {
                     interaction: answer.interaction,
                     status: answer.status,
@@ -663,7 +673,6 @@ impl World {
             ServerMessage::WarSignup(WarSignupServerMsg::SignupResponseReceived {
                 result, ..
             }) => {
-                self.holdings.read_interaction(answer.status);
                 let done = result.result == RESULT_DONE;
                 self.war_news = WarNews {
                     signup: Some(if done { Ok(()) } else { Err(result.reason) }),
@@ -685,6 +694,9 @@ impl World {
             }
             ServerMessage::Travel(answer) => self.holdings.read_travel(&answer),
             ServerMessage::AvailableTitles(titles) => self.holdings.read_titles(titles.available),
+            ServerMessage::TerritoryFacetReady(ready) => {
+                self.holdings.read_access(ready.territory, ready.access);
+            }
             ServerMessage::GameMode(push) => {
                 if matches!(push, GameModeServerMsg::MatchmakingLoginRequested { .. }) {
                     answers.push(Answer::MatchmakingLogin);
@@ -693,9 +705,6 @@ impl World {
             _ => {}
         }
         Ok(answers)
-            ServerMessage::TerritoryFacetReady(ready) => {
-                self.holdings.read_access(ready.territory, ready.access);
-            }
     }
 
     /// The siege turrets in view that `slices` knows.
@@ -808,6 +817,9 @@ impl World {
             };
             self.entities.entry(entity).or_default().read(update);
             for member in &update.members {
+                if member.state.type_index() == ENCOUNTER_TYPE_INDEX {
+                    self.holdings.read_encounter();
+                }
                 if let MemberState::GroupData(group) = &member.state {
                     self.social.read_group(entity, group);
                 }
@@ -817,9 +829,6 @@ impl World {
     }
 
     /// Keeps the own objectives, their task states and their POIs (a full list replaces them;
-                if member.state.type_index() == ENCOUNTER_TYPE_INDEX {
-                    self.holdings.read_encounter();
-                }
     /// a change sets or removes one index) and the own team of `update`.
     fn read_own_goals(&mut self, update: &SlotUpdate) {
         for member in &update.members {
@@ -1257,6 +1266,22 @@ impl World {
         }
     }
 
+    /// This world with the own character at `place` in the level `folder`, a private instance of
+    /// the phase `phase`.
+    #[cfg(test)]
+    pub(crate) fn in_instance(self, folder: &'static str, phase: u64, place: [f32; 3]) -> Self {
+        let [x, y, z] = place;
+        Self {
+            level_folder: Some(folder),
+            instance_phase: phase,
+            own_state: Some(KeptState {
+                place: InputPosition::from_metres(x, y, z),
+                ..KeptState::default()
+            }),
+            ..self
+        }
+    }
+
     /// A world of the entity `own_id` whose holdings read the own states `states`.
     #[cfg(test)]
     pub(crate) fn with_own_states(own_id: [u8; RAW_ID_LEN], states: &[MemberState]) -> Self {
@@ -1268,31 +1293,6 @@ impl World {
         world
     }
 
-    /// What the own character holds besides its bag.
-    pub const fn holdings(&self) -> &Holdings {
-        &self.holdings
-    }
-
-    /// What the bot knows of the players it deals with.
-    pub const fn social(&self) -> &Social {
-        &self.social
-    }
-
-    /// The bot plays the character `own` (its id as UUID text).
-    pub fn play_as(&mut self, own: String) {
-        self.social.play_as(own);
-    }
-
-    /// A world with the bag `bag` and the dealings `social`.
-    #[cfg(test)]
-    pub(crate) fn with_social(bag: Vec<ItemRecord>, social: Social) -> Self {
-        Self {
-            social,
-            ..Self::with_items([], bag)
-        }
-    }
-
-    /// The own mount (CRC-32 of its lowercase id); `None` with no mount.
     /// A world whose character is signed up for the war of `territory` as a defender.
     #[cfg(test)]
     pub(crate) fn signed_up_for(territory: u16, on_roster: u8) -> Self {
@@ -1321,6 +1321,31 @@ impl World {
         world
     }
 
+    /// What the own character holds besides its bag.
+    pub const fn holdings(&self) -> &Holdings {
+        &self.holdings
+    }
+
+    /// What the bot knows of the players it deals with.
+    pub const fn social(&self) -> &Social {
+        &self.social
+    }
+
+    /// The bot plays the character `own` (its id as UUID text).
+    pub fn play_as(&mut self, own: String) {
+        self.social.play_as(own);
+    }
+
+    /// A world with the bag `bag` and the dealings `social`.
+    #[cfg(test)]
+    pub(crate) fn with_social(bag: Vec<ItemRecord>, social: Social) -> Self {
+        Self {
+            social,
+            ..Self::with_items([], bag)
+        }
+    }
+
+    /// The own mount (CRC-32 of its lowercase id); `None` with no mount.
     pub fn own_mount(&self) -> Option<u32> {
         self.mount_id.filter(|mount| *mount != NO_MOUNT)
     }
@@ -2009,8 +2034,24 @@ impl World {
             if let Some(raids) = state.raids {
                 raids.apply_to(&mut self.match_view.raids);
             }
+            if let Some(participants) = state.participants {
+                participants.apply_to(&mut self.participants);
+            }
+            if let Some(statuses) = state.statuses {
+                statuses.apply_to(&mut self.statuses);
+            }
         }
         Ok(())
+    }
+
+    /// Whether the match shows that the bot is ready.
+    pub fn own_ready(&self) -> bool {
+        self.participants
+            .iter()
+            .zip(&self.statuses)
+            .any(|(player, status)| {
+                Some(player.facet) == self.own_entity && status & READY_STATUS != 0
+            })
     }
 
     /// The status of the matchmaking service and the id of the match it found for the bot.
@@ -2034,26 +2075,10 @@ impl World {
         &self.match_view
     }
 
-            if let Some(participants) = state.participants {
-                participants.apply_to(&mut self.participants);
-            }
-            if let Some(statuses) = state.statuses {
-                statuses.apply_to(&mut self.statuses);
-            }
     /// The places (east and north, m) of the capture points in view that are not locked and that
     /// the raid `own` neither holds nor takes.
     pub fn open_capture_points(&self, own: Option<u64>) -> Vec<[f32; 2]> {
         self.entities
-    /// Whether the match shows that the bot is ready.
-    pub fn own_ready(&self) -> bool {
-        self.participants
-            .iter()
-            .zip(&self.statuses)
-            .any(|(player, status)| {
-                Some(player.facet) == self.own_entity && status & READY_STATUS != 0
-            })
-    }
-
             .values()
             .filter(|seen| {
                 seen.capture
@@ -2142,6 +2167,11 @@ impl World {
     /// The own player's last state, by the kept-value rule.
     pub const fn own_state(&self) -> Option<&KeptState> {
         self.own_state.as_ref()
+    }
+
+    /// The phase of the private instance the character is in; 0 outside one.
+    pub const fn instance_phase(&self) -> u64 {
+        self.instance_phase
     }
 
     /// The own player's place, as the server told it last.
@@ -2328,9 +2358,13 @@ fn swims_after(swam: bool, state: &KeptState) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_messages::facet::{
+        FacetHeader, INTERACTION_VALIDATED_TYPE_INDEX, InteractionValidatedMsg,
+    };
     use nw_messages::game_mode_participant::GameModeParticipantState;
     use nw_messages::generic_invite::GenericInviteState;
     use nw_messages::keyed_list::{ListIndex, MapChange};
+    use nw_messages::music::MusicalPerformanceState;
     use nw_messages::objectives::ObjectivesState;
     use nw_messages::social::CharacterRef;
     use nw_messages::social::states::GroupInviteData;
@@ -2339,6 +2373,7 @@ pub(crate) mod tests {
     use nw_reflect::{Envelope, TypeId};
 
     use super::*;
+    use crate::holdings::Sign;
 
     const INVITE: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
 
@@ -2360,20 +2395,15 @@ pub(crate) mod tests {
             "it stands in the water"
         );
         assert!(swims_after(false, &state(HIGH, SWIM_WATER_DEPTH)));
-    use nw_messages::facet::{
-        FacetHeader, INTERACTION_VALIDATED_TYPE_INDEX, InteractionValidatedMsg,
-    };
         assert!(swims_after(false, &state(HIGH, DEEP)));
         assert!(
             swims_after(true, &state(1, SWIM_WATER_DEPTH)),
-    use nw_messages::music::MusicalPerformanceState;
             "near the floor"
         );
         assert!(
             !swims_after(true, &state(0, SWIM_WATER_DEPTH)),
             "on the floor"
         );
-    use crate::holdings::Sign;
         assert!(
             !swims_after(true, &state(HIGH, VERY_SHALLOW)),
             "out of the water"
@@ -2599,36 +2629,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_game_mode_state_that_does_not_read_is_an_error() {
-        let mut update = match_update(&GameModeState::default(), &GameModeChanges::default());
-        update.members[0].state = MemberState::Recorded {
-            class: GAME_MODE_TYPE_INDEX,
-            body: vec![1],
-        };
-        assert!(World::default().read_match(&update).is_err());
-    }
-
-    #[test]
-    fn the_own_invites_come_from_the_groups_and_generic_invite_states() {
-        let mut world = World::default();
-        let invite = GroupInviteData::plain(
-            INVITE,
-            [0; RAW_ID_LEN],
-            CharacterRef(None),
-            CharacterRef(None),
-            0,
-        );
-        world.read_own_invites(&own_update(vec![
-            MemberState::Groups(GroupsState {
-                inbound_invites: Some(FullList::first(vec![invite])),
-                ..GroupsState::default()
-            }),
-            MemberState::GenericInvite(GenericInviteState {
-                invite_id: Some(INVITE),
-                details: None,
-            }),
-        ]));
-    #[test]
     fn the_ready_bit_is_read_at_the_place_of_the_own_player() {
         const OWN: u64 = 5;
         const OTHER: u64 = 6;
@@ -2755,6 +2755,36 @@ pub(crate) mod tests {
         assert_eq!(world.holdings().signs(Sign::Interaction), 1);
     }
 
+    #[test]
+    fn a_game_mode_state_that_does_not_read_is_an_error() {
+        let mut update = match_update(&GameModeState::default(), &GameModeChanges::default());
+        update.members[0].state = MemberState::Recorded {
+            class: GAME_MODE_TYPE_INDEX,
+            body: vec![1],
+        };
+        assert!(World::default().read_match(&update).is_err());
+    }
+
+    #[test]
+    fn the_own_invites_come_from_the_groups_and_generic_invite_states() {
+        let mut world = World::default();
+        let invite = GroupInviteData::plain(
+            INVITE,
+            [0; RAW_ID_LEN],
+            CharacterRef(None),
+            CharacterRef(None),
+            0,
+        );
+        world.read_own_invites(&own_update(vec![
+            MemberState::Groups(GroupsState {
+                inbound_invites: Some(FullList::first(vec![invite])),
+                ..GroupsState::default()
+            }),
+            MemberState::GenericInvite(GenericInviteState {
+                invite_id: Some(INVITE),
+                details: None,
+            }),
+        ]));
         assert_eq!(world.group_invite(), Some(INVITE));
         assert!(world.generic_invite());
         world.read_own_invites(&own_update(vec![

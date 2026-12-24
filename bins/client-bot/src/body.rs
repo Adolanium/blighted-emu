@@ -40,7 +40,7 @@ use thiserror::Error;
 
 use crate::camera::camera_of;
 use crate::recipe::{LockTarget, Recipe, RecipeError, Step};
-use crate::sends::{Choices, Known, OwnSend, Prepared, PreparedSends, SendError};
+use crate::sends::{Choices, Known, ObjectRef, OwnSend, Prepared, PreparedSends, SendError};
 use crate::verdict::Played;
 use crate::world::{Answer, World, WorldError};
 
@@ -458,6 +458,33 @@ impl Body {
         let body = call.encode(SocialFacet::Chat.header(entity))?;
         client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?;
         Ok(true)
+    }
+
+    /// Tells the server that the player walked into the trigger area `area` (560), as the client
+    /// does by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError`] when the call does not encode or go out.
+    pub fn report_area(
+        &mut self,
+        client: &mut RepClient,
+        area: &ObjectRef,
+    ) -> Result<(), BodyError> {
+        let Some(entity) = self.world.own_entity() else {
+            return Ok(());
+        };
+        let call = ClientFacetMsg::TriggerAreaPassthrough {
+            header: FacetHeader {
+                target: entity.wrapping_add(component::PLAYER),
+                entity,
+            },
+            entity: area.id,
+            entity_facet: area.entity,
+            extra: area.target,
+        };
+        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?;
+        Ok(())
     }
 
     /// Reads one server message and sends the answers the client owes for it.

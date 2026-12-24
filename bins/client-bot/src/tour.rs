@@ -22,7 +22,7 @@ use nw_messages::conversation_client::SELECT_PVP_MISSION_TYPE_INDEX;
 use nw_messages::facet::{
     ENTERED_TERRITORY_FALLBACK_TYPE_INDEX, EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX,
     SALVAGE_BY_CLASS_TYPE_INDEX, SALVAGE_ITEMS_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
-    TERRITORY_EXITED_TYPE_INDEX, TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX,
+    TERRITORY_EXITED_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX,
 };
 use nw_messages::fishing::APPLY_BAIT_TYPE_INDEX;
 use nw_messages::game_mode::{
@@ -314,11 +314,6 @@ const LEFT_AREA: u64 = u64::from_le_bytes([0x0b, 0x56, 0xc4, 0xaa, 0x8d, 0xf1, 0
 const LEFT_AREA_TARGET: u64 = 0xefbe_1336_18bc_0485;
 const LEFT_AREA_TERRITORY: u16 = 0x2337;
 const LEFT_AREA_PLACE: [f32; 2] = [9134.94, 2799.69];
-/// A trigger area that retail clients say they passed at this place (`NH-MSQ-3`
-/// 1789562546014 ms; 3 ledgers), with the facet target of its component.
-const PASSED_AREA: u64 = u64::from_le_bytes([0xd3, 0x59, 0x4f, 0xef, 0x08, 0x9b, 0xfb, 0xa7]);
-const PASSED_AREA_TARGET: u64 = 0x3908_8407_a2a8_f1e7;
-const PASSED_AREA_PLACE: [f32; 2] = [2464.4, 4867.92];
 /// A territory that retail clients say they entered at this place (`12a_msq_12_camptutorial`
 /// 1790519883421 ms; 3 ledgers).
 const ENTERED_TERRITORY: u16 = 0x2329;
@@ -594,6 +589,11 @@ const STOPS: &[Stop] = &[
         ],
     },
     Stop {
+        name: "territory boards",
+        at: At::Place(TERRITORY_BOARD.place),
+        acts: &[territory_board, war_board],
+    },
+    Stop {
         name: "governor desk",
         at: At::Place(DESK_BOARD.place),
         acts: &[desk_board, governor_desk],
@@ -602,11 +602,6 @@ const STOPS: &[Stop] = &[
         name: "war sign-up",
         at: At::Anywhere,
         acts: &[war_leave, war_left, war_join_again, war_joined],
-    },
-    Stop {
-        name: "territory boards",
-        at: At::Place(TERRITORY_BOARD.place),
-        acts: &[territory_board, war_board],
     },
     Stop {
         name: "lore",
@@ -625,11 +620,6 @@ const STOPS: &[Stop] = &[
         name: "left area",
         at: At::Place(LEFT_AREA_PLACE),
         acts: &[leave_area],
-    },
-    Stop {
-        name: "trigger area",
-        at: At::Place(PASSED_AREA_PLACE),
-        acts: &[pass_area],
     },
     Stop {
         name: "entered territory",
@@ -972,6 +962,16 @@ fn loadout_rename(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 fn loadout_use(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let worn = (SWITCH_TO_LOADOUT_TYPE_INDEX, Fill::Loadout(LOADOUT));
     Ok(play("loadout_use", vec![worn]))
+}
+
+fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let cleared = (
+        REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX,
+        Fill::Loadout(LOADOUT),
+    );
+    Ok(play("loadout_clear", vec![cleared]))
+}
+
 /// The paperdoll slot of the armor `item`; `None` for an item that is no armor.
 fn armor_slot(items: &PlayerBuilds, item: &ItemRecord) -> Option<u32> {
     let gear = items.gear.get(&item.item_index)?;
@@ -1007,16 +1007,6 @@ fn salvage_table(scene: &Scene<'_>, notes: &Notes) -> Result<Arc<PlayerBuilds>, 
         return Err("the bag has better armor than the bot wears".to_owned());
     }
     Ok(Arc::clone(items))
-}
-
-}
-
-fn loadout_clear(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let cleared = (
-        REMOVE_ALL_ITEMS_FROM_LOADOUT_TYPE_INDEX,
-        Fill::Loadout(LOADOUT),
-    );
-    Ok(play("loadout_clear", vec![cleared]))
 }
 
 /// The salvage of the bag's gear of the lowest gear score.
@@ -1747,6 +1737,16 @@ fn song_abort(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
 
 fn song_leave(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(if scene.world.own_performance().is_some() {
+        play("song_leave", Vec::new())
+    } else {
+        Doing::Failed("the bot is in no performance".to_owned())
+    })
+}
+
+fn territory_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    use_level_object(scene, "territory_board", TERRITORY_BOARD, Vec::new())
+}
+
 /// The use of the planning board of the desk's town: the server names the access to its territory.
 fn desk_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     use_level_object(scene, "territory_board", DESK_BOARD, Vec::new())
@@ -1814,16 +1814,6 @@ fn war_joined(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     Ok(result(scene, notes, joined, "the war sign-up did not come"))
 }
 
-        play("song_leave", Vec::new())
-    } else {
-        Doing::Failed("the bot is in no performance".to_owned())
-    })
-}
-
-fn territory_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    use_level_object(scene, "territory_board", TERRITORY_BOARD, Vec::new())
-}
-
 fn war_board(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     let page = (REQUEST_SIGNUP_LIST_TYPE_INDEX, Fill::Page(FIRST_PAGE));
     use_level_object(scene, "war_board", WAR_BOARD, vec![page])
@@ -1862,14 +1852,6 @@ fn leave_area(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play(
         "territory_exit",
         vec![(TERRITORY_EXITED_TYPE_INDEX, left)],
-    ))
-}
-
-fn pass_area(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let passed = Fill::Object(area(PASSED_AREA, PASSED_AREA_TARGET));
-    Ok(play(
-        "trigger_area",
-        vec![(TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX, passed)],
     ))
 }
 
@@ -2495,10 +2477,8 @@ impl Tour {
         STOPS
             .iter()
             .zip(&self.visits)
-    use nw_messages::territory_upkeep::ACCESS_OF_NO_MEMBER;
             .map(|(stop, visit)| visit.line(stop.name, stop.acts.len()))
             .collect()
-    use nw_messages::war_signup::SIDE_DEFENDER;
     }
 }
 
@@ -2515,8 +2495,10 @@ mod tests {
     use nw_messages::facet::CANCEL_INTERACTION_TYPE_INDEX;
     use nw_messages::items::FullList;
     use nw_messages::objective_interactor::MissionParams;
+    use nw_messages::territory_upkeep::ACCESS_OF_NO_MEMBER;
     use nw_messages::travel::PlotRef;
     use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
+    use nw_messages::war_signup::SIDE_DEFENDER;
 
     use super::*;
     use crate::brain::ACTIONS;
@@ -2640,13 +2622,6 @@ mod tests {
 
     const NO_ITEM_TABLE: &str = "the bot has no item table with the kinds of gear";
 
-    /// The acts that salvage gear of the bag, with their recipes.
-    const SALVAGES: [(ActOf, &str); 3] = [
-        (salvage, "salvage"),
-        (salvage_slots, "salvage_slots"),
-        (salvage_class, "salvage_class"),
-    ];
-
     /// The helmet of the instance `instance` with the gear score `gear_score`.
     fn scored(instance: u8, gear_score: u32) -> ItemRecord {
         ItemRecord {
@@ -2664,6 +2639,13 @@ mod tests {
             ..Notes::default()
         }
     }
+
+    /// The acts that salvage gear of the bag, with their recipes.
+    const SALVAGES: [(ActOf, &str); 3] = [
+        (salvage, "salvage"),
+        (salvage_slots, "salvage_slots"),
+        (salvage_class, "salvage_class"),
+    ];
 
     #[test]
     fn worse_armor_is_salvaged_while_the_own_armor_is_back_on() {
@@ -2708,6 +2690,24 @@ mod tests {
         assert_eq!(
             act_in(salvage_class, &empty, &mut salvage_notes(None)),
             Err("the bag has no armor to salvage".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_salvage_of_slots_takes_the_gear_of_the_lowest_scores() {
+        let no_gear = ItemRecord {
+            max_durability: 0,
+            ..scored(9, 0)
+        };
+        let bag = vec![no_gear, scored(1, 500), scored(2, 100), scored(3, 300)];
+        let world = World::with_items([(slot::HEAD, scored(4, 500))], bag);
+        let Ok(Doing::Play(played)) = act_in(salvage_slots, &world, &mut salvage_notes(None))
+        else {
+            panic!("the salvage plays");
+        };
+        assert_eq!(
+            played.choices.fill(SALVAGE_ITEMS_TYPE_INDEX),
+            Some(&Fill::SalvageSlots(vec![2, 3]))
         );
     }
 
@@ -2759,24 +2759,6 @@ mod tests {
             Ok(play("war_join", vec![(REQUEST_SIGNUP_TYPE_INDEX, side)]))
         );
         assert_eq!(act_in(war_joined, &with, &mut notes), Ok(Doing::Seen));
-    }
-
-    #[test]
-    fn the_salvage_of_slots_takes_the_gear_of_the_lowest_scores() {
-        let no_gear = ItemRecord {
-            max_durability: 0,
-            ..scored(9, 0)
-        };
-        let bag = vec![no_gear, scored(1, 500), scored(2, 100), scored(3, 300)];
-        let world = World::with_items([(slot::HEAD, scored(4, 500))], bag);
-        let Ok(Doing::Play(played)) = act_in(salvage_slots, &world, &mut salvage_notes(None))
-        else {
-            panic!("the salvage plays");
-        };
-        assert_eq!(
-            played.choices.fill(SALVAGE_ITEMS_TYPE_INDEX),
-            Some(&Fill::SalvageSlots(vec![2, 3]))
-        );
     }
 
     /// Notes with the guide `guide`.
@@ -3123,6 +3105,7 @@ mod tests {
         ("siege_item_use", "as use_object"),
         ("trial_door", "as use_door"),
         ("trial_leave", "as dungeon_leave"),
+        ("trigger_area", "the bot reports each area by itself"),
         ("use_device", "as pass_door"),
         ("war_roster", "as war_board"),
         ("war_signup_list", "as war_board"),

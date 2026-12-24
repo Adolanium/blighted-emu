@@ -402,6 +402,9 @@ fn print_run(
         for seen in &bot.sight {
             println!("bot {seat} saw {seen}");
         }
+        for area in &bot.areas {
+            println!("bot {seat} reported {area}");
+        }
         for lead in &bot.ways {
             println!("bot {seat} way lead: {lead}");
         }

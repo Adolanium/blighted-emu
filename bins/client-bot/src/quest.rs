@@ -1355,7 +1355,11 @@ impl Quester {
 }
 
 /// The own record of the objective or the mission `id`, while it is active.
-fn record_of<'w>(guide: &QuestGuide, world: &'w World, id: &str) -> Option<&'w ObjectiveRecord> {
+pub fn record_of<'w>(
+    guide: &QuestGuide,
+    world: &'w World,
+    id: &str,
+) -> Option<&'w ObjectiveRecord> {
     let crc = lowercase_crc32(id);
     let mission = guide.objective(id).is_none() && guide.mission(id).is_some();
     world.own_objectives().iter().find(|record| {

@@ -16,6 +16,7 @@ use nw_messages::{InputDevice, InputHead};
 use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
 
+use crate::areas::Areas;
 use crate::body::{Body, BodyError};
 use crate::brain::{
     BLOCK, Brain, DODGE, DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT,
@@ -521,6 +522,11 @@ impl Kit {
             judge: Judge::default(),
             sight: Sight::default(),
             hang: Hang::default(),
+            areas: self
+                .quests
+                .as_ref()
+                .map(|(guides, _)| Areas::new(Arc::clone(guides)))
+                .unwrap_or_default(),
             connected_ms: 0,
             now_ms: 0,
             kept: None,
@@ -541,6 +547,8 @@ pub struct LightBot {
     judge: Judge,
     sight: Sight,
     hang: Hang,
+    /// The trigger areas it walks into and reports.
+    areas: Areas,
     /// The bot's time at the start of this connection and at its last tick, ms: the clock goes
     /// on over a new login, for the waits of the bot do.
     connected_ms: u64,
@@ -590,6 +598,8 @@ pub struct BotReport {
     pub verdicts: Vec<String>,
     /// What the bot saw of the other bots ([`crate::sight`]).
     pub sight: Vec<String>,
+    /// The trigger areas it reported ([`Areas::lines`]).
+    pub areas: Vec<String>,
     /// Where its walks and the way map did not agree ([`crate::ways::Way::leads`]).
     pub ways: Vec<String>,
     /// What play brought the character ([`crate::growth`]).
@@ -621,6 +631,11 @@ impl FleetBot for LightBot {
         self.now_ms = now_ms;
         if let Some(why) = self.hang.look(self.body.world().own_state(), now_ms) {
             return Err(BodyError::Hangs(why.to_owned()));
+        }
+        if self.body.world().in_game() {
+            for area in self.areas.look(self.body.world(), now_ms) {
+                self.body.report_area(client, &area)?;
+            }
         }
         // The course starts once the setup is done: no game master line in a measured part.
         if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
@@ -662,6 +677,7 @@ impl FleetBot for LightBot {
         }
         self.body = Body::new(self.kit.device, self.kit.head.clone());
         self.judge.cut();
+        self.areas.leave();
         self.brain.reconnecting(why);
     }
 
@@ -712,6 +728,7 @@ impl FleetBot for LightBot {
                 .unwrap_or_default(),
             verdicts: self.judge.lines(),
             sight: self.sight.lines(),
+            areas: self.areas.lines().to_vec(),
             ways: self.brain.way_leads(),
             growth: {
                 let masteries: Vec<&str> = self
