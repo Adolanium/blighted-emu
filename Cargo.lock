@@ -3704,6 +3704,7 @@ dependencies = [
 name = "nw-world"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "nw-content",
  "nw-formats",
  "nw-messages",

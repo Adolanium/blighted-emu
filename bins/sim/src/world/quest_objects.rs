@@ -28,10 +28,10 @@ use nw_messages::{
 use nw_sim_core::Position;
 
 use super::attack::SpreadReach;
+use super::bag_gather::object_gathered_whole;
 use super::crafting::CARD_COMPONENT;
 use super::gear::ItemReason;
 use super::slots::Slot;
-use super::statics::object_gathered_whole;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::combat::{AttackOutcome, AttackRefusal};

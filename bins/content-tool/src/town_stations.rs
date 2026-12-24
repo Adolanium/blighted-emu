@@ -519,16 +519,15 @@ fn ground_size(area: &TerritoryArea) -> f32 {
         .abs()
 }
 
-/// The place state of component `component` for a slice at `place`, as the hex of its bundle
-/// member; `None` when the place has no turn or is not finite.
+/// The place state of a slice at `place`; `None` when the place has no turn or is not finite.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "world metres and unit factors"
 )]
-pub(crate) fn place_member(component: u8, place: &Transform) -> Option<String> {
+pub(crate) fn place_state(place: &Transform) -> Option<PositionInTheWorldReplicatedState> {
     let [x, y, z] = position_of(place);
     let scale = place.scale();
-    let state = PositionInTheWorldReplicatedState {
+    Some(PositionInTheWorldReplicatedState {
         position: Some(WorldPosition::of_spawn(x, y, z)?),
         rotation: Some(Rotation::of_quaternion(
             place.quaternion()?.map(|part| part as f32),
@@ -537,10 +536,14 @@ pub(crate) fn place_member(component: u8, place: &Transform) -> Option<String> {
             .iter()
             .any(|factor| (factor - 1.0).abs() > SCALE_SLACK)
             .then(|| Scale::per_axis(scale.map(|factor| factor as f32))),
-    };
+    })
+}
+
+/// [`place_state`] of component `component`, as the hex of its bundle member.
+pub(crate) fn place_member(component: u8, place: &Transform) -> Option<String> {
     BundleMember {
         component: u64::from(component),
-        state: MemberState::Position(state),
+        state: MemberState::Position(place_state(place)?),
     }
     .encode()
     .ok()

@@ -1,42 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The tutorial's static level entities that one player sees (ftue-static-entities note).
-//!
-//! The client has the tutorial's static entities (the beach bag, the ruin chest, trigger volumes,
-//! timelines) in its level slices. The server still sends each one a spawn card that names only
-//! its `GdeRef`, with the states of some of its components; the client uses the bag and the
-//! chest through them. The cards and states are the retail ones of the static entity table
-//! ([`FtueEntities`]), with this player's ids written in. Retail shows the ship's entities until
-//! the move into the water, and the island's after it. This server sends only the island's: with
-//! the ship's, the live client showed a black world on the ship (2026-09-12), and the ship needs
-//! none of them.
+//! The states of a lootable bag and of a player's gathers (ftue-static-entities note): the
+//! tutorial's beach bag and ruin chest, and the open world's bags and gathers, which send the
+//! same ones.
 
-use std::collections::{BTreeMap, VecDeque};
-
-use nw_content::ftue_entities::{EntityMember, FtueEntities, GDE_REF_PREFIX_LEN, SessionIds};
 use nw_content::starter::KitItem;
 use nw_messages::items::{FullList, ITEM_BOUND, ItemRecord, SYNC_CONTAINER, SYNC_MOVED};
 use nw_messages::{
-    BundleGroup, BundleMember, ContainerState, GatheringState, InteractState, InteractorState,
-    MemberState, NO_GATHERABLE, ReplicatedList,
+    BundleMember, ContainerState, GatheringState, InteractState, InteractorState, MemberState,
+    NO_GATHERABLE, ReplicatedList,
 };
 use uuid::Uuid;
 
 use super::gear::instance_id;
-use super::slots::Slot;
-
-/// First slot key of a static entity: its index in the table is added. Keys are never sent; they
-/// stay above every player and mob number.
-pub(super) const STATIC_ENTITY_BASE: u64 = 1 << 40;
-/// When the table's capture moved the player into the water: entities carded before it belong to
-/// the ship.
-const RETAIL_WATER_MOVE_MS: u64 = 118_546;
 
 /// The bag entity's container component (retail take-all target).
 const BAG_CONTAINER_COMPONENT: u64 = 2;
-/// The bag entity's components: interact state, loot-drop glow, delayed events.
+/// The bag entity's components: interact state, loot-drop glow.
 const BAG_INTERACT_COMPONENT: u64 = 3;
 const BAG_LOOT_COMPONENT: u64 = 6;
-const BAG_EVENT_COMPONENTS: [u64; 2] = [7, 8];
 /// The player's component whose state names the interaction target (retail take group).
 const INTERACTOR_COMPONENT: u64 = 26;
 /// `MB::LootDropReplicatedState` (class 2027): the loot glow, on and off (retail bodies).
@@ -48,10 +29,6 @@ const INTERACT_TAKEN: InteractState = InteractState {
     enabled: Some(false),
     has_interactors: None,
 };
-/// `MB::DelayedEventComponentReplicatedState` (class 3139) bodies the bag's event components
-/// send at the take (retail values, recorded).
-const DELAYED_EVENT_TYPE_INDEX: u64 = 3139;
-const BAG_EVENT_BODIES: [&[u8]; 2] = [&[0x01, 0x01, 0x3d, 0x00], &[0x01, 0x01, 0x2e, 0x66]];
 /// The player's component of its gather state (`MB::GatheringComponentReplicatedState`).
 const GATHERING_COMPONENT: u64 = 36;
 /// `m_status` of a running and a done gather (retail chest 1 and 3).
@@ -67,122 +44,6 @@ const NO_GATHERERS: u8 = 0;
 /// List version of the bag's filled and emptied containers (retail values).
 const BAG_FILLED_VERSION: u64 = 5;
 const BAG_EMPTIED_VERSION: u64 = 6;
-
-/// One of the groups [`StaticViews::group`] sends after the card: `Recorded` replays a change of
-/// the static entity table; `Built` is a group this server made itself (the bag's loot contents
-/// and the states of its take).
-#[derive(Debug, Clone, PartialEq)]
-enum Pending {
-    Recorded(Vec<EntityMember>),
-    Built(Vec<BundleMember>),
-}
-
-/// The static entities one player sees, with the state changes not sent yet.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct StaticViews {
-    /// Table index of each shown entity, with its change groups to send in order.
-    shown: BTreeMap<usize, VecDeque<Pending>>,
-}
-
-impl StaticViews {
-    /// Shows the island's entities of `entities` (those carded after the move into the water).
-    pub(super) fn show_island(&mut self, entities: &FtueEntities) {
-        self.shown.clear();
-        for (index, entity) in entities.entities.iter().enumerate() {
-            let carded_at = entity.spawns.first().map(|spawn| spawn.time_ms);
-            if carded_at.is_some_and(|at| at >= RETAIL_WATER_MOVE_MS) {
-                self.shown.insert(index, VecDeque::new());
-            }
-        }
-    }
-
-    /// Queues change group `change` of the shown entity whose `GdeRef` starts with `prefix`.
-    pub(super) fn change(
-        &mut self,
-        entities: &FtueEntities,
-        prefix: &[u8; GDE_REF_PREFIX_LEN],
-        change: usize,
-    ) {
-        let Some((index, group)) = find(entities, prefix)
-            .and_then(|index| Some((index, entities.entities[index].changes.get(change)?)))
-        else {
-            return;
-        };
-        if let Some(pending) = self.shown.get_mut(&index) {
-            pending.push_back(Pending::Recorded(group.members.clone()));
-        }
-    }
-
-    /// Queues `members` as the next change of the shown entity whose `GdeRef` starts with
-    /// `prefix`: a state this server makes, not a replay of the table (the bag's loot contents
-    /// and its take).
-    pub(super) fn queue(
-        &mut self,
-        entities: &FtueEntities,
-        prefix: &[u8; GDE_REF_PREFIX_LEN],
-        members: Vec<BundleMember>,
-    ) {
-        if let Some(pending) = find(entities, prefix).and_then(|index| self.shown.get_mut(&index)) {
-            pending.push_back(Pending::Built(members));
-        }
-    }
-
-    /// Hides the entity whose `GdeRef` starts with `prefix`.
-    pub(super) fn hide(&mut self, entities: &FtueEntities, prefix: &[u8; GDE_REF_PREFIX_LEN]) {
-        if let Some(index) = find(entities, prefix) {
-            self.shown.remove(&index);
-        }
-    }
-
-    /// The slot keys of the shown entities.
-    pub(super) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.shown
-            .keys()
-            .map(|index| STATIC_ENTITY_BASE + *index as u64)
-    }
-
-    /// The group of the entity of slot key `number` in `slot`: its spawn states when the slot is
-    /// new, else its next change; `None` for no shown entity or nothing to send.
-    pub(super) fn group(
-        &mut self,
-        number: u64,
-        slot: Slot,
-        entities: &FtueEntities,
-        ids: &SessionIds,
-    ) -> Option<BundleGroup> {
-        let index = usize::try_from(number.checked_sub(STATIC_ENTITY_BASE)?).ok()?;
-        let pending = self.shown.get_mut(&index)?;
-        let members = if slot.new {
-            Pending::Recorded(
-                entities
-                    .entities
-                    .get(index)?
-                    .spawns
-                    .first()?
-                    .members
-                    .clone(),
-            )
-        } else {
-            pending.pop_front()?
-        };
-        Some(BundleGroup {
-            interest: u64::from(slot.interest),
-            members: match members {
-                Pending::Recorded(members) => members
-                    .iter()
-                    .map(|member| BundleMember {
-                        component: member.component,
-                        state: MemberState::Recorded {
-                            class: member.class,
-                            body: member.patched_body(ids),
-                        },
-                    })
-                    .collect(),
-                Pending::Built(members) => members,
-            },
-        })
-    }
-}
 
 /// The bag's loot group, sent after its card (retail: ~300 ms): the container's contents and
 /// the loot glow. The client's `CanTakeItems` refuses a take-all on a container whose item list
@@ -256,30 +117,10 @@ pub(super) fn bag_taken(item_count: usize, version: u64) -> [BundleMember; 3] {
     ]
 }
 
-/// The bag group of a take (retail): the emptied container, the interact flag off, the glow
-/// off, and the two delayed events' bodies.
+/// The bag group of a take (retail): the emptied container, the interact flag off and the glow
+/// off.
 pub(super) fn bag_emptied(item_count: usize) -> Vec<BundleMember> {
-    bag_taken(item_count, BAG_EMPTIED_VERSION)
-        .into_iter()
-        .chain(
-            BAG_EVENT_COMPONENTS
-                .into_iter()
-                .zip(BAG_EVENT_BODIES)
-                .map(|(component, body)| BundleMember {
-                    component,
-                    state: MemberState::Recorded {
-                        class: DELAYED_EVENT_TYPE_INDEX,
-                        body: body.to_vec(),
-                    },
-                }),
-        )
-        .collect()
-}
-
-/// The facet entity of the static entity whose `GdeRef` starts with `prefix`: the prefix in
-/// reverse byte order (retail: chest `efa5a09f81357058`, facet `587035819fa0a5ef`).
-pub(super) const fn facet_of(prefix: &[u8; GDE_REF_PREFIX_LEN]) -> u64 {
-    u64::from_le_bytes(*prefix)
+    bag_taken(item_count, BAG_EMPTIED_VERSION).into()
 }
 
 /// The player's interactor state naming facet entity `facet` (retail: the bag at its take, the
@@ -592,131 +433,13 @@ fn container_item(character: Uuid, slot: u16, item: &KitItem) -> ItemRecord {
     }
 }
 
-/// The table index of the entity whose `GdeRef` starts with `prefix`.
-fn find(entities: &FtueEntities, prefix: &[u8; GDE_REF_PREFIX_LEN]) -> Option<usize> {
-    entities
-        .entities
-        .iter()
-        .position(|entity| &entity.gde_ref_prefix == prefix)
-}
-
 #[cfg(test)]
 mod tests {
-    use nw_content::ftue_entities::{EntityGroup, FtueEntity};
     use nw_content::starter::{EquipSlot, KitItem};
     use nw_messages::wire::{Reader, Writer};
     use nw_messages::{CONTAINER_TYPE_INDEX, INTERACT_TYPE_INDEX};
 
     use super::*;
-
-    const SHIP_PREFIX: [u8; GDE_REF_PREFIX_LEN] = [1; GDE_REF_PREFIX_LEN];
-    const BAG_PREFIX: [u8; GDE_REF_PREFIX_LEN] = [2; GDE_REF_PREFIX_LEN];
-    const CARD_CLASS: u64 = 10;
-    const DELAYED_EVENT_CLASS: u64 = 3139;
-    const PHASE: u64 = 0x79bb_231b_6ad2_7648;
-
-    fn group(time_ms: u64, class: u64, body: Vec<u8>, phase_at: Vec<usize>) -> EntityGroup {
-        EntityGroup {
-            time_ms,
-            interest: 9,
-            members: vec![EntityMember {
-                component: 0,
-                class,
-                body,
-                player_gde_ref_at: Vec::new(),
-                player_facet_at: Vec::new(),
-                phase_suffix_at: phase_at,
-            }],
-        }
-    }
-
-    /// A ship entity and a bag with one change.
-    fn entities() -> FtueEntities {
-        let card = |prefix: [u8; GDE_REF_PREFIX_LEN]| {
-            let mut body = vec![0x01, 0x02];
-            body.extend(prefix);
-            body.extend([0; GDE_REF_PREFIX_LEN]);
-            body
-        };
-        FtueEntities {
-            level: "ftue_v2".to_owned(),
-            entities: vec![
-                FtueEntity {
-                    gde_ref_prefix: SHIP_PREFIX,
-                    spawns: vec![group(5100, CARD_CLASS, card(SHIP_PREFIX), vec![10])],
-                    changes: Vec::new(),
-                    despawns: vec![RETAIL_WATER_MOVE_MS],
-                },
-                FtueEntity {
-                    gde_ref_prefix: BAG_PREFIX,
-                    spawns: vec![group(164_262, CARD_CLASS, card(BAG_PREFIX), vec![10])],
-                    changes: vec![group(
-                        169_211,
-                        DELAYED_EVENT_CLASS,
-                        vec![1, 3, 0, 0, 1],
-                        vec![],
-                    )],
-                    despawns: Vec::new(),
-                },
-            ],
-        }
-    }
-
-    fn ids() -> SessionIds {
-        SessionIds {
-            player_gde_ref: [7; 16],
-            player_facet: [8; 8],
-            phase_id: PHASE,
-        }
-    }
-
-    const fn slot(interest: u16, new: bool) -> Slot {
-        Slot { interest, new }
-    }
-
-    #[test]
-    fn the_island_shows_its_entities_with_the_session_phase() {
-        let entities = entities();
-        let mut views = StaticViews::default();
-        views.show_island(&entities);
-        let bag = STATIC_ENTITY_BASE + 1;
-        assert_eq!(views.numbers().collect::<Vec<_>>(), [bag], "not the ship's");
-        let group = views
-            .group(bag, slot(6, true), &entities, &ids())
-            .expect("card");
-        assert_eq!(group.interest, 6);
-        let MemberState::Recorded { body, .. } = &group.members[0].state else {
-            panic!("recorded");
-        };
-        assert_eq!(body[10..], PHASE.to_le_bytes());
-        assert_eq!(
-            views.group(bag, slot(6, false), &entities, &ids()),
-            None,
-            "nothing more to send"
-        );
-    }
-
-    #[test]
-    fn a_change_goes_after_the_card_and_a_hidden_entity_leaves() {
-        let entities = entities();
-        let mut views = StaticViews::default();
-        views.show_island(&entities);
-        views.change(&entities, &BAG_PREFIX, 0);
-        views.change(&entities, &BAG_PREFIX, 1);
-        let bag = STATIC_ENTITY_BASE + 1;
-        let card = views.group(bag, slot(9, true), &entities, &ids());
-        assert_eq!(
-            card.expect("card").members[0].state.type_index(),
-            CARD_CLASS
-        );
-        let change = views.group(bag, slot(9, false), &entities, &ids());
-        assert_eq!(
-            change.expect("change").members[0].state.type_index(),
-            DELAYED_EVENT_CLASS
-        );
-        views.hide(&entities, &BAG_PREFIX);
-        assert_eq!(views.numbers().count(), 0);
-    }
 
     const CHARACTER: Uuid = Uuid::from_u128(0x42);
 
@@ -818,8 +541,6 @@ mod tests {
                 (2, CONTAINER_TYPE_INDEX),
                 (3, INTERACT_TYPE_INDEX),
                 (6, LOOT_DROP_TYPE_INDEX),
-                (7, DELAYED_EVENT_TYPE_INDEX),
-                (8, DELAYED_EVENT_TYPE_INDEX),
             ]
         );
         let MemberState::Container(state) = &members[0].state else {
@@ -854,14 +575,6 @@ mod tests {
 
     /// The retail chest's facet entity (tutorial capture).
     const CHEST_FACET: u64 = 0x5870_3581_9fa0_a5ef;
-
-    #[test]
-    fn a_facet_is_the_prefix_in_reverse() {
-        assert_eq!(
-            facet_of(&super::super::encounter::CHEST_PREFIX),
-            CHEST_FACET
-        );
-    }
 
     #[test]
     fn the_first_chest_gather_sends_the_retail_states() {
@@ -1023,39 +736,5 @@ mod tests {
             (Some(5), Some(4)),
             "an instanced one after it: +2 and +2"
         );
-    }
-
-    #[test]
-    fn the_take_names_the_players_interactor_target() {
-        let member = interactor_target(facet_of(&BAG_PREFIX));
-        assert_eq!(member.component, 26);
-        // Retail: `01 01` and the bag's entity id, the prefix in reverse order.
-        let body: Vec<u8> = [0x01, 0x01]
-            .into_iter()
-            .chain(BAG_PREFIX.iter().rev().copied())
-            .collect();
-        assert_eq!(
-            member.state,
-            MemberState::decode(nw_messages::INTERACTOR_TYPE_INDEX, &body).expect("retail")
-        );
-    }
-
-    #[test]
-    fn a_queued_group_goes_out_after_the_card() {
-        let entities = entities();
-        let mut views = StaticViews::default();
-        views.show_island(&entities);
-        let bag = STATIC_ENTITY_BASE + 1;
-        views.queue(&entities, &BAG_PREFIX, bag_loot(CHARACTER, &bag_items()));
-        let card = views.group(bag, slot(9, true), &entities, &ids());
-        assert_eq!(
-            card.expect("card").members[0].state.type_index(),
-            CARD_CLASS
-        );
-        let loot = views
-            .group(bag, slot(9, false), &entities, &ids())
-            .expect("loot");
-        assert!(matches!(loot.members[0].state, MemberState::Container(_)));
-        assert_eq!(views.group(bag, slot(9, false), &entities, &ids()), None);
     }
 }

@@ -169,6 +169,13 @@ pub(crate) struct EventEntity<'a> {
     pub(crate) parts: Vec<SlicePart<'a>>,
 }
 
+/// The causes of an event: what each did, and how many there are.
+#[derive(Clone, Default)]
+struct Causes {
+    done: BTreeSet<(u64, u32)>,
+    depth: usize,
+}
+
 /// A slice, and the layers of its timelines' assets by pak path.
 pub(crate) struct EventSlice<'a> {
     script: &'a SliceScript,
@@ -217,26 +224,39 @@ impl<'a> EventSlice<'a> {
         all
     }
 
-    /// Everything that happens as the slice loads: its active entities come on.
+    /// Everything that happens as the slice loads: its active entities come on, and an entity
+    /// that is on does not come on again.
     pub(crate) fn loads(&self) -> Vec<Timed> {
-        let roots = self
-            .entities
-            .iter()
-            .filter(|(_, entity)| entity.active && entity.parent.is_none());
-        roots
-            .flat_map(|(id, _)| {
-                self.happens(Event {
-                    entity: *id,
-                    kind: ACTIVATE,
-                    recursive: true,
-                })
-            })
-            .collect()
+        let mut on = BTreeSet::new();
+        let roots = self.entities.iter();
+        let mut open: Vec<u64> = roots
+            .filter(|(_, entity)| entity.parent.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        while let Some(id) = open.pop() {
+            if self.entities.get(&id).is_some_and(|entity| entity.active) && on.insert(id) {
+                open.extend(self.children.get(&id).into_iter().flatten());
+            }
+        }
+        let comes_on = |entity: u64| {
+            let others = on.iter().filter(|other| **other != entity);
+            let causes = Causes {
+                done: others.map(|other| (*other, ACTIVATE)).collect(),
+                depth: 0,
+            };
+            let event = Event {
+                entity,
+                kind: ACTIVATE,
+                recursive: false,
+            };
+            self.causes(event, 0.0, &causes)
+        };
+        on.iter().flat_map(|entity| comes_on(*entity)).collect()
     }
 
     /// Everything `event` does.
     pub(crate) fn happens(&self, event: Event) -> Vec<Timed> {
-        self.causes(event, 0.0, &BTreeSet::new())
+        self.causes(event, 0.0, &Causes::default())
     }
 
     /// The server's timelines that `event` starts.
@@ -250,7 +270,7 @@ impl<'a> EventSlice<'a> {
     }
 
     /// What the delayed event `part` does once it starts to count, `at_s` after the first event.
-    fn counts(&self, part: &SlicePart<'_>, at_s: f32, done: &BTreeSet<(u64, u32)>) -> Vec<Timed> {
+    fn counts(&self, part: &SlicePart<'_>, at_s: f32, causes: &Causes) -> Vec<Timed> {
         let delay_s = part.float("m_timeDelaySeconds").unwrap_or_default();
         let ends_s = at_s + delay_s;
         let mut all = Vec::new();
@@ -259,22 +279,22 @@ impl<'a> EventSlice<'a> {
             all.push((Happening::DelayEnds { component }, ends_s));
         }
         if let Some(next) = part.field("m_eventData").and_then(event) {
-            all.extend(self.causes(next, ends_s, done));
+            all.extend(self.causes(next, ends_s, causes));
         }
         all
     }
 
     /// What `event` does, `at_s` after its first cause.
-    fn causes(&self, event: Event, at_s: f32, done: &BTreeSet<(u64, u32)>) -> Vec<Timed> {
+    fn causes(&self, event: Event, at_s: f32, causes: &Causes) -> Vec<Timed> {
         let mut all = Vec::new();
         let Some(entity) = self.entities.get(&event.entity) else {
             return all;
         };
-        if done.contains(&(event.entity, event.kind)) || done.len() >= MOST_CAUSES {
+        let mut causes = causes.clone();
+        if !causes.done.insert((event.entity, event.kind)) || causes.depth >= MOST_CAUSES {
             return all;
         }
-        let mut done = done.clone();
-        done.insert((event.entity, event.kind));
+        causes.depth += 1;
         let Event {
             entity: id,
             kind,
@@ -306,18 +326,18 @@ impl<'a> EventSlice<'a> {
                             kind: ACTIVATE,
                             recursive: true,
                         };
-                        all.extend(self.causes(next, at_s + clip_s, &done));
+                        all.extend(self.causes(next, at_s + clip_s, &causes));
                     }
                 }
             } else if part.class == DELAYED_EVENT
                 && (kind == TRIGGER && part.flag("m_startDelayOnTrigger")
                     || kind == ACTIVATE && part.flag("m_startDelayOnInit"))
             {
-                all.extend(self.counts(part, at_s, &done));
+                all.extend(self.counts(part, at_s, &causes));
             } else if kind == TRIGGER {
                 // The parts that pass a trigger on: an event list, a proxy.
                 for next in events(part, "m_events") {
-                    all.extend(self.causes(next, at_s, &done));
+                    all.extend(self.causes(next, at_s, &causes));
                 }
             }
         }
@@ -330,7 +350,7 @@ impl<'a> EventSlice<'a> {
                     entity: *child,
                     ..event
                 };
-                all.extend(self.causes(next, at_s, &done));
+                all.extend(self.causes(next, at_s, &causes));
             }
         }
         all
@@ -362,5 +382,108 @@ impl<'a> EventSlice<'a> {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use nw_world::level_script::slice_script;
+
+    use crate::slice_states::tests::{component, element, slice_of};
+
+    const DELAY_S: f32 = 2.0;
+    const FIRST: u64 = 1;
+    const SECOND: u64 = 2;
+
+    fn set(name: &str) -> Element {
+        element(name, &[1], Vec::new())
+    }
+
+    /// The event reference `name`: a trigger of `entity`.
+    pub(crate) fn triggers(name: &str, entity: u64) -> Element {
+        let id = element("id", &entity.to_be_bytes(), Vec::new());
+        let to = element("m_entityRef", &[], vec![id]);
+        element(name, &[], vec![to])
+    }
+
+    /// The delayed event number `index` that starts by `start` and then triggers `next`.
+    pub(crate) fn delay(index: u32, start: &str, next: Option<u64>) -> Element {
+        let mut fields = vec![
+            element("m_timeDelaySeconds", &DELAY_S.to_be_bytes(), Vec::new()),
+            set(start),
+        ];
+        fields.extend(next.map(|next| triggers("m_eventData", next)));
+        component(DELAYED_EVENT, index, fields)
+    }
+
+    fn starts(component: u64) -> Happening {
+        Happening::DelayStarts {
+            component,
+            delay_s: DELAY_S,
+        }
+    }
+
+    const fn ends(component: u64) -> Happening {
+        Happening::DelayEnds { component }
+    }
+
+    const fn reached(entity: u64, kind: u32) -> Happening {
+        Happening::Reached { entity, kind }
+    }
+
+    #[test]
+    fn a_delay_passes_its_event_on_at_its_end() {
+        let root = slice_of(vec![
+            (
+                FIRST,
+                true,
+                vec![delay(4, "m_startDelayOnTrigger", Some(SECOND))],
+            ),
+            (
+                SECOND,
+                true,
+                vec![delay(5, "m_startDelayOnTrigger", Some(FIRST))],
+            ),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let slice = EventSlice::new(&root, &script, &layers);
+        let happens = slice.happens(Event {
+            entity: FIRST,
+            kind: TRIGGER,
+            recursive: false,
+        });
+        assert_eq!(
+            happens,
+            [
+                (reached(FIRST, TRIGGER), 0.0),
+                (starts(4), 0.0),
+                (ends(4), DELAY_S),
+                (reached(SECOND, TRIGGER), DELAY_S),
+                (starts(5), DELAY_S),
+                (ends(5), 2.0 * DELAY_S),
+            ],
+            "and an event does not cause itself"
+        );
+    }
+
+    #[test]
+    fn a_slice_loads_its_active_entities_only() {
+        let root = slice_of(vec![
+            (FIRST, true, vec![delay(4, "m_startDelayOnInit", None)]),
+            (SECOND, false, vec![delay(5, "m_startDelayOnInit", None)]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let loads = EventSlice::new(&root, &script, &layers).loads();
+        assert_eq!(
+            loads,
+            [
+                (reached(FIRST, ACTIVATE), 0.0),
+                (starts(4), 0.0),
+                (ends(4), DELAY_S),
+            ]
+        );
     }
 }

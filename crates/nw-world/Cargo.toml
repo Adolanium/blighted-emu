@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hex.workspace = true
 nw-content.workspace = true
 nw-formats.workspace = true
 nw-messages.workspace = true

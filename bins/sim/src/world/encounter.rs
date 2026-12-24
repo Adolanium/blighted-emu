@@ -3,23 +3,17 @@
 //! move into the water.
 //!
 //! The quest `01_SoleSurvivor2` runs as a task tree ([`crate::objectives`]); the achievements it
-//! sets unlock the client's videos, cutscenes, hints and doors. Beside the tree, the server runs
-//! what the level's encounters do on retail:
+//! sets unlock the client's videos, cutscenes, hints and doors. Beside the tree, the level's
+//! entities run what their slices say ([`TutorialFlow`]): the encounters bring the creatures and
+//! move the player into the water and into the arena. This module joins the two:
 //!
-//! - The ship fight (`ftue_v2_enc_boatwreck`): one corrupted sailor waits near the player until
-//!   the client ends its quick-time lesson (6638), then fights; when it dies, two more come.
-//! - While the ship-sinking video plays, the player moves into the water (retail: 13.5 s after
-//!   the video started, with no loading screen).
-//! - Later fights start when tasks of the tree are done: the legionnaire after the ruin door, the
-//!   signifier at the first fight area, the corruption entity and its swarmers at the climb, and
-//!   Thorpe after the fountain cutscene.
+//! - The first sailor waits near the player until the client ends its quick-time lesson (6638),
+//!   then fights.
 //! - Thorpe is not killed by a hit on retail (tutorial-ai note, section 6): at 60 % health he
 //!   stops for an intermission, heals to full and comes back; at 50 % of his second health bar
 //!   his scripted death comes, and the client starts the next cutscene. His death is no kill of
 //!   the quest.
-//! - The island's static entities (ftue-static-entities note) show after the move into the water.
-//! - The beach bag: after the client takes all its items (2939), retail completes two of its
-//!   delayed events and removes it.
+//! - The beach bag gives its items when the client takes them all (2939).
 //! - The ruin chest: the client starts the interaction in its input; the server accepts it, and
 //!   after the gather time ends it and gives two health potions.
 //!
@@ -39,61 +33,29 @@ use std::sync::Arc;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::{Gait, Position, TUTORIAL_START};
 
-use nw_content::ftue_entities::{FtueLevel, GDE_REF_PREFIX_LEN};
-use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_messages::components::InteractState;
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{ClientFacetMsg, InteractionRequest};
+use nw_messages::{BundleMember, InteractionRequest, MemberState};
+use nw_world::tutorial_level::{EntityCard, TutorialCreature, TutorialEntity, TutorialLevel};
 
-use super::asset_script::{AssetScript, SpellCast, Step, Trigger};
+use super::tutorial_flow::{LevelStep, PlayerAt, TutorialFlow};
 use crate::mobs::{
     Capsule, MobMove, MobReach, Mobs, MoveFragment, MoveHit, Pace, PaceAttack, PhaseTwo,
     VitalsSpawn,
 };
 use crate::objectives::{Effect, Event, KillTypes, ObjectiveRun, ObjectiveTree, TaskProgress};
 
-/// When the first sailor comes after the quest starts (retail: its card came 15.9 s after the
-/// player's first own state, 316 to 16198 ms, when the encounter's `Wave_01` spawns the mariner;
-/// a card sent at once came before the client could show it, and the sailor stayed unseen).
-pub(super) const FIRST_SAILOR_DELAY_MS: u64 = 15_882;
-/// The level of every tutorial mob (retail cards).
-const TUTORIAL_MOB_LEVEL: u32 = 1;
 /// How long a dead mob's body stays, by kind (retail: from its 3916 to its slot's stop; sailors
 /// 5105, 5105 and 5136 ms; legionnaire 6055, signifier 6087; risen 7041; swarmers 7101-7123).
 const SAILOR_CORPSE_MS: u64 = 5_105;
 const LEGION_CORPSE_MS: u64 = 6_055;
 const RISEN_CORPSE_MS: u64 = 7_041;
 const SWARMER_CORPSE_MS: u64 = 7_101;
-/// The video during which the player moves into the water.
+/// The video that hides the player's move into the water.
 const SHIP_SINKING_VIDEO: &str = "ftue_intro3";
-/// Time from the start of that video to the move (retail 13.5 s).
-const WATER_MOVE_DELAY_MS: u64 = 13_500;
-/// Where the player comes into the water (retail own position after the move).
-pub(super) const WATER_AT: Position = Position {
-    x: 793.84,
-    y: 337.42,
-    z: 26.16,
-};
-/// Where the player faces in the water (retail own state 118546: rotation `66f6`, yaw 1.434 rad).
-pub(super) const WATER_FACING: f32 = 1.434;
-/// Thorpe's intro cutscene (6703 and 6706 `c723c42d`): the client asks for it as it comes
-/// into his arena.
-const THORPE_INTRO_CUTSCENE: u32 = 0xc723_c42d;
-/// Time from the client's start of that cutscene (6706) to the server's move of the player into
-/// the arena (retail: 1,730 ms in newchar-linux 2026-09-12, 1,810 ms in newchar-retail
-/// 2026-09-18; their middle). The client does not move its player in the cutscene: without the
-/// move the server kept the player on the ledge 8.85 m away, where Thorpe then fought (live
-/// 2026-09-26).
-const ARENA_MOVE_DELAY_MS: u64 = 1_770;
-/// Where the move puts the player: `TeleDest01` of `ftue_v2_teleportplayer_thorpe01` (the
-/// encounter's `FTUE_V2_TeleportPlayer_Thorpe01__spawner`), the retail own position of both
-/// runs (pos10 `43eff6644364b2a11ca4`).
-pub(super) const ARENA_AT: Position = Position {
-    x: 479.92,
-    y: 228.70,
-    z: 23.07,
-};
-/// Where the player faces after the move (retail rotation `407f7f54`, both runs).
-pub(super) const ARENA_FACING: f32 = -2.654;
+/// The slices of the beach bag and of the ruin chest.
+const BAG_SLICE: &str = "/ftue_captainlootbag.dynamicslice";
+const CHEST_SLICE: &str = "/master_lootcontainer.dynamicslice";
 /// Thorpe's intermission starts when his health falls to this part of his maximum (retail
 /// `Boss_Phase` entry: health 60 %; he stopped at 59.5 %).
 const CAPTAIN_INTERMISSION_FRACTION: f64 = 0.6;
@@ -110,26 +72,10 @@ const CAPTAIN_TRANSITION_MS: u64 = 10_399;
 /// After the intermission, Thorpe's scripted death comes at this part of his maximum (retail
 /// `Boss_Phase` entry: health 50 %; he ended at 48.1 %).
 const CAPTAIN_END_FRACTION: f64 = 0.5;
-/// The first `GdeRef` bytes of the beach bag (`FTUE_Satchel`).
-pub(super) const BAG_PREFIX: [u8; GDE_REF_PREFIX_LEN] =
-    [0x2f, 0xb4, 0x00, 0x65, 0x01, 0x28, 0x98, 0xd5];
-/// The bag's change groups in the table: its first and second delayed event completed.
-const BAG_FIRST_EVENT_CHANGE: usize = 0;
-const BAG_SECOND_EVENT_CHANGE: usize = 1;
-/// Retail times from the take to those changes and to the bag's removal.
-const BAG_FIRST_EVENT_MS: u64 = 134;
-const BAG_SECOND_EVENT_MS: u64 = 1282;
-const BAG_GONE_MS: u64 = 1298;
-/// The first `GdeRef` bytes of the ruin chest (gatherable `LootContainer_AncientSmall`).
-pub(super) const CHEST_PREFIX: [u8; GDE_REF_PREFIX_LEN] =
-    [0xef, 0xa5, 0xa0, 0x9f, 0x81, 0x35, 0x70, 0x58];
-/// The chest's change groups in the table: in use, then free again.
-const CHEST_BUSY_CHANGE: usize = 0;
-const CHEST_FREE_CHANGE: usize = 1;
+/// `MB::InteractReplicatedState`.
+const INTERACT_CLASS: u64 = 2930;
 /// Retail time from the server's accept to the end of the gather.
 const CHEST_GATHER_MS: u64 = 2023;
-/// The place the loot tracker gives the looted chest (retail newchar 2026-09-18, at 216.82 s).
-pub(super) const CHEST_AT: Position = point(663.0765, 414.5738, 26.66415);
 /// How long the loot tracker keeps the chest looted (retail newchar: reset 3,600 s after the
 /// loot).
 pub(super) const CHEST_LOCKOUT_MS: u64 = 3_600_000;
@@ -169,22 +115,18 @@ enum Role {
     Captain,
 }
 
-/// One mob a fight spawns.
+/// What the server knows of a kind of tutorial mob beside its place, level and look, which are
+/// the level's ([`TutorialCreature`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct SpawnPoint {
+struct MobKind {
     /// Its vitals row.
     vitals: &'static str,
-    /// Its vitals category row; `None` sends category 0 (retail Thorpe card).
-    category: Option<&'static str>,
-    at: Position,
     role: Role,
     /// Its `CharacterComponent` constant, for the collision call at its death (live-tutorial
     /// note, section 7).
     collision: u64,
     /// How it fights without a tree: its measured pace; `None` for a mob that runs its tree.
     pace: Option<Pace>,
-    /// When it comes after its fight starts.
-    delay_ms: u64,
     /// How long its body stays after its death; `None`: until the player leaves the tutorial.
     corpse_ms: Option<u64>,
 }
@@ -436,24 +378,27 @@ const SHOCKWAVE_PUSH_MS: u64 = 565;
 /// His force grab: its fragment and length (retail 2200 to 2232 ms).
 const THORPE_FORCE_GRAB: MoveFragment = fragment(47, 14, 0xb8);
 const GRAB_MS: u64 = 2_210;
-/// The start of the capture's first grab fragment, which the level table's grab spells follow.
-const RETAIL_FIRST_GRAB_MS: u64 = 454_984;
 /// His first grab may come this long into his fight (retail 3.6 s after the fountain cutscene
 /// ended); later ones at least [`GRAB_INTERVAL_MS`] apart (retail 11.3 and 12.2 s).
 const GRAB_FIRST_MS: u64 = 3_617;
 const GRAB_INTERVAL_MS: u64 = 11_250;
 /// He grabs only a player this far away (retail grabs started at 6.6 to 13 m).
 const GRAB_MIN_DISTANCE_M: f32 = 6.5;
-/// The spell slices of the grab: `thorpe_force_grab_attach` and `thorpe_force_grab`.
-const GRAB_SPELLS: [[u8; ASSET_ID_LEN]; 2] = [
-    [
-        0xd0, 0xb2, 0x9f, 0x87, 0x6d, 0x90, 0x5f, 0xc9, 0x90, 0xf9, 0x73, 0x9c, 0x2e, 0x16, 0x9e,
-        0x2b,
-    ],
-    [
-        0x1e, 0xe9, 0x6b, 0x79, 0x10, 0x9f, 0x50, 0x18, 0xa1, 0x9e, 0x46, 0x4b, 0x4b, 0x5b, 0x21,
-        0xda,
-    ],
+/// The spells of the grab, both at the player's place: when each starts after the grab does, and
+/// how long its entity stays. Measured (retail's first grab: the spell entities came 650 and
+/// 719 ms after his grab fragment and stayed 51 ms and 2,483 ms; the two later grabs the same
+/// within a tick): no table row gives the times, his clip is in no tree of `Server.pak`.
+const GRAB_SPELLS: [GrabSpell; 2] = [
+    GrabSpell {
+        spell: "AI_Thorpe_Force_Grab_Attach",
+        after_ms: 650,
+        lasts_ms: 51,
+    },
+    GrabSpell {
+        spell: "AI_Thorpe_Force_Grab",
+        after_ms: 719,
+        lasts_ms: 2_483,
+    },
 ];
 /// The pull: when the spell's first change comes (retail 456719, 1735 ms into the first grab),
 /// to 2 m in front of him (retail 1.1 to 3.9 m).
@@ -496,170 +441,127 @@ const LEGION_COLLISION: u64 = 0x8d6e_b762_2ca4_b0f0;
 const SWARMER_COLLISION: u64 = 0x1283_1ae7_e65b_8fe9;
 const CORRUPTION_COLLISION: u64 = 0x4885_e5b5_6a03_82e8;
 
+const LEGION_VITALS: &str = "Legion_Legionnaire_FTUE";
+/// The mobs of the tutorial.
+const MOB_KINDS: [MobKind; 5] = [
+    MobKind {
+        vitals: "Corrupted_Sailor_1H_Club_FTUE",
+        role: Role::Sailor,
+        collision: SAILOR_COLLISION,
+        pace: Some(SAILOR_PACE),
+        corpse_ms: Some(SAILOR_CORPSE_MS),
+    },
+    MobKind {
+        vitals: LEGION_VITALS,
+        role: Role::Foe,
+        collision: LEGION_COLLISION,
+        pace: Some(LEGION_PACE),
+        corpse_ms: Some(LEGION_CORPSE_MS),
+    },
+    MobKind {
+        vitals: "Corruption_Entity",
+        role: Role::Foe,
+        collision: CORRUPTION_COLLISION,
+        pace: None,
+        corpse_ms: Some(RISEN_CORPSE_MS),
+    },
+    MobKind {
+        vitals: "Corruption_Entity_Crawler_FTUE",
+        role: Role::Foe,
+        collision: SWARMER_COLLISION,
+        pace: None,
+        corpse_ms: Some(SWARMER_CORPSE_MS),
+    },
+    MobKind {
+        vitals: "Damned_Commander_FTUE",
+        role: Role::Captain,
+        collision: LEGION_COLLISION,
+        pace: Some(THORPE_PACE),
+        // His body stays until the player leaves the tutorial: retail never stopped his slot
+        // after his 3916 (newchar 2026-09-12: 546969 to the 502 at 653910; newchar 2026-09-18:
+        // 437309 to the 502 at 448027).
+        corpse_ms: None,
+    },
+];
+
 const fn point(x: f32, y: f32, z: f32) -> Position {
     Position { x, y, z }
 }
 
-/// The floor heights of the tutorial fights (height note, retail ALC z from the second state on;
-/// the cards carried 0.4 to 1.0 m more and the creatures dropped within 100 ms): the spawn
-/// places. A creature lands on the level's floor under its place and follows it as it moves
-/// ([`crate::mobs`]): the deck and the ruins are in the level collision.
-///
-/// The ship's deck: the three sailors' medians 89.38 to 89.45, the player 89.42.
-const SHIP_DECK_Z: f32 = 89.42;
-/// The ruin top of the first legionnaire (26.37 to 26.88; card 27.35).
-const RUIN_TOP_Z: f32 = 26.45;
-/// The courtyard of the second legionnaire (20.26 to 20.42; card 20.99).
-const COURTYARD_Z: f32 = 20.33;
-/// The floor of the risen and the swarmers (21.32 to 21.41; cards 21.74 and 21.81).
-const CORRUPTION_FLOOR_Z: f32 = 21.36;
-/// Thorpe's arena floor where he spawns (22.21 for y below 227.5; card 22.25).
-const THORPE_FLOOR_Z: f32 = 22.21;
-
-const SAILOR_VITALS: &str = "Corrupted_Sailor_1H_Club_FTUE";
-const SAILOR_CATEGORY: Option<&str> = Some("Corrupted_Sailor_1H_Club");
-/// The first sailor (retail spawn point `sp01`).
-const FIRST_SAILOR: SpawnPoint = SpawnPoint {
-    vitals: SAILOR_VITALS,
-    category: SAILOR_CATEGORY,
-    at: point(467.617, 846.008, SHIP_DECK_Z),
-    role: Role::Sailor,
-    collision: SAILOR_COLLISION,
-    pace: Some(SAILOR_PACE),
-    delay_ms: 0,
-    corpse_ms: Some(SAILOR_CORPSE_MS),
-};
-/// When the last sailor comes after the first one died (the wave's slice delays are 0 s and 1 s,
-/// Observed: cards 55 ms and 1058 ms after the first sailor's 3916).
-pub(super) const LAST_SAILOR_DELAY_MS: u64 = 1_000;
-/// The two later sailors (retail `sp01` and `sp02` of the second wave).
-const LATER_SAILORS: [SpawnPoint; 2] = [
-    SpawnPoint {
-        at: point(468.734, 847.221, SHIP_DECK_Z),
-        ..FIRST_SAILOR
-    },
-    SpawnPoint {
-        at: point(468.734, 845.17, SHIP_DECK_Z),
-        delay_ms: LAST_SAILOR_DELAY_MS,
-        ..FIRST_SAILOR
-    },
-];
-const LEGION_VITALS: &str = "Legion_Legionnaire_FTUE";
-const LEGION_CATEGORY: Option<&str> = Some("Legion_Legionnaire");
-const CORRUPTION_CATEGORY: Option<&str> = Some("Corruption_Entity");
-const SWARMER_VITALS: &str = "Corruption_Entity_Crawler_FTUE";
-const SWARMER: SpawnPoint = SpawnPoint {
-    vitals: SWARMER_VITALS,
-    category: CORRUPTION_CATEGORY,
-    at: point(580.06, 383.2, CORRUPTION_FLOOR_Z),
-    role: Role::Foe,
-    collision: SWARMER_COLLISION,
-    pace: None,
-    delay_ms: 1_315,
-    corpse_ms: Some(SWARMER_CORPSE_MS),
-};
-/// A fight of the tutorial: the task that starts it, where a player who dies in it comes back,
-/// and its mobs.
-struct Fight {
-    after: &'static str,
-    /// Where the player stood when the fight started (Observed: the client's position at the
-    /// task in three live runs, 2026-09-18; the median). Retail's tutorial has one respawn place
-    /// per encounter, its `FTUE_V2_TeleportPlayer` destinations, whose level positions this
-    /// server does not read (Unknown): this is the evidence-based choice.
-    respawn: Position,
-    spawns: &'static [SpawnPoint],
-}
-
-/// The fights that start when a task is done, with the retail cards' positions.
-const FIGHTS_AFTER: [Fight; 4] = [
-    Fight {
-        after: "01_SoleSurvivor2_UnlockDoor",
-        respawn: point(720.59, 362.05, 19.59),
-        spawns: &[SpawnPoint {
-            vitals: LEGION_VITALS,
-            category: LEGION_CATEGORY,
-            at: point(668.27, 385.16, RUIN_TOP_Z),
-            role: Role::Foe,
-            collision: LEGION_COLLISION,
-            pace: Some(LEGION_PACE),
-            // Retail card 179393, 4200 ms after the door (175193).
-            delay_ms: 4_200,
-            corpse_ms: Some(LEGION_CORPSE_MS),
-        }],
-    },
-    Fight {
-        after: "01_SoleSurvivor2_FTUE_First_Fight_Trigger",
-        respawn: point(697.25, 379.50, 24.34),
-        spawns: &[SpawnPoint {
-            vitals: LEGION_VITALS,
-            category: LEGION_CATEGORY,
-            at: point(621.6, 419.5, COURTYARD_Z),
-            role: Role::Foe,
-            collision: LEGION_COLLISION,
-            pace: Some(LEGION_PACE),
-            // Retail card 202592, 5782 ms after the trigger (196810).
-            delay_ms: 5_782,
-            corpse_ms: Some(LEGION_CORPSE_MS),
-        }],
-    },
-    Fight {
-        after: "01_SoleSurvivor2_Combat02_Trigger_Failsafe_ForClimb",
-        respawn: point(606.66, 412.75, 20.03),
-        spawns: &[
-            SpawnPoint {
-                vitals: "Corruption_Entity",
-                category: CORRUPTION_CATEGORY,
-                at: point(579.62, 381.91, CORRUPTION_FLOOR_Z),
-                role: Role::Foe,
-                collision: CORRUPTION_COLLISION,
-                pace: None,
-                // Retail cards after the trigger (282975): risen +417 ms, swarmers +1315,
-                // +2316 and +3313 ms, each about 50 ms after a spawner timer ends.
-                delay_ms: 417,
-                corpse_ms: Some(RISEN_CORPSE_MS),
-            },
-            SWARMER,
-            SpawnPoint {
-                at: point(580.67, 379.57, CORRUPTION_FLOOR_Z),
-                delay_ms: 2_316,
-                ..SWARMER
-            },
-            SpawnPoint {
-                at: point(578.21, 380.97, CORRUPTION_FLOOR_Z),
-                delay_ms: 3_313,
-                ..SWARMER
-            },
-        ],
-    },
-    Fight {
-        after: "01_SoleSurvivor2_FTUE_TF_cutsceneComplete",
-        // The arena entry after the cutscene.
-        respawn: point(476.47, 234.96, 26.02),
-        spawns: &[SpawnPoint {
-            vitals: "Damned_Commander_FTUE",
-            category: None,
-            at: point(490.25, 209.89, THORPE_FLOOR_Z),
-            role: Role::Captain,
-            collision: LEGION_COLLISION,
-            pace: Some(THORPE_PACE),
-            delay_ms: 0,
-            // His body stays until the player leaves the tutorial: retail never stopped his
-            // slot after his 3916 (newchar 2026-09-12: 546969 to the 502 at 653910; newchar
-            // 2026-09-18: 437309 to the 502 at 448027).
-            corpse_ms: None,
-        }],
-    },
+/// Where a player who dies comes back, from the task that starts a fight on: where the player
+/// stood then (Observed: the client's position at the task in three live runs, 2026-09-18; the
+/// median). A teleporter of the level gives its own place ([`LevelStep::MovePlayer`]); the level
+/// has none at these fights.
+const RESPAWN_AFTER: [(&str, Position); 3] = [
+    ("01_SoleSurvivor2_UnlockDoor", point(720.59, 362.05, 19.59)),
+    (
+        "01_SoleSurvivor2_FTUE_First_Fight_Trigger",
+        point(697.25, 379.50, 24.34),
+    ),
+    (
+        "01_SoleSurvivor2_Combat02_Trigger_Failsafe_ForClimb",
+        point(606.66, 412.75, 20.03),
+    ),
 ];
 
-/// The spawn of `point`.
-fn spawn_of(point: &SpawnPoint) -> VitalsSpawn {
+/// The spawn of `creature`.
+fn spawn_of(creature: &TutorialCreature) -> VitalsSpawn {
+    let category = Some(creature.category.as_str()).filter(|category| !category.is_empty());
     VitalsSpawn {
-        vitals_id: lowercase_crc32(point.vitals),
-        category_id: point.category.map_or(0, lowercase_crc32),
-        level: TUTORIAL_MOB_LEVEL,
-        position: [point.at.x, point.at.y, point.at.z],
+        vitals_id: lowercase_crc32(&creature.vitals),
+        category_id: category.map_or(0, lowercase_crc32),
+        level: creature.level,
+        position: creature.position,
         is_encounter: true,
         ..VitalsSpawn::default()
+    }
+}
+
+/// A spell of Thorpe's grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GrabSpell {
+    /// Its `SpellData` row.
+    spell: &'static str,
+    after_ms: u64,
+    lasts_ms: u64,
+}
+
+/// An entity of the level that the script works with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Prop {
+    /// Its place in the level's table.
+    index: usize,
+    /// Its GDE id, which is its facet entity.
+    id: u64,
+    at: Position,
+    /// The component of its interact state.
+    interact: Option<u64>,
+}
+
+impl Prop {
+    /// The entity of `level` whose slice path ends with `slice`.
+    fn of(level: &TutorialLevel, slice: &str) -> Option<Self> {
+        let is_it = |entity: &&TutorialEntity| entity.slice.ends_with(slice);
+        let index = level.entities.iter().position(|entity| is_it(&entity))?;
+        let entity = &level.entities[index];
+        let EntityCard::Level(id) = entity.card else {
+            return None;
+        };
+        let interact = entity
+            .states
+            .iter()
+            .find(|state| state.class == INTERACT_CLASS);
+        Some(Self {
+            index,
+            id,
+            at: Position::of_point(entity.position),
+            interact: interact.map(|state| state.component),
+        })
+    }
+
+    /// Whether `target` names it: the first half of a level entity's `GdeRef` is its id.
+    fn is(&self, target: &[u8; RAW_ID_LEN]) -> bool {
+        nw_messages::facet_of_raw_id(target) == self.id
     }
 }
 
@@ -672,17 +574,6 @@ enum CaptainPhase {
     Intermission { until_ms: u64 },
     /// His second health bar.
     Second,
-}
-
-/// Where the ship fight stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShipWave {
-    /// The first sailor waits for the end of the quick-time lesson.
-    Waiting,
-    /// The first sailor fights.
-    First,
-    /// The two later sailors fight, or the fight is over.
-    Later,
 }
 
 /// What the tutorial asks of the server for its player.
@@ -705,16 +596,25 @@ pub(super) enum Order {
     KillExperience(u32),
     /// Clear this achievement.
     LockAchievement(String),
-    /// Show the island's static entities.
-    ShowIsland,
-    /// Send this change group of the static entity with this `GdeRef` start.
-    StaticChange([u8; GDE_REF_PREFIX_LEN], usize),
-    /// Remove the static entity with this `GdeRef` start.
-    HideStatic([u8; GDE_REF_PREFIX_LEN]),
+    /// What a level entity does: it shows, changes or hides.
+    Level(LevelStep),
+    /// The beach bag, this level entity, gets its items.
+    FillBag(usize),
+    /// Cast `cast` shows: mob `mob` casts spell `spell` at the player's place.
+    Cast {
+        /// The mob's entity number.
+        mob: u64,
+        /// The `SpellData` row.
+        spell: &'static str,
+        /// Its number in this tutorial.
+        cast: u32,
+    },
+    /// This cast goes.
+    EndCast(u32),
     /// Accept this gather.
     AcceptGather(InteractionRequest),
-    /// End this gather.
-    EndGather(InteractionRequest),
+    /// End this gather of the object at this place.
+    EndGather(InteractionRequest, Position),
     /// This mob picked the player as its target; a sailor's tutorial AI also saw it.
     Targeted {
         /// The mob's entity number.
@@ -722,8 +622,6 @@ pub(super) enum Order {
         /// Whether it has the tutorial AI (the sailors).
         tutorial_ai: bool,
     },
-    /// A group of this asset entity of the level table goes out.
-    Asset(usize, Step),
     /// This boss mob is in boss phase `phase` now.
     BossPhase {
         /// The mob's entity number.
@@ -780,11 +678,12 @@ pub(super) enum Shove {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Fighter {
     entity: u64,
+    /// Its place in the level's creatures.
+    creature: usize,
     vitals_id: u32,
+    level: u32,
     role: Role,
     collision: u64,
-    /// The batch it spawned with.
-    batch: usize,
     /// Its pick of the player (2415) went out.
     announced: bool,
     /// When a mob that picks the player at its spawn announces it; `None` for a mob that picks
@@ -799,7 +698,11 @@ struct Fighter {
 pub(super) struct Tutorial {
     owner: u64,
     run: ObjectiveRun,
-    wave: ShipWave,
+    /// The level's entities.
+    flow: TutorialFlow,
+    /// The beach bag and the ruin chest of the level.
+    bag: Option<Prop>,
+    chest: Option<Prop>,
     /// Where Thorpe's script stands.
     captain: CaptainPhase,
     /// The end of the quest gave its rewards.
@@ -807,9 +710,6 @@ pub(super) struct Tutorial {
     fighters: Vec<Fighter>,
     /// Dead mobs and when their bodies go; `None`: when the player leaves.
     corpses: Vec<(u64, Option<u64>)>,
-    /// When the player moves into the water; `None` before the video or after the move.
-    water_at_ms: Option<u64>,
-    moved_to_water: bool,
     bag_taken: bool,
     /// Whether a chest gather runs.
     gathering: bool,
@@ -819,172 +719,131 @@ pub(super) struct Tutorial {
     chest_looted: bool,
     /// Orders due later, with their times.
     later: Vec<(u64, Order)>,
-    /// The level's asset entities.
-    assets: AssetScript,
-    /// Mobs spawned so far.
-    spawned: usize,
-    /// Mobs of a started fight that come later: when, their batch, and where.
-    coming: Vec<(u64, usize, SpawnPoint)>,
-    /// The vitals id and card asset of each retail mob, in spawn order: the tutorial spawns its
-    /// mobs in the retail order, so the mob of each order place gets that retail mob's look (the
-    /// two legionnaires share a vitals id but not a look).
-    retail_looks: Vec<(u32, [u8; ASSET_ID_LEN])>,
-    /// The spawn order places of each batch of mobs.
-    batches: Vec<Vec<usize>>,
     /// The time of the call being handled.
     now_ms: u64,
-    /// When the first sailor comes; `None` once it came.
-    first_sailor_at_ms: Option<u64>,
     /// Thorpe casts or charges until this time: he starts no other script then.
     captain_busy_until_ms: u64,
     /// When Thorpe may grab next; `None` before his fight.
     next_grab_ms: Option<u64>,
-    /// Thorpe's force grabs so far.
-    grabs: u32,
+    /// Spells cast at the player so far.
+    casts: u32,
     /// Thorpe's charge runs from the first to the second time.
     charge: Option<(u64, u64)>,
     /// The time of the last tick of Thorpe's script.
     captain_ticked_ms: u64,
     /// The player is dead: Thorpe neither charges nor grabs it.
     player_dead: bool,
-    /// Where the player comes back after a death: the ship's deck, the water after the ship
-    /// sank, then the start of the newest fight (the death screen: "You will gain access to a
+    /// Where the player comes back after a death: the ship's deck, where the level last moved
+    /// it, or the start of the newest fight (the death screen: "You will gain access to a
     /// choice of respawn locations later in the game").
     respawn_at: Position,
 }
 
 impl Tutorial {
-    /// The tutorial of player `owner` at `now_ms` in the level of `level`: the quest of `tree`
-    /// starts and the first sailor waits in `mobs`. The orders of the quest's first tasks and of
-    /// the level's first entities.
+    /// The tutorial of player `owner` at `now_ms` in the level `level`: the quest of `tree` starts,
+    /// and the level runs. The orders of the quest's first tasks.
     pub(super) fn start(
         owner: u64,
         tree: Arc<ObjectiveTree>,
-        level: &FtueLevel,
-        mobs: &mut Mobs,
+        level: &Arc<TutorialLevel>,
         now_ms: u64,
     ) -> (Self, Vec<Order>) {
         let (run, effects) = ObjectiveRun::start(tree, now_ms);
         let mut tutorial = Self {
             owner,
             run,
-            wave: ShipWave::Waiting,
+            flow: TutorialFlow::start(level, owner, now_ms),
+            bag: Prop::of(level, BAG_SLICE),
+            chest: Prop::of(level, CHEST_SLICE),
             captain: CaptainPhase::First,
             rewarded: false,
             fighters: Vec::new(),
             corpses: Vec::new(),
-            water_at_ms: None,
-            moved_to_water: false,
             bag_taken: false,
             gathering: false,
             last_interaction: None,
             chest_looted: false,
             later: Vec::new(),
-            assets: AssetScript::of(level),
-            spawned: 0,
-            coming: Vec::new(),
-            retail_looks: level
-                .mobs
-                .iter()
-                .map(|mob| (mob.vitals_id, mob.asset))
-                .collect(),
-            batches: Vec::new(),
             now_ms,
-            first_sailor_at_ms: Some(now_ms.saturating_add(FIRST_SAILOR_DELAY_MS)),
             captain_busy_until_ms: 0,
             next_grab_ms: None,
-            grabs: 0,
+            casts: 0,
             charge: None,
             captain_ticked_ms: now_ms,
             player_dead: false,
             respawn_at: TUTORIAL_START,
         };
-        tutorial.assets.on(Trigger::Start, now_ms);
         let mut orders = Vec::new();
         tracing::info!(player = owner, "tutorial: the quest starts");
-        tutorial.apply(effects, mobs, &mut orders);
+        tutorial.apply(effects, &mut orders);
         (tutorial, orders)
     }
 
-    /// The first sailor comes when it is due at `now_ms`, or at once when `now`: it waits, held,
-    /// for the end of the quick-time lesson.
-    fn first_sailor_comes(&mut self, mobs: &mut Mobs, now: bool) {
-        if self
-            .first_sailor_at_ms
-            .is_some_and(|at| now || self.now_ms >= at)
-        {
-            self.first_sailor_at_ms = None;
-            self.spawn_batch(&[FIRST_SAILOR], mobs, true);
-            tracing::info!(
-                player = self.owner,
-                "tutorial: the first sailor comes and waits"
-            );
-        }
-    }
-
-    /// Spawns the mobs of `points` as one batch, held idle when `held`; a mob that fights at once
-    /// targets the player [`SPAWN_PICK_DELAY_MS`] later (`announce_targets`).
-    fn spawn_batch(&mut self, points: &[SpawnPoint], mobs: &mut Mobs, held: bool) {
-        let batch = self.batches.len();
-        self.batches.push(Vec::new());
-        for point in points {
-            if point.delay_ms == 0 {
-                self.spawn(point, batch, mobs, held);
-            } else {
-                let at_ms = self.now_ms.saturating_add(point.delay_ms);
-                self.coming.push((at_ms, batch, *point));
+    /// Does the steps `steps` of the level.
+    fn level_steps(&mut self, steps: Vec<LevelStep>, mobs: &mut Mobs, orders: &mut Vec<Order>) {
+        for step in steps {
+            match step {
+                LevelStep::Creature { index, held } => self.spawn(index, mobs, held),
+                LevelStep::MovePlayer(to, facing) => {
+                    self.respawn_at = to;
+                    orders.push(Order::MoveTo(to, facing));
+                    tracing::info!(
+                        player = self.owner,
+                        ?to,
+                        "tutorial: the level moves the player"
+                    );
+                }
+                LevelStep::Show(index, _) => {
+                    orders.push(Order::Level(step));
+                    let bag = self.bag.filter(|bag| bag.index == index && !self.bag_taken);
+                    if bag.is_some() {
+                        orders.push(Order::FillBag(index));
+                    }
+                }
+                LevelStep::Change(..) | LevelStep::Hide(_) => orders.push(Order::Level(step)),
             }
         }
     }
 
-    /// Spawns the mobs whose time came, in the order they are due.
-    fn spawn_coming(&mut self, mobs: &mut Mobs) {
-        let now_ms = self.now_ms;
-        let (mut due, coming): (Vec<_>, Vec<_>) = std::mem::take(&mut self.coming)
-            .into_iter()
-            .partition(|(at_ms, _, _)| now_ms >= *at_ms);
-        self.coming = coming;
-        due.sort_by_key(|(at_ms, _, _)| *at_ms);
-        for (_, batch, point) in due {
-            self.spawn(&point, batch, mobs, false);
-        }
-    }
-
-    fn spawn(&mut self, point: &SpawnPoint, batch: usize, mobs: &mut Mobs, held: bool) {
-        let spawn = spawn_of(point);
-        let vitals_id = spawn.vitals_id;
-        let asset = self
-            .retail_looks
-            .get(self.spawned)
-            .filter(|(retail_vitals, _)| *retail_vitals == vitals_id)
-            .map(|(_, asset)| *asset);
-        let Some(entity) =
-            mobs.spawn_personal(spawn, self.owner, held, point.pace, asset, self.now_ms)
-        else {
-            tracing::warn!(vitals = point.vitals, "tutorial mob without combat rows");
+    /// Spawns creature `index` of the level, held idle when `held`; a mob that fights at once
+    /// targets the player [`SPAWN_PICK_DELAY_MS`] later (`announce_targets`).
+    fn spawn(&mut self, index: usize, mobs: &mut Mobs, held: bool) {
+        let creature = &self.flow.level().creatures[index];
+        let Some(kind) = MOB_KINDS.iter().find(|kind| kind.vitals == creature.vitals) else {
+            tracing::warn!(vitals = creature.vitals, "unknown tutorial mob");
             return;
         };
-        let order = self.spawned;
-        self.spawned += 1;
-        self.batches[batch].push(order);
-        self.assets.on(Trigger::MobSpawned(order), self.now_ms);
+        let spawn = spawn_of(creature);
+        let (vitals_id, level, asset) = (spawn.vitals_id, spawn.level, Some(creature.asset));
+        let Some(entity) =
+            mobs.spawn_personal(spawn, self.owner, held, kind.pace, asset, self.now_ms)
+        else {
+            tracing::warn!(vitals = creature.vitals, "tutorial mob without combat rows");
+            return;
+        };
+        tracing::info!(
+            player = self.owner,
+            vitals = kind.vitals,
+            "tutorial: a mob comes"
+        );
         // Retail: the sailors and Thorpe pick the player 0.3-0.6 s after their cards; the island's
         // foes when they first see it (legionnaire 25 s after its card with the player 3.7-8.1 m
         // away, signifier 56 s and 9.8 m, the risen group 7-9 s): see `announce_targets`.
-        let picks_at_spawn = !held && point.role != Role::Foe;
+        let picks_at_spawn = !held && kind.role != Role::Foe;
         self.fighters.push(Fighter {
             entity,
+            creature: index,
             vitals_id,
-            role: point.role,
-            collision: point.collision,
-            batch,
+            level,
+            role: kind.role,
+            collision: kind.collision,
             announced: false,
             announce_at_ms: picks_at_spawn.then_some(self.now_ms + SPAWN_PICK_DELAY_MS),
-            corpse_ms: point.corpse_ms,
+            corpse_ms: kind.corpse_ms,
         });
         // Thorpe fights the player from his spawn (retail 2415 at 451137 with the player 26.5 m
         // away, beyond the brain's sight).
-        if point.role == Role::Captain && !held {
+        if kind.role == Role::Captain && !held {
             mobs.provoke(entity, self.owner, self.now_ms);
         }
     }
@@ -1007,17 +866,16 @@ impl Tutorial {
         }
     }
 
-    /// The quick-time lesson ended at `now_ms`: the first sailor fights and targets the player.
-    pub(super) fn lesson_done(&mut self, mobs: &mut Mobs, now_ms: u64) -> Vec<Order> {
-        if self.wave != ShipWave::Waiting {
-            return Vec::new();
-        }
+    /// The quick-time lesson `lesson` ended at `now_ms`: the sailor that waited for it fights and
+    /// targets the player.
+    pub(super) fn lesson_done(&mut self, lesson: u32, mobs: &mut Mobs, now_ms: u64) -> Vec<Order> {
         self.now_ms = now_ms;
-        // A lesson that ends before the first sailor's time brings it at once.
         let mut orders = Vec::new();
-        self.first_sailor_comes(mobs, true);
+        let Some(steps) = self.flow.lesson_done(lesson, now_ms) else {
+            return orders;
+        };
+        self.level_steps(steps, mobs, &mut orders);
         mobs.release(self.owner, now_ms);
-        self.wave = ShipWave::First;
         tracing::info!(player = self.owner, "tutorial: the first sailor fights");
         for fighter in &mut self.fighters {
             if fighter.role == Role::Sailor {
@@ -1031,44 +889,53 @@ impl Tutorial {
         orders
     }
 
-    /// The player takes all items of container `container` at `now_ms`: whether it is the beach
-    /// bag and still held them (once per tutorial). The bag then goes as on retail.
-    pub(super) fn take_bag(&mut self, container: &[u8; RAW_ID_LEN], now_ms: u64) -> bool {
-        if container[..GDE_REF_PREFIX_LEN] != BAG_PREFIX || self.bag_taken {
-            return false;
-        }
+    /// The player takes all items of container `container` at `now_ms`: the beach bag's place in
+    /// the level's table and its facet entity when it is the bag and still held them (once per
+    /// tutorial), and the orders of what the bag does then.
+    pub(super) fn take_bag(
+        &mut self,
+        container: &[u8; RAW_ID_LEN],
+        mobs: &mut Mobs,
+        now_ms: u64,
+    ) -> Option<(usize, u64, Vec<Order>)> {
+        let bag = self
+            .bag
+            .filter(|bag| bag.is(container) && !self.bag_taken)?;
         self.bag_taken = true;
-        self.later.extend([
-            (
-                now_ms + BAG_FIRST_EVENT_MS,
-                Order::StaticChange(BAG_PREFIX, BAG_FIRST_EVENT_CHANGE),
-            ),
-            (
-                now_ms + BAG_SECOND_EVENT_MS,
-                Order::StaticChange(BAG_PREFIX, BAG_SECOND_EVENT_CHANGE),
-            ),
-            (now_ms + BAG_GONE_MS, Order::HideStatic(BAG_PREFIX)),
-        ]);
-        true
+        self.now_ms = now_ms;
+        let steps = self.flow.emptied(bag.index, now_ms);
+        let mut orders = Vec::new();
+        self.level_steps(steps, mobs, &mut orders);
+        Some((bag.index, bag.id, orders))
+    }
+
+    /// The chest `chest` is in use by `users` players.
+    fn chest_used(chest: &Prop, users: u32) -> Option<Order> {
+        let state = MemberState::Interact(InteractState {
+            enabled: None,
+            has_interactors: Some(users),
+        });
+        let component = chest.interact?;
+        let members = vec![BundleMember { component, state }];
+        Some(Order::Level(LevelStep::Change(chest.index, members)))
     }
 
     /// The client starts interaction `request` at `now_ms`: a use of the chest is accepted, and
     /// the gather ends after the retail gather time, with the potions the first time.
     pub(super) fn interact(&mut self, request: InteractionRequest, now_ms: u64) -> Vec<Order> {
-        if request.target[..GDE_REF_PREFIX_LEN] != CHEST_PREFIX
-            || self.gathering
-            || self.last_interaction == Some(request.interaction)
-        {
+        let chest = self.chest.filter(|chest| chest.is(&request.target));
+        let Some(chest) =
+            chest.filter(|_| !self.gathering && self.last_interaction != Some(request.interaction))
+        else {
             return Vec::new();
-        }
+        };
         self.gathering = true;
         self.last_interaction = Some(request.interaction);
         let done_at = now_ms + CHEST_GATHER_MS;
-        self.later.push((done_at, Order::EndGather(request)));
-        self.later.push((
-            done_at,
-            Order::StaticChange(CHEST_PREFIX, CHEST_FREE_CHANGE),
-        ));
+        self.later
+            .push((done_at, Order::EndGather(request, chest.at)));
+        let freed = Self::chest_used(&chest, 0);
+        self.later.extend(freed.map(|order| (done_at, order)));
         if !std::mem::replace(&mut self.chest_looted, true) {
             self.later.push((
                 done_at,
@@ -1076,152 +943,53 @@ impl Tutorial {
             ));
         }
         tracing::info!(player = self.owner, "tutorial: the chest is opened");
-        vec![
-            Order::AcceptGather(request),
-            Order::StaticChange(CHEST_PREFIX, CHEST_BUSY_CHANGE),
-        ]
+        std::iter::once(Order::AcceptGather(request))
+            .chain(Self::chest_used(&chest, 1))
+            .collect()
     }
 
-    /// The client sent `message` at `now_ms`: the level's asset entities that wait for it, and
-    /// the move into Thorpe's arena after his intro cutscene started.
-    pub(super) fn client_message(&mut self, message: &ClientFacetMsg, now_ms: u64) {
-        if let ClientFacetMsg::CutsceneStarted {
-            cutscene: THORPE_INTRO_CUTSCENE,
-            ..
-        } = *message
-        {
-            self.later.push((
-                now_ms.saturating_add(ARENA_MOVE_DELAY_MS),
-                Order::MoveTo(ARENA_AT, ARENA_FACING),
-            ));
-        }
-        let call = |message_type, id| Trigger::Client { message_type, id };
-        let trigger = match *message {
-            ClientFacetMsg::CinematicStarted { cinematic, .. } => call(
-                nw_messages::facet::CINEMATIC_STARTED_TYPE_INDEX,
-                Some(cinematic),
-            ),
-            ClientFacetMsg::CinematicEnded { cinematic, .. } => call(
-                nw_messages::facet::CINEMATIC_ENDED_TYPE_INDEX,
-                Some(cinematic),
-            ),
-            ClientFacetMsg::RequestCutscene { cutscene, .. } => call(
-                nw_messages::facet::REQUEST_CUTSCENE_TYPE_INDEX,
-                Some(cutscene),
-            ),
-            ClientFacetMsg::CutsceneStarted { cutscene, .. } => call(
-                nw_messages::facet::CUTSCENE_STARTED_TYPE_INDEX,
-                Some(cutscene),
-            ),
-            ClientFacetMsg::CutsceneEnded { .. } => {
-                call(nw_messages::facet::CUTSCENE_ENDED_TYPE_INDEX, None)
-            }
-            ClientFacetMsg::QteCompleted { sequence, .. } => {
-                call(nw_messages::facet::QTE_COMPLETED_TYPE_INDEX, Some(sequence))
-            }
-            ClientFacetMsg::TakeAllItems { .. } => {
-                call(nw_messages::facet::TAKE_ALL_ITEMS_TYPE_INDEX, None)
-            }
-            ClientFacetMsg::EquipItem { .. } => {
-                call(nw_messages::facet::EQUIP_ITEM_TYPE_INDEX, None)
-            }
-            ClientFacetMsg::ReturnToMainWorld { .. } => {
-                call(nw_messages::facet::RETURN_TO_MAIN_WORLD_TYPE_INDEX, None)
-            }
-            ClientFacetMsg::TriggerAreaPassthrough { entity, .. } => {
-                let mut prefix = [0; GDE_REF_PREFIX_LEN];
-                prefix.copy_from_slice(&entity[..GDE_REF_PREFIX_LEN]);
-                Trigger::Passthrough(prefix)
-            }
-            ClientFacetMsg::AckLevelInfo { .. }
-            | ClientFacetMsg::UiScreenOpened { .. }
-            | ClientFacetMsg::RequestUnlockMilestoneModal { .. }
-            | ClientFacetMsg::TimeSyncRequest { .. }
-            | ClientFacetMsg::LookingThroughLoadout { .. }
-            | ClientFacetMsg::RequestSuicide { .. }
-            | ClientFacetMsg::SwapItems { .. }
-            | ClientFacetMsg::UnequipItem { .. }
-            | ClientFacetMsg::CancelInteraction { .. }
-            | ClientFacetMsg::SetReplicateStorage { .. }
-            | ClientFacetMsg::AcceptObjective { .. }
-            | ClientFacetMsg::CompleteObjective { .. }
-            | ClientFacetMsg::SetCraftingDetails { .. }
-            | ClientFacetMsg::CancelCrafting { .. }
-            | ClientFacetMsg::InitiateSalvage { .. }
-            | ClientFacetMsg::SalvageItems { .. }
-            | ClientFacetMsg::SalvageByClass { .. }
-            | ClientFacetMsg::TerritoryEntered { .. }
-            | ClientFacetMsg::TerritoryExited { .. }
-            | ClientFacetMsg::EnteredTerritoryFallback { .. }
-            | ClientFacetMsg::ExitedTerritoryFallback { .. }
-            | ClientFacetMsg::TogglePvpFlag { .. }
-            | ClientFacetMsg::SetFaction { .. }
-            | ClientFacetMsg::UpdateTrackedObjectives { .. }
-            | ClientFacetMsg::AbandonObjective { .. }
-            | ClientFacetMsg::SetInputsThrottled { .. }
-            | ClientFacetMsg::SetObjectiveAutoPin { .. } => {
-                return;
-            }
-            ClientFacetMsg::WhisperStarted { whisper, .. } => {
-                self.assets.on(
-                    Trigger::Client {
-                        message_type: nw_messages::facet::WHISPER_STARTED_TYPE_INDEX,
-                        id: Some(whisper),
-                    },
-                    now_ms,
-                );
-                return;
-            }
-        };
-        self.assets.on(trigger, now_ms);
-    }
-
-    /// The server set achievement `bit` at `now_ms`.
-    pub(super) fn achievement(&mut self, bit: u32, now_ms: u64) {
-        self.assets.on(Trigger::Achievement(bit), now_ms);
-    }
-
-    /// The orders of the quest's waiting item tasks that the player's items `held` (item id,
-    /// quantity, worn) already meet, at `now_ms`.
-    pub(super) fn sync_held(
+    /// The client says at `now_ms` that the player came into a trigger area of the level entity
+    /// that `entity` names.
+    pub(super) fn passed(
         &mut self,
-        held: &[(&str, u32, bool)],
+        entity: &[u8; RAW_ID_LEN],
         mobs: &mut Mobs,
         now_ms: u64,
     ) -> Vec<Order> {
         self.now_ms = now_ms;
+        let id = nw_messages::facet_of_raw_id(entity);
+        let steps = self.flow.passed(id, now_ms);
+        let mut orders = Vec::new();
+        self.level_steps(steps, mobs, &mut orders);
+        orders
+    }
+
+    /// The orders of the quest's waiting item tasks that the player's items `held` (item id,
+    /// quantity, worn) already meet, at `now_ms`.
+    pub(super) fn sync_held(&mut self, held: &[(&str, u32, bool)], now_ms: u64) -> Vec<Order> {
+        self.now_ms = now_ms;
         let mut orders = Vec::new();
         let effects = self.run.sync_held(held, now_ms);
-        self.apply(effects, mobs, &mut orders);
+        self.apply(effects, &mut orders);
         orders
     }
 
     /// The orders of game event `event` at `now_ms`.
     pub(super) fn event(&mut self, event: Event<'_>, mobs: &mut Mobs, now_ms: u64) -> Vec<Order> {
         self.now_ms = now_ms;
-        let sinking = lowercase_crc32(SHIP_SINKING_VIDEO);
         let mut orders = Vec::new();
-        match event {
-            Event::CinematicStarted(video) if video == sinking && !self.moved_to_water => {
-                self.water_at_ms = Some(now_ms.saturating_add(WATER_MOVE_DELAY_MS));
+        let steps = match event {
+            // A player who skips the video goes into the water at its end.
+            Event::CinematicEnded(video) if video == lowercase_crc32(SHIP_SINKING_VIDEO) => {
+                self.flow.move_now(now_ms)
             }
-            Event::CinematicEnded(video) if video == sinking => self.move_to_water(&mut orders),
-            _ => {}
-        }
+            Event::CutsceneEnded(cutscene) => self.flow.cutscene_ended(cutscene, now_ms),
+            _ => Vec::new(),
+        };
+        self.level_steps(steps, mobs, &mut orders);
         let effects = self.run.event(event, now_ms);
-        self.apply(effects, mobs, &mut orders);
+        self.apply(effects, &mut orders);
         orders
-    }
-
-    fn move_to_water(&mut self, orders: &mut Vec<Order>) {
-        if !std::mem::replace(&mut self.moved_to_water, true) {
-            self.water_at_ms = None;
-            self.respawn_at = WATER_AT;
-            orders.push(Order::MoveTo(WATER_AT, WATER_FACING));
-            orders.push(Order::ShowIsland);
-            self.assets.on(Trigger::WaterMove, self.now_ms);
-            tracing::info!(player = self.owner, "tutorial: into the water");
-        }
     }
 
     /// Where the player comes back after a death in the tutorial.
@@ -1234,19 +1002,20 @@ impl Tutorial {
         self.player_dead = !alive;
     }
 
-    /// One tick at `now_ms` with the player at `position`: deaths count as kills, the next
-    /// sailors come, Thorpe ends, bodies go, timers and later orders run, and areas are checked.
+    /// One tick at `now_ms` with the player as `player`: the level runs, deaths count as kills,
+    /// Thorpe ends, bodies go, timers and later orders run, and areas are checked.
     pub(super) fn tick(
         &mut self,
         mobs: &mut Mobs,
         kill_types: &KillTypes,
-        position: Position,
+        player: PlayerAt,
         now_ms: u64,
     ) -> Vec<Order> {
         self.now_ms = now_ms;
+        let position = player.position;
         let mut orders = Vec::new();
-        self.first_sailor_comes(mobs, false);
-        self.spawn_coming(mobs);
+        let steps = self.flow.tick(now_ms, player);
+        self.level_steps(steps, mobs, &mut orders);
         self.end_captain(mobs, now_ms, &mut orders);
         self.captain_moves(mobs, position, now_ms, &mut orders);
         self.announce_targets(mobs, &mut orders);
@@ -1269,26 +1038,15 @@ impl Tutorial {
                 mob: fighter.entity,
                 collision: fighter.collision,
             });
-            let batch_dead = !self
-                .fighters
-                .iter()
-                .any(|living| living.batch == fighter.batch)
-                && !self
-                    .coming
-                    .iter()
-                    .any(|(_, batch, _)| *batch == fighter.batch);
-            if batch_dead {
-                for order in self.batches[fighter.batch].clone() {
-                    self.assets.on(Trigger::BatchDead(order), now_ms);
-                }
-            }
+            let steps = self.flow.died(fighter.creature, now_ms);
+            self.level_steps(steps, mobs, &mut orders);
             // Thorpe's end is scripted, not a kill.
             if fighter.role == Role::Captain {
                 continue;
             }
             // Retail gives experience for the island's foes only, not for the sailors.
             if fighter.role == Role::Foe {
-                orders.push(Order::KillExperience(TUTORIAL_MOB_LEVEL));
+                orders.push(Order::KillExperience(fighter.level));
             }
             if let Some((vitals_id, categories)) = kill_types.of(fighter.vitals_id) {
                 let effects = self.run.event(
@@ -1300,13 +1058,8 @@ impl Tutorial {
                     },
                     now_ms,
                 );
-                self.apply(effects, mobs, &mut orders);
+                self.apply(effects, &mut orders);
             }
-        }
-        if self.wave == ShipWave::First && dead.iter().any(|dead| dead.role == Role::Sailor) {
-            self.wave = ShipWave::Later;
-            self.spawn_batch(&LATER_SAILORS, mobs, false);
-            tracing::info!(player = self.owner, "tutorial: two more sailors come");
         }
         self.corpses.retain(|(mob, gone_at_ms)| {
             let stays = gone_at_ms.is_none_or(|gone_at_ms| now_ms < gone_at_ms);
@@ -1315,29 +1068,20 @@ impl Tutorial {
             }
             stays
         });
-        if self.water_at_ms.is_some_and(|at| now_ms >= at) {
-            self.move_to_water(&mut orders);
-        }
         let effects = self.run.tick(now_ms);
-        self.apply(effects, mobs, &mut orders);
+        self.apply(effects, &mut orders);
         let effects = self.run.event(Event::Moved(position), now_ms);
-        self.apply(effects, mobs, &mut orders);
+        self.apply(effects, &mut orders);
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.later)
             .into_iter()
             .partition(|(at, _)| now_ms >= *at);
         self.later = later;
         for (_, order) in due {
-            if matches!(order, Order::EndGather(_)) {
+            if matches!(order, Order::EndGather(..)) {
                 self.gathering = false;
             }
             orders.push(order);
         }
-        orders.extend(
-            self.assets
-                .take_due(now_ms)
-                .into_iter()
-                .map(|(asset, step)| Order::Asset(asset, step)),
-        );
         orders
     }
 
@@ -1380,6 +1124,8 @@ impl Tutorial {
                     mob.health.take(current);
                     // A scripted end: the body neither chases nor swings any more.
                     mobs.died(captain, now_ms);
+                    let steps = self.flow.boss_phase(CAPTAIN_END_PHASE, now_ms);
+                    self.level_steps(steps, mobs, orders);
                     orders.push(Order::BossPhase {
                         mob: captain,
                         phase: CAPTAIN_END_PHASE,
@@ -1437,7 +1183,7 @@ impl Tutorial {
     /// Thorpe's charge and force grabs at `now_ms`, with the player at `position`. In his charge
     /// loop he runs at the player at 25.7 m/s (retail 506481 to 506949, 12 m). He grabs a player
     /// at least [`GRAB_MIN_DISTANCE_M`] away, at most once per [`GRAB_INTERVAL_MS`] (retail
-    /// 454984, 467215, 478467 and 517247): his grab fragment plays, the spell slices come with
+    /// 454984, 467215, 478467 and 517247): his grab fragment plays, the spells come with
     /// him and the player's place, and the spell pulls the player in front of him.
     fn captain_moves(
         &mut self,
@@ -1489,7 +1235,6 @@ impl Tutorial {
         {
             return;
         }
-        self.grabs += 1;
         self.next_grab_ms = Some(now_ms + GRAB_INTERVAL_MS);
         self.captain_busy_until_ms = now_ms + GRAB_MS;
         mobs.freeze(captain, now_ms + GRAB_MS);
@@ -1498,13 +1243,18 @@ impl Tutorial {
             fragment: THORPE_FORCE_GRAB,
             length_ms: GRAB_MS,
         });
-        let cast = SpellCast {
-            caster: captain,
-            at_bits: [position.x.to_bits(), position.y.to_bits()],
-            number: self.grabs,
-        };
-        for spell in &GRAB_SPELLS {
-            self.assets.cast(spell, cast, now_ms, RETAIL_FIRST_GRAB_MS);
+        for grab in GRAB_SPELLS {
+            let cast = self.casts;
+            self.casts += 1;
+            let starts_ms = now_ms + grab.after_ms;
+            let order = Order::Cast {
+                mob: captain,
+                spell: grab.spell,
+                cast,
+            };
+            self.later.push((starts_ms, order));
+            self.later
+                .push((starts_ms + grab.lasts_ms, Order::EndCast(cast)));
         }
         self.later.push((
             now_ms + GRAB_PULL_AT_MS,
@@ -1514,15 +1264,11 @@ impl Tutorial {
                 length_ms: GRAB_PULL_MS,
             },
         ));
-        tracing::info!(
-            player = self.owner,
-            grab = self.grabs,
-            "tutorial: Thorpe's force grab"
-        );
+        tracing::info!(player = self.owner, "tutorial: Thorpe's force grab");
     }
 
-    /// Turns `effects` into orders, and starts the fights of the tasks they finish.
-    fn apply(&mut self, effects: Vec<Effect>, mobs: &mut Mobs, orders: &mut Vec<Order>) {
+    /// Turns `effects` into orders; a task that starts a fight sets the respawn place.
+    fn apply(&mut self, effects: Vec<Effect>, orders: &mut Vec<Order>) {
         for effect in effects {
             match effect {
                 Effect::Achievement(id) => orders.push(Order::Achievement(id)),
@@ -1538,12 +1284,11 @@ impl Tutorial {
                     tracing::debug!(player = self.owner, %objective, "tutorial objective start");
                 }
                 Effect::Done(task) => {
-                    let fights = FIGHTS_AFTER
+                    let respawn = RESPAWN_AFTER
                         .iter()
-                        .filter(|fight| fight.after.eq_ignore_ascii_case(&task));
-                    for fight in fights {
-                        self.respawn_at = fight.respawn;
-                        self.spawn_batch(fight.spawns, mobs, false);
+                        .find(|(after, _)| after.eq_ignore_ascii_case(&task));
+                    if let Some((_, at)) = respawn {
+                        self.respawn_at = *at;
                     }
                     tracing::debug!(player = self.owner, %task, "tutorial task done");
                 }
@@ -1596,14 +1341,17 @@ pub(crate) mod tests {
     use crate::config::tests::committed;
     use crate::objectives::TaskRow;
     use crate::player_content::TUTORIAL_QUEST_ROOT;
+    use crate::world::tutorial_flow::tests::{
+        BAG_GONE_MS, BAG_ID, CHEST_AT, CHEST_ID, FIRST_SAILOR_MS, FOUNTAIN, LAST_SAILOR_MS,
+        LEGIONNAIRE, LESSON, RUIN_AT, THORPE, WATER_AT, WATER_YAW, level, player,
+    };
     use nw_sim_core::MobState;
 
     const OWNER: u64 = 1;
     const NOW: u64 = 1000;
-    const RETAIL_SAILOR_VITALS: u32 = 0x8869_82c9;
-    const RETAIL_SAILOR_CATEGORY: u32 = 0xa452_daaa;
-    const RETAIL_LEGION_CATEGORY: u32 = 0x9ccc_23f1;
-    const SHIP: Position = point(478.5, 849.7, 89.59);
+    const SHIP: PlayerAt = player([478.5, 849.7, 89.59]);
+    const TUTORIAL_MOB_LEVEL: u32 = 1;
+    const SAILOR_VITALS: &str = "Corrupted_Sailor_1H_Club_FTUE";
     const CHEST_LOOT_TASK: &str = "01_SoleSurvivor2_Tutorial_TakeChestLoot";
     const CORRUPTED: &str = "Corrupted";
 
@@ -1620,15 +1368,9 @@ pub(crate) mod tests {
     /// Combat settings whose rows know every tutorial mob at its level.
     pub(crate) fn sailor_combat() -> crate::combat::CombatSettings {
         let mut source = test_source();
-        let vitals = [
-            SAILOR_VITALS,
-            LEGION_VITALS,
-            "Corruption_Entity",
-            SWARMER_VITALS,
-            "Damned_Commander_FTUE",
-        ];
-        for vitals in vitals {
-            source.base_types.push((vitals.to_owned(), MobType::PLAIN));
+        for kind in MOB_KINDS {
+            let vitals = kind.vitals.to_owned();
+            source.base_types.push((vitals, MobType::PLAIN));
         }
         source.levels.push((
             TUTORIAL_MOB_LEVEL,
@@ -1654,7 +1396,7 @@ pub(crate) mod tests {
     /// Every tutorial mob is corrupted.
     pub(crate) fn kill_types() -> KillTypes {
         KillTypes::build(
-            [SAILOR_VITALS, LEGION_VITALS, SWARMER_VITALS]
+            [SAILOR_VITALS, LEGION_VITALS]
                 .into_iter()
                 .map(|vitals| (vitals.to_owned(), format!("{vitals},Hostile,{CORRUPTED}"))),
         )
@@ -1727,62 +1469,75 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn the_mob_rows_are_the_retail_ids() {
-        let spawn = spawn_of(&FIRST_SAILOR);
-        assert_eq!(
-            (spawn.vitals_id, spawn.category_id),
-            (RETAIL_SAILOR_VITALS, RETAIL_SAILOR_CATEGORY)
-        );
-        assert_eq!(
-            spawn_of(&FIGHTS_AFTER[0].spawns[0]).category_id,
-            RETAIL_LEGION_CATEGORY
-        );
-        assert_eq!(spawn_of(&FIGHTS_AFTER[3].spawns[0]).category_id, 0);
+    /// The raw id that names the level entity with GDE id `id`.
+    pub(crate) fn named(id: u64) -> [u8; RAW_ID_LEN] {
+        nw_messages::entity_ids::phased_gde_ref(id, 0)
+    }
+
+    fn started() -> (Tutorial, Mobs, Vec<Order>) {
+        let mobs = Mobs::new(Vec::new().into(), &sailor_combat());
+        let (tutorial, orders) = Tutorial::start(OWNER, tree(), &level(), NOW);
+        (tutorial, mobs, orders)
+    }
+
+    /// The orders that no level entity gives.
+    fn of_the_script(orders: Vec<Order>) -> Vec<Order> {
+        orders
+            .into_iter()
+            .filter(|order| !matches!(order, Order::Level(_)))
+            .collect()
     }
 
     #[test]
-    fn the_quest_runs_the_ship_fight_and_the_later_fights() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, orders) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
+    fn a_creature_without_a_category_sends_none() {
+        let level = level();
+        let creature = &level.creatures[0];
+        assert_eq!(spawn_of(creature).category_id, 0);
+        let named = TutorialCreature {
+            category: "Corrupted_Sailor_1H_Club".to_owned(),
+            ..creature.clone()
+        };
+        assert_eq!(
+            spawn_of(&named).category_id,
+            lowercase_crc32(&named.category)
+        );
+    }
+
+    #[test]
+    fn the_quest_runs_the_ship_fight_and_the_ambush() {
+        let (mut tutorial, mut mobs, orders) = started();
         assert_eq!(
             orders,
             [Order::Achievement(
                 "FTUE_Intro2_Cinematic_Unlock".to_owned()
             )]
         );
+        let sailor_at = NOW + FIRST_SAILOR_MS;
+        tutorial.tick(&mut mobs, &KillTypes::default(), SHIP, sailor_at - 1);
         assert!(tutorial.fighters.is_empty(), "the first sailor comes later");
-        tutorial.tick(
-            &mut mobs,
-            &KillTypes::default(),
-            SHIP,
-            NOW + FIRST_SAILOR_DELAY_MS - 1,
-        );
-        assert!(tutorial.fighters.is_empty());
-        tutorial.tick(
-            &mut mobs,
-            &KillTypes::default(),
-            SHIP,
-            NOW + FIRST_SAILOR_DELAY_MS,
-        );
+        tutorial.tick(&mut mobs, &KillTypes::default(), SHIP, sailor_at);
         let first = tutorial.fighters[0].entity;
         assert_eq!(mobs.owner(first), Some(OWNER));
         assert_eq!(
-            tutorial.lesson_done(&mut mobs, NOW),
+            of_the_script(tutorial.lesson_done(LESSON, &mut mobs, sailor_at)),
             [Order::Targeted {
                 mob: first,
                 tutorial_ai: true
             }],
             "the first sailor targets the player"
         );
-        assert!(tutorial.lesson_done(&mut mobs, NOW).is_empty(), "once");
+        assert!(
+            tutorial
+                .lesson_done(LESSON, &mut mobs, sailor_at)
+                .is_empty(),
+            "once"
+        );
         kill_all(&mut mobs, &tutorial);
-        let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW);
+        let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, sailor_at);
         assert_eq!(tutorial.fighters.len(), 1, "the next sailor comes at once");
         let second = tutorial.fighters[0].entity;
         assert_eq!(
-            orders,
+            of_the_script(orders),
             [Order::Died {
                 mob: first,
                 collision: SAILOR_COLLISION
@@ -1795,20 +1550,21 @@ pub(crate) mod tests {
                 tutorial_ai: true,
             }]
         };
-        let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + SPAWN_PICK_DELAY_MS);
-        assert_eq!(orders, picked(second));
-        let third_at = NOW + LATER_SAILORS[1].delay_ms;
+        let pick_at = sailor_at + SPAWN_PICK_DELAY_MS;
+        let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, pick_at);
+        assert_eq!(of_the_script(orders), picked(second));
+        let third_at = sailor_at + LAST_SAILOR_MS;
         let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, third_at);
         assert_eq!(
             tutorial.fighters.len(),
             2,
             "and the last one a second later"
         );
-        assert!(orders.is_empty());
+        assert!(of_the_script(orders).is_empty());
         let third = tutorial.fighters[1].entity;
         let picked_at = third_at + SPAWN_PICK_DELAY_MS;
         let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, picked_at);
-        assert_eq!(orders, picked(third));
+        assert_eq!(of_the_script(orders), picked(third));
         kill_all(&mut mobs, &tutorial);
         assert_eq!(
             tutorial.respawn_at(),
@@ -1819,47 +1575,48 @@ pub(crate) mod tests {
         let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, door_at);
         assert_eq!(
             tutorial.respawn_at(),
-            FIGHTS_AFTER[0].respawn,
+            RESPAWN_AFTER[0].1,
             "a death in the legionnaire's fight: where it started"
         );
+        let died = |mob| Order::Died {
+            mob,
+            collision: SAILOR_COLLISION,
+        };
         assert_eq!(
-            orders,
+            of_the_script(orders),
             [
-                Order::Died {
-                    mob: second,
-                    collision: SAILOR_COLLISION
-                },
-                Order::Died {
-                    mob: third,
-                    collision: SAILOR_COLLISION
-                },
+                died(second),
+                died(third),
                 Order::Achievement("FTUE_Intro3_Cinematic_Unlock".to_owned()),
                 Order::RemoveItem("1hSwordT2_FTUE".to_owned(), 1),
                 Order::Achievement("FTUE_AncientRuins_Door".to_owned()),
             ]
         );
-        let legion_at = door_at + FIGHTS_AFTER[0].spawns[0].delay_ms;
-        tutorial.tick(&mut mobs, &kill_types(), SHIP, legion_at - 1);
-        assert!(tutorial.fighters.is_empty(), "the legionnaire comes later");
-        tutorial.tick(&mut mobs, &kill_types(), SHIP, legion_at);
-        assert_eq!(
-            tutorial.fighters.len(),
-            1,
-            "the door brings the legionnaire"
-        );
+        assert!(mobs.health(second).is_some(), "the body stays a while");
+        let gone_at = door_at + SAILOR_CORPSE_MS;
+        tutorial.tick(&mut mobs, &kill_types(), SHIP, gone_at - 1);
+        assert!(mobs.health(second).is_some(), "until the retail time");
+        tutorial.tick(&mut mobs, &kill_types(), SHIP, gone_at);
+        assert_eq!(mobs.health(second), None, "then it goes");
+
+        // The player walks into the ruin: the legionnaire comes.
+        const AMBUSH_LIMIT_MS: u64 = 1_000;
+        let at_ruin = player(RUIN_AT);
+        tutorial.tick(&mut mobs, &kill_types(), at_ruin, gone_at + 1);
+        assert!(tutorial.fighters.is_empty());
+        let legion_at = gone_at + AMBUSH_LIMIT_MS;
+        tutorial.tick(&mut mobs, &kill_types(), at_ruin, legion_at);
+        assert_eq!(tutorial.fighters.len(), 1);
         let legionnaire = tutorial.fighters[0].entity;
         // It picks the player only when it sees it, within its 12 m (retail 2415 25 s after its
         // card).
         let at = |metres: f32| nw_sim_core::Seen {
             entity: OWNER,
-            position: Position {
-                x: FIGHTS_AFTER[0].spawns[0].at.x + metres,
-                ..FIGHTS_AFTER[0].spawns[0].at
-            },
+            position: point(RUIN_AT[0] + metres, RUIN_AT[1], RUIN_AT[2]),
         };
         let ground = nw_sim_core::test_support::NoGround;
         mobs.tick(&[at(15.0)], legion_at + 1, &ground, 1);
-        let unseen = tutorial.tick(&mut mobs, &kill_types(), SHIP, legion_at + 1);
+        let unseen = tutorial.tick(&mut mobs, &kill_types(), at_ruin, legion_at + 1);
         assert!(
             !unseen
                 .iter()
@@ -1867,7 +1624,7 @@ pub(crate) mod tests {
             "out of sight: {unseen:?}"
         );
         mobs.tick(&[at(5.0)], legion_at + 2, &ground, 1);
-        let seen = tutorial.tick(&mut mobs, &kill_types(), SHIP, legion_at + 2);
+        let seen = tutorial.tick(&mut mobs, &kill_types(), at_ruin, legion_at + 2);
         let picked = Order::Targeted {
             mob: legionnaire,
             tutorial_ai: false,
@@ -1876,34 +1633,18 @@ pub(crate) mod tests {
         mobs.tick(&[at(5.0)], legion_at + 3, &ground, 1);
         assert!(
             !tutorial
-                .tick(&mut mobs, &kill_types(), SHIP, legion_at + 3)
+                .tick(&mut mobs, &kill_types(), at_ruin, legion_at + 3)
                 .contains(&picked),
             "once"
         );
-        assert_eq!(mobs.health(first), None, "the first sailor's body went");
-        assert!(mobs.health(second).is_some(), "the body stays a while");
-        tutorial.tick(
-            &mut mobs,
-            &kill_types(),
-            SHIP,
-            door_at + SAILOR_CORPSE_MS - 1,
-        );
-        assert!(mobs.health(second).is_some(), "until the retail time");
-        tutorial.tick(&mut mobs, &kill_types(), SHIP, door_at + SAILOR_CORPSE_MS);
-        assert_eq!(mobs.health(second), None, "then it goes");
         kill_all(&mut mobs, &tutorial);
-        let orders = tutorial.tick(
-            &mut mobs,
-            &kill_types(),
-            SHIP,
-            door_at + SAILOR_CORPSE_MS + 1,
-        );
+        let orders = tutorial.tick(&mut mobs, &kill_types(), at_ruin, legion_at + 4);
         assert!(
             orders.contains(&Order::KillExperience(TUTORIAL_MOB_LEVEL)),
             "an island foe gives experience: {orders:?}"
         );
         // The chest's potions count as held items (its task is a have-and-return task).
-        let orders = tutorial.sync_held(&[(CHEST_ITEM, 1, false)], &mut mobs, NOW);
+        let orders = tutorial.sync_held(&[(CHEST_ITEM, 1, false)], NOW);
         assert!(tutorial.run.finished());
         let mut rewards: Vec<Order> = LEAVING_LORE
             .iter()
@@ -1913,7 +1654,7 @@ pub(crate) mod tests {
         assert_eq!(orders, rewards, "the end gives the lore and fresh potions");
         assert!(
             tutorial
-                .sync_held(&[(CHEST_ITEM, 1, false)], &mut mobs, NOW)
+                .sync_held(&[(CHEST_ITEM, 1, false)], NOW)
                 .is_empty(),
             "once"
         );
@@ -1922,123 +1663,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_risen_group_comes_one_by_one_at_the_retail_times() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        tutorial.spawn_batch(FIGHTS_AFTER[2].spawns, &mut mobs, false);
-        assert!(tutorial.fighters.is_empty(), "none at the trigger");
-        let vitals: Vec<u32> = FIGHTS_AFTER[2]
-            .spawns
-            .iter()
-            .map(|point| lowercase_crc32(point.vitals))
-            .collect();
-        for (count, point) in FIGHTS_AFTER[2].spawns.iter().enumerate() {
-            tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + point.delay_ms - 1);
-            assert_eq!(tutorial.fighters.len(), count, "not before its time");
-            tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + point.delay_ms);
-            assert_eq!(tutorial.fighters.len(), count + 1);
+    fn the_end_of_the_sinking_video_moves_the_player_into_the_water() {
+        let (mut tutorial, mut mobs, _) = started();
+        let at = NOW + FIRST_SAILOR_MS;
+        tutorial.tick(&mut mobs, &kill_types(), SHIP, at);
+        tutorial.lesson_done(LESSON, &mut mobs, at);
+        for after in 0..3 {
+            kill_all(&mut mobs, &tutorial);
+            tutorial.tick(&mut mobs, &kill_types(), SHIP, at + after * LAST_SAILOR_MS);
         }
-        let spawned: Vec<u32> = tutorial
-            .fighters
-            .iter()
-            .map(|fighter| fighter.vitals_id)
-            .collect();
-        assert_eq!(spawned, vitals, "the risen first, then the swarmers");
-        assert!(
-            tutorial.fighters.iter().all(|fighter| fighter.batch == 0),
-            "one batch"
-        );
-    }
-
-    #[test]
-    fn the_player_moves_into_thorpes_arena_after_his_cutscene_starts() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        let started = |cutscene| ClientFacetMsg::CutsceneStarted {
-            header: nw_messages::FacetHeader {
-                target: 0,
-                entity: 0,
-            },
-            cutscene,
-        };
-        let arena_move = Order::MoveTo(ARENA_AT, ARENA_FACING);
-        tutorial.client_message(&started(THORPE_INTRO_CUTSCENE.wrapping_add(1)), NOW);
-        tutorial.client_message(&started(THORPE_INTRO_CUTSCENE), NOW);
-        let early = tutorial.tick(
-            &mut mobs,
-            &kill_types(),
-            SHIP,
-            NOW + ARENA_MOVE_DELAY_MS - 1,
-        );
-        assert!(!early.contains(&arena_move));
-        let due = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + ARENA_MOVE_DELAY_MS);
-        assert_eq!(
-            due.iter().filter(|order| **order == arena_move).count(),
-            1,
-            "once, for Thorpe's cutscene only"
-        );
-        // The retail rotation `407f7f54` is the same turn as the facing's encoding.
-        assert_eq!(
-            nw_messages::alc::rotation_bytes(ARENA_FACING),
-            [0x47, 0xab],
-            "q = (0, 0, -0.9705, 0.2412)"
-        );
-    }
-
-    #[test]
-    fn the_player_moves_into_the_water_during_the_sinking_video() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        let sinking = lowercase_crc32(SHIP_SINKING_VIDEO);
-        tutorial.event(Event::CinematicStarted(sinking), &mut mobs, NOW);
-        let early = tutorial.tick(
-            &mut mobs,
-            &kill_types(),
-            SHIP,
-            NOW + WATER_MOVE_DELAY_MS - 1,
-        );
-        assert!(!early.contains(&Order::MoveTo(WATER_AT, WATER_FACING)));
-        let due = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + WATER_MOVE_DELAY_MS);
-        assert!(due.contains(&Order::MoveTo(WATER_AT, WATER_FACING)));
-        let ended = tutorial.event(Event::CinematicEnded(sinking), &mut mobs, NOW);
-        assert!(
-            !ended.contains(&Order::MoveTo(WATER_AT, WATER_FACING)),
-            "once only"
-        );
+        let ended_at = at + 3 * LAST_SAILOR_MS;
+        let ended = |video: &str| Event::CinematicEnded(lowercase_crc32(video));
+        let water = Order::MoveTo(Position::of_point(WATER_AT), WATER_YAW);
+        let other = tutorial.event(ended("other"), &mut mobs, ended_at);
+        assert!(!other.contains(&water), "another video");
+        let moved = tutorial.event(ended(SHIP_SINKING_VIDEO), &mut mobs, ended_at);
+        assert!(moved.contains(&water), "{moved:?}");
+        assert_eq!(tutorial.respawn_at(), Position::of_point(WATER_AT));
+        let again = tutorial.event(ended(SHIP_SINKING_VIDEO), &mut mobs, ended_at);
+        assert!(!again.contains(&water), "once only");
     }
 
     #[test]
     fn the_chest_gives_its_potions_once_after_the_gather_time() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        let mut target = [0; RAW_ID_LEN];
-        target[..GDE_REF_PREFIX_LEN].copy_from_slice(&CHEST_PREFIX);
+        let (mut tutorial, mut mobs, _) = started();
         let request = InteractionRequest {
-            target,
-            target_entity: 1,
+            target: named(CHEST_ID),
+            target_entity: CHEST_ID,
             interaction: 2,
             kind: 14,
             gatherable: None,
         };
+        let used = |users| {
+            let chest = tutorial.chest.expect("chest");
+            Tutorial::chest_used(&chest, users).expect("its interact state")
+        };
+        let (busy, free) = (used(1), used(0));
         assert_eq!(
             tutorial.interact(request, NOW),
-            [
-                Order::AcceptGather(request),
-                Order::StaticChange(CHEST_PREFIX, CHEST_BUSY_CHANGE),
-            ]
+            [Order::AcceptGather(request), busy]
         );
         assert!(
             tutorial.interact(request, NOW).is_empty(),
             "one gather at a time"
         );
+        let ends = Order::EndGather(request, Position::of_point(CHEST_AT));
         let early = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + CHEST_GATHER_MS - 1);
-        assert!(!early.contains(&Order::EndGather(request)));
+        assert!(!early.contains(&ends));
         let done = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + CHEST_GATHER_MS);
-        assert!(done.contains(&Order::EndGather(request)));
+        assert!(done.contains(&ends));
+        assert!(done.contains(&free));
         assert!(done.contains(&Order::GiveItem(CHEST_ITEM.to_owned(), CHEST_QUANTITY)));
         assert!(
             tutorial.interact(request, NOW + CHEST_GATHER_MS).is_empty(),
@@ -2054,7 +1728,7 @@ pub(crate) mod tests {
                 .is_empty()
         );
         let again = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + 2 * CHEST_GATHER_MS);
-        assert!(again.contains(&Order::EndGather(press_again)));
+        assert!(again.contains(&Order::EndGather(press_again, Position::of_point(CHEST_AT))));
         assert!(
             !again.contains(&Order::GiveItem(CHEST_ITEM.to_owned(), CHEST_QUANTITY)),
             "the potions come once"
@@ -2067,35 +1741,49 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_bag_goes_after_its_take() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        let mut bag = [0; RAW_ID_LEN];
-        bag[..GDE_REF_PREFIX_LEN].copy_from_slice(&BAG_PREFIX);
+    fn the_bag_is_filled_as_it_shows_and_goes_after_its_take() {
+        let (mut tutorial, mut mobs, _) = started();
+        let at = NOW + FIRST_SAILOR_MS;
+        tutorial.tick(&mut mobs, &kill_types(), SHIP, at);
+        tutorial.lesson_done(LESSON, &mut mobs, at);
+        for after in 0..3 {
+            kill_all(&mut mobs, &tutorial);
+            tutorial.tick(&mut mobs, &kill_types(), SHIP, at + after * LAST_SAILOR_MS);
+        }
+        let ended = Event::CinematicEnded(lowercase_crc32(SHIP_SINKING_VIDEO));
+        let at = at + 3 * LAST_SAILOR_MS;
+        tutorial.event(ended, &mut mobs, at);
+        let bag = tutorial.bag.expect("bag").index;
+        let shown = tutorial.tick(&mut mobs, &kill_types(), player(WATER_AT), at);
+        let card = shown
+            .iter()
+            .position(
+                |order| matches!(order, Order::Level(LevelStep::Show(index, _)) if *index == bag),
+            )
+            .expect("the bag shows");
+        assert_eq!(shown[card + 1], Order::FillBag(bag));
         assert!(
-            !tutorial.take_bag(&[0; RAW_ID_LEN], NOW),
+            tutorial.take_bag(&[0; RAW_ID_LEN], &mut mobs, at).is_none(),
             "another container"
         );
-        assert!(tutorial.take_bag(&bag, NOW));
-        assert!(!tutorial.take_bag(&bag, NOW), "the bag gives once");
-        let orders = tutorial.tick(&mut mobs, &kill_types(), SHIP, NOW + BAG_GONE_MS);
-        assert_eq!(
-            orders,
-            [
-                Order::StaticChange(BAG_PREFIX, BAG_FIRST_EVENT_CHANGE),
-                Order::StaticChange(BAG_PREFIX, BAG_SECOND_EVENT_CHANGE),
-                Order::HideStatic(BAG_PREFIX),
-            ]
+        let (index, facet, _) = tutorial
+            .take_bag(&named(BAG_ID), &mut mobs, at)
+            .expect("the bag");
+        assert_eq!((index, facet), (bag, BAG_ID));
+        assert!(
+            tutorial.take_bag(&named(BAG_ID), &mut mobs, at).is_none(),
+            "the bag gives once"
         );
+        let gone = tutorial.tick(&mut mobs, &kill_types(), player(WATER_AT), at + BAG_GONE_MS);
+        assert!(gone.contains(&Order::Level(LevelStep::Hide(bag))));
     }
 
     /// A tutorial with Thorpe in his fight.
     fn thorpe_fight() -> (Tutorial, Mobs, u64) {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        tutorial.spawn_batch(FIGHTS_AFTER[3].spawns, &mut mobs, false);
+        let (mut tutorial, mut mobs, _) = started();
+        let steps = tutorial.flow.cutscene_ended(FOUNTAIN, NOW);
+        tutorial.level_steps(steps, &mut mobs, &mut Vec::new());
+        assert_eq!(tutorial.fighters[0].creature, THORPE);
         let thorpe = tutorial.fighters[0].entity;
         (tutorial, mobs, thorpe)
     }
@@ -2105,14 +1793,8 @@ pub(crate) mod tests {
         let (mut tutorial, mut mobs, thorpe) = thorpe_fight();
         let kill_types = KillTypes::default();
         let at = mobs.get_mut(thorpe).expect("Thorpe").position;
-        let near = Position {
-            x: at.x + 3.0,
-            ..at
-        };
-        let far = Position {
-            x: at.x + 10.0,
-            ..at
-        };
+        let near = player([at.x + 3.0, at.y, at.z]);
+        let far = player([at.x + 10.0, at.y, at.z]);
         let grabs = |orders: &[Order]| {
             orders
                 .iter()
@@ -2131,6 +1813,21 @@ pub(crate) mod tests {
         assert_eq!(
             grabs(&tutorial.tick(&mut mobs, &kill_types, far, first + 1)),
             1
+        );
+        let casts: Vec<(&str, u32)> = GRAB_SPELLS
+            .iter()
+            .flat_map(|grab| {
+                let at = first + 1 + grab.after_ms;
+                tutorial.tick(&mut mobs, &kill_types, far, at)
+            })
+            .filter_map(|order| match order {
+                Order::Cast { mob, spell, cast } if mob == thorpe => Some((spell, cast)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            casts,
+            [(GRAB_SPELLS[0].spell, 0), (GRAB_SPELLS[1].spell, 1)]
         );
         let pull = tutorial.tick(&mut mobs, &kill_types, far, first + 1 + GRAB_PULL_AT_MS);
         assert!(pull.contains(&Order::Shove {
@@ -2154,10 +1851,7 @@ pub(crate) mod tests {
         let (mut tutorial, mut mobs, thorpe) = thorpe_fight();
         let kill_types = KillTypes::default();
         let at = mobs.get_mut(thorpe).expect("Thorpe").position;
-        let far = Position {
-            x: at.x + 10.0,
-            ..at
-        };
+        let far = player([at.x + 10.0, at.y, at.z]);
         let grabs = |orders: &[Order]| {
             orders
                 .iter()
@@ -2190,10 +1884,7 @@ pub(crate) mod tests {
     fn thorpe_transitions_knocks_the_player_away_then_charges() {
         let (mut tutorial, mut mobs, thorpe) = thorpe_fight();
         let at = mobs.get_mut(thorpe).expect("Thorpe").position;
-        let near = Position {
-            x: at.x + 3.0,
-            ..at
-        };
+        let near = player([at.x + 3.0, at.y, at.z]);
         let max = mobs.get_mut(thorpe).expect("Thorpe").health.max();
         mobs.get_mut(thorpe).expect("Thorpe").health.take(max / 2);
         let kill_types = KillTypes::default();
@@ -2217,10 +1908,7 @@ pub(crate) mod tests {
             fragment: THORPE_COMBAT_TELL,
             length_ms: TELL_MS,
         }));
-        let far = Position {
-            x: at.x + 12.0,
-            ..at
-        };
+        let far = player([at.x + 12.0, at.y, at.z]);
         let loop_ms = tell_ms + TELL_MS + CHARGE_START_MS;
         tutorial.tick(&mut mobs, &kill_types, far, loop_ms);
         let charged = tutorial.tick(&mut mobs, &kill_types, far, loop_ms + 100);
@@ -2229,7 +1917,7 @@ pub(crate) mod tests {
             (ran.horizontal_distance(at) - CHARGE_SPEED_MPS * 0.1).abs() < 0.01,
             "he runs 2.57 m in 100 ms"
         );
-        assert!(charged.is_empty());
+        assert!(of_the_script(charged).is_empty());
         let outro = tutorial.tick(&mut mobs, &kill_types, far, loop_ms + CHARGE_LOOP_MS);
         assert!(outro.contains(&Order::Swing {
             mob: thorpe,
@@ -2239,11 +1927,7 @@ pub(crate) mod tests {
 
     #[test]
     fn thorpe_pauses_heals_and_ends_at_half_of_his_second_bar() {
-        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
-        let (mut tutorial, _) =
-            Tutorial::start(OWNER, tree(), &FtueLevel::default(), &mut mobs, NOW);
-        tutorial.spawn_batch(FIGHTS_AFTER[3].spawns, &mut mobs, false);
-        let thorpe = tutorial.fighters[0].entity;
+        let (mut tutorial, mut mobs, thorpe) = thorpe_fight();
         let max = mobs.get_mut(thorpe).expect("Thorpe").health.max();
         let hurt_to = |mobs: &mut Mobs, share: f64| {
             let mob = mobs.get_mut(thorpe).expect("Thorpe");
@@ -2330,13 +2014,13 @@ pub(crate) mod tests {
         assert_eq!(hit.row, "Attack_Overhead_Slash");
     }
 
-    /// Its spawn's point and a player `metres` east of it.
-    fn east_of(point: &SpawnPoint, metres: f32) -> nw_sim_core::Seen {
+    /// A player `metres` east of `place`.
+    fn east_of(place: Position, metres: f32) -> nw_sim_core::Seen {
         nw_sim_core::Seen {
             entity: OWNER,
             position: Position {
-                x: point.at.x + metres,
-                ..point.at
+                x: place.x + metres,
+                ..place
             },
         }
     }
@@ -2347,20 +2031,23 @@ pub(crate) mod tests {
         // card); live 2026-09-18 a wander walked it into the ruin wall. Its tree is not in
         // Server.pak: it fights with its measured pace, which has no wander.
         const MINUTE_MS: u64 = 60_000;
-        let point = &FIGHTS_AFTER[0].spawns[0];
+        let level = level();
+        let creature = &level.creatures[LEGIONNAIRE];
+        let place = Position::of_point(creature.position);
         let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
+        let pace = Some(LEGION_PACE);
         let legionnaire = mobs
-            .spawn_personal(spawn_of(point), OWNER, false, point.pace, None, NOW)
+            .spawn_personal(spawn_of(creature), OWNER, false, pace, None, NOW)
             .expect("rows");
         assert!(mobs.tree(legionnaire).is_none(), "no tree: its pace");
         let ground = nw_sim_core::test_support::NoGround;
-        let unseen = east_of(point, LEGION_PACE.sight_m + 3.0);
+        let unseen = east_of(place, LEGION_PACE.sight_m + 3.0);
         for now in (NOW..NOW + MINUTE_MS).step_by(33) {
             mobs.tick(&[unseen], now, &ground, 1);
         }
         let (at, spawn) = mobs.places(legionnaire).expect("alive");
         assert_eq!(at, spawn, "it stood at its spawn");
-        let seen = east_of(point, LEGION_PACE.sight_m - 3.0);
+        let seen = east_of(place, LEGION_PACE.sight_m - 3.0);
         for now in (NOW + MINUTE_MS..NOW + MINUTE_MS + 1_000).step_by(33) {
             mobs.tick(&[seen], now, &ground, 1);
         }

@@ -2361,7 +2361,7 @@ pub(crate) mod tests {
     /// in its input records moves nobody. The other side's gate is refused and moves nobody.
     #[test]
     fn a_gate_door_use_puts_the_player_past_the_gate_as_retail() {
-        use crate::world::statics::interactor_target;
+        use crate::world::bag_gather::interactor_target;
         use crate::world::tests::connection;
         use crate::world::travel::kind;
         use crate::world::turrets::tests::answer_status;

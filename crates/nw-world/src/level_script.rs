@@ -2235,9 +2235,10 @@ fn spawner(component: &Element, names: &Names) -> Result<Spawner, LevelScriptErr
     Ok(Spawner {
         slice: asset(find(component, names.slice_asset, FIELD_DEPTH))?,
         alias: asset(find(component, names.alias_asset, FIELD_DEPTH))?,
+        // Observed (build 25810808): the spawners of some `coatgen` slices with no spawned slice
+        // hold eight bytes of no text here (`pointspawner_1wp_stand_808346501`).
         variant: find(component, names.slice_variant, FIELD_DEPTH)
-            .map(Element::as_string)
-            .transpose()?
+            .and_then(|variant| variant.as_string().ok())
             .filter(|variant| !variant.is_empty())
             .map(str::to_owned),
         on_initialize: flag(component, names.on_initialize)?,

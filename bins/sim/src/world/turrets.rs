@@ -3864,11 +3864,11 @@ pub(crate) mod tests {
         assert!(world.wars.level.turrets.is_empty() && world.stations.members(number).is_none());
     }
 
-    /// A war table from the realm data pack: its owner member keeps its component but holds the
+    /// A war table whose owner member keeps its component but holds the
     /// values retail sends for a structure no one owns (no company name, ID, crest, owner or
     /// raid). The encounter turret still spawns, and its owner state names no company.
     #[test]
-    fn war_turret_with_a_scrubbed_owner_member_spawns() {
+    fn war_turret_with_an_owner_member_of_no_one_spawns() {
         use nw_messages::buildables::{GUILD_ID_LEN, NO_OWNER_KIND};
         use nw_messages::{BundleMember, GuildCrest, OwnershipState};
         const SLICE: &str = "slices/characters/expeditions/isleofnight/ion_ballista.dynamicslice";

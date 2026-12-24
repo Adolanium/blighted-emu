@@ -45,6 +45,7 @@ use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF
 use super::attack::{Pace, amount_of};
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
 use super::status_effects::SpellGiver;
+use super::tutorial_view::cast_gde_ref;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
@@ -525,7 +526,103 @@ pub(super) fn caster_ref(number: u64) -> [u8; SPELL_REF_LEN] {
     caster
 }
 
+/// The card of a spell entity of `slice` with `GdeRef` `gde_ref`.
+const fn spell_card(slice: &SpellSlice, gde_ref: [u8; RAW_ID_LEN]) -> GdeMetadataReplicatedState {
+    GdeMetadataReplicatedState {
+        asset: Some(AssetId {
+            id: slice.asset,
+            sub_id: DYNAMIC_SLICE_SUB_ID,
+        }),
+        gde_ref: Some(gde_ref),
+    }
+}
+
+/// The state of spell `spell` that `caster` casts at `start`, facing `yaw`.
+fn spell_state(spell: u32, (start, yaw): (WorldPosition, f32), caster: u64) -> SpellState {
+    SpellState {
+        spell: Some(spell),
+        start: Some(start),
+        start_rotation: Some(yaw_rotation(yaw)),
+        attachment: Some(NO_ATTACHMENT),
+        caster: Some(caster_ref(caster)),
+        radius_scale: Some(RADIUS_SCALE),
+        ..SpellState::default()
+    }
+}
+
+/// The live states of a spell entity of `slice`: the spell's, and its place and ownership when
+/// the slice has them. Retail: the same place and turn as the spell state's start (the upgraded
+/// Flail Slam, 59 of 59 groups of the survey).
+fn spell_members(
+    slice: &SpellSlice,
+    state: SpellState,
+    owner: Option<OwnerIdentification>,
+) -> Vec<BundleMember> {
+    let place = PositionInTheWorldReplicatedState {
+        position: state.start,
+        rotation: state.start_rotation,
+        scale: None,
+    };
+    let owned = owner.map(|owner| {
+        let mut ownership = unowned(PERMISSION_RULE, "");
+        ownership.owner = Some(owner);
+        MemberState::Ownership(ownership)
+    });
+    let of = |component: Option<u64>, state: Option<MemberState>| {
+        component
+            .zip(state)
+            .map(|(component, state)| BundleMember { component, state })
+    };
+    [
+        of(Some(slice.spell_component), Some(MemberState::Spell(state))),
+        of(slice.position_component, Some(MemberState::Position(place))),
+        of(slice.ownership_component, owned),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The other states of `slice`, as it has them; `None` when one does not read.
+fn rest_states(slice: &SpellSlice) -> Option<Vec<BundleMember>> {
+    let members = slice.members.iter();
+    members
+        .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
 impl SimWorld {
+    /// Shows the tutorial player `entity` the spell `spell` that mob `mob` casts at its place, as
+    /// cast `cast`. It only shows: the mob is the player's own, its script moves the player, and
+    /// the other players of the tutorial do not see it. The mob has no ownership state for it, as
+    /// for its area spells.
+    pub(super) fn show_tutorial_cast(
+        &mut self,
+        entity: Entity,
+        (mob, spell): (u64, &str),
+        cast: u32,
+    ) {
+        let crc = lowercase_crc32(spell);
+        let slice = self.content.spell_slices.of(None, crc);
+        let Some((slice, rest)) = slice.and_then(|slice| Some((slice, rest_states(slice)?))) else {
+            tracing::warn!(spell, "tutorial spell without a slice");
+            return;
+        };
+        let yaw = self.mobs.facing(mob).unwrap_or_default();
+        let at = self.world.get::<Body>(entity).and_then(|body| {
+            let at = body.motion.position();
+            WorldPosition::from_metres(at.x, at.y, at.z)
+        });
+        let (Some(at), Some(mut player)) = (at, self.world.get_mut::<Player>(entity)) else {
+            return;
+        };
+        let mut states = spell_members(slice, spell_state(crc, (at, yaw), mob), None);
+        states.extend(rest);
+        let card = spell_card(slice, cast_gde_ref(player.number, cast));
+        player.tutorial_view.show_cast(cast, card, states);
+    }
+
     /// Casts the spells the mobs' `CAGE-CastSpell` clips cast this tick: each opens its area
     /// ([`mob_spell_place`]), which hits with the table of
     /// [`nw_content::combat::CombatData::mob_spell_table`]. A spell name without a row is left
@@ -924,13 +1021,7 @@ impl SimWorld {
             );
             return None;
         };
-        let recorded = slice
-            .members
-            .iter()
-            .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        states.extend(recorded);
+        states.extend(rest_states(&slice)?);
         let until_ms = area
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
@@ -983,16 +1074,7 @@ impl SimWorld {
             }
             AreaCaster::Mob { .. } | AreaCaster::GameMode => None,
         };
-        let rotation = yaw_rotation(area.yaw);
-        let spell_state = SpellState {
-            spell: Some(spell),
-            start: Some(start),
-            start_rotation: Some(rotation),
-            attachment: Some(NO_ATTACHMENT),
-            caster: Some(caster_ref(area.source)),
-            radius_scale: Some(RADIUS_SCALE),
-            ..SpellState::default()
-        };
+        let spell_state = spell_state(spell, (start, area.yaw), area.source);
         let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;
         let position = area.centre;
         let mut raw_id = [0; RAW_ID_LEN];
@@ -1000,37 +1082,11 @@ impl SimWorld {
             // A slot key is far below `usize::MAX` on the 64-bit targets the server runs on.
             let gde_ref = dynamic_ref(namespace, number as usize);
             raw_id = gde_ref;
-            let member = |component, state| BundleMember { component, state };
-            let mut members = vec![
-                member(
-                    CARD_COMPONENT,
-                    MemberState::GdeMetadata(GdeMetadataReplicatedState {
-                        asset: Some(AssetId {
-                            id: slice.asset,
-                            sub_id: DYNAMIC_SLICE_SUB_ID,
-                        }),
-                        gde_ref: Some(gde_ref),
-                    }),
-                ),
-                member(slice.spell_component, MemberState::Spell(spell_state)),
-            ];
-            // Retail: the same place and turn as the spell state's start (the upgraded Flail
-            // Slam, 59 of 59 groups of the survey).
-            if let Some(component) = slice.position_component {
-                members.push(member(
-                    component,
-                    MemberState::Position(PositionInTheWorldReplicatedState {
-                        position: Some(start),
-                        rotation: Some(rotation),
-                        scale: None,
-                    }),
-                ));
-            }
-            if let (Some(component), Some(owner)) = (slice.ownership_component, owner) {
-                let mut ownership = unowned(PERMISSION_RULE, "");
-                ownership.owner = Some(owner);
-                members.push(member(component, MemberState::Ownership(ownership)));
-            }
+            let mut members = vec![BundleMember {
+                component: CARD_COMPONENT,
+                state: MemberState::GdeMetadata(spell_card(slice, gde_ref)),
+            }];
+            members.extend(spell_members(slice, spell_state, owner));
             members.extend(states);
             Station {
                 gde_ref,

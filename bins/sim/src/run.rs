@@ -17,7 +17,6 @@ use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
-use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
 use nw_content::level_scripts::LevelScripts;
@@ -50,6 +49,7 @@ use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
 use nw_world::spawner_buckets::{self, SpawnBuckets};
 use nw_world::territory_areas::LevelTerritoryAreas;
+use nw_world::tutorial_level::TutorialLevel;
 use nw_world::water::WaterMap;
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
@@ -439,18 +439,18 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     .with_slice_vitals(slice_vitals)
     .with_standing(standing);
     log_memory("AI data");
-    let tutorial_level = match FtueLevel::load(&layout) {
+    let tutorial_level = match TutorialLevel::load(&layout) {
         Ok(level) => {
             tracing::info!(
-                statics = level.statics.entities.len(),
-                assets = level.assets.len(),
-                "tutorial level entities"
+                entities = level.entities.len(),
+                creatures = level.creatures.len(),
+                "tutorial level"
             );
             level
         }
         Err(error) => {
-            tracing::warn!(%error, "no tutorial level entity table: the tutorial's level entities are not sent");
-            FtueLevel::default()
+            tracing::warn!(%error, "no tutorial level table: the tutorial has no fights and its level entities are not sent");
+            TutorialLevel::default()
         }
     };
     let mut content = PlayerContent::new(
@@ -462,8 +462,11 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         gameplay,
         config.resets,
     );
-    content.asset_solids =
-        AssetSolids::of(&deferred_level, &collision, &content.tutorial_level.assets);
+    content.asset_solids = AssetSolids::of(
+        &deferred_level,
+        &collision,
+        &content.tutorial_level.entities,
+    );
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
     content.entity_states = Arc::clone(collision.entity_states());
     content.trading_post = config.trading_post.clone();

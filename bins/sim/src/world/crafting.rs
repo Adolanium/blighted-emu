@@ -52,13 +52,13 @@ use nw_sim_core::Position;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
+use super::bag_gather::interactor_target;
 use super::camp_rests::RestPlace;
 use super::gear::{Gear, ItemReason, unix_ns};
 use super::land_claims::station_fee;
 use super::loot_bag::LimitsSent;
 use super::rolled_loot::rolled_values;
 use super::slots::Slot;
-use super::statics::interactor_target;
 use super::tradeskill::EventScale;
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, gather_answer, send_now};

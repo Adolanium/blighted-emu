@@ -45,9 +45,9 @@ use nw_world::travel_slices::descendants;
 
 use crate::extra_members::BEAM_ATTACK_TYPE_INDEX;
 
-type ComponentClass = [u8; 16];
+pub(crate) type ComponentClass = [u8; 16];
 
-const fn uuid(value: u128) -> ComponentClass {
+pub(crate) const fn uuid(value: u128) -> ComponentClass {
     value.to_be_bytes()
 }
 
@@ -373,28 +373,32 @@ pub(crate) mod tests {
 
     /// A slice of one entity with the components `components`.
     pub(crate) fn slice(active: bool, components: Vec<Element>) -> Element {
-        let id = element(
-            "Id",
-            &[],
-            vec![element("id", &1_u64.to_be_bytes(), Vec::new())],
-        );
-        element(
-            "",
-            &[],
-            vec![Element {
-                type_id: ENTITY,
-                ..element(
-                    "element",
-                    &[],
-                    vec![
-                        id,
-                        element("Name", b"Main", Vec::new()),
-                        element("IsRuntimeActive", &[u8::from(active)], Vec::new()),
-                        element("Components", &[], components),
-                    ],
-                )
-            }],
-        )
+        slice_of(vec![(1, active, components)])
+    }
+
+    /// A slice of `entities`: the id of each, whether it is active, and its components.
+    pub(crate) fn slice_of(entities: Vec<(u64, bool, Vec<Element>)>) -> Element {
+        let entity = |(id, active, components): (u64, bool, Vec<Element>)| Element {
+            type_id: ENTITY,
+            ..element(
+                "element",
+                &[],
+                vec![
+                    element(
+                        "Id",
+                        &[],
+                        vec![element("id", &id.to_be_bytes(), Vec::new())],
+                    ),
+                    element("Name", b"Main", Vec::new()),
+                    element("IsRuntimeActive", &[u8::from(active)], Vec::new()),
+                    element("Components", &[], components),
+                ],
+            )
+        };
+        let entities = entities.into_iter().map(entity).collect();
+        let entities = element("Entities", &[], entities);
+        let slice = element("element", &[], vec![entities]);
+        element("", &[], vec![element("Components", &[], vec![slice])])
     }
 
     fn flag(name: &str) -> Element {

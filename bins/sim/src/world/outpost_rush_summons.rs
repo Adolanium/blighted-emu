@@ -85,6 +85,7 @@ use nw_messages::{BundleMember, InteractionAction, InteractionRequest, MemberSta
 use nw_sim_core::Position;
 use std::collections::HashMap;
 
+use super::bag_gather::{GatherRun, gather_ended, gather_started};
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
@@ -93,7 +94,6 @@ use super::outpost_rush::{TEAMS, TRENCH_FOLDER, VERTICAL_FOLDER, team_scores};
 use super::outpost_rush_doors::ISLAND_FOLDER;
 use super::outpost_rush_events::NO_NUMBER;
 use super::outpost_rush_structures::template_members;
-use super::statics::{GatherRun, gather_ended, gather_started};
 use super::turrets::{ITEM_COST_KIND, USE_ACCEPTED, USE_REFUSED};
 use super::{Body, Player, SimWorld, gather_answer, gather_end};
 use crate::mob_ai::SpawnAi;

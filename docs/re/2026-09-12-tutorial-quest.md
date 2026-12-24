@@ -99,14 +99,14 @@ tutorial join starts from the kit (`2026-09-18-admin-studio-s5.md`).
 
 ## 5. Static level entities, the bag and the chest
 
-**Observed** (ftue-static-entities session note; table `local-data/content/25810808/levels/ftue_v2/entities.json`
-made by `content-tool ftue-entities`). The retail server sends 20 static level entities of the
+**Observed** (ftue-static-entities session note). The retail server sends 20 static level entities of the
 tutorial a spawn card that names only a `GdeRef` (`01 02 <GdeRef>`), with recorded states of some
 components. A static `GdeRef` is 8 fixed level bytes and then the session's tutorial phase id,
 byte-reversed. `FtueIslandComponentReplicatedState` (3194) bodies hold the player's `GdeRef` and
-facet entity. The server replays these states with the session's ids
-(`bins/sim/src/world/statics.rs`) for the entities carded after the move into the water. The
-ship's are not sent: with them the live client showed a black world on the ship (2026-09-12).
+facet entity. The server makes these states from the level's own slices (`content-tool
+ftue-entities`, table `levels/ftue_v2/entities.json`) and runs what the slices do
+(`bins/sim/src/world/tutorial_flow.rs`). It sends the level entities only after the move into the
+water: with those of the ship the live client showed a black world on the ship (2026-09-12).
 
 **Observed.** The bag (`2fb40065…`): the client sends 2939 with the bag's id; retail sends the
 container change, completes the bag's delayed events after 134 ms and 1282 ms, and stops its slot

@@ -221,7 +221,7 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
 
 ### 5.1 Dynamic solids: the tutorial's encounter walls (Observed)
 
-`bins/sim/src/asset_solids.rs`: each asset entity of the tutorial table (`ftue-entities`) that
+`bins/sim/src/asset_solids.rs`: each new entity of the tutorial table (`ftue-entities`) that
 names a deferred slice of the collision file, spawned at its place (within 0.5 m), has that
 slice's bodies. While the server shows the entity to a player (level assets show, change,
 despawn), its bodies stand in that player's ground (`Player::solids`, a

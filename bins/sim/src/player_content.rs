@@ -70,12 +70,12 @@ use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::sign_boards::SignBoard;
 use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
+use nw_world::tutorial_level::TutorialLevel;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::achievements::AchievementIndexes;
-use nw_content::ftue_entities::FtueLevel;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs, PrefabKey, PrefabMember, PrefabPlace};
 use nw_content::starter::StarterKits;
 use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
@@ -933,8 +933,8 @@ impl MobLooks {
     /// These looks with the creature slices `spawned` (vitals id, slice asset) that the level's
     /// spawners spawn ([`nw_content::creature_animations::CreatureAnimations::spawned`]): a
     /// vitals id without a prefab of its own shows a prefab of its slice (the one of the lowest
-    /// vitals id), with its own vitals written in at its card. Observed: the capture-made table
-    /// holds no `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`; retail sent
+    /// vitals id), with its own vitals written in at its card. Observed: a look table
+    /// without `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`: retail sent
     /// that slice (asset `0b7ea009...`) as the card of `Barbary_Lion_60`, `_62`, `_63` and `_66`,
     /// each with its own vitals id. Without a look the sim sent the lion as a bare place (no
     /// vitals, no death), which neither a client nor the bot could see die (bot ledger
@@ -1146,9 +1146,8 @@ pub struct PlayerContent {
     pub tutorial_quest: Option<Arc<ObjectiveTree>>,
     /// Every quest; the first open-world quest is one of them.
     pub quests: QuestBook,
-    /// The tutorial level's entities: its static entities, its asset entities and the retail
-    /// causes of their groups.
-    pub tutorial_level: FtueLevel,
+    /// The tutorial level: its entities, what they do and the creatures they spawn.
+    pub tutorial_level: Arc<TutorialLevel>,
     /// The gatherables.
     pub gatherables: Gatherables,
     /// The gatherable points of the sim's level, by gatherable: a gather needs one in reach.
@@ -1348,7 +1347,7 @@ pub struct PlayerContent {
     pub progression: Progression,
     /// The player titles and what earns each.
     pub titles: TitleRules,
-    /// The solids of the tutorial's asset entities; empty until the sim sets them from the
+    /// The solids of the tutorial's entities; empty until the sim sets them from the
     /// level collision.
     pub asset_solids: AssetSolids,
     /// The fishing rules and the level's fishing hotspots.
@@ -2101,7 +2100,7 @@ impl PlayerContent {
         tables: &Tables,
         mob_looks: MobLooks,
         creature_animations: CreatureAnimations,
-        tutorial_level: FtueLevel,
+        tutorial_level: TutorialLevel,
         level: &WorldFile,
         gameplay: GameplayConfig,
         resets: ResetClock,
@@ -2156,7 +2155,7 @@ impl PlayerContent {
             kill_types: KillTypes::from_tables(tables),
             tutorial_quest: ObjectiveTree::build(&rows, TUTORIAL_QUEST_ROOT).map(Arc::new),
             quests: QuestBook::from_tables(tables, rows),
-            tutorial_level,
+            tutorial_level: Arc::new(tutorial_level),
             gatherables,
             gather_points: PlacedPoints::of(
                 level_gatherables

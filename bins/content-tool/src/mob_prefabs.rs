@@ -631,7 +631,8 @@ mod tests {
     use nw_world::prefab_slices::{DAMAGE_RECEIVER, POSITION};
 
     use super::*;
-    use crate::slice_states::tests::{component, slice};
+    use crate::slice_states::tests::{component, slice_of};
+    use nw_world::travel_slices::ENTITY;
 
     /// Retail first paperdolls: a grey wolf (`Wolf_Teeth` in the mouth slot) and a priest with a
     /// main-hand weapon only.
@@ -725,23 +726,21 @@ mod tests {
             ),
         ];
         components.extend(others);
-        let mut root = slice(true, components);
-        let mut death = slice(
-            true,
-            vec![component(
-                DELAYED_EVENT,
-                3,
-                vec![value("m_timeDelaySeconds", &DELAY_S.to_be_bytes())],
-            )],
+        let delay = component(
+            DELAYED_EVENT,
+            3,
+            vec![value("m_timeDelaySeconds", &DELAY_S.to_be_bytes())],
         );
-        for entity in &mut death.children {
-            for field in &mut entity.children {
-                if field.name_crc == Some(lowercase_crc32("Name")) {
-                    field.value = ON_DEATH_ENTITY.as_bytes().to_vec();
-                }
+        let mut root = slice_of(vec![(1, true, components), (2, true, vec![delay])]);
+        let mut last = &mut root;
+        while last.type_id != ENTITY {
+            last = last.children.last_mut().expect("an entity");
+        }
+        for field in &mut last.children {
+            if field.name_crc == Some(lowercase_crc32("Name")) {
+                field.value = ON_DEATH_ENTITY.as_bytes().to_vec();
             }
         }
-        root.children.append(&mut death.children);
         root
     }
 
