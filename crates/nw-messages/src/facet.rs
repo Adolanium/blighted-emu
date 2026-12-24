@@ -78,11 +78,65 @@ pub mod component {
     pub const GLOBAL_STORAGE: u64 = 0xfcf8_f502_9cc7_d818;
     /// The XOR of the player prefab's main entity and the child that holds its global storage.
     pub const GLOBAL_STORAGE_CHILD: u64 = 0x5aee_2731_f432_3d04;
+    /// The container component on [`GLOBAL_STORAGE_CHILD`]: the third id of the container that a
+    /// 2801, 2942, 2945 or 2946 names is (entity XOR child) + this (Observed: 498 of 505 retail
+    /// bodies; the others name an object in the world).
+    pub const GLOBAL_STORAGE_CONTAINER: u64 = 0xc768_65e5_0327_a1c8;
     /// `EntitlementComponent` (store tokens note, 2026-11-11: the 5936 target less the player
     /// entity in 10 retail ledgers, `buy_barbertoken_and_change_style`,
     /// `mount-menu-buying-all-store-horses`, `unlock_store_content`, Playthrough part 2 and
     /// others).
     pub const ENTITLEMENT: u64 = 0xc2c5_5427_83bd_9689;
+    /// `ObjectiveInteractorComponent`: the 2461, 3741, 3816, 3818 and 3819 targets less the player
+    /// entity, for 14 retail characters in 43 ledgers.
+    pub const OBJECTIVE_INTERACTOR: u64 = 0xb8d6_73af_8594_a7cc;
+    /// `PlayerTradeComponent`: the 1461, 2801, 2939, 2942, 2945, 2946 and 2950 targets less the
+    /// player entity, for 26 retail characters in 61 ledgers.
+    pub const PLAYER_TRADE: u64 = 0x5e6e_a4ce_9484_f842;
+    /// `TerritoryDetectorComponent`: the 2297 and 6416 targets less the player entity, for 61
+    /// retail characters in 393 ledgers.
+    pub const TERRITORY_DETECTOR: u64 = 0xb616_b9a0_a8d0_e0e2;
+    /// `PlayerSettingsComponent`: the 2515 targets less the player entity, for 63 retail characters
+    /// in 340 ledgers.
+    pub const PLAYER_SETTINGS: u64 = 0x1224_1b80_cabb_cb96;
+    /// `SpectatedPlayerComponent`: the 4122 targets less the player entity, for 63 retail
+    /// characters in 340 ledgers.
+    pub const SPECTATED_PLAYER: u64 = 0xd620_76be_e8f7_f3b7;
+    /// `TraversalComponent`: the 4272 targets less the player entity, for 63 retail characters in
+    /// 340 ledgers.
+    pub const TRAVERSAL: u64 = 0x6906_f665_ea73_dcb2;
+    /// `PlayerTurretComponent`: the 4145, 4273 and 4274 targets less the player entity, for 7
+    /// retail characters in 10 ledgers.
+    pub const PLAYER_TURRET: u64 = 0xc038_05ea_c3b3_af7a;
+    /// `RewardTrackComponent`: the 4910 and 4932 targets less the player entity, for 3 retail
+    /// characters in 5 ledgers.
+    pub const REWARD_TRACK: u64 = 0x3f4d_0755_b266_2f9c;
+    /// The component of 6845 (stop spectating): the 6845 targets less the player entity, for 6
+    /// retail characters in 13 ledgers.
+    pub const SPECTATOR_CAMERA: u64 = 0xcf4c_251a_0ce8_9189;
+    /// `CraftingComponent` on the child entity [`CRAFTING_CHILD`]: the 1733, 2224, 2997, 2999,
+    /// 6024, 6026 and 6188 targets of 31 retail characters in 117 ledgers are (entity XOR
+    /// child) + component. [`CRAFTING`] gives the same target for one more character only.
+    pub const CRAFTING_ON_CHILD: u64 = 0x8654_58ab_2604_2e65;
+    /// `ItemRepairComponent`, on the child entity [`CRAFTING_CHILD`]: the 2549, 3008, 6983
+    /// and 7038 targets of 8 retail characters in 19 ledgers are (entity XOR child) + component.
+    pub const ITEM_REPAIR: u64 = 0x5780_fbd6_34ec_e348;
+    /// The XOR of the player prefab's main entity and the child that holds its crafting and item
+    /// repair components (31 characters give this one value; the paperdoll's child differs from
+    /// it in one byte).
+    pub const CRAFTING_CHILD: u64 = 0xb390_f4d3_0323_708d;
+    /// `P2PTradeComponent` on the child entity `social::SOCIAL_CHILD`: the 122, 495, 1437, 4202
+    /// and 4252 targets of 5 retail characters in 7 ledgers are (entity XOR child) + component.
+    /// `p2p_trade::P2P_TRADE_COMPONENT` gives the same target for one more character only.
+    pub const P2P_TRADE_ON_CHILD: u64 = 0x4afc_9594_09d4_a512;
+    /// `FactionComponent`, on the child entity `social::SOCIAL_CHILD`: the 2525 and 3161 targets of
+    /// 12 retail characters in 23 ledgers are (entity XOR child) + component.
+    pub const FACTION: u64 = 0xe9ff_ad8e_007c_4913;
+    /// `SeasonsRewardsComponent`, on the child entity [`SEASONS_CHILD`]: the 5611, 5645, 5647 and
+    /// 5648 targets of 9 retail characters in 24 ledgers are (entity XOR child) + component.
+    pub const SEASONS_REWARDS: u64 = 0x2c5e_002c_8461_5c15;
+    /// The XOR of the player prefab's main entity and the child that holds its season rewards.
+    pub const SEASONS_CHILD: u64 = 0x5aee_4f28_131e_e162;
 }
 
 /// Type index of `PlayerComponentServerFacet_OnAckLevelInfoChanged`.

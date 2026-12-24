@@ -13,6 +13,8 @@
 //! without its mask bit removes the key (Observed: 8 removals in the 5,917 retail war data
 //! bodies of the capture index).
 
+use std::collections::BTreeMap;
+
 use crate::items::{FULL_FORM, FullList, VERSION_PRESENT};
 use crate::list_delta::DELTA_GROUP;
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
@@ -128,6 +130,24 @@ pub enum KeyedList<K, V> {
     Full(FullList<(K, V)>),
     /// Changed, added and removed entries.
     Changes(Vec<MapChange<K, V>>),
+}
+
+impl<K: Ord + Clone, V: Clone> KeyedList<K, V> {
+    /// Takes this list into `map`, as the client keeps it: a full list is the whole map, a
+    /// change sets or removes one entry.
+    pub fn apply_to(&self, map: &mut BTreeMap<K, V>) {
+        match self {
+            Self::Full(full) => *map = full.elements.iter().cloned().collect(),
+            Self::Changes(changes) => {
+                for change in changes {
+                    match &change.value {
+                        Some(value) => map.insert(change.key.clone(), value.clone()),
+                        None => map.remove(&change.key),
+                    };
+                }
+            }
+        }
+    }
 }
 
 impl<K: MapKey, V> KeyedList<K, V> {

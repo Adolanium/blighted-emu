@@ -766,6 +766,19 @@ impl AlcPosture {
         bits << POSTURE_SHIFT
     }
 
+    /// The posture in the byte of child 43; `None` for top bits that no capture shows.
+    const fn of_byte(byte: u8) -> Option<Self> {
+        if byte & POSTURE_RIDING != 0 {
+            return Some(Self::Riding);
+        }
+        match byte >> POSTURE_SHIFT {
+            0 => Some(Self::Stand),
+            1 => Some(Self::Crouch),
+            2 => Some(Self::Prone),
+            _ => None,
+        }
+    }
+
     /// Child 43 with this posture.
     fn child(self) -> (usize, Vec<u8>) {
         (POSTURE_CHILD, vec![self.byte()])
@@ -2263,6 +2276,20 @@ impl AlcState {
             .into_iter()
             .map(|(child, range)| (child, self.bytes[range].to_vec()))
             .collect())
+    }
+
+    /// The posture this body sends, if it sends one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn posture(&self) -> Result<Option<AlcPosture>, MessageError> {
+        let children = self.slot0_children()?;
+        Ok(children
+            .iter()
+            .find(|(child, _)| *child == POSTURE_CHILD)
+            .and_then(|(_, bytes)| bytes.first().copied())
+            .and_then(AlcPosture::of_byte))
     }
 
     /// What the slot-0 children of the body say of the state's number, its teleport number,
@@ -3941,6 +3968,14 @@ mod tests {
             [AlcPosture::Stand, AlcPosture::Crouch, AlcPosture::Prone].map(AlcPosture::byte),
             [0x00, 0x40, 0x80]
         );
+        for posture in [
+            AlcPosture::Stand,
+            AlcPosture::Crouch,
+            AlcPosture::Prone,
+            AlcPosture::Riding,
+        ] {
+            assert_eq!(AlcPosture::of_byte(posture.byte()), Some(posture));
+        }
     }
 
     /// Retail other players (1,195 ledgers): `f3` in 5,230 first states on a floor, `e3` in 133

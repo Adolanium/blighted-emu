@@ -96,7 +96,7 @@ impl RewardItem {
 
 /// One game event the player triggered (`FUN_1431d3490`, `FUN_1431a8920`, `FUN_1431a8450`).
 /// Values of 88,000 retail entries are given per field.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameEventEntry {
     /// When it happened: ns since 1970-01-01.
     pub time_ns: u64,

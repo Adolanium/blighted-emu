@@ -11,9 +11,10 @@
 //! server sends only the full form. The list is the same for every player of a server.
 
 use crate::items::FullList;
+use crate::keyed_list::KeyedList;
 use crate::payload::{BundleMember, MemberState};
-use crate::slots::write_known;
-use crate::wire::{MessageError, Writer};
+use crate::slots::{read_slot_0, write_known};
+use crate::wire::{MessageError, Reader, Writer};
 
 /// `Javelin::GlobalMapDataManagerComponentReplicatedState`.
 pub const GLOBAL_MAP_DATA_TYPE_INDEX: u64 = 3780;
@@ -21,6 +22,7 @@ pub const GLOBAL_MAP_DATA_TYPE_INDEX: u64 = 3780;
 pub const GLOBAL_MAP_DATA_COMPONENT: u64 = 1;
 /// The children of its slot 0.
 const CHILDREN: u8 = 1;
+const FIELD: &str = "map points";
 /// The child bit of `globalMapData`.
 const MAP_DATA_CHILD: u16 = 1;
 
@@ -75,6 +77,44 @@ impl GlobalMapDataState {
         result.map(|()| writer.finish())
     }
 
+    /// The points of a retail state body `body`, whole or changed, by their key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not read.
+    pub fn points_in(body: &[u8]) -> Result<Option<KeyedList<u64, MapPoint>>, MessageError> {
+        let mut points = None;
+        read_slot_0(&mut Reader::new(body), FIELD, CHILDREN, |reader, _| {
+            let mut list = KeyedList::read(reader, |reader| {
+                Ok(MapPoint {
+                    key: 0,
+                    x: reader.f32()?,
+                    y: reader.f32()?,
+                    kind: reader.u16()?,
+                    number: reader.u32()?,
+                    flag: reader.boolean()?,
+                })
+            })?;
+            match &mut list {
+                KeyedList::Full(full) => {
+                    for (key, point) in &mut full.elements {
+                        point.key = *key;
+                    }
+                }
+                KeyedList::Changes(changes) => {
+                    for change in changes {
+                        if let Some(point) = &mut change.value {
+                            point.key = change.key;
+                        }
+                    }
+                }
+            }
+            points = Some(list);
+            Ok(())
+        })?;
+        Ok(points)
+    }
+
     /// The member of the state on the world entity.
     ///
     /// # Errors
@@ -93,6 +133,8 @@ impl GlobalMapDataState {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     /// The first retail point's bytes (retail N0 1792695698348).
@@ -123,6 +165,17 @@ mod tests {
             hex::encode(state.body().expect("body")),
             format!("01010001ca640401{RETAIL_POINT}")
         );
+    }
+
+    #[test]
+    fn the_retail_form_reads_back() {
+        let body = hex::decode(format!("01010001ca640401{RETAIL_POINT}")).expect("hex");
+        let points = GlobalMapDataState::points_in(&body)
+            .expect("reads")
+            .expect("points");
+        let mut map = BTreeMap::new();
+        points.apply_to(&mut map);
+        assert_eq!(map, BTreeMap::from([(retail_point().key, retail_point())]));
     }
 
     #[test]

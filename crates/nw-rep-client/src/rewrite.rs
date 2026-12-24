@@ -121,7 +121,7 @@ pub fn class_of(type_index: u64) -> Option<MessageClass> {
 
 /// The target constants of components on the player's main entity: target = entity +
 /// constant. Each is Observed in retail headers (see its doc in `nw-messages`).
-const MAIN_COMPONENTS: [u64; 28] = [
+const MAIN_COMPONENTS: [u64; 35] = [
     component::TIME,
     component::PLAYER,
     component::PLAYER_CUTSCENE,
@@ -129,7 +129,6 @@ const MAIN_COMPONENTS: [u64; 28] = [
     component::DAMAGE_RECEIVER,
     component::INTERACTOR,
     component::AI_TARGETABLE,
-    component::CRAFTING,
     component::ACTION_LIST,
     component::HOMING,
     component::GAME_MODE_PARTICIPANT,
@@ -142,7 +141,6 @@ const MAIN_COMPONENTS: [u64; 28] = [
     nw_messages::PLAYER_QUICK_COURSE_FACET,
     nw_messages::FISHING_FACET,
     nw_messages::PLAYER_ARENA_FACET,
-    nw_messages::p2p_trade::P2P_TRADE_COMPONENT,
     nw_messages::meta_achievements::META_ACHIEVEMENT_COMPONENT,
     nw_messages::contracts::CONTRACTS_COMPONENT,
     nw_messages::TERRITORY_INTERACTOR_COMPONENT,
@@ -150,11 +148,20 @@ const MAIN_COMPONENTS: [u64; 28] = [
     nw_messages::objectives::OBJECTIVES_TARGET,
     nw_messages::ATTRIBUTE_TARGET,
     nw_messages::conversation_client::CONVERSATION_COMPONENT,
+    component::OBJECTIVE_INTERACTOR,
+    component::PLAYER_TRADE,
+    component::TERRITORY_DETECTOR,
+    component::PLAYER_SETTINGS,
+    component::SPECTATED_PLAYER,
+    component::TRAVERSAL,
+    component::PLAYER_TURRET,
+    component::REWARD_TRACK,
+    component::SPECTATOR_CAMERA,
 ];
 
 /// The child entities (the XOR of their `Id` with the main entity's) and the target constants
 /// of the components on them: target = (entity ^ child) + constant.
-const CHILD_COMPONENTS: [(u64, u64); 18] = [
+const CHILD_COMPONENTS: [(u64, u64); 23] = [
     (component::STATS_CHILD, component::STATUS_EFFECTS),
     (component::STATS_CHILD, component::VITALS),
     (component::WHISPER_CHILD, component::WHISPER_PLAYER),
@@ -208,6 +215,14 @@ const CHILD_COMPONENTS: [(u64, u64); 18] = [
     (
         component::STATS_CHILD,
         nw_messages::points_client::ABILITY_TARGET,
+    ),
+    (nw_messages::social::SOCIAL_CHILD, component::FACTION),
+    (component::SEASONS_CHILD, component::SEASONS_REWARDS),
+    (component::CRAFTING_CHILD, component::CRAFTING_ON_CHILD),
+    (component::CRAFTING_CHILD, component::ITEM_REPAIR),
+    (
+        nw_messages::social::SOCIAL_CHILD,
+        component::P2P_TRADE_ON_CHILD,
     ),
 ];
 
@@ -742,6 +757,93 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The targets of retail calls of one character, and of one 4932 of another one.
+    #[test]
+    fn the_retail_targets_of_the_player_components_each_have_one_form() {
+        use nw_messages::social::SOCIAL_CHILD;
+        const CALLER: u64 = 16_379_051_929_854_637_260;
+        const TRACK_CALLER: u64 = 0x2896_c8c1_4210_296e;
+        let main = |component| TargetForm::Main { component };
+        let child = |child, component| TargetForm::Child { child, component };
+        let retail = [
+            (17_686_251_961_669_992_546, main(component::PLAYER_SETTINGS)),
+            (5_500_314_997_573_374_334, main(component::TRAVERSAL)),
+            (
+                13_361_770_741_840_832_643,
+                main(component::SPECTATED_PLAYER),
+            ),
+            (
+                11_053_186_520_213_771_694,
+                main(component::TERRITORY_DETECTOR),
+            ),
+            (
+                11_251_268_001_837_489_304,
+                main(component::OBJECTIVE_INTERACTOR),
+            ),
+            (4_736_865_150_310_444_302, main(component::PLAYER_TRADE)),
+            (11_783_135_015_986_865_222, main(component::PLAYER_TURRET)),
+            (
+                12_869_662_714_042_123_861,
+                main(component::SPECTATOR_CAMERA),
+            ),
+            (
+                13_477_055_167_850_394_105,
+                child(SOCIAL_CHILD, component::FACTION),
+            ),
+            (
+                2_019_026_928_537_243_128,
+                child(SOCIAL_CHILD, component::P2P_TRADE_ON_CHILD),
+            ),
+            (
+                16_572_784_867_597_152_707,
+                child(component::SEASONS_CHILD, component::SEASONS_REWARDS),
+            ),
+            (
+                15_506_800_388_334_301_862,
+                child(component::CRAFTING_CHILD, component::CRAFTING_ON_CHILD),
+            ),
+            (
+                12_132_657_772_856_010_633,
+                child(component::CRAFTING_CHILD, component::ITEM_REPAIR),
+            ),
+        ];
+        for (target, form) in retail {
+            assert_eq!(target_form(target, CALLER), Ok(form), "{target}");
+        }
+        assert_eq!(
+            target_form(0x67e3_d016_f476_590a, TRACK_CALLER),
+            Ok(main(component::REWARD_TRACK))
+        );
+    }
+
+    /// `component::CRAFTING` and `P2P_TRADE_COMPONENT` were each measured on one character; the
+    /// child form gives that character the same target.
+    #[test]
+    fn the_child_forms_keep_the_targets_the_main_constants_were_measured_on() {
+        const CRAFTER: u64 = 0x650f_7a09_cf50_b550;
+        const TRADER: u64 = 0x2896_c8c1_4210_296e;
+        let measured = [
+            (
+                CRAFTER,
+                component::CRAFTING,
+                component::CRAFTING_CHILD,
+                component::CRAFTING_ON_CHILD,
+            ),
+            (
+                TRADER,
+                nw_messages::p2p_trade::P2P_TRADE_COMPONENT,
+                nw_messages::social::SOCIAL_CHILD,
+                component::P2P_TRADE_ON_CHILD,
+            ),
+        ];
+        for (entity, main, child, component) in measured {
+            assert_eq!(
+                target_form(entity.wrapping_add(main), entity),
+                Ok(TargetForm::Child { child, component })
+            );
+        }
     }
 
     #[test]

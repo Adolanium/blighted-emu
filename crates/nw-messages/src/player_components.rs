@@ -265,6 +265,14 @@ pub const NAME_TAG_PRONE: u32 = 2;
 pub const CHARGE_TYPE_INDEX: u64 = 5257;
 /// The own player component of the charge state.
 pub const CHARGE_COMPONENT: u64 = 48;
+
+/// The heart rune charge, percent, of the charge state body `body`.
+pub fn charge_in(body: &[u8]) -> Option<u8> {
+    match body {
+        [crate::slots::SLOT_0, CHILD_0, percent] => Some(*percent),
+        _ => None,
+    }
+}
 /// Type index of `MB::AudioProxyComponentReplicatedState` (component 13).
 const AUDIO_PROXY_TYPE_INDEX: u64 = 603;
 /// Type index of `MB::IncapacitatedReplicatedState`: slot 0 child 0 `enabled`.
