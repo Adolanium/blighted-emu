@@ -22,6 +22,10 @@ const HANG_DISTANCE: u8 = 7;
 const HANG_MS: u64 = 10_000;
 /// How far a body that hangs may move, m.
 const HANG_ROOM_M: f32 = 0.25;
+/// How far a body that runs against a wall may slide along it, m (live 2026-12-24 10:16:49 UTC: 1.9 m
+/// to and fro at a closed door for 129 s; in that run of 15 min 2 m finds eight stuck places and
+/// no fight or walk).
+const RUN_ROOM_M: f32 = 2.0;
 const MS_PER_S: u64 = 1_000;
 
 /// Since when the body is at one place, and why the bot stopped.
@@ -42,7 +46,7 @@ impl Hang {
             return self.why();
         };
         match self.since {
-            Some((at, since_ms)) if stays(at, place) => {
+            Some((at, since_ms)) if stays(at, place, room_of(state)) => {
                 if now_ms.saturating_sub(since_ms) > HANG_MS && self.why.is_none() {
                     self.why = Some(format!(
                         "hangs in body state {:?} at ({:.2}, {:.2}, {:.2}) for {} s",
@@ -77,10 +81,19 @@ fn is_held(state: &KeptState) -> bool {
             .is_some_and(|distance| distance >= HANG_DISTANCE)
 }
 
-fn stays(at: InputPosition, place: InputPosition) -> bool {
+/// How far the body of `state` may move and still hang, m.
+fn room_of(state: &KeptState) -> f32 {
+    if body_state(state) == Some(RUN_STATE) {
+        RUN_ROOM_M
+    } else {
+        HANG_ROOM_M
+    }
+}
+
+fn stays(at: InputPosition, place: InputPosition, room_m: f32) -> bool {
     [at.x - place.x, at.y - place.y, at.z() - place.z()]
         .iter()
-        .all(|moved| moved.abs() <= HANG_ROOM_M)
+        .all(|moved| moved.abs() <= room_m)
 }
 
 #[cfg(test)]
@@ -114,6 +127,19 @@ mod tests {
             assert!(!look(1.1, HANG_MS));
             assert!(look(1.1, HANG_MS + 1));
         }
+    }
+
+    #[test]
+    fn a_body_that_slides_along_a_wall_hangs() {
+        let slides = |state, room_m| {
+            let mut hang = Hang::default();
+            hang.look(Some(&body(state, 0, 1.0)), 0);
+            hang.look(Some(&body(state, 0, 1.0 + room_m)), HANG_MS / 2);
+            hang.look(Some(&body(state, 0, 1.0)), HANG_MS + 1).is_some()
+        };
+        assert!(slides(RUN_STATE, RUN_ROOM_M - 0.1));
+        assert!(!slides(RUN_STATE, RUN_ROOM_M + 0.1));
+        assert!(!slides(SWIM_STATE, RUN_ROOM_M - 0.1));
     }
 
     #[test]

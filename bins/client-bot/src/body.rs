@@ -322,8 +322,7 @@ impl Body {
         match last {
             Some(last) if Played::is_scene(recipe) => last.ends_scene = Some(recipe.name.clone()),
             _ => self.played.extend(
-                Played::of(recipe, sent, &self.world)
-                    .map(|played| played.lasting(last_message_ms)),
+                Played::of(recipe, sent, &self.world).map(|played| played.lasting(last_message_ms)),
             ),
         }
         self.interaction.clone_from(&choices.interaction);
