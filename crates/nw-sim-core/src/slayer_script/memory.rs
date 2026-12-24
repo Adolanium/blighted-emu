@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::value::{QWORD, VECTOR, Value, mask};
@@ -16,7 +17,7 @@ type PlacedValue = (i64, u32, Value);
 const BITS_PER_BYTE: u32 = 8;
 
 /// A value of a region and the bytes it lies over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Piece {
     start: i64,
     size: u32,
@@ -42,7 +43,7 @@ impl Piece {
 }
 
 /// The values of one region, in the order of their offsets; no two lie over the same byte.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pieces {
     pieces: Vec<Piece>,
 }
@@ -217,6 +218,20 @@ struct Pages {
     own: FxHashMap<(u32, i64), Pieces>,
 }
 
+/// Pages of a machine, each by its block and number.
+type ChangedPages = Vec<((u32, i64), Pieces)>;
+
+/// What a heap holds past the one it was cloned from ([`Heap::changes`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeapChanges {
+    /// The first allocation the clone made: the same number in every clone of one template.
+    first: u32,
+    next: u32,
+    pages: ChangedPages,
+    freed: Vec<u32>,
+    ends: Vec<(u32, i64)>,
+}
+
 /// The bytes of `size` from `offset`, cut at the ends of the pages.
 fn cuts(offset: i64, size: u32) -> impl Iterator<Item = (i64, u32)> {
     let end = offset + i64::from(size);
@@ -285,6 +300,15 @@ impl Pages {
             self.page_mut(block, at).write(at, count, part)?;
         }
         Ok(())
+    }
+
+    /// The pages that differ from the shared ones, by block and page.
+    fn changed(&self) -> ChangedPages {
+        self.own
+            .iter()
+            .filter(|(key, page)| self.shared.get(key) != Some(*page))
+            .map(|(key, page)| (*key, page.clone()))
+            .collect()
     }
 
     fn share(&mut self) {
@@ -376,6 +400,34 @@ impl Heap {
         Some(self.pages.write(number, offset, size, value))
     }
 
+    /// What this heap holds past `template`, which it was cloned from.
+    pub fn changes(&self, template: &Self) -> HeapChanges {
+        HeapChanges {
+            first: self.first,
+            next: self.next,
+            pages: self.pages.changed(),
+            freed: self.freed.difference(&template.freed).copied().collect(),
+            ends: self
+                .ends
+                .iter()
+                .map(|(number, end)| (*number, *end))
+                .collect(),
+        }
+    }
+
+    /// Puts `changes` on this fresh clone of a template; `false`, and nothing changed, when they
+    /// come from another template.
+    pub fn apply(&mut self, changes: HeapChanges) -> bool {
+        if changes.first != self.first {
+            return false;
+        }
+        self.next = changes.next;
+        self.pages.own = changes.pages.into_iter().collect();
+        self.freed.extend(changes.freed);
+        self.ends = changes.ends.into_iter().collect();
+        true
+    }
+
     /// Shares every allocation with the clones made from here on.
     pub fn share(&mut self) {
         let freed = &self.freed;
@@ -438,6 +490,16 @@ impl ProgramPages {
         self.0.page_mut(PROGRAM, offset).write_bytes(offset, bytes)
     }
 
+    /// The pages that differ from those of the machine it was cloned from.
+    pub fn changes(&self) -> Vec<((u32, i64), Pieces)> {
+        self.0.changed()
+    }
+
+    /// Puts the changed pages `pages` on this fresh clone.
+    pub fn apply(&mut self, pages: Vec<((u32, i64), Pieces)>) {
+        self.0.own = pages.into_iter().collect();
+    }
+
     /// Shares every page with the clones made from here on.
     pub fn share(&mut self) {
         self.0.share();
@@ -445,7 +507,7 @@ impl ProgramPages {
 }
 
 /// Byte ranges, merged where they touch.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spans {
     /// The start and the end of each, in order.
     spans: Vec<(i64, i64)>,

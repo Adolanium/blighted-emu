@@ -26,9 +26,11 @@ use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds,
 
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
-use crate::movement::{CapsuleContact, FloorPlane, Ground, Position};
+use crate::mount_ride::{climbed_height, rides_over};
+use crate::movement::{CapsuleContact, FLOOR_RAY_ABOVE_M, FloorPlane, Ground, Position};
 use crate::round_bottom::RoundBottom;
-use crate::traversal::{edge_between, high_cast_free, top_holds_body};
+use crate::traversal::TraversalFacts;
+use nw_formats::mannequin_motion::Traversal;
 
 /// The forward speed by default, m/s (`playeractions_sprint.actionlist`
 /// `ServerValidatedCanSprint` `Speed` 5.5; retail newchar forward 5.498 m/s, median of 360 steady
@@ -36,16 +38,27 @@ use crate::traversal::{edge_between, high_cast_free, top_holds_body};
 pub const SPRINT_SPEED_MPS: f32 = 5.5;
 /// The most the floor rises under a walking body in one input record, m (Observed: the largest
 /// rise of the retail own place in one record while walking, 28,600 records of the newchar open
-/// world). A walking player steps higher only by the automatic step-up ([`AUTO_STEP_UP_M`]).
+/// world). A player goes higher only by its script's step-up ([`AUTO_STEP_UP_M`]).
 pub const STEP_UP_M: f32 = 0.376;
-/// The highest floor a walking player's body steps onto in one record without a jump, m
-/// (`playeractions_traversal.actionlist` `StepUp_Automatic`: `IfTraversal` `stepup`
-/// `MaxHeight` 0.65 within `MaxXYRange` 0.75 m, with no key; the `StepUp_Low` fragment's
-/// `TraversalFixUp` puts the body on the step's top). [`STEP_UP_M`] is the most retail's own
-/// place rose in one record; a step up to this height is the traversal's, so a higher one in a
-/// record is no obstacle up to it. Inferred: the traversal's lift takes the record, not the
-/// fragment's 0.5 s `BaseAnimationLengthZ`. The mobs keep [`STEP_UP_M`].
+/// The highest floor the automatic step-up takes, m (`playeractions_traversal.actionlist`
+/// `StepUp_Automatic`: `IfTraversal` `stepup` `MaxHeight` 0.65 within `MaxXYRange` 0.75 m, with no
+/// key). On foot the player's script plays it; a mount's body takes it in one record. The mobs keep
+/// [`STEP_UP_M`].
 pub const AUTO_STEP_UP_M: f32 = 0.65;
+/// how high over the feet the top of a low solid may lie for a body on foot to go up onto it, m.
+/// Inferred (client trace of 2026-12-23): the client went into edges with tops at 0.29 to 0.39 m
+/// (records 6454, 15437, 15439 and 15798), and tops from 0.40 m on held it (2167, 9410 to 9415)
+const LOW_STEP_M: f32 = 0.4;
+/// how far behind its edge a low solid must have a top, m (the default of the client's contact
+/// listener, `FUN_14161a940`)
+const LOW_STEP_BEHIND_M: f32 = 0.1;
+/// how much less than the steepest walkable slope the gentle slope of a low solid faces up, and how
+/// far down its contact may face (`FUN_141683980`)
+const LOW_STEP_UP_LESS: f32 = 0.01;
+/// how much of its depth in a floor a body is pushed out per second (`FUN_1410da990`)
+pub(crate) const PUSH_OUT_PER_S: f32 = 2.0;
+/// the least depth that pushes a body out, m. Inferred: our choice, over the rounding of a touch
+pub(crate) const LEAST_DEPTH_M: f32 = 0.01;
 /// The most the floor falls under a walking body in one input record before it falls, m
 /// (Observed: the 99.9th percentile of the retail drops while walking, same records).
 pub const STEP_DOWN_M: f32 = 0.282;
@@ -79,19 +92,10 @@ const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
 /// (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3): the traversal's step-up and
 /// vault look no higher ([`crate::traversal`]).
 pub const WALL_HEIGHT_M: f32 = FLOOR_SEARCH_ABOVE_M;
-/// The upward speed of a jump, m/s, and the pull down while it rises, m/s²; a standing jump keeps
-/// the pull to its landing (Observed: a least squares fit of a retail standing jump on flat
-/// ground, newchar record 24187, 22 states, root mean square 0.03 m; two more jumps gave 5.26 and
-/// 5.49 m/s, 14.8 and 15.5 m/s²). The rise of a moving jump fits it too: 185 retail moving jumps
-/// of the own ledgers (retail server places) rose 0.99 m in 0.333 s, a median 5.50 m/s and
-/// 15.1 m/s².
-pub const JUMP_SPEED_MPS: f32 = 5.48;
-/// See [`JUMP_SPEED_MPS`].
-pub const GRAVITY_MPS2: f32 = 15.24;
 /// The pull down on a body that falls without a jump, and on a moving jump from its top, m/s²
 /// (Observed: a least squares fit of the retail drop into the tutorial sea after the server put
 /// the player 7.6 m above it, newchar records 3073 to 3108, 36 places, root mean square 0.007 m).
-/// A moving jump falls from its top as from an edge ([`MOVING_JUMP_PULL`]). Observed: the retail
+/// A moving jump falls from its top as from an edge. Observed: the retail
 /// server places of 170 moving jumps of the own ledgers (`seqmine-2026-11-17`) that fell 0.8 m
 /// or more from their top fell at a median 9.71 m/s² (middle half 9.28 to 9.94); the retail
 /// client (own trace `20261217a`, record 3652) fell at 9.8 m/s² from the top of a running jump
@@ -99,23 +103,6 @@ pub const GRAVITY_MPS2: f32 = 15.24;
 /// where the server kept the rise's pull, landed a record before the client and took it over
 /// into its landing roll in the air.
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
-/// The pulls of a moving jump: the jump's while it rises, a fall's from its top
-/// ([`FALL_GRAVITY_MPS2`]). A standing jump's clip (`Jump_Standing`) moves the body to 867 ms
-/// (`Enable_Gravity`), past its landing; a moving jump's (`Jump`) to 400 ms, near its top.
-const MOVING_JUMP_PULL: AirPull = AirPull {
-    rising_mps2: GRAVITY_MPS2,
-    falling_mps2: FALL_GRAVITY_MPS2,
-};
-/// Input records between a standing jump's key and the lift (Observed: 3 in 7 of the newchar
-/// standing jumps).
-pub const STANDING_JUMP_WIND_UP: u8 = 3;
-/// Input records between a moving jump's key and the lift, while the body goes on along the
-/// floor (Observed, move physics study 2026-11-21: in 1,867 retail jumps with a key held, of 284
-/// ledgers, the own place first stood 0.1 m above its place at the press a median 133 to 134 ms
-/// after it, the 4th record; 15 of the 21 jumps of the 12 study ledgers in the 4th record; the
-/// horizontal steps of the 3 records before kept the run's speed; the peak, 1.00 m, came a median
-/// 443 ms after the press).
-pub const MOVING_JUMP_WIND_UP: u8 = 4;
 /// How far below the sea a swimming body's feet are, m (Observed: the retail own place at 18.59 m
 /// in the tutorial sea of level 20, every record of the swim to shore).
 pub const SWIM_DEPTH_M: f32 = 1.41;
@@ -147,11 +134,6 @@ pub const MOUNT_ROAD_HOLD_S: f32 = 1.0;
 /// [`MOUNT_ROAD_HOLD_S`]: the same 22 leaves eased a median 0.95 s (quartiles 0.74 and 1.15 s);
 /// the hold and the ease together a median 2.05 s (quartiles 1.90 and 2.11 s).
 pub const MOUNT_ROAD_EASE_S: f32 = 1.0;
-/// Minimum duration of `JumpDelayTimer` after landing from a jump (`bundle.bin` `JumpDelayTimer`:
-/// `0.17..0.20 s`; live 2026-12-05 `live-20261205e` c=1416 `+2` ticks, `live-20261205f` c=733
-/// `+3..4` ticks and c=1780 `+3` ticks: client ignored jump presses within `0.20 s` of landing
-/// and continued into `Sprint 3049`).
-const JUMP_DELAY_S: f32 = 0.20;
 /// The share of the stick's tilt an axis needs to count as that direction's key: the sine of
 /// 22.5°, half of the action lists' 45° direction sectors (Inferred).
 const STICK_AXIS_SHARE: f32 = 0.383;
@@ -324,7 +306,7 @@ impl Posture {
 /// The shapes of the player's character controller (`CharacterControllerResizeTypes`: the
 /// action lists' `IfCanResizeCharacterController` `ResizeType`), in the order of the client's
 /// resize type numbers (`FUN_14415c800`: 0 `Default`, 1 `Crouch`, 2 `Prone`, 3 `Mount`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CapsuleShape {
     /// Standing: the capsule of the character's shape ([`PLAYER_CAPSULE_LINE_M`]).
     Default,
@@ -593,30 +575,10 @@ mod position_form {
 enum Vertical {
     /// On a floor.
     Grounded,
-    /// A jump before the lift: records left, and whether it stands still meanwhile (a
-    /// standing jump) or goes on along the floor (a moving one).
-    WindUp { left: u8, standing: bool },
     /// In a jump, rising at `rise` m/s (falling below 0).
     Jumping(f32),
     /// Falling off a floor, rising at this speed (falling below 0).
     Falling(f32),
-}
-
-/// The pulls down on a body in the air, m/s²: while it rises, and from its top on.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct AirPull {
-    rising_mps2: f32,
-    falling_mps2: f32,
-}
-
-impl AirPull {
-    /// The same pull up and down.
-    const fn even(pull_mps2: f32) -> Self {
-        Self {
-            rising_mps2: pull_mps2,
-            falling_mps2: pull_mps2,
-        }
-    }
 }
 
 /// A player's character as the server moves it.
@@ -628,16 +590,11 @@ pub struct Character {
     /// The direction of its motion (a unit vector in the ground plane).
     heading: [f32; 2],
     vertical: Vertical,
-    jump_held: bool,
     /// How fast gravity pulls it down in the air while its script moves it, m/s.
     script_fall_mps: f32,
     /// how many records in a row it started off its floor while its script moves it on it
     /// ([`HOVER_RECORDS`])
     script_hovered: u8,
-    /// The jump under way started on the move (not a standing jump).
-    moving_jump: bool,
-    /// Seconds left of `JumpDelayTimer` after landing from a jump ([`JUMP_DELAY_S`]).
-    jump_delay_s: f32,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
     posture: Posture,
@@ -645,8 +602,6 @@ pub struct Character {
     /// before each record.
     #[serde(skip)]
     equip_load: EquipLoad,
-    /// Its weapon is drawn: it faces the camera and strafes ([`Character::set_faces_camera`]).
-    faces_camera: bool,
     /// Where its step stops ([`Character::set_halt_arc`]).
     halt_arc: Option<HaltArc>,
     /// The body's yaw (radians, positive turns left), as its script turned it; `None` before its
@@ -742,7 +697,7 @@ fn stay_out_of_rise(
 
 /// Where a body in the air at `from` stops whose step goes to `to`: a top more than the plain
 /// step [`STEP_UP_M`] over its feet there is the side of an obstacle, not a floor it reaches
-/// ([`Character::fly`]), and the body stays out of it as a walking body does
+/// ([`Character::lands`]), and the body stays out of it as a walking body does
 /// ([`stay_out_of_rise`]); the faces of the structures stopped it at their sides already
 /// ([`slide_along_solids`]). Observed (patched client trace, live 2026-12-09 20:39:37 UTC,
 /// records 6937 to 6949, a jump at a box 1.05 m high): the client's body met the box's side in
@@ -851,23 +806,16 @@ fn climbs_walkable_slope(
     true
 }
 
-/// Whether the automatic step-up takes a body at `from` that moves along `way` (a unit vector
-/// in the ground plane) onto the step whose edge is at `edge` and whose top stands at `top_m`
-/// (the client's step-up detection, `FUN_1441601e0`): its high cast is free
-/// ([`high_cast_free`]) and the top holds the body ([`top_holds_body`], its standing space).
-/// Observed (live 2026-12-03 17:33 UTC, a loot crate 0.5 m
-/// high, client trace `ownaction-body-20261203b` lines 8743 to 8754): facing the crate a capsule
-/// off its face, with the crate's end 0.2 m to its side, the client did not step up; the sample
-/// a radius to that side lies past the end, on the ground 0.5 m down. Inferred: the edge stands
-/// for the client's contact on the face, and the floor search for its casts down.
-fn auto_step_up_holds(
-    ground: &(impl Ground + ?Sized),
-    from: Position,
-    way: [f32; 2],
-    edge: Position,
-    top_m: f32,
-) -> bool {
-    high_cast_free(ground, from, way) && top_holds_body(ground, edge, way, top_m)
+/// Whether the automatic step-up takes a body at `feet` that moves along `way` (a unit vector in
+/// the ground plane): the client's step-up detection ([`TraversalFacts`]) finds a top no higher
+/// than [`AUTO_STEP_UP_M`]. Observed: beside the end of a loot crate 0.5 m high the client did not
+/// step up (live 2026-12-03 17:33 UTC, client trace `ownaction-body-20261203b` lines 8743 to
+/// 8754), nor onto a rim 0.48 m high whose top further in is 0.71 m high (client trace
+/// 2026-12-23, records 9664 to 9667).
+fn auto_step_up_holds(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> bool {
+    TraversalFacts::only(Traversal::StepUp, ground, feet, way)
+        .step_up
+        .is_some_and(|ledge| ledge.rise_m <= AUTO_STEP_UP_M)
 }
 
 /// The longest part of a step that [`slide_along_solids`] moves against the contact planes of
@@ -878,7 +826,7 @@ const SLIDE_PART_M: f32 = PLAYER_RADIUS_M / 4.0;
 /// How far to each side of a low face [`side_planes`] looks for the top of its solid, m: a
 /// step's face has its top at the contact or over it, a steep slope or a wall none within the
 /// step. Inferred: our choice, a crack.
-const FACE_SIDE_M: f32 = 0.01;
+pub(crate) const FACE_SIDE_M: f32 = 0.01;
 /// the distance [`Character::walk`] shortens by the slope of a step that follows it already: none
 const NO_MORE_SLOPE_M: f32 = 0.0;
 
@@ -916,11 +864,11 @@ const PLANE_ROUNDING_M: f32 = 1e-5;
 /// the round bottom of the character's ground. Offline 2026-12-14, open world stairs at 2765.5
 /// 4480.8 (a retail capture's walk up them): the round bottom's floor at a riser's top edge
 /// read the next step, 0.43 m over the feet, and the riser of a 0.31 m step stood the body.
-const POINT_BOTTOM_M: f32 = 0.0;
+pub(crate) const POINT_BOTTOM_M: f32 = 0.0;
 
 /// The middle line of the capsule of `shape` with its feet at `feet`: its lower and its upper
 /// end.
-fn capsule_line(feet: Position, shape: CapsuleShape) -> [Position; 2] {
+pub(crate) fn capsule_line(feet: Position, shape: CapsuleShape) -> [Position; 2] {
     [
         Position {
             z: feet.z + PLAYER_RADIUS_M,
@@ -933,11 +881,93 @@ fn capsule_line(feet: Position, shape: CapsuleShape) -> [Position; 2] {
     ]
 }
 
+/// whether the middle line of the capsule of `shape` ends under the automatic step-up's height
+/// ([`AUTO_STEP_UP_M`]): only the prone one's does
+fn lies_low(shape: CapsuleShape) -> bool {
+    shape.height_m() - PLAYER_RADIUS_M < AUTO_STEP_UP_M
+}
+
+/// whether nothing stands at the automatic step-up's height between the middle of a body at `feet`
+/// and just behind its contact at `point`, which pushes it along `push`
+fn free_over_step(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    point: [f32; 3],
+    push: [f32; 2],
+) -> bool {
+    let over = Position {
+        z: feet.z + AUTO_STEP_UP_M,
+        ..feet
+    };
+    let behind = Position {
+        x: point[0] - push[0] * FACE_SIDE_M,
+        y: point[1] - push[1] * FACE_SIDE_M,
+        ..over
+    };
+    ground.first_solid(over, behind).is_none()
+}
+
+/// the gentle slope that a body of `shape` on foot with its feet at `feet` goes up on at its steep
+/// `contact` with a low solid: `None` where it is a side. Observed (`FUN_141683980`,
+/// `FUN_1416824c0`): the solid has a walkable top just behind the contact, over the feet and at
+/// most the step's height over them ([`LOW_STEP_M`]), and nothing stands before that top. the
+/// client tests that against the solid of the contact alone, ours against all: so ours takes no top
+/// under the contact, that may be the floor behind a thin rail. what a mount does at one is
+/// [`rides_over`]'s
+fn low_step_normal(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    shape: CapsuleShape,
+    contact: &CapsuleContact,
+) -> Option<[f32; 3]> {
+    let (steepest_side, steepest_up) = MAX_WALKABLE_SLOPE_DEG.to_radians().sin_cos();
+    let [push_x, push_y, up] = contact.normal;
+    if shape == CapsuleShape::Mount
+        || contact.of_character
+        || !(-LOW_STEP_UP_LESS..steepest_up).contains(&up)
+    {
+        return None;
+    }
+    let [ahead_x, ahead_y] = [contact.point[0] - feet.x, contact.point[1] - feet.y];
+    let ahead_m = ahead_x.hypot(ahead_y);
+    let across = push_x.hypot(push_y);
+    let lowest_top_m = contact.point[2] - FACE_SIDE_M;
+    if ahead_m <= f32::EPSILON || across <= f32::EPSILON || lowest_top_m > feet.z + LOW_STEP_M {
+        return None;
+    }
+    let over = Position {
+        z: feet.z + LOW_STEP_M,
+        ..feet
+    };
+    let behind = Position {
+        x: contact.point[0] + ahead_x / ahead_m * LOW_STEP_BEHIND_M,
+        y: contact.point[1] + ahead_y / ahead_m * LOW_STEP_BEHIND_M,
+        ..over
+    };
+    let top = ground.plane_under(Position {
+        z: behind.z - FLOOR_RAY_ABOVE_M,
+        ..behind
+    })?;
+    let steps = top.normal[2] >= steepest_up
+        && top.height_m > feet.z.max(lowest_top_m)
+        && ground.first_solid(over, behind).is_none();
+    let slope_up = steepest_side - LOW_STEP_UP_LESS;
+    let length = steepest_up.hypot(slope_up);
+    steps.then(|| {
+        [
+            push_x / across * steepest_up / length,
+            push_y / across * steepest_up / length,
+            slope_up / length,
+        ]
+    })
+}
+
 /// A solid's side that a capsule meets ([`side_planes`]): the unit direction in the ground
 /// plane in which it pushes the capsule, how far the capsule may go against it on the ground
-/// plane before it touches it, m (negative where the solid reaches into the capsule), and
-/// whether the solid is a character's body ([`CapsuleContact::of_character`]).
-type SidePlane = ([f32; 2], f32, bool);
+/// plane before it touches it, m (negative where the solid reaches into the capsule), whether
+/// the solid is a character's body ([`CapsuleContact::of_character`]), and whether a mount rides
+/// over it ([`rides_over`]).
+type SidePlane = ([f32; 2], f32, bool, bool);
 
 /// The sides of the solids of `ground` within `reach_m` of the capsule of `shape` with its feet
 /// at `feet`: each contact ([`Ground::capsule_contacts`]) with a face that is no floor (one that
@@ -947,24 +977,27 @@ type SidePlane = ([f32; 2], f32, bool);
 /// lower than the automatic step-up's height ([`AUTO_STEP_UP_M`]) over the feet is a step's face
 /// when its solid has a top at the contact or over it on either side of the face
 /// ([`FACE_SIDE_M`]): no side when the top is within the plain step `plain_step_m` of the feet,
-/// or within the automatic step-up's height and `steps_up` (the contact, the top) says the body
+/// or within the automatic step-up's height and `steps_up` says the body
 /// steps up onto it. A face that faces down is a solid's underside: its top is the floor under
 /// the contact, as the solid's sides block the body where its top is too high. Retail tutorial
 /// capture `newchar-retail-2026-09-18` 305.2 s, a low round load on the ship's deck at 578.2
 /// 379.7 (top 0.35 m over the deck): its round side's faces below the top face down, the floor
 /// under them lies 2 to 7 mm under the contact, and the body slid along it at 0.8 m/s where the
 /// client walked on. A face too steep to stand on with no such top (a steep slope, a plank) is
-/// a side down to the feet. A body in the air has no plain step (`None`): no client function steps
-/// it up (`FUN_142a29f70`, `FUN_142a256a0`), so what pushes its round bottom steeper than the
-/// steepest walkable slope is a side, also the edge of a flat top. `contacts` is the list the
-/// contacts are read into.
+/// a side down to the feet. A body on foot or in the air has no plain step (`None`): what pushes
+/// its round bottom steeper than the steepest walkable slope is a side, also the edge of a flat
+/// top, but not a low solid it goes up onto ([`low_step_normal`]). A capsule that lies lower than
+/// the automatic step-up ([`lies_low`]) has no side higher up that a leaning wall could stop, so
+/// for it such a face is a step only with nothing over it ([`free_over_step`]): live 2026-12-23, a
+/// crawling player went through a cannon's closed wall. `contacts` is the list the contacts are
+/// read into.
 fn side_planes(
     ground: &(impl Ground + ?Sized),
     feet: Position,
     shape: CapsuleShape,
     reach_m: f32,
     plain_step_m: Option<f32>,
-    mut steps_up: impl FnMut(&CapsuleContact, f32) -> bool,
+    mut steps_up: impl FnMut() -> bool,
     contacts: &mut Vec<CapsuleContact>,
 ) -> Vec<SidePlane> {
     let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
@@ -989,7 +1022,9 @@ fn side_planes(
                 )
             })
             .filter(|top| {
-                (*top >= z - FACE_SIDE_M || contact.face[2] < 0.0)
+                (*top >= z - FACE_SIDE_M
+                    || (contact.face[2] < 0.0
+                        && (!lies_low(shape) || free_over_step(ground, feet, contact.point, push))))
                     && *top <= feet.z + AUTO_STEP_UP_M
             })
             .reduce(f32::min)
@@ -1002,6 +1037,8 @@ fn side_planes(
                 None => contact.normal,
             };
             side[2] < min_up
+                && (plain_step_m.is_some()
+                    || low_step_normal(ground, feet, shape, contact).is_none())
         })
         .filter_map(|contact| {
             let across = contact.normal[0].hypot(contact.normal[1]);
@@ -1012,9 +1049,13 @@ fn side_planes(
             let step = plain_step_m.is_some_and(|plain_step_m| {
                 contact.point[2] < feet.z + AUTO_STEP_UP_M
                     && step_top(contact, push)
-                        .is_some_and(|top| top <= feet.z + plain_step_m || steps_up(contact, top))
+                        .is_some_and(|top| top <= feet.z + plain_step_m || steps_up())
             });
-            (!step).then_some((push, contact.gap_m / across, contact.of_character))
+            let ridden = shape == CapsuleShape::Mount
+                && plain_step_m.is_some()
+                && rides_over(ground, feet, contact, contacts);
+            let room_m = contact.gap_m / across;
+            (!step).then_some((push, room_m, contact.of_character, ridden))
         })
         .collect()
 }
@@ -1030,12 +1071,12 @@ fn clip_to_planes(want: [f32; 2], planes: &[SidePlane]) -> [f32; 2] {
     let free = |way: [f32; 2]| {
         planes
             .iter()
-            .all(|(push, room_m, _)| -along(way, *push) <= room_m.max(0.0) + PLANE_ROUNDING_M)
+            .all(|(push, room_m, ..)| -along(way, *push) <= room_m.max(0.0) + PLANE_ROUNDING_M)
     };
     if free(want) {
         return want;
     }
-    let on_plane = planes.iter().map(|(push, room_m, _)| {
+    let on_plane = planes.iter().map(|(push, room_m, ..)| {
         let off = -room_m.max(0.0) - along(want, *push);
         [want[0] + push[0] * off, want[1] + push[1] * off]
     });
@@ -1140,11 +1181,21 @@ fn clip_to_pushes(want: [f32; 3], pushes: &[ContactPush]) -> [f32; 3] {
         .unwrap_or_default()
 }
 
-/// where the step of the capsule of `shape` from `from` to `to`, heights too, ends when it touches
-/// a contact it can stand on; `None` where it touches none. a contact it touches stays a plane for
-/// the rest of the step: the step goes on along it and not into it. it stays out of the sides too:
-/// all of them when it `flies`, else those over the step-up's height ([`slide_along_solids`] has
-/// the lower ones). The client's controller keeps its contacts as such planes (`FUN_1410fc930`:
+/// where a step ends that touched what the body can stand on ([`slide_over_floors`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FloorSlide {
+    at: Position,
+    /// whether the body is in a low solid that it goes up onto, or deep in a floor: it goes up bit
+    /// by bit, and the rest of its round bottom there is higher
+    goes_up: bool,
+}
+
+/// where the step of `dt_s` seconds of the capsule of `shape` from `from` to `to`, heights too,
+/// ends when it touches a contact it can stand on; `None` where it touches none. a contact it
+/// touches stays a plane for the rest of the step: the step goes on along it and not into it. the
+/// steep contact of a low solid is such a plane too, a gentle slope that the body goes up on
+/// ([`low_step_normal`]), and what the body is deep in pushes it out ([`PUSH_OUT_PER_S`]). it stays
+/// out of the sides. The client's controller keeps its contacts as such planes (`FUN_1410fc930`:
 /// `ManifoldPlane` `Normal` `PlaneDistance`); that they last for one record is Inferred. Observed
 /// (client trace of 2026-12-23, 22 records at a curb, a ramp's side, a rock and a box's top edge:
 /// 4010 to 4020, 18091 to 18093, 18467 to 18471, 18837 to 18839): it ends 0.004 m off the client in
@@ -1153,8 +1204,8 @@ fn slide_over_floors(
     ground: &(impl Ground + ?Sized),
     (from, to): (Position, Position),
     shape: CapsuleShape,
-    flies: bool,
-) -> Option<Position> {
+    dt_s: f32,
+) -> Option<FloorSlide> {
     let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
     let step = [to.x - from.x, to.y - from.y, to.z - from.z];
     let step_m = dot(step, step).sqrt();
@@ -1166,21 +1217,43 @@ fn slide_over_floors(
     let into = |contact: &CapsuleContact, step: [f32; 3]| -dot(contact.normal, step);
     let is_floor = |contact: &CapsuleContact| contact.normal[2] >= min_up;
     let stop_m = |contact: &CapsuleContact| if is_floor(contact) { TOUCH_GAP_M } else { 0.0 };
-    let near = |at: Position, reach_m: f32, contacts: &mut Vec<CapsuleContact>| {
-        contacts.clear();
-        ground.capsule_contacts(capsule_line(at, shape), PLAYER_RADIUS_M, reach_m, contacts);
+    // the contacts there, those of a low solid with its gentle slope: their points and depths
+    let near = |at: Position, reach_m: f32, low_steps: &mut Vec<[f32; 3]>| {
+        let mut contacts = Vec::new();
+        ground.capsule_contacts(
+            capsule_line(at, shape),
+            PLAYER_RADIUS_M,
+            reach_m,
+            &mut contacts,
+        );
+        contacts.retain(|contact| !contact.of_character);
+        low_steps.clear();
+        for contact in &mut contacts {
+            if let Some(normal) = low_step_normal(ground, from, shape, contact) {
+                contact.normal = normal;
+                low_steps.push(contact.point);
+            }
+        }
+        contacts
     };
-    let mut contacts = Vec::new();
-    near(from, step_m + TOUCH_GAP_M, &mut contacts);
+    let mut low_steps = Vec::new();
+    let around = near(from, step_m + TOUCH_GAP_M, &mut low_steps);
+    // each plane it touched and how far along its normal the step was there
+    let mut touched: Vec<ContactPush> = around
+        .iter()
+        .filter(|contact| shape != CapsuleShape::Mount && is_floor(contact))
+        .filter(|contact| (-PLAYER_RADIUS_M..=-LEAST_DEPTH_M).contains(&contact.gap_m))
+        .map(|contact| (contact.normal, -contact.gap_m * PUSH_OUT_PER_S * dt_s))
+        .collect();
+    let mut goes_up = !touched.is_empty();
     // a face is convex: a step leaves at least the gap less the way into its plane
-    let may_touch = contacts.iter().any(|contact| {
+    let may_touch = around.iter().any(|contact| {
         let into_m = into(contact, step);
-        is_floor(contact)
-            && !contact.of_character
-            && into_m > PLANE_ROUNDING_M
-            && contact.gap_m - into_m < TOUCH_GAP_M
+        // the gentle slope of a low solid is not its face, so its gap tells nothing of the way
+        let reaches = low_steps.contains(&contact.point) || contact.gap_m - into_m < TOUCH_GAP_M;
+        is_floor(contact) && into_m > PLANE_ROUNDING_M && reaches
     });
-    if !may_touch {
+    if !may_touch && !goes_up {
         return None;
     }
     #[allow(
@@ -1191,9 +1264,7 @@ fn slide_over_floors(
     let parts = (step_m / TOUCH_PART_M).ceil().max(1.0) as u16;
     let part = add_share([0.0; 3], step, f32::from(parts).recip());
     let mut gone = [0.0; 3];
-    let mut on_floor = false;
-    // each plane it touched and how far along its normal the step was there
-    let mut touched: Vec<ContactPush> = Vec::new();
+    let mut on_floor = goes_up;
     for _ in 0..parts {
         let mut pushes: Vec<ContactPush> = touched
             .iter()
@@ -1202,17 +1273,13 @@ fn slide_over_floors(
         let known = pushes.len();
         let mut moved = clip_to_pushes(part, &pushes);
         for _ in 0..TOUCHES_PER_PART {
-            near(
+            let contacts = near(
                 after(add_share(gone, moved, 1.0)),
                 TOUCH_GAP_M,
-                &mut contacts,
+                &mut low_steps,
             );
             let met = contacts
                 .iter()
-                .filter(|contact| !contact.of_character)
-                .filter(|contact| {
-                    is_floor(contact) || flies || contact.point[2] >= from.z + AUTO_STEP_UP_M
-                })
                 .map(|contact| (contact, stop_m(contact) - contact.gap_m))
                 .filter(|(contact, deep_m)| {
                     *deep_m > TOUCH_ROUNDING_M && into(contact, moved) > PLANE_ROUNDING_M
@@ -1222,6 +1289,7 @@ fn slide_over_floors(
                 break;
             };
             on_floor |= is_floor(contact);
+            goes_up |= low_steps.contains(&contact.point);
             let into_m = into(contact, moved);
             pushes.push((contact.normal, deep_m.min(into_m) - into_m));
             moved = clip_to_pushes(part, &pushes);
@@ -1236,7 +1304,22 @@ fn slide_over_floors(
             }
         }
     }
-    on_floor.then(|| after(gone))
+    on_floor.then(|| FloorSlide {
+        at: after(gone),
+        goes_up,
+    })
+}
+
+/// `at`, or the terrain there where that is higher by at most a plain step ([`STEP_UP_M`]): a
+/// terrain higher than that is over a cave
+fn over_terrain(ground: &(impl Ground + ?Sized), at: Position) -> Position {
+    let terrain_m = ground
+        .height_at(at.x, at.y)
+        .filter(|terrain_m| (0.0..=STEP_UP_M).contains(&(terrain_m - at.z)));
+    Position {
+        z: terrain_m.unwrap_or(at.z),
+        ..at
+    }
 }
 
 /// The arc of [`Character::set_halt_arc`].
@@ -1328,34 +1411,20 @@ pub fn slide_along_solids(
     let share = (parts as f32).recip();
     let part = [step[0] * share, step[1] * share];
     let mut contacts = Vec::new();
-    // The step-up's verdict for each top it was asked about: the faces of one step share it.
-    let mut verdicts: Vec<(f32, bool)> = Vec::new();
+    // the faces of one step share its verdict
+    let mut verdict = None;
     let mut at = from;
     let mut slid = false;
     for _ in 0..parts {
         let feet = at;
-        let steps_up = |contact: &CapsuleContact, top_m: f32| {
-            let Some(way) = step_up else {
-                return false;
-            };
-            let known = verdicts
-                .iter()
-                .find(|(known_m, _)| (known_m - top_m).abs() <= FACE_SIDE_M)
-                .map(|(_, holds)| *holds);
-            let holds = known.unwrap_or_else(|| {
-                let edge = Position {
-                    x: contact.point[0],
-                    y: contact.point[1],
-                    z: feet.z,
-                };
-                let holds = auto_step_up_holds(ground, feet, way, edge, top_m);
-                verdicts.push((top_m, holds));
-                holds
+        let steps_up = || {
+            let holds = step_up.is_some_and(|way| {
+                *verdict.get_or_insert_with(|| auto_step_up_holds(ground, feet, way))
             });
             slide.stepped |= holds;
             holds
         };
-        let planes = side_planes(
+        let mut planes = side_planes(
             ground,
             feet,
             shape,
@@ -1364,16 +1433,19 @@ pub fn slide_along_solids(
             steps_up,
             &mut contacts,
         );
-        let moved = clip_to_planes(part, &planes);
-        let clipped = moved != part;
-        slid |= clipped;
-        slide.met_character |= clipped && planes.iter().any(|(.., of_character)| *of_character);
-        if clipped {
+        // the client's halt arc stops the body also at a side that it rides over
+        if clip_to_planes(part, &planes) != part {
             let cosines = planes
                 .iter()
                 .map(|(push, ..)| (push[0] * step[0] + push[1] * step[1]) / step_m);
             slide.against = cosines.chain(slide.against).reduce(f32::min);
         }
+        planes.retain(|(.., ridden)| !ridden);
+        let moved = clip_to_planes(part, &planes);
+        let clipped = moved != part;
+        slid |= clipped;
+        slide.met_character |=
+            clipped && planes.iter().any(|(_, _, of_character, _)| *of_character);
         at.x += moved[0];
         at.y += moved[1];
         if moved == [0.0, 0.0] {
@@ -1390,11 +1462,11 @@ pub fn slide_along_solids(
 /// `feet` (`IfCanResizeCharacterController`; the client reads the controller's bit of the
 /// shape, `FUN_14415c800`): no solid reaches into it further than [`CAPSULE_FIT_SKIN_M`], but a
 /// floor (a face that faces up at least the steepest walkable slope) and a step's face low in
-/// its bottom ([`side_planes`]); a roof or a beam over the feet (a face that faces down) does
-/// count. Inferred: the overlap test of the client's character controller is Unknown; the
-/// contacts find a roof, a beam or a ledge in the capsule, and a wall the body touches is not in
-/// it. Its middle line, from the plain step [`STEP_UP_M`] over the feet to its top, also meets
-/// no solid: a capsule wholly inside a rock touches none of its faces.
+/// its bottom, up to [`LOW_STEP_M`] ([`side_planes`]); a roof or a beam over the feet (a face that
+/// faces down) does count. Inferred: the overlap test of the client's character controller is
+/// Unknown; the contacts find a roof, a beam or a ledge in the capsule, and a wall the body touches
+/// is not in it. Its middle line, from the plain step [`STEP_UP_M`] over the feet to its top, also
+/// meets no solid: a capsule wholly inside a rock touches none of its faces.
 pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
     let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
     let mut contacts = Vec::new();
@@ -1403,8 +1475,8 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
         feet,
         shape,
         0.0,
-        Some(STEP_UP_M),
-        |_, _| false,
+        Some(LOW_STEP_M),
+        || false,
         &mut contacts,
     );
     let roofs = contacts
@@ -1424,7 +1496,7 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
     };
     sides
         .iter()
-        .map(|(_, room_m, _)| *room_m)
+        .map(|(_, room_m, ..)| *room_m)
         .chain(roofs)
         .all(|room_m| room_m >= -CAPSULE_FIT_SKIN_M)
         && middle_line_free()
@@ -1480,23 +1552,38 @@ pub fn landing_place(
     })
 }
 
-/// Whether a standing body with its feet at `feet` is free of the solids of `ground`: no solid
-/// round its knee or its middle ([`Ground::inside_solid`]: a capsule wholly inside a closed
-/// solid meets none of its faces) and room for its standing capsule ([`capsule_fits`]).
+/// Whether a standing body with its feet at `feet` is free of the solids of `ground`
+/// ([`is_free`]).
 fn stands_free(ground: &(impl Ground + ?Sized), feet: Position) -> bool {
-    let inside = [STEP_UP_M, CapsuleShape::Default.height_m() / 2.0]
+    is_free(ground, feet, CapsuleShape::Default)
+}
+
+/// Whether a body of `shape` with its feet at `feet` is free of the solids of `ground`: it is in
+/// none ([`is_deep_in_solid`]) and has room for its capsule ([`capsule_fits`]).
+fn is_free(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
+    !is_deep_in_solid(ground, feet, shape) && capsule_fits(ground, feet, shape)
+}
+
+/// Whether a solid of `ground` is round the knee or the middle of a body of `shape` with its
+/// feet at `feet` ([`Ground::inside_solid`]): a capsule wholly inside a closed solid meets none
+/// of its faces.
+pub fn is_deep_in_solid(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    shape: CapsuleShape,
+) -> bool {
+    [STEP_UP_M, shape.height_m() / 2.0]
         .into_iter()
         .any(|over_m| {
             ground.inside_solid(Position {
                 z: feet.z + over_m,
                 ..feet
             })
-        });
-    !inside && capsule_fits(ground, feet, CapsuleShape::Default)
+        })
 }
 
-/// Where a body whose feet are at `feet` goes when it is inside a solid of `ground` there (not
-/// free of the solids where it stands, [`stands_free`]): the nearest place where it lands
+/// Where a body of `shape` whose feet are at `feet` goes when it is inside a solid of `ground`
+/// there (not free of the solids, [`is_free`]): the nearest place where it lands standing
 /// ([`landing_place`], with the sea at `sea_level_m`); `None` when it is free at `feet` or no
 /// place within the search has room. A body set down in a solid, or one that a solid comes back on,
 /// is not held in it. Where a timeline moves the players out of a gap to its own point first
@@ -1508,9 +1595,10 @@ fn stands_free(ground: &(impl Ground + ?Sized), feet: Position) -> bool {
 pub fn out_of_solid(
     ground: &(impl Ground + ?Sized),
     feet: Position,
+    shape: CapsuleShape,
     sea_level_m: f32,
 ) -> Option<Position> {
-    if stands_free(ground, feet) {
+    if is_free(ground, feet, shape) {
         return None;
     }
     landing_place(ground, feet, sea_level_m).filter(|place| *place != feet)
@@ -1540,15 +1628,11 @@ impl Character {
             speed_mps: 0.0,
             heading: [0.0, 1.0],
             vertical: Vertical::Grounded,
-            jump_held: false,
             script_fall_mps: 0.0,
             script_hovered: 0,
-            moving_jump: false,
-            jump_delay_s: 0.0,
             swimming: false,
             posture: Posture::Stand,
             equip_load: EquipLoad::Normal,
-            faces_camera: false,
             halt_arc: None,
             body_yaw: None,
             mount: None,
@@ -1638,13 +1722,15 @@ impl Character {
         matches!(self.vertical, Vertical::Grounded)
     }
 
-    /// whether gravity turns its scripted step along the floor under it: it stands, or on foot its
-    /// middle is near enough to that floor in the air (`FUN_142a2ac20`)
+    /// whether gravity turns its scripted step along the floor under it: it stands, or its middle
+    /// is near enough to that floor in the air (`FUN_142a2ac20`). A mount follows it from any
+    /// height. Observed (client trace 2026-12-23, records 3729 to 3745): a horse that jumped down a
+    /// ramp kept the ramp's slope in the whole jump and in the fall after it. Why is Unknown
     pub fn follows_floor(&self, ground: &(impl Ground + ?Sized)) -> bool {
-        self.is_grounded() || (self.mount.is_none() && self.script_floor_holds(ground))
+        self.is_grounded() || self.is_mounted() || self.script_floor_holds(ground)
     }
 
-    /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
+    /// Whether it is off its floor: lifted in a jump or falling.
     pub const fn is_lifted(&self) -> bool {
         matches!(self.vertical, Vertical::Jumping(_) | Vertical::Falling(_))
     }
@@ -1671,12 +1757,6 @@ impl Character {
             arc.halted |= slide.against.is_some_and(|cosine| cosine <= arc.cosine);
             arc.halted && (grounded || slide.against.is_some())
         })
-    }
-
-    /// Whether it faces the camera and strafes, as a body with its weapon drawn does; a body
-    /// that does not turns to face where its keys move it ([`Character::walk`]'s step-up).
-    pub const fn set_faces_camera(&mut self, faces_camera: bool) {
-        self.faces_camera = faces_camera;
     }
 
     /// Its equip load category.
@@ -1716,7 +1796,7 @@ impl Character {
 
     /// Moves it by one input record of its script, by `step`, over the walls and floors of
     /// `ground` with the sea at `sea_level_m` (the water of `ground` where it knows its water:
-    /// [`Ground::water_surface`]). On a mount a jump press of `input` starts a jump. Gives its
+    /// [`Ground::water_surface`]). `input`'s jump says that the script plays a jump. Gives its
     /// motion on the ground plane.
     ///
     /// The body stands where its capsule's round bottom rests on the floors of `ground`
@@ -1743,40 +1823,25 @@ impl Character {
         let wading = self.is_wading(surface);
         self.update_mount_pace(ground, surface, dt_s);
         self.change_posture(intent, wading);
-        self.jump_delay_s = (self.jump_delay_s - dt_s).max(0.0);
         let distance = self.driven_step(step.move_m, dt_s);
-        let jumping = matches!(self.vertical, Vertical::Jumping(_));
-        // A mount's jump has no lift of the script yet read from the client.
-        let height_step = self.mount.is_none().then_some(step);
-        if height_step.is_some() {
-            self.jump_held = intent.jump;
-        } else {
-            self.start_jump(intent.jump, self.swimming || wading);
-        }
+        // in the air the script moves a mount as it moves any body
+        let height_step = (self.mount.is_none() || intent.jump || self.is_lifted()).then_some(step);
         let start = self.position;
         let free = Position {
             x: start.x + self.heading[0] * distance,
             y: start.y + self.heading[1] * distance,
             z: start.z,
         };
-        // The automatic step-up climbs only what the body moves into facing it.
-        let climbs = intent.moves() && (intent.forward > 0 || !self.faces_camera);
-        let walks = matches!(
-            self.vertical,
-            Vertical::Grounded
-                | Vertical::WindUp {
-                    standing: false,
-                    ..
-                }
-        );
-        let step_up = (walks && climbs).then_some(self.heading);
-        let flies = height_step.is_some() && self.is_lifted();
-        let plain_step_m = (!flies).then_some(STEP_UP_M);
+        // only a mount's body steps up by itself. on foot the script plays the step-up
+        let rides = height_step.is_none();
+        let climbs = rides && intent.moves();
+        let step_up = climbs.then_some(self.heading);
+        let plain_step_m = rides.then_some(STEP_UP_M);
         let shape = self.capsule_shape();
         let slide = slide_along_solids(ground, start, free, shape, plain_step_m, step_up);
         let mut next = slide.end;
-        let climbs = (climbs, slide.stepped);
-        if self.halts(&slide) {
+        let halts = self.halts(&slide);
+        if halts {
             next = Position { z: free.z, ..start };
             self.speed_mps = 0.0;
         } else if next != free {
@@ -1794,71 +1859,21 @@ impl Character {
             }
         }
         let distance = start.horizontal_distance(next);
-        match self.vertical {
-            _ if let Some(step) = height_step => {
-                self.script_height(&mut next, (step, intent.jump), dt_s, ground, (swim, climbs));
-            }
-            Vertical::Grounded => self.walk(&mut next, distance, ground, (swim, climbs)),
-            Vertical::WindUp { left, standing } => {
-                if standing {
-                    next = start;
-                } else {
-                    self.walk(&mut next, distance, ground, (swim, climbs));
-                }
-                // A floor that falls away under the wind-up does not end the jump: the body
-                // holds its height and the jump lifts off at the wind-up's end. Observed (the
-                // retail client traces, own jumps): 0 of 39 jumps went from the jump (state 13)
-                // to a fall before they landed, 9 of them over drops of 1.2 to 5.4 m; live
-                // 2026-12-17 records 6361 to 6371: a jump off a porch edge, ours turned it into
-                // a fall and the client was taken over into it. How retail holds the height
-                // over the drop is Unknown.
-                if matches!(self.vertical, Vertical::Falling(_)) {
-                    next.z = start.z;
-                }
-                self.vertical = match left.saturating_sub(1) {
-                    0 => {
-                        if !standing && dt_s > 0.0 {
-                            // The jump keeps the ground plane's share of the speed it lifts
-                            // with: on a slope less than its speed along the floor.
-                            self.speed_mps = start.horizontal_distance(next) / dt_s;
-                        }
-                        Vertical::Jumping(JUMP_SPEED_MPS)
-                    }
-                    left => Vertical::WindUp { left, standing },
-                };
-            }
-            Vertical::Jumping(rise) => {
-                next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
-                let pull = if self.moving_jump {
-                    MOVING_JUMP_PULL
-                } else {
-                    AirPull::even(GRAVITY_MPS2)
-                };
-                self.vertical = self
-                    .fly(&mut next, rise, pull, dt_s, ground)
-                    .map_or(Vertical::Grounded, Vertical::Jumping);
-            }
-            Vertical::Falling(rise) => {
-                next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
-                self.vertical = self
-                    .fly(
-                        &mut next,
-                        rise,
-                        AirPull::even(FALL_GRAVITY_MPS2),
-                        dt_s,
-                        ground,
-                    )
-                    .map_or(Vertical::Grounded, Vertical::Falling);
-            }
+        if let Some(step) = height_step {
+            self.script_height(&mut next, (step, intent.jump), dt_s, ground, swim);
+        } else if let Some(height_m) = (!halts && !self.swimming)
+            .then(|| climbed_height(ground, start, next, dt_s))
+            .flatten()
+        {
+            next.z = height_m;
+        } else {
+            self.walk(&mut next, distance, ground, (swim, (climbs, slide.stepped)));
         }
         if next.z < swim {
             next.z = swim;
             self.vertical = Vertical::Grounded;
         }
         self.swimming = next.z <= swim;
-        if jumping && self.is_grounded() {
-            self.jump_delay_s = JUMP_DELAY_S;
-        }
         self.position = next;
         [next.x - start.x, next.y - start.y]
     }
@@ -1948,54 +1963,17 @@ impl Character {
         self.mount = Some(mounted);
     }
 
-    /// Starts a jump on a new press of the jump key while it stands on a floor, unless
-    /// `blocked` (wading or swimming) or `JumpDelayTimer` is still active after a
-    /// landing ([`JUMP_DELAY_S`]).
-    fn start_jump(&mut self, held: bool, blocked: bool) {
-        let starts = self.jump_starts(held, blocked);
-        self.jump_held = held;
-        if starts {
-            let standing = self.speed_mps == 0.0;
-            self.moving_jump = !standing;
-            self.vertical = Vertical::WindUp {
-                left: if standing {
-                    STANDING_JUMP_WIND_UP
-                } else {
-                    MOVING_JUMP_WIND_UP
-                },
-                standing,
-            };
-        }
-    }
-
-    /// Whether the jump key held `held` starts a jump now ([`Self::start_jump`]): a new press,
-    /// on a floor, not `blocked`, past the landing's [`JUMP_DELAY_S`].
-    fn jump_starts(&self, held: bool, blocked: bool) -> bool {
-        held && !self.jump_held
-            && self.vertical == Vertical::Grounded
-            && !blocked
-            && self.jump_delay_s <= 0.0
-    }
-
     /// A walk to `next` on the floor (the floor of `ground`, or the water at `swim` where that is
     /// higher): along a floor within a step, the distance is along its slope; a floor further
     /// down starts a fall; with no floor known (no height data) it keeps its height. A floor more
     /// than [`STEP_UP_M`] up at the end of a walkable slope is the slope's
     /// ([`climbs_walkable_slope`]: a fast motion up a ramp or stairs). Any other floor more
     /// than [`STEP_UP_M`] up is the automatic step-up's, up to [`AUTO_STEP_UP_M`], only when the
-    /// body `climbs` (a move key or the stick moves it toward where it faces: a forward key with
-    /// its weapon drawn, any move without) and the step-up takes it (the capsule's slide passed
-    /// the step's face, `stepped`, or [`auto_step_up_holds`]: its high cast is free and the top
-    /// holds the body). Any other such floor is an obstacle the body stays out of
+    /// body `climbs` (a mount that its keys or stick move) and the step-up takes it (the capsule's
+    /// slide passed the step's face, `stepped`, or [`auto_step_up_holds`]). On foot the script
+    /// plays the step-up. Any other such floor is an obstacle the body stays out of
     /// ([`stay_out_of_rise`]): a structure's face stopped the capsule at it already
-    /// ([`slide_along_solids`]). Observed (live 2026-12-03 17:33:04 UTC, a loot crate, a war hammer
-    /// drawn, sim player records 8749 and 8785): sliding to a stop with no key and strafing with a
-    /// side key alone, the client stayed on the ground beside the crate, 0.50 m below its top,
-    /// where ours stepped onto it; the client then stood 0.5 to 0.7 m below the server body, and
-    /// its gather of the crate was cancelled again and again. With the forward key it did not
-    /// climb the crate either (client trace `ownaction-body-20261203b`: lines 8743 to 8754 stood
-    /// against the face; the rise of lines 8786 to 8791 was the server's pull, its correction
-    /// 0.46 to 0.17 m up, not a climb of the client's own).
+    /// ([`slide_along_solids`]).
     ///
     /// On the terrain the slope is the floor's rise in the record (module comment). A structure's
     /// physics mesh is no smooth slope (a rock pile's triangles rise and fall by up to a step from
@@ -2056,17 +2034,11 @@ impl Character {
             return;
         };
         let rise = floor - next.z;
-        let within_plain_step =
-            |at: &Position| floor_at(at).is_none_or(|floor| floor - start.z <= STEP_UP_M);
         let steps_up = rise <= STEP_UP_M
             || climbs_walkable_slope(start, *next, floor_at)
             || (climbs
                 && rise <= AUTO_STEP_UP_M
-                && (stepped || {
-                    let edge = edge_between(start, *next, |at| !within_plain_step(at));
-                    let top_m = floor_at(&edge).unwrap_or(floor);
-                    auto_step_up_holds(ground, start, self.heading, edge, top_m)
-                }));
+                && (stepped || auto_step_up_holds(ground, start, self.heading)));
         if !steps_up {
             *next = stay_out_of_rise(ground, start, *next, floor);
             return;
@@ -2117,7 +2089,7 @@ impl Character {
         (step, jumps): (ScriptedStep, bool),
         dt_s: f32,
         ground: &(impl Ground + ?Sized),
-        swim_climbs: (f32, (bool, bool)),
+        swim: f32,
     ) {
         let start = self.position;
         let on_floor = self.vertical == Vertical::Grounded;
@@ -2147,7 +2119,6 @@ impl Character {
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
             let rise_m = self.follow_floor(next, ground);
-            let (swim, _) = swim_climbs;
             let height_m = start.z + rise_m - self.script_fall_mps * dt_s;
             let over_m = ground
                 .floor_at(next.x, next.y, start.z)
@@ -2158,21 +2129,23 @@ impl Character {
                 ..*next
             };
             let slid = (step.gravity > 0.0 && !self.swimming)
-                .then(|| slide_over_floors(ground, (start, to), self.capsule_shape(), false))
+                .then(|| slide_over_floors(ground, (start, to), self.capsule_shape(), dt_s))
                 .flatten()
-                // a rest over it is the terrain's or a step's too high to slide over
-                .filter(|at| {
-                    ground
-                        .floor_at(at.x, at.y, start.z)
-                        .is_none_or(|rest| at.z >= rest - REST_GAP_M)
+                .map(|slid| (over_terrain(ground, slid.at), slid.goes_up))
+                // a rest over it is the terrain's
+                .filter(|(at, goes_up)| {
+                    *goes_up
+                        || ground
+                            .floor_at(at.x, at.y, start.z)
+                            .is_none_or(|rest| at.z >= rest - REST_GAP_M)
                 });
-            if let Some(slid) = slid {
-                *next = keep_head_room(ground, start, slid, self.capsule_shape());
+            if let Some((at, _)) = slid {
+                *next = keep_head_room(ground, start, at, self.capsule_shape());
                 return;
             }
             let Some(over_m) = over_m else {
                 self.script_fall_mps = 0.0;
-                self.walk(next, NO_MORE_SLOPE_M, ground, swim_climbs);
+                self.walk(next, NO_MORE_SLOPE_M, ground, (swim, (false, false)));
                 return;
             };
             next.z = height_m;
@@ -2182,8 +2155,7 @@ impl Character {
             }
             return;
         }
-        // the client turns the step along a floor this near also in the air (`FUN_142a2ac20`)
-        let rise_m = if step.gravity > 0.0 && self.script_floor_holds(ground) {
+        let rise_m = if step.gravity > 0.0 && self.follows_floor(ground) {
             self.follow_floor(next, ground)
         } else {
             0.0
@@ -2191,12 +2163,12 @@ impl Character {
         *next = stop_at_side_in_air(ground, start, *next, self.capsule_shape());
         let lift_m = if leaves_rim { 0.0 } else { step.lift_m };
         next.z += rise_m + lift_m - self.script_fall_mps * dt_s;
-        let slid = slide_over_floors(ground, (start, *next), self.capsule_shape(), true);
-        let landed = if let Some(slid) = slid {
+        let slid = slide_over_floors(ground, (start, *next), self.capsule_shape(), dt_s);
+        let landed = if let Some(FloorSlide { at, goes_up }) = slid {
             // on an edge with no floor near its middle the fall goes on (`FUN_142a29f70`), else
             // the next record ends it. the terrain has no contacts
-            *next = slid;
-            self.lands(next, ground) || step.gravity > 0.0
+            *next = over_terrain(ground, at);
+            (!goes_up && self.lands(next, ground)) || step.gravity > 0.0
         } else {
             let landed = (!on_floor && self.lands_on_rim(next, ground)) || self.lands(next, ground);
             if landed {
@@ -2237,14 +2209,30 @@ impl Character {
         steepness * distance * along
     }
 
-    /// whether a scripted body's round bottom is on a floor ([`REST_GAP_M`]): the support bit of
-    /// the client's controller (`FUN_142a256a0`). Water holds a swimmer
+    /// whether a scripted body's round bottom is on a floor ([`REST_GAP_M`]) or at a low solid that
+    /// it goes up onto ([`low_step_normal`]): the support bit of the client's controller
+    /// (`FUN_142a256a0`). Water holds a swimmer
     fn rests_on_floor(&self, ground: &(impl Ground + ?Sized)) -> bool {
         let Position { x, y, z } = self.position;
         self.swimming
             || ground
                 .floor_at(x, y, z)
                 .is_none_or(|floor| z - floor <= REST_GAP_M)
+            || self.is_at_low_step(ground)
+    }
+
+    fn is_at_low_step(&self, ground: &(impl Ground + ?Sized)) -> bool {
+        let shape = self.capsule_shape();
+        let mut contacts = Vec::new();
+        ground.capsule_contacts(
+            capsule_line(self.position, shape),
+            PLAYER_RADIUS_M,
+            REST_GAP_M,
+            &mut contacts,
+        );
+        contacts
+            .iter()
+            .any(|contact| low_step_normal(ground, self.position, shape, contact).is_some())
     }
 
     /// whether a scripted body that falls to `next` comes down on a rim its round bottom does not
@@ -2275,40 +2263,15 @@ impl Character {
                 .is_none_or(|floor| z - floor <= SCRIPT_HOLD_M)
     }
 
-    /// One record in the air: up by `rise`, pulled down by `pull` (its rising pull to the top,
-    /// when the top comes in the record, and its falling pull after it), and onto the floor of
-    /// `ground` when it reaches it. Where no floor is known at all (no height data), it stays at
-    /// its height: nothing says it may fall. Gives the rise after the record, or `None` when it
-    /// landed. A floor counts only up to [`STEP_UP_M`] over the feet (the higher of the feet
+    /// Whether a record in the air to `next` ends on a floor of `ground`, and puts `next` on it.
+    /// Where no floor is known at all (no height data), it stays at its height: nothing says it may
+    /// fall. A floor counts only up to [`STEP_UP_M`] over the feet (the higher of the feet
     /// before and after the record): a top higher than that is the side of an obstacle, not a
     /// floor the body reaches. Observed (patched client trace, live 2026-12-09 02:13 UTC, a
     /// ledge jump in a town): the server body rose 1.0 m and 1.2 m onto a stone top in two
     /// records while the client stayed 0.6 m lower, and the corrections put the client's body
     /// into the stone; the structures' floor search looks [`FLOOR_SEARCH_ABOVE_M`] over the
     /// feet it is given.
-    fn fly(
-        &self,
-        next: &mut Position,
-        rise: f32,
-        pull: AirPull,
-        dt_s: f32,
-        ground: &(impl Ground + ?Sized),
-    ) -> Option<f32> {
-        let rising_s = if rise > 0.0 {
-            (rise / pull.rising_mps2).min(dt_s)
-        } else {
-            0.0
-        };
-        let falling_s = dt_s - rising_s;
-        let rise_at_top = rise - pull.rising_mps2 * rising_s;
-        next.z += rise * rising_s - pull.rising_mps2 * rising_s * rising_s / 2.0
-            + rise_at_top * falling_s
-            - pull.falling_mps2 * falling_s * falling_s / 2.0;
-        (!self.lands(next, ground)).then_some(rise_at_top - pull.falling_mps2 * falling_s)
-    }
-
-    /// Whether a record in the air to `next` ends on a floor of `ground` ([`Self::fly`]), and
-    /// puts `next` on it.
     fn lands(&self, next: &mut Position, ground: &(impl Ground + ?Sized)) -> bool {
         let feet_m = self.position.z.max(next.z);
         match ground.floor_at(next.x, next.y, feet_m + STEP_UP_M - FLOOR_SEARCH_ABOVE_M) {
@@ -2395,7 +2358,7 @@ mod tests {
     #[test]
     fn a_halt_arc_stops_a_lunge_at_a_wall() {
         const HALT_DEG: f32 = 170.0;
-        const RECORDS: usize = 20;
+        const RECORDS: usize = 12;
         const STEP_M: f32 = 0.1;
         let wall = blocks(&[Block {
             face: [1.0, 0.0],
@@ -2781,6 +2744,42 @@ mod tests {
         assert!(bodies.iter().all(Character::is_lifted), "it still flies");
     }
 
+    /// a horse that jumps down a ramp keeps the ramp's slope at any height over it (client trace
+    /// 2026-12-23, records 3729 to 3745: 0.27 to 0.35 m down per metre up to the jump's end). ours
+    /// went level
+    #[test]
+    fn a_mount_in_the_air_keeps_the_slope_under_it() {
+        const GRADE: f32 = -0.3;
+        const OVER_M: f32 = 1.5;
+        const WAY_M: f32 = 0.2;
+        const LIFT_M: f32 = 0.1;
+        struct Ramp;
+        impl Ground for Ramp {
+            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+                Some(x * GRADE)
+            }
+        }
+        let mut horse = Character::new(Position {
+            z: OVER_M,
+            ..origin()
+        });
+        horse.mount(riding_paces());
+        horse.vertical = Vertical::Jumping(0.0);
+        let step = ScriptedStep {
+            move_m: [WAY_M, 0.0],
+            yaw: 0.0,
+            lift_m: LIFT_M,
+            gravity: 1.0,
+        };
+        let mut jumps = input(1, 0);
+        jumps.intent.jump = true;
+        horse.step_scripted(jumps, step, &Ramp, SEA);
+        let at = horse.position();
+        let fell_m = FALL_GRAVITY_MPS2 * DT * DT;
+        let slope = (at.z - OVER_M - LIFT_M + fell_m) / at.x;
+        assert!((slope - GRADE).abs() < 0.01, "{slope} at {at:?}");
+    }
+
     /// the client slides up and along a curb and a ramp's side on its round bottom and stays on its
     /// feet. ours went the whole way and then up onto them, up to 0.09 m off in a record
     #[cfg(feature = "local-data")]
@@ -2842,6 +2841,84 @@ mod tests {
             CLOSE_M,
         );
         assert!(bodies.iter().all(Character::is_grounded), "it landed");
+    }
+
+    /// a scripted run goes up onto a low solid bit by bit, and one with its top over 0.4 m holds it
+    /// (client traces of 2026-12-23 and 2026-12-24, records 15437 and 2167)
+    #[test]
+    fn a_scripted_run_goes_up_over_a_low_edge_bit_by_bit() {
+        const FACE_Y: f32 = 1.0;
+        const RUN_M: f32 = SPRINT_SPEED_MPS * DT;
+        const RECORDS: usize = 12;
+        let step = ScriptedStep {
+            move_m: [0.0, RUN_M],
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
+        };
+        for (top_m, onto) in [(0.35, true), (0.43, false)] {
+            let ground = walled(top_m, FACE_Y, 0.0);
+            let mut character = Character::new(origin());
+            for _ in 0..RECORDS {
+                let from = character.position();
+                character.step_scripted(input(1, 0), step, &ground, SEA);
+                let up_m = character.position().z - from.z;
+                assert!(up_m < top_m / 2.0, "{top_m} m: up {up_m} m in one record");
+                assert!(character.is_grounded(), "{top_m} m");
+            }
+            let at = character.position();
+            assert_eq!(at.y > FACE_Y, onto, "the {top_m} m solid: {at:?}");
+            let height_m = if onto { top_m } else { 0.0 };
+            assert!(
+                (at.z - height_m).abs() < 0.01,
+                "the {top_m} m solid: {at:?}"
+            );
+        }
+    }
+
+    /// the client slides along a rim whose top is 0.43 m over its feet. ours went up 0.30 m onto it
+    /// in one record
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_run_slides_along_a_rim_over_a_low_step() {
+        const CLOSE_M: f32 = 0.03;
+        step_like_the_client(
+            &[ClientStep {
+                record: 2167,
+                from: [7817.229, 3586.773, 188.153],
+                ask_m: [-0.183, -0.104],
+                up_m: 0.0,
+                went_m: [-0.037, -0.133, -0.006],
+            }],
+            false,
+            CLOSE_M,
+        );
+    }
+
+    /// the client's jump goes up on a rock's low edge, 0.30 m over its feet, and lands on it. ours
+    /// slid back down the rock
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_scripted_jump_goes_up_on_a_low_edge() {
+        const CLOSE_M: f32 = 0.04;
+        const LANDS: ClientStep = ClientStep {
+            record: 15436,
+            from: [7803.784, 3670.75, 185.64],
+            ask_m: [0.091, -0.159],
+            up_m: -0.018,
+            went_m: [0.073, -0.128, -0.014],
+        };
+        const GOES_UP: ClientStep = ClientStep {
+            record: 15437,
+            from: [7803.857, 3670.622, 185.626],
+            ask_m: [0.091, -0.159],
+            up_m: 0.0,
+            went_m: [0.050, -0.087, 0.120],
+        };
+        for (step, flies) in [(LANDS, true), (GOES_UP, false)] {
+            let bodies = step_like_the_client(&[step], flies, CLOSE_M);
+            assert!(bodies.iter().all(Character::is_grounded), "it landed");
+        }
     }
 
     /// A floor at 0 m that ends 5 cm east, over a floor 5 m lower.
@@ -3200,6 +3277,8 @@ mod tests {
         const TOP_M: f32 = 1.2;
         /// The stone stands east of this line.
         const EDGE_X: f32 = 1.0;
+        /// The rise of a jump in one record.
+        const RISE_M: f32 = 0.17;
         struct Stone;
         impl Ground for Stone {
             fn height_at(&self, _: f32, _: f32) -> Option<f32> {
@@ -3220,49 +3299,18 @@ mod tests {
             });
             let mut next = Position {
                 x: EDGE_X,
-                z: feet_m,
+                z: feet_m + RISE_M,
                 ..origin()
             };
-            let rise = character.fly(
-                &mut next,
-                JUMP_SPEED_MPS,
-                AirPull::even(GRAVITY_MPS2),
-                DT,
-                &Stone,
-            );
-            (rise, next.z)
+            (character.lands(&mut next, &Stone), next.z)
         };
-        let (rise, z) = over_the_stone(0.0);
-        assert!(rise.is_some(), "a body just off the ground flies on");
+        let (landed, z) = over_the_stone(0.0);
+        assert!(!landed, "a body just off the ground flies on");
         assert!(z < TOP_M - STEP_UP_M, "not on the top: {z}");
-        let (rise, z) = over_the_stone(1.0);
-        assert_eq!((rise, z), (None, TOP_M), "feet near the top land on it");
-    }
-
-    #[test]
-    fn a_mount_s_standing_jump_waits_three_records_then_rises_and_lands() {
-        let mut character = Character::new(origin());
-        character.mount(riding_paces());
-        for _ in 0..STANDING_JUMP_WIND_UP {
-            assert!(!character.is_lifted(), "the wind-up is on the floor");
-            sprint(&mut character, jump(), &Flat, SEA);
-            assert!(character.position().z.abs() < CLOSE, "wind-up");
-        }
-        let mut peak: f32 = 0.0;
-        let mut lifted = 0;
-        for _ in 0..40 {
-            sprint(&mut character, jump(), &Flat, SEA);
-            peak = peak.max(character.position().z);
-            lifted += usize::from(character.is_lifted());
-        }
-        assert!(lifted > 0, "lifted after the wind-up");
-        assert!(!character.is_lifted(), "on the floor again");
-        // The retail standing jump peaked at 1.01 m.
-        assert!((peak - 1.0).abs() < 0.05, "{peak}");
         assert_eq!(
-            character.vertical,
-            Vertical::Grounded,
-            "landed, and holding the key does not jump again"
+            over_the_stone(1.0),
+            (true, TOP_M),
+            "feet near the top land on it"
         );
     }
 
@@ -3286,24 +3334,8 @@ mod tests {
         assert!((character.position().z - (TUTORIAL_SEA - SWIM_DEPTH_M)).abs() < CLOSE);
     }
 
-    /// Water 5 m deep everywhere, the sea at the tutorial's 20 m.
+    /// The sea of the tutorial.
     const TUTORIAL_SEA: f32 = 20.0;
-    struct SeaBed;
-    impl Ground for SeaBed {
-        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-            Some(5.0)
-        }
-    }
-
-    fn swimmer() -> Character {
-        let mut character = Character::new(Position {
-            x: 0.0,
-            y: 0.0,
-            z: TUTORIAL_SEA - SWIM_DEPTH_M,
-        });
-        sprint(&mut character, input(0, 0), &SeaBed, TUTORIAL_SEA);
-        character
-    }
 
     fn keyed(forward: i8, right: i8, change: impl Fn(&mut Intent)) -> CharacterInput {
         let mut keys = input(forward, right);
@@ -3330,82 +3362,32 @@ mod tests {
         ]
     }
 
+    /// the client goes up onto a low solid bit by bit and not in one record, and one with its top
+    /// over 0.4 m holds it until its script plays a step-up (client trace of 2026-12-24, record
+    /// 2167, a rim 0.43 m high). ours stepped up to 0.65 m in one record
     #[test]
-    fn a_walk_steps_onto_a_step_up_to_the_automatic_step_up_with_keyboard_and_controller() {
-        /// A step whose top stands this high from 1 m east on.
-        struct Step(f32);
-        impl Ground for Step {
-            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
-                Some(if x < 1.0 { 0.0 } else { self.0 })
-            }
-        }
-        const LOW_STEP_M: f32 = 0.5;
-        const HIGH_STEP_M: f32 = 0.7;
-        for keys in devices(0, 1, |_| ()) {
-            for (step, onto) in [(LOW_STEP_M, true), (HIGH_STEP_M, false)] {
+    fn a_walk_goes_up_by_itself_only_over_a_low_step_with_keyboard_and_controller() {
+        const FACE_Y: f32 = 1.0;
+        const LOW_M: f32 = 0.35;
+        const HIGH_M: f32 = 0.43;
+        const RECORDS: usize = 12;
+        for keys in devices(1, 0, |_| ()) {
+            for (step_m, onto) in [(LOW_M, true), (HIGH_M, false)] {
+                let ground = walled(step_m, FACE_Y, 0.0);
                 let mut character = Character::new(origin());
-                for _ in 0..SETTLE {
-                    sprint(&mut character, keys, &Step(step), SEA);
+                for _ in 0..RECORDS {
+                    let from = character.position();
+                    sprint(&mut character, keys, &ground, SEA);
+                    let up_m = character.position().z - from.z;
+                    assert!(up_m < LOW_M / 2.0, "{step_m} m: up {up_m} m in one record");
                 }
-                let z = character.position().z;
-                if onto {
-                    assert!((z - step).abs() < CLOSE, "on the {step} m step: {z}");
-                } else {
-                    assert!(z.abs() < CLOSE, "the {step} m step is an obstacle: {z}");
-                }
+                let at = character.position();
+                assert_eq!(at.y > FACE_Y, onto, "the {step_m} m step: {at:?}");
+                assert!(onto || at.z < CLOSE, "the {step_m} m step: {at:?}");
             }
         }
     }
 
-    /// Live 2026-12-03 17:33:04 UTC, a loot crate with a war hammer drawn: strafing with a side
-    /// key alone, the client stayed beside the crate.
-    #[test]
-    fn a_body_facing_the_camera_climbs_a_step_only_moving_toward_it_with_keyboard_and_controller() {
-        /// A step whose top stands [`STEP_M`] high from 1 m along the unit vector `0` on: its
-        /// edge runs across the way of a body that moves along it.
-        struct Step([f32; 2]);
-        impl Ground for Step {
-            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
-                Some(if x * self.0[0] + y * self.0[1] < 1.0 {
-                    0.0
-                } else {
-                    STEP_M
-                })
-            }
-        }
-        const STEP_M: f32 = 0.5;
-        const EAST: [f32; 2] = [1.0, 0.0];
-        const NORTH_EAST: [f32; 2] = [
-            std::f32::consts::FRAC_1_SQRT_2,
-            std::f32::consts::FRAC_1_SQRT_2,
-        ];
-        let [strafe_keys, strafe_pad] = devices(0, 1, |_| ());
-        let [diagonal_keys, _] = devices(1, 1, |_| ());
-        // The keyboard's side key strafes; the pad's stick runs where it points.
-        for (keys, faces_camera, across, onto) in [
-            (strafe_keys, true, EAST, false),
-            (diagonal_keys, true, NORTH_EAST, true),
-            (strafe_pad, true, EAST, true),
-            (strafe_keys, false, EAST, true),
-        ] {
-            let mut character = Character::new(origin());
-            character.set_faces_camera(faces_camera);
-            for _ in 0..SETTLE {
-                sprint(&mut character, keys, &Step(across), SEA);
-            }
-            let z = character.position().z;
-            if onto {
-                assert!(
-                    (z - STEP_M).abs() < CLOSE,
-                    "{keys:?} {faces_camera}: on it, {z}"
-                );
-            } else {
-                assert!(z.abs() < CLOSE, "{keys:?} {faces_camera}: beside it, {z}");
-            }
-        }
-    }
-
-    /// Each pair of postures takes the one toggle that changes the first to the second.
     #[test]
     fn the_toggles_toward_a_posture_take_the_body_there() {
         const ALL: [Posture; 3] = [Posture::Stand, Posture::Crouch, Posture::Prone];
@@ -3443,6 +3425,54 @@ mod tests {
             Posture::Prone,
             "no toggle while blocking"
         );
+    }
+
+    /// A wall that leans over a crawling body stops it: live 2026-12-23, a player crawled through a
+    /// cannon's closed wall.
+    #[test]
+    fn a_leaning_wall_stops_a_crawling_body() {
+        use nw_world::collision::{Body, Geometry, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        const HALF_EXTENTS: [f32; 3] = [5.0, 0.5, 2.0];
+        const LEAN_DEG: f32 = 20.0;
+        const CENTRE: [f32; 3] = [0.0, 3.0, 1.5];
+        /// The wall's near side at the ground, and where a body on its way there has to come.
+        const FOOT_M: f32 = 3.0;
+        const NEAR_M: f32 = 1.5;
+        const RECORDS: usize = 300;
+        let (sin, cos) = LEAN_DEG.to_radians().sin_cos();
+        let wall = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: HALF_EXTENTS,
+            }],
+            bodies: vec![Body {
+                geometry: 0,
+                place: [
+                    [1.0, 0.0, 0.0, CENTRE[0]],
+                    [0.0, cos, -sin, CENTRE[1]],
+                    [0.0, sin, cos, CENTRE[2]],
+                ],
+            }],
+            ..LevelCollision::default()
+        });
+        let ground = crate::LevelGround::new(
+            crate::test_support::FlatGround(0.0),
+            std::sync::Arc::new(wall),
+        );
+        for posture in [Posture::Stand, Posture::Crouch, Posture::Prone] {
+            let mut character = Character::new(origin());
+            let toggle = keyed(0, 0, |keys| {
+                keys.crouch_toggle = posture == Posture::Crouch;
+                keys.prone_toggle = posture == Posture::Prone;
+            });
+            sprint(&mut character, toggle, &ground, SEA);
+            assert_eq!(character.posture(), posture);
+            for _ in 0..RECORDS {
+                sprint(&mut character, input(1, 0), &ground, SEA);
+            }
+            let y = character.position().y;
+            assert!((NEAR_M..FOOT_M).contains(&y), "{posture:?}: at {y} m");
+        }
     }
 
     /// The tutorial sea's floor 1 m under the sea east of x 0 and 0.5 m under it west of it.
@@ -3689,57 +3719,6 @@ mod tests {
         assert!(character.position().y > DECK_HALF_M);
         assert!(character.is_grounded());
         assert!((character.position().z - SHIP_TERRAIN_M).abs() < CLOSE);
-    }
-
-    /// The jump key held for one record.
-    fn jump() -> CharacterInput {
-        CharacterInput {
-            intent: Intent {
-                jump: true,
-                ..Intent::default()
-            },
-            ..input(0, 0)
-        }
-    }
-
-    #[test]
-    fn no_mount_jump_starts_while_swimming_or_wading() {
-        // Run 15: a jump key in the tutorial sea threw the swimming body 0.9 m out of the water.
-        let mut swimming = swimmer();
-        swimming.mount(riding_paces());
-        let swim = swimming.position().z;
-        sprint(&mut swimming, jump(), &SeaBed, TUTORIAL_SEA);
-        for _ in 0..30 {
-            sprint(&mut swimming, input(0, 0), &SeaBed, TUTORIAL_SEA);
-            assert!(
-                (swimming.position().z - swim).abs() < CLOSE,
-                "it stays in the water"
-            );
-        }
-        let floor = SHALLOW_FLOOR_M;
-        let mut wading = Character::new(Position {
-            z: floor,
-            ..origin()
-        });
-        wading.mount(riding_paces());
-        sprint(&mut wading, input(0, 0), &Shallows, TUTORIAL_SEA);
-        sprint(&mut wading, jump(), &Shallows, TUTORIAL_SEA);
-        for _ in 0..30 {
-            sprint(&mut wading, input(0, 0), &Shallows, TUTORIAL_SEA);
-            assert!(
-                (wading.position().z - floor).abs() < CLOSE,
-                "it stays on the bottom"
-            );
-        }
-        let mut dry = Character::new(origin());
-        dry.mount(riding_paces());
-        sprint(&mut dry, jump(), &Flat, SEA);
-        let mut peak: f32 = 0.0;
-        for _ in 0..30 {
-            sprint(&mut dry, input(0, 0), &Flat, SEA);
-            peak = peak.max(dry.position().z);
-        }
-        assert!(peak > 0.5, "on land it jumps: {peak}");
     }
 
     /// The half width of a [`walled`] box along its face.
@@ -3996,6 +3975,9 @@ mod tests {
         const SLANT_YAW: f32 = -std::f32::consts::FRAC_PI_6;
         /// Along the rail: half of a free 1.5 s run's 8.25 m, less the speed-up.
         const ALONG_M: f32 = 3.5;
+        /// the rounding of the contacts' normals over the whole way: a tenth of the least gap that
+        /// the client corrects (0.01 m)
+        const ROUNDING_M: f32 = 1e-3;
         let rail = blocks(&[Block {
             face: [0.0, RAIL_Y],
             turn: 0.0,
@@ -4006,7 +3988,7 @@ mod tests {
         }]);
         let at = glide(&rail, origin(), SLANT_YAW);
         assert!(
-            at.x > ALONG_M && at.y <= RAIL_Y - PLAYER_RADIUS_M + CLOSE,
+            at.x > ALONG_M && at.y <= RAIL_Y - PLAYER_RADIUS_M + ROUNDING_M,
             "{at:?}"
         );
     }
@@ -4027,7 +4009,6 @@ mod tests {
         let ground = walled(CRATE_M, FACE_Y, TURN);
         for strafe in devices(0, 1, |_| ()) {
             let mut character = Character::new(origin());
-            character.set_faces_camera(true);
             for _ in 0..SETTLE {
                 sprint(&mut character, strafe, &ground, SEA);
                 let at = character.position();
@@ -4103,8 +4084,7 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_step_up_takes_a_crate_only_where_its_top_holds_the_body_with_keyboard_and_controller()
-     {
+    fn a_step_up_takes_a_crate_only_where_its_top_holds_the_body() {
         // Live 2026-12-03 17:33 UTC (client trace `ownaction-body-20261203b` lines 8743 to
         // 8754): facing a loot crate 0.5 m high a capsule off its face, with the crate's end
         // about 0.2 m to its side, the client did not step up. A crate 1.6 m wide and 0.9 m deep
@@ -4124,25 +4104,17 @@ mod tests {
             bottom_m: 0.0,
             top_m: CRATE_M,
         }]);
-        for forward in devices(1, 0, |_| ()) {
-            let mut near_end = Character::new(origin());
-            let mut at_middle = Character::new(Position {
-                x: middle_x,
-                ..origin()
-            });
-            let mut on_it = false;
-            for _ in 0..SETTLE {
-                sprint(&mut near_end, forward, &ground, SEA);
-                sprint(&mut at_middle, forward, &ground, SEA);
-                let at = near_end.position();
-                assert!(
-                    at.z.abs() < CLOSE && at.y < FACE_Y,
-                    "{forward:?} near the end stays on the ground before it: {at:?}"
-                );
-                on_it |= (at_middle.position().z - CRATE_M).abs() < CLOSE;
-            }
-            assert!(on_it, "{forward:?} at the middle steps onto it");
-        }
+        let step_up = |x: f32| {
+            let feet = Position {
+                x,
+                y: FACE_Y - PLAYER_RADIUS_M,
+                z: 0.0,
+            };
+            TraversalFacts::only(Traversal::StepUp, &ground, feet, [0.0, 1.0]).step_up
+        };
+        assert_eq!(step_up(0.0), None, "near its end");
+        let rise_m = step_up(middle_x).expect("at its middle").rise_m;
+        assert!((rise_m - CRATE_M).abs() < CLOSE.sqrt(), "{rise_m}");
     }
 
     #[test]
@@ -4471,6 +4443,35 @@ mod tests {
     #[cfg(feature = "local-data")]
     const SLIDE_WALK_M: f32 = 2.75;
 
+    /// Open world, client trace 2026-12-23 records 9664 to 9667: a runner met a wall whose rim is
+    /// 0.48 m over its feet at 45° and slid along it: the top further in is too high to step onto.
+    /// Ours stepped onto the rim.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_runner_slides_along_a_rim_that_the_client_does_not_step_onto() {
+        const START: Position = Position {
+            x: 7809.515,
+            y: 3612.309,
+            z: 187.375,
+        };
+        const WAY: [f32; 2] = [0.961, -0.275];
+        const RECORDS: usize = 3;
+        const CLIENT_RISE_M: f32 = 0.05;
+        let (ground, sea) = open_world();
+        let mut runner = Character::new(START);
+        let step = ScriptedStep {
+            move_m: WAY.map(|part| part * SPRINT_SPEED_MPS * DT),
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
+        };
+        for _ in 0..RECORDS {
+            runner.step_scripted(input(1, 0), step, &ground, sea);
+        }
+        let rise = runner.position().z - START.z;
+        assert!(rise < CLIENT_RISE_M, "it rose {rise} m");
+    }
+
     /// Amrine, offline on the level (2026-12-13): walking 20° into the 1.2 m stone ridge at
     /// 671.5 693.0, the body stood dead after 12 records and never moved again.
     #[cfg(feature = "local-data")]
@@ -4723,7 +4724,8 @@ mod tests {
             );
         };
         let moved_out = |from: Position| {
-            let out = out_of_solid(&ground, from, sea).expect("a place out of the solid");
+            let out = out_of_solid(&ground, from, CapsuleShape::Default, sea)
+                .expect("a place out of the solid");
             assert!(stands_free(&ground, out));
             let moved_m = from.horizontal_distance(out);
             assert!(moved_m <= MOVED_OUT_M, "moved {moved_m} m");
@@ -4751,7 +4753,7 @@ mod tests {
             "out through the south gap"
         );
         assert_eq!(
-            out_of_solid(&ground, gap, sea),
+            out_of_solid(&ground, gap, CapsuleShape::Default, sea),
             None,
             "the open gap holds no one"
         );

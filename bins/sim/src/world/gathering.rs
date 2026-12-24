@@ -6,9 +6,9 @@
 //! and when the node grows back (60 to 90 s later for flint) its state Healthy and its interaction
 //! on again. The Fire Cannon of a breaking walls vignette ([`NodeLayout::BreakingWallsCannon`])
 //! holds its states in other slots and has a server timeline: at the gather's end its card shows
-//! it Depleted with the timeline playing, which fires the cannon and breaks the wall (seen live on
+//! it Depleted, and then the timeline plays, which fires the cannon and breaks the wall (seen live on
 //! 2026-11-12 with both cannons), the timeline stops at its end 30 s later, and the cannon grows
-//! back after its respawn time.
+//! back after its respawn time ([`wall_cannon`]).
 //!
 //! A gather with a tool runs for the gatherable's `BaseGatherTime` over the gather efficiency:
 //! the tool's (`MinGatherEFF` to `MaxGatherEFF` over its gear score range) plus the gathering
@@ -70,7 +70,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::HandoverNode;
+use nw_bus::BusId;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
 use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
@@ -112,8 +112,14 @@ use crate::mobs::spawn_index;
 use crate::objectives::{Event, ObjectiveRun};
 use crate::server::SERVER_EPOCH_UNIX_MS;
 
-/// First slot key of a gather node: its index is added. Keys are never sent; they stay above
-/// every player and mob number and below the tutorial's static entities.
+mod node_share;
+pub(super) mod wall_cannon;
+
+use wall_cannon::{CannonPlay, CannonStep, cannon_timeline_end_s};
+
+/// First slot key of a gather node: the number of its level point is added, so every sim gives a
+/// node the same key and a player keeps its slot over a sim line. Keys are never sent; they stay
+/// above every player and mob number and below the tutorial's static entities.
 pub(super) const GATHERABLE_ENTITY_BASE: u64 = 1 << 39;
 /// The components of a node's group: its card, its gatherable controller (class 12) and its
 /// interact state (class 2930).
@@ -165,21 +171,6 @@ const CANNON_SPAWNER_BODY: [u8; 5] = [0x01, 0x03, 0xff, 0xff, 0x00];
 /// The ownership of every retail card: nobody owns it, permission rule 1, no structure name.
 const CANNON_PERMISSION_RULE: u8 = 1;
 const CANNON_STRUCTURE_NAME: &str = "";
-/// How long the cannon's timeline plays from the gather's end: it ends 30 s later stopped at
-/// its end (retail `12a_msq_08_destroyrune` 93.925 s to 123.890 s, play head 30.0; every use of
-/// the gimmick scan stopped 32.05 to 32.18 s after its request). The timeline fires the cannon
-/// and breaks the wall (its slice's timeline entities `Cannon_VFX_Fuse`, `Cannon_VFX_MuzzleFlash`,
-/// `Wall Destroyed VFX` and `Debris_Collision`; seen live on 2026-11-12). The node grows back
-/// with its `MinRespawnRate` of 31 s (retail 124.840 s; the scan 33.03 to 33.17 s after the
-/// request).
-const CANNON_TIMELINE_MS: u64 = 30_000;
-
-/// The cannon timeline's play head at its end, seconds ([`CANNON_TIMELINE_MS`]).
-#[allow(clippy::cast_precision_loss, reason = "a timeline of seconds")]
-fn cannon_timeline_end_s() -> f32 {
-    CANNON_TIMELINE_MS as f32 / MS_PER_SECOND
-}
-
 /// The status of a refused gather request (gather note: retail 2 for a node another player
 /// gathers; Inferred the same for a depleted node).
 pub(super) const GATHER_BUSY: u8 = 2;
@@ -404,6 +395,17 @@ impl OpenGather {
     #[cfg(all(test, feature = "local-data"))]
     pub(super) const fn end_ms(&self) -> u64 {
         self.end_ms
+    }
+
+    /// Whether it is player `number`'s and comes to an end by itself (a group's work that waits
+    /// for more gatherers does not).
+    pub(super) const fn ends_for(&self, number: u64) -> bool {
+        self.number == number && self.end_ms != u64::MAX
+    }
+
+    /// Whether it gathers the level's node `target`.
+    fn of_node(&self, target: &[u8; RAW_ID_LEN]) -> bool {
+        self.mob.is_none() && self.object.is_none() && !self.water && self.request.target == *target
     }
 
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
@@ -642,14 +644,14 @@ impl SimWorld {
         unsaved
     }
 
-    /// Turns a sim ms from now on into Unix ms, by the clocks of the last tick.
+    /// Turns a sim ms into Unix ms, by the newest server clock.
     pub(super) fn unix_clock(&self) -> impl Fn(u64) -> u64 + use<> {
-        let (now_ms, server_ms) = (self.last_now_ms, self.server_ms);
+        let (now_ms, server_ms) = (self.server_ms_at, self.server_ms);
         move |at_ms| {
-            at_ms
-                .saturating_sub(now_ms)
-                .saturating_add(server_ms)
+            server_ms
                 .saturating_add(SERVER_EPOCH_UNIX_MS)
+                .saturating_add(at_ms)
+                .saturating_sub(now_ms)
         }
     }
 
@@ -697,15 +699,19 @@ impl SimWorld {
             .collect();
         for node in shared {
             let left_ms = node.respawn_at_unix_ms.saturating_sub(now_unix_ms);
-            let layout = self
-                .content
-                .gather_points
-                .kind_of(node.point)
-                .and_then(|crc| self.content.gatherables.get(crc))
-                .and_then(NodeLayout::of);
+            let layout = self.node_layout(node.point);
             self.nodes
                 .restore(node, now_ms.saturating_add(left_ms), layout);
         }
+    }
+
+    /// Where the entity of the level's gatherable point `point` holds its states.
+    fn node_layout(&self, point: usize) -> Option<NodeLayout> {
+        self.content
+            .gather_points
+            .kind_of(point)
+            .and_then(|crc| self.content.gatherables.get(crc))
+            .and_then(NodeLayout::of)
     }
 
     /// Player `number` (`entity`) asks at `now_ms` to gather `request` in the open world: a node
@@ -1454,10 +1460,16 @@ impl SimWorld {
             };
             self.end_gather(&gather, ended_before, now_ms);
         }
+        self.nodes_turned(now_ms);
+        self.timeline_steps_due(now_ms);
+    }
+
+    /// The level collision takes how the nodes turned since the last call
+    /// ([`SimWorld::entity_turned`]).
+    fn nodes_turned(&mut self, now_ms: u64) {
         for (gde_ref, turn) in self.nodes.take_turned() {
             self.entity_turned(facet_of_raw_id(&gde_ref), turn, now_ms);
         }
-        self.timeline_steps_due(now_ms);
     }
 
     /// A start object that a living player stands at goes as if that player had gathered it,
@@ -1665,8 +1677,12 @@ impl SimWorld {
             }
             None => {
                 let respawn_at_ms = now_ms.saturating_add(self.respawn_roll_ms(&gather.gatherable));
+                let harvest = HarvestTime {
+                    at_ms: now_ms,
+                    unix_ms: self.unix_clock()(now_ms),
+                };
                 self.nodes
-                    .deplete(&gather.request.target, now_ms, respawn_at_ms);
+                    .deplete(&gather.request.target, harvest, respawn_at_ms);
                 if gather.gatherable.tradeskill.is_some() {
                     self.expedition_node_gathered();
                 }
@@ -2151,17 +2167,19 @@ impl SimWorld {
         } else {
             efficiencies / gathers.len() as f32
         };
+        let elsewhere = self.nodes.gatherers_elsewhere(target);
         let Some(work) = self.nodes.group_work(target) else {
             return;
         };
-        let counted = work.change(now_ms, gathers.len(), rate);
-        if gathers.is_empty() && !keeps {
+        let everyone = gathers.len() + elsewhere;
+        let counted = work.change(now_ms, everyone, rate);
+        if everyone == 0 && !keeps {
             work.reset();
         }
         #[allow(clippy::cast_precision_loss, reason = "a gather time of seconds")]
         let amount = counted.then(|| work.left_ms as f32 / MS_PER_SECOND);
         let end_ms = work.end_ms().unwrap_or(u64::MAX);
-        let gatherers = u8::try_from(gathers.len()).unwrap_or(u8::MAX);
+        let gatherers = u8::try_from(everyone).unwrap_or(u8::MAX);
         let mut told = Vec::new();
         for index in gathers {
             let gather = &mut self.open_gathers[index];
@@ -2226,40 +2244,49 @@ impl SimWorld {
             self.end_gather(&gather, 0, now_ms);
             running = None;
         }
-        let request = match running {
-            Some(at) => {
-                let gather = self.open_gathers.remove(at);
-                self.tool_back_from_hand(number);
-                self.keep_work_left(&gather, now_ms);
-                if gather.mob.is_none() {
-                    self.nodes.release(&gather.request.target, number);
-                }
-                if gather.group {
-                    let keeps = self.keeps_progress(&gather.request);
-                    self.regroup(&gather.request.target, keeps, now_ms, None);
-                }
-                if let Some(object) = gather.object {
-                    self.encounter_objects.gather_stopped(object);
-                }
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    let stopped = gather.end_states(&mut player.gathers, 0);
-                    player.extra_members.extend(stopped);
-                }
-                gather.request
-            }
-            None => {
-                let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                    return;
-                };
-                match player.ended_gather {
-                    Some(ended) if ended.interaction == interaction => {
-                        player.ended_gather = None;
-                        ended
-                    }
-                    _ => return,
-                }
-            }
+        if running.is_some() {
+            self.stop_gather(entity, number, interaction, now_ms);
+            return;
+        }
+        let ended = self.world.get_mut::<Player>(entity).and_then(|mut player| {
+            player
+                .ended_gather
+                .take_if(|ended| ended.interaction == interaction)
+        });
+        if let Some(request) = ended {
+            self.tell_interrupted(entity, request);
+        }
+    }
+
+    /// The running gather of player `entity` (number `number`) for `interaction` stops at `now_ms`
+    /// without a harvest, and its client hears of it: its own cancel, or another sim's player had
+    /// the node first ([`node_share`]).
+    fn stop_gather(&mut self, entity: Entity, number: u64, interaction: u64, now_ms: u64) {
+        let Some(at) = self.running_gather(number, interaction) else {
+            return;
         };
+        let gather = self.open_gathers.remove(at);
+        self.tool_back_from_hand(number);
+        self.keep_work_left(&gather, now_ms);
+        if gather.mob.is_none() {
+            self.nodes.release(&gather.request.target, number);
+        }
+        if gather.group {
+            let keeps = self.keeps_progress(&gather.request);
+            self.regroup(&gather.request.target, keeps, now_ms, None);
+        }
+        if let Some(object) = gather.object {
+            self.encounter_objects.gather_stopped(object);
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let stopped = gather.end_states(&mut player.gathers, 0);
+            player.extra_members.extend(stopped);
+        }
+        self.tell_interrupted(entity, gather.request);
+    }
+
+    /// Player `entity`'s client gets the 2724 of gather `request`.
+    fn tell_interrupted(&mut self, entity: Entity, request: InteractionRequest) {
         if let Some(player) = self.world.get::<Player>(entity) {
             let interrupted = gather_interrupted(request);
             send_now(
@@ -2325,6 +2352,29 @@ impl KeptGathers {
         self.by_target.remove(target).map(|kept| kept.work_ms)
     }
 
+    /// The work left on object `target`.
+    fn left(&self, target: &[u8; RAW_ID_LEN]) -> Option<u64> {
+        self.by_target.get(target).map(|kept| kept.work_ms)
+    }
+
+    /// Node `target` has `work_ms` left, as another sim has it ([`node_share`]); `None`: all of
+    /// its work.
+    fn hold(&mut self, target: [u8; RAW_ID_LEN], work_ms: Option<u64>) {
+        match work_ms {
+            Some(work_ms) => self.keep(
+                target,
+                KeptGather {
+                    work_ms,
+                    mob: None,
+                    start_object: None,
+                },
+            ),
+            None => {
+                self.take(&target);
+            }
+        }
+    }
+
     /// Keeps only the work for which `stays` holds.
     fn retain(&mut self, stays: impl Fn(&KeptGather) -> bool) {
         self.by_target.retain(|_, kept| stays(kept));
@@ -2339,10 +2389,12 @@ impl KeptGathers {
 /// `Enabled` off with `HasInteractors` 0 (`01030000000000`, 1,483 slots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeChange {
-    /// Its gatherable or interact state or its timeline (a growth, a timeline's end).
+    /// Its gatherable or interact state (a growth).
     States,
     /// Its interactor count alone (a gather's start or stop).
     Interactors,
+    /// Its timeline alone: it plays or stopped at its end ([`wall_cannon`]).
+    Timeline,
     /// The harvest that depleted it and ended its gather.
     Harvest,
 }
@@ -2371,8 +2423,10 @@ struct Node {
     respawn_at_ms: Option<u64>,
     /// Where its entity holds the states sent to the players near it; `None`: none is sent.
     layout: Option<NodeLayout>,
-    /// When the timeline of a [`NodeLayout::BreakingWallsCannon`] stops, while it plays.
-    timeline_ends_at_ms: Option<u64>,
+    /// The timeline of a [`NodeLayout::BreakingWallsCannon`], from its harvest to its end.
+    timeline: Option<CannonPlay>,
+    /// Its timeline played to its end before.
+    timeline_played: bool,
     /// The node version at which its timeline last started or stopped.
     timeline_version: u32,
     /// Counts its state changes, so each player gets each one once.
@@ -2381,6 +2435,12 @@ struct Node {
     last_change: NodeChange,
     /// Its depletion is not saved yet.
     unsaved: bool,
+    /// When it was harvested, Unix ms, while it is depleted and this is known.
+    harvested_at_unix_ms: Option<u64>,
+    /// How many players of each other sim gather it ([`node_share`]).
+    elsewhere: Vec<(BusId, u32)>,
+    /// A player of this sim changed it and the neighbours do not know yet ([`node_share`]).
+    untold: bool,
 }
 
 /// A depleted gather node as the world database keeps it, so a sim restart does not grow it
@@ -2395,30 +2455,6 @@ pub(crate) struct DepletedNode {
     pub position: Position,
     /// When it grows back, Unix ms.
     pub respawn_at_unix_ms: u64,
-}
-
-impl From<&DepletedNode> for HandoverNode {
-    fn from(node: &DepletedNode) -> Self {
-        Self {
-            gde_ref: node.gde_ref,
-            point: u32::try_from(node.point).unwrap_or(u32::MAX),
-            position: node.position.into(),
-            respawn_at_unix_ms: node.respawn_at_unix_ms,
-        }
-    }
-}
-
-impl TryFrom<&HandoverNode> for DepletedNode {
-    type Error = std::num::TryFromIntError;
-
-    fn try_from(node: &HandoverNode) -> Result<Self, Self::Error> {
-        Ok(Self {
-            gde_ref: node.gde_ref,
-            point: usize::try_from(node.point)?,
-            position: node.position.into(),
-            respawn_at_unix_ms: node.respawn_at_unix_ms,
-        })
-    }
 }
 
 impl Node {
@@ -2436,6 +2472,71 @@ impl Node {
         })
     }
 
+    /// It is harvested: empty until `respawn_at_ms`, no player gathers it, and a group node's work
+    /// starts over.
+    fn empty(&mut self, respawn_at_ms: u64, harvested_at_unix_ms: Option<u64>) {
+        self.gatherers.clear();
+        self.elsewhere.clear();
+        if let Some(work) = self.group.as_mut() {
+            work.reset();
+        }
+        self.respawn_at_ms = Some(respawn_at_ms);
+        self.harvested_at_unix_ms = harvested_at_unix_ms;
+        self.version += 1;
+        self.last_change = NodeChange::Harvest;
+    }
+
+    /// It is full again.
+    fn grow(&mut self) {
+        self.respawn_at_ms = None;
+        self.harvested_at_unix_ms = None;
+        self.version += 1;
+        self.last_change = NodeChange::States;
+    }
+
+    /// A Fire Cannon's timeline plays from its harvest, `ago_ms` before `now_ms`.
+    fn play_timeline(&mut self, now_ms: u64, ago_ms: u64) {
+        if self.layout == Some(NodeLayout::BreakingWallsCannon) {
+            self.timeline = CannonPlay::of_harvest(now_ms, ago_ms);
+            self.timeline_played |= self.timeline.is_none();
+            self.timeline_shown_stopped();
+        }
+    }
+
+    /// Its timeline played before, in a harvest whose time is not known.
+    fn timeline_was_played(&mut self) {
+        self.timeline_played = true;
+        self.timeline_shown_stopped();
+    }
+
+    /// Its stopped timeline has a version from its first harvest on.
+    fn timeline_shown_stopped(&mut self) {
+        if self.timeline_version == 0 {
+            self.timeline_version = self.version;
+        }
+    }
+
+    /// Its timeline started or stopped: a new version that sets the timeline alone.
+    fn timeline_changed(&mut self) {
+        self.version += 1;
+        self.timeline_version = self.version;
+        self.last_change = NodeChange::Timeline;
+    }
+
+    /// Its timeline does what is due at `now_ms`.
+    fn step_timeline(&mut self, now_ms: u64) {
+        while let Some(step) = self.timeline.as_mut().and_then(|play| play.step(now_ms)) {
+            match step {
+                CannonStep::Show => self.timeline_changed(),
+                CannonStep::End => {
+                    self.timeline = None;
+                    self.timeline_played = true;
+                    self.timeline_changed();
+                }
+            }
+        }
+    }
+
     /// Its interactor count changed: a new version that sets the count alone.
     fn interactors_changed(&mut self) {
         self.version += 1;
@@ -2443,9 +2544,16 @@ impl Node {
     }
 
     /// Its interact state's `HasInteractors`: its gatherers (Observed: 1 while a player gathers
-    /// a node; Inferred: each gatherer of a group node counts).
+    /// a node; Inferred: each gatherer of a group node counts), on whichever sim they are.
     fn interactors(&self) -> u32 {
-        u32::try_from(self.gatherers.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.gatherers.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.gatherers_elsewhere())
+    }
+
+    /// Its gatherers on the other sims.
+    fn gatherers_elsewhere(&self) -> u32 {
+        self.elsewhere.iter().map(|(_, gatherers)| gatherers).sum()
     }
 
     /// The `HasInteractors` of its whole interact state: in a card only while a player gathers
@@ -2458,7 +2566,7 @@ impl Node {
             return (self.interactors() > 0).then(|| self.interactors());
         }
         match self.last_change {
-            NodeChange::States => None,
+            NodeChange::States | NodeChange::Timeline => None,
             NodeChange::Harvest => Some(0),
             NodeChange::Interactors => Some(self.interactors()),
         }
@@ -2520,12 +2628,6 @@ impl Node {
     /// The Fire Cannon's own states: its timeline, and with its card the projectile spawner and
     /// the ownership, as every retail card sent them (gimmick scan of 2026-11-12).
     fn cannon_members(&self, with_card: bool) -> Vec<BundleMember> {
-        let version = u64::from(self.timeline_version);
-        let timeline = if self.timeline_ends_at_ms.is_some() {
-            TimelineState::start(version)
-        } else {
-            TimelineState::end(version, cannon_timeline_end_s())
-        };
         let card_states = with_card.then(|| {
             [
                 BundleMember {
@@ -2544,10 +2646,33 @@ impl Node {
                 },
             ]
         });
-        timeline_member(CANNON_TIMELINE_COMPONENT, &timeline)
+        self.cannon_timeline_member()
             .into_iter()
             .chain(card_states.into_iter().flatten())
             .collect()
+    }
+
+    /// The state of the Fire Cannon's timeline: playing, stopped at its end, or never played
+    /// (Observed: `S8_ledger` 3422.471 s, the first use of each cannon since the server's start).
+    fn cannon_timeline_member(&self) -> Option<BundleMember> {
+        let version = u64::from(self.timeline_version);
+        let state = if self.timeline.is_some_and(|play| play.shown) {
+            TimelineState::start(version)
+        } else if self.timeline_played {
+            TimelineState::end(version, cannon_timeline_end_s())
+        } else {
+            TimelineState::unplayed(version)
+        };
+        timeline_member(CANNON_TIMELINE_COMPONENT, &state)
+    }
+
+    /// The one member that its last change set; `None` when it set more.
+    fn changed_member(&self, layout: NodeLayout) -> Option<BundleMember> {
+        match self.last_change {
+            NodeChange::Interactors => Some(self.interactors_member(layout)),
+            NodeChange::Timeline => self.cannon_timeline_member(),
+            NodeChange::States | NodeChange::Harvest => None,
+        }
     }
 }
 
@@ -2639,6 +2764,15 @@ impl GroupWork {
     }
 }
 
+/// When a node was harvested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HarvestTime {
+    /// By the clock of the sim, ms.
+    pub(super) at_ms: u64,
+    /// The same moment, Unix ms.
+    pub(super) unix_ms: u64,
+}
+
 /// Why a gather request is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NodeBusy {
@@ -2684,6 +2818,37 @@ impl Nodes {
         layout: Option<NodeLayout>,
         group: Option<GroupWork>,
     ) -> Result<usize, NodeBusy> {
+        let node = self
+            .node_at(gde_ref, point, position, layout)
+            .ok_or(NodeBusy::OtherNode)?;
+        if node.depleted() {
+            return Err(NodeBusy::Depleted);
+        }
+        if node.group.is_none() {
+            node.group = group;
+        }
+        let others = node.gatherers.iter().any(|gatherer| *gatherer != player)
+            || node.gatherers_elsewhere() > 0;
+        if node.group.is_none() && others {
+            return Err(NodeBusy::Gathered);
+        }
+        if !node.gatherers.contains(&player) {
+            node.gatherers.push(player);
+            node.interactors_changed();
+            node.untold = true;
+        }
+        Ok(usize::try_from(node.interactors()).unwrap_or(usize::MAX))
+    }
+
+    /// Node `gde_ref` at the level's gatherable point `point`, new when nobody knew it; `None`
+    /// when the point or the id is another node's.
+    fn node_at(
+        &mut self,
+        gde_ref: [u8; RAW_ID_LEN],
+        point: usize,
+        position: Position,
+        layout: Option<NodeLayout>,
+    ) -> Option<&mut Node> {
         let index = match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
             (Some(by_ref), Some(by_point)) if by_ref == by_point => *by_ref,
             (None, None) => {
@@ -2695,34 +2860,24 @@ impl Nodes {
                     group: None,
                     respawn_at_ms: None,
                     layout,
-                    timeline_ends_at_ms: None,
+                    timeline: None,
+                    timeline_played: false,
                     timeline_version: 0,
                     version: 0,
                     last_change: NodeChange::States,
                     unsaved: false,
+                    harvested_at_unix_ms: None,
+                    elsewhere: Vec::new(),
+                    untold: false,
                 });
                 let index = self.nodes.len() - 1;
                 self.by_ref.insert(gde_ref, index);
                 self.by_point.insert(point, index);
                 index
             }
-            _ => return Err(NodeBusy::OtherNode),
+            _ => return None,
         };
-        let node = &mut self.nodes[index];
-        if node.depleted() {
-            return Err(NodeBusy::Depleted);
-        }
-        if node.group.is_none() {
-            node.group = group;
-        }
-        if node.group.is_none() && node.gatherers.iter().any(|gatherer| *gatherer != player) {
-            return Err(NodeBusy::Gathered);
-        }
-        if !node.gatherers.contains(&player) {
-            node.gatherers.push(player);
-            node.interactors_changed();
-        }
-        Ok(node.gatherers.len())
+        self.nodes.get_mut(index)
     }
 
     /// The gather of node `gde_ref` by player `player` ends without a harvest (a cancel).
@@ -2738,6 +2893,7 @@ impl Nodes {
         {
             node.gatherers.remove(at);
             node.interactors_changed();
+            node.untold = true;
         }
     }
 
@@ -2745,6 +2901,13 @@ impl Nodes {
     pub(super) fn group_work_left(&self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64) -> Option<u64> {
         let index = self.by_ref.get(gde_ref)?;
         self.nodes[*index].group.map(|work| work.left_at(now_ms))
+    }
+
+    /// The gatherers of node `gde_ref` on the other sims.
+    fn gatherers_elsewhere(&self, gde_ref: &[u8; RAW_ID_LEN]) -> usize {
+        self.by_ref.get(gde_ref).map_or(0, |index| {
+            usize::try_from(self.nodes[*index].gatherers_elsewhere()).unwrap_or(usize::MAX)
+        })
     }
 
     /// The work of group node `gde_ref`; `None` for another node.
@@ -2780,30 +2943,27 @@ impl Nodes {
             .map(|index| self.nodes[*index].position)
     }
 
-    /// Node `gde_ref` was harvested at `now_ms`: depleted until `respawn_at_ms`, and a group
-    /// node's work starts over. A Fire Cannon's timeline plays from now for
-    /// [`CANNON_TIMELINE_MS`]. The other gathers of a group node that end with the same harvest
+    /// Node `gde_ref` was harvested at `harvest`: depleted until `respawn_at_ms`, and a group
+    /// node's work starts over. A Fire Cannon's timeline plays from now. The other gathers of a group node that end with the same harvest
     /// change nothing more.
-    pub(super) fn deplete(&mut self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64, respawn_at_ms: u64) {
+    pub(super) fn deplete(
+        &mut self,
+        gde_ref: &[u8; RAW_ID_LEN],
+        harvest: HarvestTime,
+        respawn_at_ms: u64,
+    ) {
         if let Some(node) = self
             .by_ref
             .get(gde_ref)
             .map(|index| &mut self.nodes[*index])
             && !node.depleted()
         {
-            node.gatherers.clear();
-            if let Some(work) = node.group.as_mut() {
-                work.reset();
-            }
-            node.respawn_at_ms = Some(respawn_at_ms);
-            node.version += 1;
-            node.last_change = NodeChange::Harvest;
+            node.empty(respawn_at_ms, Some(harvest.unix_ms));
+            node.play_timeline(harvest.at_ms, 0);
             node.unsaved = true;
-            self.turned.push((node.gde_ref, NodeTurn::Harvested));
-            if node.layout == Some(NodeLayout::BreakingWallsCannon) {
-                node.timeline_ends_at_ms = Some(now_ms.saturating_add(CANNON_TIMELINE_MS));
-                node.timeline_version = node.version;
-            }
+            node.untold = true;
+            self.turned
+                .push((node.gde_ref, NodeTurn::Harvested { ago_ms: 0 }));
         }
     }
 
@@ -2820,19 +2980,6 @@ impl Nodes {
             .collect()
     }
 
-    /// The depleted nodes at the places `inside`; `unix_of` turns a sim ms into Unix ms.
-    pub(super) fn depleted_in(
-        &self,
-        inside: impl Fn(Position) -> bool,
-        unix_of: impl Fn(u64) -> u64,
-    ) -> Vec<DepletedNode> {
-        self.nodes
-            .iter()
-            .filter(|node| inside(node.position))
-            .filter_map(|node| node.depletion(&unix_of))
-            .collect()
-    }
-
     /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`.
     /// A grown node of that id which nobody gathers is depleted; a point that another node holds
     /// is left as it is. Its depleted state goes to the players near it in the slots of
@@ -2843,36 +2990,16 @@ impl Nodes {
         respawn_at_ms: u64,
         layout: Option<NodeLayout>,
     ) {
-        if let Some(index) = self.by_ref.get(&saved.gde_ref) {
-            let node = &mut self.nodes[*index];
-            if !node.depleted() && node.gatherers.is_empty() {
-                node.respawn_at_ms = Some(respawn_at_ms);
-                node.version += 1;
-                node.last_change = NodeChange::States;
-                self.turned.push((saved.gde_ref, NodeTurn::Restored));
-            }
+        let Some(node) = self.node_at(saved.gde_ref, saved.point, saved.position, layout) else {
+            return;
+        };
+        if node.depleted() || node.interactors() > 0 {
             return;
         }
-        if self.by_point.contains_key(&saved.point) {
-            return;
-        }
-        self.nodes.push(Node {
-            gde_ref: saved.gde_ref,
-            point: saved.point,
-            position: saved.position,
-            gatherers: Vec::new(),
-            group: None,
-            respawn_at_ms: Some(respawn_at_ms),
-            layout,
-            timeline_ends_at_ms: None,
-            timeline_version: 1,
-            version: 1,
-            last_change: NodeChange::States,
-            unsaved: false,
-        });
-        let index = self.nodes.len() - 1;
-        self.by_ref.insert(saved.gde_ref, index);
-        self.by_point.insert(saved.point, index);
+        node.respawn_at_ms = Some(respawn_at_ms);
+        node.version += 1;
+        node.last_change = NodeChange::States;
+        node.timeline_was_played();
         self.turned.push((saved.gde_ref, NodeTurn::Restored));
     }
 
@@ -2885,9 +3012,8 @@ impl Nodes {
                 work.reset();
             }
             node.unsaved = false;
-            if node.respawn_at_ms.take().is_some() {
-                node.version += 1;
-                node.last_change = NodeChange::States;
+            if node.depleted() {
+                node.grow();
                 self.turned.push((node.gde_ref, NodeTurn::GrewBack));
             }
         }
@@ -2899,19 +3025,12 @@ impl Nodes {
     }
 
     /// The depleted nodes whose time came at `now_ms` grow back, and the Fire Cannon timelines
-    /// whose time came stop at their end.
+    /// do what is due.
     pub(super) fn tick(&mut self, now_ms: u64) {
         for node in &mut self.nodes {
-            if node.timeline_ends_at_ms.is_some_and(|at| now_ms >= at) {
-                node.timeline_ends_at_ms = None;
-                node.version += 1;
-                node.timeline_version = node.version;
-                node.last_change = NodeChange::States;
-            }
+            node.step_timeline(now_ms);
             if node.respawn_at_ms.is_some_and(|at| now_ms >= at) {
-                node.respawn_at_ms = None;
-                node.version += 1;
-                node.last_change = NodeChange::States;
+                node.grow();
                 self.turned.push((node.gde_ref, NodeTurn::GrewBack));
             }
         }
@@ -2924,14 +3043,14 @@ impl Nodes {
         position: Position,
         radius_m: f32,
     ) -> impl Iterator<Item = u64> + '_ {
-        (0_u64..)
-            .zip(&self.nodes)
-            .filter(move |(_, node)| {
+        self.nodes
+            .iter()
+            .filter(move |node| {
                 node.layout.is_some()
                     && node.version > 0
                     && node.position.horizontal_distance(position) <= radius_m
             })
-            .map(|(index, _)| GATHERABLE_ENTITY_BASE + index)
+            .map(|node| GATHERABLE_ENTITY_BASE + node.point as u64)
     }
 
     /// The group of the node of slot key `number` in `slot` for a player who got its version
@@ -2943,20 +3062,17 @@ impl Nodes {
         slot: Slot,
         sent: &mut HashMap<u64, u32>,
     ) -> Option<BundleGroup> {
-        let index = usize::try_from(number.checked_sub(GATHERABLE_ENTITY_BASE)?).ok()?;
-        let node = self.nodes.get(index)?;
+        let point = usize::try_from(number.checked_sub(GATHERABLE_ENTITY_BASE)?).ok()?;
+        let node = self.nodes.get(*self.by_point.get(&point)?)?;
         let layout = node.layout?;
         let known = sent.insert(number, node.version);
         if !slot.new && known == Some(node.version) {
             return None;
         }
-        let members = if !slot.new
-            && node.last_change == NodeChange::Interactors
-            && known == node.version.checked_sub(1)
-        {
-            vec![node.interactors_member(layout)]
-        } else {
-            node.members(layout, slot.new)
+        let next = !slot.new && known == node.version.checked_sub(1);
+        let members = match next.then(|| node.changed_member(layout)).flatten() {
+            Some(member) => vec![member],
+            None => node.members(layout, slot.new),
         };
         Some(BundleGroup {
             interest: u64::from(slot.interest),
@@ -2979,6 +3095,7 @@ pub(crate) mod tests {
     use nw_messages::GatheringState;
     use nw_world::collision::SliceState;
 
+    use super::wall_cannon::{CANNON_TIMELINE_MS, TIMELINE_CLOCK_MS, TIMELINE_SHOWN_MS};
     use super::*;
     use crate::placed_points::PlacedPoints;
     use crate::player_content::PlayerContent;
@@ -3125,6 +3242,10 @@ pub(crate) mod tests {
     const SENT: Option<NodeLayout> = Some(NodeLayout::Plant);
     /// When the test nodes are harvested.
     const HARVESTED_AT_MS: u64 = 1_500;
+    const HARVEST: HarvestTime = HarvestTime {
+        at_ms: HARVESTED_AT_MS,
+        unix_ms: HARVESTED_AT_MS,
+    };
     /// The interest radius of the test views.
     const RADIUS_M: f32 = 100.0;
     const AT: Position = Position {
@@ -3150,7 +3271,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(OTHER, FLINT_POINT, AT, PLAYER, SENT, None),
             Err(NodeBusy::OtherNode),
@@ -3174,7 +3295,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, None, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, None, None),
             Err(NodeBusy::Depleted),
@@ -3201,7 +3322,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         let saved = nodes.take_unsaved(|at_ms| at_ms + UNIX_OF_ZERO_MS);
         assert_eq!(
             saved,
@@ -3254,7 +3375,7 @@ pub(crate) mod tests {
             sim.nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        sim.nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        sim.nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert!(
             sim.take_depleted_nodes().is_empty(),
             "no save for the level"
@@ -3302,7 +3423,7 @@ pub(crate) mod tests {
                 .collect()
         };
         let mut nodes = Nodes::default();
-        let number = GATHERABLE_ENTITY_BASE;
+        let number = GATHERABLE_ENTITY_BASE + FLINT_POINT as u64;
         let mut sent = HashMap::new();
         let new = Slot {
             interest: 9,
@@ -3344,7 +3465,7 @@ pub(crate) mod tests {
             None,
             "one start, one change"
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         let harvested = nodes.group(number, kept, &mut sent).expect("harvest");
         assert_eq!(interact_bytes(&harvested), ["04b22d01030000000000"]);
         assert_eq!(state_of(&harvested), Some(DEPLETED));
@@ -3369,12 +3490,12 @@ pub(crate) mod tests {
             1,
             "a node in gather shows its gatherer"
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Err(NodeBusy::Depleted)
         );
-        let number = GATHERABLE_ENTITY_BASE;
+        let number = GATHERABLE_ENTITY_BASE + FLINT_POINT as u64;
         assert_eq!(
             nodes.numbers_near(AT, RADIUS_M).collect::<Vec<_>>(),
             [number]
@@ -3416,7 +3537,7 @@ pub(crate) mod tests {
     }
 
     /// The player's number.
-    const NUMBER: u64 = 1;
+    pub(super) const NUMBER: u64 = 1;
     /// A mining node, a node that asks for Mining rank 5 and a barrel that asks for a key.
     const VEIN: &str = "IronVeinSmall";
     const HIGH_VEIN: &str = "OreVeinOrichalcumSmall";
@@ -3552,9 +3673,14 @@ pub(crate) mod tests {
     /// A world with the test content and one player wearing the pick, with the test nodes at
     /// its feet.
     fn admitted() -> (SimWorld, Entity) {
+        admitted_at(0.0)
+    }
+
+    /// [`admitted`] with the player at `x`.
+    pub(super) fn admitted_at(x: f32) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(content());
-        let mut admit = admit_at(NUMBER, 0.0, true);
+        let mut admit = admit_at(NUMBER, x, true);
         admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let entity = world.by_connection[&connection(NUMBER)];
@@ -5616,24 +5742,15 @@ pub(crate) mod tests {
     /// `MinRespawnRate` 31 (build 25810808).
     const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
     const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
-    const CANNON_GATHER_MS: u64 = 2_000;
-    const CANNON_RESPAWN_MS: u64 = 31_000;
+    pub(super) const CANNON_GATHER_MS: u64 = 2_000;
+    pub(super) const CANNON_RESPAWN_MS: u64 = 31_000;
     /// The id byte of the test cannon's `GdeRef`.
-    const CANNON_REF_BYTE: u8 = 0x3c;
+    pub(super) const CANNON_REF_BYTE: u8 = 0x3c;
 
     /// Player `entity` of `world` (as [`admitted`] makes it) fires a Fire Cannon at its feet
     /// at [`NOW`]; the sim ms its gather ends, which the world has played.
-    fn fire_cannon(world: &mut SimWorld, entity: Entity) -> u64 {
-        let mut content = (*world.content).clone();
-        content.gatherables = Gatherables::build([Gatherable {
-            gather_ms: CANNON_GATHER_MS,
-            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
-            tradeskill: Some("None".to_owned()),
-            game_event: Some(CANNON_EVENT.to_owned()),
-            ..gatherable(CANNON, true)
-        }]);
-        world.content = Arc::new(content);
-        place_nodes(world, NUMBER, &[CANNON]);
+    pub(super) fn fire_cannon(world: &mut SimWorld, entity: Entity) -> u64 {
+        place_cannon(world);
         world.gather_open_world(
             entity,
             NUMBER,
@@ -5648,6 +5765,20 @@ pub(crate) mod tests {
             .end_ms;
         world.gathers_due(end_ms);
         end_ms
+    }
+
+    /// The level of `world` gets the test cannon at its player's feet.
+    pub(super) fn place_cannon(world: &mut SimWorld) {
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            gather_ms: CANNON_GATHER_MS,
+            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
+            tradeskill: Some("None".to_owned()),
+            game_event: Some(CANNON_EVENT.to_owned()),
+            ..gatherable(CANNON, true)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(world, NUMBER, &[CANNON]);
     }
 
     #[test]
@@ -5681,17 +5812,16 @@ pub(crate) mod tests {
             new: true,
         };
         let card = world.nodes.group(number, new, &mut sent).expect("card");
-        let node = &world.nodes.nodes[0];
-        let playing = timeline_member(
-            CANNON_TIMELINE_COMPONENT,
-            &TimelineState::start(u64::from(node.timeline_version)),
-        )
-        .expect("timeline");
+        let timeline = |world: &SimWorld, state: fn(u64) -> TimelineState| {
+            let version = u64::from(world.nodes.nodes[0].timeline_version);
+            timeline_member(CANNON_TIMELINE_COMPONENT, &state(version)).expect("timeline")
+        };
         let mut expected: Vec<String> = RETAIL_CARD_STATES
             .iter()
             .map(|hex| (*hex).to_owned())
             .collect();
-        expected.push(hex::encode(playing.encode().expect("encodes")));
+        let unplayed = timeline(&world, TimelineState::unplayed);
+        expected.push(hex::encode(unplayed.encode().expect("encodes")));
         let mut bytes = member_bytes(&card);
         assert!(
             matches!(card.members[0].state, MemberState::GdeMetadata(_)),
@@ -5702,28 +5832,33 @@ pub(crate) mod tests {
         expected.sort_unstable();
         assert_eq!(
             bytes, expected,
-            "retail's slots and bodies, the timeline playing"
+            "retail's slots and bodies, the timeline not started"
         );
         let kept = Slot { new: false, ..new };
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS - 1);
+        let shown_ms = end_ms + TIMELINE_CLOCK_MS + TIMELINE_SHOWN_MS;
+        world.gathers_due(shown_ms - 1);
+        assert_eq!(world.nodes.group(number, kept, &mut sent), None);
+        world.gathers_due(shown_ms);
+        let started = world.nodes.group(number, kept, &mut sent).expect("start");
+        assert_eq!(
+            started.members,
+            [timeline(&world, TimelineState::start)],
+            "retail 93.925 s: the timeline alone"
+        );
+        let stops_ms = end_ms + TIMELINE_CLOCK_MS + CANNON_TIMELINE_MS;
+        world.gathers_due(stops_ms - 1);
         assert_eq!(
             world.nodes.group(number, kept, &mut sent),
             None,
             "still firing"
         );
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS);
-        let stopped = world
-            .nodes
-            .group(number, kept, &mut sent)
-            .expect("timeline end");
-        let node = &world.nodes.nodes[0];
-        let ended = timeline_member(
-            CANNON_TIMELINE_COMPONENT,
-            &TimelineState::end(u64::from(node.timeline_version), cannon_timeline_end_s()),
-        )
-        .expect("timeline");
-        assert!(stopped.members.contains(&ended), "stopped at its end");
-        assert!(node.depleted(), "not grown back yet");
+        world.gathers_due(stops_ms);
+        let stopped = world.nodes.group(number, kept, &mut sent).expect("end");
+        let ended = timeline(&world, |version| {
+            TimelineState::end(version, cannon_timeline_end_s())
+        });
+        assert_eq!(stopped.members, [ended], "retail 123.890 s: stopped, alone");
+        assert!(world.nodes.nodes[0].depleted(), "not grown back yet");
         world.gathers_due(end_ms + CANNON_RESPAWN_MS);
         let grown = world
             .nodes
@@ -5747,7 +5882,8 @@ pub(crate) mod tests {
     /// A world whose level holds a wall of the test cannon's healthy state round player
     /// `entity`'s feet, turned by `timelines`, as [`admitted`] makes them; with the feet and the
     /// level's collision.
-    fn cannon_wall_world(
+    pub(super) fn cannon_wall_world(
+        x: f32,
         timelines: impl FnOnce(u64, Position) -> Vec<nw_world::collision::StateTimeline>,
     ) -> (
         SimWorld,
@@ -5762,12 +5898,8 @@ pub(crate) mod tests {
             StatedBody,
         };
         use nw_world::collision_index::CollisionIndex;
-        let (mut world, entity) = admitted();
-        let at = world
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-            .expect("body");
+        let (mut world, entity) = admitted_at(x);
+        let at = stands_at(&world, entity);
         let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
         let mut place = IDENTITY_AFFINE;
         place[0][3] = at.x;
@@ -5789,15 +5921,12 @@ pub(crate) mod tests {
             ..LevelCollision::default()
         }));
         world.ground = Arc::new(LevelGround::new(FlatGround(at.z), Arc::clone(&index)));
-        world.content = Arc::new(PlayerContent {
-            entity_states: Arc::clone(index.entity_states()),
-            ..(*world.content).clone()
-        });
+        world.set_entity_states(Arc::clone(index.entity_states()));
         (world, entity, at, index)
     }
 
     /// Player `entity`'s place in `world`.
-    fn stands_at(world: &SimWorld, entity: Entity) -> Position {
+    pub(super) fn stands_at(world: &SimWorld, entity: Entity) -> Position {
         world
             .world
             .get::<Body>(entity)
@@ -5811,9 +5940,9 @@ pub(crate) mod tests {
     /// stands (no teleport volume of the slice covers that turn).
     #[test]
     fn a_wall_that_goes_at_the_fire_moves_a_player_out_when_it_grows_back() {
-        let (mut world, entity, at, _) = cannon_wall_world(|_, _| Vec::new());
+        let (mut world, entity, at, _) = cannon_wall_world(0.0, |_, _| Vec::new());
         let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
-        let states = Arc::clone(&world.content.entity_states);
+        let states = Arc::clone(&world.entity_states);
         let end_ms = fire_cannon(&mut world, entity);
         assert_eq!(states.state_of(cannon), Some(SliceState::Depleted));
         assert_eq!(stands_at(&world, entity), at, "the open wall moves no one");
@@ -5826,57 +5955,80 @@ pub(crate) mod tests {
         );
     }
 
-    /// The Fire Cannon's timeline turns its wall at its own times, from the gather's end: off
+    /// A player who comes over a sim line into a closed wall goes to a free place, and one who
+    /// stands free stays: live 2026-12-23 22:12:05 UTC the next sim held the player in the wall.
+    #[test]
+    fn an_arrival_in_a_closed_wall_goes_to_a_free_place() {
+        let (mut world, entity, at, _) = cannon_wall_world(0.0, |_, _| Vec::new());
+        world.free_arrival(entity, NOW);
+        let out = stands_at(&world, entity);
+        assert!(out.horizontal_distance(at) > WALL_HALF_M, "{out:?}");
+        world.free_arrival(entity, NOW);
+        assert_eq!(stands_at(&world, entity), out, "free: it stays");
+    }
+
+    /// The clips of the Fire Cannon's timeline that turn its wall and its teleport volume, s from
+    /// its start ([`super::super::stated_solids`]), and their ms from the gather's end.
+    const OFF_S: f32 = 2.45;
+    const ON_S: f32 = 29.8;
+    const TELEPORT_S: [f32; 2] = [29.65, 29.85];
+    pub(super) const OFF_MS: u64 = TIMELINE_CLOCK_MS + 2_450;
+    pub(super) const TELEPORT_MS: u64 = TIMELINE_CLOCK_MS + 29_650;
+    pub(super) const ON_MS: u64 = TIMELINE_CLOCK_MS + 29_800;
+    /// The teleport point of the test cannon, east of its wall, m.
+    pub(super) const POINT_EAST_M: f32 = 10.0;
+
+    /// The timeline of test cannon `cannon` with its wall at `at` ([`cannon_wall_world`]).
+    pub(super) fn cannon_timeline(
+        cannon: u64,
+        at: Position,
+    ) -> Vec<nw_world::collision::StateTimeline> {
+        use nw_world::collision::{
+            BodySource, GapTeleport, Geometry, SolidsTurn, StateTimeline, TimedSolids,
+        };
+        use nw_world::dungeon_scripts::Detector;
+        const VOLUME_RADIUS_M: f32 = 2.0;
+        let mut volume = nw_world::collision::IDENTITY_AFFINE;
+        volume[0][3] = at.x;
+        volume[1][3] = at.y;
+        volume[2][3] = at.z;
+        vec![StateTimeline {
+            entity: cannon,
+            solids: vec![TimedSolids {
+                bodies: vec![BodySource::Level(0)],
+                turns: vec![
+                    SolidsTurn {
+                        at_s: OFF_S,
+                        stands: false,
+                    },
+                    SolidsTurn {
+                        at_s: ON_S,
+                        stands: true,
+                    },
+                ],
+            }],
+            teleports: vec![GapTeleport {
+                on_s: TELEPORT_S,
+                volume: Detector {
+                    shape: Geometry::Sphere {
+                        radius: VOLUME_RADIUS_M,
+                    },
+                    place: volume,
+                },
+                to: [at.x + POINT_EAST_M, at.y, at.z],
+            }],
+        }]
+    }
+
+    /// The Fire Cannon's timeline turns its wall at its own times, from its start: off
     /// at 2.45 s, on at 29.8 s; its teleport volume, on from 29.65 to 29.85 s, sends the player
     /// in the gap to the slice's teleport point, so the wall comes back round no one
     /// ([`super::super::stated_solids`]).
     #[test]
     fn a_fire_cannon_s_timeline_opens_the_wall_and_sends_the_player_in_the_gap_to_its_point() {
-        use nw_world::collision::{
-            BodySource, GapTeleport, Geometry, SolidsTurn, StateTimeline, TimedSolids,
-        };
-        use nw_world::dungeon_scripts::Detector;
-        const OFF_S: f32 = 2.45;
-        const ON_S: f32 = 29.8;
-        const OFF_MS: u64 = 2_450;
-        const TELEPORT_MS: u64 = 29_650;
-        const ON_MS: u64 = 29_800;
-        const VOLUME_RADIUS_M: f32 = 2.0;
-        const POINT_EAST_M: f32 = 10.0;
-        let (mut world, entity, at, index) = cannon_wall_world(|cannon, at| {
-            let mut volume = nw_world::collision::IDENTITY_AFFINE;
-            volume[0][3] = at.x;
-            volume[1][3] = at.y;
-            volume[2][3] = at.z;
-            vec![StateTimeline {
-                entity: cannon,
-                solids: vec![TimedSolids {
-                    bodies: vec![BodySource::Level(0)],
-                    turns: vec![
-                        SolidsTurn {
-                            at_s: OFF_S,
-                            stands: false,
-                        },
-                        SolidsTurn {
-                            at_s: ON_S,
-                            stands: true,
-                        },
-                    ],
-                }],
-                teleports: vec![GapTeleport {
-                    on_s: [29.65, 29.85],
-                    volume: Detector {
-                        shape: Geometry::Sphere {
-                            radius: VOLUME_RADIUS_M,
-                        },
-                        place: volume,
-                    },
-                    to: [at.x + POINT_EAST_M, at.y, at.z],
-                }],
-            }]
-        });
+        let (mut world, entity, at, index) = cannon_wall_world(0.0, cannon_timeline);
         let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
-        let states = Arc::clone(&world.content.entity_states);
+        let states = Arc::clone(&world.entity_states);
         let wall_stands = || index.contains([at.x, at.y, at.z + 1.0]);
         let end_ms = fire_cannon(&mut world, entity);
         assert_eq!(states.state_of(cannon), Some(SliceState::Healthy));

@@ -33,18 +33,18 @@ pub use instance::{
 };
 pub use layer::{
     BlockHandover, BlockLoad, Companions, CompanionsQuery, DeadMob, HandoverBag, HandoverMob,
-    HandoverNode, LayerAnswer, LayerAsk, LayerCount, LayerId, LayerIdError, LayerPing, LayerTable,
-    LayerWish, MAX_LAYERS, PlayerLayer,
+    LayerAnswer, LayerAsk, LayerCount, LayerId, LayerIdError, LayerPing, LayerTable, LayerWish,
+    MAX_LAYERS, NodeNews, PlayerLayer, SharedNode, SharedNodeState,
 };
 pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{
     AccountBalances, Admit, AdmitReply, CarriedCommunityGoal, CarriedItem, CarriedLoot,
-    CarriedLootRange, CarriedMount, CellTable, ConnectionRef, DYE_CHANNELS, EffectRepeat,
-    EntersFrom, GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount, GhostName,
-    GhostPosture, GhostPresence, GhostPublicState, GhostPvpFlags, GhostRemoteEffect, GhostSlayer,
-    GhostSlotChange, GhostUpperSlots, Ghosts, HandoffMessage, HandoffMotion, HandoffOffer,
-    HandoffReply, Heartbeat, Hit, HomeRecord, HousingItem, InputBatch, ItemLookState, ItemPlace,
-    ItemState, Join, JoinCancel, JoinReply, KillCredit, ListVersions, LootLimitCount,
+    CarriedLootRange, CarriedMount, CarriedScript, CellTable, ConnectionRef, DYE_CHANNELS,
+    EffectRepeat, EntersFrom, GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount,
+    GhostName, GhostPosture, GhostPresence, GhostPublicState, GhostPvpFlags, GhostRemoteEffect,
+    GhostSlayer, GhostSlotChange, GhostUpperSlots, Ghosts, HandoffMessage, HandoffMotion,
+    HandoffOffer, HandoffReply, Heartbeat, Hit, HomeRecord, HousingItem, InputBatch, ItemLookState,
+    ItemPlace, ItemState, Join, JoinCancel, JoinReply, KillCredit, ListVersions, LootLimitCount,
     MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES, MAX_GHOST_REMOTE_EFFECTS,
     MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE, MOUNT_DYE_LEN, MissionTake, MobGhost, MountMotion,
     OutputBatch, OwnStream, OwnedHome, PlacedCamp, PlayerAbilityCooldown, PlayerActivityCard,

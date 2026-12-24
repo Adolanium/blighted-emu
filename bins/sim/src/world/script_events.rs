@@ -371,6 +371,7 @@ impl SimWorld {
                 | StepAction::PayMana { .. }
                 | StepAction::PayStamina { .. }
                 | StepAction::MountStamina { .. }
+                | StepAction::MountDash(_)
                 | StepAction::AddCharge(_)
                 | StepAction::GainCharge(_)
                 | StepAction::ChargeOverTime { .. }

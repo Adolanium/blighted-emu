@@ -40,6 +40,7 @@ pub mod territory_map;
 pub mod tick_pool;
 pub mod trading_post;
 pub mod travel_rules;
+mod turn_queue;
 pub mod wire_counts;
 pub mod world;
 pub mod world_scope;

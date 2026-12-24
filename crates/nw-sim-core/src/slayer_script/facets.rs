@@ -175,7 +175,7 @@ pub struct TraversalPoint {
 }
 
 /// The parts of the components the server writes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FacetObjects {
     traversal: Address,
     points: Address,

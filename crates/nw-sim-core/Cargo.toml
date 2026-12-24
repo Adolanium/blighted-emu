@@ -9,12 +9,15 @@ publish.workspace = true
 
 [dependencies]
 crc32fast.workspace = true
+lz4_flex.workspace = true
 metrics.workspace = true
 nw-content.workspace = true
 nw-formats.workspace = true
 nw-messages.workspace = true
 nw-world.workspace = true
+postcard.workspace = true
 rustc-hash.workspace = true
+safe_arch.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -30,6 +33,5 @@ workspace = true
 
 [dev-dependencies]
 nw-content = { workspace = true, features = ["test-util"] }
-postcard.workspace = true
 proptest.workspace = true
 serde_json.workspace = true

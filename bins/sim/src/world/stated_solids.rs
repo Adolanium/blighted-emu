@@ -7,8 +7,8 @@
 //! A harvest whose timeline turns the entity's solids off and on again
 //! ([`nw_world::collision::StateTimeline`]) changes them at the timeline's own times, and
 //! moves the players in the timeline's teleport volumes to its points while a volume is on.
-//! Observed (the Fire Cannon's timeline `gimmick_breakingwallscannon_01`, which plays from the
-//! gather's end): the wall's collision is off from 2.45 to 29.8 s, and the `Teleporter_Volume`
+//! Observed (the Fire Cannon's timeline `gimmick_breakingwallscannon_01`, which plays from one tick
+//! after the gather's end, [`TIMELINE_CLOCK_MS`]): the wall's collision is off from 2.45 to 29.8 s, and the `Teleporter_Volume`
 //! in the gap is on from 29.65 to 29.85 s and sends its players to `Player_Teleporter_Point`.
 //!
 //! A body that a solid comes back on with no teleport volume around it is not held in it: it
@@ -16,11 +16,12 @@
 
 use bevy_ecs::entity::Entity;
 use nw_sim_core::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
-use nw_sim_core::{Ground, Position, out_of_solid};
+use nw_sim_core::{CapsuleShape, Ground, Position, is_deep_in_solid, out_of_solid};
 use nw_world::collision::{SliceState, SolidsTurn};
 use nw_world::collision_index::{Bounds, HARVEST_PART};
 
 use super::dungeon_script::seconds_to_ms;
+use super::gathering::wall_cannon::TIMELINE_CLOCK_MS;
 use super::{Body, Placement, Player, SimWorld};
 
 /// The height of a standing player's capsule, m: its middle line and a radius at each end.
@@ -29,8 +30,9 @@ const PLAYER_HEIGHT_M: f32 = PLAYER_CAPSULE_LINE_M + 2.0 * PLAYER_RADIUS_M;
 /// How a gather node's level entity turned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NodeTurn {
-    /// It was harvested now: it is depleted and its timeline plays from now.
-    Harvested,
+    /// It was harvested `ago_ms` ago (0: now; more when another sim tells of it): it is depleted
+    /// and its timeline plays since then.
+    Harvested { ago_ms: u64 },
     /// It is held depleted again from the world database: its timeline played before.
     Restored,
     /// It grew back (its respawn time, or a new instance).
@@ -63,6 +65,15 @@ enum StepAction {
     Teleport { index: usize, until_ms: u64 },
 }
 
+/// Whether a body with its feet at `at` reaches into `area`: from its feet up to a standing
+/// capsule's top, and round its middle line by its radius.
+fn body_reaches(at: Position, area: &Bounds) -> bool {
+    let (min, max) = (area.min(), area.max());
+    (min[0] - PLAYER_RADIUS_M..=max[0] + PLAYER_RADIUS_M).contains(&at.x)
+        && (min[1] - PLAYER_RADIUS_M..=max[1] + PLAYER_RADIUS_M).contains(&at.y)
+        && (min[2] - PLAYER_HEIGHT_M..=max[2]).contains(&at.z)
+}
+
 /// The state that makes stated solids stand or not ([`SolidsTurn::stands`]); timed solids stand
 /// while their part is healthy.
 const fn state_of_turn(turn: SolidsTurn) -> SliceState {
@@ -75,15 +86,15 @@ const fn state_of_turn(turn: SolidsTurn) -> SliceState {
 
 impl SimWorld {
     /// Gather node entity `entity` turned at `now_ms`. A harvest turns the entity's stated
-    /// solids that no timeline turns now, and leaves the others to the times of its timeline
-    /// ([`nw_world::collision::StateTimeline`]), which also owes its teleports. A depletion held
-    /// again from the world database puts the timed solids where the timeline left them (it
-    /// played before). Growing back turns every solid back now and drops what the timeline
-    /// still owed.
+    /// solids that no timeline turns now, puts the others where its timeline has them by now and
+    /// leaves them to its next times ([`nw_world::collision::StateTimeline`]); it also owes its
+    /// teleports. A depletion held again from the world database puts the timed solids where the
+    /// timeline left them (it played before). Growing back turns every solid back now and drops
+    /// what the timeline still owed.
     pub(super) fn entity_turned(&mut self, entity: u64, turn: NodeTurn, now_ms: u64) {
-        let timeline = self.content.entity_states.timeline_of(entity).cloned();
+        let timeline = self.entity_states.timeline_of(entity).cloned();
         match turn {
-            NodeTurn::Harvested => {
+            NodeTurn::Harvested { ago_ms } => {
                 self.timeline_steps
                     .steps
                     .retain(|step| step.entity != entity);
@@ -92,9 +103,21 @@ impl SimWorld {
                     return;
                 };
                 self.set_entity_part(entity, HARVEST_PART, SliceState::Depleted, now_ms);
-                let after = |seconds: f32| now_ms.saturating_add(seconds_to_ms(seconds));
+                let past = |seconds: f32| TIMELINE_CLOCK_MS + seconds_to_ms(seconds) <= ago_ms;
+                let after = |seconds: f32| {
+                    now_ms
+                        .saturating_add(TIMELINE_CLOCK_MS)
+                        .saturating_add(seconds_to_ms(seconds))
+                        .saturating_sub(ago_ms)
+                };
                 for (part, solids) in (HARVEST_PART + 1..).zip(&timeline.solids) {
-                    for turn in &solids.turns {
+                    let (gone, next): (Vec<&SolidsTurn>, Vec<&SolidsTurn>) =
+                        solids.turns.iter().partition(|turn| past(turn.at_s));
+                    let state = gone
+                        .last()
+                        .map_or(SliceState::Healthy, |turn| state_of_turn(**turn));
+                    self.set_entity_part(entity, part, state, now_ms);
+                    for turn in next {
                         self.timeline_steps.steps.push(TimelineStep {
                             at_ms: after(turn.at_s),
                             entity,
@@ -106,6 +129,9 @@ impl SimWorld {
                     }
                 }
                 for (index, teleport) in timeline.teleports.iter().enumerate() {
+                    if past(teleport.on_s[1]) {
+                        continue;
+                    }
                     self.timeline_steps.steps.push(TimelineStep {
                         at_ms: after(teleport.on_s[0]),
                         entity,
@@ -163,7 +189,6 @@ impl SimWorld {
     /// `now_ms`, and fall from it to the floor ([`Placement::Drop`]).
     fn teleport_gap(&mut self, entity: u64, index: usize, now_ms: u64) {
         let Some(teleport) = self
-            .content
             .entity_states
             .timeline_of(entity)
             .and_then(|timeline| timeline.teleports.get(index))
@@ -191,7 +216,7 @@ impl SimWorld {
     /// in that state stand from now, its others go ([`Self::solids_turned`]). Nothing where no
     /// solid of the entity changes.
     pub(super) fn set_entity_state(&mut self, entity: u64, state: SliceState, now_ms: u64) {
-        if let Some(area) = self.content.entity_states.set(entity, state) {
+        if let Some(area) = self.entity_states.set(entity, state) {
             self.solids_turned(area, now_ms);
         }
     }
@@ -199,7 +224,7 @@ impl SimWorld {
     /// Part `part` of level entity `entity`'s stated solids ([`nw_world::collision_index::EntityStates`]) is in `state` at
     /// `now_ms`, as [`Self::set_entity_state`].
     fn set_entity_part(&mut self, entity: u64, part: u16, state: SliceState, now_ms: u64) {
-        if let Some(area) = self.content.entity_states.set_part(entity, part, state) {
+        if let Some(area) = self.entity_states.set_part(entity, part, state) {
             self.solids_turned(area, now_ms);
         }
     }
@@ -211,18 +236,11 @@ impl SimWorld {
         let (min, max) = (area.min(), area.max());
         self.mob_ground
             .solids_changed([min[0], min[1]], [max[0], max[1]]);
-        // A body reaches into the area from its feet up to its capsule's top, and round its
-        // middle line by its radius.
-        let in_area = |at: Position| {
-            (min[0] - PLAYER_RADIUS_M..=max[0] + PLAYER_RADIUS_M).contains(&at.x)
-                && (min[1] - PLAYER_RADIUS_M..=max[1] + PLAYER_RADIUS_M).contains(&at.y)
-                && (min[2] - PLAYER_HEIGHT_M..=max[2]).contains(&at.z)
-        };
         let inside: Vec<Entity> = self
             .world
             .query::<(Entity, &Body, &Player)>()
             .iter(&self.world)
-            .filter(|(_, body, _)| in_area(body.motion.position()))
+            .filter(|(_, body, _)| body_reaches(body.motion.position(), &area))
             .map(|(entity, ..)| entity)
             .collect();
         for player in inside {
@@ -230,13 +248,43 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity`'s body goes out of the solid it is in at `now_ms` (its standing capsule
-    /// does not fit where it is, over its ground with the solids shown to it) to the nearest
-    /// place where it stands; nothing where it fits or no place near it has room.
+    /// Player `entity` that came over a sim line at `now_ms` is not held in a solid: it goes out
+    /// of a wall that a timeline turns ([`Self::free_player`]), and of any solid it is deep in. A
+    /// body that only touches a solid of the level stays, as its walk left it.
+    pub(super) fn free_arrival(&mut self, entity: Entity, now_ms: u64) {
+        let states = &self.entity_states;
+        let held = self
+            .over_player_ground(entity, |ground, at, _| {
+                states.timed_areas().any(|area| body_reaches(at, area))
+                    || is_deep_in_solid(ground, at, self.shape_of(entity))
+            })
+            .unwrap_or(false);
+        if held {
+            self.free_player(entity, now_ms);
+        }
+    }
+
+    /// The capsule shape that player `entity` has to be free in: its posture's, and on a mount
+    /// the standing one, as the mount's own is no reason to move it.
+    fn shape_of(&self, entity: Entity) -> CapsuleShape {
+        match self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.tracked.capsule_shape())
+        {
+            Some(CapsuleShape::Mount) | None => CapsuleShape::Default,
+            Some(shape) => shape,
+        }
+    }
+
+    /// Player `entity`'s body goes out of the solid it is in at `now_ms` (its capsule does not
+    /// fit where it is, over its ground with the solids shown to it) to the nearest place where
+    /// it stands; nothing where it fits or no place near it has room.
     pub(super) fn free_player(&mut self, entity: Entity, now_ms: u64) {
+        let shape = self.shape_of(entity);
         let out = self
             .over_player_ground(entity, |ground, at, sea_level_m| {
-                out_of_solid(ground, at, sea_level_m)
+                out_of_solid(ground, at, shape, sea_level_m)
             })
             .flatten();
         if let Some(place) = out {

@@ -58,9 +58,6 @@ const NOT_OWNED: &str = "the player does not own the mount";
 const TYPE_LOCKED: &str = "its mount type is not unlocked";
 /// Why a store mount's choice is refused: the player has unlocked no mount type yet.
 const NO_RIDING: &str = "the player has not unlocked riding";
-/// The dash starts only with this much mount stamina (`playeractions_mount.actionlist`
-/// `MountDash`: `IfMountStamina GreaterThanOrEqual 15`).
-const DASH_MIN_STAMINA: f32 = 15.0;
 /// The regen delay of a jump on a mount (`playeractions_mount.actionlist` `MountJump`:
 /// `PayMountStaminaCost Cost=0 RegenDelay=1`).
 const JUMP_REGEN_DELAY_S: f32 = 1.0;
@@ -125,9 +122,9 @@ enum Due {
     Ride(u32),
 }
 
-/// A rider's mount stamina and dash, by its keys alone: the dash key (the dodge key) holds or
-/// toggles the dash, the stamina drains while it dashes on the move and regenerates after its
-/// delay, and a jump sets the delay.
+/// A rider's mount stamina and dash: its script starts and ends the dash, the dash key (the dodge
+/// key) toggles it in toggle mode, the stamina drains while it dashes on the move and regenerates
+/// after its delay, and a jump sets the delay.
 #[derive(Debug, Clone, PartialEq)]
 struct MountDash {
     stamina: f32,
@@ -195,8 +192,8 @@ impl MountDash {
         self.auto_dash = false;
     }
 
-    /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode,
-    /// else the key holds it; a jump press of a rider (`riding`) sets the jump's regen delay
+    /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode; a
+    /// jump press of a rider (`riding`) sets the jump's regen delay
     /// (into `change`).
     fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
         let held = record.dodging();
@@ -212,44 +209,19 @@ impl MountDash {
         self.jump_held = jumping;
     }
 
-    /// The dash the rider asks for: the toggle in toggle mode, else the held key.
-    const fn wants_dash(&self) -> bool {
-        if self.dash_toggle {
-            self.auto_dash
-        } else {
-            self.dash_held
-        }
-    }
-
-    /// One tick of `dt_s` seconds of a body that `moving`, `grounded` and `riding` or not: the
-    /// dash starts and ends (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0
-    /// or the key lets go) and drains the stamina on the move on the ground (Observed: retail
-    /// flags 0x05, a dash at full stamina, for 8 s before the rider ran); without a dash the
-    /// stamina regenerates after its delay. The changed own children go into `change`. Gives
-    /// whether the dash changed.
+    /// One tick of `dt_s` seconds of a body that `moving` and `grounded` or not: a dash drains
+    /// the stamina on the move on the ground (Observed: retail flags 0x05, a dash at full
+    /// stamina, for 8 s before the rider ran) and ends when it is 0; without a dash the stamina
+    /// regenerates after its delay. The changed own children go into `change`. Gives whether the
+    /// dash ended.
     ///
     /// Off the ground the dash drains nothing: retail `MountDash` ends when `MountNav` is no
     /// longer installed, and `MountJump` and `MountFall` take the `FullBody` scope of
     /// `MountNav`'s fragments (`playeractions_mount.actionlist`, Observed); a retail rider's
-    /// stamina went down again only on landing (Observed). Inferred: the dash comes back on the
-    /// landing with the key still down, so the server keeps it over the jump.
-    fn tick(
-        &mut self,
-        dt_s: f32,
-        moving: bool,
-        grounded: bool,
-        riding: bool,
-        change: &mut MountState,
-    ) -> bool {
+    /// stamina went down again only on landing (Observed).
+    fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool, change: &mut MountState) -> bool {
         self.moving = moving;
         let was_dashing = self.dashing;
-        self.dashing = riding
-            && self.wants_dash()
-            && if self.dashing {
-                self.stamina > 0.0
-            } else {
-                self.stamina >= DASH_MIN_STAMINA
-            };
         if self.dashing {
             if moving && grounded {
                 self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
@@ -663,8 +635,8 @@ impl PlayerMount {
     }
 
     /// Reads the dash and jump keys of `record` when it is newer than the records read before: a
-    /// dash press toggles the dash in toggle mode, else the key holds it; a jump press on the
-    /// mount sets the jump's regen delay.
+    /// dash press toggles the dash in toggle mode; a jump press on the mount sets the jump's regen
+    /// delay.
     fn read_keys(&mut self, record: &InputRecord) {
         let counter = record.u16_after_mask;
         if self
@@ -679,11 +651,14 @@ impl PlayerMount {
     }
 
     /// One tick of `dt_s` seconds for a body that `moving` and `grounded` or not
-    /// ([`MountDash::tick`]). Gives whether the dash changed.
+    /// ([`MountDash::tick`]). Gives whether the dash ended.
     fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool) -> bool {
-        let riding = self.riding().is_some();
-        self.dash
-            .tick(dt_s, moving, grounded, riding, &mut self.change)
+        self.dash.tick(dt_s, moving, grounded, &mut self.change)
+    }
+
+    /// The script starts the dash of a ridden mount (`on`) or ends it.
+    pub(super) const fn script_dash(&mut self, on: bool) {
+        self.dash.dashing = on && self.riding().is_some();
     }
 
     /// The script changes the mount stamina ([`MountDash::script_pay`]).
@@ -862,7 +837,7 @@ impl SimWorld {
             let [vx, vy] = player.tracked.velocity();
             let grounded = player.tracked.is_grounded();
             if player.mount.tick(dt_s, vx.hypot(vy) > 0.0, grounded) {
-                player.tracked.set_mount_dash(player.mount.dash.dashing);
+                player.tracked.set_mount_dash(false);
             }
             let swimming = player.tracked.is_swimming();
             match player.mount.phase {
@@ -1658,9 +1633,9 @@ mod tests {
             (up.mounted, up.regen_rate, up.drain_rate),
             (Some(true), Some(10.0), Some(20.0))
         );
-        // Held dash on the move: 20 per second.
-        mount.dash.dash_held = true;
-        assert!(mount.tick(TICK_S, true, true), "the dash starts");
+        // A dash on the move: 20 per second.
+        mount.script_dash(true);
+        assert!(!mount.tick(TICK_S, true, true), "the dash goes on");
         assert!((mount.dash.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
         assert_eq!(
             RemoteFlags(mount.remote().flags),
@@ -1679,12 +1654,8 @@ mod tests {
         assert_eq!(mount.remote().flags, RemoteFlags::STAMINA_EMPTY);
         let empty = state_of(&mount.take_own_member(false).expect("change"));
         assert_eq!((empty.stamina, empty.regen_delay), (Some(0.0), Some(1.0)));
-        // The held key does not start the dash again below 15.
-        assert!(!mount.tick(TICK_S, true, true));
-        assert!(!mount.dash.dashing);
         // One second of delay, then 10 per second.
-        mount.dash.dash_held = false;
-        for _ in 0..31 {
+        for _ in 0..32 {
             mount.tick(TICK_S, true, true);
         }
         assert_eq!(mount.dash.regen_delay_s, 0.0);
@@ -1696,8 +1667,8 @@ mod tests {
     #[test]
     fn a_dash_drains_nothing_in_the_air_and_drains_again_on_landing() {
         let mut mount = rider();
-        mount.dash.dash_held = true;
-        assert!(mount.tick(TICK_S, true, true), "the dash starts");
+        mount.script_dash(true);
+        mount.tick(TICK_S, true, true);
         let lifted = mount.dash.stamina;
         for _ in 0..JUMP_TICKS {
             assert!(
@@ -1711,15 +1682,15 @@ mod tests {
     }
 
     #[test]
-    fn the_toggle_mode_keeps_the_dash_on_without_the_key() {
+    fn the_script_dashes_only_a_ridden_mount() {
         let mut mount = rider();
-        mount.dash.dash_toggle = true;
-        mount.dash.auto_dash = true;
-        assert!(mount.tick(TICK_S, true, true));
+        mount.script_dash(true);
         assert!(mount.dash.dashing);
-        mount.dash.auto_dash = false;
-        assert!(mount.tick(TICK_S, true, true));
+        mount.script_dash(false);
         assert!(!mount.dash.dashing);
+        let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        walker.script_dash(true);
+        assert!(!walker.dash.dashing);
     }
 
     #[test]
@@ -1916,18 +1887,18 @@ mod tests {
     fn a_record_is_read_once_and_the_dash_key_toggles_in_toggle_mode() {
         let mut mount = rider();
         mount.read_keys(&record(5, DASH, UP));
-        assert!(mount.dash.wants_dash(), "the held key dashes");
+        assert!(!mount.dash.auto_dash, "the held key toggles nothing");
         mount.dash.dash_toggle = true;
         mount.read_keys(&record(6, UP, DASH));
         mount.read_keys(&record(7, DASH, UP));
-        assert!(mount.dash.wants_dash(), "a press toggles the dash on");
+        assert!(mount.dash.auto_dash, "a press toggles the dash on");
         mount.read_keys(&record(7, DASH, UP));
-        assert!(mount.dash.wants_dash(), "a record read before");
+        assert!(mount.dash.auto_dash, "a record read before");
         mount.read_keys(&record(8, DASH, DASH));
-        assert!(mount.dash.wants_dash(), "holding it changes nothing");
+        assert!(mount.dash.auto_dash, "holding it changes nothing");
         mount.read_keys(&record(9, UP, DASH));
         mount.read_keys(&record(10, DASH, UP));
-        assert!(!mount.dash.wants_dash(), "the next press toggles it off");
+        assert!(!mount.dash.auto_dash, "the next press toggles it off");
     }
 
     /// A sim with one horse that the achievements unlock, and its player.

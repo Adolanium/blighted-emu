@@ -26,6 +26,10 @@ use nw_world::roads::RoadMap;
 use nw_world::settlements::is_settlement_slice;
 use nw_world::territory_areas::{LevelTerritoryAreas, TerritoryArea, TerritoryAreasError};
 
+use self::line_objects::LineObjects;
+
+pub mod line_objects;
+
 /// Blocks of the cut when the operator names no number: enough for eight sims in a layer to each
 /// have a busy block and a quiet one.
 pub const DEFAULT_BLOCKS: usize = 16;
@@ -194,6 +198,8 @@ pub struct MapCutReport {
     pub areas_km2: Vec<f32>,
     /// The borders.
     pub borders: Vec<BorderReport>,
+    /// The objects with a state near the borders.
+    pub objects: LineObjects,
 }
 
 impl MapCutReport {
@@ -221,7 +227,10 @@ pub fn write_map_cut(
     let cut = land.cut(blocks)?;
     let path = layout.file(MAP_CUT);
     cut.to_table(OPEN_WORLD_LEVEL).write(&path)?;
-    Ok(land.report(path, &cut)?)
+    Ok(MapCutReport {
+        objects: LineObjects::load(layout, &cut)?,
+        ..land.report(path, &cut)?
+    })
 }
 
 /// Checks the cut in `layout` against the rules and the land.
@@ -235,7 +244,10 @@ pub fn check_map_cut(layout: &ContentLayout) -> Result<MapCutReport, crate::erro
     let bounds = land.grid.bounds();
     let cut = MapCut::from_table(&table, (bounds.max_x, bounds.max_y)).map_err(CutError::from)?;
     let land = land.on_grid_of(layout, &cut)?;
-    Ok(land.report(layout.file(MAP_CUT), &cut)?)
+    Ok(MapCutReport {
+        objects: LineObjects::load(layout, &cut)?,
+        ..land.report(layout.file(MAP_CUT), &cut)?
+    })
 }
 
 /// The land of the open world of `layout`.
@@ -448,6 +460,7 @@ impl Land {
             blocks: cut.blocks().to_vec(),
             areas_km2,
             borders,
+            objects: LineObjects::default(),
         })
     }
 }

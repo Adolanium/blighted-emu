@@ -12,13 +12,13 @@ use nw_formats::mannequin_motion::Traversal;
 use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 
 /// The radius of the spheres the detection casts, m (`m_sphereRadius` 0.14).
-pub(crate) const TRAVERSAL_SPHERE_RADIUS_M: f32 = 0.14;
+const TRAVERSAL_SPHERE_RADIUS_M: f32 = 0.14;
 /// How far over the highest detection height the high cast runs, m (`m_sphereCastBuffer` 0.14).
-pub(crate) const TRAVERSAL_SPHERE_BUFFER_M: f32 = 0.14;
+const TRAVERSAL_SPHERE_BUFFER_M: f32 = 0.14;
 /// How far along its way the controller looks for a step-up or a vault, m
 /// (`m_stepUpDetectionRange` 0.75, `m_vaultDetectionRange` 0.75; the client casts its sphere
 /// that far, `FUN_1441601e0`).
-pub(crate) const STEP_UP_DETECTION_RANGE_M: f32 = 0.75;
+const STEP_UP_DETECTION_RANGE_M: f32 = 0.75;
 /// The lowest top a step-up or a vault detects over the feet, m (`m_stepUpMinDetectionHeight`
 /// 0.25, `m_vaultMinDetectionHeight` 0.25).
 const STEP_UP_MIN_HEIGHT_M: f32 = 0.25;
@@ -28,7 +28,7 @@ const STEP_UP_MAX_HEIGHT_M: f32 = WALL_HEIGHT_M;
 /// The height over the feet of the high cast, m: the highest detection height and the buffer.
 /// Observed in the client (`FUN_1441601e0`): a solid that the cast meets within the range ends
 /// the step-up.
-pub(crate) const STEP_UP_HIGH_CAST_M: f32 = WALL_HEIGHT_M + TRAVERSAL_SPHERE_BUFFER_M;
+const STEP_UP_HIGH_CAST_M: f32 = WALL_HEIGHT_M + TRAVERSAL_SPHERE_BUFFER_M;
 /// The thinnest and thickest obstacle a vault crosses, m (`m_vaultMinDistance` 0.2,
 /// `m_vaultMaxDistance` 1.75).
 const VAULT_MIN_LENGTH_M: f32 = 0.2;
@@ -52,12 +52,13 @@ const MANTLE_MAX_HEIGHT_M: f32 = 3.0;
 /// body's radius (`FUN_14415f540`, `FUN_144160ad0`, params +0x0c and +0x64; `FUN_144166fd0`
 /// sets the latter from the controller's shape).
 const FREE_WAY_M: f32 = TRAVERSAL_SPHERE_BUFFER_M + PLAYER_RADIUS_M;
-/// The most up part of the normal of a step-up's face: the sine of `m_maxStepBaseAngle` 10°
-/// (param +0x70, set by `FUN_14415c980`).
-const STEP_UP_FACE_MAX_UP: f32 = 0.173_648_1;
-/// The least up part of a top's normal (`m_minSlopeAngleDot`, param +0x6c, set by
-/// `FUN_14415c980`).
-const TOP_MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// The most up part of the normal of a step-up's face, 30° from upright (`m_maxStepBaseAngle` 30,
+/// param +0x70, set by `FUN_144166070`). Observed too (client trace of 2026-12-24, records 15449 to
+/// 16019): it stepped up at a rock's face whose normal's up part is 0.39 to 0.43.
+const STEP_UP_FACE_MAX_UP: f32 = 0.5;
+/// The least up part of a top's normal: the cosine of `m_maxSlopeAngle` 75 (param +0x6c, set by
+/// `FUN_144166070`).
+const TOP_MIN_UP: f32 = 0.258_819_04;
 /// How near a cast body comes to a solid that it meets, m. Inferred: an own choice.
 const CAST_SKIN_M: f32 = 0.001;
 /// The least approach to a solid, m per m of the cast, that can meet it. Inferred: an own choice.
@@ -71,7 +72,7 @@ const PLATFORM_CENTER_M: f32 = 0.25;
 const PLATFORM_RADIUS_M: f32 = 0.3;
 /// How far the floor at a sample may lie from the step's top, m (`m_platformHeightThreshold`
 /// 0.35).
-pub(crate) const PLATFORM_HEIGHT_M: f32 = 0.35;
+const PLATFORM_HEIGHT_M: f32 = 0.35;
 /// How high over the step's top the standing space's casts start down, m: twice the buffer and
 /// the samples' radius (client `FUN_144168a60`).
 const PLATFORM_CAST_ABOVE_M: f32 = 2.0 * (TRAVERSAL_SPHERE_BUFFER_M + PLATFORM_RADIUS_M);
@@ -206,11 +207,7 @@ fn along(from: Position, way: [f32; 2], distance_m: f32) -> Position {
 
 /// The first place on the way from `from` to `to` where `holds` does, found by halving the way
 /// [`EDGE_HALVINGS`] times; `to` when `holds` holds at none of the halves before it.
-pub(crate) fn edge_between(
-    from: Position,
-    to: Position,
-    holds: impl Fn(&Position) -> bool,
-) -> Position {
+fn edge_between(from: Position, to: Position, holds: impl Fn(&Position) -> bool) -> Position {
     let at = |share: f32| Position {
         x: from.x + (to.x - from.x) * share,
         y: from.y + (to.y - from.y) * share,
@@ -619,27 +616,11 @@ impl Cast {
     }
 }
 
-/// Whether the high cast of a body at `feet` along `way` is free: no solid of `ground` on it
-/// ([`STEP_UP_HIGH_CAST_M`] over the feet, [`STEP_UP_DETECTION_RANGE_M`] and the sphere's radius
-/// along the way).
-pub(crate) fn high_cast_free(
-    ground: &(impl Ground + ?Sized),
-    feet: Position,
-    way: [f32; 2],
-) -> bool {
-    let high = |reach_m: f32| Position {
-        z: feet.z + STEP_UP_HIGH_CAST_M,
-        ..along(feet, way, reach_m)
-    };
-    let high_cast_m = STEP_UP_DETECTION_RANGE_M + TRAVERSAL_SPHERE_RADIUS_M;
-    ground.first_solid(high(0.0), high(high_cast_m)).is_none()
-}
-
 /// Whether the top at `top_m` past the edge `edge` holds a body that moves along `way` (its
 /// standing space, `m_stepUpCheckStandingSpace`, `FUN_144168a60`): at each of
 /// [`PLATFORM_SAMPLES`] around the middle [`PLATFORM_CENTER_M`] past the edge, the first floor
 /// down from [`PLATFORM_CAST_ABOVE_M`] over the top lies within [`PLATFORM_HEIGHT_M`] of the top.
-pub(crate) fn top_holds_body(
+fn top_holds_body(
     ground: &(impl Ground + ?Sized),
     edge: Position,
     way: [f32; 2],

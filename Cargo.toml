@@ -79,6 +79,8 @@ rayon = { version = "1.12.0" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
+# Sim only: the processor's rough 1/sqrt, which the player's script counts on, without `unsafe`.
+safe_arch = { version = "0.7.4", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.1", default-features = false }

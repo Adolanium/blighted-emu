@@ -22,6 +22,7 @@ use nw_sim_core::slayer_script::components::{
 };
 use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
 use nw_sim_core::slayer_script::items::{AmmoType, ItemFacts, ItemUse};
+use nw_sim_core::slayer_script::motion::Rotation;
 use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
@@ -154,10 +155,11 @@ pub(super) fn script_gear(
     }
 }
 
-/// The status effects a player holds.
+/// The status effects a player holds; `counter`: the input record that the script runs.
 pub(super) fn held_status_effects(
     effects: &StatusEffects,
     rules: &StatusEffectRules,
+    counter: Option<u16>,
 ) -> Vec<HeldStatusEffect> {
     effects
         .stacked_rules(rules)
@@ -170,6 +172,7 @@ pub(super) fn held_status_effects(
                 .collect(),
             stacks,
             jump: rule.jump,
+            over: counter.is_some_and(|counter| effects.is_over_in(rule.crc, counter)),
         })
         .collect()
 }
@@ -372,6 +375,8 @@ pub(super) struct LastStep {
     /// The velocity of the body's own motion in it, m/s
     /// ([`nw_sim_core::slayer_script::motion::BodyStep::own_mps`]).
     pub(super) own_mps: [f32; 3],
+    /// The yaw it left the body with, rad, and the rotation of that yaw.
+    pub(super) facing: Option<(f32, Rotation)>,
 }
 
 /// the velocity a step of `asked_mps` moves the body by, m/s: along the floor of `normal` while
@@ -442,6 +447,8 @@ pub(super) fn script_body(
     last: LastStep,
 ) -> PlayerBody {
     let feet = tracked.position();
+    // Before its first input it faces yaw 0.
+    let yaw = tracked.body_yaw().unwrap_or_default();
     PlayerBody {
         state_number: clock.number,
         time_anchor_us: clock.time_us,
@@ -466,8 +473,11 @@ pub(super) fn script_body(
         output_velocity: last.output_mps,
         moved_velocity: last.went_mps,
         water_height_m: ground.water_surface(feet.x, feet.y, sea_level_m),
-        // Before its first input it faces yaw 0.
-        yaw: tracked.body_yaw().unwrap_or_default(),
+        yaw,
+        rotation: last
+            .facing
+            .filter(|(left_at, _)| *left_at == yaw)
+            .map(|(_, rotation)| rotation),
     }
 }
 

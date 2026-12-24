@@ -23,6 +23,8 @@ use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 pub use nw_world::position::Position;
 use thiserror::Error;
 
+use crate::character::CapsuleShape;
+
 const MILLIS_PER_SECOND: f32 = 1000.0;
 
 /// A level without height data: every ground check is skipped (a test level, or a level whose
@@ -553,7 +555,8 @@ impl MoveLimits {
         let z = crate::character::swim_floor_at(ground, position.x, position.y, sea_level_m)
             .map_or(floor, |swim| swim.max(floor));
         let arrived = Position { z, ..position };
-        crate::character::out_of_solid(ground, arrived, sea_level_m).unwrap_or(arrived)
+        crate::character::out_of_solid(ground, arrived, CapsuleShape::Default, sea_level_m)
+            .unwrap_or(arrived)
     }
 }
 

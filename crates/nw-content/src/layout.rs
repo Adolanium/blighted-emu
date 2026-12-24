@@ -858,6 +858,8 @@ pub const STEPS: [StepSpec; 37] = [
             StepFile::Level(WORLD),
             StepFile::Level(ROADS),
             StepFile::Level(QUEST_VOLUMES),
+            StepFile::Level(COLLISION),
+            StepFile::Build(BUNDLE),
         ],
         needs_game_dir: false,
         needs_server_pak: false,

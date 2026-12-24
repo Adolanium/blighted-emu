@@ -65,7 +65,7 @@ use crate::server::{
 };
 use crate::world::WorldSettings;
 use crate::world_scope::MetricsPage;
-use crate::worlds::{Shared, serve_worlds};
+use crate::worlds::{Shared, WorldGround, serve_worlds};
 use nw_common::sim_metrics::{METRIC_HANDOFF_SECONDS, METRIC_TICK_SECONDS};
 use tokio::sync::watch;
 
@@ -197,19 +197,31 @@ pub struct LoadedLevel {
 }
 
 impl LoadedLevel {
-    /// The mobs' ground with their walk map, when `walk_map` is on.
+    /// The ground of one world on the level, the mobs' with their walk map when `walk_map` is
+    /// on. The solids are shared; the states they stand in, and the walk map over them, are
+    /// this world's own (live 2026-12-23: a cannon fired on one layer opened its wall on the
+    /// other layers of the process too).
     #[must_use]
-    pub fn mob_walk_ground(&self, walk_map: bool) -> Arc<MobWalkGround> {
-        Arc::new(WalkMapGround::new(
-            Arc::clone(&self.mob_ground),
-            MOB_BODY,
-            walk_map,
-        ))
+    pub fn world_ground(&self, walk_map: bool) -> WorldGround {
+        let entity_states = Arc::new(self.ground.collision().entity_states().fresh());
+        let over_own_states = |ground: &Arc<LevelGround<Arc<WorldFile>>>| {
+            Arc::new(
+                (**ground)
+                    .clone()
+                    .with_entity_states(Arc::clone(&entity_states)),
+            )
+        };
+        WorldGround {
+            ground: over_own_states(&self.ground),
+            mob_ground: Arc::new(WalkMapGround::new(
+                over_own_states(&self.mob_ground),
+                MOB_BODY,
+                walk_map,
+            )),
+            entity_states,
+        }
     }
 }
-
-/// The mobs' ground with the walk map a mob's body stands on.
-pub type MobWalkGround = WalkMapGround<Arc<LevelGround<Arc<WorldFile>>>>;
 
 /// Reads the world file, the level collision, the content bundle and the side tables of the
 /// level of `config` from the content folder `content_dir`
@@ -463,7 +475,6 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.asset_solids =
         AssetSolids::of(&deferred_level, &collision, &content.tutorial_level.assets);
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
-    content.entity_states = Arc::clone(collision.entity_states());
     content.trading_post = config.trading_post.clone();
     content.store = store_table(&bundle.tables, &bundle.text);
     content.shop = load_shop(&config.edge_config)?;
@@ -1253,7 +1264,6 @@ async fn serve_async(
     }
     tracing::info!(on = config.mob_walk_map, "mob walk map");
     let (world, combat, spawn_ai) = world_parts(&config, &level)?;
-    let mob_ground = level.mob_walk_ground(config.mob_walk_map);
     let settings = LoopSettings {
         sim_id: config.sim_id.clone(),
         world_id: config.world_id,
@@ -1267,9 +1277,9 @@ async fn serve_async(
         heartbeat_misses: config.heartbeat_misses,
         mob_ai: spawn_ai,
         combat,
-        design: Arc::new(level.design),
+        design: Arc::new(level.design.clone()),
         leaderboard_calendar: config.leaderboard_calendar()?,
-        content: level.content,
+        content: Arc::clone(&level.content),
         snapshot_interval: (config.admin.snapshot_interval_ms != 0)
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
         tail_trace: config.tail_trace.clone(),
@@ -1281,8 +1291,7 @@ async fn serve_async(
         bus,
         page,
         settings,
-        ground: level.ground,
-        mob_ground,
+        ground: Box::new(move || level.world_ground(config.mob_walk_map)),
     };
     serve_worlds(worlds, shared, &stopped).await
 }

@@ -29,16 +29,22 @@ use nw_world::WorldFile;
 
 use super::gathering::tests::{place_nodes, request};
 use super::level_flow::AchievementRules;
+use super::members::own_state_counter;
 use super::progression::Masteries;
-use super::status_effects::PLAIN_POTENCY;
+use super::status_effects::{OwnRecord, PLAIN_POTENCY};
 use super::tests::{
     CELL_M, MANY, MAX_PLAYERS, NOW, camera_record, connection, join, settings, table, test_spawn,
     world_with_combat,
 };
-use super::{Body, Player, SimWorld, Vitals, gear};
+use super::{Body, HandoffStart, Player, SimWorld, Vitals, gear};
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
+
+mod cut_input;
+mod horse;
+mod sim_line;
+mod trial_floor;
 
 const PLAYER: u64 = 1;
 /// Where a mob stands, on x: in a cell of this sim, far from its borders; and the player that
@@ -68,6 +74,8 @@ const POINT_LEVEL: u16 = 1;
 /// The record's flags of a player who calls a mount, and of one who rides.
 const SUMMONING_FLAG_BIT: u32 = 21;
 const RIDING_FLAG_BIT: u32 = 22;
+/// The mount of a new rider.
+const HORSE: &str = "Mount_Horse_1";
 /// The light attacks of a chain, and the records between two.
 const CHAIN: usize = 4;
 const CHAIN_REST: usize = 14;
@@ -174,6 +182,10 @@ struct Drive {
     now_ms: u64,
     device: InputDevice,
     before: ClientControls,
+    /// Where it looks.
+    view: LookDir,
+    /// The hand-offs that its sim started.
+    handoffs: Vec<HandoffStart>,
     /// What the layers started since [`Drive::ends`]: the layer and its fragment.
     started: Vec<(u8, String)>,
     /// The script errors so far, each with what the player did then.
@@ -220,6 +232,11 @@ impl Drive {
             worn.wear_new(item, slot_id).expect("worn");
         }
         world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+        Self::of(world, entity)
+    }
+
+    /// The drive of player `entity` in `world`.
+    fn of(world: SimWorld, entity: Entity) -> Self {
         Self {
             world,
             entity,
@@ -227,6 +244,8 @@ impl Drive {
             now_ms: NOW,
             device: InputDevice::Keys,
             before: ClientControls::new(InputDevice::Keys),
+            view: VIEW,
+            handoffs: Vec::new(),
             started: Vec::new(),
             errors: Vec::new(),
         }
@@ -277,7 +296,7 @@ impl Drive {
         let mut record = camera_record(
             self.counter,
             self.at(),
-            VIEW,
+            self.view,
             [0.0; 2],
             &controls,
             &self.before,
@@ -299,9 +318,11 @@ impl Drive {
             .world
             .client_input(&connection(PLAYER), &input, self.now_ms);
         self.now_ms += FRAME_MS;
-        self.world
+        let output = self
+            .world
             .tick(self.now_ms, SERVER_AHEAD_MS + self.now_ms)
             .expect("tick");
+        self.handoffs.extend(output.handoffs);
         let data = Arc::clone(&self.world.combat.data);
         let slayer = data.player_slayer();
         for layer in self.player().slayer.layers().to_vec() {
@@ -322,6 +343,41 @@ impl Drive {
     fn tap(&mut self, key: ClientKey, rest: usize) {
         self.hold(&[key], TAP);
         self.hold(&[], rest);
+    }
+
+    /// The player owns the horse, calls it and gets on; gives what its layers started.
+    fn mounts_horse(&mut self) -> Vec<String> {
+        const SUMMON_RECORDS: usize = 200;
+        let content = &installed().content;
+        let rules = AchievementRules::of(&content.achievements, &[]);
+        let horse = content
+            .mounts
+            .mount(lowercase_crc32(HORSE))
+            .expect("the horse");
+        let kind = content.mounts.mount_type(horse).expect("the horse's type");
+        let own = horse.required_achievement.as_deref().expect("its own");
+        for achievement in [own, kind.required_achievement.as_str()] {
+            self.player_mut().flow.set_achievement(&rules, achievement);
+        }
+        self.world.achievement_rules = rules;
+        self.hold(&[], TAP);
+        self.tap(ClientKey::SummonMount, 0);
+        for _ in 0..SUMMON_RECORDS {
+            if self.player().mount.authorization.authorized {
+                break;
+            }
+            self.hold(&[], 1);
+        }
+        let header = FacetHeader::of(MOUNT_FACET, PLAYER);
+        self.world.mount_call(
+            &connection(PLAYER),
+            MountClientMsg::CompleteSummon { header },
+            self.now_ms,
+        );
+        self.hold(&[], REST);
+        let up = self.ends("mount up");
+        assert_no_error(&self.errors);
+        up
     }
 
     /// The player loses all its health.
@@ -668,6 +724,49 @@ fn the_sprint_delay_slows_a_walk_with_a_drawn_weapon() {
     }
 }
 
+/// The script's sprint delay (0.85 s) is over in the 26th record after the one that put it on, but
+/// that record's keys still tell of it: the sprint starts in the 27th (client trace of 2026-12-24,
+/// put on in record 1806, the client still walked in 1832).
+#[test]
+fn a_sprint_starts_in_the_record_after_the_delay_is_over() {
+    const RECORDS_PER_S: u64 = 30;
+    const WALKS: u16 = 26;
+    const FULL_BODY: u8 = 0;
+    const SPRINT: u32 = 25;
+    let mut drive = Drive::new(&[&installed().weapons[0].0], false);
+    drive.tap(ClientKey::Weapon1, REST);
+    let server_ms = SERVER_AHEAD_MS + drive.now_ms;
+    // the script counts by its own state numbers
+    let lead = drive.world.settings.own_state_lead;
+    let put_on = own_state_counter(lead, drive.counter.wrapping_sub(1));
+    let on = drive.player_mut().status_effects.add_own(
+        &installed().content.status_effects,
+        lowercase_crc32("Sprint_Delay_Timer"),
+        (PLAIN_POTENCY, PLAYER),
+        (
+            OwnRecord {
+                counter: put_on,
+                per_second: RECORDS_PER_S,
+            },
+            server_ms,
+        ),
+    );
+    assert!(on, "the delay is on");
+    let sprints = |drive: &Drive| {
+        let layers = drive.player().slayer.layers();
+        layers
+            .iter()
+            .any(|layer| layer.layer == FULL_BODY && layer.state == Some(SPRINT))
+    };
+    for after in 1..=WALKS {
+        drive.hold(&[ClientKey::Forward], 1);
+        assert!(!sprints(&drive), "record {after} after the delay came");
+    }
+    drive.hold(&[ClientKey::Forward], 1);
+    assert_no_error(&drive.errors);
+    assert!(sprints(&drive), "the record after the delay is over");
+}
+
 /// The stance and the movement accuracy of the guns and the bow follow what the script plays: the
 /// retail values at rest, with an aim, crouched and in an ability.
 #[test]
@@ -802,43 +901,11 @@ fn a_dead_player_plays_with_no_script_error() {
 #[test]
 fn a_rider_plays_with_no_script_error() {
     use ClientKey as Key;
-    const HORSE: &str = "Mount_Horse_1";
-    const SUMMON_RECORDS: usize = 200;
     for device in [InputDevice::Keys, InputDevice::Pad] {
-        let content = &installed().content;
         let mut drive = Drive::new(&[], false);
         drive.device = device;
         drive.before = ClientControls::new(device);
-        let rules = AchievementRules::of(&content.achievements, &[]);
-        let horse = content
-            .mounts
-            .mount(lowercase_crc32(HORSE))
-            .expect("the horse");
-        let kind = content.mounts.mount_type(horse).expect("the horse's type");
-        let own = horse.required_achievement.as_deref().expect("its own");
-        for achievement in [own, kind.required_achievement.as_str()] {
-            drive.player_mut().flow.set_achievement(&rules, achievement);
-        }
-        drive.world.achievement_rules = rules;
-        drive.hold(&[], TAP);
-        drive.tap(Key::SummonMount, 0);
-        for _ in 0..SUMMON_RECORDS {
-            if drive.player().mount.authorization.authorized {
-                break;
-            }
-            drive.hold(&[], 1);
-        }
-        let connection = connection(PLAYER);
-        let header = FacetHeader::of(MOUNT_FACET, PLAYER);
-        let now_ms = drive.now_ms;
-        drive.world.mount_call(
-            &connection,
-            MountClientMsg::CompleteSummon { header },
-            now_ms,
-        );
-        drive.hold(&[], REST);
-        let up = drive.ends("mount up");
-        assert_no_error(&drive.errors);
+        let up = drive.mounts_horse();
         assert!(drive.player().mount.rides(), "{device:?}: it rides, {up:?}");
         assert!(
             up.iter().any(|fragment| fragment.contains("Mount")),

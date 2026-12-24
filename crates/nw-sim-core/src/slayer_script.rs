@@ -191,6 +191,9 @@ pub enum MachineError {
     /// An input whose records cannot be written as the client sends them.
     #[error("the input's records cannot be written: {0}")]
     Input(String),
+    /// A runner that cannot be carried to another sim or read from one.
+    #[error("the runner cannot be carried: {0}")]
+    Carry(String),
     /// A record the client's record reader stops in.
     #[error("the client's record reader stops in record {0}")]
     RecordUnread(usize),

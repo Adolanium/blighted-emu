@@ -30,12 +30,14 @@ use nw_content::status_effects::JumpModifier;
 use nw_messages::SlotBits;
 use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
 use super::items::ItemFacts;
 use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
+use super::motion::Rotation;
 use super::template::make_instance;
 use super::value::{Address, BYTE, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value, WORD};
 use crate::EquipLoad;
@@ -149,7 +151,7 @@ const BODY_MOVED_VELOCITY: i64 = 0x5d0;
 /// - the velocity, m/s (the entry `0xa8`, `FUN_142a27d90`, copies its 16 bytes): the integrate
 ///   `FUN_142a29f70` sets it; its readers the script runs (the ALC's local velocity
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
-const BODY_VELOCITY: i64 = 0x500;
+pub(super) const BODY_VELOCITY: i64 = 0x500;
 
 /// Where the script instance holds its script data, the `PlayerState` (main table
 /// `0x148059ac0`, whose name getter gives that name): the instance's init `FUN_146089100` stores
@@ -392,7 +394,7 @@ pub const HOST_FUNCTIONS: [u64; 123] = [
     super::extras::CLIENT_PARTS[4],
     super::extras::CLIENT_PARTS[5],
     super::extras::CLIENT_PARTS[6],
-    super::extras::CLIENT_PARTS[7],
+    super::extras::END_STATUS_EFFECTS,
     super::extras::KEEP_JUMP_MODIFIER,
     super::items::CONSUMABLE_COOLDOWN,
     super::extras::LOG_FORMAT,
@@ -830,7 +832,7 @@ const WORD_BITS: u32 = u32::BITS;
 pub const CONTROL_FREE: u8 = 0b1111;
 
 /// A host object: the bytes the server filled or the client's code wrote, and where they are.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Object {
     bytes: Pieces,
     filled: Spans,
@@ -838,7 +840,7 @@ struct Object {
 
 /// The state of an input the input history holds for the current record (the history's
 /// `+0x1c8`): the records the input has been in it for, and whether it is on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InputState {
     records: u8,
     on: bool,
@@ -910,6 +912,19 @@ pub struct PlayerHost {
     pub(super) interactor: Option<Address>,
 }
 
+/// What a [`PlayerHost`] keeps from record to record. The rest is the server's values, which
+/// each record sets again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct HostChanges {
+    objects: Vec<Object>,
+    states: Vec<InputState>,
+    shape: CapsuleShape,
+    worn: BTreeMap<u32, WornObjects>,
+    tag_lists: BTreeMap<Vec<String>, Address>,
+    kept: super::components::KeptComponents,
+    interactor: Option<Address>,
+}
+
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
 /// lower-case CRC of its id and of each of its categories (`EffectCategories`).
 #[derive(Debug, Clone, PartialEq)]
@@ -922,6 +937,8 @@ pub struct HeldStatusEffect {
     pub stacks: u8,
     /// What it does to a jump (`JumpModType`, `JumpModScalar`).
     pub jump: Option<JumpModifier>,
+    /// it is over in this record ([`super::extras::END_STATUS_EFFECTS`])
+    pub over: bool,
 }
 
 /// An end of a status effect the script asks for ([`STATUS_EFFECT_END`]): the server ends it
@@ -935,7 +952,7 @@ pub struct StatusEffectEnd {
 }
 
 /// The objects of the item in a paperdoll slot: its hold, the item and its definition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct WornObjects {
     hold: Address,
     item: Address,
@@ -974,6 +991,30 @@ impl PlayerHost {
             buses: super::buses::PlayerBuses::default(),
             interactor: None,
         }
+    }
+
+    /// What this host keeps from record to record.
+    pub(super) fn changes(&self) -> HostChanges {
+        HostChanges {
+            objects: self.objects.clone(),
+            states: self.states.clone(),
+            shape: self.shape,
+            worn: self.worn.clone(),
+            tag_lists: self.tag_lists.clone(),
+            kept: self.components.kept(),
+            interactor: self.interactor,
+        }
+    }
+
+    /// Puts `changes` on this new host.
+    pub(super) fn apply(&mut self, changes: HostChanges) {
+        self.objects = changes.objects;
+        self.states = changes.states;
+        self.shape = changes.shape;
+        self.worn = changes.worn;
+        self.tag_lists = changes.tag_lists;
+        self.components.keep(changes.kept);
+        self.interactor = changes.interactor;
     }
 
     /// Sets what the ctx's bus handlers say of the player.
@@ -1039,6 +1080,7 @@ impl PlayerHost {
                 categories: effect.categories.clone(),
                 stacks: 1,
                 jump: effect.jump,
+                over: false,
             });
         }
     }
@@ -1499,6 +1541,8 @@ pub struct PlayerBody {
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
+    /// The rotation its last step left it with; `None`: that of its yaw.
+    pub rotation: Option<Rotation>,
 }
 
 /// The server's paperdoll of a player that the script reads: the slot maps the server sends the
@@ -1534,7 +1578,7 @@ pub struct WornItem {
 
 /// The objects of a player's script: its ALC, its ctx, its input record, its input history, its
 /// body state, its paperdoll and its script instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerObjects {
     /// The ALC.
     pub alc: Address,
@@ -2716,6 +2760,7 @@ pub(super) mod local_data_tests {
         moved_velocity: [1.0, -1.5, 0.25],
         water_height_m: Some(83.5),
         yaw: 0.5,
+        rotation: None,
     };
 
     /// The player's machine, a clone of the template with its objects made.
@@ -3131,6 +3176,55 @@ pub(super) mod local_data_tests {
                 (got - wanted).abs() < CLOSE,
                 "lane {lane}: {got} for {wanted}"
             );
+        }
+    }
+
+    /// The body's step of a record in which the script did `asks`.
+    fn step_after(
+        asks: impl FnOnce(&mut Machine<'_, PlayerHost>, &PlayerObjects),
+    ) -> crate::slayer_script::motion::BodyStep {
+        use crate::slayer_script::motion::{self, ClipStep};
+        let (mut machine, objects) = player_machine();
+        motion::make(&mut machine.host, &objects).unwrap();
+        motion::reset(&mut machine.host, &objects, motion::rotation_of(BODY.yaw)).unwrap();
+        asks(&mut machine, &objects);
+        let motion = motion::take_motion(&mut machine, &objects, STEP_S).unwrap();
+        motion.body_step(ClipStep::default(), STEP_S)
+    }
+
+    /// The time of one record of the client, s.
+    const STEP_S: f32 = 1.0 / 30.0;
+
+    /// The script's stop (ctx `0x928`, `FUN_144836ff0`, `FUN_142a24260`), with which a gather, a
+    /// cannon and a drawn weapon start, stops the body in that record. The client trace of a play
+    /// has it at once from a run (records 478, 8085 and 12180).
+    #[test]
+    fn the_script_s_stop_stops_the_body_at_once() {
+        const STOP: i64 = 0x928;
+        assert_ne!(step_after(|_, _| ()).own_mps, [0.0; 3], "it brakes");
+        let stopped = step_after(|machine, objects| {
+            ctx_slot(machine, objects, STOP, &[]);
+        });
+        assert_eq!(stopped.own_mps, [0.0; 3]);
+        assert_eq!(stopped.step.move_m, [0.0; 2]);
+    }
+
+    /// A kept velocity takes the place of the body's own one (`FUN_14484d4c0`): a horse that
+    /// leaves the ground goes on at its speed, not at twice its speed (client trace, records
+    /// 1569 and 3740).
+    #[test]
+    fn a_kept_velocity_takes_the_place_of_the_body_s_own() {
+        const CLOSE_M: f32 = 0.05;
+        let [x, y, _] = BODY.velocity;
+        let went = step_after(|machine, objects| {
+            let kept = objects.alc.at(crate::slayer_script::motion::KEPT);
+            machine
+                .write(kept, VECTOR, floats([x, y, 0.0, 0.0]))
+                .unwrap();
+        });
+        assert_eq!(went.own_mps, [0.0; 3]);
+        for (went_m, kept_mps) in went.step.move_m.into_iter().zip([x, y]) {
+            assert!((went_m - kept_mps * STEP_S).abs() < CLOSE_M, "{went:?}");
         }
     }
 
@@ -3824,6 +3918,7 @@ pub(super) mod local_data_tests {
             categories: vec![STUN_CATEGORY],
             stacks: HELD_STACKS,
             jump: None,
+            over: false,
         }]);
         let mut ask = |slot, crc| {
             low_byte(

@@ -2,8 +2,9 @@
 //! A block that moves to another sim of its layer while the world runs ([`BlockHandover`]).
 //!
 //! The new table names the new owner. The old one sends what the block holds: the mobs that
-//! players met, the empty gather nodes and the loot that waits. Its players follow by the
-//! border walk ([`SimWorld::start_handoffs`]), a few each tick, so none of them logs out.
+//! players met, the empty gather nodes with their running timelines, and the loot that waits. Its
+//! players follow by the border walk ([`SimWorld::start_handoffs`]), a few each tick, so none of
+//! them logs out.
 //!
 //! A world event that players fight in stays with its sim, and so do a fort that players take
 //! and a free-for-all drop. The director does not move the block under them
@@ -14,11 +15,10 @@
 
 use std::collections::BTreeSet;
 
-use nw_bus::{BlockHandover, BusId, HandoverNode};
+use nw_bus::{BlockHandover, BusId};
 use nw_sim_core::Position;
 
 use super::SimWorld;
-use super::gathering::DepletedNode;
 use super::layer::Cells;
 use crate::mobs::mob_entity;
 
@@ -75,14 +75,14 @@ impl SimWorld {
                 dead.skinned_for_ms = skinned.map(|since| now_ms.saturating_sub(*since));
             }
         }
-        let nodes = self.nodes.depleted_in(inside, self.unix_clock());
+        let nodes = self.nodes_of_block(inside);
         BlockHandover {
             from: self.me.id.clone(),
             layer: cells.layer(),
             block,
             version,
             mobs,
-            nodes: nodes.iter().map(HandoverNode::from).collect(),
+            nodes,
             bags: self.bags.hand_over(inside, now_ms),
         }
     }
@@ -121,12 +121,7 @@ impl SimWorld {
                     .insert(mob_entity(mob.spawn), now_ms.saturating_sub(ago_ms));
             }
         }
-        let nodes: Vec<DepletedNode> = handover
-            .nodes
-            .iter()
-            .filter_map(|node| DepletedNode::try_from(node).ok())
-            .collect();
-        self.restore_depleted_nodes(&nodes, now_ms, now_unix_ms);
+        self.hold_shared_nodes(&handover.from, &handover.nodes, now_ms, now_unix_ms);
         for bag in handover.bags {
             self.bags.take_over(bag, now_ms);
         }
@@ -155,13 +150,15 @@ impl SimWorld {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_bus::CellTable;
+    use nw_bus::{CellTable, SharedNodeState};
 
     use super::*;
+    use crate::server::SERVER_EPOCH_UNIX_MS;
     use crate::world::MAX_BORDER_WALKS_PER_TICK;
+    use crate::world::gathering::DepletedNode;
     use crate::world::loot_bag::bag_namespace;
     use crate::world::tests::{
-        CELL_M, NOW, connection, join, settings, slot, table, test_spawn, tick,
+        CELL_M, NOW, SERVER_TIME, connection, join, settings, slot, table, test_spawn, tick,
         world_with_spawns_in,
     };
 
@@ -169,7 +166,8 @@ mod tests {
     const IN_BLOCK_X: f32 = CELL_M / 2.0;
     const NODE: [u8; 16] = [0x5b; 16];
     const NODE_POINT: usize = 7;
-    const UNIX_NOW_MS: u64 = 1_900_000_000_000;
+    /// The Unix time of a [`tick`].
+    const UNIX_NOW_MS: u64 = SERVER_EPOCH_UNIX_MS + SERVER_TIME;
     const GROWS_IN_MS: u64 = 60_000;
     const KILLER: u64 = 7;
     const VISIBLE: usize = 1000;
@@ -245,9 +243,13 @@ mod tests {
         }
         assert_eq!(new.mobs.health(mob), Some(0));
         assert!(new.skinned.contains_key(&mob));
-        let empty = new.nodes.depleted_in(|_| true, |at_ms| at_ms);
-        assert_eq!(empty.len(), 1);
-        assert_eq!((empty[0].gde_ref, empty[0].point), (NODE, NODE_POINT));
+        let nodes = new.nodes_of_block(|_| true);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            (nodes[0].gde_ref, nodes[0].point),
+            (NODE, u32::try_from(NODE_POINT).expect("a point"))
+        );
+        assert!(matches!(nodes[0].state, SharedNodeState::Empty { .. }));
         let taken = new.bags.takeable(&bag, KILLER).expect("the loot came");
         assert_eq!(taken.items, loot);
     }

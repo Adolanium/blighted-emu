@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::ConnectionRef;
+use nw_bus::{CarriedScript, ConnectionRef};
 use nw_formats::mannequin::AmmoLoad;
 use nw_formats::mannequin_motion::Traversal;
 use nw_formats::objectstream::lowercase_crc32;
@@ -51,6 +51,7 @@ use super::script_facts::{
     mapped_abilities, output_velocity, road_under, script_abilities, script_body, script_gear,
     script_state,
 };
+use super::script_travel::Making;
 use super::spell_place::ToldSpellPlace;
 use super::status_effects::OwnRecord;
 use super::{MAX_INPUT_FRAME_S, Player, SimWorld, duel, unix_ns};
@@ -268,6 +269,8 @@ const RUNNER_GAP_MS: u64 = 1_000;
 pub(super) struct PlayerScript {
     /// The runner, made at the first input record.
     runner: Option<PlayerRunner>,
+    /// The first runner, while another thread makes it ([`super::script_travel`]).
+    making: Option<Making>,
     /// When the sim last made its runner, server ms.
     made_ms: Option<u64>,
     /// The body's last step.
@@ -387,6 +390,86 @@ impl PlayerScript {
         self.homing = None;
         self.spell_place.reset();
         self.conditions.clear();
+    }
+
+    /// The script of player `number` for the next sim; `None` when it has no runner, or one that
+    /// cannot travel: the next sim then starts a new one.
+    pub(super) fn carried(&self, scripts: &PlayerScripts, number: u64) -> Option<CarriedScript> {
+        let runner = self.runner.as_ref()?;
+        let packed = scripts
+            .template()
+            .map_err(ToString::to_string)
+            .and_then(|template| template.pack(runner).map_err(|error| error.to_string()));
+        let runner = match packed {
+            Ok(runner) => runner,
+            Err(error) => {
+                tracing::error!(player = number, error, "player script not carried");
+                return None;
+            }
+        };
+        Some(CarriedScript {
+            runner,
+            last_mps: [self.last.output_mps, self.last.went_mps, self.last.own_mps],
+            immune: self
+                .immune
+                .iter()
+                .map(|(step, text)| (*step, *text))
+                .collect(),
+            grit: self.grit,
+            no_reaction: self.no_reaction,
+            guards: self.guards,
+            quick_slot: self.quick_slot,
+            hits_told: self.hits_told,
+        })
+    }
+
+    /// The script of player `number` goes on as `carried` left it at the sim before. No spell
+    /// place travels: the script hears that it has none.
+    pub(super) fn go_on_from(
+        &mut self,
+        carried: &CarriedScript,
+        scripts: &PlayerScripts,
+        number: u64,
+    ) {
+        let unpacked = scripts
+            .template()
+            .map_err(ToString::to_string)
+            .and_then(|template| {
+                template
+                    .unpack(number, &carried.runner)
+                    .map_err(|error| error.to_string())
+            });
+        match unpacked {
+            Ok(runner) => self.runner = Some(runner),
+            Err(error) => {
+                tracing::error!(player = number, error, "carried player script not read");
+                return;
+            }
+        }
+        self.spell_place.found(SpellPlace::None);
+        let [output_mps, went_mps, own_mps] = carried.last_mps;
+        self.last = LastStep {
+            output_mps,
+            went_mps,
+            own_mps,
+            facing: None,
+        };
+        self.immune = carried.immune.iter().copied().collect();
+        self.grit = carried.grit;
+        self.no_reaction = carried.no_reaction;
+        self.guards = carried.guards;
+        self.quick_slot = carried.quick_slot;
+        self.hits_told = carried.hits_told;
+    }
+
+    /// Another thread makes the first runner.
+    pub(super) fn wait_for(&mut self, making: Making) {
+        self.making = Some(making);
+    }
+
+    /// Whether the player has a runner.
+    pub(super) const fn has_runner(&self) -> bool {
+        self.runner.is_some()
     }
 
     /// Asks the script which conditions of the player's passives hold while it holds the status
@@ -562,10 +645,10 @@ fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord)
     })
 }
 
-/// Applies what the script asks of the stamina, the hits counted, the mount's stamina, the loaded
-/// ammo, the worn stacks, the place of a spell, the rune charge, the combo points and the stealth of `player`
-/// at `now_ms` and server time `server_ms`, and gives back the other events, in order. A cost
-/// over time is its table cost a second (`FUN_1446146f0`).
+/// Applies what the script asks of the stamina, the hits counted, the mount's stamina and dash, the
+/// loaded ammo, the worn stacks, the place of a spell, the rune charge, the combo points and the
+/// stealth of `player` at `now_ms` and server time `server_ms`, and gives back the other events, in
+/// order. A cost over time is its table cost a second (`FUN_1446146f0`).
 fn spend_costs(
     player: &mut Player,
     events: Vec<StepEvent>,
@@ -616,6 +699,10 @@ fn spend_costs(
             }
             StepAction::MountStamina { change, delay_s } => {
                 player.mount.script_pay(change, delay_s);
+            }
+            StepAction::MountDash(on) => {
+                player.mount.script_dash(on);
+                player.tracked.set_mount_dash(on);
             }
             StepAction::AimSpell(_) => player.script.spell_place.aim(),
             StepAction::AimEnds => {
@@ -699,9 +786,6 @@ pub(super) fn run_record(
     let (_, record_server_ms) = facts.clock_ms;
     let own_record = facts.own_record();
     let rules = &content.status_effects;
-    player
-        .status_effects
-        .end_by_record(rules, own_record.counter, record_server_ms);
     let abilities_on = abilities_on(
         (data, content),
         (
@@ -846,11 +930,15 @@ pub(super) fn run_record(
         active: gear.active,
         sheathed: gear.sheathed,
     };
+    let made = player.script.making.take().and_then(Making::made);
     let runner = match &mut player.script.runner {
         Some(runner) => runner,
         none => {
             player.script.made_ms = Some(now_ms);
-            none.insert(template.player(player.number, &body, &gear)?)
+            none.insert(match made {
+                Some(runner) => runner,
+                None => template.player(player.number, &body, &gear)?,
+            })
         }
     };
     let step = runner.step(
@@ -865,7 +953,7 @@ pub(super) fn run_record(
             gathering: facts.world.gathering,
             cooldowns,
             buses,
-            status_effects: held_status_effects(&player.status_effects, rules),
+            status_effects: held_status_effects(&player.status_effects, rules, Some(facts.counter)),
             hit: hit.as_ref(),
             builder: player
                 .travel
@@ -913,6 +1001,9 @@ pub(super) fn run_record(
         },
     );
     let events = spend_costs(player, events, (data, tables), facts.at_ms);
+    player
+        .status_effects
+        .end_by_record(rules, own_record.counter, record_server_ms);
     for id in status_effects {
         player.status_effects.add_own(
             rules,
@@ -937,7 +1028,7 @@ pub(super) fn run_record(
     player.script.asked_conditions = asked_conditions;
     player
         .script
-        .ask_conditions(held_status_effects(&player.status_effects, rules))?;
+        .ask_conditions(held_status_effects(&player.status_effects, rules, None))?;
     Ok(RecordRun {
         layers,
         tags,
@@ -1039,6 +1130,15 @@ fn note_accuracy(data: &CombatData, player: &mut Player, cooldowns: &[(u32, u64)
     player.slayer.set_weapon_accuracy(after);
 }
 
+/// how far a record of `frame_s` seconds took a layer on from `before` to `now`, s: the time of its
+/// sequence runs at the layer's own speed. a sequence that starts anew takes the whole record
+fn layer_went_s(before: Option<Layer>, now: Option<Layer>, frame_s: f32) -> f32 {
+    before
+        .zip(now)
+        .filter(|(before, now)| before.run == now.run && now.time_s >= before.time_s)
+        .map_or(frame_s, |(before, now)| now.time_s - before.time_s)
+}
+
 /// Runs one input record of `player` on its script and moves its body by it, among the homing
 /// targets `targets`. A script that stops leaves the body and its layers as they are for the
 /// record; a new runner takes its place at the next one ([`RUNNER_GAP_MS`]).
@@ -1093,9 +1193,11 @@ pub(super) fn run_body(
     };
     let body_layer = |layers: &[Layer]| layers.iter().find(|layer| layer.layer == 0).copied();
     let body = body_layer(&run.layers);
-    let started = body.is_some_and(|now| {
-        body_layer(player.slayer.layers()).is_none_or(|before| now.starts_after(&before))
-    });
+    let body_before = body_layer(player.slayer.layers());
+    let started =
+        body.is_some_and(|now| body_before.is_none_or(|before| now.starts_after(&before)));
+    // the attacks that home play on the body's layer
+    let homing_s = layer_went_s(body_before, body, frame_s);
     let layers = event_layers(player.slayer.layers(), &run.layers, frame_s);
     player
         .slayer
@@ -1114,19 +1216,11 @@ pub(super) fn run_body(
     intent.jump = JUMP_FRAGMENTS
         .iter()
         .any(|jump| fragment.eq_ignore_ascii_case(jump));
-    player.tracked.set_faces_camera(
-        player
-            .gear
-            .as_ref()
-            .is_some_and(|gear| gear.drawn().is_some()),
-    );
     let BodyStep {
+        rotation,
         step: asked,
         own_mps,
-    } = {
-        let [x, y, _] = player.script.last.own_mps;
-        run.motion.body_step(run.clip_step, [x, y], frame_s)
-    };
+    } = run.motion.body_step(run.clip_step, frame_s);
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
         input_way_rad: input_way(input),
@@ -1147,7 +1241,7 @@ pub(super) fn run_body(
             asked,
             homing_body,
             (facts.record.lock_target(), targets),
-            frame_s,
+            homing_s,
         ),
         None => asked,
     };
@@ -1179,6 +1273,7 @@ pub(super) fn run_body(
         output_mps: output_velocity(asked_mps, (normal, step.gravity), went_mps[2]),
         went_mps,
         own_mps,
+        facing: Some((asked.yaw, rotation)),
     };
     let playing = run
         .layers
@@ -1766,6 +1861,39 @@ mod local_data_tests {
             FEET.z + mantle.rise_m < WALL_TOP_M,
             "the mantle ends on the ledge: {mantle:?}"
         );
+    }
+
+    /// the client steps up a rock whose face leans back 25 degrees (client trace of 2026-12-24,
+    /// 02:23:39 to 02:23:58 UTC): the places are the client's in the record before its step-up,
+    /// the tops what the level has there. ours took only a face within 10 degrees of upright, slid
+    /// down the rock and jumped
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_leaning_rock_holds_the_step_ups_of_the_client() {
+        use nw_sim_core::movement::Position;
+        use nw_sim_core::traversal::TraversalFacts;
+        const CLOSE_M: f32 = 0.03;
+        /// the record before the step-up, its place and view yaw, and the top over the feet, m
+        const RECORDS: [(u16, [f32; 3], f32, f32); 6] = [
+            (15_448, [7_803.839, 3_670.742, 185.335], -2.622, 0.63),
+            (15_454, [7_803.944, 3_670.798, 185.337], -2.622, 0.64),
+            (15_457, [7_803.848, 3_670.923, 184.977], -2.623, 0.97),
+            (15_550, [7_804.464, 3_671.288, 185.052], -2.601, 0.96),
+            (15_821, [7_804.47, 3_671.354, 184.925], -2.529, 1.09),
+            (16_018, [7_805.564, 3_671.858, 185.438], -2.530, 0.67),
+        ];
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
+        for (record, [x, y, z], yaw, top_m) in RECORDS {
+            let facts =
+                TraversalFacts::ahead(&ground, Position { x, y, z }, [-yaw.sin(), yaw.cos()]);
+            let rise_m = facts.step_up.map(|ledge| ledge.rise_m);
+            assert!(
+                rise_m.is_some_and(|rise_m| (rise_m - top_m).abs() < CLOSE_M),
+                "record {record}: {rise_m:?}, the top is {top_m} m up"
+            );
+        }
     }
 
     /// The client's body faces the wall as a climb starts. The yaws are the client's own trace

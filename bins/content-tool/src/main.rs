@@ -46,6 +46,7 @@ use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
+use content_tool::map_cut::line_objects::{AtLine, LineObjects};
 use content_tool::map_cut::{DEFAULT_BLOCKS, MapCutReport, check_map_cut, write_map_cut};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
 use content_tool::mob_prefab_slices::{SliceReport, slice_entries};
@@ -1531,6 +1532,39 @@ fn print_map_cut(report: &MapCutReport) {
         "  smallest distance from the edge of a settlement to a border: {:.0} m",
         report.nearest_town_edge_m()
     );
+    print_line_objects(&report.objects);
+}
+
+/// Prints the objects with a state that the players of two sims reach.
+fn print_line_objects(objects: &LineObjects) {
+    /// The places that a line names of a kind with many nodes.
+    const PLACES: usize = 4;
+    let place = |at: &AtLine| {
+        format!(
+            "{:.0}, {:.0} ({:.1} m, blocks {}-{})",
+            at.at[0], at.at[1], at.gap_m, at.blocks.0, at.blocks.1
+        )
+    };
+    println!(
+        "  solids with a state near a border: {}",
+        objects.solids.len()
+    );
+    for solid in &objects.solids {
+        println!(
+            "    entity {:016x} at {}{}",
+            solid.entity,
+            place(&solid.at),
+            if solid.timed { ", with a timeline" } else { "" }
+        );
+    }
+    println!(
+        "  gather nodes near a border: {}",
+        objects.nodes.values().map(Vec::len).sum::<usize>()
+    );
+    for (kind, nodes) in &objects.nodes {
+        let places: Vec<String> = nodes.iter().take(PLACES).map(place).collect();
+        println!("    {kind}: {}, {}", nodes.len(), places.join("; "));
+    }
 }
 
 fn print_quest_volumes(report: &QuestVolumesReport) {

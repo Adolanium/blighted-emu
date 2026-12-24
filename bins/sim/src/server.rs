@@ -27,9 +27,9 @@ use nw_bus::{
     AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, BlockHandover, Bus, BusError, BusId,
     CarriedItem, CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage,
     HandoffOffer, HandoffReply, Heartbeat, Hit, Incoming, InputBatch, ItemPlace, KillCredit,
-    LayerId, OutputBatch, PlayerInventory, PlayerProgression, PlayerQuests, Point, Publisher,
-    Release, ReleaseReply, ScriptLog, SimHeartbeat, SimInput, SimSlot, SimSnapshot, snapshot_parts,
-    split_batches, subject,
+    LayerId, NodeNews, OutputBatch, PlayerInventory, PlayerProgression, PlayerQuests, Point,
+    Publisher, Release, ReleaseReply, ScriptLog, SimHeartbeat, SimInput, SimSlot, SimSnapshot,
+    snapshot_parts, split_batches, subject,
 };
 use nw_bus::{CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInput};
 use nw_bus::{GhostAssembly, ghost_parts};
@@ -82,7 +82,7 @@ use nw_messages::{
     turrets::{BuildDefensiveStructureMsg, TurretClientMsg},
 };
 use nw_reflect::Envelope;
-use nw_sim_core::{Ground, GroundCheck, Position, TickClock};
+use nw_sim_core::{GroundCheck, Position, TickClock};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -107,6 +107,7 @@ use crate::tail_trace::{
     BundleEntity, BundlePart, InputPart, InsideTick, JoinSite, MobPart, PlayGroup, TailTrace,
     TickFacts, input_part,
 };
+use crate::turn_queue::TurnQueue;
 use crate::world::economy::{EconomyResult, run_job};
 use crate::world::send_now;
 use crate::world::{
@@ -114,6 +115,7 @@ use crate::world::{
     SimWorld, WorldError, WorldSettings, answer_lines,
 };
 use crate::world_scope;
+use crate::worlds::WorldGround;
 use nw_world::script::LevelDesign;
 
 /// Time between checks of the tick clock.
@@ -130,10 +132,12 @@ const HANDOFF_BURST: usize = 16;
 /// Most input batches the loop takes before one wait ([`waiting_inputs`]). The gateways send a
 /// batch each 10 ms and a long tick (over 33 ms, half the ticks of the VM bot run of
 /// 2026-11-30) gave the loop one batch a round, about one a tick: the inputs waited up to 30
-/// minutes behind each other, and a player's leave behind its old inputs. A record takes some
-/// 10 us (the real-level measure `input_records_cost_on_the_real_open_world`), so a burst of
-/// batches is a few milliseconds of a tick.
+/// minutes behind each other, and a player's leave behind its old inputs. The batches go to the
+/// clients' own queues, which the loop works off for [`INPUT_SHARE`] a round.
 const INPUT_BURST: usize = 64;
+/// How long the loop works on inputs before a due tick gets its turn: a record takes 5 to 23 ms
+/// (live 2026-12-23), so one more record still leaves room in a 33 ms tick.
+const INPUT_SHARE: Duration = Duration::from_millis(10);
 /// Output batches that may wait for NATS (one per gateway per tick); more are dropped and
 /// counted, so a NATS outage never sends minutes of old bundles.
 pub const OUTPUT_QUEUE: usize = 256;
@@ -462,6 +466,16 @@ fn waiting_inputs(
     std::iter::from_fn(|| inputs.try_next()).take(INPUT_BURST)
 }
 
+/// Client work that waits for its turn.
+enum WaitingInput {
+    /// An input as it came.
+    Whole(SimInput),
+    /// One whose older records run before it ([`SimWorld::older_inputs`]).
+    Cut(SimInput),
+    /// Older records of the next [`Self::Cut`].
+    Records(ClientInputMsg),
+}
+
 /// The subscriptions of one sim.
 struct Inbox {
     admits: nw_bus::Subscription<Admit>,
@@ -495,6 +509,8 @@ struct Inbox {
     entrance_runs: nw_bus::Subscription<nw_bus::EntranceRunNews>,
     /// What the blocks that come to this sim hold.
     blocks: nw_bus::Subscription<BlockHandover>,
+    /// How the neighbours' gather nodes near this sim stand.
+    nodes: nw_bus::Subscription<NodeNews>,
 }
 
 impl Inbox {
@@ -525,6 +541,7 @@ impl Inbox {
             war_instances: bus.subscribe(subject::sims_war(world_id)).await?,
             entrance_runs: bus.subscribe(subject::sims_entrance_runs(world_id)).await?,
             blocks: bus.subscribe(subject::sim_block(world_id, sim)).await?,
+            nodes: bus.subscribe(subject::sim_nodes(world_id, sim)).await?,
         };
         bus.flush().await?;
         Ok(inbox)
@@ -545,6 +562,8 @@ struct Loop {
     last_tick_us: u64,
     /// Inputs to send on, per sim, in order.
     pending_forwards: BTreeMap<BusId, Vec<SimInput>>,
+    /// The inputs that wait for the loop.
+    waiting_inputs: TurnQueue<ConnectionRef, WaitingInput>,
     /// Connections with a direct input since they came here.
     direct: HashSet<ConnectionRef>,
     ghosts: Publisher<Ghosts>,
@@ -567,6 +586,7 @@ struct Loop {
     entrance_runs: Publisher<nw_bus::EntranceRunNews>,
     /// What the blocks that leave this sim hold, to their new owners.
     blocks: Publisher<BlockHandover>,
+    nodes: Publisher<NodeNews>,
     /// The social inputs of this tick, in order.
     pending_social: Vec<SocialInput>,
     db: PgPool,
@@ -621,7 +641,7 @@ struct Loop {
 }
 
 /// Serves admits, inputs, handoffs, ghosts, the cell table, ticks, saves and heartbeats on the
-/// ground of `ground` (the mobs on `mob_ground`) until `shutdown` finishes; then saves every player once more and waits at
+/// ground of `ground` until `shutdown` finishes; then saves every player once more and waits at
 /// most [`SHUTDOWN_SAVE_WAIT`] for the saves.
 ///
 /// # Errors
@@ -629,8 +649,7 @@ struct Loop {
 /// Returns [`ServeError`] when a subscription cannot start.
 pub async fn serve(
     settings: LoopSettings,
-    ground: Arc<dyn Ground + Send + Sync>,
-    mob_ground: Arc<dyn Ground + Send + Sync>,
+    ground: WorldGround,
     bus: Bus,
     databases: Databases,
     shutdown: impl Future<Output = ()>,
@@ -661,7 +680,7 @@ pub async fn serve(
         world: SimWorld::new(
             settings.world,
             WorldIds::random(clock_ns / NS_PER_MS)?,
-            ground,
+            ground.ground,
             me,
             settings.combat.clone(),
             Arc::clone(&settings.content),
@@ -674,6 +693,7 @@ pub async fn serve(
         pending_outputs: BTreeMap::new(),
         last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
+        waiting_inputs: TurnQueue::default(),
         direct: HashSet::new(),
         ghosts: Publisher::start(bus.clone(), SIM_QUEUE),
         ghost_round: 0,
@@ -688,6 +708,7 @@ pub async fn serve(
         queue_calls: Publisher::start(bus.clone(), SIM_QUEUE),
         entrance_runs: Publisher::start(bus.clone(), SIM_QUEUE),
         blocks: Publisher::start(bus.clone(), SIM_QUEUE),
+        nodes: Publisher::start(bus.clone(), SIM_QUEUE),
         pending_social: Vec::new(),
         settings,
         bus,
@@ -719,7 +740,8 @@ pub async fn serve(
         releases: Vec::new(),
     };
     state.world.set_mob_ai(mob_ai);
-    state.world.set_mob_ground(mob_ground);
+    state.world.set_entity_states(ground.entity_states);
+    state.world.set_mob_ground(ground.mob_ground);
     if let Err(error) = state
         .world
         .search_paths_off_tick(state.settings.path_threads)
@@ -766,8 +788,15 @@ pub async fn serve(
                     Err(error) => tracing::warn!(%error, "bad input batch"),
                 }
             }
+            state.run_inputs();
         });
+        // While inputs wait, the tick does not take its chance among the branches below.
+        let inputs_wait = !state.waiting_inputs.is_empty();
+        if inputs_wait {
+            state.tick(&mut clock, &mut times, &mut tail);
+        }
         tokio::select! {
+            () = std::future::ready(()), if inputs_wait => {}
             () = &mut shutdown => break,
             Some(admit) = inbox.admits.next() => times.time(LoopPart::Admits, || match admit {
                 Ok(admit) => state.admit(admit),
@@ -886,6 +915,10 @@ pub async fn serve(
             Some(block) = inbox.blocks.next() => times.time(LoopPart::Handoffs, || match block {
                 Ok(block) => state.block_arrived(block.message),
                 Err(error) => tracing::warn!(%error, "bad block handover"),
+            }),
+            Some(news) = inbox.nodes.next() => times.time(LoopPart::Handoffs, || match news {
+                Ok(news) => state.node_news_arrived(&news.message),
+                Err(error) => tracing::warn!(%error, "bad node news"),
             }),
             _ = poll.tick() => state.tick(&mut clock, &mut times, &mut tail),
             _ = save_timer.tick() => times.time(LoopPart::Saves, || state.save_all()),
@@ -1114,8 +1147,59 @@ impl Loop {
         });
     }
 
-    /// The inputs of one batch, in order. A forwarded client message of a connection that has
-    /// had a direct input is older than that input, so it is dropped.
+    /// Works off the waiting inputs, the clients in turn, for [`INPUT_SHARE`].
+    fn run_inputs(&mut self) {
+        let started = Instant::now();
+        while started.elapsed() < INPUT_SHARE {
+            let Some((connection, waiting)) = self.waiting_inputs.next_turn() else {
+                return;
+            };
+            match waiting {
+                WaitingInput::Whole(input) => {
+                    let older = self.older_inputs(&connection, &input);
+                    if older.is_empty() {
+                        self.input(input);
+                    } else {
+                        let parts = older
+                            .into_iter()
+                            .map(WaitingInput::Records)
+                            .chain([WaitingInput::Cut(input)])
+                            .collect();
+                        self.waiting_inputs.put_first(&connection, parts);
+                    }
+                }
+                WaitingInput::Cut(input) => self.input(input),
+                WaitingInput::Records(records) => {
+                    let now_ms = self.now_ms();
+                    run_client_input(&mut self.world, &connection, &records, now_ms);
+                }
+            }
+        }
+    }
+
+    /// The parts of `input` that run before it ([`SimWorld::older_inputs`]). A handed-off
+    /// client's input goes on to its new sim whole.
+    fn older_inputs(
+        &mut self,
+        connection: &ConnectionRef,
+        input: &SimInput,
+    ) -> Vec<ClientInputMsg> {
+        let SimInput::ClientMessage { envelope, .. } = input else {
+            return Vec::new();
+        };
+        if self.forwards.target(connection, self.now_ms()).is_some() {
+            return Vec::new();
+        }
+        Envelope::decode(envelope)
+            .ok()
+            .filter(|envelope| envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX))
+            .and_then(|envelope| ClientInputMsg::decode(&envelope.body).ok())
+            .map(|input| self.world.older_inputs(connection, &input))
+            .unwrap_or_default()
+    }
+
+    /// Queues the inputs of one batch, in order. A forwarded client message of a connection that
+    /// has had a direct input is older than that input, so it is dropped.
     fn inputs(&mut self, batch: InputBatch) {
         for input in batch.inputs {
             if let SimInput::ClientMessage { connection, .. } = &input {
@@ -1126,7 +1210,9 @@ impl Loop {
                     continue;
                 }
             }
-            self.input(input);
+            let connection = input.connection().clone();
+            self.waiting_inputs
+                .push(&connection, WaitingInput::Whole(input));
         }
     }
 
@@ -1147,11 +1233,7 @@ impl Loop {
 
     /// A client message or a departure. Those of a handed-off connection go on to its new sim.
     fn input(&mut self, input: SimInput) {
-        let connection = match &input {
-            SimInput::ClientMessage { connection, .. }
-            | SimInput::RoundTrip { connection, .. }
-            | SimInput::Left { connection } => connection.clone(),
-        };
+        let connection = input.connection().clone();
         if let Some(forward) = self.forwards.target(&connection, self.now_ms()).cloned() {
             if matches!(input, SimInput::Left { .. }) {
                 self.forwards.remove(&connection);
@@ -1693,6 +1775,21 @@ impl Loop {
         }
     }
 
+    /// Tells the neighbours what this sim's players did to the gather nodes near them.
+    fn send_node_news(&mut self) {
+        for (sim, news) in self.world.take_node_news() {
+            let subject = subject::sim_nodes(self.settings.world_id, &sim);
+            if !self.nodes.send(subject, news) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+    }
+
+    fn node_news_arrived(&mut self, news: &NodeNews) {
+        let now_ms = self.now_ms();
+        self.world.node_news_arrived(news, now_ms, unix_ms());
+    }
+
     /// What a block that came here holds, from its old owner.
     fn block_arrived(&mut self, handover: BlockHandover) {
         self.world.block_arrived(handover, self.now_ms(), unix_ms());
@@ -2001,6 +2098,8 @@ impl Loop {
         for message in output.messages {
             self.send(message);
         }
+        // Before the hand-offs: a player that walks over finds the nodes as it left them.
+        self.send_node_news();
         for start in output.handoffs {
             if start.target.id == self.settings.sim_id {
                 self.take_back(&start.offer);
@@ -3116,7 +3215,17 @@ fn client_input(
         unread_message();
         return;
     };
-    let outcome = world.client_input(connection, &input, now_ms());
+    run_client_input(world, connection, &input, now_ms());
+}
+
+/// Runs `input` on its player and counts its move.
+fn run_client_input(
+    world: &mut SimWorld,
+    connection: &ConnectionRef,
+    input: &ClientInputMsg,
+    now_ms: u64,
+) {
+    let outcome = world.client_input(connection, input, now_ms);
     if let Some((result, next)) = outcome.moved {
         count_move(connection, result, next);
     }
@@ -4079,8 +4188,11 @@ mod tests {
             let (stop, stopped) = oneshot::channel::<()>();
             let server = tokio::spawn(serve(
                 settings.clone(),
-                Arc::new(NoGround),
-                Arc::new(NoGround),
+                WorldGround {
+                    ground: Arc::new(NoGround),
+                    mob_ground: Arc::new(NoGround),
+                    entity_states: Arc::default(),
+                },
                 bus.clone(),
                 Databases {
                     world: db.world.clone(),
