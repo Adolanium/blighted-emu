@@ -90,7 +90,11 @@ fn layer_line(table: &CellTable, layer: &LayerTable, position: Point) -> String 
     } else {
         "full"
     };
-    format!("Layer {}: {} players, {state}.", layer.layer, layer.players)
+    let players = match layer.players {
+        1 => "1 player".to_owned(),
+        players => format!("{players} players"),
+    };
+    format!("Layer {}: {players}, {state}.", layer.layer)
 }
 
 impl SimWorld {
@@ -336,13 +340,14 @@ mod tests {
     fn the_list_names_each_layer_with_its_players() {
         let (mut world, entity) = world();
         let mut table = two_layers();
+        table.layers[0].players = 1;
         table.layers[1].full = true;
         world.set_table(&table).expect("table");
         assert_eq!(
             world.layer_command(entity, LayerCommand::List),
             [
                 "You are on layer 1.",
-                "Layer 1: 0 players, open.",
+                "Layer 1: 1 player, open.",
                 "Layer 2: 12 players, full."
             ]
         );
