@@ -1,0 +1,63 @@
+name = "pronoun"
+action = "pronoun"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Playthrough_Part_21-c3dc4b4530645d3d/ledger.bin"
+connection = "1426484240:0"
+from_ms = 1793814810179
+to_ms = 1793814810479
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills pronoun (checked by the gate)",
+]
+note = "the pronoun changes; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2474
+record = 135406
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 4751
+record = 135406
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

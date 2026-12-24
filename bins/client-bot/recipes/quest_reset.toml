@@ -1,0 +1,57 @@
+name = "quest_reset"
+action = "quest_reset"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/SQ-Monarchs-Bluffs-f0360864af5eab90/12a_side_17_marketboard-SQ-The-Town-Project-Board/ledger.bin"
+connection = "1385027424:0"
+from_ms = 1790872318863
+to_ms = 1790872319163
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the quest (checked by the gate)",
+]
+note = "a quest starts again; recorded inputs: 59 ui_click, 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5600
+record = 318
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

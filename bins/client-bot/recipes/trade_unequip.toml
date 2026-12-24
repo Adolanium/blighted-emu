@@ -1,0 +1,39 @@
+name = "trade_unequip"
+action = "trade_unequip"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/drop_equipped_item-b03532be2b563865/drop_equipped_item/dtls/ledger.bin"
+connection = "1405480841456:0"
+from_ms = 1783362634654
+to_ms = 1783362634954
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the container, the slot and the item (checked by the gate)",
+]
+note = "a worn item goes to the open container; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 452 Player_InteractingStorage, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344, 452, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2950
+record = 3187
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [7, 107, 344, 439, 452, 578]
+stretch = false

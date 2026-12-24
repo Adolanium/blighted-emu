@@ -1,0 +1,39 @@
+name = "drop_items"
+action = "drop_items"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0104 - Storage or container items + Dropping items + Salvaging items/ledger.bin"
+connection = "2127291002144:0"
+from_ms = 1793973894288
+to_ms = 1793973894588
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the stacks (checked by the gate)",
+]
+note = "stacks of the bag are dropped on the ground; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1838
+record = 5805
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

@@ -1,0 +1,58 @@
+name = "milestone"
+action = "milestone"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0045 - Group finder + Trading post - buying or selling + Trading post - searching/ledger.bin"
+connection = "2253947613920:0"
+from_ms = 1793924225311
+to_ms = 1793924225511
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back (checked by the gate)",
+]
+note = "the news page of a feature opens with a menu: the ask for the waiting deeds (843), its screen (2617), then the feature was seen (5929)"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 843
+record = 35444
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 35447
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 5929
+record = 35447
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

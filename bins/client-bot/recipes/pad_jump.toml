@@ -1,0 +1,68 @@
+name = "pad_jump"
+action = "pad_jump"
+status = "built"
+pad = false
+held = ["Forward"]
+
+[proof]
+ledger = "ow captures extracted/Nightbreak-Roost-8c3926e48a79e650/ledger.bin"
+connection = "930196432:0"
+from_ms = 1791306975500
+to_ms = 1791306976400
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "FUN_1423f79d0: the jump off a pad: it takes the jump input under a held effect of the category jumppads (Observed)",
+]
+note = "a run over a long pad with one press of the jump key, the forward key held on into the flight (start 4445.7, 6291.3, 115.4; 1.4 s in the air, 18.0 m along the ground, 3.6 m down). The press is the jump key of nw-messages client_keys but for 554 tryskip, so its inputs stay as recorded: 32 flycam_turbo, 54 moveup, 184 musicnote_bottom, 255 randomize_character, 352 shift_mod, 391 jump, 405 centerMap, 420 togglecollisions, 462 setSliderMax, 502 mount_jump, 556 sprint; held 54, 73 sprint_hold, 102 sprint_held_delay, 352, 411 jump_hold; others: 171 rotate_pitch_mouse, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [32, 54, 184, 255, 352, 391, 405, 420, 462, 502, 556]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [54, 73, 102, 352, 411]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [32]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 11
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false

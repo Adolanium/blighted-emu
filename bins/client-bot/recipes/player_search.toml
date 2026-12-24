@@ -1,0 +1,39 @@
+name = "player_search"
+action = "player_search"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0028 - Queue for a game mode + Group invites + Friends or player search/ledger.bin"
+connection = "1516983229952:0"
+from_ms = 1794129525048
+to_ms = 1794129525348
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the name (checked by the gate)",
+]
+note = "a player is searched by name; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1185
+record = 13482
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

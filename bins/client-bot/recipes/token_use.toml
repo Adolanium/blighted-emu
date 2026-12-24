@@ -1,0 +1,57 @@
+name = "token_use"
+action = "token_use"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/MSQ5-lv25-4a473a4bf9925753/ledger.bin"
+connection = "1270372368:0"
+from_ms = 1789486120337
+to_ms = 1789486120637
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "the shop screen spends a token; recorded inputs: 59 ui_click, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5818
+record = 125080
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 171, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

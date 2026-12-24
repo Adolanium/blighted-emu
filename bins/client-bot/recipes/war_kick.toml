@@ -1,0 +1,30 @@
+name = "war_kick"
+action = "war_kick"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/army-management-6583837c631b192e/army-management/dtls/ledger.bin"
+connection = "2113829022192:0"
+from_ms = 1782935005103
+to_ms = 1782935005163
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "a player is removed from the war; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1892
+record = 4867
+after_frame = 0

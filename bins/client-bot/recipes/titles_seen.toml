@@ -1,0 +1,39 @@
+name = "titles_seen"
+action = "titles_seen"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Social-6b29069d2abe4f34/Hive Social/dtls/ledger.bin"
+connection = "2077314566256:0"
+from_ms = 1782818127242
+to_ms = 1782818127542
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back (checked by the gate)",
+]
+note = "the new titles were seen; recorded inputs: 344 PlayerActionMapDisabled"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 4144
+record = 13848
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

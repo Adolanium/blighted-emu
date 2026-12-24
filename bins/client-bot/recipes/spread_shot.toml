@@ -1,0 +1,65 @@
+name = "spread_shot"
+action = "spread_shot"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/Valoth Retail Fight/ledger.bin"
+connection = "1003062512:0"
+from_ms = 1793044633842
+to_ms = 1793044634087
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages (spreadshot) reads the call and writes it back; the bot fills the frame, the place, the aim, the pellets, the targets and their times",
+]
+note = "the first shot of a drawn and loaded blunderbuss: one Attack press and 2719 in the fifth frame after it (Observed: 654 of 1,988 retail shots; press to shot 163 to 169 ms); recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2719
+record = 147554
+after_frame = 6
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false

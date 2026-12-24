@@ -1,0 +1,39 @@
+name = "gear_upgrade"
+action = "gear_upgrade"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_elite_chest_and_upgrade_gear-3dab4665764d81a7/Hive elite chest and upgrade gear/dtls/ledger.bin"
+connection = "2195817128304:0"
+from_ms = 1782043688865
+to_ms = 1782043689165
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the item and the score (checked by the gate)",
+]
+note = "the gear score of an item goes up; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3008
+record = 8220
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false

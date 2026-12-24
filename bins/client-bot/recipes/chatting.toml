@@ -1,0 +1,37 @@
+name = "chatting"
+action = "chatting"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_observe-a5f789ea222c98dd/Hive observe/dtls/ledger.bin"
+connection = "1195830468400:0"
+from_ms = 1783654236417
+to_ms = 1783654236717
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the state (checked by the gate)",
+]
+note = "the client reports that the player types a chat line"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2507
+record = 19074
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

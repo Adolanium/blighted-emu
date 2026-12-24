@@ -1,0 +1,48 @@
+name = "war_swap"
+action = "war_swap"
+status = "built"
+pad = false
+
+[proof]
+ledger = "allied captures extracted/CAP-0088 - War or invasion sign-up and roster + Trading post - searching + Sending chat messages/ledger.bin"
+connection = "2437857521984:0"
+from_ms = 1793940980700
+to_ms = 1793940981000
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills the whole call (checked by the gate)",
+]
+note = "two players of the war roster change places; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1871
+record = 65035
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

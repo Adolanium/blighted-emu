@@ -1,0 +1,39 @@
+name = "skin_hide"
+action = "skin_hide"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Hive_Transmog-0e278360fbffba8f/Hive Transmog/dtls/ledger.bin"
+connection = "1486068013280:0"
+from_ms = 1782821728831
+to_ms = 1782821729071
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads the body and writes the same bytes back; the bot fills skin hidden (checked by the gate)",
+]
+note = "the skin of a slot is hidden; recorded inputs: 344 PlayerActionMapDisabled, 578 Player_LoadoutOpen"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5978
+record = 3987
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344, 578]
+stretch = false
