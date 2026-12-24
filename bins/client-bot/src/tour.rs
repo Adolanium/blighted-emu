@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
-use nw_formats::player_builds::{GearSlot, PlayerBuilds};
+use nw_formats::player_builds::{ArmorSlot, GearSlot, PlayerBuilds};
 use nw_formats::quest_guide::{GuideObject, GuideSheet, GuideSong, QuestGuide, ServiceKind};
 use nw_messages::buildables::GuildCrest;
 use nw_messages::contracts::{
@@ -24,7 +24,7 @@ use nw_messages::facet::{
     SALVAGE_BY_CLASS_TYPE_INDEX, SALVAGE_ITEMS_TYPE_INDEX, SWAP_ITEMS_TYPE_INDEX,
     TERRITORY_EXITED_TYPE_INDEX, TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX, UNEQUIP_ITEM_TYPE_INDEX,
 };
-use nw_messages::fishing::{APPLY_BAIT_TYPE_INDEX, FishingState};
+use nw_messages::fishing::APPLY_BAIT_TYPE_INDEX;
 use nw_messages::game_mode::{
     JOIN_QUEUE_FOR_ACTIVITIES_TYPE_INDEX, LEAVE_QUEUE_FOR_GAME_MODE_TYPE_INDEX,
 };
@@ -68,7 +68,7 @@ use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 use crate::brain::distance;
 use crate::duet::DuetNotes;
 use crate::errand::{Counter, Errands, ObjectUse, Scene, USE_REACH_M, object_raw_id};
-use crate::fish::POLE_RECIPE;
+use crate::fish::{self, POLE_RECIPE};
 use crate::quest::{ItemAct, QuestNext, flat};
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
@@ -419,6 +419,9 @@ const STOPS: &[Stop] = &[
         name: "moves",
         at: At::Anywhere,
         acts: &[
+            |_, _| Ok(play("stand", Vec::new())),
+            |_, _| Ok(play("sprint", Vec::new())),
+            |_, _| Ok(play("jump", Vec::new())),
             |_, _| Ok(play("walk_left", Vec::new())),
             |_, _| Ok(play("walk_right", Vec::new())),
             |_, _| Ok(play("walk_back", Vec::new())),
@@ -554,7 +557,7 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "bait",
         at: At::Anywhere,
-        acts: &[pole_out, bait],
+        acts: &[pole_out, bait, pole_away, pole_gone],
     },
     Stop {
         name: "music",
@@ -991,19 +994,39 @@ fn salvage_slots(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("salvage_slots", vec![slots]))
 }
 
-/// The salvage of all the armor of the bag.
+/// The salvage of all the armor of the bag, which is lost: only while the bot wears the armor it
+/// took off, and nothing in the bag is better than what it wears.
 fn salvage_class(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let items = notes
         .items
         .as_ref()
         .ok_or("the bot has no item table with the kinds of gear")?;
-    bag_stack(scene, |item| {
-        items
-            .gear
-            .get(&item.item_index)
-            .is_some_and(|gear| matches!(gear.slot, GearSlot::Armor(_)))
-    })
-    .ok_or("the bag has no armor to salvage")?;
+    let world = scene.world;
+    if let Some((slot, instance)) = notes.taken_off
+        && world
+            .worn(slot)
+            .is_none_or(|item| item.instance != instance)
+    {
+        return Err("the bot does not wear the item it took off".to_owned());
+    }
+    let armor_slot = |item: &ItemRecord| {
+        let gear = items.gear.get(&item.item_index)?;
+        ArmorSlot::ALL
+            .into_iter()
+            .zip(ARMOR_SLOTS)
+            .find_map(|(kind, slot)| (gear.slot == GearSlot::Armor(kind)).then_some(slot))
+    };
+    bag_stack(scene, |item| armor_slot(item).is_some()).ok_or("the bag has no armor to salvage")?;
+    let better = |item: &ItemRecord| {
+        armor_slot(item).is_some_and(|slot| {
+            world
+                .worn(slot)
+                .is_none_or(|worn| worn.gear_score < item.gear_score)
+        })
+    };
+    if bag_stack(scene, better).is_some() {
+        return Err("the bag has better armor than the bot wears".to_owned());
+    }
     let class = Fill::SalvageClass {
         class: ARMOR_CLASS,
         rarities: SALVAGED_RARITIES,
@@ -1478,8 +1501,8 @@ fn crouch(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     Ok(play("crouch", Vec::new()))
 }
 
-/// Takes the first mission against players that the open board offers (Inferred: the offers hold
-/// them; the retail list changed after 5 of 14 such calls, CAP-0038 1793772076610 ms).
+/// Takes the first mission against players that the open board offers. Observed: the offers hold
+/// them, and a taken one gets its time there (27 of 27 retail calls, CAP-0038 1793772076610 ms).
 fn pvp_mission(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     let guide = guide_of(notes)?;
     let mission = scene
@@ -1541,11 +1564,7 @@ fn queue_leave(_: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
 
 /// Whether the fishing pole is in the hand.
 fn holds_pole(scene: &Scene<'_>) -> bool {
-    let state = scene.world.fishing().map(|(_, state)| state);
-    !matches!(
-        state,
-        None | Some(FishingState::FishingDisabled | FishingState::FishingUnequipped)
-    )
+    fish::put_away(scene.world.fishing()).is_some()
 }
 
 fn pole_out(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
@@ -1575,6 +1594,16 @@ fn bait(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     }
     let bait = Fill::Bait(lowercase_crc32(BAIT));
     Ok(play("fish_bait", vec![(APPLY_BAIT_TYPE_INDEX, bait)]))
+}
+
+fn pole_away(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+    let recipe = fish::put_away(scene.world.fishing());
+    Ok(recipe.map_or(Doing::Seen, |recipe| play(recipe, Vec::new())))
+}
+
+fn pole_gone(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let gone = !holds_pole(scene);
+    Ok(result(scene, notes, gone, "the pole is still in the hand"))
 }
 
 /// The first song and part of `guide` whose instrument `has` takes.
@@ -2363,9 +2392,23 @@ impl Tour {
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::player_builds::{ArmorSlot, GearItem};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use nw_formats::player_builds::GearItem;
+    use nw_formats::quest_guide::{
+        GuideItem, GuideLandmark, GuideMission, GuideMode, GuideService, GuideTool,
+    };
+    use nw_messages::MemberState;
+    use nw_messages::facet::CANCEL_INTERACTION_TYPE_INDEX;
+    use nw_messages::items::FullList;
+    use nw_messages::objective_interactor::MissionParams;
+    use nw_messages::travel::PlotRef;
+    use nw_messages::travel_states::{CampRef, CampingState, HouseDataRef, PlayerHousingState};
 
     use super::*;
+    use crate::brain::ACTIONS;
+    use crate::recipe::{RECIPES_DIR, read_recipes};
     use crate::world::World;
 
     /// The trophies are housing items: 68 of them have a status effect in the client's tables.
@@ -2390,6 +2433,22 @@ mod tests {
             max_durability: FULL,
             instance: [3; RAW_ID_LEN],
             ..ItemRecord::EMPTY_SLOT
+        }
+    }
+
+    /// The item table with the helmet, of tier 3.
+    fn helmet_table() -> PlayerBuilds {
+        let gear = GearItem {
+            item: "Helmet".to_owned(),
+            slot: GearSlot::Armor(ArmorSlot::Head),
+            level: 0,
+            tier: 3,
+            weight: None,
+            mastery: None,
+        };
+        PlayerBuilds {
+            gear: [(HELMET, gear)].into(),
+            ..PlayerBuilds::default()
         }
     }
 
@@ -2436,21 +2495,6 @@ mod tests {
     fn a_repair_kit_of_another_tier_is_not_used() {
         const KIT_T2: u32 = 38_611;
         const KIT_T3: u32 = 38_612;
-        let items = PlayerBuilds {
-            gear: [(
-                HELMET,
-                GearItem {
-                    item: "Helmet".to_owned(),
-                    slot: GearSlot::Armor(ArmorSlot::Head),
-                    level: 0,
-                    tier: 3,
-                    weight: None,
-                    mastery: None,
-                },
-            )]
-            .into(),
-            ..PlayerBuilds::default()
-        };
         let with = |kit, durability| {
             let kit = ItemRecord {
                 quantity: 1,
@@ -2467,7 +2511,7 @@ mod tests {
             act_in(take_off_for_kit, &with(KIT_T3, 1), &mut notes),
             Err("the bot has no item table with the tiers".to_owned())
         );
-        notes.items = Some(Arc::new(items));
+        notes.items = Some(Arc::new(helmet_table()));
         for (kit, durability) in [(KIT_T2, 1), (KIT_T3, FULL)] {
             assert_eq!(
                 act_in(take_off_for_kit, &with(kit, durability), &mut notes),
@@ -2481,6 +2525,577 @@ mod tests {
             act_in(take_off_for_kit, &with(KIT_T3, 1), &mut notes),
             Ok(Doing::Play(played)) if played.recipe == "unequip_item"
         ));
+    }
+
+    const NO_ITEM_TABLE: &str = "the bot has no item table with the kinds of gear";
+
+    /// The helmet of the instance `instance` with the gear score `gear_score`.
+    fn scored(instance: u8, gear_score: u32) -> ItemRecord {
+        ItemRecord {
+            gear_score,
+            instance: [instance; RAW_ID_LEN],
+            ..helmet(FULL)
+        }
+    }
+
+    /// Notes with the item table of the helmet and the item `taken_off`.
+    fn salvage_notes(taken_off: Option<(u32, [u8; RAW_ID_LEN])>) -> Notes {
+        Notes {
+            items: Some(Arc::new(helmet_table())),
+            taken_off,
+            ..Notes::default()
+        }
+    }
+
+    #[test]
+    fn worse_armor_is_salvaged_while_the_own_armor_is_back_on() {
+        let own = scored(1, 500);
+        let world = World::with_items([(slot::HEAD, own)], vec![scored(2, 500)]);
+        let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
+        assert!(matches!(
+            act_in(salvage_class, &world, &mut notes),
+            Ok(Doing::Play(played)) if played.recipe == "salvage_class"
+        ));
+        assert_eq!(
+            act_in(salvage_class, &world, &mut Notes::default()),
+            Err(NO_ITEM_TABLE.to_owned())
+        );
+    }
+
+    #[test]
+    fn no_armor_is_salvaged_while_the_own_armor_is_off() {
+        let own = scored(1, 500);
+        let bag = vec![own];
+        let not_worn = Err("the bot does not wear the item it took off".to_owned());
+        for worn in [vec![], vec![(slot::HEAD, scored(3, 600))]] {
+            let world = World::with_items(worn, bag.clone());
+            let mut notes = salvage_notes(Some((slot::HEAD, own.instance)));
+            assert_eq!(act_in(salvage_class, &world, &mut notes), not_worn);
+        }
+    }
+
+    #[test]
+    fn no_armor_is_salvaged_while_the_bag_has_a_better_one() {
+        let better = Err("the bag has better armor than the bot wears".to_owned());
+        for worn in [vec![], vec![(slot::HEAD, scored(1, 500))]] {
+            let world = World::with_items(worn, vec![scored(3, 400), scored(2, 501)]);
+            let mut notes = salvage_notes(None);
+            assert_eq!(act_in(salvage_class, &world, &mut notes), better);
+        }
+        let empty = World::with_items([], vec![ItemRecord::EMPTY_SLOT]);
+        assert_eq!(
+            act_in(salvage_class, &empty, &mut salvage_notes(None)),
+            Err("the bag has no armor to salvage".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_salvage_of_slots_takes_the_gear_of_the_lowest_scores() {
+        let no_gear = ItemRecord {
+            max_durability: 0,
+            ..scored(9, 0)
+        };
+        let bag = vec![no_gear, scored(1, 500), scored(2, 100), scored(3, 300)];
+        let world = World::with_items([], bag);
+        let Ok(Doing::Play(played)) = act_in(salvage_slots, &world, &mut Notes::default()) else {
+            panic!("the salvage plays");
+        };
+        assert_eq!(
+            played.choices.fill(SALVAGE_ITEMS_TYPE_INDEX),
+            Some(&Fill::SalvageSlots(vec![2, 3]))
+        );
+    }
+
+    /// Notes with the guide `guide`.
+    fn guided(guide: QuestGuide) -> Notes {
+        Notes {
+            guide: Some(Arc::new(guide)),
+            ..Notes::default()
+        }
+    }
+
+    /// The storage the bot stands at is no other one, and it must have found the other's town.
+    #[test]
+    fn the_storage_of_the_nearest_found_town_is_opened() {
+        const FOUND: u32 = 9;
+        const NOT_FOUND: u32 = 10;
+        let places = [[0.0; 3], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]];
+        let guide = QuestGuide {
+            services: (1..)
+                .zip(places)
+                .map(|(id, place)| GuideService {
+                    kind: ServiceKind::Storage,
+                    name: String::new(),
+                    object: GuideObject {
+                        place,
+                        id: Some(id),
+                        ..GuideObject::default()
+                    },
+                    faction: None,
+                })
+                .collect(),
+            landmarks: [FOUND, NOT_FOUND, FOUND]
+                .into_iter()
+                .zip(places)
+                .map(|(discovered, place)| GuideLandmark {
+                    place,
+                    discovered,
+                    ..GuideLandmark::default()
+                })
+                .collect(),
+            ..QuestGuide::default()
+        };
+        let mut notes = guided(guide);
+        let world = World::with_progress(1, &[FOUND]);
+        let Ok(Doing::Play(played)) = act_in(other_storage, &world, &mut notes) else {
+            panic!("the other storage opens");
+        };
+        assert_eq!(
+            played.choices.fill(UPDATE_STORAGE_SESSION_TYPE_INDEX),
+            Some(&Fill::Storage(raw_id_of_level(3)))
+        );
+        assert_eq!(
+            act_in(other_storage, &World::default(), &mut notes),
+            Err("the bot found no other town with a storage yet".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_an_offered_mission_against_players_is_taken() {
+        let mission = |id: &str, pvp| GuideMission {
+            id: id.to_owned(),
+            pvp,
+            ..GuideMission::default()
+        };
+        let mut notes = guided(QuestGuide {
+            missions: vec![
+                mission("craft", false),
+                mission("fight", true),
+                mission("raid", true),
+            ],
+            ..QuestGuide::default()
+        });
+        let offer = |id: &str, available| MissionParams {
+            mission: lowercase_crc32(id),
+            available,
+            ..MissionParams::default()
+        };
+        let board = |offers| World::at_board(1, offers, Vec::new());
+        let offers = vec![
+            offer("craft", true),
+            offer("fight", false),
+            offer("raid", true),
+        ];
+        let Ok(Doing::Play(played)) = act_in(pvp_mission, &board(offers), &mut notes) else {
+            panic!("the mission is taken");
+        };
+        assert_eq!(
+            played.choices.fill(SELECT_PVP_MISSION_TYPE_INDEX),
+            Some(&Fill::PvpMission(lowercase_crc32("raid")))
+        );
+        assert_eq!(
+            act_in(pvp_mission, &board(vec![offer("craft", true)]), &mut notes),
+            Err("the board offers no mission against players".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_queue_needs_the_level_and_no_group() {
+        const LEVEL: u32 = 20;
+        let guide = |required_level| QuestGuide {
+            modes: vec![GuideMode {
+                id: QUEUED_MODE.to_owned(),
+                required_level,
+                ..GuideMode::default()
+            }],
+            ..QuestGuide::default()
+        };
+        let mut notes = guided(guide(Some(LEVEL)));
+        let at_level = |level| World::with_progress(level, &[]);
+        assert_eq!(
+            act_in(queue_join, &at_level(LEVEL - 1), &mut notes),
+            Err(format!("{QUEUED_MODE} needs level {LEVEL}"))
+        );
+        assert!(matches!(
+            act_in(queue_join, &at_level(LEVEL), &mut notes),
+            Ok(Doing::Play(played)) if played.recipe == "arena_queue"
+        ));
+        let grouped = World::in_group_at([1; RAW_ID_LEN], [0.0, 0.0]);
+        assert_eq!(
+            act_in(queue_join, &grouped, &mut guided(guide(None))),
+            Err("the bot is in a group: its leader joins the queue".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_bait_needs_a_worn_pole() {
+        const BAIT_INDEX: u32 = 20;
+        const POLE_INDEX: u32 = 21;
+        const POLE_SLOT: u32 = 33;
+        let mut notes = guided(QuestGuide {
+            items: vec![GuideItem {
+                id: BAIT.to_owned(),
+                index: Some(BAIT_INDEX),
+                ..GuideItem::default()
+            }],
+            tools: vec![GuideTool {
+                tradeskill: FISHING.to_owned(),
+                item: String::new(),
+                indexes: vec![POLE_INDEX],
+            }],
+            ..QuestGuide::default()
+        });
+        let item = |item_index| ItemRecord {
+            quantity: 1,
+            item_index,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let pole = || [(POLE_SLOT, item(POLE_INDEX))];
+        assert_eq!(
+            act_in(pole_out, &World::with_items(pole(), Vec::new()), &mut notes),
+            Err("the bag has no bait".to_owned())
+        );
+        let no_pole = World::with_items([], vec![item(BAIT_INDEX)]);
+        assert_eq!(
+            act_in(pole_out, &no_pole, &mut notes),
+            Err("the bot wears no fishing pole".to_owned())
+        );
+        let ready = World::with_items(pole(), vec![item(BAIT_INDEX)]);
+        assert!(matches!(
+            act_in(pole_out, &ready, &mut notes),
+            Ok(Doing::Play(played)) if played.recipe == POLE_RECIPE
+        ));
+        // With no pole in the hand no bait goes on it, and there is none to put away.
+        assert_eq!(act_in(bait, &ready, &mut notes), Ok(Doing::Wait));
+        assert_eq!(act_in(pole_away, &ready, &mut notes), Ok(Doing::Seen));
+        assert_eq!(act_in(pole_gone, &ready, &mut notes), Ok(Doing::Seen));
+    }
+
+    #[test]
+    fn the_part_of_the_own_instrument_is_played() {
+        const FLUTE: u32 = 30;
+        const GUITAR: u32 = 31;
+        const INSTRUMENT_SLOT: u32 = 50;
+        let sheet = |id: &str, index| GuideSheet {
+            id: id.to_owned(),
+            instrument: GuideTool {
+                indexes: vec![index],
+                ..GuideTool::default()
+            },
+            notes: Vec::new(),
+        };
+        let guide = QuestGuide {
+            songs: vec![GuideSong {
+                id: "Song".to_owned(),
+                duration_s: 60.0,
+                sheets: vec![sheet("Flute", FLUTE), sheet("Guitar", GUITAR)],
+            }],
+            ..QuestGuide::default()
+        };
+        let (_, own) = part_with(&guide, |index| index == GUITAR).expect("a part");
+        assert_eq!(own.id, "Guitar");
+        let errands = Errands::new(Arc::new(guide), 7);
+        let guitar = ItemRecord {
+            quantity: 1,
+            item_index: GUITAR,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let wear = |world: &World| {
+            let scene = Scene {
+                world,
+                here: [0.0, 0.0],
+                now_ms: 0,
+                near: &[],
+            };
+            wear_instrument(&errands, &scene)
+        };
+        let in_bag = World::with_items([], vec![guitar]);
+        assert_eq!(
+            wear(&in_bag),
+            Ok(Some(QuestNext::Item {
+                act: ItemAct::Wear,
+                index: GUITAR,
+            }))
+        );
+        let worn = World::with_items([(INSTRUMENT_SLOT, guitar)], Vec::new());
+        assert_eq!(wear(&worn), Ok(None));
+        assert_eq!(
+            wear(&World::default()),
+            Err("the bot has no instrument of a song".to_owned())
+        );
+    }
+
+    /// An act of a performance waits for its stage, then fails.
+    #[test]
+    fn an_act_of_a_song_waits_for_its_stage() {
+        let world = World::default();
+        let notes = Notes::default();
+        let at = |now_ms| {
+            let scene = Scene {
+                world: &world,
+                here: [0.0, 0.0],
+                now_ms,
+                near: &[],
+            };
+            let next = play("song_abort", Vec::new());
+            at_stage(&scene, &notes, PerformanceStage::Playing, next)
+        };
+        assert_eq!(at(0), Doing::Wait);
+        assert!(matches!(at(RESULT_MS), Doing::Failed(_)));
+    }
+
+    const OWN: [u8; RAW_ID_LEN] = [5; RAW_ID_LEN];
+
+    #[test]
+    fn the_own_camp_is_edited() {
+        const CAMP: [u8; RAW_ID_LEN] = [6; RAW_ID_LEN];
+        let camped = |id| {
+            let camping = CampingState {
+                current_camp: Some(CampRef {
+                    id,
+                    facet: facet_of_raw_id(&id),
+                }),
+                ..CampingState::default()
+            };
+            World::with_own_states(OWN, &[MemberState::Camping(camping)])
+        };
+        let edit = |world: &World| act_in(camp_edit, world, &mut Notes::default());
+        assert_eq!(
+            edit(&camped([0; RAW_ID_LEN])),
+            Err("the bot has no camp".to_owned())
+        );
+        let Ok(Doing::Play(played)) = edit(&camped(CAMP)) else {
+            panic!("the camp screen opens");
+        };
+        assert!(matches!(
+            played.choices.fill(CANCEL_INTERACTION_TYPE_INDEX),
+            Some(Fill::InteractionEnd { target, .. }) if *target == CAMP
+        ));
+    }
+
+    #[test]
+    fn a_travel_home_ends_at_the_house() {
+        const FAR_M: f32 = 2.0 * HOUSE_ARRIVAL_M;
+        let house = OwnedHouse {
+            plot: PlotRef {
+                id: [7; RAW_ID_LEN],
+                facet: 7,
+                extra: 0,
+            },
+            house_data: HouseDataRef::default(),
+            position: [0.0; 3],
+            taxes_due_ns: 0,
+            purchased_ns: 0,
+            territory: 0,
+            buff_items_active: false,
+            trophies: Vec::new(),
+            decoration_score: 0.0,
+            flag: false,
+            handshake: false,
+            fast_travel_ready_ns: 0,
+            house_type: 0,
+        };
+        let owner = |travels| {
+            let housing = PlayerHousingState {
+                owned_houses: Some(FullList::first(vec![house.clone()])),
+                is_fast_travel_channeling: Some(travels),
+                ..PlayerHousingState::default()
+            };
+            World::with_own_states(OWN, &[MemberState::PlayerHousing(housing)])
+        };
+        let at = |world: &World, east, now_ms| {
+            let scene = Scene {
+                world,
+                here: [east, 0.0],
+                now_ms,
+                near: &[],
+            };
+            house_arrived(&scene, &mut Notes::default())
+        };
+        assert_eq!(at(&owner(true), 0.0, 0), Ok(Doing::Wait));
+        assert_eq!(at(&owner(false), FAR_M, 0), Ok(Doing::Wait));
+        assert_eq!(at(&owner(false), 0.0, 0), Ok(Doing::Seen));
+        assert!(matches!(
+            at(&owner(false), FAR_M, HOUSE_ARRIVAL_MS),
+            Ok(Doing::Failed(_))
+        ));
+        assert!(at(&World::default(), 0.0, 0).is_err(), "it has no house");
+    }
+
+    #[test]
+    fn a_far_object_of_the_level_is_walked_to_first() {
+        let world = World::default();
+        assert_eq!(
+            act_in(territory_board, &world, &mut Notes::default()),
+            Ok(Doing::Walk(TERRITORY_BOARD.place, USE_REACH_M))
+        );
+    }
+
+    #[test]
+    fn a_horse_the_bot_cannot_pay_is_not_bought() {
+        assert_eq!(
+            act_in(buy_horse, &World::default(), &mut Notes::default()),
+            Err(format!("the horse costs {HORSE_PRICE}, and the bot has 0"))
+        );
+    }
+
+    /// Recipes that only a course plays: the bot plays the same messages from the recipe named.
+    const COURSE_ONLY: &[(&str, &str)] = &[
+        ("container_take_all", "as take_all"),
+        ("finish_prompt", "as tutorial_lesson"),
+        ("house_view", "as house_enter"),
+        ("mount_and_dismount", "as mount, then dismount"),
+        ("open_container", "as use_object"),
+        ("press_object", "as pass_door"),
+        ("siege_item_use", "as use_object"),
+        ("trial_door", "as use_door"),
+        ("trial_leave", "as dungeon_leave"),
+        ("use_device", "as pass_door"),
+        ("war_roster", "as war_board"),
+        ("war_signup_list", "as war_board"),
+    ];
+
+    /// Recipes the bot cannot play yet, with the fact that is missing.
+    const NO_CALLER: &[(&str, &str)] = &[
+        (
+            "expedition_leave",
+            "why 7 of 63 retail exits send it is Unknown",
+        ),
+        (
+            "expedition_queue",
+            "what a character needs for the random queue is Unknown",
+        ),
+        (
+            "furniture_storage",
+            "the object id of placed furniture is not read",
+        ),
+        (
+            "furniture_use",
+            "the object id of placed furniture is not read",
+        ),
+        (
+            "governor_desk",
+            "the company that owns the territory is not read",
+        ),
+        (
+            "project_take",
+            "how the client picks the missions of a project is Unknown",
+        ),
+        ("siege_pick_up", "no recipe places a deployable"),
+        (
+            "spectate_stop",
+            "when the client starts to spectate is Unknown",
+        ),
+        (
+            "summoning_circle",
+            "one retail use only, and no place in the guide",
+        ),
+        ("track_reward", "the track state 4913 has no reader"),
+        (
+            "war_signup_leave",
+            "the territories that take sign-ups are not read",
+        ),
+        (
+            "watch_object_cinematic",
+            "the film value and the quest step are Unknown",
+        ),
+    ];
+
+    /// The judge names recipes and plays none.
+    const JUDGE_FILE: &str = "verdict.rs";
+    /// The parts of `brain.rs` that name actions and play none, by their first and last text.
+    const LISTS_FILE: &str = "brain.rs";
+    const LISTS: [(&str, &str); 4] = [
+        ("pub const ACTIONS:", "];"),
+        ("const FIGHT:", "];"),
+        ("const MOVE:", "];"),
+        ("pub fn actions(self)", "\n    }\n"),
+    ];
+
+    /// The name of the text constant that `line` defines.
+    fn constant_of(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        let line = line
+            .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub "))
+            .unwrap_or(line);
+        let (name, _) = line.strip_prefix("const ")?.split_once(": &str = ")?;
+        Some(name)
+    }
+
+    /// The code lines of the bot with no tests, comments, imports and lists of actions.
+    fn code_lines() -> Vec<String> {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(folder).expect("the sources") {
+            let path = entry.expect("a source").path();
+            if path.ends_with(JUDGE_FILE) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("the source reads");
+            let mut code = text
+                .split("mod tests {")
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            if path.ends_with(LISTS_FILE) {
+                for (first, last) in LISTS {
+                    let from = code.find(first).expect(first);
+                    let len = code[from..].find(last).expect(last) + last.len();
+                    code.replace_range(from..from + len, "");
+                }
+            }
+            let mut import = false;
+            for line in code.lines() {
+                import |= line.starts_with("use ") || line.starts_with("pub use ");
+                if !import && !line.trim_start().starts_with("//") {
+                    lines.push(line.to_owned());
+                }
+                import &= !line.ends_with(';');
+            }
+        }
+        lines
+    }
+
+    /// A new recipe needs a caller, or a line above that says why it has none; a recipe that got
+    /// a caller leaves the lists.
+    #[test]
+    fn each_recipe_has_a_caller_or_a_reason() {
+        let lines = code_lines();
+        let words: BTreeSet<&str> = lines
+            .iter()
+            .filter(|line| constant_of(line).is_none())
+            .flat_map(|line| line.split(|letter: char| !letter.is_alphanumeric() && letter != '_'))
+            .collect();
+        let is_called = |name: &str| {
+            let quoted = format!("\"{name}\"");
+            lines
+                .iter()
+                .filter(|line| line.contains(&quoted))
+                .any(|line| constant_of(line).is_none_or(|constant| words.contains(constant)))
+        };
+        let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
+        for action in ACTIONS {
+            let has_recipe = recipes.iter().any(|recipe| recipe.action == action);
+            assert!(has_recipe, "the action {action} has no recipe");
+        }
+        let listed = |name: &str| {
+            let of_name = |(listed, _): &&(&str, &str)| *listed == name;
+            COURSE_ONLY.iter().chain(NO_CALLER).filter(of_name).count()
+        };
+        for (name, _) in COURSE_ONLY.iter().chain(NO_CALLER) {
+            let known = recipes.iter().any(|recipe| recipe.name == *name);
+            assert!(known, "{name} is listed and no recipe");
+        }
+        for recipe in recipes.iter().filter(|recipe| recipe.status.plays()) {
+            let name = recipe.name.as_str();
+            match (is_called(name), listed(name)) {
+                (true, 0) | (false, 1) => {}
+                (true, _) => panic!("{name} has a caller now: take it off the list"),
+                (false, 0) => panic!("{name} has no caller and no reason"),
+                (false, _) => panic!("{name} is listed more than once"),
+            }
+        }
     }
 
     #[test]

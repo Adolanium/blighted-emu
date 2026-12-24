@@ -11,7 +11,7 @@ use crate::brain::distance;
 use crate::quest::QuestNext;
 use crate::sends::Choices;
 
-/// The recipe of the key that takes the pole out.
+/// The recipe of the key that takes the pole out and puts it away.
 pub const POLE_RECIPE: &str = "fish_pole";
 /// The recipe of a cast: the key held, then let go.
 pub const CAST_RECIPE: &str = "fish_cast";
@@ -30,12 +30,26 @@ const REST_MS: u64 = 900;
 const STEP_WAIT_MS: u64 = 4_000;
 /// How long it waits for a bite before it casts again, ms (Inferred).
 const BITE_WAIT_MS: u64 = 90_000;
+/// How often the bot presses the key to put the pole away before it goes on with the pole out.
+const PUT_AWAY_PRESSES: u8 = 3;
 /// How near its place the bot fishes, m.
 const FISH_REACH_M: f32 = 2.0;
 /// How far ahead the bot looks when it casts, m, and the directions it tries, one after the
 /// other, when the bobber lands on land.
 const LOOK_M: f32 = 10.0;
 const DIRECTIONS: u8 = 8;
+
+/// The recipe that puts the pole away; `None` with no pole in the hand after the fishing step
+/// `step`. Observed: one press of the key that takes the pole out came before 13 of the 19 retail
+/// ends of fishing read (`Fishing` 1782652307452 ms).
+pub fn put_away(step: Option<(u16, FishingState)>) -> Option<&'static str> {
+    let (_, state) = step?;
+    let away = matches!(
+        state,
+        FishingState::FishingDisabled | FishingState::FishingUnequipped
+    );
+    (!away).then_some(POLE_RECIPE)
+}
 
 /// The fishing of one bot.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +61,10 @@ pub struct Fisher {
     /// Which of the [`DIRECTIONS`] the bot casts in.
     direction: u8,
     reel_ms: u64,
+    /// When the bot was asked to fish last, ms.
+    asked_ms: Option<u64>,
+    /// How many presses to put the pole away the bot has left; 0 when it did not fish.
+    presses_left: u8,
 }
 
 impl Default for Fisher {
@@ -57,6 +75,8 @@ impl Default for Fisher {
             pressed_ms: None,
             direction: 0,
             reel_ms: REEL_MS,
+            asked_ms: None,
+            presses_left: 0,
         }
     }
 }
@@ -71,6 +91,8 @@ impl Fisher {
         here: [f32; 2],
         now_ms: u64,
     ) -> QuestNext {
+        self.asked_ms = Some(now_ms);
+        self.presses_left = PUT_AWAY_PRESSES;
         if distance(here, spot) > FISH_REACH_M {
             return QuestNext::Walk {
                 to: spot,
@@ -139,6 +161,37 @@ impl Fisher {
             hold_ms,
         }
     }
+
+    /// The move of a bot at `here` that fished and does not fish at `now_ms` any more; `None` once
+    /// the pole is away (`step`: the last fishing step).
+    pub fn put_away(
+        &mut self,
+        step: Option<(u16, FishingState)>,
+        here: [f32; 2],
+        now_ms: u64,
+    ) -> Option<QuestNext> {
+        if self.presses_left == 0 || self.asked_ms == Some(now_ms) {
+            return None;
+        }
+        let Some(recipe) = put_away(step) else {
+            self.presses_left = 0;
+            return None;
+        };
+        if self
+            .pressed_ms
+            .is_some_and(|pressed| now_ms.saturating_sub(pressed) < STEP_WAIT_MS)
+        {
+            return Some(QuestNext::Stand);
+        }
+        self.pressed_ms = Some(now_ms);
+        self.presses_left -= 1;
+        Some(QuestNext::Play {
+            recipe,
+            choices: Choices::default(),
+            face: here,
+            hold_ms: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +245,28 @@ mod tests {
                 CAST_RECIPE
             ]
         );
+    }
+
+    /// The press comes only after the fishing, and the bot goes on when the pole stays out.
+    #[test]
+    fn a_bot_that_fished_puts_its_pole_away() {
+        let held = Some((1, FishingState::FishingEquipped));
+        let mut fisher = Fisher::default();
+        assert_eq!(fisher.put_away(held, SPOT, 0), None, "it did not fish");
+        fisher.next(held, SPOT, SPOT, 0);
+        assert_eq!(fisher.put_away(held, SPOT, 0), None, "it fishes now");
+        assert_eq!(fisher.put_away(held, SPOT, 1), Some(QuestNext::Stand));
+        for press in 1..=u64::from(PUT_AWAY_PRESSES) {
+            assert!(matches!(
+                fisher.put_away(held, SPOT, press * STEP_WAIT_MS),
+                Some(QuestNext::Play { recipe, .. }) if recipe == POLE_RECIPE
+            ));
+        }
+        assert_eq!(fisher.put_away(held, SPOT, u64::MAX), None);
+        fisher.next(held, SPOT, SPOT, 0);
+        let away = Some((2, FishingState::FishingUnequipped));
+        assert_eq!(fisher.put_away(away, SPOT, STEP_WAIT_MS), None);
+        assert_eq!(fisher.presses_left, 0);
     }
 
     #[test]

@@ -666,8 +666,11 @@ impl World {
             }
             ServerMessage::Travel(answer) => self.holdings.read_travel(&answer),
             ServerMessage::AvailableTitles(titles) => self.holdings.read_titles(titles.available),
-            ServerMessage::GameMode(GameModeServerMsg::MatchmakingLoginRequested { .. }) => {
-                answers.push(Answer::MatchmakingLogin);
+            ServerMessage::GameMode(push) => {
+                self.holdings.read_matchmaking(&push);
+                if matches!(push, GameModeServerMsg::MatchmakingLoginRequested { .. }) {
+                    answers.push(Answer::MatchmakingLogin);
+                }
             }
             _ => {}
         }
@@ -1228,6 +1231,17 @@ impl World {
             bag,
             ..Self::default()
         }
+    }
+
+    /// A world of the entity `own_id` whose holdings read the own states `states`.
+    #[cfg(test)]
+    pub(crate) fn with_own_states(own_id: [u8; RAW_ID_LEN], states: &[MemberState]) -> Self {
+        let mut world = Self::default();
+        world.holdings.enter(own_id);
+        for state in states {
+            world.holdings.read(state);
+        }
+        world
     }
 
     /// What the own character holds besides its bag.

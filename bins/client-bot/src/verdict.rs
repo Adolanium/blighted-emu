@@ -9,10 +9,19 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nw_messages::RAW_ID_LEN;
-use nw_messages::contracts::{ContractKind, reason};
+use nw_messages::arena::PLAYER_ARENA_TYPE_INDEX;
+use nw_messages::contracts::{CONTRACTS_FOUND_TYPE_INDEX, ContractKind, reason};
 use nw_messages::facet::ACCEPT_OBJECTIVE_TYPE_INDEX;
+use nw_messages::faction_state::FACTION_TYPE_INDEX;
+use nw_messages::fishing::FISHING_TYPE_INDEX;
+use nw_messages::game_mode::START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX;
+use nw_messages::lookups::CONTRACTS_LOOKED_UP_TYPE_INDEX;
+use nw_messages::loot::GLOBAL_STORAGE_TYPE_INDEX;
+use nw_messages::mount::MOUNT_TYPE_INDEX;
+use nw_messages::music::PerformanceStage;
 use nw_messages::objectives::TaskEntry;
 use nw_messages::p2p_trade::OfferedStack;
+use nw_messages::seasons::SEASONS_REWARDS_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::social::chat::ChatCall;
 use nw_messages::social::group_data::{FLAG_RAID_ASSISTANT, FLAG_RAID_LEADER};
@@ -27,10 +36,17 @@ use nw_messages::social::group_finder::{
 use nw_messages::social::groups::{GroupCall, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER};
 use nw_messages::social::guilds::GuildCall;
 use nw_messages::social::players::PlayerCall;
+use nw_messages::titles::RECEIVE_AVAILABLE_TITLES_TYPE_INDEX;
+use nw_messages::travel::{
+    MOVE_ITEM_RESULT_TYPE_INDEX, PLACE_ITEM_RESULT_TYPE_INDEX, TAXES_DUE_TYPE_INDEX,
+    UNSTUCK_ACCEPTED_TYPE_INDEX, WAYPOINTS_TYPE_INDEX,
+};
 
 use crate::brain::{DISMOUNT, RESPAWN, SUMMON, USE_CONSUMABLE, distance};
 use crate::duet::{DUEL_MODE, FRIEND_ACCEPT};
 use crate::errand::GATHER_TOOL_RECIPE;
+use crate::fish::POLE_RECIPE;
+use crate::holdings::Sign;
 use crate::loot::LOOT_RECIPE;
 use crate::recipe::{MadeCall, NOT_FROM_RETAIL, Recipe, RecipeStatus};
 use crate::rescue::REVIVE_RECIPE;
@@ -41,7 +57,8 @@ use crate::world::World;
 /// How long the bot waits for the result of an action, ms (Inferred: the retail answers come
 /// within a second; a craft of many items and a lost datagram take longer).
 const RESULT_MS: u64 = 10_000;
-/// How long it waits for the arrival of a fast travel, ms: the channel and the loading screen.
+/// How long it waits for the arrival of a fast travel or in another world, ms: the channel, the
+/// film and the loading screen.
 const ARRIVAL_MS: u64 = 60_000;
 /// How near the landmark a fast travel ends, m.
 const ARRIVAL_M: f32 = 150.0;
@@ -75,6 +92,8 @@ enum Expect {
     NoQuest(u32),
     /// A mission of this id is in the journal.
     Mission(u32),
+    /// The open board shows that the bot took the mission of this id.
+    Taken(u32),
     /// The objective of this instance left the journal.
     InstanceGone(u64),
     /// The own faction.
@@ -196,6 +215,20 @@ enum Expect {
     Blocks { character: String, blocked: bool },
     /// The bot is in the game mode of this id (CRC-32).
     Mode(u32),
+    /// This sign came more often than this.
+    Came { sign: Sign, above: u32 },
+    /// Whether the bot has a performance.
+    Performing(bool),
+    /// The stage of the own performance.
+    Stage(PerformanceStage),
+    /// The song of the own performance (CRC-32 of its id).
+    Song(u32),
+    /// Whether the bot is in a queue for a game mode.
+    InQueue(bool),
+    /// The bot entered a world more often than this.
+    EntriesAbove(u32),
+    /// The sign-up for the war is taken.
+    SignedUp,
 }
 
 impl Expect {
@@ -221,6 +254,10 @@ impl Expect {
                 .own_objectives()
                 .iter()
                 .any(|record| record.mission == *id),
+            Self::Taken(id) => world
+                .board_offers()
+                .iter()
+                .any(|offer| offer.mission == *id && offer.taken_at_ns != 0),
             Self::InstanceGone(instance) => world
                 .own_objectives()
                 .iter()
@@ -313,13 +350,24 @@ impl Expect {
             Self::Friend(character) => social.is_friend(character),
             Self::Blocks { character, blocked } => social.blocks(character) == *blocked,
             Self::Mode(mode) => world.running_mode() == Some(*mode),
+            Self::Came { sign, above } => world.holdings().signs(*sign) > *above,
+            Self::Performing(performs) => world.own_performance().is_some() == *performs,
+            Self::Stage(stage) => world
+                .own_performance()
+                .is_some_and(|performance| performance.stage == Some(*stage)),
+            Self::Song(song) => world
+                .own_performance()
+                .is_some_and(|performance| performance.song == Some(*song)),
+            Self::InQueue(waits) => world.holdings().queues().is_empty() != *waits,
+            Self::EntriesAbove(entries) => world.entries() > *entries,
+            Self::SignedUp => world.war_news().signup == Some(Ok(())),
         }
     }
 
     /// How long the result may take, ms.
     const fn wait_ms(&self) -> u64 {
         match self {
-            Self::Near(_) => ARRIVAL_MS,
+            Self::Near(_) | Self::EntriesAbove(_) => ARRIVAL_MS,
             _ => RESULT_MS,
         }
     }
@@ -337,6 +385,7 @@ impl fmt::Display for Expect {
             Self::Quest(id) => write!(out, "objective {id} is in the journal"),
             Self::NoQuest(id) => write!(out, "objective {id} left the journal"),
             Self::Mission(id) => write!(out, "mission {id} is in the journal"),
+            Self::Taken(id) => write!(out, "the board shows mission {id} as taken"),
             Self::InstanceGone(instance) => {
                 write!(out, "objective instance {instance} left the journal")
             }
@@ -425,6 +474,13 @@ impl fmt::Display for Expect {
                 write!(out, "the other player is blocked: {blocked}")
             }
             Self::Mode(mode) => write!(out, "the game mode is {mode:08x}"),
+            Self::Came { sign, .. } => write!(out, "the server sent {sign:?}"),
+            Self::Performing(performs) => write!(out, "in a performance: {performs}"),
+            Self::Stage(stage) => write!(out, "the performance is at {stage:?}"),
+            Self::Song(song) => write!(out, "the song is {song:08x}"),
+            Self::InQueue(waits) => write!(out, "in a queue: {waits}"),
+            Self::EntriesAbove(entries) => write!(out, "more than {entries} entries"),
+            Self::SignedUp => write!(out, "the sign-up is taken"),
         }
     }
 }
@@ -557,6 +613,8 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
         // `20261008-145727-200` 1791465016210 ms, 34 ms; `20261002-184508-050` 1790964298641
         // ms, 50 ms.
         Fill::SalvageSlots(_) | Fill::SalvageClass { .. } => vec![Expect::Loss(world.held_items())],
+        // `20261004-195344-677` 1791139855613 ms: 6 of 6, 34 to 203 ms.
+        Fill::Song(song) => vec![Expect::Song(*song)],
         Fill::RepairItem(item) => vec![Expect::Repaired(item.instance.to_vec())],
         Fill::MissionInstance(instance) => vec![Expect::InstanceGone(*instance)],
         Fill::Mission(place) => world
@@ -565,9 +623,9 @@ fn of_fill(fill: &Fill, world: &World) -> Vec<Expect> {
             .map(|offer| Expect::Mission(offer.mission))
             .into_iter()
             .collect(),
-        Fill::PvpMission(mission) | Fill::TownProject { mission, .. } => {
-            vec![Expect::Mission(*mission)]
-        }
+        // CAP-0038 1793772076610 ms, 27 of 27 retail calls, 34 to 78 ms.
+        Fill::PvpMission(mission) => vec![Expect::Taken(*mission)],
+        Fill::TownProject { mission, .. } => vec![Expect::Mission(*mission)],
         Fill::Faction(faction) => vec![Expect::Faction(*faction)],
         Fill::Landmark(landmark) => {
             let [x, y, _] = landmark.position;
@@ -779,7 +837,82 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         return expects;
     }
     let held_things = world.holdings();
+    let came = |sign| {
+        vec![Expect::Came {
+            sign,
+            above: held_things.signs(sign),
+        }]
+    };
     match recipe.name.as_str() {
+        // Each count below: how many of the retail calls read show it.
+        // `Playthrough_Part_13` 1793307893237 ms, 14 of 14, 36 ms.
+        "loadout_save" => return came(Sign::Loadouts),
+        // CAP-0190 1793872379431 ms, 7 of 7, 87 ms; 1793872396348 ms, 10 of 11, 49 ms.
+        "loadout_rename" | "loadout_clear" => return came(Sign::Loadouts),
+        // `gearsets2` 1781575031716 ms, 14 of 14, 67 ms.
+        "loadout_use" => return came(Sign::WornItems),
+        // `Open World` 1784559712918 ms, 13 of 14, 48 ms.
+        "waypoint" => return came(Sign::State(WAYPOINTS_TYPE_INDEX)),
+        // `HiveChangeSkins` 1781418733250 ms, 14 of 14, 48 ms.
+        "pvp_flag" => return came(Sign::State(FACTION_TYPE_INDEX)),
+        // `Hive_mounts` 1782812322533 ms, 98 ms; `mounts_operation` 1783362189943 ms, 135 ms.
+        "mount_rename" => return came(Sign::State(MOUNT_TYPE_INDEX)),
+        // `learning_a_recipe` 1781378373120 ms, 14 of 14, 83 ms.
+        "season_reward" => return came(Sign::State(SEASONS_REWARDS_TYPE_INDEX)),
+        // `sitting_and_lying_down` 1781748169948 ms, 14 of 14, 75 ms.
+        "house_travel" => return came(Sign::HomeTravel),
+        // `Hive_house_plot` 1782814989389 ms, 13 of 13, 39 ms.
+        "house_travel_reset" => return came(Sign::HomePoints),
+        // `Hive_house_plot` 1782815127544 ms, 3 of 3, 163 ms: the furniture is in the storage.
+        "house_strip" => return came(Sign::State(GLOBAL_STORAGE_TYPE_INDEX)),
+        // CAP-0121 1793844270537 ms, 10 of 10, 39 ms.
+        "house_item_place" => return came(Sign::Message(PLACE_ITEM_RESULT_TYPE_INDEX)),
+        // `20261010-125035-658` 1791629647458 ms, 2 of 2, 25 ms.
+        "house_item_move" => return came(Sign::Message(MOVE_ITEM_RESULT_TYPE_INDEX)),
+        // `Hive_house_plot` 1782814942888 ms, 12 of 12, 44 ms.
+        "house_taxes_due" => return came(Sign::Message(TAXES_DUE_TYPE_INDEX)),
+        // `20261005-172122-036` 1791215335756 ms, 13 of 14, 51 ms.
+        "storage_open_other" => return came(Sign::State(GLOBAL_STORAGE_TYPE_INDEX)),
+        // `unstuck` 1781926757971 ms, 6 of 6, 38 ms.
+        "unstuck" => return came(Sign::Message(UNSTUCK_ACCEPTED_TYPE_INDEX)),
+        // CAP-0030 1793488649660 ms, 14 of 14, 70 ms.
+        "market_lookup" => return came(Sign::Message(CONTRACTS_FOUND_TYPE_INDEX)),
+        // `join_covenant` 1781379985989 ms, both 14 of 14, 68 and 42 ms.
+        "market_own" => return came(Sign::Message(CONTRACTS_LOOKED_UP_TYPE_INDEX)),
+        "titles_ask" => return came(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX)),
+        // The key takes the pole out (`Fishing` 1782652224871 ms) and puts it away
+        // ([`crate::tour`]): the fishing state changes. A bait: `c91_fq_05_gildedtombs`
+        // 1792766112618 ms, 14 of 14, 71 ms.
+        POLE_RECIPE | "fish_bait" => return came(Sign::State(FISHING_TYPE_INDEX)),
+        // `20261004-195344-677` 1791139846548 ms, 13 of 14, 50 ms.
+        "song_create" => return vec![Expect::Performing(true)],
+        // 1791139860247 ms, 6 of 6, 147 to 454 ms.
+        "song_start" => return vec![Expect::Stage(PerformanceStage::Playing)],
+        // 1791139928259 ms, 5 of 5, 84 to 203 ms; `20261010-113829-464` 1791625365183 ms, 3 of
+        // 3, 51 to 66 ms.
+        "song_end" | "song_abort" => return vec![Expect::Stage(PerformanceStage::PreShow)],
+        // 1791139932994 ms, 10 of 10 with an open performance, 19 to 202 ms.
+        "song_leave" => return vec![Expect::Performing(false)],
+        // CAP-0190 1793872439182 ms, 11 of 11 with no group, 0.3 to 3.6 s. In a group the queue
+        // waits for the others.
+        "queue_role" if world.own_group().is_none() => return vec![Expect::InQueue(true)],
+        // CAP-0190 1793872439182 ms, 14 of 14, 53 ms: the role screen of the queue opens.
+        "arena_queue" | "opr_queue" | "ctf_queue" => {
+            return came(Sign::Message(START_MATCHMAKING_ROLE_SELECTION_TYPE_INDEX));
+        }
+        // CAP-0009 1793933374501 ms, 13 of 14, 184 ms.
+        "queue_leave" => return vec![Expect::InQueue(false)],
+        // `99a_msq_15` 1790416574000 ms, 14 of 14, 434 ms; CAP-0196 1793962031892 ms, 13 of 13,
+        // 451 ms; the end of the tutorial, 13 of 13 after its film of 3 to 51 s.
+        "dungeon_leave" | "match_exit" | "leave_tutorial" => {
+            return vec![Expect::EntriesAbove(world.entries())];
+        }
+        // CAP-0093 1794667584409 ms, 14 of 14, 201 ms.
+        "dungeon_ask" => return came(Sign::State(PLAYER_ARENA_TYPE_INDEX)),
+        // `99a_msq_15` 1790416408041 ms, 14 of 14, 488 ms.
+        "dungeon_activate" | "dungeon_teleport" => return came(Sign::GroupActivity),
+        // `army-management` 1782934973919 ms, 13 of 14, 51 ms.
+        "war_join" => return vec![Expect::SignedUp],
         // CAP-0033 1793676372519 ms, 50 ms; `storagecapture` 1786898190267 ms, 52 ms.
         "storage_put" | "storage_put_class" => return vec![Expect::Loss(world.held_items())],
         // `drop_equipped_item` 1783362638251 ms, 138 ms; `20261008-121226-868` 1791455586805
@@ -1077,11 +1210,14 @@ fn clock(at: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use nw_messages::items::FullList;
+    use nw_messages::objective_interactor::MissionParams;
     use nw_messages::objectives::{ObjectiveRecord, TaskWireState};
     use nw_messages::p2p_trade::P2PTradeState;
     use nw_messages::{ItemRecord, MemberState};
 
     use super::*;
+    use crate::holdings::Holdings;
+    use crate::recipe::{RECIPE_EXTENSION, RECIPES_DIR};
     use crate::social::Social;
 
     const OTHER: &str = "07070707-0707-0707-0707-070707070707";
@@ -1230,9 +1366,75 @@ mod tests {
             Expect::Listed(true),
             Expect::Friend(OTHER.to_owned()),
             Expect::Mode(1),
+            Expect::Taken(1),
+            Expect::Came {
+                sign: Sign::Loadouts,
+                above: 0,
+            },
+            Expect::Performing(true),
+            Expect::Stage(PerformanceStage::PreShow),
+            Expect::Song(1),
+            Expect::InQueue(true),
+            Expect::EntriesAbove(0),
+            Expect::SignedUp,
         ] {
             assert!(!missing.met(&world), "{missing}");
         }
+    }
+
+    /// The recipe `name` of the folder.
+    fn recipe(name: &str) -> Recipe {
+        let path = format!("{RECIPES_DIR}/{name}.{RECIPE_EXTENSION}");
+        Recipe::read(std::path::Path::new(&path)).expect("the recipe reads")
+    }
+
+    /// An answer passes only when it came after the action.
+    #[test]
+    fn an_answer_counts_from_the_action_on() {
+        let mut held = Holdings::default();
+        held.read_titles(vec![1]);
+        let expects = |held: &Holdings| Expect::Came {
+            sign: Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX),
+            above: held.signs(Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX)),
+        };
+        assert_eq!(
+            expects(&held),
+            Expect::Came {
+                sign: Sign::Message(RECEIVE_AVAILABLE_TITLES_TYPE_INDEX),
+                above: 1
+            }
+        );
+        assert_eq!(
+            of_recipe(&recipe("titles_ask"), &World::default()),
+            [expects(&Holdings::default())]
+        );
+    }
+
+    /// An offer that the bot did not take shows no time.
+    #[test]
+    fn a_taken_mission_has_its_time_on_the_board() {
+        const MISSION: u32 = 7;
+        let board = |taken_at_ns| {
+            let offer = MissionParams {
+                mission: MISSION,
+                taken_at_ns,
+                ..MissionParams::default()
+            };
+            World::at_board(1, vec![offer], Vec::new())
+        };
+        let expects = of_fill(&Fill::PvpMission(MISSION), &board(0));
+        assert_eq!(expects, [Expect::Taken(MISSION)]);
+        assert!(!expects[0].met(&board(0)));
+        assert!(expects[0].met(&board(1)));
+    }
+
+    /// In a group the queue waits for the roles of the others: no result is known.
+    #[test]
+    fn a_role_choice_expects_a_queue_only_with_no_group() {
+        let role = recipe("queue_role");
+        assert_eq!(of_recipe(&role, &World::default()), [Expect::InQueue(true)]);
+        let grouped = World::in_group_at([1; RAW_ID_LEN], [0.0, 0.0]);
+        assert!(of_recipe(&role, &grouped).is_empty());
     }
 
     /// The item and the coins of both offers change hands, and a cancelled trade moves nothing.

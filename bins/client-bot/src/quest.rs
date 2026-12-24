@@ -574,8 +574,21 @@ impl Quester {
         self.tour.as_ref().map(Tour::lines).unwrap_or_default()
     }
 
-    /// The next thing to do at `now_ms`, standing at `here` (east and north, m) in `world`.
+    /// The next thing to do at `now_ms`, standing at `here` (east and north, m) in `world`. A bot
+    /// that fished puts its pole away before it walks on or waits.
     pub fn step(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> QuestNext {
+        let next = self.choose(world, here, now_ms);
+        match next {
+            QuestNext::Walk { .. } | QuestNext::Stand => self
+                .fisher
+                .put_away(world.fishing(), here, now_ms)
+                .unwrap_or(next),
+            _ => next,
+        }
+    }
+
+    /// The next thing the quests and the tour ask for.
+    fn choose(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> QuestNext {
         if !self.follow_level(world) {
             return QuestNext::Fight { at: here };
         }

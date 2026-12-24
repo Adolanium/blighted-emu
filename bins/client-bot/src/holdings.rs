@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use nw_messages::contracts::{Contract, ContractMessage, status};
 use nw_messages::facet::component;
+use nw_messages::game_mode::GameModeServerMsg;
 use nw_messages::item_calls::ContainerRef;
 use nw_messages::player_data::NO_GUILD;
 use nw_messages::seasons::{
@@ -264,6 +265,11 @@ impl Holdings {
             }
             _ => {}
         }
+    }
+
+    /// Counts one push of the matchmaking.
+    pub fn read_matchmaking(&mut self, push: &GameModeServerMsg) {
+        self.came(Sign::Message(push.type_index()));
     }
 
     /// Reads one answer or notice of the trading post.
