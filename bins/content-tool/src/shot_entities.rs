@@ -13,6 +13,11 @@
 //! card names the weapon's damage effect when the slice has the tag 4 (`m_sliceTags`) and its
 //! damage row is of the type `Thrust` or `Slash`. The start speed is `m_baseSpeed` (Observed; a
 //! fully drawn bow adds `m_extraSpeed`, Observed: 125 m/s of 100 and 25).
+//!
+//! An ability row can change a shot (Observed, the `AbilityData` tables): for the attack
+//! `RangedAttackName` of the profile `WeaponTag` it puts `RangedAttackNameOverride`, for a damage
+//! row of its list `DamageTableRow` it puts `DamageTableRowOverride`. Each shot has a variant for
+//! each of these, and for an attack and a row together.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,8 +26,9 @@ use std::path::PathBuf;
 use nw_content::Tables;
 use nw_content::combat::DEFAULT_PLAYER_DAMAGE_TABLE;
 use nw_content::layout::{ContentLayout, SHOT_ENTITIES};
+use nw_content::passive_abilities::list_of;
 use nw_content::service_table;
-use nw_content::shot_entities::{ShotEntityFile, ShotEntityRow};
+use nw_content::shot_entities::{ShotEntityFile, ShotEntityRow, ShotVariantRow};
 use nw_formats::asset_catalog::SLICES_FOLDER;
 use nw_formats::mannequin::Fragment;
 use nw_formats::objectstream::{Element, lowercase_crc32};
@@ -33,7 +39,7 @@ use crate::ai_data::{PROJECTILE_COMPONENT_TYPE, SLICE_OVERRIDE_PARAM, STUCK_LIFE
 use crate::collision::PakIndex;
 use crate::error::ToolError;
 use crate::player_attacks::{
-    BundleRows, DAMAGE_ROW, RANGED_ATTACK_NAME, RANGED_CLIP, find_field, read_sources,
+    BundleRows, DAMAGE_ROW, RANGED_ATTACK_NAME, RANGED_CLIP, RangedShot, find_field, read_sources,
     slice_flight, slice_path,
 };
 use crate::source::GameSource;
@@ -56,6 +62,8 @@ pub struct ShotEntitiesReport {
     pub path: PathBuf,
     /// The rows.
     pub shots: usize,
+    /// The shots that an ability changes, by the changes.
+    pub variants: usize,
     /// The damage rows and attacks that clips with different slices share: the first one counts.
     pub shared: Vec<String>,
     /// Slices that are not in the paks or hold no projectile component.
@@ -70,7 +78,9 @@ struct Shot {
     damage_row: String,
     /// The pak path of its projectile slice.
     slice: String,
-    /// Its flat index in the ranged attack database.
+    /// Its ranged profile and attack in the ranged attack database.
+    attack: (String, String),
+    /// That attack's flat index.
     ranged_attack: u64,
     /// A fully drawn bow fires it.
     full_draw: bool,
@@ -120,6 +130,88 @@ impl ProjectileSlice {
                 .as_f32()
                 .ok()?,
         })
+    }
+}
+
+/// What the abilities put in a shot's place.
+#[derive(Debug, Default)]
+struct ShotChanges {
+    /// By ranged profile and attack: the attacks put in its place.
+    attacks: BTreeMap<(String, String), BTreeSet<String>>,
+    /// By lowercase damage row: the rows put in its place.
+    rows: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ShotChanges {
+    fn of(tables: &Tables) -> Self {
+        let mut changes = Self::default();
+        for row in tables.ability_data.iter().flat_map(|table| &table.rows) {
+            if let (Some(profile), Some(attack), Some(instead)) = (
+                &row.weapon_tag,
+                &row.ranged_attack_name,
+                &row.ranged_attack_name_override,
+            ) {
+                changes
+                    .attacks
+                    .entry((profile.clone(), attack.clone()))
+                    .or_default()
+                    .insert(instead.clone());
+            }
+            if let Some(instead) = &row.damage_table_row_override {
+                for changed in list_of(row.damage_table_row.as_deref()) {
+                    changes
+                        .rows
+                        .entry(changed.to_lowercase())
+                        .or_default()
+                        .insert(instead.clone());
+                }
+            }
+        }
+        changes
+    }
+
+    /// The variants of `shot`, whose damage row has the place and the kind of `plain_row` and
+    /// whose slice names the weapon's effect on its card with `has_effect_tag`; an attack that is
+    /// not in `ranged` or a row that is not in `damage_rows` makes none.
+    fn variants(
+        &self,
+        shot: &Shot,
+        plain_row: (u16, bool),
+        has_effect_tag: bool,
+        ranged: &HashMap<(String, String), RangedShot>,
+        damage_rows: &HashMap<String, (u16, bool)>,
+    ) -> Vec<ShotVariantRow> {
+        let instead_attacks = self
+            .attacks
+            .get(&shot.attack)
+            .into_iter()
+            .flatten()
+            .filter_map(|attack| {
+                let found = ranged.get(&(shot.attack.0.clone(), attack.clone()))?;
+                Some((Some(attack.clone()), found.index))
+            });
+        let instead_rows: Vec<_> = self
+            .rows
+            .get(&shot.damage_row.to_lowercase())
+            .into_iter()
+            .flatten()
+            .filter_map(|row| Some((Some(row.clone()), *damage_rows.get(&row.to_lowercase())?)))
+            .collect();
+        std::iter::once((None, shot.ranged_attack))
+            .chain(instead_attacks)
+            .flat_map(|(attack, ranged_attack)| {
+                std::iter::once((None, plain_row))
+                    .chain(instead_rows.iter().cloned())
+                    .map(move |(damage_row, (row_index, effect))| ShotVariantRow {
+                        attack: attack.clone(),
+                        damage_row,
+                        row_index,
+                        ranged_attack,
+                        weapon_effect: has_effect_tag && effect,
+                    })
+            })
+            .filter(|variant| variant.attack.is_some() || variant.damage_row.is_some())
+            .collect()
     }
 }
 
@@ -205,6 +297,7 @@ pub fn build_shot_entities(
                 damage_row: damage_row.to_owned(),
                 slice,
                 ranged_attack: shot.index,
+                attack,
                 full_draw,
             });
         }
@@ -219,15 +312,17 @@ pub fn build_shot_entities(
                     row.ranged_attack_profile.clone()?,
                     row.ranged_attack_name.clone()?,
                 );
+                let ranged_attack = sources
+                    .ranged
+                    .get(&attack)
+                    .filter(|shot| !shot.hit_scan)?
+                    .index;
                 Some(Shot {
                     spell: Some(row.spell_id.clone()),
                     damage_row: row.damage_table_row.clone()?,
                     slice: slice_path(row.spell_prefab_path.as_deref()?),
-                    ranged_attack: sources
-                        .ranged
-                        .get(&attack)
-                        .filter(|shot| !shot.hit_scan)?
-                        .index,
+                    ranged_attack,
+                    attack,
                     full_draw: false,
                 })
             }),
@@ -251,6 +346,7 @@ pub fn build_shot_entities(
         path: layout.file(SHOT_ENTITIES),
         ..ShotEntitiesReport::default()
     };
+    let changes = ShotChanges::of(tables);
     let mut by_source: BTreeMap<_, (Shot, ShotEntityRow)> = BTreeMap::new();
     for shot in shots {
         let Some(&(row_index, effect)) = damage_rows.get(&shot.damage_row.to_lowercase()) else {
@@ -277,6 +373,13 @@ pub fn build_shot_entities(
             },
             flying_lifetime_s: slice.flying_lifetime_s,
             stuck_lifetime_s: slice.stuck_lifetime_s,
+            variants: changes.variants(
+                &shot,
+                (row_index, effect),
+                slice.has_effect_tag,
+                &sources.ranged,
+                &damage_rows,
+            ),
         };
         // a spell fires one shot; a weapon clip's is its damage row's and attack's
         let source = match &shot.spell {
@@ -300,7 +403,8 @@ pub fn build_shot_entities(
     report.shared.sort();
     report.shared.dedup();
     report.shots = by_source.len();
-    let shots = by_source.into_values().map(|(_, row)| row).collect();
+    let shots: Vec<ShotEntityRow> = by_source.into_values().map(|(_, row)| row).collect();
+    report.variants = shots.iter().map(|shot| shot.variants.len()).sum();
     service_table::write(&ShotEntityFile { shots }, &report.path)?;
     Ok(report)
 }
@@ -313,5 +417,67 @@ mod tests {
     fn the_tags_of_a_cell_are_split_at_its_commas() {
         let of_cell: Vec<&str> = tags("MagicGauntlet, Ice").collect();
         assert_eq!(of_cell, ["MagicGauntlet", "Ice"]);
+    }
+
+    #[test]
+    fn a_shot_has_a_variant_for_each_change_and_for_both_together() {
+        const PLAIN_ROW: (u16, bool) = (1, true);
+        let ranged_shot = |index| RangedShot {
+            index,
+            range_m: 0.0,
+            radius_m: 0.0,
+            hit_scan: false,
+            launch: None,
+        };
+        let attack = |name: &str| ("Spear".to_owned(), name.to_owned());
+        let ranged = HashMap::from([
+            (attack("Basic"), ranged_shot(311)),
+            (attack("Far"), ranged_shot(312)),
+        ]);
+        let damage_rows = HashMap::from([("throw_push".to_owned(), (16, false))]);
+        let changes = ShotChanges {
+            attacks: BTreeMap::from([(
+                attack("Basic"),
+                BTreeSet::from(["Far".to_owned(), "Lost".to_owned()]),
+            )]),
+            rows: BTreeMap::from([(
+                "throw".to_owned(),
+                BTreeSet::from(["Throw_Push".to_owned(), "NO_ENTRY".to_owned()]),
+            )]),
+        };
+        let shot = |name: &str| Shot {
+            spell: None,
+            damage_row: "Throw".to_owned(),
+            slice: String::new(),
+            attack: attack(name),
+            ranged_attack: 311,
+            full_draw: false,
+        };
+        let of = |shot: &Shot| -> Vec<_> {
+            changes
+                .variants(shot, PLAIN_ROW, true, &ranged, &damage_rows)
+                .into_iter()
+                .map(|variant| {
+                    (
+                        variant.attack,
+                        variant.damage_row,
+                        variant.ranged_attack,
+                        variant.row_index,
+                        variant.weapon_effect,
+                    )
+                })
+                .collect()
+        };
+        let (far, push) = (Some("Far".to_owned()), Some("Throw_Push".to_owned()));
+        let pushed = (None, push.clone(), 311, 16, false);
+        assert_eq!(
+            of(&shot("Basic")),
+            [
+                pushed.clone(),
+                (far.clone(), None, 312, 1, true),
+                (far, push, 312, 16, false),
+            ]
+        );
+        assert_eq!(of(&shot("Other")), [pushed], "another attack");
     }
 }

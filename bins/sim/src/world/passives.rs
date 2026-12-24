@@ -454,6 +454,8 @@ pub(super) struct HitMods {
     pub(super) block_taken: f64,
     /// The damage row the holder's hit has instead.
     pub(super) row: Option<String>,
+    /// The attack the holder's shot is instead.
+    pub(super) attack: Option<String>,
     /// The effects the holder's hit puts on its target instead of its row's.
     pub(super) effects: Option<Vec<String>>,
 }
@@ -489,6 +491,7 @@ impl HitMods {
                         mods.taken_share += (full + (empty - full) * (1.0 - fired.health)) * copies;
                     }
                     Effect::HitRow(row) => mods.row = Some(row.clone()),
+                    Effect::ShotAttack(attack) => mods.attack = Some(attack.clone()),
                     Effect::HitEffects(effects) => mods.effects = Some(effects.clone()),
                     _ => {}
                 }
@@ -1810,6 +1813,7 @@ impl SimWorld {
                     | Effect::BlockTakenShare(_)
                     | Effect::Mitigation { .. }
                     | Effect::HitRow(_)
+                    | Effect::ShotAttack(_)
                     | Effect::HitEffects(_)
                     | Effect::Armor { .. }
                     | Effect::HealShare(_)
@@ -2027,6 +2031,7 @@ impl SimWorld {
                     | Effect::BlockTakenShare(_)
                     | Effect::Mitigation { .. }
                     | Effect::HitRow(_)
+                    | Effect::ShotAttack(_)
                     | Effect::HitEffects(_)
                     | Effect::Armor { .. }
                     | Effect::HealShare(_)

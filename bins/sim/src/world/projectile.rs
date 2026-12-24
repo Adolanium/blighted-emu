@@ -622,7 +622,7 @@ impl SimWorld {
     ) -> Option<u64> {
         shot.flight?;
         let shooter = self.by_connection.get(attacker).copied()?;
-        self.spawn_shot_entity(shooter, hit.source?, origin, now_ms)
+        self.spawn_shot_entity(shooter, (hit.source?, hit.damage_id), origin, now_ms)
     }
 
     /// Sends `shot` of `attacker` with the hit `hit` to `target`, which it gets to after

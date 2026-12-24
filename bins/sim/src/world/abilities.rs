@@ -3109,7 +3109,7 @@ mod tests {
         assert_eq!(
             world.spawn_shot_entity(
                 caster,
-                ShotSource::Clip("No_Such_Row", ATTACK),
+                (ShotSource::Clip("No_Such_Row", ATTACK), None),
                 (from, north),
                 NOW
             ),
@@ -3117,7 +3117,12 @@ mod tests {
             "a row without an entity"
         );
         let number = world
-            .spawn_shot_entity(caster, ShotSource::Clip(ROW, ATTACK), (from, north), NOW)
+            .spawn_shot_entity(
+                caster,
+                (ShotSource::Clip(ROW, ATTACK), Some(ROW)),
+                (from, north),
+                NOW,
+            )
             .expect("the arrow");
         assert_eq!(
             world

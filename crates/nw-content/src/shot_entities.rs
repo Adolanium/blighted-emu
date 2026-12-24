@@ -9,7 +9,8 @@
 //! projectile, and one per damage row and attack of the weapons' own clips: the slice asset, the component of the projectile state, the flat index of the
 //! ranged attack in the ranged attack database, the row's index in the damage table, whether
 //! the card names the weapon's effect, and the slice's speed and lifetimes. A damage row of a hit
-//! scan has no entity here.
+//! scan has no entity here. An ability of the shooter can put another attack or damage row in a
+//! shot's place: each such shot is a [`ShotVariantRow`] of its entry.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -74,6 +75,47 @@ pub struct ShotEntityRow {
     pub flying_lifetime_s: f32,
     /// How long it stays where it hit, s.
     pub stuck_lifetime_s: f32,
+    /// What the shot is with an ability that changes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ShotVariantRow>,
+}
+
+/// A shot as an ability of its shooter changes it: its slice, speed and lifetimes stay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotVariantRow {
+    /// The attack put in its attack's place (`RangedAttackNameOverride`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack: Option<String>,
+    /// The damage row put in its row's place (`DamageTableRowOverride`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage_row: Option<String>,
+    /// The place of its damage row in the player damage table.
+    pub row_index: u16,
+    /// The flat index of its attack in the ranged attack database.
+    pub ranged_attack: u64,
+    /// The card names the weapon's damage effect.
+    pub weapon_effect: bool,
+}
+
+/// What the shooter's abilities put in a shot's place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShotChange<'a> {
+    /// The attack (`RangedAttackNameOverride`).
+    pub attack: Option<&'a str>,
+    /// The damage row (`DamageTableRowOverride`).
+    pub damage_row: Option<&'a str>,
+}
+
+impl ShotVariantRow {
+    /// Whether it is the shot `change` makes (names in any case).
+    fn is_of(&self, change: ShotChange<'_>) -> bool {
+        let same = |own: &Option<String>, other: Option<&str>| match (own, other) {
+            (Some(own), Some(other)) => own.eq_ignore_ascii_case(other),
+            (None, None) => true,
+            _ => false,
+        };
+        same(&self.attack, change.attack) && same(&self.damage_row, change.damage_row)
+    }
 }
 
 /// The entity of the shots of one source.
@@ -115,10 +157,13 @@ pub enum ShotSource<'a> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShotEntities {
     /// By lowercase spell id.
-    by_spell: HashMap<String, ShotEntity>,
+    by_spell: HashMap<String, Shots>,
     /// By lowercase damage row and attack index.
-    by_clip: HashMap<(String, u64), ShotEntity>,
+    by_clip: HashMap<(String, u64), Shots>,
 }
+
+/// The entity of a source's plain shots, and its shots with an ability that changes them.
+type Shots = (ShotEntity, Vec<ShotVariantRow>);
 
 impl ShotEntities {
     /// The table of `layout`.
@@ -160,23 +205,34 @@ impl ShotEntities {
                 stuck_lifetime_s: row.stuck_lifetime_s,
             };
             match row.spell {
-                Some(spell) => table.by_spell.insert(spell.to_lowercase(), entity),
-                None => table
-                    .by_clip
-                    .insert((row.damage_row.to_lowercase(), row.ranged_attack), entity),
+                Some(spell) => table
+                    .by_spell
+                    .insert(spell.to_lowercase(), (entity, row.variants)),
+                None => table.by_clip.insert(
+                    (row.damage_row.to_lowercase(), row.ranged_attack),
+                    (entity, row.variants),
+                ),
             };
         }
         Ok(table)
     }
 
-    /// The entity of the shots that `source` fires (names in any case).
-    pub fn of(&self, source: ShotSource<'_>) -> Option<&ShotEntity> {
-        match source {
+    /// The entity of the shots that `source` fires, as `change` makes them (names in any case);
+    /// a change the table does not know leaves the plain shot.
+    pub fn of(&self, source: ShotSource<'_>, change: ShotChange<'_>) -> Option<ShotEntity> {
+        let (plain, variants) = match source {
             ShotSource::Spell(spell) => self.by_spell.get(&spell.to_lowercase()),
             ShotSource::Clip(damage_row, attack) => {
                 self.by_clip.get(&(damage_row.to_lowercase(), attack))
             }
-        }
+        }?;
+        let variant = variants.iter().find(|variant| variant.is_of(change));
+        Some(variant.map_or(*plain, |variant| ShotEntity {
+            row_index: variant.row_index,
+            ranged_attack: variant.ranged_attack,
+            weapon_effect: variant.weapon_effect,
+            ..*plain
+        }))
     }
 
     /// How many shots it holds.
@@ -200,7 +256,11 @@ mod tests {
             {"damage_row": "Arrow_Row", "row_index": 178,
              "asset": "62020140260a501ba88c5f0f781b76e4", "component": 1,
              "position_component": null, "ranged_attack": 250, "weapon_effect": true,
-             "base_speed_mps": 100.0, "flying_lifetime_s": 10.0, "stuck_lifetime_s": 8.0},
+             "base_speed_mps": 100.0, "flying_lifetime_s": 10.0, "stuck_lifetime_s": 8.0,
+             "variants": [{"damage_row": "Arrow_Knockback", "row_index": 175,
+                           "ranged_attack": 250, "weapon_effect": false},
+                          {"attack": "Far", "damage_row": "Arrow_Knockback", "row_index": 175,
+                           "ranged_attack": 251, "weapon_effect": false}]},
             {"spell": "Bolt_Spell", "damage_row": "Arrow_Row", "row_index": 178,
              "asset": "000102030405060708090a0b0c0d0e0f", "component": 2,
              "position_component": 1, "ranged_attack": 250, "weapon_effect": false,
@@ -213,13 +273,41 @@ mod tests {
         let table = ShotEntities::parse(TABLE).expect("table");
         assert_eq!(table.len(), 2);
         let arrow = table
-            .of(ShotSource::Clip("arrow_row", 250))
+            .of(ShotSource::Clip("arrow_row", 250), ShotChange::default())
             .expect("the arrow");
         assert_eq!((arrow.row_index, arrow.component), (178, 1));
         assert!(arrow.weapon_effect);
-        let bolt = table.of(ShotSource::Spell("bolt_spell")).expect("the bolt");
+        let bolt = table
+            .of(ShotSource::Spell("bolt_spell"), ShotChange::default())
+            .expect("the bolt");
         assert_eq!((bolt.row_index, bolt.component), (178, 2));
-        assert_eq!(table.of(ShotSource::Clip("arrow_row", 251)), None);
+        assert_eq!(
+            table.of(ShotSource::Clip("arrow_row", 251), ShotChange::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ability_changes_the_row_and_the_attack_of_a_shot() {
+        let table = ShotEntities::parse(TABLE).expect("table");
+        let shot = |attack, damage_row| {
+            let change = ShotChange { attack, damage_row };
+            let shot = table
+                .of(ShotSource::Clip("Arrow_Row", 250), change)
+                .expect("the arrow");
+            assert_eq!((shot.component, shot.base_speed_mps), (1, 100.0));
+            (shot.row_index, shot.ranged_attack, shot.weapon_effect)
+        };
+        assert_eq!(shot(None, Some("arrow_knockback")), (175, 250, false));
+        assert_eq!(
+            shot(Some("far"), Some("Arrow_Knockback")),
+            (175, 251, false)
+        );
+        assert_eq!(
+            shot(Some("Far"), None),
+            (178, 250, true),
+            "not in the table"
+        );
     }
 
     #[test]
