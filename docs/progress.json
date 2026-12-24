@@ -6025,6 +6025,10 @@
               "proof": "tests"
             },
             {
+              "check": "A looped timeline of a gate or an expedition object stays on until a change stops it (2026-12-24, tests): the ancient console and the six glyphs of The Ennead, two gear gates, a trap of the Monarch's Bluffs raid, and the pillars and maze pieces of the Cutlass Keys raid. Before, it stopped after its first lap.",
+              "proof": "tests"
+            },
+            {
               "check": "Not made: players cannot throw things, such as the cleansing water of the Cutlass Keys raid. Only that water takes the infection off a door before the last boss, so a live raid still goes without its level script, with every gate open.",
               "proof": "none"
             },
