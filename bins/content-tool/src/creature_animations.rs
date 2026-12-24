@@ -316,8 +316,6 @@ pub struct SliceMannequin {
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
-    /// Its corpse can be skinned ([`skinnable`]).
-    pub skinnable: bool,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
     pub skin_gatherable: Option<String>,
     /// Its character definition (lowercase pak path): the first `.cdf` the slice names.
@@ -407,7 +405,6 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_radius_mm: collider_radius_mm(&all),
         collider_offset_mm: collider_offset_mm(&all),
         collider_line_mm: collider_line_mm(&all),
-        skinnable: skinnable(&all),
         skin_gatherable: skin_gatherable(&all),
         character: all
             .iter()
@@ -1238,7 +1235,6 @@ pub fn build_rows(
                         .collect()
                 })
                 .unwrap_or_default(),
-            skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
             spawned_vitals: Vec::new(),
             weapon_animation_database: weapon.and_then(|weapon| weapon.animation_database.clone()),
@@ -1620,7 +1616,6 @@ mod tests {
         assert!(skinnable(vec![states(), gatherable_remains()]), "a boar");
         assert!(!skinnable(vec![gatherable_remains()]), "a sailor");
         assert!(!skinnable(vec![states()]), "the rat without gatherable");
-        assert!(slice_mannequin(&boar_slice()).expect("mannequin").skinnable);
     }
 
     #[test]

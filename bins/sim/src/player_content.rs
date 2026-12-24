@@ -752,6 +752,12 @@ pub struct MobLook {
     pub drawn: Vec<BundleMember>,
     /// Whether it is an object, not a mob ([`nw_content::mob_prefabs::MobPrefab::object`]).
     pub object: bool,
+    /// How long its body stands after its death, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::body_s`]).
+    pub body_s: Option<f32>,
+    /// How long its body stands after it is skinned, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::skinned_body_s`]).
+    pub skinned_body_s: Option<f32>,
 }
 
 /// The look of every mob prefab, by vitals id and slice asset.
@@ -821,6 +827,8 @@ impl MobLooks {
                     death: members(&prefab.death_members),
                     drawn: members(&prefab.drawn_members),
                     object: prefab.object,
+                    body_s: prefab.body_s,
+                    skinned_body_s: prefab.skinned_body_s,
                 };
                 (key, look)
             })

@@ -21,7 +21,8 @@
 //! The vitals state of a mob is the sim's own, and so are the status effects: a mob sends them
 //! only when it has some, so the prefab gives their component alone. An object, whose health the
 //! sim never changes, has its row's vitals here. At death the delayed events of the slice's
-//! [`ON_DEATH_ENTITY`] start with their delay.
+//! [`ON_DEATH_ENTITY`] start with their delay, and the last of the events they start removes the
+//! body ([`SliceScript::body_s`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ use nw_messages::{
     AlcState, BOSS_PHASE_TYPE_INDEX, DelayedEventState, FullList, ItemVisual, MemberState,
     PaperdollPublic, PaperdollState, ReplicatedList, SlotBits, VitalsState, stamina_segments,
 };
+use nw_world::level_script::{SliceScript, slice_script};
 use nw_world::prefab_slices::{
     ALC, DELAYED_EVENT, ON_DEATH_ENTITY, PAPERDOLL, PrefabSlice, STATUS_EFFECTS, SlicePlace,
     SliceStamina, VITALS,
@@ -94,6 +96,14 @@ pub enum MobPrefabsError {
     /// The asset catalog cannot be read.
     #[error("asset catalog: {0}")]
     Catalog(#[from] nw_formats::asset_catalog::AssetCatalogError),
+    /// A creature slice has a part of a wrong form.
+    #[error("{path}: {source}")]
+    Script {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
     /// A state of a prefab cannot be written.
     #[error("slice prefab state: {0}")]
     State(#[from] nw_messages::MessageError),
@@ -111,7 +121,7 @@ pub struct MemberEntry {
 }
 
 /// One entry of the table: one vitals id and asset ([`nw_content::mob_prefabs`] reads it).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PrefabEntry {
     /// The CRC-32 of the lowercase vitals row id.
     pub vitals_id: u32,
@@ -146,6 +156,12 @@ pub struct PrefabEntry {
     /// It stands and has no damage receiver, an object.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub object: bool,
+    /// How long its body stands after its death, s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_s: Option<f32>,
+    /// How long its body stands after it is skinned, s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skinned_body_s: Option<f32>,
 }
 
 /// A creature slice of the paks.
@@ -153,6 +169,7 @@ struct CreatureSlice<'a> {
     asset: AssetId,
     sub_id: u32,
     slice: PrefabSlice<'a>,
+    script: SliceScript,
 }
 
 /// What the members of the prefabs are made with.
@@ -504,6 +521,8 @@ fn slice_entry(
         own_row: row.own,
         spawners: row.spawners,
         object,
+        body_s: creature.script.body_s(),
+        skinned_body_s: creature.script.skinned_body_s(),
     })
 }
 
@@ -547,6 +566,19 @@ pub struct MobPrefabsReport {
     pub unindexed_items: BTreeSet<String>,
 }
 
+/// The vitals id and the asset of `entry`.
+fn key_of(entry: &PrefabEntry) -> (u32, String) {
+    (entry.vitals_id, entry.asset.clone())
+}
+
+/// The entities of the creature slice `path`, whose root element is `root`.
+fn script_of(path: &str, root: &Element) -> Result<SliceScript, MobPrefabsError> {
+    slice_script(root).map_err(|source| MobPrefabsError::Script {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 /// The prefabs of the creature slices of `source`, by vitals id and asset, and what was read.
 /// `tables` gives the item indexes and the stamina.
 ///
@@ -572,9 +604,11 @@ fn mob_prefabs(
     report.slices_read = source.for_each_entry(
         |path| path.starts_with(SLICE_FOLDER) && path.ends_with(DYNAMIC_SLICE_SUFFIX),
         |path, bytes| {
-            let root: Option<Element> = object_root(&bytes);
-            let Some(slice) = root.as_ref().and_then(PrefabSlice::of) else {
+            let Some(root) = object_root(&bytes) else {
                 return Ok::<(), ToolError>(());
+            };
+            let Some(slice) = PrefabSlice::of(&root) else {
+                return Ok(());
             };
             report.creature_slices += 1;
             let Some(&(asset, sub_id)) = assets.get(path) else {
@@ -588,6 +622,7 @@ fn mob_prefabs(
                 asset,
                 sub_id,
                 slice,
+                script: script_of(path, &root)?,
             };
             for (row, row_use) in vitals_rows(&creature, &spawned) {
                 entries.push(slice_entry(&creature, row, row_use, &rules)?);
@@ -595,9 +630,8 @@ fn mob_prefabs(
             Ok(())
         },
     )?;
-    let key = |entry: &PrefabEntry| (entry.vitals_id, entry.asset.clone());
-    entries.sort_by_cached_key(key);
-    entries.dedup_by_key(|entry| key(entry));
+    entries.sort_by_cached_key(key_of);
+    entries.dedup_by_key(|entry| key_of(entry));
     report.entries = entries.len();
     report.vitals_ids = entries
         .iter()
@@ -752,6 +786,7 @@ mod tests {
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(root).expect("a creature"),
+            script: SliceScript::default(),
         };
         slice_entry(&creature, ROW, row, &rules()).expect("entry")
     }
@@ -849,6 +884,7 @@ mod tests {
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(&root).expect("a creature"),
+            script: SliceScript::default(),
         };
         let spawned = HashMap::from([(
             ASSET,

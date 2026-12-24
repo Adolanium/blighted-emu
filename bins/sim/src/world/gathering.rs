@@ -74,7 +74,6 @@ use nw_bus::BusId;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
-use nw_content::measured::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
@@ -99,7 +98,7 @@ use super::bag_gather::{
     water_gather_ended,
 };
 use super::crafting::unowned;
-use super::gates::timeline_member;
+use super::gates::{seconds_ms, timeline_member};
 use super::gear::ItemReason;
 use super::loot_bag::{EntryRange, LimitsSent};
 use super::passives::EventCause;
@@ -1582,30 +1581,29 @@ impl SimWorld {
         self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
-    /// The corpses whose time came at `now_ms` go (`nw_content::measured`): a
-    /// skinned one [`SKINNED_CORPSE_MS`] after its skinning, one that can be skinned stays until
-    /// then, any other after its creature's corpse time.
+    /// The corpses whose time came at `now_ms` go, by the delays of their creature's own slice: a
+    /// skinned one its time after its skinning ([`MobLook::skinned_body_s`]), any other its time
+    /// after its death ([`MobLook::body_s`]). One that nothing in its slice removes stays until
+    /// its respawn.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
             .mobs
             .corpses()
             .filter(|&(mob, died_ms)| {
-                let gone_at_ms = if let Some(skinned_ms) = self.skinned_ms(mob, died_ms) {
-                    Some(skinned_ms + SKINNED_CORPSE_MS)
-                } else {
-                    let creature = self
-                        .mobs
-                        .vitals_of(mob)
-                        .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
-                        .and_then(|look| content.creature_animations.get(&look.asset.id));
-                    match creature {
-                        Some(creature) if creature.skinnable() => None,
-                        Some(creature) => Some(died_ms + corpse_ms(&creature.slice)),
-                        None => Some(died_ms + DEFAULT_CORPSE_MS),
-                    }
+                let Some(look) = self
+                    .mobs
+                    .vitals_of(mob)
+                    .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
+                else {
+                    return false;
                 };
-                gone_at_ms.is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
+                let skinned = self
+                    .skinned_ms(mob, died_ms)
+                    .and_then(|skinned_ms| Some(skinned_ms + seconds_ms(look.skinned_body_s?)));
+                skinned
+                    .or_else(|| Some(died_ms + seconds_ms(look.body_s?)))
+                    .is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
             })
             .map(|(mob, _)| mob)
             .collect();
@@ -3907,6 +3905,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// How long the body of the mob of [`world_with_a_body`] stands, and how long once skinned.
+    const BODY_S: f32 = 300.0;
+    const SKINNED_BODY_S: f32 = 5.5;
+
+    /// A world with player [`NUMBER`] beside a mob whose body stands [`BODY_S`]; the mob.
+    fn world_with_a_body() -> (SimWorld, u64) {
+        const MOB_X: f32 = 1024.0;
+        const PLAYER_EAST_M: f32 = 5.0;
+        let spawn = crate::world::tests::test_spawn(MOB_X);
+        let looks = crate::world::tests::looks_with_body(spawn.vitals_id, BODY_S, SKINNED_BODY_S);
+        let mut world = world_with_spawns(vec![spawn]);
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks;
+        world.content = std::sync::Arc::new(content);
+        world
+            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
+            .expect("table");
+        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
+        (world, crate::mobs::mob_entity(0))
+    }
+
+    fn kill(world: &mut SimWorld, mob: u64, at_ms: u64) {
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        world.mobs.died(mob, at_ms);
+    }
+
+    fn shows_corpse(world: &SimWorld, mob: u64) -> bool {
+        world.mobs.corpses().any(|(dead, _)| dead == mob)
+    }
+
     /// `AbilityData.OnGatheringComplete` (build 25810808: `Global_Tools_HasteOnGather`, the
     /// ability of the tool perk `PerkID_Tools_HasteOnGather`): the end of a gather with its
     /// harvest fires the gatherer's passives of that trigger; its start does not.
@@ -3918,21 +3947,8 @@ pub(crate) mod tests {
         const FIRST_DEATH_MS: u64 = 1_000;
         const SKINNED_MS: u64 = 3_000;
         const SECOND_DEATH_MS: u64 = 900_000;
-        const MOB_X: f32 = 1024.0;
-        const PLAYER_EAST_M: f32 = 5.0;
-        let mut world = world_with_spawns(vec![crate::world::tests::test_spawn(MOB_X)]);
-        world
-            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
-            .expect("table");
-        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
-        let mob = crate::mobs::mob_entity(0);
-        let kill = |world: &mut SimWorld, at_ms: u64| {
-            let body = world.mobs.get_mut(mob).expect("the mob");
-            body.health.take(body.health.max());
-            world.mobs.died(mob, at_ms);
-        };
-        let shown = |world: &SimWorld| world.mobs.corpses().any(|(dead, _)| dead == mob);
-        kill(&mut world, FIRST_DEATH_MS);
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, FIRST_DEATH_MS);
         assert!(world.start_skinning(mob, NUMBER).is_ok(), "a fresh corpse");
         world.skinned.insert(mob, SKINNED_MS);
         assert!(
@@ -3940,17 +3956,34 @@ pub(crate) mod tests {
             "a skinned corpse"
         );
         // Its respawn and its next death, before the skinned corpse went.
-        kill(&mut world, SECOND_DEATH_MS);
+        kill(&mut world, mob, SECOND_DEATH_MS);
         assert!(world.start_skinning(mob, NUMBER).is_ok(), "the new corpse");
-        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
-        assert!(shown(&world), "the new corpse stays until it is skinned");
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            shows_corpse(&world, mob),
+            "the new corpse is not the skinned one"
+        );
         world.skinned.insert(mob, SECOND_DEATH_MS);
-        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
-        assert!(!shown(&world), "a skinned corpse goes after its time");
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            !shows_corpse(&world, mob),
+            "a skinned corpse goes after its time"
+        );
         assert!(
             world.skinned.is_empty(),
             "the buried corpse's skinning goes"
         );
+    }
+
+    #[test]
+    fn a_corpse_nobody_skins_goes_after_its_own_time() {
+        const DEATH_MS: u64 = 1_000;
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, DEATH_MS);
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S) - 1);
+        assert!(shows_corpse(&world, mob));
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert!(!shows_corpse(&world, mob));
     }
 
     /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its

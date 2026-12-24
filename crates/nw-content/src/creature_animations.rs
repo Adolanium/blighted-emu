@@ -135,11 +135,6 @@ pub struct CreatureRow {
     /// bones; the bind pose is the pose the build reads). Empty in an older table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hit_volumes: Vec<HitVolume>,
-    /// Its corpse can be skinned: it stays until it is skinned, then
-    /// [`crate::measured::SKINNED_CORPSE_MS`]; else it goes after its corpse time
-    /// ([`crate::measured::corpse_ms`]). `false` in a table from before this field.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skinnable: bool,
     /// The gatherable its skinnable corpse is (`m_gatherableEntryId` of its slice's gatherable
     /// controller: `PigDomestic` for `slices/characters/pig_domestic.dynamicslice`; retail
     /// `1127_0102_makinbacon` skinned `PigDomestic` from four `Pig_Domestic_49` corpses).
@@ -183,7 +178,6 @@ pub struct CreatureAnimation {
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
     hit_volumes: Vec<HitVolume>,
-    skinnable: bool,
     skin_gatherable: Option<String>,
 }
 
@@ -194,11 +188,6 @@ fn number_of(names: &[String], name: &str) -> Option<u16> {
 }
 
 impl CreatureAnimation {
-    /// Its corpse can be skinned ([`CreatureRow::skinnable`]).
-    pub const fn skinnable(&self) -> bool {
-        self.skinnable
-    }
-
     /// The gatherable its skinnable corpse is ([`CreatureRow::skin_gatherable`]).
     pub fn skin_gatherable(&self) -> Option<&str> {
         self.skin_gatherable.as_deref()
@@ -361,7 +350,6 @@ impl CreatureAnimations {
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
                         hit_volumes: row.hit_volumes,
-                        skinnable: row.skinnable,
                         skin_gatherable: row.skin_gatherable,
                     },
                 ))
@@ -482,7 +470,6 @@ mod tests {
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
             hit_volumes: Vec::new(),
-            skinnable: true,
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
             weapon_animation_database: None,

@@ -1168,7 +1168,6 @@ pub(crate) mod tests {
             collider_offset_mm: None,
             collider_line_mm: None,
             hit_volumes: Vec::new(),
-            skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,

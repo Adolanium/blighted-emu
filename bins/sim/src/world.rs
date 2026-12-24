@@ -8566,6 +8566,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// The look of vitals id `vitals_id` alone, whose body stands `body_s` after its death and
+    /// `skinned_body_s` after it is skinned.
+    pub(super) fn looks_with_body(
+        vitals_id: u32,
+        body_s: f32,
+        skinned_body_s: f32,
+    ) -> crate::player_content::MobLooks {
+        let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&format!(
+            r#"[{{"vitals_id":{vitals_id},"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
+                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "drawn_members":[],"body_s":{body_s},"skinned_body_s":{skinned_body_s}}}]"#
+        ))
+        .expect("table");
+        crate::player_content::MobLooks::of(&prefabs).0
+    }
+
     /// A world of `sim-a` with the test mob spawns `spawns`.
     pub(super) fn world_with_spawns(spawns: Vec<VitalsSpawn>) -> SimWorld {
         world_with_spawns_in(settings(MANY, MAX_PLAYERS), spawns)
@@ -11280,8 +11296,14 @@ pub(crate) mod tests {
         const CRAFT_MS: u64 = 1_057;
         const TICK_MS: u64 = 33;
         const SKIN_MS: u64 = 7_500;
+        const SKINNED_BODY_MS: u64 = 5_500;
+        const SKINNED_BODY_S: f32 = 5.5;
+        const BODY_S: f32 = 305.6;
         const LETHAL: u32 = 100_000;
         let mut world = beach_world();
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(lowercase_crc32(TEST_MOB), BODY_S, SKINNED_BODY_S);
+        world.content = Arc::new(content);
         let who = connection(1);
         let entity = world.by_connection[&who];
         let mut now = NOW + OWN_CARD_DELAY_MS;
@@ -11542,11 +11564,7 @@ pub(crate) mod tests {
         assert_eq!(holds(&world, PORK), 1, "the quest drop");
         let shown = |world: &SimWorld| world.mobs.corpses().any(|(mob, _)| mob == boar);
         assert!(shown(&world), "a skinned corpse stays a while");
-        step(
-            &mut world,
-            &mut now,
-            nw_content::measured::SKINNED_CORPSE_MS,
-        );
+        step(&mut world, &mut now, SKINNED_BODY_MS);
         assert!(!shown(&world), "then it goes");
 
         // The Light Ration at the campfire, then the turn-in at Aelstrom.

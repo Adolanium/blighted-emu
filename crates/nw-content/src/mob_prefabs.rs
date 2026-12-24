@@ -37,7 +37,7 @@ pub struct PrefabMember {
 }
 
 /// One mob prefab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MobPrefab {
     /// The creature slice asset GUID.
     pub asset: [u8; ASSET_ID_LEN],
@@ -58,6 +58,12 @@ pub struct MobPrefab {
     pub drawn_members: Vec<PrefabMember>,
     /// Whether it is an object, not a mob: it stands and its slice has no damage receiver.
     pub object: bool,
+    /// How long its body stands after its death, s: the delays its slice runs from its death
+    /// event to its own removal; `None` for a body nothing removes, or in an older table.
+    pub body_s: Option<f32>,
+    /// How long that body stands after it is skinned, s; `None` for one nobody can skin, or in
+    /// an older table.
+    pub skinned_body_s: Option<f32>,
 }
 
 impl MobPrefab {
@@ -140,6 +146,10 @@ struct PrefabRow {
     /// It is an object.
     #[serde(default)]
     object: bool,
+    #[serde(default)]
+    body_s: Option<f32>,
+    #[serde(default)]
+    skinned_body_s: Option<f32>,
 }
 
 /// A vitals id and the slice asset of one of its prefabs.
@@ -151,7 +161,7 @@ pub type PrefabKey = (u32, [u8; ASSET_ID_LEN]);
 type DefaultRank = (bool, u32, bool, Reverse<[u8; ASSET_ID_LEN]>);
 
 /// Every prefab in the table, by vitals id and asset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobPrefabs {
     by_key: HashMap<PrefabKey, MobPrefab>,
     /// The default asset of each vitals id: its prefab of the highest [`DefaultRank`] that is
@@ -267,6 +277,8 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
         death_members: members(row.death_members, "death_members")?,
         drawn_members: members(row.drawn_members, "drawn_members")?,
         object: row.object,
+        body_s: row.body_s,
+        skinned_body_s: row.skinned_body_s,
     })
 }
 

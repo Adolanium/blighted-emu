@@ -1702,6 +1702,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
@@ -1797,6 +1799,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let category_sent = |category_id| {
             let state = MobGhost {
@@ -1854,6 +1858,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 370,
@@ -1917,6 +1923,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 245,
@@ -1965,6 +1973,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
@@ -2018,6 +2028,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
@@ -2091,6 +2103,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
@@ -2158,6 +2172,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let looking = BundleMember {
             component: LOOK_TARGETING_COMPONENT,
@@ -2238,6 +2254,8 @@ mod tests {
             death: vec![death.clone()],
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = |health| MobGhost {
             health,
@@ -2464,6 +2482,8 @@ mod tests {
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let ghost = MobGhost {
             health: 100,
