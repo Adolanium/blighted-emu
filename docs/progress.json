@@ -7323,6 +7323,7 @@
     }
   ],
   "nextSteps": [
+    "**Incomplete: the content tables made from the install (2026-12-24).** Eight kinds of mobs that the old tables showed have no look in the new ones yet, so a client shows them as nothing: five minions of the Ancient Guardian mage, a named undead shaman, an elite undead pirate brute and a briar tangle of the Cutlass Keys raid. Next: put them back, then check every other table for lost rows. The new tables are proven by tests only, not by live play.\n\nThe light bots of this version have played the tutorial only. Their other systems (quests, gear, trade, houses, dungeons, player fights, wars) are not proven live.",
     "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
     "**The rest of the Fire Cannon cave (2026-12-23):** one player went in and out live. Still to play: go in and out standing, crouched and prone. Stand in a gap until the wall comes back: the player should be moved to the point beside it, never held in it. A second player on the other side of the wall should see the same wall and should be able to use the cannon after it grows back. Chop a tree: its stump should block the player as on retail.",
     "**Live test of the play fixes of 2026-12-23:** ride a horse over a map border at full speed: no pull back. Ride away from a pistoleer: its shots should stop soon after 30 m. Kill some wolves: the bodies should stay down. Open the layer list: one player should read as one player.",
@@ -7877,5 +7878,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-24",
-  "lastCommit": "00437d96"
+  "lastCommit": "f1042a76"
 }
