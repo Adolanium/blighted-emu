@@ -60,7 +60,7 @@
               "proof": "tests"
             },
             {
-              "check": "Temple door wall opens by a quest trigger: not done. Retail player feet on our ground at La Roussette: 83 % of samples.",
+              "check": "Retail player feet on our ground at La Roussette: 83 % of samples.",
               "proof": "none"
             },
             {
@@ -114,6 +114,14 @@
             {
               "check": "The player's body stops at a mob's body as the client's does (2026-12-10, tests only). The whole step is tested against the player's radius (0.41 m) plus the creature's own radius from the game data (0.5 m for most, up to 1.5 m for big ones). Before, a walk past a mob's side went 0.65 m into it, and every mob had a 0.5 m body; the client stopped at the mob and was pulled to the server's place. Retail captures (21 main-story recordings, 2,560 mobs): the nearest a player stood was most often 0.40 to 0.45 m past the creature's own radius.",
               "proof": "tests"
+            },
+            {
+              "check": "The tutorial's temple door opens for the player that passed it and stays shut for the others of the level (2026-12-24, tests): retail had a player inside the doorway 4.26 s after its trigger, and the door's timeline opens the wall at 3.85 s.",
+              "proof": "tests"
+            },
+            {
+              "check": "A door that is open for one player only is open for that player's walk, not for mobs, melee line checks and shots.",
+              "proof": "none"
             }
           ]
         },
@@ -2494,6 +2502,10 @@
             {
               "check": "Mob hits name the hit volume they meet (2071), from the creature slice's volumes placed on its bind pose (needs `content-tool creature-animations`).",
               "proof": "tests"
+            },
+            {
+              "check": "A creature's hit volumes come from the character its slice names (2026-12-24, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -3264,6 +3276,10 @@
             {
               "check": "a perk ability's effects take the worn perk's potency",
               "proof": "tests"
+            },
+            {
+              "check": "Status effect areas work in the tutorial, more expeditions and Outpost Rush too (2026-12-24, tests): the content step reads every level that places some. Before, it read three levels.",
+              "proof": "tests"
             }
           ]
         },
@@ -4019,6 +4035,10 @@
             {
               "check": "Boar times vary in retail.",
               "proof": "none"
+            },
+            {
+              "check": "The body of a mob of a scripted fight or an invasion wave goes at its creature's own time (2026-12-24, tests), like a body of the open world; before, each went after 7 s. A dead mob that its script still holds does not come back.",
+              "proof": "tests"
             }
           ]
         }
@@ -5831,6 +5851,14 @@
             {
               "check": "Group kick vote: start, vote, kick by majority, time out, cooldown",
               "proof": "tests"
+            },
+            {
+              "check": "A group finder leader can invite a player straight into the listing (2026-12-24, tests): the player gets the invite, and a refusal gives the leader its reason.",
+              "proof": "tests"
+            },
+            {
+              "check": "The group finder does not refuse a direct invite for gear, PvP flag, faction, expedition limit or mutation level.",
+              "proof": "none"
             }
           ]
         },
@@ -6202,6 +6230,10 @@
             },
             {
               "check": "A game mode with no level script starts its gates, nodes and encounter objects once (2026-12-19, tests). Before, the sim rebuilt its gates on every tick and logged them each 30 ms. A missing script now logs a warning with the game mode.",
+              "proof": "tests"
+            },
+            {
+              "check": "The players of an expedition can vote to leave it (2026-12-24, tests): the vote runs 30 s, a new one waits 600 s, and the run closes 10 s after the vote passed, as in a retail capture. That more than half of the votes is enough is inferred.",
               "proof": "tests"
             }
           ]
@@ -7845,5 +7877,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-24",
-  "lastCommit": "dfad613e"
+  "lastCommit": "00437d96"
 }
