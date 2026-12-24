@@ -66,6 +66,14 @@ pub const TALK_REACH_M: f32 = 2.5;
 pub const ANSWER_WAIT_MS: u64 = 60_000;
 /// How near a go-to place counts as reached, m.
 pub const GO_REACH_M: f32 = 3.0;
+/// How near the mark of a go-to task the bot walks, m: the area around it may be thin (that of
+/// the tutorial's chest is 3 m deep).
+const GO_MARK_M: f32 = 1.0;
+/// How far from the place of a tutorial fight its enemy may lie dead, m (the captain's arena).
+const FIGHT_PLACE_M: f32 = 30.0;
+/// How far off the next mark of a quest may be for the bot to walk on to it, m (the marks of the
+/// tutorial's ruins are up to 27 m apart).
+const WALK_ON_M: f32 = 60.0;
 /// The wait at a go-to place for the task to count before the bot tries the next place, ms.
 pub const GO_WAIT_MS: u64 = 10_000;
 /// The `KillEnemyType` of a player.
@@ -888,6 +896,23 @@ impl Quester {
                     .map(|task| (task, 0)),
             );
         }
+        if self.guide.level == TUTORIAL_LEVEL.folder
+            && let Some(over) = known
+                .iter()
+                .map(|(task, _)| *task)
+                .find(|task| ended_unkilled(world, task))
+        {
+            let listed: Vec<u32> = mine
+                .iter()
+                .map(|entry| entry.task)
+                .filter(|listed| *listed != lowercase_crc32(&over.id))
+                .collect();
+            known = next_tasks(&objective.tasks, &listed)
+                .into_iter()
+                .filter(|task| task.id != over.id)
+                .map(|task| (task, 0))
+                .collect();
+        }
         if known.is_empty() {
             if running.is_empty() && objective.turn_in.is_some() {
                 self.enter(Stage::ToTurnIn, now_ms);
@@ -1112,9 +1137,15 @@ impl Quester {
                     .map_or(Talk::Plain, |topic| Talk::Topic(lowercase_crc32(topic)));
                 self.talk(world, here, npc, talk, Stage::Tasks, now_ms)
             }
-            TaskKind::Go => self.go(task, GO_WAIT_MS, here, now_ms),
+            TaskKind::Go => {
+                let on = record_objective(&guide, record)
+                    .and_then(|objective| walk_on(&objective.tasks, task));
+                let places: Vec<_> = task.places.iter().copied().chain(on).collect();
+                self.go(task, &places, GO_WAIT_MS, here, now_ms)
+            }
             TaskKind::Patrol { seconds } => self.go(
                 task,
+                &task.places,
                 u64::from(*seconds) * MS_PER_S + GO_WAIT_MS,
                 here,
                 now_ms,
@@ -1328,6 +1359,7 @@ impl Quester {
     fn go(
         &mut self,
         task: &GuideTask,
+        places: &[[f32; 2]],
         wait_ms: u64,
         here: [f32; 2],
         now_ms: u64,
@@ -1339,18 +1371,18 @@ impl Quester {
         };
         let place = self
             .rounds
-            .next(&task.places, rule, here, now_ms)
+            .next(places, rule, here, now_ms)
             .ok_or_else(|| {
                 format!(
                     "task {} did not count at any of its {} places",
                     task.id,
-                    task.places.len()
+                    places.len()
                 )
             })?;
-        Ok(if distance(here, place) > GO_REACH_M {
+        Ok(if distance(here, place) > GO_MARK_M {
             QuestNext::Walk {
                 to: place,
-                arrive_m: GO_REACH_M,
+                arrive_m: GO_MARK_M,
             }
         } else {
             QuestNext::Stand
@@ -1570,6 +1602,31 @@ fn watch(scene: &Scene<'_>, recipe: &'static str, messages: &[u64], name: &str) 
     at_place(scene, recipe, fills)
 }
 
+/// The objective of `guide` that `record` is of.
+fn record_objective<'g>(
+    guide: &'g QuestGuide,
+    record: &ObjectiveRecord,
+) -> Option<&'g GuideObjective> {
+    guide
+        .objectives
+        .iter()
+        .find(|objective| lowercase_crc32(&objective.id) == record.objective)
+}
+
+/// Where a player walks on to when nothing counts at the mark of the go-to task `task`: the mark
+/// of the next go-to task of `tasks`, within [`WALK_ON_M`]. The area that counts may lie behind
+/// the mark (the ruins door of the tutorial: its mark is 9 m from the middle of its area).
+fn walk_on(tasks: &[GuideTask], task: &GuideTask) -> Option<[f32; 2]> {
+    let mark = *task.places.last()?;
+    tasks
+        .iter()
+        .skip_while(|other| other.id != task.id)
+        .skip(1)
+        .filter(|other| matches!(other.kind, TaskKind::Go))
+        .find_map(|other| other.places.first().copied())
+        .filter(|on| distance(mark, *on) <= WALK_ON_M)
+}
+
 /// The tasks of `tasks` (a tree's leaves in order) that come next when those of `listed` (CRC-32
 /// of the lowercase ids) are over: the first one that is still open, and the tasks of the other
 /// branches beside it where one branch is enough ([`GuideTask::choices`]). A branch with every
@@ -1605,6 +1662,18 @@ fn next_tasks<'t>(tasks: &'t [GuideTask], listed: &[u32]) -> Vec<&'t GuideTask> 
         })
     });
     std::iter::once(first).chain(beside).copied().collect()
+}
+
+/// Whether the enemy of the kill task `task`, one branch of a choice, lies dead and did not count:
+/// the tutorial's captain ends by himself, and the client goes on with the cutscene of the other
+/// branch (`newchar-retail-2026-09-18`).
+fn ended_unkilled(world: &World, task: &GuideTask) -> bool {
+    matches!(task.kind, TaskKind::Kill { .. })
+        && !task.choices.is_empty()
+        && task
+            .places
+            .iter()
+            .any(|place| world.has_dead_mob(*place, FIGHT_PLACE_M))
 }
 
 /// The open tasks of an artifact's tree `tasks` (wear it, three perks, its upgrade) and what
@@ -2038,6 +2107,29 @@ mod tests {
     }
 
     #[test]
+    fn a_captain_that_lies_dead_ends_his_branch() {
+        const PLACE: [f32; 2] = [484.5, 218.9];
+        const BODY: [f32; 3] = [488.2, 215.7, 22.2];
+        let kill = GuideTask {
+            kind: TaskKind::Kill {
+                enemy: "Damned_Commander_FTUE".to_owned(),
+            },
+            places: vec![PLACE],
+            choices: vec![(1, 0)],
+            ..GuideTask::default()
+        };
+        let mut world = World::with_creature([1; RAW_ID_LEN], [2; RAW_ID_LEN], BODY);
+        assert!(!ended_unkilled(&world, &kill), "he fights");
+        world.kill_all();
+        assert!(ended_unkilled(&world, &kill));
+        let sailor = GuideTask {
+            choices: Vec::new(),
+            ..kill
+        };
+        assert!(!ended_unkilled(&world, &sailor), "his kill counts");
+    }
+
+    #[test]
     fn one_finished_branch_of_a_choice_closes_the_others() {
         const PICK: u32 = 1;
         let task = |id: &str, branch: Option<usize>| GuideTask {
@@ -2063,6 +2155,31 @@ mod tests {
         assert_eq!(next(&["bow"]), ["rapier", "spear"]);
         assert_eq!(next(&["bow", "spear"]), ["door"]);
         assert!(next(&["bow", "spear", "door"]).is_empty());
+    }
+
+    #[test]
+    fn a_bot_walks_on_to_the_next_mark_when_nothing_counts_at_the_first() {
+        const DOOR: [f32; 2] = [717.6, 371.0];
+        const FIGHT: [f32; 2] = [692.5, 381.3];
+        let task = |id: &str, kind: TaskKind, places: &[[f32; 2]]| GuideTask {
+            id: id.to_owned(),
+            kind,
+            places: places.to_vec(),
+            ..GuideTask::default()
+        };
+        let far = [FIGHT[0] - WALK_ON_M - 1.0, FIGHT[1]];
+        let kill = TaskKind::Kill {
+            enemy: "Corrupted".to_owned(),
+        };
+        let tasks = [
+            task("door", TaskKind::Go, &[DOOR]),
+            task("guard", kill, &[far]),
+            task("fight", TaskKind::Go, &[FIGHT]),
+            task("far", TaskKind::Go, &[far]),
+        ];
+        assert_eq!(walk_on(&tasks, &tasks[0]), Some(FIGHT));
+        assert_eq!(walk_on(&tasks, &tasks[2]), None);
+        assert_eq!(walk_on(&tasks, &tasks[3]), None);
     }
 
     #[test]

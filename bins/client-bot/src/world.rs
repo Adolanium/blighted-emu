@@ -1198,6 +1198,14 @@ impl World {
         }
     }
 
+    /// Every creature in view dies.
+    #[cfg(test)]
+    pub(crate) fn kill_all(&mut self) {
+        for seen in self.entities.values_mut() {
+            seen.dead = true;
+        }
+    }
+
     /// A world with one living creature of the slice `asset` and the raw id `id` at `place`.
     #[cfg(test)]
     pub(crate) fn with_creature(
@@ -2163,6 +2171,17 @@ impl World {
             .filter(|(_, seen)| seen.mob && !seen.dead && seen.place.is_some())
             .map(|(entity, seen)| (*entity, seen))
             .chain(self.opponents())
+    }
+
+    /// Whether a mob lies dead within `within_m` of `place`.
+    pub fn has_dead_mob(&self, place: [f32; 2], within_m: f32) -> bool {
+        self.entities.values().any(|seen| {
+            seen.mob
+                && seen.dead
+                && seen
+                    .place
+                    .is_some_and(|at| distance([at.x, at.y], place) <= within_m)
+        })
     }
 
     /// Keeps the invites of the own groups state (a full list replaces the last one) and of the
