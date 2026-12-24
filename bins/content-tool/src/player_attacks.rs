@@ -508,16 +508,7 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
             .map(|(delay_s, _, _)| delay_s)
             .min_by(f32::total_cmp)
     };
-    let removed_s = script
-        .timed_events()
-        .filter(|(_, id, event)| {
-            *event == TriggerEvent::Trigger
-                && script
-                    .entity(*id)
-                    .is_some_and(|entity| entity.destroys_slice)
-        })
-        .map(|(delay_s, _, _)| delay_s)
-        .min_by(f32::total_cmp);
+    let removed_s = script.lifetime_s();
     script
         .entities
         .iter()

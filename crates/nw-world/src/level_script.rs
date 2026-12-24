@@ -1170,6 +1170,18 @@ impl SliceScript {
             })
     }
 
+    /// How long the slice stands: the first of its own events that triggers a [`DESTROY_GDE_TYPE`]
+    /// entity; `None` for one that stays.
+    pub fn lifetime_s(&self) -> Option<f32> {
+        self.timed_events()
+            .filter(|(_, id, event)| {
+                *event == TriggerEvent::Trigger
+                    && self.entity(*id).is_some_and(|entity| entity.destroys_slice)
+            })
+            .map(|(delay_s, _, _)| delay_s)
+            .min_by(f32::total_cmp)
+    }
+
     /// The transform of entity `id` relative to the slice's placement: its `m_worldTM` when it
     /// has one (see the module text), else its local transform after its parents' (a parent
     /// chain longer than the slice is cut).
