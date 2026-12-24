@@ -101,7 +101,8 @@ use nw_content::layout::{
     QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
     ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES,
     STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS,
-    TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, WAR_FORTS, WATER, WATER_LEVELS, write_atomic,
+    TERRITORY_NAMES, TOWN_PROPS, TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER, WATER_LEVELS,
+    write_atomic,
 };
 use nw_content::level_scripts::LevelScripts;
 use nw_content::manifest::{record, record_made_from};
@@ -118,12 +119,21 @@ use nw_world::metadata::SkipCounts;
 use nw_world::records::RecordCounts;
 
 const DEFAULT_CLIENT_BUILD_CONFIG: &str = "config/client-build.toml";
-/// The levels whose effect areas `effect-areas` reads by default: the open world, the
-/// catacombs and the dungeon whose sulfur pools hold `Env_SulfurPool_DoT`.
-const DEFAULT_EFFECT_AREA_LEVELS: [&str; 3] = [
+/// The levels whose effect areas `effect-areas` reads by default: every level of the client
+/// whose chunks place some.
+const DEFAULT_EFFECT_AREA_LEVELS: [&str; 12] = [
     OPEN_WORLD_LEVEL,
     CATACOMB_LEVEL,
     "nw_dungeon_brimstonesands_00",
+    TUTORIAL_LEVEL,
+    "nw_battleroyale_01",
+    "nw_battleroyale_02",
+    "nw_dungeon_cutlasskeys_00",
+    "nw_dungeon_edengrove_00",
+    "nw_dungeon_restlessshores_01",
+    "nw_dungeon_shattermtn_00",
+    "nw_opr_004_trench",
+    "nw_opr_005_vertical",
 ];
 /// The team's design files (admin studio spec section 5).
 const DEFAULT_DESIGN_DIR: &str = "content";
@@ -2171,6 +2181,13 @@ mod tests {
             .find(|argument| argument.get_id() == id)
             .cloned()
             .unwrap_or_else(|| panic!("no argument {id}"))
+    }
+
+    #[test]
+    fn effect_areas_are_read_for_the_tutorial_and_no_level_twice() {
+        let levels = std::collections::BTreeSet::from(DEFAULT_EFFECT_AREA_LEVELS);
+        assert_eq!(levels.len(), DEFAULT_EFFECT_AREA_LEVELS.len());
+        assert!(levels.contains(TUTORIAL_LEVEL));
     }
 
     #[test]

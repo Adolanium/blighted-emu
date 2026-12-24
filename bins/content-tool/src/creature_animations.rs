@@ -349,7 +349,7 @@ pub struct SliceMannequin {
     pub collider_line_mm: Option<[i32; 2]>,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
     pub skin_gatherable: Option<String>,
-    /// Its character definition (lowercase pak path): the first `.cdf` the slice names.
+    /// Its character definition (lowercase pak path, [`shown_character`]).
     pub character: Option<String>,
     /// Its hit volume components ([`slice_hit_volumes`]).
     pub hit_volumes: Vec<SliceHitVolume>,
@@ -437,13 +437,19 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_offset_mm: collider_offset_mm(&all),
         collider_line_mm: collider_line_mm(&all),
         skin_gatherable: skin_gatherable(&all),
-        character: all
-            .iter()
-            .filter_map(|element| string_of(element))
-            .map(|path| path.to_lowercase())
-            .find(|path| path.ends_with(CHARACTER_DEFINITION_SUFFIX)),
+        character: shown_character(&all),
         hit_volumes: slice_hit_volumes(&all),
     })
+}
+
+/// The character definition (lowercase pak path) that the slice elements `all` show: the one an
+/// asset reference names. A character path in plain text beside it may be that of the creature's
+/// template (Observed: the text of `desert_scorpion_medium_nogatherable` names the boar, its
+/// asset reference the scorpion).
+pub(crate) fn shown_character(all: &[&Element]) -> Option<String> {
+    all.iter()
+        .filter_map(|element| asset_hint(&element.value))
+        .find(|hint| hint.ends_with(CHARACTER_DEFINITION_SUFFIX))
 }
 
 /// The hit volume components among the slice elements `all`: those whose filter is
@@ -1283,10 +1289,28 @@ mod tests {
     }
 
     fn grid_reference(hint: &str) -> Element {
+        asset_reference(GRID_FIELD_CRC, hint)
+    }
+
+    /// The asset reference field `field` that names the asset path `hint`.
+    fn asset_reference(field: u32, hint: &str) -> Element {
         let mut value = vec![0; ASSET_HINT_LENGTH_AT];
         value.extend_from_slice(&u64::try_from(hint.len()).expect("short").to_be_bytes());
         value.extend_from_slice(hint.as_bytes());
-        Element::with_value(GRID_FIELD_CRC, value)
+        Element::with_value(field, value)
+    }
+
+    #[test]
+    fn a_slice_shows_the_character_of_its_asset_reference() {
+        const SCORPION_CHARACTER: &str = "Objects/Characters/Scorpion/Scorpion.cdf";
+        let template = text(ASSET_PATH_FIELD, BOAR_CHARACTER);
+        let shown = asset_reference(lowercase_crc32(ASSET_PATH_FIELD), SCORPION_CHARACTER);
+        assert_eq!(
+            shown_character(&[&template, &shown]),
+            Some(SCORPION_CHARACTER.to_lowercase()),
+            "not the template's boar"
+        );
+        assert_eq!(shown_character(&[&template]), None, "no asset reference");
     }
 
     /// A body collider with a collider config takes the config's shape and offset, not its own
@@ -1418,7 +1442,7 @@ mod tests {
                 item,
                 collider("HitVolume", 0.1, HIT_VOLUME_AHEAD_M),
                 collider("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
-                named("element", vec![text(ASSET_PATH_FIELD, BOAR_CHARACTER)]),
+                asset_reference(lowercase_crc32(ASSET_PATH_FIELD), BOAR_CHARACTER),
                 text(ENTITY_NAME_FIELD, GATHERABLE_STATES_ENTITY),
                 gatherable_remains(),
                 Element::with_value(
