@@ -5865,7 +5865,7 @@
               "proof": "none"
             },
             {
-              "check": "Expedition gates work by the level's own rules (2026-12-23, tests): each gate, door, light bridge, portal stone and arena blocker is its own network entity, and the server runs the game's compiled level scripts and the state rules of each object, so a gate opens and closes for the reason the script gives. A level whose gate has no script or state rule keeps the gate in its first state. A live check is open.",
+              "check": "Expedition gates work by the level's own rules (2026-12-23, tests): each gate, door, light bridge, portal stone and arena blocker is its own network entity, and the server runs the game's compiled level scripts and the state rules of each object, so a gate opens and closes for the reason the script gives. A level without a script has its gates open. A live check is open.",
               "proof": "tests"
             },
             {
@@ -5881,7 +5881,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: the expedition tasks that wait for no trigger area (encounter ends, interactions and events the client does not get), the gatherables of the score (what retail counts as one is not in the ledgers), and the rules of a gate mined from more than one retail run can disagree (the pressure plates of two levels).",
+              "check": "Open: the gatherables of the score (what retail counts as one is not in the ledgers).",
               "proof": "none"
             },
             {
@@ -5941,7 +5941,11 @@
               "proof": "tests"
             },
             {
-              "check": "Not made: 89 task steps show the client no event of their own (they end with the next task), and some task objects of five expeditions have no server entity yet.",
+              "check": "The level's own script now drives a run (2026-12-24, tests): its tasks, when each fight comes, the flags and effects of the players, script teleports, what a player carries, and the end of the run. A test player goes through all 12 expeditions (normal and mutated), the solo trials and the Monarch's Bluffs raid to the end. A live check is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not made: the Cutlass Keys raid runs without its level script, with every gate open. That script waits for the small scripts of 12 objects (two glyph pillars, seven fountains, three maze pieces), which the server does not run yet.",
               "proof": "none"
             },
             {
