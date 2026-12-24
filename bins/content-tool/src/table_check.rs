@@ -65,8 +65,16 @@ pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
     ("level-doors", Some("doors"), "capital"),
 ];
 
+/// The lists whose ids may repeat under another parent row: table, list key, parent key.
+const PARENT_KEYS: &[(&str, &str, &str)] = &[("spell-slices", "spells", "parent")];
+
 /// The tables whose positions are offsets from a tile or map origin, not world places.
 pub const LOCAL_OFFSET_TABLES: &[&str] = &["catacomb-tiles", "outpost-structures"];
+
+/// The lists whose rows can lie off the map: table, list key. A script's named place can be a
+/// folder entity of the script slice, put anywhere (Observed: `Encounters` of the dunwood level
+/// at y -451).
+const OFF_MAP_LISTS: &[(&str, &str)] = &[("dungeon-gates", "places")];
 
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,7 +246,7 @@ pub fn check_tables(layout: &ContentLayout) -> TableReport {
     for table in &loaded {
         check_unique(table.name, &table.file, &table.value, &mut report);
         if !LOCAL_OFFSET_TABLES.contains(&table.name) {
-            check_positions(&table.file, &table.value, &mut report);
+            check_positions(table.name, &table.file, &table.value, &mut report);
         }
     }
     check_references(&loaded, &level_folders(layout), &mut report);
@@ -319,10 +327,21 @@ fn rows_of<'a>(value: &'a Value, list: Option<&str>) -> &'a [Value] {
 pub fn check_unique(name: &str, file: &str, value: &Value, report: &mut TableReport) {
     for (_, list, key) in UNIQUE_IDS.iter().filter(|(table, _, _)| *table == name) {
         let list_name = list.unwrap_or("rows");
+        let parent = PARENT_KEYS
+            .iter()
+            .find(|(table, of, _)| *table == name && *of == list_name)
+            .map(|(_, _, parent)| *parent);
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for row in rows_of(value, *list) {
             match row.get(*key) {
-                Some(id) if !id.is_null() => *seen.entry(id.to_string()).or_default() += 1,
+                Some(id) if !id.is_null() => {
+                    let under = parent.and_then(|parent| row.get(parent));
+                    let shown = match under {
+                        Some(parent) => format!("{id} of parent {parent}"),
+                        None => id.to_string(),
+                    };
+                    *seen.entry(shown).or_default() += 1;
+                }
                 _ => report.add(
                     Severity::Error,
                     file,
@@ -389,10 +408,15 @@ fn positions(value: &Value, path: &mut String, out: &mut Vec<Position>) {
     }
 }
 
-/// Each position of `value` lies in the open world map.
-pub fn check_positions(file: &str, value: &Value, report: &mut TableReport) {
+/// Each position of `value`, the table `name`, lies in the open world map, but for the
+/// [`OFF_MAP_LISTS`].
+pub fn check_positions(name: &str, file: &str, value: &Value, report: &mut TableReport) {
     let mut found = Vec::new();
     positions(value, &mut String::new(), &mut found);
+    for (_, list) in OFF_MAP_LISTS.iter().filter(|(table, _)| *table == name) {
+        let rows = format!(".{list}[");
+        found.retain(|(path, _, _)| !path.contains(&rows));
+    }
     report.positions_checked += found.len();
     for (path, [x, y, z], has_height) in found {
         let east_north = (0.0..=OPEN_WORLD_M).contains(&x) && (0.0..=OPEN_WORLD_M).contains(&y);
@@ -523,9 +547,33 @@ mod tests {
             "volumes": [{"place": [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, 6.0], [0.0, 0.0, 1.0, 7.0]]}],
             "tiers": [{"x": 99999.0, "y": 10.0}]
         });
-        check_positions("levels/x/doors.json", &value, &mut report);
+        check_positions("level-doors", "levels/x/doors.json", &value, &mut report);
         assert_eq!(report.positions_checked, 4);
         assert_eq!(errors(&report, "position"), 3);
+    }
+
+    #[test]
+    fn a_script_s_place_can_lie_off_the_map_and_a_gate_cannot() {
+        let mut report = TableReport::default();
+        let row = json!([{"position": [100.0, -451.0, -97.0]}]);
+        let value = json!({"levels": [{"places": row, "gates": row}]});
+        check_positions("dungeon-gates", "gates.json", &value, &mut report);
+        assert_eq!(errors(&report, "position"), 1);
+    }
+
+    #[test]
+    fn a_spell_has_one_slice_under_each_parent() {
+        let mut report = TableReport::default();
+        let value = json!({"spells": [
+            {"spell": 7, "parent": 1},
+            {"spell": 7, "parent": 2},
+            {"spell": 7},
+        ]});
+        check_unique("spell-slices", "spells.json", &value, &mut report);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        let value = json!({"spells": [{"spell": 7, "parent": 1}, {"spell": 7, "parent": 1}]});
+        check_unique("spell-slices", "spells.json", &value, &mut report);
+        assert_eq!(errors(&report, "unique"), 1);
     }
 
     #[test]
