@@ -320,7 +320,7 @@ pub(super) fn muzzle_of(from: Position) -> Position {
 /// the terrain within `range_m`: the walk ([`ground_along_path`]) finds the step under the
 /// terrain, and halving the step before it finds the entry point; `None` when the path stays
 /// above it.
-fn terrain_entry_along(
+pub(super) fn terrain_entry_along(
     ground: &dyn Ground,
     range_m: f32,
     path: impl Fn(f32) -> Position,

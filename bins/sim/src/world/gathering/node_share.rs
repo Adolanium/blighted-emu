@@ -11,6 +11,10 @@
 //! message only goes to a sim that owns ground near the node ([`Cells::sims_near`]), and those are
 //! all of one layer, so no state goes from layer to layer.
 //!
+//! A cannon's ball goes the same way: the harvest time is in the message, so each sim fires its
+//! own ball at that time for its own players ([`super::wall_cannon`]). A sim that hears of the use
+//! after the shot shows none.
+//!
 //! [`Cells::sims_near`]: super::super::layer::Cells::sims_near
 
 use nw_bus::{NodeNews, SharedNode, SharedNodeState};

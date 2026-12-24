@@ -4333,6 +4333,10 @@
               "proof": "tests"
             },
             {
+              "check": "The Fire Cannon of a cave wall shoots a cannonball that the players near it see (2026-12-24, tests). The start of the timeline, the shot, the ball's state and the place where it hits are checked against retail recordings of four cannons. For the two other cannons on the map the ball's way comes from the game's files alone. Not done: whether the ball hurts a player is not known, so it hurts nobody.",
+              "proof": "tests"
+            },
+            {
               "check": "After the cannons fire, a player walks into the cave through the north wall's gap and out through the south wall's gap. Played live on 2026-12-23 with a map border through the cave: the two cannons were fired on two different sims, and no wall held the player. An earlier run that day failed there, because the second sim never heard of the shot.",
               "proof": "live"
             },

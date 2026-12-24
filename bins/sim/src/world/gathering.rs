@@ -8,7 +8,7 @@
 //! holds its states in other slots and has a server timeline: at the gather's end its card shows
 //! it Depleted, and then the timeline plays, which fires the cannon and breaks the wall (seen live on
 //! 2026-11-12 with both cannons), the timeline stops at its end 30 s later, and the cannon grows
-//! back after its respawn time ([`wall_cannon`]).
+//! back after its respawn time ([`wall_cannon`]: the timeline and the ball).
 //!
 //! A gather with a tool runs for the gatherable's `BaseGatherTime` over the gather efficiency:
 //! the tool's (`MinGatherEFF` to `MaxGatherEFF` over its gear score range) plus the gathering
@@ -1427,6 +1427,7 @@ impl SimWorld {
     /// instance change goes there in the next tick.
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
         self.nodes.tick(now_ms);
+        self.cannon_shots_due(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
         let (mobs, objects) = (&self.mobs, &self.encounter_objects);
@@ -2523,11 +2524,13 @@ impl Node {
         self.last_change = NodeChange::Timeline;
     }
 
-    /// Its timeline does what is due at `now_ms`.
-    fn step_timeline(&mut self, now_ms: u64) {
+    /// Its timeline does what is due at `now_ms`; whether it fires the cannon.
+    fn step_timeline(&mut self, now_ms: u64) -> bool {
+        let mut fires = false;
         while let Some(step) = self.timeline.as_mut().and_then(|play| play.step(now_ms)) {
             match step {
                 CannonStep::Show => self.timeline_changed(),
+                CannonStep::Fire => fires = true,
                 CannonStep::End => {
                     self.timeline = None;
                     self.timeline_played = true;
@@ -2535,6 +2538,7 @@ impl Node {
                 }
             }
         }
+        fires
     }
 
     /// Its interactor count changed: a new version that sets the count alone.
@@ -2798,6 +2802,9 @@ pub(super) struct Nodes {
     /// How each node turned since the level collision last took them ([`Self::take_turned`]):
     /// its entity's solids follow ([`SimWorld::entity_turned`]).
     turned: Vec<([u8; RAW_ID_LEN], NodeTurn)>,
+    /// The Fire Cannons whose timeline fired them since [`Self::take_fired`]: the node's id and
+    /// its level gatherable point.
+    fired: Vec<([u8; RAW_ID_LEN], usize)>,
 }
 
 impl Nodes {
@@ -3024,11 +3031,18 @@ impl Nodes {
         std::mem::take(&mut self.turned)
     }
 
+    /// The Fire Cannons that their timelines fired since the last call.
+    fn take_fired(&mut self) -> Vec<([u8; RAW_ID_LEN], usize)> {
+        std::mem::take(&mut self.fired)
+    }
+
     /// The depleted nodes whose time came at `now_ms` grow back, and the Fire Cannon timelines
     /// do what is due.
     pub(super) fn tick(&mut self, now_ms: u64) {
         for node in &mut self.nodes {
-            node.step_timeline(now_ms);
+            if node.step_timeline(now_ms) {
+                self.fired.push((node.gde_ref, node.point));
+            }
             if node.respawn_at_ms.is_some_and(|at| now_ms >= at) {
                 node.grow();
                 self.turned.push((node.gde_ref, NodeTurn::GrewBack));

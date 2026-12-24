@@ -1818,6 +1818,8 @@ pub struct SimWorld {
     ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
+    /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
+    cannon_balls: Vec<gathering::wall_cannon::FlyingBall>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
     /// The arena match of this instance sim ([`arena_match`]).
@@ -2082,6 +2084,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
             live_shots: Vec::new(),
+            cannon_balls: Vec::new(),
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
