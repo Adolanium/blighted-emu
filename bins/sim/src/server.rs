@@ -63,6 +63,7 @@ use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
+use nw_messages::social::group_calls::START_ABANDON_VOTE_TYPE_INDEX;
 use nw_messages::social::{PlayerCall, SocialCall};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
@@ -3089,6 +3090,8 @@ pub fn client_message(
                 // A leave in a war's instance leaves the war (`world::war_fight`).
                 None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
                     && world.leave_war(connection) => {}
+                None if index == START_ABANDON_VOTE_TYPE_INDEX
+                    && !world.may_abandon_run(connection) => {}
                 None => {
                     if let Some(Ok((
                         _,

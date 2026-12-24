@@ -15,6 +15,7 @@
 //! its own header in front ([`push_envelope`]).
 
 pub mod chat;
+pub mod group_calls;
 pub mod group_data;
 pub mod group_finder;
 pub mod groups;
@@ -112,6 +113,8 @@ pub enum SocialCall {
     Group(GroupCall),
     /// A Group Finder call.
     GroupFinder(GroupFinderCall),
+    /// A direct invite into a listing, or a call of the vote to leave a match.
+    Groups(group_calls::GroupsCall),
     /// A company call.
     Guild(GuildCall),
     /// A voice-chat call.
@@ -150,6 +153,9 @@ impl SocialCall {
         if !Self::is_call(type_index) {
             return None;
         }
+        if let Some(call) = group_calls::GroupsCall::decode(type_index, body) {
+            return Some(call.map(|call| (call.header(), Self::Groups(call))));
+        }
         let mut reader = Reader::new(body);
         let header = match FacetHeader::read(&mut reader) {
             Ok(header) => header,
@@ -169,6 +175,7 @@ impl SocialCall {
             Self::Player(call) => call.type_index(),
             Self::Group(call) => call.type_index(),
             Self::GroupFinder(call) => call.type_index(),
+            Self::Groups(call) => call.type_index(),
             Self::Guild(call) => call.type_index(),
             Self::Voice(call) => call.type_index(),
             Self::War(call) => call.type_index(),
@@ -187,6 +194,8 @@ impl SocialCall {
             Self::Player(call) => call.encode(header),
             Self::Group(call) => call.encode(header),
             Self::GroupFinder(call) => call.encode(header),
+            // it holds its own header
+            Self::Groups(call) => call.encode(),
             Self::Guild(call) => call.encode(header),
             Self::Voice(call) => call.encode(header),
             Self::War(call) => {
@@ -204,6 +213,7 @@ impl SocialCall {
             || players::CALL_TYPES.contains(&type_index)
             || groups::CALL_TYPES.contains(&type_index)
             || group_finder::CALL_TYPES.contains(&type_index)
+            || group_calls::CALL_TYPES.contains(&type_index)
             || guilds::CALL_TYPES.contains(&type_index)
             || voice::CALL_TYPES.contains(&type_index)
             || war_requests::CALL_TYPES.contains(&type_index)
@@ -221,6 +231,8 @@ pub enum SocialPush {
     Group(groups::GroupPush),
     /// A Group Finder push.
     GroupFinder(group_finder::GroupFinderPush),
+    /// A push of the vote to leave a match.
+    Abandon(group_calls::AbandonPush),
     /// A company push.
     Guild(guilds::GuildPush),
     /// A voice-chat push.
@@ -237,6 +249,7 @@ impl SocialPush {
             Self::Player(push) => push.type_index(),
             Self::Group(push) => push.type_index(),
             Self::GroupFinder(push) => push.type_index(),
+            Self::Abandon(push) => push.type_index(),
             Self::Guild(push) => push.type_index(),
             Self::Voice(push) => push.type_index(),
             Self::War(push) => push.type_index(),
@@ -250,6 +263,7 @@ impl SocialPush {
             Self::Player(_) => SocialFacet::Social,
             Self::Group(_) => SocialFacet::Groups,
             Self::GroupFinder(_) => SocialFacet::Groups,
+            Self::Abandon(_) => SocialFacet::Groups,
             Self::Guild(_) => SocialFacet::Guilds,
             Self::Voice(_) => SocialFacet::VoiceChat,
             Self::War(_) => SocialFacet::Social,
@@ -268,6 +282,7 @@ impl SocialPush {
             Self::Player(push) => push.write(&mut writer)?,
             Self::Group(push) => push.write(&mut writer)?,
             Self::GroupFinder(push) => push.write(&mut writer)?,
+            Self::Abandon(push) => push.write(&mut writer)?,
             Self::Guild(push) => push.write(&mut writer)?,
             Self::Voice(push) => push.write(&mut writer)?,
             Self::War(push) => push.write(&mut writer),
@@ -301,6 +316,8 @@ impl SocialPush {
             push.map(Self::Group)
         } else if let Some(push) = group_finder::GroupFinderPush::read(type_index, &mut reader) {
             push.map(Self::GroupFinder)
+        } else if let Some(push) = group_calls::AbandonPush::read(type_index, &mut reader) {
+            push.map(Self::Abandon)
         } else if let Some(push) = guilds::GuildPush::read(type_index, &mut reader) {
             push.map(Self::Guild)
         } else if let Some(push) = war_requests::WarPush::read(type_index, &mut reader) {

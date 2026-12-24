@@ -614,6 +614,13 @@ impl Loop {
                         .raid_invite_answers
                         .push(answer);
                 }
+                Effect::RunAbandoned { sim, raid } => {
+                    self.pending
+                        .entry(sim)
+                        .or_default()
+                        .abandoned_runs
+                        .push(raid);
+                }
                 Effect::Store(op) => self.queue_store(StoreJob::Op(op)).await,
                 Effect::Report(pending) => {
                     let bus = self.bus.clone();

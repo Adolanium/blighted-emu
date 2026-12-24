@@ -405,8 +405,9 @@ impl SimWorld {
     /// the next own bundle, the group entities into the players' entities, and the paid territory
     /// upkeep answers into the claims and the desks ([`SimWorld::upkeep_answered`]), the town
     /// project answers into the boards ([`SimWorld::project_answered`]), and the raid
-    /// invite answers into the war moves ([`SimWorld::raid_invites_answered`]). A player that is
-    /// not here is skipped.
+    /// invite answers into the war moves ([`SimWorld::raid_invites_answered`]); a run whose
+    /// players voted to leave it is to close ([`SimWorld::run_abandoned`]). A player that is not
+    /// here is skipped.
     pub fn apply_social_states(&mut self, deliveries: &SocialDeliveries) {
         if !deliveries.upkeep_answers.is_empty() {
             self.upkeep_answered(&deliveries.upkeep_answers);
@@ -419,6 +420,9 @@ impl SimWorld {
         }
         if !deliveries.raid_invite_answers.is_empty() {
             self.raid_invites_answered(&deliveries.raid_invite_answers);
+        }
+        for raid in &deliveries.abandoned_runs {
+            self.run_abandoned(*raid);
         }
         for delivery in &deliveries.own_states {
             self.apply_own_state(delivery);

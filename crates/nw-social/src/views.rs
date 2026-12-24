@@ -82,6 +82,8 @@ struct GroupsView {
     group_finder_group_id: [u8; 16],
     /// Whether the player created its Group Finder lobby.
     group_finder_creator: bool,
+    /// When the player may start its next vote to leave a match ([`crate::abandon_votes`]).
+    next_abandon_vote_ns: Option<u64>,
     inbound: Vec<GroupInviteData>,
     outbound: Vec<GroupInviteData>,
 }
@@ -195,7 +197,8 @@ impl SocialWorld {
             | Effect::GroupFinderEntity { .. }
             | Effect::RaidEntity { .. }
             | Effect::UpkeepAnswered { .. }
-            | Effect::RaidInviteAnswered { .. } => Vec::new(),
+            | Effect::RaidInviteAnswered { .. }
+            | Effect::RunAbandoned { .. } => Vec::new(),
         }
     }
 
@@ -290,6 +293,7 @@ impl SocialWorld {
                     version: Some(version),
                     elements: groups.outbound.clone(),
                 }),
+                next_abandon_vote_ns: groups.next_abandon_vote_ns,
                 ..GroupsState::default()
             };
             out.extend(own(character, SocialStateKind::Groups, |w| state.write(w)));
@@ -504,6 +508,7 @@ impl SocialWorld {
                 .group_finder_lobby_of(character)
                 .map_or(NO_ID, |id| *id.as_bytes()),
             group_finder_creator: self.is_group_finder_creator(character),
+            next_abandon_vote_ns: self.next_abandon_vote_ns(character),
             inbound,
             outbound: pick(false),
         }

@@ -321,23 +321,34 @@ impl SimWorld {
         participant: &MatchParticipant,
         list_version: u64,
     ) {
-        self.send_group_push(
+        self.send_mode_completed(
             entity,
             participant.number,
-            GroupPush::SiegeWarfareCompleted {
-                value: MODE_COMPLETED_VALUE,
-            },
-        );
-        self.send_group_push(
-            entity,
-            participant.number,
-            GroupPush::MemberRemoved {
-                character: CharacterRef(Some(participant.character)),
-                reason: REMOVED_LEFT,
-            },
+            participant.character,
+            MODE_COMPLETED_VALUE,
         );
         self.put_participant_state(entity, left_state(list_version));
         self.put_affiliations(entity, list_version, Vec::new());
+    }
+
+    /// Sends player `entity` (`number`, raw character id `character`) that its game mode ended
+    /// for it: the 3455 with `value`, then the 5283 of its own member.
+    pub(super) fn send_mode_completed(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        character: [u8; RAW_ID_LEN],
+        value: u32,
+    ) {
+        self.send_group_push(entity, number, GroupPush::SiegeWarfareCompleted { value });
+        self.send_group_push(
+            entity,
+            number,
+            GroupPush::MemberRemoved {
+                character: CharacterRef(Some(character)),
+                reason: REMOVED_LEFT,
+            },
+        );
     }
 
     /// Places a game mode entity with the state `state` at `position`: its `GdeRef` is made in

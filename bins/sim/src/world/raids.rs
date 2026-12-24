@@ -131,6 +131,16 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
     }
 }
 
+/// The raid of the expedition or catacombs run `instance` (module doc).
+pub(super) fn run_raid_spec(instance: Uuid) -> RaidSpec {
+    raid_spec(
+        instance,
+        RAID_ID_BASE,
+        RAID_TYPE_GAME_MODE,
+        NO_OPPOSING_RAID,
+    )
+}
+
 impl SimWorld {
     /// The inputs for the social service since the last call: the raid joins, leaves and
     /// invites, and the game masters' companies ([`super::gm_chat`]).
@@ -343,7 +353,7 @@ impl SimWorld {
         if !runs_raid {
             return;
         }
-        let spec = raid_spec(id, RAID_ID_BASE, RAID_TYPE_GAME_MODE, NO_OPPOSING_RAID);
+        let spec = run_raid_spec(id);
         let last_group = u8::try_from(spec.groups.len().saturating_sub(1)).unwrap_or(u8::MAX);
         let seated = self.raids.run_groups.len() / GROUP_SIZE;
         let next = u8::try_from(seated).unwrap_or(u8::MAX).min(last_group);
@@ -701,12 +711,7 @@ mod tests {
     #[test]
     fn run_players_join_the_instance_raid_five_to_a_group() {
         let (mut world, instance) = run_world();
-        let spec = raid_spec(
-            instance,
-            RAID_ID_BASE,
-            RAID_TYPE_GAME_MODE,
-            NO_OPPOSING_RAID,
-        );
+        let spec = run_raid_spec(instance);
         let joins: Vec<(RaidSpec, u8)> = world
             .take_social_inputs()
             .into_iter()

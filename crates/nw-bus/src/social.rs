@@ -28,6 +28,8 @@
 //! - Before a war's move, the sim of a roster player asks the service to invite it into its
 //!   side's raid ([`SocialInput::RaidInvite`]); the service tells that sim the player's answer
 //!   ([`SocialDeliveries::raid_invite_answers`]), and the sim moves it in when it accepted.
+//! - The members of an expedition's raid vote to leave it; the service tells their sim when the
+//!   vote passed ([`SocialDeliveries::abandoned_runs`]), and the sim closes the run.
 //! - For a player report, the service asks the sims of the reporter and of the reported player
 //!   for the player's place and its last refused actions ([`ReportProofQuery`] on
 //!   [`crate::subject::sim_report_proof`], request/reply).
@@ -480,6 +482,10 @@ pub struct SocialDeliveries {
     /// The answers of this sim's players to the raid invites it asked for.
     #[serde(default)]
     pub raid_invite_answers: Vec<RaidInviteAnswer>,
+    /// The raid entity ids of the matches whose members voted to leave them; the sim that runs
+    /// one closes it.
+    #[serde(default)]
+    pub abandoned_runs: Vec<[u8; 16]>,
     /// The service's answers to the town project starts and cancels of this sim's players.
     #[serde(default)]
     pub project_answers: Vec<TownProjectAnswer>,
@@ -712,6 +718,7 @@ mod tests {
                 activity: Uuid::from_u128(4),
                 accepted: true,
             }],
+            abandoned_runs: vec![[9; 16]],
             project_answers: vec![TownProjectAnswer {
                 character,
                 territory: 6,

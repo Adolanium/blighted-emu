@@ -52,8 +52,7 @@ use nw_messages::buildables::OwnerIdentification;
 use nw_messages::facet::FacetHeader;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
-use nw_messages::social::groups::REMOVED_LEFT;
-use nw_messages::social::{CharacterRef, GroupPush};
+use nw_messages::social::GroupPush;
 use nw_messages::war::WarServerMsg;
 use nw_messages::war_states::{
     CAPTURE_POINT_CAPTURING, CAPTURE_POINT_FLAG, CAPTURE_POINT_LOCKED, CAPTURE_POINT_OPEN,
@@ -715,21 +714,7 @@ impl SimWorld {
         else {
             return;
         };
-        self.send_group_push(
-            entity,
-            number,
-            GroupPush::SiegeWarfareCompleted {
-                value: COMPLETED_VALUE,
-            },
-        );
-        self.send_group_push(
-            entity,
-            number,
-            GroupPush::MemberRemoved {
-                character: CharacterRef(Some(*character.as_bytes())),
-                reason: REMOVED_LEFT,
-            },
-        );
+        self.send_mode_completed(entity, number, *character.as_bytes(), COMPLETED_VALUE);
     }
 
     /// A player arrived in the war instance: after the start it gets the 3454 and the 4062s

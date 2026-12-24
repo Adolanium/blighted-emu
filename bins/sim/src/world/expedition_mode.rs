@@ -142,6 +142,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
 use nw_content::afflictions::AfflictionGain;
 use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceKind;
@@ -167,6 +168,7 @@ use super::game_mode_entity::{
 };
 use super::gates::merge_members;
 use super::level_scripts::Roster;
+use super::raids::run_raid_spec;
 use super::spell_areas::SpellArea;
 use super::status_effects::Application;
 use super::trial_scripts::shields_cutscenes;
@@ -216,6 +218,10 @@ const DUNGEON_TIMEOUT_MS: u64 = 10_800_000;
 const TIME_LIMIT: u32 = 0x8f0e_9156;
 /// `TimerThresholdDefault` of every dungeon of build 25810808, ms.
 const TIME_LIMIT_MS: u64 = 600_000;
+/// How long after its players voted to leave it a run closes, ms (Observed: 10.0 s, `CAP-0029`).
+const ABANDONED_CLOSE_MS: u64 = 10_000;
+/// The 3455 value of a run its players voted to leave (Observed, `CAP-0029`).
+const ABANDONED_VALUE: u32 = 5;
 /// `timeToBeat` (the client's `mprogress.luac` names it).
 const TIME_TO_BEAT: u32 = 0x01e4_da88;
 /// The value that holds the time to beat with `timeToBeat` at the entry (name Unknown).
@@ -423,6 +429,8 @@ pub(crate) struct ExpeditionMode {
     timers: Vec<Keyed>,
     /// When the `TimeLimit` timer ends (server ms), while it runs.
     time_limit_ends_ms: Option<u64>,
+    /// When the run closes (server ms) once its players voted to leave it.
+    abandoned_closes_ms: Option<u64>,
     /// Its values as they stand.
     values: Vec<Keyed>,
     /// The run's score and times.
@@ -725,6 +733,7 @@ impl SimWorld {
                 version: FIRST_LIST_VERSION,
                 timers,
                 time_limit_ends_ms: Some(time_limit_ends_ms),
+                abandoned_closes_ms: None,
                 values,
                 score: RunScore::default(),
                 done: 0,
@@ -952,7 +961,8 @@ impl SimWorld {
     }
 
     /// One tick of this sim's expedition: the participants' statuses and what they count, the
-    /// run's clock, the `TimeLimit` timer, and the curse meter (module text).
+    /// run's clock, the `TimeLimit` timer, the curse meter (module text), and the close of a run
+    /// its players voted to leave ([`Self::run_abandoned`]).
     pub(super) fn tick_expedition_mode(&mut self) {
         if self.expedition().is_none() {
             return;
@@ -966,6 +976,64 @@ impl SimWorld {
         self.end_time_limit();
         self.tick_run_curse();
         self.tick_curse_chain();
+        self.close_abandoned_run();
+    }
+
+    /// Whether the player of `connection` may start a vote to leave its run
+    /// (`nw_messages::social::group_calls`): in an expedition whose run has not ended (Inferred:
+    /// the `UpdateDungeon` of `mapmenu.luac` shows the vote; an ended run leaves nothing to
+    /// abandon).
+    pub fn may_abandon_run(&self, connection: &ConnectionRef) -> bool {
+        self.by_connection.contains_key(connection)
+            && self.instance_kind() == Some(InstanceKind::Expedition)
+            && self.expedition().is_some_and(|expedition| {
+                !expedition.score.ended && expedition.abandoned_closes_ms.is_none()
+            })
+    }
+
+    /// The members of raid entity `raid` voted to leave their run: this sim's expedition closes
+    /// [`ABANDONED_CLOSE_MS`] later when it is the raid's.
+    pub(super) fn run_abandoned(&mut self, raid: [u8; RAW_ID_LEN]) {
+        let closes_ms = self.server_ms.saturating_add(ABANDONED_CLOSE_MS);
+        let runs = self
+            .instance_run
+            .as_ref()
+            .is_some_and(|run| run_raid_spec(run.id()).entity == raid);
+        if let Some(expedition) = self.expedition_mut().filter(|_| runs) {
+            expedition.abandoned_closes_ms.get_or_insert(closes_ms);
+        }
+    }
+
+    /// Closes the run its players voted to leave once its time came: each player gets the 3455
+    /// [`ABANDONED_VALUE`] and the 5283 of its own member, then its loading screen (Observed:
+    /// `CAP-0029`, 10.0 s after the 6304).
+    fn close_abandoned_run(&mut self) {
+        let server_ms = self.server_ms;
+        let due = self.expedition_mut().is_some_and(|expedition| {
+            expedition
+                .abandoned_closes_ms
+                .take_if(|closes_ms| server_ms >= *closes_ms)
+                .is_some()
+        });
+        let Some(instance) = self
+            .instance_run
+            .as_ref()
+            .filter(|_| due)
+            .map(super::instances::InstanceRun::id)
+        else {
+            return;
+        };
+        let leaving: Vec<(Entity, u64, [u8; RAW_ID_LEN])> = self
+            .world
+            .query::<(Entity, &Player)>()
+            .iter(&self.world)
+            .filter(|(_, player)| player.arena.transfer.is_none())
+            .map(|(entity, player)| (entity, player.number, *player.character.as_bytes()))
+            .collect();
+        for (entity, number, character) in leaving {
+            self.send_mode_completed(entity, number, character, ABANDONED_VALUE);
+        }
+        self.close_instance(instance);
     }
 
     /// Sets each participant's status ([`Self::participant_status`]); the count of participants
@@ -1862,7 +1930,7 @@ pub(super) mod tests {
     use crate::world::afflictions::tests::effect_row;
     use crate::world::catacombs::tests::held_state;
     use crate::world::game_mode_entity::PLAYING_STATUS;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, settings, slot};
+    use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, settings, slot};
 
     const PLAYER: u64 = 61;
     const OTHER: u64 = 62;
@@ -2150,6 +2218,76 @@ pub(super) mod tests {
         world.add_instance_member(Uuid::from_u128(INSTANCE), admit.character);
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         world.player_by_number(number).expect("player")
+    }
+
+    /// The type indices sent to player `number` since the last call.
+    fn sent_types(world: &mut SimWorld, number: u64) -> Vec<u64> {
+        let to = connection(number);
+        std::mem::take(&mut world.combat_messages)
+            .iter()
+            .filter(|sent| sent.connection == to)
+            .flat_map(|sent| &sent.envelopes)
+            .filter_map(|bytes| {
+                nw_reflect::Envelope::decode(bytes)
+                    .expect("envelope")
+                    .type_index()
+            })
+            .collect()
+    }
+
+    /// The run closes for every player 10 s after its players' vote passed (retail: 6304, then
+    /// 3455, 5283 and the loading screen 10.0 s later, `CAP-0029`).
+    #[test]
+    fn a_run_its_players_voted_to_leave_closes_ten_seconds_later() {
+        use nw_messages::social::groups::{
+            MEMBER_REMOVED_TYPE_INDEX, SIEGE_WARFARE_COMPLETED_TYPE_INDEX,
+        };
+        const OTHER_INSTANCE: u128 = 0xfeed;
+        let mut world = opened();
+        let players = [1, 2].map(|number| arrive(&mut world, number));
+        assert!(world.may_abandon_run(&connection(1)));
+        let voted = |world: &mut SimWorld, instance: u128| {
+            world.apply_social_states(&nw_bus::SocialDeliveries {
+                abandoned_runs: vec![run_raid_spec(Uuid::from_u128(instance)).entity],
+                ..nw_bus::SocialDeliveries::default()
+            });
+        };
+        voted(&mut world, OTHER_INSTANCE);
+        assert!(world.may_abandon_run(&connection(1)), "another run's vote");
+        voted(&mut world, INSTANCE);
+        assert!(!world.may_abandon_run(&connection(1)), "it passed already");
+        let leaves = |world: &SimWorld| {
+            players.map(|player| {
+                world
+                    .world
+                    .get::<Player>(player)
+                    .is_some_and(|player| player.arena.transfer.is_some())
+            })
+        };
+        world.server_ms += ABANDONED_CLOSE_MS - 1;
+        world.tick_expedition_mode();
+        assert_eq!(leaves(&world), [false; 2], "not before its time");
+        world.combat_messages.clear();
+        world.server_ms += 1;
+        world.tick_expedition_mode();
+        assert_eq!(leaves(&world), [true; 2]);
+        let sent = sent_types(&mut world, 2);
+        assert_eq!(
+            sent[..2],
+            [
+                SIEGE_WARFARE_COMPLETED_TYPE_INDEX,
+                MEMBER_REMOVED_TYPE_INDEX
+            ]
+        );
+        assert!(sent.len() > 2, "its loading screen: {sent:?}");
+    }
+
+    #[test]
+    fn no_vote_to_leave_starts_in_an_ended_run() {
+        let mut world = opened();
+        arrive(&mut world, 1);
+        world.complete_expedition_run();
+        assert!(!world.may_abandon_run(&connection(1)));
     }
 
     fn mode_entity(world: &SimWorld) -> u64 {

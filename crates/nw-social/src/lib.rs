@@ -6,6 +6,7 @@
 //! stored ([`Effect::Store`]). The state takes inputs and gives [`Effect`]s, so it runs without
 //! NATS or PostgreSQL in tests.
 
+mod abandon_votes;
 mod chat;
 mod companies;
 pub mod effects;
