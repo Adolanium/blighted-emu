@@ -229,8 +229,6 @@ pub enum Source {
     Retail,
     /// Made by `content-tool` from the install (`NW_GAME_DIR`).
     Install,
-    /// Capture-made: recorded retail play, no install holds this data.
-    Pack,
     /// Made from other content files (and the install; the AI data also reads `Server.pak`).
     Derived,
     /// The design merge (`just design`): the retail files with the design files over them.
@@ -243,7 +241,6 @@ impl Source {
         match self {
             Self::Retail => "retail",
             Self::Install => "install",
-            Self::Pack => "capture",
             Self::Derived => "derived",
             Self::Merged => "merged",
         }
@@ -343,7 +340,7 @@ content_files! {
     /// The territory shapes of a level.
     TERRITORY_AREAS: LevelFile = "territory-areas", Levels, "territory-areas.json", Scope::Level, Install;
     /// The tutorial's level entities.
-    FTUE_ENTITIES: BuildFile = "ftue-entities", Levels, "entities.json", Scope::FixedLevel(TUTORIAL_LEVEL), Pack;
+    FTUE_ENTITIES: BuildFile = "ftue-entities", Levels, "entities.json", Scope::FixedLevel(TUTORIAL_LEVEL), Install;
     /// The weapon stances' basic attacks.
     PLAYER_ATTACKS: BuildFile = "player-attacks", Combat, "player-attacks.json", Scope::Build, Install;
     /// The weapon abilities.
@@ -378,8 +375,6 @@ content_files! {
     DUNGEON_SCRIPTS: BuildFile = "dungeon-scripts", Instances, "dungeon-scripts.json", Scope::Build, Derived;
     /// The gates, doors and blockers of every instance level.
     DUNGEON_GATES: BuildFile = "dungeon-gates", Instances, "dungeon-gates.json", Scope::Build, Install;
-    /// When each gate opens.
-    DUNGEON_GATE_RULES: BuildFile = "dungeon-gate-rules", Instances, "dungeon-gate-rules.json", Scope::Build, Pack;
     /// The runs each dungeon entrance shows.
     DUNGEON_ENTRANCES: BuildFile = "dungeon-entrances", Instances, "dungeon-entrances.json", Scope::Build, Install;
     /// The catacombs tile variations.
@@ -555,6 +550,8 @@ pub enum Step {
     EncounterSlices,
     /// `dungeon-entrances`.
     DungeonEntrances,
+    /// `ftue-entities`.
+    FtueEntities,
     /// `effect-areas`.
     EffectAreas,
     /// `ai-data`.
@@ -581,21 +578,6 @@ pub struct StepSpec {
 }
 
 impl StepSpec {
-    /// True when the step makes a derived file (`content-tool content build --derived`).
-    pub fn is_derived(&self) -> bool {
-        self.outputs
-            .iter()
-            .any(|output| output.file().source == Source::Derived)
-    }
-
-    /// The step's input files of source [`Source::Pack`].
-    pub fn pack_inputs(&self) -> impl Iterator<Item = &'static ContentFile> {
-        self.inputs
-            .iter()
-            .map(|input| input.file())
-            .filter(|file| file.source == Source::Pack)
-    }
-
     /// The levels of the step's level files: its named levels, or the levels that have a retail
     /// world file in `layout` for a step of every level.
     ///
@@ -647,7 +629,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 48] = [
+pub const STEPS: [StepSpec; 49] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -1022,6 +1004,13 @@ pub const STEPS: [StepSpec; 48] = [
         &[],
     ),
     install_step(
+        Step::FtueEntities,
+        "ftue-entities",
+        StepLevels::None,
+        &[StepFile::Build(FTUE_ENTITIES)],
+        &[StepFile::Build(BUNDLE)],
+    ),
+    install_step(
         Step::EffectAreas,
         "effect-areas",
         StepLevels::None,
@@ -1038,14 +1027,6 @@ pub const STEPS: [StepSpec; 48] = [
         needs_server_pak: true,
     },
 ];
-
-/// The pack tables: the capture-made files, in registry order.
-pub fn pack_files() -> impl Iterator<Item = &'static ContentFile> {
-    FILES
-        .iter()
-        .copied()
-        .filter(|file| file.source == Source::Pack)
-}
 
 /// One content file at one level (`level` is `None` for a file per build).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1655,13 +1636,12 @@ mod tests {
     }
 
     #[test]
-    fn every_step_input_is_made_before_it_or_comes_from_the_pack() {
+    fn every_step_input_is_made_before_it() {
         for (index, step) in STEPS.iter().enumerate() {
             for input in step.inputs {
                 let file = input.file();
                 assert!(
-                    file.source == Source::Pack
-                        || STEPS[..index].iter().any(|before| before.makes(file)),
+                    STEPS[..index].iter().any(|before| before.makes(file)),
                     "{} reads {}",
                     step.command,
                     file.name
@@ -1671,14 +1651,9 @@ mod tests {
     }
 
     #[test]
-    fn every_file_but_the_pack_tables_has_a_step() {
+    fn every_file_has_a_step() {
         for file in FILES {
-            assert_eq!(
-                STEPS.iter().any(|step| step.makes(file)),
-                file.source != Source::Pack,
-                "{}",
-                file.name
-            );
+            assert!(STEPS.iter().any(|step| step.makes(file)), "{}", file.name);
         }
     }
 

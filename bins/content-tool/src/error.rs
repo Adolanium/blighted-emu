@@ -17,7 +17,6 @@ use crate::combat::NwdbError;
 use crate::creature_animations::CreatureAnimationsError;
 use crate::dungeon_scripts::DungeonScriptsBuildError;
 use crate::effect_areas::EffectAreasBuildError;
-use crate::ftue_entities::FtueEntitiesError;
 use crate::level_doors::LevelDoorsBuildError;
 use crate::map_tiles::MapTilesError;
 use crate::mob_prefabs::MobPrefabsError;
@@ -25,6 +24,7 @@ use crate::quest_volumes::QuestVolumesBuildError;
 use crate::roads::RoadsError;
 use crate::source::SourceError;
 use crate::territory_areas::TerritoryAreasBuildError;
+use crate::tutorial_entities::TutorialEntitiesError;
 use crate::water::WaterError;
 use crate::world::WorldBuildError;
 use nw_capture::CaptureError;
@@ -238,7 +238,7 @@ pub enum ToolError {
     PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
-    FtueEntities(#[from] FtueEntitiesError),
+    TutorialEntities(#[from] TutorialEntitiesError),
     /// The AI data build failed.
     #[error(transparent)]
     AiData(#[from] AiDataError),
@@ -294,19 +294,6 @@ pub enum ToolError {
         /// The layout path that is taken.
         path: std::path::PathBuf,
     },
-    /// `content record` names a file that is no pack file of the registry.
-    #[error("content record: {name} is no pack file (a step records its own files)")]
-    NotAPackFile {
-        /// The name given.
-        name: String,
-    },
-    /// `content record` names a pack file that is not in the content folder.
-    #[error("content record: {path} does not exist; nothing was recorded")]
-    PackFileMissing {
-        /// The layout path of the file.
-        path: std::path::PathBuf,
-    },
-
     /// The capture check found decode failures.
     #[error("capture check found {count} decode failures")]
     CaptureFailures {

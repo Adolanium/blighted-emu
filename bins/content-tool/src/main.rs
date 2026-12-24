@@ -29,7 +29,7 @@ use content_tool::collision::{CollisionError, CollisionReport, PakIndex, build_l
 use content_tool::combat::{CombatCheck, DEFAULT_LEVEL, DEFAULT_NWDB_DIR, check, read_nwdb};
 use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
-    content_status, made_from, migrate, plan_migration, record_pack_files,
+    content_status, made_from, migrate, plan_migration,
 };
 use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
 use content_tool::dungeon_entrances::build_dungeon_entrances;
@@ -38,7 +38,6 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::encounter_slices::build_encounter_slices;
 use content_tool::error::ToolError;
-use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::install_build::GameInstall;
 use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::invasion_forts::build_invasion_forts;
@@ -80,6 +79,7 @@ use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
 use content_tool::town_stations::build_town_stations;
+use content_tool::tutorial_entities::{TutorialEntitiesReport, build_tutorial_entities};
 use content_tool::war_forts::build_war_forts;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
@@ -133,10 +133,6 @@ const TYPE_INDEX_FILE: &str = "typeindex.json";
 const TOP_TYPES: usize = 30;
 /// Decode failures printed by `capture-check`.
 const SHOWN_FAILURES: usize = 20;
-/// Unread spawn cards of each kind printed by `ftue-entities`.
-const SHOWN_UNREAD_CARDS: usize = 20;
-/// Members without a reader left out of spawn groups, printed by `ftue-entities`.
-const SHOWN_SKIPPED_MEMBERS: usize = 20;
 /// What `content status` shows when the manifest has no time for a file.
 const NO_TIME: &str = "-";
 
@@ -251,13 +247,6 @@ enum Command {
         #[arg(long, default_value = DEFAULT_NWDB_DIR)]
         nwdb_dir: PathBuf,
     },
-    /// Builds the tutorial entity table (static entities, asset entities and the mobs they name)
-    /// from the capture of a new character's tutorial run (run it under a memory limit, for
-    /// example `ulimit -v 4000000`).
-    FtueEntities {
-        /// The `ledger.bin` file.
-        ledger: PathBuf,
-    },
     /// Prints the level entity traffic of a capture ledger (cards, places, deaths, states of
     /// entities that are no mob, objectives, messages) as TSV lines, to put a retail dungeon run
     /// beside the server's dungeon script. Reads no content file.
@@ -332,6 +321,9 @@ enum Command {
     /// Writes the dungeon entrance file: the entrance state component and the first states of each
     /// instance entrance slice, from the game paks.
     DungeonEntrances,
+    /// Writes the tutorial's entity table: the entities and creatures of the level, and what makes
+    /// each one come, change and go, from the game paks and the merged content bundle.
+    FtueEntities,
     /// Writes the gates file: the gates, doors, switches and arena blockers of every instance
     /// level's script slice, and the replicated entities of its encounter slices, from the game
     /// paks and the merged content bundle.
@@ -495,25 +487,15 @@ impl Command {
 #[derive(Subcommand)]
 enum ContentAction {
     /// Builds every content file in registry order. A file that exists, is in the manifest and
-    /// is newer than its inputs is kept. The capture-made files are never built.
+    /// is newer than its inputs is kept.
     Build {
         /// Builds every file again.
         #[arg(long)]
         rebuild: bool,
-        /// Builds only the tables made from the capture-made ones.
-        #[arg(long)]
-        derived: bool,
     },
     /// Prints every content file with its topic, source, state (ok, old, missing) and when it
     /// was made.
     Status,
-    /// Records capture-made files that a tool outside this program wrote (the capture tools of the
-    /// private tools repository) in the manifest as they are now. A step records its own files.
-    Record {
-        /// The registry names of the files (`content status` lists them as `capture`).
-        #[arg(required = true)]
-        files: Vec<String>,
-    },
     /// Moves an old flat content folder (`<table>-<build>.json`, `retail/`) into the layout:
     /// renames only, a merged file equal to its retail file becomes a hard link to it.
     Migrate {
@@ -1164,6 +1146,11 @@ fn run_step(
             println!("{}: {} slices", report.path.display(), report.slices);
             vec![FileRef::build(DUNGEON_ENTRANCES)]
         }
+        Step::FtueEntities => {
+            let tables = ContentBundle::load(layout)?.tables;
+            print_tutorial_entities(&build_tutorial_entities(&paks()?, &tables, layout)?);
+            vec![FileRef::build(FTUE_ENTITIES)]
+        }
         Step::EffectAreas => {
             let tables = ContentBundle::load(layout)?.tables;
             print_effect_areas(&build_effect_areas(&paks()?, &tables, levels, layout)?);
@@ -1292,6 +1279,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::EncounterSlices => with_build_levels(Step::EncounterSlices)?,
         Command::DungeonEntrances => with_build_levels(Step::DungeonEntrances)?,
+        Command::FtueEntities => with_build_levels(Step::FtueEntities)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
@@ -1368,13 +1356,6 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 nwdb.unreadable,
             );
         }
-        Command::FtueEntities { ledger } => {
-            let out = layout.file(FTUE_ENTITIES);
-            let scan = content_tool::ftue_entities::scan_ledger(&read_ledger(&ledger)?)?;
-            write_table(&out, &scan.table)?;
-            record(&layout, &[FileRef::build(FTUE_ENTITIES)], MADE_BY)?;
-            print_ftue_entities(&scan, &out);
-        }
         Command::DungeonTrace { ledger } => {
             for line in content_tool::dungeon_trace::dungeon_trace(&read_ledger(&ledger)?) {
                 println!("{line}");
@@ -1420,16 +1401,15 @@ fn run(cli: Cli) -> Result<(), ToolError> {
 /// `content build`, `content status` and `content migrate`.
 fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), ToolError> {
     let layout = context.layout;
-    let options = |rebuild, derived_only| BuildOptions {
+    let options = |rebuild| BuildOptions {
         rebuild,
-        derived_only,
         has_game_dir: context.install.is_given(),
         design_dir: context.design_dir.to_path_buf(),
         server_pak: context.server_pak.to_path_buf(),
     };
     match action {
-        ContentAction::Build { rebuild, derived } => {
-            let options = options(rebuild, derived);
+        ContentAction::Build { rebuild } => {
+            let options = options(rebuild);
             build_content(
                 layout,
                 &options,
@@ -1438,7 +1418,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
             )?;
         }
         ContentAction::Status => {
-            let rows = content_status(layout, &options(false, false))?;
+            let rows = content_status(layout, &options(false))?;
             let key_width = rows.iter().map(|row| row.key.len()).max().unwrap_or(0);
             println!("{}:", layout.build_dir().display());
             for row in rows {
@@ -1450,11 +1430,6 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
                     row.state.label(),
                     row.made_at.as_deref().unwrap_or(NO_TIME)
                 );
-            }
-        }
-        ContentAction::Record { files } => {
-            for file in record_pack_files(layout, &files)? {
-                println!("recorded: {}", file.key());
             }
         }
         ContentAction::Migrate { dry_run } => {
@@ -1480,7 +1455,7 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
     Ok(())
 }
 
-/// Prints what `content build` did with a step or found of a pack file.
+/// Prints what `content build` did with a step.
 fn print_build_line(line: &BuildLine, server_pak: &Path) {
     let what = line.what;
     match &line.outcome {
@@ -1495,13 +1470,6 @@ fn print_build_line(line: &BuildLine, server_pak: &Path) {
             "{what}: skipped: Server.pak not found. The current game build does not hold it. Log in to Steam with the account that owns the game, download depot {SERVER_PAK_STEAM_DEPOT} of app {SERVER_PAK_STEAM_APP} at manifest {SERVER_PAK_STEAM_MANIFEST} (the build of {SERVER_PAK_BUILD_DATE}), copy its assets/Server.pak to {}, then build again",
             server_pak.display()
         ),
-        BuildOutcome::NoPack(files) => println!(
-            "{what}: skipped, it reads the capture-made {}, not in the content folder",
-            files.join(", ")
-        ),
-        BuildOutcome::PackMissing => {
-            println!("{what}: missing; it is capture-made, no step builds it from the install")
-        }
     }
 }
 
@@ -1961,64 +1929,6 @@ fn print_mob_prefabs(report: &MobPrefabsReport) {
     }
 }
 
-fn print_ftue_entities(scan: &FtueScan, out: &Path) {
-    let stats = &scan.stats;
-    let table = &scan.table;
-    println!(
-        "ftue-entities: {} bundles, {} static and {} asset entities, {} mobs ({} mob cards), {} spawns ({} sent again), {} changes ({} sent again), {} static and {} asset cards in unread groups, {} members without a reader left out -> {}",
-        stats.bundles,
-        table.entities.len(),
-        table.asset_entities.len(),
-        table.mobs.len(),
-        stats.mob_cards,
-        stats.spawns,
-        stats.repeated_spawns,
-        stats.changes,
-        stats.repeated_changes,
-        stats.unread_cards.len(),
-        stats.unread_asset_cards.len(),
-        stats.skipped_members.len(),
-        out.display()
-    );
-    for entity in &table.entities {
-        print_timeline(&entity.gde_ref_prefix, &entity.timeline);
-    }
-    for entity in &table.asset_entities {
-        print_timeline(&entity.asset, &entity.timeline);
-    }
-    for mob in &table.mobs {
-        println!(
-            "  mob {} (vitals {:08x}) first card at {} ms",
-            mob.asset, mob.vitals_id, mob.first_card_ms
-        );
-    }
-    for (time_ms, prefix) in stats.unread_cards.iter().take(SHOWN_UNREAD_CARDS) {
-        println!("  unread card at {time_ms} ms: {}", hex::encode(prefix));
-    }
-    for (time_ms, asset) in stats.unread_asset_cards.iter().take(SHOWN_UNREAD_CARDS) {
-        println!(
-            "  unread asset card at {time_ms} ms: {}",
-            hex::encode(asset)
-        );
-    }
-    for (time_ms, class) in stats.skipped_members.iter().take(SHOWN_SKIPPED_MEMBERS) {
-        println!("  member of class {class} without a reader left out at {time_ms} ms");
-    }
-}
-
-fn print_timeline(name: &str, timeline: &Timeline) {
-    println!(
-        "  {name}: spawns at {:?}, {} changes, despawns at {:?}",
-        timeline
-            .spawns
-            .iter()
-            .map(|spawn| (spawn.time_ms, spawn.interest, spawn.members.len()))
-            .collect::<Vec<_>>(),
-        timeline.changes.len(),
-        timeline.despawns
-    );
-}
-
 fn print_map_tiles(report: &MapTilesReport) {
     println!("map-tiles: tiles per level {:?}", report.per_level);
     println!("formats: {:?}", report.formats);
@@ -2187,6 +2097,25 @@ fn print_level_summary(
         "  unmatched ids: {} npcs, {} vitals, {} gatherables, {} lore",
         unmatched.npcs, unmatched.vitals, unmatched.gatherables, unmatched.lore
     );
+}
+
+fn print_tutorial_entities(report: &TutorialEntitiesReport) {
+    let level = &report.level;
+    println!(
+        "{}: {} entities, {} creatures, missing {:?}",
+        report.path.display(),
+        level.entities.len(),
+        level.creatures.len(),
+        report.missing
+    );
+}
+
+/// The bytes of the ledger file `path`.
+fn read_ledger(path: &Path) -> Result<Vec<u8>, ToolError> {
+    std::fs::read(path).map_err(|source| ToolError::ContentIo {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 #[cfg(test)]

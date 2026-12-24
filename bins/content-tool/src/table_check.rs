@@ -21,11 +21,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::dungeon_entrances::DungeonEntrances;
 use nw_content::dungeon_gates::DungeonGates;
-use nw_content::ftue_entities::FtueEntities;
 use nw_content::invasion_forts::InvasionForts;
-use nw_content::layout::{
-    BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, Scope, Source,
-};
+use nw_content::layout::{BuildFile, ContentFile, ContentLayout, FILES, FileRef, LevelFile, Scope};
 use nw_content::level_doors::LevelDoors;
 use nw_content::manifest::FileStamp;
 use nw_content::mob_prefabs::MobPrefabs;
@@ -38,6 +35,7 @@ use nw_content::town_stations::TownStations;
 use nw_content::war_forts::WarForts;
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::territory_areas::LevelTerritoryAreas;
+use nw_world::tutorial_level::TutorialLevel;
 use serde_json::Value;
 
 /// The east and north edge of the open world map, m (`nw_world::map_tiles`).
@@ -64,8 +62,6 @@ pub const UNIQUE_IDS: &[(&str, Option<&str>, &str)] = &[
     ("store", Some("tokens"), "entitlement"),
     ("player-attacks", None, "tags"),
     ("creature-animations", None, "asset"),
-    ("ftue-entities", Some("asset_entities"), "retail_gde_ref"),
-    ("ftue-entities", Some("mobs"), "retail_gde_ref"),
     ("level-doors", Some("doors"), "capital"),
 ];
 
@@ -199,13 +195,7 @@ pub fn check_tables(layout: &ContentLayout) -> TableReport {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
-                    let missing = error.kind() == std::io::ErrorKind::NotFound;
-                    let severity = if missing && file.source != Source::Pack {
-                        Severity::Warning
-                    } else {
-                        Severity::Error
-                    };
-                    report.add(severity, &shown, "missing", error.to_string());
+                    report.add(Severity::Error, &shown, "missing", error.to_string());
                     continue;
                 }
             };
@@ -302,7 +292,7 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "quest-volumes" => done(LevelQuestVolumes::parse(text)),
         "territory-areas" => done(LevelTerritoryAreas::parse(text)),
         "mob-prefabs" => done(MobPrefabs::parse(text)),
-        "ftue-entities" => done(FtueEntities::parse(text)),
+        "ftue-entities" => done(TutorialLevel::parse(text)),
         "town-props" | "encounter-roots" | "encounter-objects" => done(TownProps::parse(text)),
         "spell-slices" => done(SpellSlices::parse(text)),
         "shot-entities" => done(ShotEntities::parse(text)),
@@ -477,7 +467,7 @@ fn check_references(loaded: &[Loaded], levels: &BTreeSet<String>, report: &mut T
     }
     if let (Some(ftue), Some(prefabs)) = (table("ftue-entities"), table("mob-prefabs")) {
         let known = ids_of(&prefabs.value, None, "asset");
-        for asset in ids_of(&ftue.value, Some("mobs"), "asset") {
+        for asset in ids_of(&ftue.value, Some("creatures"), "asset") {
             if !known.contains(&asset) {
                 report.add(
                     Severity::Error,
