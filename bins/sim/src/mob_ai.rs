@@ -48,8 +48,8 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, CageAction, FacingMode, FragmentVariant, MobCage, NO_FACING_RAD, NavConfig,
-    ProcWindow, SliceTriggerRef,
+    AiData, Archetype, CageAction, FacingMode, FragmentVariant, MobCage, NAMED_CLIP,
+    NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, ProcWindow, SliceTriggerRef,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -194,10 +194,6 @@ const ORIGIN_ORIENTATION: i64 = 2;
 /// grids, `Reaction` and `Death`).
 const REACTION_ALIAS: &str = "Reaction";
 const DEATH_ALIAS: &str = "Death";
-/// The procedural clip of a fragment marker and its name param (`npc_damned_anims.adb`:
-/// `<Procedural type="CAGE-Named"><ProceduralParams><Name value="DisableBlock"/>`).
-const NAMED_CLIP: &str = "CAGE-Named";
-const NAMED_CLIP_NAME: &str = "Name";
 /// The action list test that holds while the mob has a target.
 ///
 /// Observed: `damned_global.actionlist` and `baseai_global.actionlist` `DeactivateEnraged`
@@ -423,7 +419,7 @@ struct Names {
     combat_leash: Option<KeyId>,
 }
 
-/// The slice asset of each vitals id's most seen look (the mob prefab table's).
+/// The slice asset of each vitals id's default look (the mob prefab table's).
 pub type LookAssets = HashMap<u32, [u8; ASSET_ID_LEN]>;
 /// The vitals id of each creature slice asset of the mob prefab table: what a tree's
 /// `ExecuteSpawn` of that slice spawns.
@@ -1669,11 +1665,34 @@ struct MindState {
     /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
     difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
-    guard_objective: Option<[f32; 3]>,
+    guard_objective: Option<ObjectivePlace>,
     /// The structure it attacks and its place ([`TreeMind::set_attack_objective`]).
-    attack_objective: Option<(u64, Position)>,
+    attack_objective: Option<(u64, ObjectivePlace)>,
     /// The players it never takes as targets ([`TreeMind::spare`]).
     spared: Vec<u64>,
+}
+
+/// Where an objective of a mob is.
+///
+/// Inferred from the trees: a mob walks to `*_Objective_Pos` and strikes from there, and a mob
+/// that shoots aims at `*_Objective_Root_Pos` plus a height (`invasion_sniper_behavior`, its
+/// `ManualTargeting`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectivePlace {
+    /// Where the mob stands: `*_Objective_Pos`.
+    pub stand: Position,
+    /// The objective's own place: `*_Objective_Root_Pos`.
+    pub root: Position,
+}
+
+impl ObjectivePlace {
+    /// An objective whose mobs stand at its own place.
+    pub const fn at(place: Position) -> Self {
+        Self {
+            stand: place,
+            root: place,
+        }
+    }
 }
 
 /// Why a mob's target changed, for the log of its decisions.
@@ -2658,7 +2677,10 @@ impl MindState {
                     hit,
                 } => {
                     // With no target of its own, its structure attack strikes its objective.
-                    let struck = target.or(self.attack_objective);
+                    let struck = target.or_else(|| {
+                        self.attack_objective
+                            .map(|(objective, place)| (objective, place.root))
+                    });
                     let (Some((target, target_at)), Some(table)) = (struck, &table) else {
                         tracing::debug!(
                             mob = entity,
@@ -3382,7 +3404,9 @@ impl TreeMind {
                 target_reason: None,
                 chase_fallback_m: None,
                 difficulty_tier: None,
-                guard_objective: spawn_ai.and_then(|overrides| overrides.guard_objective),
+                guard_objective: spawn_ai
+                    .and_then(|overrides| overrides.guard_objective)
+                    .map(|place| ObjectivePlace::at(position_of(place))),
                 attack_objective: None,
                 spared: Vec::new(),
             },
@@ -4079,7 +4103,15 @@ impl TreeMind {
     /// The place it guards ([`SpawnAi::guard_objective`]).
     #[cfg(test)]
     pub const fn guard_objective(&self) -> Option<[f32; 3]> {
-        self.state.guard_objective
+        match self.state.guard_objective {
+            Some(ObjectivePlace { stand, .. }) => Some(point_of(stand)),
+            None => None,
+        }
+    }
+
+    /// The place it guards from now on ([`SpawnAi::guard_objective`]); `None`: it guards none.
+    pub const fn set_guard_objective(&mut self, place: Option<ObjectivePlace>) {
+        self.state.guard_objective = place;
     }
 
     /// The structure the mob attacks, with its place: the engine key `Attack_Objective_Pos` and
@@ -4087,13 +4119,13 @@ impl TreeMind {
     /// (with no target, or one it cannot reach, it walks to the place and plays
     /// `Attack_Structure_CAGE_Task` within 2.25 m of it), and the target of the damage windows
     /// it opens while it has no target of its own. `None`: it has none.
-    pub fn set_attack_objective(&mut self, objective: Option<(u64, Position)>) {
+    pub const fn set_attack_objective(&mut self, objective: Option<(u64, ObjectivePlace)>) {
         self.state.attack_objective = objective;
     }
 
     /// The structure it attacks ([`Self::set_attack_objective`]).
     #[cfg(test)]
-    pub const fn attack_objective(&self) -> Option<(u64, Position)> {
+    pub const fn attack_objective(&self) -> Option<(u64, ObjectivePlace)> {
         self.state.attack_objective
     }
 
@@ -5047,6 +5079,10 @@ fn shaped<'a>(ai: &MobAi, window: &'a ProcWindow, weapon: &'a [ProcWindow]) -> &
 /// A capsule's length is twice its half height.
 const CAPSULE_ENDS: f32 = 2.0;
 
+const fn point_of(at: Position) -> [f32; 3] {
+    [at.x, at.y, at.z]
+}
+
 fn position_of(point: [f32; 3]) -> Position {
     Position {
         x: point[0],
@@ -5056,7 +5092,7 @@ fn position_of(point: [f32; 3]) -> Position {
 }
 
 fn vec3(at: Position) -> Value {
-    Value::Vec3([at.x, at.y, at.z])
+    Value::Vec3(point_of(at))
 }
 
 /// A blackboard with nothing set (a navigation config's own pick reads only its literals).
@@ -5182,11 +5218,10 @@ impl World for View<'_> {
                 Value::Int(tier.round() as i64)
             }
             EngineKey::AiOrder => Value::Int(i64::from(state.order?)),
-            EngineKey::GuardObjectivePos => Value::Vec3(state.guard_objective?),
-            EngineKey::AttackObjectivePos => {
-                let (_, at) = state.attack_objective?;
-                Value::Vec3([at.x, at.y, at.z])
-            }
+            EngineKey::GuardObjectivePos => vec3(state.guard_objective?.stand),
+            EngineKey::GuardObjectiveRootPos => vec3(state.guard_objective?.root),
+            EngineKey::AttackObjectivePos => vec3(state.attack_objective?.1.stand),
+            EngineKey::AttackObjectiveRootPos => vec3(state.attack_objective?.1.root),
             // The engine's leash: the fallback of a mob whose data gives none; else the slice
             // config and the trees' literals hold it.
             EngineKey::CombatLeashDistance => Value::Float(state.chase_fallback_m?),
@@ -5224,8 +5259,8 @@ impl World for View<'_> {
             PositionType::SpawnPosition => state.spawn,
             PositionType::LastDamagePosition => state.last_damage?,
             PositionType::WaypointPosition => state.route.as_ref()?.waypoint_pos()?,
-            PositionType::GuardObjectivePosition => return state.guard_objective,
-            PositionType::AttackObjectivePosition => state.attack_objective?.1,
+            PositionType::GuardObjectivePosition => state.guard_objective?.stand,
+            PositionType::AttackObjectivePosition => state.attack_objective?.1.stand,
             // Group, nav link and above-start positions: the sim has no such data (a selected
             // position is a tree fact, read through the blackboard).
             PositionType::SelectedPosition
@@ -5233,7 +5268,7 @@ impl World for View<'_> {
             | PositionType::AboveStartPosition
             | PositionType::NavLinkEndPosition => return None,
         };
-        Some([at.x, at.y, at.z])
+        Some(point_of(at))
     }
 
     fn action_targets(&self, params: &TrackerParams) -> u32 {
@@ -7747,9 +7782,6 @@ mod tests {
     const GUARD: MobGuard = MobGuard {
         stamina_max: 50.0,
         stamina_initial: 50.0,
-        row_stamina_max: 50.0,
-        row_stamina_initial: 50.0,
-        tick_rate: 2.0,
         regen_per_s: 2.0,
         mitigation: 1.0,
         beast: false,
@@ -7840,9 +7872,6 @@ mod tests {
         const BEAR: MobGuard = MobGuard {
             stamina_max: 1_000.0,
             stamina_initial: 1_000.0,
-            row_stamina_max: 1_000.0,
-            row_stamina_initial: 1_000.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 0.0,
             beast: true,
@@ -7950,9 +7979,6 @@ mod tests {
         const HEAVY: MobGuard = MobGuard {
             stamina_max: 500.0,
             stamina_initial: 500.0,
-            row_stamina_max: 500.0,
-            row_stamina_initial: 500.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 1.0,
             beast: false,
@@ -8019,9 +8045,6 @@ mod tests {
         const GUARD: MobGuard = MobGuard {
             stamina_max: 250.0,
             stamina_initial: 250.0,
-            row_stamina_max: 250.0,
-            row_stamina_initial: 250.0,
-            tick_rate: 0.0,
             regen_per_s: 0.0,
             mitigation: 0.0,
             beast: false,

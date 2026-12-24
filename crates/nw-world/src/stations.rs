@@ -30,14 +30,14 @@ pub(crate) const PLACEMENT_OBSTRUCTION: [u8; UUID_LEN] =
 /// `Javelin::TerritoryInterfaceComponent`.
 const TERRITORY_INTERFACE: [u8; UUID_LEN] = uuid(0xe1d7_8b60_b892_4d25_9e5e_5ac8_c398_fcab);
 /// `Javelin::BuildableGridComponent`: `m_gridHeightsData`.
-const BUILDABLE_GRID: [u8; UUID_LEN] = uuid(0xf25b_009b_5108_84df_4f5b_1019_4fc1_7c6a);
+pub const BUILDABLE_GRID: [u8; UUID_LEN] = uuid(0xf25b_009b_5108_84df_4f5b_1019_4fc1_7c6a);
 /// The delayed event component (the station's ruin timer).
 pub const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3841_fbca);
 /// The detector filter of a buildable's completion obstruction (the campfire slice has one, a
 /// town station's none; retail `hasCompletionObstruction` 1 and 0).
 const COMPLETION_OBSTRUCTION_FILTER: &str = "CompletionObstructionCast";
 /// The four sides of a grid height entry, in data order.
-const GRID_SIDES: [&str; 4] = ["m_frontSide", "m_backSide", "m_rightSide", "m_leftSide"];
+pub const GRID_SIDES: [&str; 4] = ["m_frontSide", "m_backSide", "m_rightSide", "m_leftSide"];
 const UUID_LEN: usize = 16;
 
 const fn uuid(value: u128) -> [u8; UUID_LEN] {

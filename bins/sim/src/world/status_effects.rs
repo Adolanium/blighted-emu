@@ -2208,6 +2208,7 @@ impl SimWorld {
     /// The status effects of every player and mob at `now_ms`: deaths and new lives, the
     /// equip-load effects, the changes over time and the ends, then the owners' states.
     pub(super) fn tick_status_effects(&mut self, now_ms: u64) {
+        self.buff_new_mobs();
         self.add_mutation_effects();
         self.tick_standing(now_ms);
         let server_ms = self.server_ms;

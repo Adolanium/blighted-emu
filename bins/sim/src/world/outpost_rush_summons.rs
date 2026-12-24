@@ -85,6 +85,7 @@ use nw_messages::{BundleMember, InteractionAction, InteractionRequest, MemberSta
 use nw_sim_core::Position;
 use std::collections::HashMap;
 
+use super::bag_gather::{GatherRun, gather_ended, gather_started};
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
@@ -93,7 +94,6 @@ use super::outpost_rush::{TEAMS, TRENCH_FOLDER, VERTICAL_FOLDER, team_scores};
 use super::outpost_rush_doors::ISLAND_FOLDER;
 use super::outpost_rush_events::NO_NUMBER;
 use super::outpost_rush_structures::template_members;
-use super::statics::{GatherRun, gather_ended, gather_started};
 use super::turrets::{ITEM_COST_KIND, USE_ACCEPTED, USE_REFUSED};
 use super::{Body, Player, SimWorld, gather_answer, gather_end};
 use crate::mob_ai::SpawnAi;
@@ -690,7 +690,7 @@ impl SimWorld {
         let template = content
             .outpost_structures
             .slice(&STONE_ASSET)
-            .and_then(|slice| slice.foundation.as_ref());
+            .map(|slice| &slice.foundation);
         let members: Vec<BundleMember> = template.map_or_else(Vec::new, |template| {
             std::iter::once(card(STONE_ASSET, gde_ref))
                 .chain([place_member(

@@ -79,7 +79,7 @@ pub const SERVER_PAK_BUILD_DATE: &str = "2024-02-13";
 /// The environment variable that names the Server.pak file of `content-tool`.
 pub const SERVER_PAK_ENV: &str = "NW_SERVER_PAK";
 /// The `CAGE-RangedAttack` parameter that names the projectile slice.
-const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
+pub(crate) const SLICE_OVERRIDE_PARAM: &str = "SliceOverride";
 /// The folder of the dynamic slices in the asset catalog.
 const SLICES_FOLDER: &str = "slices/";
 /// The column of a damage table's row ids.
@@ -89,13 +89,13 @@ const DAMAGE_ID_COLUMN: &str = "DamageID";
 /// class 16 member, 2 in `corrupted_miner_bomb.dynamicslice`, 1 in
 /// `corrupted_firstmate_anchor_projectile.dynamicslice`, as newchar-retail-2026-09-18 sent them
 /// at 802.637 s and 1247.540 s).
-const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
+pub(crate) const PROJECTILE_COMPONENT_TYPE: [u8; 16] = [
     0x56, 0x37, 0x15, 0x8a, 0x9a, 0xe1, 0x41, 0xa7, 0xa5, 0xc0, 0xd0, 0x7a, 0x76, 0x11, 0x6e, 0xaf,
 ];
 /// The projectile component's slice to spawn where it hits.
 const SPAWN_ON_HIT: &str = "m_spawnOnHitAsset";
 /// The projectile component's stay after a hit.
-const STUCK_LIFETIME: &str = "m_stuckLifetime";
+pub(crate) const STUCK_LIFETIME: &str = "m_stuckLifetime";
 /// A damage component's hit (Observed in the grenadier bomb's explosion and the anchor's impact:
 /// `m_damageData` > `m_damageDataTable`, `m_damageDataEntry`; the radius of its `m_shape`).
 const DAMAGE_DATA: &str = "m_damageData";
@@ -2539,7 +2539,7 @@ impl CageBuilder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_ai::classes::{CLASSES, Class};
 
     use super::*;
@@ -3586,7 +3586,7 @@ mod tests {
 
     /// An asset reference as `m_spawnOnHitAsset` holds it (Observed in
     /// `drowned_miner_bomb.dynamicslice`): the GUID, then at byte 48 the length of the path hint.
-    fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
+    pub(crate) fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
         const HINT_LENGTH_AT: usize = 48;
         let mut value = guid.to_vec();
         value.resize(HINT_LENGTH_AT, 0);

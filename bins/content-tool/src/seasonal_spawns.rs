@@ -242,7 +242,7 @@ fn explosion_of(
         .filter_map(|entity| entity.spawner.as_ref()?.slice.as_ref())
     {
         let slice = slices.asset_path(asset)?;
-        let Some(parts) = slices.root(&slice)?.as_ref().and_then(impact_parts) else {
+        let Some(parts) = slices.root(&slice)?.as_deref().and_then(impact_parts) else {
             continue;
         };
         return Ok(Some(GimmickExplosion {

@@ -28,6 +28,7 @@ filter = """package(sim) & (
     | test(=world::dungeon_script::tests::the_real_yonas_retreat_ends_when_its_waves_are_killed)
     | test(=world::item_calls::tests::in_world::a_zero_target_storage_request_opens_the_real_settlements_storage)
     | test(=run::tests::the_open_map_leaves_the_soul_trial_boss_to_its_instance)
+    | test(/^world::level_scripts::local_tests::/)
     | test(/player_drive::/)
 )"""
 test-group = "sim-slow"

@@ -440,7 +440,7 @@ mod tests {
     fn a_function_lists_as_the_private_reader_writes_it() {
         let table = PlayerScript {
             texts: vec!["add".to_owned()],
-            data: Vec::new(),
+            data: std::sync::Arc::default(),
             thread_template: Vec::new(),
             item_classes: Vec::new(),
             paperdoll_slots: Vec::new(),

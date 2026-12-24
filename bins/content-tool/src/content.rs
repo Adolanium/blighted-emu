@@ -12,11 +12,9 @@ use std::time::SystemTime;
 use nw_content::layout::{
     BUNDLE, ContentFile, ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, MAP_FOLDER,
     RETAIL_BUNDLE, RETAIL_WORLD, STEPS, Scope, Source, Step, StepFile, StepSpec, Topic, WORLD,
-    link_atomic, pack_files,
+    link_atomic,
 };
-use nw_content::manifest::{
-    FileStamp, MadeFrom, Manifest, ManifestEntry, record, record_at_file_times,
-};
+use nw_content::manifest::{FileStamp, MadeFrom, Manifest, ManifestEntry, record_at_file_times};
 
 use crate::error::ToolError;
 
@@ -36,8 +34,6 @@ const COMPARE_CHUNK: usize = 1 << 20;
 pub struct BuildOptions {
     /// Builds every step again, even one whose files are fresh.
     pub rebuild: bool,
-    /// Builds only the steps that make derived files ([`StepSpec::is_derived`]).
-    pub derived_only: bool,
     /// True when the install is known (`NW_GAME_DIR`).
     pub has_game_dir: bool,
     /// The design files: inputs of the design step.
@@ -46,7 +42,7 @@ pub struct BuildOptions {
     pub server_pak: PathBuf,
 }
 
-/// What `content build` did with a step, or what it found of a pack file.
+/// What `content build` did with a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildOutcome {
     /// The step ran.
@@ -57,25 +53,20 @@ pub enum BuildOutcome {
     NoGameDir,
     /// The step reads `Server.pak`, which is not there.
     NoServerPak,
-    /// The step reads these capture-made files, which are missing.
-    NoPack(Vec<&'static str>),
-    /// This capture-made file is missing.
-    PackMissing,
 }
 
-/// One line of `content build`: a step's command or a pack file's name, and what was done.
+/// One line of `content build`: a step's command, and what was done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildLine {
-    /// The step's command or the pack file's registry name.
+    /// The step's command.
     pub what: &'static str,
     /// What was done.
     pub outcome: BuildOutcome,
 }
 
-/// Builds the content of `layout`: every step of [`STEPS`] in order (only the derived ones with
-/// [`BuildOptions::derived_only`]), skipping a step whose files are fresh unless
-/// [`BuildOptions::rebuild`]. `run` runs a step (and records its files); `note` gets a line per
-/// missing pack file and per step.
+/// Builds the content of `layout`: every step of [`STEPS`] in order, skipping a step whose files
+/// are fresh unless [`BuildOptions::rebuild`]. `run` runs a step (and records its files); `note`
+/// gets a line per step.
 ///
 /// # Errors
 ///
@@ -87,21 +78,10 @@ pub fn build_content(
     mut run: impl FnMut(&StepSpec) -> Result<(), ToolError>,
     mut note: impl FnMut(&BuildLine),
 ) -> Result<(), ToolError> {
-    for file in pack_files() {
-        if !layout.path(&whole(file)).exists() {
-            note(&BuildLine {
-                what: file.name,
-                outcome: BuildOutcome::PackMissing,
-            });
-        }
-    }
-    for spec in STEPS
-        .iter()
-        .filter(|spec| !options.derived_only || spec.is_derived())
-    {
-        let outcome = step_outcome(layout, spec, options)?;
+    for spec in STEPS {
+        let outcome = step_outcome(layout, &spec, options)?;
         if outcome == BuildOutcome::Built {
-            run(spec)?;
+            run(&spec)?;
         }
         note(&BuildLine {
             what: spec.command,
@@ -117,14 +97,6 @@ fn step_outcome(
     spec: &StepSpec,
     options: &BuildOptions,
 ) -> Result<BuildOutcome, ToolError> {
-    let missing_pack: Vec<&'static str> = spec
-        .pack_inputs()
-        .filter(|file| !layout.path(&whole(file)).exists())
-        .map(|file| file.name)
-        .collect();
-    if !missing_pack.is_empty() {
-        return Ok(BuildOutcome::NoPack(missing_pack));
-    }
     if spec.needs_server_pak && !options.server_pak.is_file() {
         return Ok(BuildOutcome::NoServerPak);
     }
@@ -153,7 +125,7 @@ fn step_outcome(
     Ok(BuildOutcome::Built)
 }
 
-/// A file per build of the registry (a pack file, or a file of a fixed level's folder).
+/// A file per build of the registry (or a file of a fixed level's folder).
 fn whole(file: &'static ContentFile) -> FileRef {
     FileRef { file, level: None }
 }
@@ -292,38 +264,6 @@ pub struct StatusRow {
     pub state: FileState,
     /// When it was written, from the manifest.
     pub made_at: Option<String>,
-}
-
-/// Records the pack files `names` in the manifest of `layout` as they are now, made by this
-/// program's commit: for a pack file that a tool outside this program wrote (the capture tools of
-/// the private tools repository). A step records its own files.
-///
-/// # Errors
-///
-/// Returns [`ToolError::NotAPackFile`] for a name that is no pack file of the registry,
-/// [`ToolError::PackFileMissing`] for one that is not in the content folder (nothing is recorded
-/// then), and [`ToolError::Layout`] when the manifest cannot be read or written.
-pub fn record_pack_files(
-    layout: &ContentLayout,
-    names: &[String],
-) -> Result<Vec<FileRef>, ToolError> {
-    let files = names
-        .iter()
-        .map(|name| {
-            let file = pack_files()
-                .find(|file| file.name == name.as_str())
-                .map(whole)
-                .ok_or_else(|| ToolError::NotAPackFile { name: name.clone() })?;
-            let path = layout.path(&file);
-            if path.exists() {
-                Ok(file)
-            } else {
-                Err(ToolError::PackFileMissing { path })
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    record(layout, &files, MADE_BY)?;
-    Ok(files)
 }
 
 /// The state of every content file of `layout`: a row per file, and per level for a level file
@@ -711,9 +651,10 @@ fn read_full(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usi
 #[cfg(test)]
 mod tests {
     use nw_content::layout::{
-        AI_DATA, COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, MOB_PREFABS, OPEN_WORLD_LEVEL,
+        COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, OPEN_WORLD_LEVEL, SPAWNER_BUCKETS,
         TUTORIAL_LEVEL, write_atomic,
     };
+    use nw_content::manifest::record;
 
     use super::*;
 
@@ -740,7 +681,6 @@ mod tests {
     fn options(dir: &Path) -> BuildOptions {
         BuildOptions {
             rebuild: false,
-            derived_only: false,
             has_game_dir: true,
             design_dir: dir.join("content"),
             server_pak: dir.join("Server.pak"),
@@ -781,21 +721,19 @@ mod tests {
     }
 
     #[test]
-    fn the_first_build_runs_every_step_and_names_the_missing_pack_files() {
+    fn the_first_build_runs_every_step_it_can() {
         let dir = tempfile::tempdir().unwrap();
         let layout = layout_with_a_level(dir.path());
         let (ran, lines) = build(&layout, &options(dir.path())).unwrap();
         assert_eq!(ran[0], "build");
         assert!(ran.contains(&"design") && ran.contains(&"store"));
-        assert_eq!(
-            outcome_of(&lines, "mob-prefabs"),
-            &BuildOutcome::PackMissing
-        );
-        assert_eq!(
-            outcome_of(&lines, "creature-animations"),
-            &BuildOutcome::NoPack(vec!["mob-prefabs"])
-        );
-        assert_eq!(outcome_of(&lines, "ai-data"), &BuildOutcome::NoServerPak);
+        for line in &lines {
+            let outcome = match line.what {
+                "ai-data" => BuildOutcome::NoServerPak,
+                _ => BuildOutcome::Built,
+            };
+            assert_eq!(line.outcome, outcome, "{}", line.what);
+        }
     }
 
     #[test]
@@ -838,22 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn derived_builds_only_the_derived_steps() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
-        std::fs::write(dir.path().join("Server.pak"), b"pak").unwrap();
-        let derived = BuildOptions {
-            derived_only: true,
-            ..options(dir.path())
-        };
-        let (ran, _) = build(&layout, &derived).unwrap();
-        assert!(ran.contains(&"creature-animations") && ran.contains(&"ai-data"));
-        assert!(!ran.contains(&"build") && !ran.contains(&"water"));
-        assert!(layout.file(AI_DATA).exists());
-    }
-
-    #[test]
     fn no_game_dir_keeps_existing_files_and_refuses_missing_ones() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
@@ -877,8 +799,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
         write_atomic(&layout.file(CREATURE_ANIMATIONS), b"[]").unwrap();
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        record(&layout, &[FileRef::build(SPAWNER_BUCKETS)], MADE_BY).unwrap();
+        write_atomic(&layout.file(SPAWNER_BUCKETS), b"[]").unwrap();
         let rows = content_status(&layout, &options(dir.path())).unwrap();
         let state = |key: &str| {
             rows.iter()
@@ -886,7 +808,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("no row {key}"))
                 .state
         };
-        assert_eq!(state("mob-prefabs"), FileState::Ok);
+        assert_eq!(state("spawner-buckets"), FileState::Ok);
         assert_eq!(state("creature-animations"), FileState::Old);
         assert_eq!(state("ftue-entities"), FileState::Missing);
         assert_eq!(state("collision/ftue_v2"), FileState::Missing);
@@ -894,46 +816,8 @@ mod tests {
         assert_eq!(state("world/<level>"), FileState::Missing);
         assert!(
             rows.iter()
-                .any(|row| row.key == "mob-prefabs" && row.made_at.is_some())
+                .any(|row| row.key == "spawner-buckets" && row.made_at.is_some())
         );
-    }
-
-    #[test]
-    fn record_takes_a_pack_file_an_outside_tool_changed() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
-        write_atomic(&layout.file(MOB_PREFABS), b"[1, 2]").unwrap();
-        let state = |layout: &ContentLayout| {
-            content_status(layout, &options(dir.path()))
-                .unwrap()
-                .into_iter()
-                .find(|row| row.key == "mob-prefabs")
-                .expect("mob-prefabs row")
-                .state
-        };
-        assert_eq!(state(&layout), FileState::Old);
-        let recorded = record_pack_files(&layout, &["mob-prefabs".to_owned()]).unwrap();
-        assert_eq!(recorded, vec![FileRef::build(MOB_PREFABS)]);
-        assert_eq!(state(&layout), FileState::Ok);
-    }
-
-    #[test]
-    fn record_refuses_a_step_file_and_a_missing_pack_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(CREATURE_ANIMATIONS), b"[]").unwrap();
-        assert!(matches!(
-            record_pack_files(&layout, &["creature-animations".to_owned()]),
-            Err(ToolError::NotAPackFile { name }) if name == "creature-animations"
-        ));
-        write_atomic(&layout.file(FTUE_ENTITIES), b"{}").unwrap();
-        assert!(matches!(
-            record_pack_files(&layout, &["ftue-entities".to_owned(), "mob-prefabs".to_owned()]),
-            Err(ToolError::PackFileMissing { path }) if path == layout.file(MOB_PREFABS)
-        ));
-        assert!(layout.read_manifest().unwrap().is_none());
     }
 
     /// An old flat folder: the retail bundle and world, a merged world equal to retail, a merged
@@ -956,7 +840,7 @@ mod tests {
                 dir.join(format!("world-{BUILD}-{OPEN_WORLD_LEVEL}.bin")),
                 b"merged open world",
             ),
-            (dir.join(format!("mob-prefabs-{BUILD}.json")), b"[]"),
+            (dir.join(format!("spawner-buckets-{BUILD}.json")), b"[]"),
             (
                 dir.join(format!("collision-{BUILD}-{TUTORIAL_LEVEL}.bin")),
                 b"solids",
@@ -1021,7 +905,7 @@ mod tests {
         assert!(!dir.path().join(format!("bundle-{BUILD}.bin")).exists());
         let manifest = layout.read_manifest().unwrap().expect("manifest");
         assert_eq!(manifest.files.len(), 9);
-        assert_eq!(manifest.files["mob-prefabs"].made_by, MADE_BY_MIGRATED);
+        assert_eq!(manifest.files["spawner-buckets"].made_by, MADE_BY_MIGRATED);
         assert_eq!(manifest.files["retail-world/lv"].source, Source::Retail);
         // A hard link keeps the time of its retail file; the manifest time keeps it fresh.
         let rows = content_status(&layout, &options(dir.path())).unwrap();
@@ -1071,7 +955,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         flat_folder(dir.path());
         let layout = ContentLayout::new(dir.path(), BUILD);
-        write_atomic(&layout.file(MOB_PREFABS), b"[1]").unwrap();
+        write_atomic(&layout.file(SPAWNER_BUCKETS), b"[1]").unwrap();
         assert!(matches!(
             plan_migration(&layout),
             Err(ToolError::MigrateTargetExists { .. })
@@ -1103,14 +987,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
         // The run before moved these and stopped before it wrote the manifest.
-        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        write_atomic(&layout.file(SPAWNER_BUCKETS), b"[]").unwrap();
         write_atomic(&layout.level_file(COLLISION, TUTORIAL_LEVEL), b"solids").unwrap();
         let plan = plan_migration(&layout).unwrap();
         assert!(plan.moves.is_empty());
         assert_eq!(plan.unrecorded.len(), 2);
         migrate(&layout, &plan).unwrap();
         let manifest = layout.read_manifest().unwrap().expect("manifest");
-        assert_eq!(manifest.files["mob-prefabs"].made_by, MADE_BY_MIGRATED);
+        assert_eq!(manifest.files["spawner-buckets"].made_by, MADE_BY_MIGRATED);
         assert_eq!(
             manifest.files["collision/ftue_v2"].made_by,
             MADE_BY_MIGRATED
@@ -1146,8 +1030,8 @@ mod tests {
     #[test]
     fn legacy_names_map_to_their_registry_files() {
         assert_eq!(
-            legacy_file("dungeon-gate-rules-1.json", "1", false),
-            Some(FileRef::build(nw_content::layout::DUNGEON_GATE_RULES))
+            legacy_file("spawner-buckets-1.json", "1", false),
+            Some(FileRef::build(nw_content::layout::SPAWNER_BUCKETS))
         );
         assert_eq!(
             legacy_file("level-doors-1-newworld_vitaeeterna.json", "1", false),
@@ -1160,7 +1044,7 @@ mod tests {
             legacy_file("world-1-lv.bin", "1", true).map(|file| file.key()),
             Some("retail-world/lv".to_owned())
         );
-        assert_eq!(legacy_file("mob-prefabs-2.json", "1", false), None);
+        assert_eq!(legacy_file("spawner-buckets-2.json", "1", false), None);
         assert_eq!(legacy_file("world-1.bin", "1", false), None);
     }
 

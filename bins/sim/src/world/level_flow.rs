@@ -69,11 +69,6 @@ impl AchievementRules {
         self.indexes.index(id)
     }
 
-    /// The bit of the expansion every player has from the start.
-    pub(super) const fn expansion(&self) -> Option<u32> {
-        self.expansion
-    }
-
     /// The bits of `indexes`, with the achievement of each archetype pick in `archetype_unlocks`
     /// (backstory id, achievement id); an achievement the content does not have is left out.
     pub fn of(indexes: &AchievementIndexes, archetype_unlocks: &[(String, String)]) -> Self {

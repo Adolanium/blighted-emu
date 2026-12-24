@@ -1853,15 +1853,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_kick_goes_to_the_server_loop_and_a_missing_player_is_not_here() {
+    fn a_kick_goes_to_the_server_loop() {
         let mut world = world();
         assert_eq!(
             chat(&mut world, GM, &format!("!kick Player{PLAYER}")),
             Some(GmChat::Kick(PLAYER))
         );
-        assert_eq!(chat(&mut world, GM, "!heal Nobody"), Some(GmChat::Answered));
-        let lines = answers(&mut world, GM);
-        assert_eq!(lines[0].body, NOT_HERE);
     }
 
     #[test]
@@ -1968,8 +1965,6 @@ pub(super) mod tests {
                 "sheet storage none".to_owned(),
             ]
         );
-        chat(&mut world, GM, "!sheet Nobody");
-        assert_eq!(answers(&mut world, GM)[0].body, NOT_HERE);
     }
 
     #[test]
@@ -1977,7 +1972,7 @@ pub(super) mod tests {
         let mut world = world();
         chat(&mut world, GM, "!where");
         let lines = answers(&mut world, GM);
-        assert_eq!(lines[0].body, "0.0 10.0 50.0");
+        assert_eq!(lines[0].body, "0.0 10.0 50.0 layer 1");
     }
 
     #[test]

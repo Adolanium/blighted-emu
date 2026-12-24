@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::layout::{
     ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, Source, Topic, slash_path,
@@ -33,8 +34,29 @@ pub const MADE_BY_UNKNOWN: &str = "unknown";
 pub struct Manifest {
     /// The client build of the folder.
     pub build: String,
-    /// One entry per content file, by its key (`<name>` or `<name>/<level>`).
+    /// One entry per content file, by its key (`<name>` or `<name>/<level>`). An entry with a
+    /// source this program does not know (of an older or newer tool) is left out: its file is
+    /// not recorded, so its step makes it again.
+    #[serde(deserialize_with = "known_entries")]
     pub files: BTreeMap<String, ManifestEntry>,
+}
+
+/// The field of [`ManifestEntry::source`].
+const SOURCE_FIELD: &str = "source";
+
+/// The manifest entries whose source this program knows ([`Manifest::files`]).
+fn known_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ManifestEntry>, D::Error> {
+    let entries = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    entries
+        .into_iter()
+        .filter(|(_, entry)| Source::deserialize(&entry[SOURCE_FIELD]).is_ok())
+        .map(|(key, entry)| {
+            let entry = ManifestEntry::deserialize(entry).map_err(D::Error::custom)?;
+            Ok((key, entry))
+        })
+        .collect()
 }
 
 /// What the manifest knows of one content file.
@@ -396,7 +418,7 @@ fn record_files(
     write_atomic(&readme, build_readme(layout.client_build()).as_bytes()).map_err(io(&readme))
 }
 
-/// The guide of a build folder: what each folder holds and which files are capture-made.
+/// The guide of a build folder: what each folder holds and where its files come from.
 fn build_readme(build: &str) -> String {
     let mut text = format!(
         "# Content of client build {build}\n\n\
@@ -413,17 +435,7 @@ fn build_readme(build: &str) -> String {
             capitalized(topic.summary())
         );
         for file in FILES.iter().filter(|file| file.topic == topic) {
-            let capture_made = if file.source == Source::Pack {
-                " (made from recorded retail play, not from the install)"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                text,
-                "- `{}`: {}{capture_made}",
-                file.pattern(),
-                file.source.label()
-            );
+            let _ = writeln!(text, "- `{}`: {}", file.pattern(), file.source.label());
         }
     }
     let _ = write!(
@@ -444,7 +456,7 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{COLLISION, MOB_PREFABS, TUTORIAL_LEVEL};
+    use crate::layout::{COLLISION, DUNGEON_GATES, TUTORIAL_LEVEL};
 
     const BUILD: &str = "12345";
     const MADE_BY: &str = "0123abcd";
@@ -453,7 +465,7 @@ mod tests {
     fn record_adds_entries_and_keeps_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
+        record(&layout, &[FileRef::build(DUNGEON_GATES)], MADE_BY).unwrap();
         record(
             &layout,
             &[FileRef::level(COLLISION, TUTORIAL_LEVEL)],
@@ -462,7 +474,7 @@ mod tests {
         .unwrap();
         let manifest = layout.read_manifest().unwrap().expect("manifest");
         assert_eq!(manifest.build, BUILD);
-        assert_eq!(manifest.files["mob-prefabs"].source, Source::Pack);
+        assert_eq!(manifest.files["dungeon-gates"].source, Source::Install);
         let collision = &manifest.files["collision/ftue_v2"];
         assert_eq!(collision.made_by, MADE_BY);
         assert_eq!(
@@ -471,15 +483,14 @@ mod tests {
                 "world/ftue_v2",
                 "water/ftue_v2",
                 "town-props",
-                "town-stations"
+                "town-stations",
+                "station-buildings"
             ]
         );
         assert!(collision.made_at.ends_with('Z'), "{}", collision.made_at);
         assert!(collision.made_at_time().is_some());
         let readme = std::fs::read_to_string(layout.build_dir().join(README_FILE)).unwrap();
-        assert!(
-            readme.contains("`mobs/mob-prefabs.json`: capture (made from recorded retail play")
-        );
+        assert!(readme.contains("`instances/dungeon-gates.json`: install"));
     }
 
     #[test]
@@ -488,12 +499,15 @@ mod tests {
         let path = dir.path().join(MANIFEST_FILE);
         std::fs::write(
             &path,
-            br#"{"build":"1","extra":1,"files":{"mob-prefabs":{"source":"pack","made_by":"migrated","made_at":"2026-11-16T13:39:45Z","inputs":[],"later":true}}}"#,
+            br#"{"build":"1","extra":1,"files":{
+                "dungeon-gates":{"source":"install","made_by":"migrated","made_at":"2026-11-16T13:39:45Z","inputs":[],"later":true},
+                "old-table":{"source":"gone","made_by":"migrated","made_at":"2026-11-16T13:39:45Z","inputs":[]}}}"#,
         )
         .unwrap();
         let manifest = Manifest::read(&path).unwrap().expect("manifest");
-        let entry = &manifest.files["mob-prefabs"];
+        let entry = &manifest.files["dungeon-gates"];
         assert_eq!((entry.stamp, entry.made_from.as_ref()), (None, None));
+        assert_eq!(manifest.files.len(), 1, "an unknown source is left out");
         std::fs::write(&path, b"[]").unwrap();
         assert!(matches!(
             Manifest::read(&path),
@@ -501,22 +515,22 @@ mod tests {
         ));
     }
 
-    /// The manifest entry of the mob prefab table of `layout`.
-    fn prefab_entry(layout: &ContentLayout) -> ManifestEntry {
-        layout.read_manifest().unwrap().expect("manifest").files["mob-prefabs"].clone()
+    /// The manifest entry of the gate table of `layout`.
+    fn gates_entry(layout: &ContentLayout) -> ManifestEntry {
+        layout.read_manifest().unwrap().expect("manifest").files["dungeon-gates"].clone()
     }
 
     #[test]
     fn a_record_of_an_unchanged_file_keeps_its_time() {
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATES);
         crate::layout::write_atomic(&layout.path(&file), b"[]").unwrap();
         record(&layout, std::slice::from_ref(&file), MADE_BY).unwrap();
-        let first = prefab_entry(&layout);
+        let first = gates_entry(&layout);
         assert!(first.stamp.is_some());
         record(&layout, std::slice::from_ref(&file), "later").unwrap();
-        let again = prefab_entry(&layout);
+        let again = gates_entry(&layout);
         assert_eq!(
             (&again.made_by, &again.made_at, again.stamp),
             (&first.made_by, &first.made_at, first.stamp)
@@ -525,7 +539,7 @@ mod tests {
         assert!(checked >= first.made_at_time().unwrap());
         crate::layout::write_atomic(&layout.path(&file), b"[1]").unwrap();
         record(&layout, std::slice::from_ref(&file), "later").unwrap();
-        let changed = prefab_entry(&layout);
+        let changed = gates_entry(&layout);
         assert_eq!(changed.made_by, "later");
         assert_ne!(changed.stamp, first.stamp);
         assert_eq!(changed.checked_at, None, "a new record of new bytes");
@@ -537,7 +551,7 @@ mod tests {
         const EARLIER: Duration = Duration::from_secs(3600);
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATES);
         let path = layout.path(&file);
         crate::layout::write_atomic(&path, b"[]").unwrap();
         let earlier = SystemTime::now() - EARLIER;
@@ -548,7 +562,7 @@ mod tests {
             .set_modified(earlier)
             .unwrap();
         record_at_file_times(&layout, std::slice::from_ref(&file), MADE_BY).unwrap();
-        assert_eq!(prefab_entry(&layout).made_at_time(), Some(earlier));
+        assert_eq!(gates_entry(&layout).made_at_time(), Some(earlier));
     }
 
     #[test]
@@ -569,13 +583,13 @@ mod tests {
         const FUTURE: &str = "2099-01-01T00:00:00Z";
         let dir = tempfile::tempdir().unwrap();
         let layout = ContentLayout::new(dir.path(), BUILD);
-        let file = FileRef::build(MOB_PREFABS);
+        let file = FileRef::build(DUNGEON_GATES);
         crate::layout::write_atomic(&layout.path(&file), b"[]").unwrap();
         let mut manifest = Manifest::new(BUILD);
         manifest.files.insert(
             file.key(),
             ManifestEntry {
-                source: Source::Pack,
+                source: Source::Install,
                 made_by: "migrated".to_owned(),
                 made_at: FUTURE.to_owned(),
                 checked_at: None,
@@ -586,7 +600,7 @@ mod tests {
         );
         manifest.write(&layout.manifest_path()).unwrap();
         record(&layout, std::slice::from_ref(&file), MADE_BY).unwrap();
-        let entry = prefab_entry(&layout);
+        let entry = gates_entry(&layout);
         assert_eq!(
             (entry.made_by.as_str(), entry.made_at.as_str()),
             ("migrated", FUTURE)

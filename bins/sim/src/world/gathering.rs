@@ -45,13 +45,13 @@
 //! work, and its end locks the object for its gatherer alone until its loot tracker entry's reset
 //! ([`SimWorld::lock_of`]); the object stays for every other player. A gather of any other
 //! object counts its node's gatherers, and its end sets the count back to 0
-//! ([`super::statics::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
+//! ([`super::bag_gather::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
 //! gathers"): 2,584 of 2,584 retail gathers of instanced objects sent 0, 795 of 795 of shared ones
 //! sent 1.
 //!
 //! The node of a group gatherable (`NumRequiredToGather` above one) takes several gatherers, and
 //! its work goes on only while enough of them gather it ([`GroupWork`]); each gatherer's own
-//! state gets the node's new count when one comes or goes ([`super::statics::gatherers_changed`]).
+//! state gets the node's new count when one comes or goes ([`super::bag_gather::gatherers_changed`]).
 //!
 //! A stopped gather keeps its work done when its gatherable keeps it
 //! ([`nw_content::gathering::Gatherables::keeps_progress`]: `ResetGatherTimeOnEndInteraction` 0
@@ -72,7 +72,6 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::BusId;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
-use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
 use nw_content::passive_abilities::Trigger;
@@ -94,18 +93,18 @@ use nw_sim_core::Position;
 use nw_sim_core::slayer_script::components::{GatheringWork, InteractionPlace};
 
 use super::abilities::held_abilities;
+use super::bag_gather::{
+    GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
+    water_gather_ended,
+};
 use super::crafting::unowned;
-use super::gates::timeline_member;
+use super::gates::{seconds_ms, timeline_member};
 use super::gear::ItemReason;
 use super::loot_bag::{EntryRange, LimitsSent};
 use super::passives::EventCause;
 use super::quest_objects::gain_experience;
 use super::slots::Slot;
 use super::stated_solids::NodeTurn;
-use super::statics::{
-    GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
-    water_gather_ended,
-};
 use super::tradeskill::EventScale;
 use super::{Body, Player, SimWorld, gather_answer, gather_interrupted, send_now};
 use crate::mobs::spawn_index;
@@ -341,6 +340,8 @@ enum GatherRefusal {
     /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
     /// none.
     NoFfaFlag,
+    /// The player does not hold the gatherable's `RequiredStatusEffect`.
+    NoEffect,
 }
 
 /// A gather that runs.
@@ -967,7 +968,7 @@ impl SimWorld {
         // ([`super::gates`]); a start object counts its interactor
         // ([`super::encounter_roots::EncounterObjects::gather_started`]).
         if let Some(object) = object {
-            self.gate_switch_started(object);
+            self.gate_switch_used(object, number, false);
             self.encounter_objects.gather_started(object);
         }
     }
@@ -1236,8 +1237,8 @@ impl SimWorld {
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
     /// request): its tradeskill's rank at the rule's rank, the free-for-all flag when the rule
-    /// asks for it (Inferred: the server refuses as the client's interact card warns), and the
-    /// rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
+    /// asks for it (Inferred: the server refuses as the client's interact card warns), the rule's
+    /// status effect on the player, and the rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
     /// here).
     fn meets_gather_rule(
         &self,
@@ -1262,6 +1263,14 @@ impl SimWorld {
         if rule.ffa_flag_required && !ffa_flagged {
             return Err(GatherRefusal::NoFfaFlag);
         }
+        let holds_effect = rule.effects.required.is_none_or(|effect| {
+            self.world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.status_effects.holds(effect))
+        });
+        if !holds_effect {
+            return Err(GatherRefusal::NoEffect);
+        }
         let holds_item = rule.required_item.as_ref().is_none_or(|(item, quantity)| {
             self.world
                 .get::<Player>(entity)
@@ -1272,6 +1281,22 @@ impl SimWorld {
             Ok(())
         } else {
             Err(GatherRefusal::Item)
+        }
+    }
+
+    /// The status effects of a gather of `gatherable` by player `number` at its end: the one it
+    /// takes goes, then the one it gives comes; that of an erosion shrine goes to the player's
+    /// meters ([`super::afflictions`]).
+    fn gathered_effects(&mut self, number: u64, gatherable: &str) {
+        let crc = lowercase_crc32(gatherable);
+        let effects = self.content.gather_rules.of(crc).effects;
+        if let Some(consumed) = effects.consumed {
+            self.script_effect(number, consumed, false, None);
+        }
+        if self.content.afflictions.gathered_effect(crc).is_some() {
+            self.erosion_gathered(number, gatherable);
+        } else if let Some(added) = effects.added {
+            self.script_effect(number, added, true, None);
         }
     }
 
@@ -1556,30 +1581,28 @@ impl SimWorld {
         self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
-    /// The corpses whose time came at `now_ms` go (`nw_content::corpse_times`): a
-    /// skinned one [`SKINNED_CORPSE_MS`] after its skinning, one that can be skinned stays until
-    /// then, any other after its creature's corpse time.
+    /// The corpses whose time came at `now_ms` go, by the delays of their creature's own slice: a
+    /// skinned one its time after its skinning ([`MobLook::skinned_body_s`]), any other its time
+    /// after its death ([`MobLook::body_s`]). One without a time stays until its respawn.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
             .mobs
             .corpses()
             .filter(|&(mob, died_ms)| {
-                let gone_at_ms = if let Some(skinned_ms) = self.skinned_ms(mob, died_ms) {
-                    Some(skinned_ms + SKINNED_CORPSE_MS)
-                } else {
-                    let creature = self
-                        .mobs
-                        .vitals_of(mob)
-                        .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
-                        .and_then(|look| content.creature_animations.get(&look.asset.id));
-                    match creature {
-                        Some(creature) if creature.skinnable() => None,
-                        Some(creature) => Some(died_ms + corpse_ms(&creature.slice)),
-                        None => Some(died_ms + DEFAULT_CORPSE_MS),
-                    }
+                let Some(look) = self
+                    .mobs
+                    .vitals_of(mob)
+                    .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
+                else {
+                    return false;
                 };
-                gone_at_ms.is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
+                let skinned = self
+                    .skinned_ms(mob, died_ms)
+                    .and_then(|skinned_ms| Some(skinned_ms + seconds_ms(look.skinned_body_s?)));
+                skinned
+                    .or_else(|| Some(died_ms + seconds_ms(look.body_s?)))
+                    .is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
             })
             .map(|(mob, _)| mob)
             .collect();
@@ -1654,15 +1677,19 @@ impl SimWorld {
             // A catacombs chest stays, emptied, and feeds the run's pool ([`super::catacombs`]).
             // Another start object goes (the holdout glyph at its delayed event's end): its
             // encounter's stage counts it. A switch of the
-            // instance's gates ([`super::gates`]) stays: its rules change it. An erosion shrine
-            // adds its effect ([`super::afflictions`]).
+            // instance's gates ([`super::gates`]) stays: its rules change it.
             None if let Some(object) = gather.object => {
-                self.expedition_object_used(object);
+                let node = self
+                    .dungeon_gates
+                    .as_ref()
+                    .is_some_and(|gates| gates.is_node(object));
+                if node && gather.gatherable.tradeskill.is_some() {
+                    self.expedition_node_gathered();
+                }
                 if !self.catacomb_chest_opened(object) {
                     self.encounter_objects.gathered(object, now_ms);
-                    self.gate_switch_used(object);
+                    self.gate_switch_used(object, gather.number, true);
                 }
-                self.erosion_gathered(gather.number, &gather.gatherable.id);
             }
             // An instanced object stays for everyone else: only its gatherer's tracker locks it.
             None if gather.instanced => self.nodes.release(&gather.request.target, gather.number),
@@ -1767,8 +1794,8 @@ impl SimWorld {
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
             self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
-            self.expedition_gathered_event(event);
         }
+        self.gathered_effects(gather.number, &gather.gatherable.id);
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
         if let Some(tradeskill) = &gather.gatherable.tradeskill {
             self.meta_event(
@@ -3612,16 +3639,14 @@ pub(crate) mod tests {
                     HIGH_VEIN.to_owned(),
                     GatherRule {
                         required_rank: 5,
-                        required_item: None,
-                        ffa_flag_required: false,
+                        ..GatherRule::default()
                     },
                 ),
                 (
                     BARREL.to_owned(),
                     GatherRule {
-                        required_rank: 0,
                         required_item: Some((KEY.to_owned(), 1)),
-                        ffa_flag_required: false,
+                        ..GatherRule::default()
                     },
                 ),
             ]),
@@ -3739,12 +3764,11 @@ pub(crate) mod tests {
     /// start, the lever moves at its end, `CATACOMBS2` 431.572 and 433.574 s).
     #[test]
     fn a_gate_switch_gather_fires_its_start_then_its_use() {
-        use nw_content::dungeon_gates::{
-            Entry, Gate, GateAction, GateLevel, GateRule, GateRuleSet, LevelRules, Trigger,
-        };
-        use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
+        use nw_content::dungeon_gates::{Gate, GateLevel};
+        use nw_messages::DEPLETED_GATHERABLE;
 
-        use super::super::gates::{GateChange, LevelGates, gatherable_member};
+        use super::super::gates::tests::part;
+        use super::super::gates::{GateChange, GateRules, LevelGates, gatherable_member};
         /// The lever's gatherable (`catacombs_lever_wall_torch`).
         const SWITCH: &str = "Raid_CutlassKeys00_SplitSwitch";
         const LEVER: &str = "SecretLeverA@0";
@@ -3769,45 +3793,14 @@ pub(crate) mod tests {
             position: [at.x, at.y, at.z],
             yaw_deg: 0.0,
             position_component: Some(1),
-            gatherable_component: Some(GATHERABLE),
-            timelines: Vec::new(),
-            interact_component: None,
-        };
-        let opens = |gate: &str, when: Trigger| GateRuleSet {
-            gate: gate.to_owned(),
-            entry: Entry::Present {
-                state: Some(HEALTHY_GATHERABLE),
-            },
-            rules: vec![GateRule {
-                when,
-                then: GateAction::Set {
-                    state: DEPLETED_GATHERABLE,
-                    timeline: None,
-                },
-            }],
+            parts: vec![part(name, [at.x, at.y, at.z])],
+            ..Gate::default()
         };
         let level = GateLevel {
             gates: vec![gate(LEVER), gate(DOOR)],
             ..GateLevel::default()
         };
-        let rules = LevelRules {
-            gates: vec![
-                opens(
-                    LEVER,
-                    Trigger::SwitchUsed {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-                opens(
-                    DOOR,
-                    Trigger::SwitchStarted {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-            ],
-            ..LevelRules::default()
-        };
-        let (mut gates, _) = LevelGates::new(&level, Some(&rules), 3);
+        let (mut gates, _) = LevelGates::new(&level, GateRules::Levers(vec![(0, 1)]), &|_| None, 3);
         gates.set_number(0, Some(LEVER_NUMBER));
         gates.set_number(1, Some(DOOR_NUMBER));
         let (lever_ref, _) = gates.identity(0).expect("lever");
@@ -3821,7 +3814,7 @@ pub(crate) mod tests {
         let opened = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], NOW))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, NOW).0)
             .unwrap_or_default();
         let open = gatherable_member(GATHERABLE, DEPLETED_GATHERABLE);
         let changed = |changes: &[GateChange], wanted: usize| {
@@ -3835,7 +3828,7 @@ pub(crate) mod tests {
         let pulled = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], end_ms))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, end_ms).0)
             .unwrap_or_default();
         assert!(changed(&pulled, 0), "{pulled:?}");
     }
@@ -3911,6 +3904,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// How long the body of the mob of [`world_with_a_body`] stands, and how long once skinned.
+    const BODY_S: f32 = 300.0;
+    const SKINNED_BODY_S: f32 = 5.5;
+
+    /// A world with player [`NUMBER`] beside a mob whose body stands [`BODY_S`]; the mob.
+    fn world_with_a_body() -> (SimWorld, u64) {
+        const MOB_X: f32 = 1024.0;
+        const PLAYER_EAST_M: f32 = 5.0;
+        let spawn = crate::world::tests::test_spawn(MOB_X);
+        let looks = crate::world::tests::looks_with_body(spawn.vitals_id, BODY_S, SKINNED_BODY_S);
+        let mut world = world_with_spawns(vec![spawn]);
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks;
+        world.content = std::sync::Arc::new(content);
+        world
+            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
+            .expect("table");
+        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
+        (world, crate::mobs::mob_entity(0))
+    }
+
+    fn kill(world: &mut SimWorld, mob: u64, at_ms: u64) {
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        world.mobs.died(mob, at_ms);
+    }
+
+    fn shows_corpse(world: &SimWorld, mob: u64) -> bool {
+        world.mobs.corpses().any(|(dead, _)| dead == mob)
+    }
+
     /// `AbilityData.OnGatheringComplete` (build 25810808: `Global_Tools_HasteOnGather`, the
     /// ability of the tool perk `PerkID_Tools_HasteOnGather`): the end of a gather with its
     /// harvest fires the gatherer's passives of that trigger; its start does not.
@@ -3922,21 +3946,8 @@ pub(crate) mod tests {
         const FIRST_DEATH_MS: u64 = 1_000;
         const SKINNED_MS: u64 = 3_000;
         const SECOND_DEATH_MS: u64 = 900_000;
-        const MOB_X: f32 = 1024.0;
-        const PLAYER_EAST_M: f32 = 5.0;
-        let mut world = world_with_spawns(vec![crate::world::tests::test_spawn(MOB_X)]);
-        world
-            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
-            .expect("table");
-        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
-        let mob = crate::mobs::mob_entity(0);
-        let kill = |world: &mut SimWorld, at_ms: u64| {
-            let body = world.mobs.get_mut(mob).expect("the mob");
-            body.health.take(body.health.max());
-            world.mobs.died(mob, at_ms);
-        };
-        let shown = |world: &SimWorld| world.mobs.corpses().any(|(dead, _)| dead == mob);
-        kill(&mut world, FIRST_DEATH_MS);
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, FIRST_DEATH_MS);
         assert!(world.start_skinning(mob, NUMBER).is_ok(), "a fresh corpse");
         world.skinned.insert(mob, SKINNED_MS);
         assert!(
@@ -3944,17 +3955,47 @@ pub(crate) mod tests {
             "a skinned corpse"
         );
         // Its respawn and its next death, before the skinned corpse went.
-        kill(&mut world, SECOND_DEATH_MS);
+        kill(&mut world, mob, SECOND_DEATH_MS);
         assert!(world.start_skinning(mob, NUMBER).is_ok(), "the new corpse");
-        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
-        assert!(shown(&world), "the new corpse stays until it is skinned");
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            shows_corpse(&world, mob),
+            "the new corpse is not the skinned one"
+        );
         world.skinned.insert(mob, SECOND_DEATH_MS);
-        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
-        assert!(!shown(&world), "a skinned corpse goes after its time");
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            !shows_corpse(&world, mob),
+            "a skinned corpse goes after its time"
+        );
         assert!(
             world.skinned.is_empty(),
             "the buried corpse's skinning goes"
         );
+    }
+
+    #[test]
+    fn a_corpse_nobody_skins_goes_after_its_own_time() {
+        const DEATH_MS: u64 = 1_000;
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, DEATH_MS);
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S) - 1);
+        assert!(shows_corpse(&world, mob));
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert!(!shows_corpse(&world, mob));
+    }
+
+    /// A structure that is not built yet has no health, but it did not die.
+    #[test]
+    fn a_mob_with_no_health_that_did_not_die_is_no_corpse() {
+        let (mut world, mob) = world_with_a_body();
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        assert!(!shows_corpse(&world, mob));
+        world.bury_corpses(u64::MAX);
+        assert!(world.mobs.get_mut(mob).is_some(), "it still stands");
+        world.mobs.died(mob, 0);
+        assert!(shows_corpse(&world, mob), "and nothing buried it");
     }
 
     /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its
@@ -4651,6 +4692,76 @@ pub(crate) mod tests {
             NOW + VEIN_MS.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS,
             "by hand: the tick after its time"
         );
+    }
+
+    /// A gather gives its `AddedStatusEffect` at its end; the gatherable whose
+    /// `RequiredStatusEffect` and `ConsumedStatusEffect` it is takes it back, and refuses a player
+    /// without it (the orb and its vessel of the first light dungeon).
+    #[test]
+    fn a_carried_effect_goes_from_the_gather_that_gives_it_to_the_one_that_takes_it() {
+        use nw_content::gathering::GatherEffects;
+        use nw_content::generated::{StatusEffectData, Tables};
+        use nw_content::status_effects::StatusEffectRules;
+        use nw_content::table::Table;
+
+        const EFFECT: &str = "Dungeon_OrbGateKey";
+        let carried = Some(lowercase_crc32(EFFECT));
+        let effect: StatusEffectData =
+            serde_json::from_value(serde_json::json!({ "status_id": EFFECT })).expect("effect row");
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects = StatusEffectRules::from_tables(&Tables {
+                status_effect_data: vec![Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![effect],
+                }],
+                ..Tables::default()
+            });
+            let rule = |effects| GatherRule {
+                effects,
+                ..GatherRule::default()
+            };
+            content.gather_rules = GatherRules::build([
+                (
+                    VEIN.to_owned(),
+                    rule(GatherEffects {
+                        added: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+                (
+                    BARREL.to_owned(),
+                    rule(GatherEffects {
+                        required: carried,
+                        consumed: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+            ]);
+        }
+        let holds = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(EFFECT))
+        };
+        let end = |world: &mut SimWorld| {
+            let [gather] = world.open_gathers.as_slice() else {
+                panic!("one gather runs: {:?}", world.open_gathers);
+            };
+            let end_ms = gather.end_ms;
+            world.gathers_due(end_ms);
+            end_ms
+        };
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "nothing is carried yet");
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW);
+        assert!(!holds(&world), "it comes at the end of the gather");
+        let now_ms = end(&mut world);
+        assert!(holds(&world));
+        world.gather_open_world(entity, NUMBER, request(3, 0x13, BARREL), &[], now_ms);
+        end(&mut world);
+        assert!(!holds(&world), "the second gather took it");
     }
 
     /// A gatherable with `IsFFARestricted` (the free-for-all zone's cursed nodes) is gathered

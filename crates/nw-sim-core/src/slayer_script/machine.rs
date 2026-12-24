@@ -138,7 +138,7 @@ pub trait Host: Clone {
 /// the same memory, so one machine made once (a template) can start many players.
 #[derive(Clone)]
 pub struct Machine<'s, H> {
-    script: &'s PlayerScript,
+    pub(super) script: &'s PlayerScript,
     plans: Arc<Plans<'s>>,
     /// The host.
     pub host: H,
@@ -246,7 +246,7 @@ impl<'s, H: Host> Machine<'s, H> {
             blocks_left: u64::MAX,
         };
         let mut held = Spans::default();
-        for data in &script.data {
+        for data in script.data.iter() {
             let start = data.address as i64;
             let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
             held.add(start, count);
@@ -1040,11 +1040,14 @@ impl<'s, H: Host> Machine<'s, H> {
                 .floats
                 .get(usize::from(*number).wrapping_sub(1))
                 .ok_or(MachineError::NoArgument(*number))?,
-            Node::StackArg(number) => *run
+            // one the caller did not give has no value: `FUN_1461ddc10` takes no stack argument and
+            // passes the place of the first on as the end of a list
+            Node::StackArg(number) => run
                 .arguments
                 .stack
                 .get(usize::from(number.wrapping_sub(FIRST_STACK_ARGUMENT)))
-                .ok_or(MachineError::NoArgument(*number))?,
+                .copied()
+                .unwrap_or(Value::Unset),
             Node::Saved(_) | Node::SavedSpill(_) => Value::Kept,
             Node::Const(value) => Value::Bits(*value),
             Node::Text(text) => Value::Address(Address {

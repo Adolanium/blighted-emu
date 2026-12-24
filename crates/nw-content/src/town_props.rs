@@ -5,10 +5,10 @@
 //! with its slice asset and its place, and a client that gets no card shows nothing there
 //! (live 2026-11-10: no trading post in Prydwen, and towns that looked empty).
 //!
-//! The table file holds one prop per slice folder and point, mined from the retail captures
-//! (the `cardsurvey` bin and `townprops.py` of the capture tools): its slice asset and the
-//! states of its spawn group as retail sent them. A settlement that no capture shows has no
-//! props here.
+//! `content-tool town-stations` makes the table from the game paks: one row per spawner that
+//! spawns such a slice, with its level, its slice asset, its place and the first states of the
+//! slice's components. A prop that hangs under one tier of a crafting station names that
+//! station ([`PropStation`]): it stands only while the station shows that tier.
 //!
 //! The open world's encounter roots (encounter states note, 2026-11-10) use the same table
 //! form in their own file ([`crate::layout::ENCOUNTER_ROOTS`]): one row per encounter slice,
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::layout::{BuildFile, ContentLayout};
 
@@ -56,17 +56,40 @@ pub enum TownPropsError {
     },
 }
 
-#[derive(Deserialize)]
-struct TableFile {
-    props: Vec<PropRow>,
+/// The table file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownPropsFile {
+    /// The props.
+    pub props: Vec<TownPropRow>,
 }
 
-#[derive(Deserialize)]
-struct PropRow {
-    asset: String,
-    #[serde(default)]
-    slice: Option<String>,
-    members: Vec<String>,
+/// One row of the table file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownPropRow {
+    /// The folder of its level; `None` in a table that names slices, not places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    /// The slice asset's id, as hex.
+    pub asset: String,
+    /// Its slice's pak path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
+    /// The station tier it hangs under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<PropStation>,
+    /// Its states, each as the hex of one bundle member.
+    pub members: Vec<String>,
+}
+
+/// The crafting station, at one tier, whose slice spawns a prop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropStation {
+    /// The territory of the station's settlement.
+    pub territory: u16,
+    /// The station's upgrade.
+    pub upgrade: u8,
+    /// The tier of the station type it shows.
+    pub tier: u8,
 }
 
 /// One prop: its slice asset and the states of its spawn group, each as the bytes of one
@@ -79,6 +102,10 @@ pub struct TownProp {
     pub members: Vec<Vec<u8>>,
     /// Its slice's pak path, when the table names it.
     pub slice: Option<String>,
+    /// The folder of its level, when the table names places.
+    pub level: Option<String>,
+    /// The station tier it hangs under; `None` for a prop that always stands.
+    pub station: Option<PropStation>,
 }
 
 /// The props of a level.
@@ -107,7 +134,7 @@ impl TownProps {
     ///
     /// Returns [`TownPropsError`] when the text is not the table.
     pub fn parse(text: &str) -> Result<Self, TownPropsError> {
-        let file: TableFile = serde_json::from_str(text)?;
+        let file: TownPropsFile = serde_json::from_str(text)?;
         let props = file
             .props
             .iter()
@@ -132,10 +159,20 @@ impl TownProps {
                     asset,
                     members,
                     slice: row.slice.clone(),
+                    level: row.level.clone(),
+                    station: row.station,
                 })
             })
             .collect::<Result<_, TownPropsError>>()?;
         Ok(Self { props })
+    }
+
+    /// Its props of the level whose folder is `level`.
+    #[must_use]
+    pub fn of_level(mut self, level: &str) -> Self {
+        self.props
+            .retain(|prop| prop.level.as_deref() == Some(level));
+        self
     }
 
     /// The props.
@@ -176,6 +213,19 @@ mod tests {
             prop.members,
             [hex::decode("010d010345e5aba94569fb6d19c803986b").expect("hex")]
         );
+    }
+
+    #[test]
+    fn a_level_keeps_its_own_props() {
+        let row = |level: &str| {
+            format!(
+                r#"{{"level": "{level}", "asset": "8ef76855695d54529c2cb3e727280bbf", "members": []}}"#
+            )
+        };
+        let table = format!(r#"{{"props": [{}, {}]}}"#, row("town"), row("cave"));
+        let props = TownProps::parse(&table).expect("table").of_level("cave");
+        let levels: Vec<_> = props.iter().map(|prop| prop.level.as_deref()).collect();
+        assert_eq!(levels, [Some("cave")]);
     }
 
     #[test]

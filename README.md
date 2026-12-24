@@ -61,11 +61,14 @@ This is the full order to start one world that players can enter. Each step name
 
 1. Start the databases and the message bus: `just infra-up` (see "Quick start").
 2. Make the environment file. Copy `config/servers.env.example` to `local-data/m3-test.env` and set the secrets: `NW_SECRET_SIGNING_KEY` (`openssl rand -hex 32`), and the two database passwords (the `POSTGRES_PASSWORD` of `deploy/.env`). Set `NW_GAME_DIR` to your New World install.
-3. Build the content files from your own New World install: `just content` (see "Content data"). `just content-status` shows each file and what is missing.
-4. Set your domain in `config/edge.toml` and put the certificate of `login.<domain>` and `game.<domain>` where `[tls]` points (see "Login server and launcher"). Run `cargo run -p edge-http -- aws-mirror-certificate` once.
-5. Make the gateway's certificate: `cargo run -p rep-gateway -- generate-certificate` (see "World gateway and test client").
-6. Check that `world_id` is the same in `config/world-director.toml`, `config/sim.toml`, `config/rep-gateway.toml` and `config/social.toml`, and that it is the `[[world]] id` of `config/edge.toml`. The example files match.
-7. Set `game_dir` in `config/social.toml` to your New World install.
+3. Check the build of your New World install: it must be the one that `config/client-build.toml` names. `content-tool` stops with both builds when it is another one.
+4. Get `Server.pak`, the file with the mob AI, by a Steam depot download with the account that owns the game, and copy it to `local-data/server-pak/Server.pak` (see "Server.pak (mob AI)").
+5. Build the content files from your own install and that file: `just content` (see "Content data"). An empty content folder gets every table the servers read; nothing else is needed. `just content-status` shows each file and what is missing.
+6. Make the key that seals the emails and login addresses in the database: `cargo run -p edge-http -- make-contact-key`. It writes `contact_key_file` of `config/edge.toml` once. Leave the file on this machine. When it is lost, the stored values cannot be read again.
+7. Set your domain in `config/edge.toml` and put the certificate of `login.<domain>` and `game.<domain>` where `[tls]` points (see "Login server and launcher"). Run `cargo run -p edge-http -- aws-mirror-certificate` once.
+8. Make the gateway's certificate: `cargo run -p rep-gateway -- generate-certificate` (see "World gateway and test client").
+9. Check that `world_id` is the same in `config/world-director.toml`, `config/sim.toml`, `config/rep-gateway.toml` and `config/social.toml`, and that it is the `[[world]] id` of `config/edge.toml`. The example files match.
+10. Set `game_dir` in `config/social.toml` to your New World install.
 
 ### Build and start
 
@@ -166,9 +169,9 @@ just content
 just content-status
 ```
 
-`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. The capture-made files are never built: when one is missing, the build names it and skips the steps that read it. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time. A capture-made file that a capture tool writes again (for example `slayer-states/` of the private tools repository) is `old` until `content-tool content record <name>` records it as it is now.
+`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time.
 
-The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the capture-made files. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
+The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the source of each file. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
 
 `just bundle` (`content-tool build`) writes the retail bundle `retail/bundle.bin`, then reloads it and checks every table and row.
 
@@ -178,7 +181,7 @@ The content folder holds one folder per client build: `local-data/content/<build
 
 `just collision` writes the level collision files `levels/<level>/collision.bin` of the tutorial, the open world, the 12 expedition levels (`nw_dungeon_*`) and the 13 trial and raid levels (`nw_ori_*`, `nw_trial_*`, `nw_raid_*`; about 180 MB in all). A collision file holds the solid shapes of the placed slices of a level, read from the game's physics assets (`.rnr`). It includes the variant capitals as their variation data shows them, and the slices that encounters spawn later. The sims stand the players and mobs on these shapes. A sim does not start without the collision file of its level. See `docs/re/2026-09-20-level-collision.md`.
 
-A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `capture` from recorded retail play (no install holds this data), `derived` from other content files.
+A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `derived` from other content files.
 
 | File | Source | Made by | Without it |
 |---|---|---|---|
@@ -193,43 +196,42 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
 | `levels/<level>/quest-volumes.json` | install | `content-tool quest-volumes [levels]` (default: every level with a collision file) | Each quest trigger area step of the level waits 18 m around its map place, not in its volume |
 | `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
-| `levels/ftue_v2/entities.json` | capture | `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
+| `levels/ftue_v2/entities.json` | install | `content-tool ftue-entities` (reads the slices): the entities and creatures of the tutorial, and what makes each one come, change and go | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
 | `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: it holds the input names of the player's script, and its hits, spells, cooldowns and weapon accuracy |
 | `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
-| `combat/spell-slices.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
+| `combat/spell-slices.json` | install | `content-tool spell-slices`: the slice each spell row names, with the component numbers and first states of its entity | A cast spell shows nothing |
 | `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
 | `combat/player-slayer.json` | install | `content-tool player-slayer` | The sim does not start: its hits read the fragment and tags of each player sequence here |
 | `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs, and every call they make of the server; it runs the script through first and writes no table with a call the server does not answer; a table of another build is refused) | The player's Slayer script cannot run on the server |
-| `combat/fragment-states.json` | capture | No tool here. It is measured in the retail captures (`slayer-states/` of the private tools repository): the client picks the state with compiled code. Record a new copy with `content-tool content record fragment-states` | The sim runs without it: only its tests read it |
-| `combat/shot-entities.json` | capture | No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
+| `combat/shot-entities.json` | install | `content-tool shot-entities`: the projectile slice, attack, speed and lifetimes of each weapon shot and flying spell | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
-| `mobs/mob-prefabs.json` | capture | `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
+| `mobs/mob-prefabs.json` | install | `content-tool mob-prefabs` (reads the bundle): for each vitals row and creature slice that shows it, the asset, the components and the first states of its spawn card | Mobs are not shown to clients |
+| `mobs/spawner-buckets.json` | install | `content-tool spawner-buckets`: the buff buckets each spawner slice gives its mobs | A mob gets the buffs of its own vitals row alone |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
-| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
+| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
+| `instances/level-scripts.bin` | install | `content-tool level-scripts`: the compiled Slayer scripts of the dungeon, trial and raid levels, read out of the game program | No level script runs |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
-| `instances/dungeon-gate-rules.json` | capture | No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
-| `instances/dungeon-entrances.json` | capture | No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
-| `instances/breach-tiers.json` | capture | `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
+| `instances/dungeon-entrances.json` | install | `content-tool dungeon-entrances` (reads the slices): the entrance state component and the first states of each instance entrance | No entrance shows its runs |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
-| `open-world/town-props.json` | capture | No tool here. It is mined from the retail captures (`cardsurvey` and `townprops.py` of the capture tools) | Station buildings, lights and house plots do not show |
-| `open-world/town-stations.json` | capture | No tool here. It is mined from the retail captures (`townstations`, `stationslices`, `claimtiers` and `townstations.py` of the capture tools) | The settlements have no crafting or refining station |
-| `open-world/encounter-roots.json` | capture | No tool here. It is mined with `town-props` | The world events show no encounter states |
-| `open-world/encounter-objects.json` | capture | No tool here. It is mined with `town-props` | World events that wait for a start object do not go on |
+| `open-world/town-props.json` | install | `content-tool town-stations` | Lights, armories and house plots do not show |
+| `open-world/town-stations.json` | install | `content-tool town-stations` | The settlements have no crafting station, refining station or trading post |
+| `open-world/encounter-roots.json` | install | `content-tool encounter-slices` (reads the slices, the dungeon scripts, the catacomb tiles, the seasonal spawns and the merged bundle): the first states of each encounter's entity | The world events show no encounter states |
+| `open-world/encounter-objects.json` | install | The same `content-tool encounter-slices` run: the first states of each object that an encounter, a tile or a seasonal group spawns | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
-| `open-world/station-buildings.json` | install | `content-tool station-buildings` | Each station building stands at the tier its town props capture had |
+| `open-world/station-buildings.json` | install | `content-tool station-buildings` | The settlement stations stand without their buildings |
 | `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
 | `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
 | `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
 | `open-world/quest-guide.json` | derived | `content-tool quest-guide` (reads the merged bundle and the open world's world and quest volume files; needs no install). Read by the light client bot, not by the sim | The bots have no quest guide |
-| `wars/war-forts.json` | capture | No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
-| `wars/invasion-forts.json` | capture | No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
-| `wars/outpost-structures.json` | capture | No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
+| `wars/war-forts.json` | install | `content-tool war-forts` (reads the merged bundle and the territory areas): every fort with its war camp, points, gates, sockets and arrivals, and what each siege slice does | No war instance runs on this sim |
+| `wars/invasion-forts.json` | install | `content-tool invasion-forts` (reads the merged bundle and the territory areas): the encounter, the waves, the claim and the objectives of each fort | No invasion runs on this sim |
+| `wars/outpost-structures.json` | install | `content-tool outpost-structures` (reads the merged bundle): the structure spawners of each Outpost Rush map and the first members of each structure slice, as a foundation and built | Outpost Rush has no structures |
 | `activities/music-charts.json` | install | `content-tool music-charts` | Each played note counts as missed |
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
@@ -237,7 +239,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `services/territory-names.json` | derived | `content-tool territory-names` (reads the merged bundle; for `social`) | `social` does not start |
 | `services/map-cut.json` | derived | `content-tool map-cut` (reads the open world's world, road, quest volume and territory area files; for `world-director`) | The whole map is one block: only one open-world sim of each layer gets a part of it |
 
-`content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. The tools that read ledgers (`mob-prefabs`, `ftue-entities`) use a lot of memory. Run them under a limit, for example `ulimit -v 4000000`. `cargo run -p content-tool -- --help` lists every subcommand.
+`content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
 
 An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
 
@@ -875,7 +877,7 @@ Our licence covers only the code and documents written for this project. It give
 
 - the New World game, its client, its files and data, its art, sound, text and other content;
 - the names, logos and trademarks New World, New World: Aeternum, Amazon Games and Amazon;
-- any value, table or byte sequence taken from the game or from captures of it, including the small extracts in test files (`testdata/`), which are here only so the tests can check this project against the real game.
+- any value, table or byte sequence taken from the game or from captures of it, including the short samples in the tests, which are here only so the tests can check this project against the real game.
 
 Those remain the property of their respective owners and are used here only for interoperability. This repository ships no game files. The tools read game data only from a New World install that you own. Never connect a changed client to Amazon's servers.
 

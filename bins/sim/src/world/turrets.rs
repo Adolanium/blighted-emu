@@ -210,7 +210,6 @@ use nw_bus::ConnectionRef;
 use nw_content::passive_abilities::Trigger;
 use nw_content::status_effects::RowKey;
 use nw_content::war_forts::{FortStructure, SiegeArea, TurretKind};
-use nw_messages::buildables::OwnerIdentification;
 use nw_messages::client_input::{PICKUP_BUILDABLE_KIND, REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
 use nw_messages::combat_effects::{AUTHORITATIVE_PROJECTILE_FLAG, CombatEffectMsg};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
@@ -286,9 +285,6 @@ pub(super) const HEAT_RISE_SEND_MS: u64 = 530;
 const UNCOUNTED_AMMO: u16 = u16::MAX;
 /// The ownership of a turret (Observed, module doc).
 const TURRET_PERMISSION_RULE: u8 = 3;
-const TURRET_RAID: u64 = 0;
-const TURRET_FACTION: u8 = 0;
-const TURRET_PERMISSION_OPTIONS: u8 = 0;
 /// The step of the walk along a shot's line to the ground, metres.
 pub(super) const GROUND_STEP_M: f32 = 0.5;
 /// The step of a cannon ball's flight, seconds.
@@ -792,14 +788,7 @@ pub(super) fn turret_ownership(owner: &ClaimOwner) -> OwnershipState {
         guild_id: Some(owner.guild_id),
         guild_owner: Some(owner.guild_name.clone()),
         guild_crest: Some(owner.crest),
-        owner: Some(OwnerIdentification::none()),
-        permission_rule: Some(TURRET_PERMISSION_RULE),
-        structure_name: Some(Vec::new()),
-        raid_id: Some(TURRET_RAID),
-        faction_type: Some(TURRET_FACTION),
-        owner_pvp: Some(false),
-        owner_ffa: Some(false),
-        permission_options: Some(TURRET_PERMISSION_OPTIONS),
+        ..OwnershipState::unowned(TURRET_PERMISSION_RULE)
     }
 }
 
@@ -1162,6 +1151,23 @@ impl SimWorld {
             }
             (HeldHit::Structure(_), None) => {}
         }
+    }
+
+    /// The turret or structure of slot key `number` of this sim's war fight.
+    pub(super) fn war_structure(&self, number: u64) -> Option<HeldHit> {
+        let fight = self.war_fight()?;
+        fight
+            .turrets
+            .iter()
+            .position(|run| run.body.number == number)
+            .map(HeldHit::Turret)
+            .or_else(|| {
+                fight
+                    .structures
+                    .iter()
+                    .any(|run| run.body.number == number)
+                    .then_some(HeldHit::Structure(number))
+            })
     }
 
     /// An Outpost Rush structure of slot key `target` takes `amount` from a turret shot of
@@ -1607,7 +1613,7 @@ impl SimWorld {
                 fight
                     .structures
                     .iter()
-                    .filter(|run| !run.body.broken)
+                    .filter(|run| !run.body.broken && run.body.stands())
                     .map(|run| {
                         let body = &run.body;
                         let foe = body.structure.side != side;
@@ -1750,7 +1756,9 @@ impl SimWorld {
             .iter()
             .map(|run| &run.body)
             .chain(fight.structures.iter().map(|run| &run.body))
-            .filter(|body| body.structure.side != side && !body.broken && !body.invulnerable)
+            .filter(|body| {
+                body.structure.side != side && !body.broken && !body.invulnerable && body.stands()
+            })
             .map(|body| (body.number, body.place(), structure_body(body)))
             .collect()
     }
@@ -2251,6 +2259,7 @@ fn projectile_ref(gde_ref: [u8; nw_messages::wire::RAW_ID_LEN]) -> [u8; TURRET_G
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_messages::buildables::OwnerIdentification;
     use std::sync::Arc;
 
     use nw_bus::WarInstance;
@@ -2280,7 +2289,7 @@ pub(crate) mod tests {
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [{"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [13694.4, 6314.97, 57.7], "kind": 6, "position": "020d01034655f99d45c557b911c943f846",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}],
         "structures": [
@@ -2347,6 +2356,16 @@ pub(crate) mod tests {
         side: u8,
         content: impl FnOnce(PlayerContent) -> PlayerContent,
     ) -> (SimWorld, Entity) {
+        war_world_against(Uuid::from_u128(0xa1), forts, side, content)
+    }
+
+    /// [`war_world_with`] whose attacker is the company `attacker` (none: an invasion).
+    pub(crate) fn war_world_against(
+        attacker: Uuid,
+        forts: WarForts,
+        side: u8,
+        content: impl FnOnce(PlayerContent) -> PlayerContent,
+    ) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.instance_sim = true;
         world.war_levels = war_levels(&forts);
@@ -2363,7 +2382,7 @@ pub(crate) mod tests {
         let war = TerritoryWar {
             war: Uuid::from_u128(0x77),
             territory: 11,
-            attacker: (Uuid::from_u128(0xa1), 2),
+            attacker: (attacker, 2),
             defender: (Uuid::from_u128(0xd1), 1),
             number: 4714,
             starts_ms: u64::MAX / 2,
@@ -3845,11 +3864,11 @@ pub(crate) mod tests {
         assert!(world.wars.level.turrets.is_empty() && world.stations.members(number).is_none());
     }
 
-    /// A war table from the realm data pack: its owner member keeps its component but holds the
+    /// A war table whose owner member keeps its component but holds the
     /// values retail sends for a structure no one owns (no company name, ID, crest, owner or
     /// raid). The encounter turret still spawns, and its owner state names no company.
     #[test]
-    fn war_turret_with_a_scrubbed_owner_member_spawns() {
+    fn war_turret_with_an_owner_member_of_no_one_spawns() {
         use nw_messages::buildables::{GUILD_ID_LEN, NO_OWNER_KIND};
         use nw_messages::{BundleMember, GuildCrest, OwnershipState};
         const SLICE: &str = "slices/characters/expeditions/isleofnight/ion_ballista.dynamicslice";

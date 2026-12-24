@@ -9,7 +9,7 @@
 //! whose `MannequinTag` adds tags (retail: the sailor's `1H_Melee` and `Club` come from its
 //! `1hClubT2FTUE`). The controller definitions name the tag definition.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use nw_ai::data::FragmentLength;
@@ -31,7 +31,9 @@ use crate::collision::types::{QUERY_SHAPE_CAPSULE, QUERY_SHAPE_SPHERE};
 use crate::error::ToolError;
 use crate::source::GameSource;
 use nw_formats::azcs::{decode_azcs, is_azcs};
-use nw_world::level_script::alias_slices;
+use nw_world::level_script::{
+    AssetRef, ENCOUNTER_STAGE_TYPE, LevelScriptError, alias_slices, slice_script,
+};
 use nw_world::prefab_slices::paperdoll_items;
 use nw_world::spawner_slices::SpawnerCreature;
 
@@ -134,6 +136,14 @@ pub enum CreatureAnimationsError {
     /// The mob prefab table cannot be read.
     #[error(transparent)]
     Prefabs(#[from] nw_content::mob_prefabs::MobPrefabsError),
+    /// An encounter slice has a part of a wrong form.
+    #[error("{path}: {source}")]
+    Script {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: LevelScriptError,
+    },
 }
 
 /// What the build did.
@@ -150,11 +160,11 @@ pub struct CreatureAnimationsReport {
 }
 
 /// The extension of a dynamic slice in the paks.
-const DYNAMIC_SLICE_PAK_SUFFIX: &str = ".dynamicslice";
+pub(crate) const DYNAMIC_SLICE_PAK_SUFFIX: &str = ".dynamicslice";
 
-/// The point spawners of the dynamic slices of the paks (level spawner slices, world event and
-/// encounter slices), each with the vitals row it names, and the entries of the aliases they
-/// spawn ([`SpawnerCreature`]).
+/// The spawners of the dynamic slices of the paks (level spawner slices, world event and
+/// encounter slices) and the spawns of their encounter stages, each with the vitals row it names,
+/// and the entries of the aliases they spawn ([`SpawnerCreature`]).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnerSlices {
     spawners: Vec<SpawnerCreature>,
@@ -162,7 +172,7 @@ pub struct SpawnerSlices {
 }
 
 impl SpawnerSlices {
-    /// The point spawners of the dynamic slices of `source` and the entries of their aliases.
+    /// The spawners of the dynamic slices of `source` and the entries of their aliases.
     ///
     /// # Errors
     ///
@@ -171,29 +181,29 @@ impl SpawnerSlices {
         let mut spawners = Vec::new();
         source.for_each_entry(
             |path| path.ends_with(DYNAMIC_SLICE_PAK_SUFFIX),
-            |_, bytes| {
+            |path, bytes| {
                 if let Some(root) = object_root(&bytes) {
                     spawners.extend(SpawnerCreature::all_of(&root));
+                    if has_stage(&root) {
+                        let script = slice_script(&root).map_err(|source| {
+                            CreatureAnimationsError::Script {
+                                path: path.to_owned(),
+                                source,
+                            }
+                        })?;
+                        spawners.extend(SpawnerCreature::of_stages(&script));
+                    }
                 }
                 Ok::<(), ToolError>(())
             },
         )?;
-        let alias_paths: HashSet<String> = spawners
-            .iter()
-            .filter(|spawner| spawner.slice.is_none())
-            .filter_map(|spawner| spawner.alias.as_ref().map(|alias| alias.path.clone()))
-            .collect();
-        let aliases = read_entries(source, &alias_paths)?
-            .into_iter()
-            .filter_map(|(path, bytes)| {
-                let entries = alias_slices(&object_root(&bytes)?).ok()?;
-                let mut slices: Vec<AssetId> =
-                    entries.iter().map(|entry| entry.slice.guid).collect();
-                slices.sort_unstable();
-                slices.dedup();
-                Some((path, slices))
-            })
-            .collect();
+        let aliases = alias_entries(
+            source,
+            spawners
+                .iter()
+                .filter(|spawner| spawner.slice.is_none())
+                .filter_map(|spawner| spawner.alias.as_ref()),
+        )?;
         Ok(Self { spawners, aliases })
     }
 
@@ -208,25 +218,67 @@ impl SpawnerSlices {
         slices_by_vitals(&self.spawners, &self.aliases)
     }
 
-    /// Every vitals row a spawner gives each slice it may spawn, by slice asset: its
+    /// Every vitals row a spawner gives each slice it may spawn, by slice asset, with the number
+    /// of these spawners: its
     /// `m_sliceAsset`, else every entry of its `m_aliasAsset`. Observed: the open world's
     /// `Damned_Rifleman_M-F_62` spawners spawn `alias_base_damned_rifleman_m-f`, a male and a
     /// female slice, and the alias spawner picks one of them at each spawn.
-    pub fn every_row(&self) -> HashMap<AssetId, BTreeSet<String>> {
-        let mut rows: HashMap<AssetId, BTreeSet<String>> = HashMap::new();
+    pub fn every_row(&self) -> HashMap<AssetId, BTreeMap<String, u32>> {
+        let mut rows: HashMap<AssetId, BTreeMap<String, u32>> = HashMap::new();
         for spawner in &self.spawners {
-            let slices = match (&spawner.slice, &spawner.alias) {
-                (Some(slice), _) => vec![slice.guid],
-                (None, Some(alias)) => self.aliases.get(&alias.path).cloned().unwrap_or_default(),
-                (None, None) => Vec::new(),
-            };
-            for slice in slices {
-                rows.entry(slice)
+            for slice in slices_of(&spawner.slice, &spawner.alias, &self.aliases) {
+                *rows
+                    .entry(slice)
                     .or_default()
-                    .insert(spawner.vitals_id.clone());
+                    .entry(spawner.vitals_id.clone())
+                    .or_default() += 1;
             }
         }
         rows
+    }
+}
+
+/// Whether the slice whose root element is `root` holds an encounter stage.
+fn has_stage(root: &Element) -> bool {
+    let mut all = Vec::new();
+    descendants(root, &mut all);
+    all.iter()
+        .any(|element| element.type_id == ENCOUNTER_STAGE_TYPE)
+}
+
+/// The slice assets of the entries of each of `aliases` in `source`, sorted, each once, by alias
+/// path.
+pub(crate) fn alias_entries<'a>(
+    source: &GameSource,
+    aliases: impl IntoIterator<Item = &'a AssetRef>,
+) -> Result<HashMap<String, Vec<AssetId>>, ToolError> {
+    let paths = aliases
+        .into_iter()
+        .map(|alias| alias.path.clone())
+        .collect();
+    Ok(read_entries(source, &paths)?
+        .into_iter()
+        .filter_map(|(path, bytes)| {
+            let entries = alias_slices(&object_root(&bytes)?).ok()?;
+            let mut slices: Vec<AssetId> = entries.iter().map(|entry| entry.slice.guid).collect();
+            slices.sort_unstable();
+            slices.dedup();
+            Some((path, slices))
+        })
+        .collect())
+}
+
+/// The slice assets a spawner of `slice` or `alias` may spawn: its slice, else every entry of its
+/// alias in `aliases`.
+pub(crate) fn slices_of(
+    slice: &Option<AssetRef>,
+    alias: &Option<AssetRef>,
+    aliases: &HashMap<String, Vec<AssetId>>,
+) -> Vec<AssetId> {
+    match (slice, alias) {
+        (Some(slice), _) => vec![slice.guid],
+        (None, Some(alias)) => aliases.get(&alias.path).cloned().unwrap_or_default(),
+        (None, None) => Vec::new(),
     }
 }
 
@@ -240,15 +292,7 @@ fn slices_by_vitals(
 ) -> HashMap<AssetId, Vec<String>> {
     let mut counts: HashMap<String, HashMap<AssetId, u32>> = HashMap::new();
     for spawner in spawners {
-        let slice = match (&spawner.slice, &spawner.alias) {
-            (Some(slice), _) => Some(slice.guid),
-            (None, Some(alias)) => match aliases.get(&alias.path).map(Vec::as_slice) {
-                Some([only]) => Some(*only),
-                _ => None,
-            },
-            (None, None) => None,
-        };
-        if let Some(slice) = slice {
+        if let [slice] = slices_of(&spawner.slice, &spawner.alias, aliases)[..] {
             *counts
                 .entry(spawner.vitals_id.clone())
                 .or_default()
@@ -303,8 +347,6 @@ pub struct SliceMannequin {
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
-    /// Its corpse can be skinned ([`skinnable`]).
-    pub skinnable: bool,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
     pub skin_gatherable: Option<String>,
     /// Its character definition (lowercase pak path): the first `.cdf` the slice names.
@@ -394,7 +436,6 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_radius_mm: collider_radius_mm(&all),
         collider_offset_mm: collider_offset_mm(&all),
         collider_line_mm: collider_line_mm(&all),
-        skinnable: skinnable(&all),
         skin_gatherable: skin_gatherable(&all),
         character: all
             .iter()
@@ -1006,6 +1047,100 @@ pub fn grid_action_lists<'a>(
         .collect())
 }
 
+/// The Mannequin files of creatures.
+pub(crate) struct CreatureFiles {
+    /// The slice of each creature asset.
+    slices: HashMap<AssetId, String>,
+    /// The Mannequin component of each creature asset that has one.
+    pub(crate) mannequins: HashMap<AssetId, SliceMannequin>,
+    controllers: HashMap<String, ControllerDef>,
+    grids: HashMap<String, Vec<GridList>>,
+    action_lists: HashMap<String, ActionList>,
+    databases: HashMap<String, AnimDatabase>,
+    weapons: HashMap<String, WeaponLook>,
+}
+
+impl CreatureFiles {
+    /// The files of the creature `assets` in `source`, with the weapon tags of `tables`.
+    pub(crate) fn read(
+        source: &GameSource,
+        tables: &Tables,
+        assets: &HashSet<AssetId>,
+    ) -> Result<Self, ToolError> {
+        let (slices, mannequins) = slice_mannequins(source, assets)?;
+        let files: HashSet<String> = mannequins
+            .values()
+            .flat_map(|mannequin| [mannequin.controller.clone(), mannequin.grid.clone()])
+            .collect();
+        let file_bytes = read_entries(source, &files)?;
+        let controllers = mannequins
+            .values()
+            .filter_map(|mannequin| {
+                let def =
+                    ControllerDef::parse(text_of(file_bytes.get(&mannequin.controller))?).ok()?;
+                Some((mannequin.controller.clone(), def))
+            })
+            .collect();
+        let grids: HashMap<String, Vec<GridList>> = mannequins
+            .values()
+            .filter_map(|mannequin| {
+                let lists = CageGrid::lists(text_of(file_bytes.get(&mannequin.grid))?).ok()?;
+                Some((mannequin.grid.clone(), lists))
+            })
+            .collect();
+        let action_lists = grid_action_lists(source, grids.values().map(Vec::as_slice))?;
+        let database_paths: HashSet<String> = mannequins
+            .values()
+            .filter_map(|mannequin| mannequin.animation_database.clone())
+            .collect();
+        let databases = read_databases(source, &database_paths)?
+            .into_iter()
+            .filter_map(|(path, parsed)| Some((path, parsed.ok()?)))
+            .collect();
+        Ok(Self {
+            slices,
+            mannequins,
+            controllers,
+            grids,
+            action_lists,
+            databases,
+            weapons: item_weapons(tables),
+        })
+    }
+
+    /// The weapon look of the item `item` of a creature's hand.
+    fn weapon(&self, item: Option<&String>) -> Option<&WeaponLook> {
+        self.weapons.get(&item?.to_lowercase())
+    }
+
+    /// The tags of a creature at rest: its default ones and those of the items in its hands.
+    pub(crate) fn tags_of(&self, mannequin: &SliceMannequin) -> Vec<String> {
+        let mut tags = mannequin.default_tags.clone();
+        tags.extend(hand_tags(
+            self.weapon(mannequin.main_hand.as_ref()),
+            self.weapon(mannequin.off_hand.as_ref()),
+        ));
+        tags
+    }
+
+    /// The animation database of a creature.
+    pub(crate) fn database(&self, mannequin: &SliceMannequin) -> Option<&AnimDatabase> {
+        self.databases.get(mannequin.animation_database.as_ref()?)
+    }
+
+    /// The lists of a creature's grid, each with its actions.
+    pub(crate) fn lists(
+        &self,
+        mannequin: &SliceMannequin,
+    ) -> impl Iterator<Item = (&GridList, &ActionList)> {
+        self.grids
+            .get(&mannequin.grid)
+            .into_iter()
+            .flatten()
+            .filter_map(|list| Some((list, self.action_lists.get(&list.pak_path())?)))
+    }
+}
+
 /// Builds the rows of the creatures of `prefabs` from `source`, with the weapon tags of
 /// `tables`.
 ///
@@ -1023,59 +1158,30 @@ pub fn build_rows(
         assets: assets.len(),
         ..CreatureAnimationsReport::default()
     };
-    let (slices, mannequins) = slice_mannequins(source, &assets)?;
-    let files: HashSet<String> = mannequins
-        .values()
-        .flat_map(|mannequin| [mannequin.controller.clone(), mannequin.grid.clone()])
-        .collect();
-    let file_bytes = read_entries(source, &files)?;
-    let controllers: HashMap<&str, ControllerDef> = mannequins
-        .values()
-        .filter_map(|mannequin| {
-            let def = ControllerDef::parse(text_of(file_bytes.get(&mannequin.controller))?).ok()?;
-            Some((mannequin.controller.as_str(), def))
-        })
-        .collect();
-    let grids: HashMap<&str, Vec<GridList>> = mannequins
-        .values()
-        .filter_map(|mannequin| {
-            let lists = CageGrid::lists(text_of(file_bytes.get(&mannequin.grid))?).ok()?;
-            Some((mannequin.grid.as_str(), lists))
-        })
-        .collect();
-    let action_lists = grid_action_lists(source, grids.values().map(Vec::as_slice))?;
-    let tag_files: HashSet<String> = controllers
+    let files = CreatureFiles::read(source, tables, &assets)?;
+    let tag_files: HashSet<String> = files
+        .controllers
         .values()
         .map(|def| def.tags_file.to_lowercase())
         .collect();
     let tag_bytes = read_entries(source, &tag_files)?;
-    let database_paths: HashSet<String> = mannequins
-        .values()
-        .filter_map(|mannequin| mannequin.animation_database.clone())
-        .collect();
-    let databases: HashMap<String, AnimDatabase> = read_databases(source, &database_paths)?
-        .into_iter()
-        .filter_map(|(path, parsed)| Some((path, parsed.ok()?)))
-        .collect();
-    let clip_names = base_clip_names(databases.values());
+    let clip_names = base_clip_names(files.databases.values());
     let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
-    let weapons = item_weapons(tables);
-    let skeletons = character_skeletons(source, mannequins.values())?;
+    let skeletons = character_skeletons(source, files.mannequins.values())?;
     let spawned = SpawnerSlices::read(source)?.by_vitals();
-    report.spawned_vitals = spawned.values().map(Vec::len).sum();
     let mut rows = Vec::new();
     for asset in &assets {
         let name = hex::encode(asset);
         let mut skip = |why: &str| report.skipped.push((name.clone(), why.to_owned()));
-        let Some(slice) = slices.get(asset) else {
+        let Some(slice) = files.slices.get(asset) else {
             skip("no slice in the asset catalog");
             continue;
         };
-        let Some(mannequin) = mannequins.get(asset) else {
+        let Some(mannequin) = files.mannequins.get(asset) else {
             skip("no Mannequin component with a controller and a grid in its slice");
             continue;
         };
-        let Some(controller) = controllers.get(mannequin.controller.as_str()) else {
+        let Some(controller) = files.controllers.get(&mannequin.controller) else {
             skip("controller definitions missing or unreadable");
             continue;
         };
@@ -1085,31 +1191,20 @@ pub fn build_rows(
             skip("tag definition missing or unreadable");
             continue;
         };
-        let Some(lists) = grids.get(mannequin.grid.as_str()) else {
+        let Some(lists) = files.grids.get(&mannequin.grid) else {
             skip("grid missing or unreadable");
             continue;
         };
-        let grid = match CageGrid::number(lists, |path| action_lists.get(path)) {
+        let grid = match CageGrid::number(lists, |path| files.action_lists.get(path)) {
             Ok(grid) => grid,
             Err(error) => {
                 skip(&error.to_string());
                 continue;
             }
         };
-        let mut default_tags = mannequin.default_tags.clone();
-        let weapon = mannequin
-            .main_hand
-            .as_ref()
-            .and_then(|item| weapons.get(&item.to_lowercase()));
-        let off_hand = mannequin
-            .off_hand
-            .as_ref()
-            .and_then(|item| weapons.get(&item.to_lowercase()));
-        default_tags.extend(hand_tags(weapon, off_hand));
-        let database = mannequin
-            .animation_database
-            .as_ref()
-            .and_then(|path| databases.get(path));
+        let default_tags = files.tags_of(mannequin);
+        let weapon = files.weapon(mannequin.main_hand.as_ref());
+        let database = files.database(mannequin);
         let fragment_ticks = database
             .map(|database| {
                 fragment_ticks(database, &controller.fragments, &default_tags, &lengths)
@@ -1148,11 +1243,18 @@ pub fn build_rows(
                         .collect()
                 })
                 .unwrap_or_default(),
-            skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
-            spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
+            spawned_vitals: Vec::new(),
             weapon_animation_database: weapon.and_then(|weapon| weapon.animation_database.clone()),
         });
+    }
+    report.spawned_vitals = spawned.values().map(Vec::len).sum();
+    let mut spawned: HashMap<String, Vec<String>> = spawned
+        .into_iter()
+        .map(|(asset, vitals)| (hex::encode(asset), vitals))
+        .collect();
+    for row in &mut rows {
+        row.spawned_vitals = spawned.remove(&row.asset).unwrap_or_default();
     }
     rows.sort_by(|left, right| left.asset.cmp(&right.asset));
     report.creatures = rows.len();
@@ -1505,7 +1607,6 @@ mod tests {
         assert!(skinnable(vec![states(), gatherable_remains()]), "a boar");
         assert!(!skinnable(vec![gatherable_remains()]), "a sailor");
         assert!(!skinnable(vec![states()]), "the rat without gatherable");
-        assert!(slice_mannequin(&boar_slice()).expect("mannequin").skinnable);
     }
 
     #[test]
@@ -1521,6 +1622,7 @@ mod tests {
         };
         let spawner =
             |vitals: &str, slice: Option<AssetRef>, alias: Option<AssetRef>| SpawnerCreature {
+                buckets: None,
                 vitals_id: vitals.to_owned(),
                 slice,
                 alias,
@@ -1560,7 +1662,7 @@ mod tests {
         let rows = |asset| {
             every
                 .get(&asset)
-                .map(|rows| rows.iter().map(String::as_str).collect::<Vec<_>>())
+                .map(|rows| rows.keys().map(String::as_str).collect::<Vec<_>>())
         };
         assert_eq!(
             rows(LION),
@@ -1838,7 +1940,6 @@ mod capture_check {
 
     use super::*;
     use crate::ai_trace::{read_creatures, trace_ledger};
-    use crate::ftue_entities::read_ledger;
 
     /// The retail capture of a new character's tutorial and beach (2026-09-18).
     const LEDGER: &str = "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin";
@@ -1978,7 +2079,7 @@ mod capture_check {
         let creatures = read_creatures(&repo_layout().file(CREATURE_ANIMATIONS))
             .expect("run `content-tool creature-animations` first");
         let trace = trace_ledger(
-            &read_ledger(&repo().join(LEDGER)).expect("ledger"),
+            &std::fs::read(repo().join(LEDGER)).expect("ledger"),
             &creatures,
         );
         let entries: BTreeSet<(&str, &str, u16, String, String)> = trace

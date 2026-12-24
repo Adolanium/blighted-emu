@@ -339,7 +339,7 @@ pub enum BundleEntity {
     /// Quest objects.
     QuestObjects,
     /// Level statics and assets.
-    Statics,
+    Tutorial,
     /// Mobs (cards).
     Mobs,
     /// Remote players.
@@ -359,7 +359,7 @@ impl BundleEntity {
         Self::EncounterObjects,
         Self::EncounterRoots,
         Self::QuestObjects,
-        Self::Statics,
+        Self::Tutorial,
         Self::Mobs,
         Self::Players,
     ];
@@ -384,7 +384,7 @@ impl BundleEntity {
             Self::EncounterObjects => "encounter_objects",
             Self::EncounterRoots => "encounter_roots",
             Self::QuestObjects => "quest_objects",
-            Self::Statics => "statics",
+            Self::Tutorial => "tutorial",
             Self::Mobs => "mobs",
             Self::Players => "players",
         }

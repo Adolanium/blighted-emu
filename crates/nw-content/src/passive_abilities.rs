@@ -745,6 +745,9 @@ pub enum Effect {
     },
     /// The holder's hit is of this damage row instead (`DamageTableRowOverride`).
     HitRow(String),
+    /// The holder's shot is this attack of its ranged profile instead
+    /// (`RangedAttackNameOverride`).
+    ShotAttack(String),
     /// The holder's hit puts these effects on its target instead of its row's
     /// (`DamageTableStatusEffectOverride`).
     HitEffects(Vec<String>),
@@ -862,6 +865,7 @@ impl Effect {
                 | Self::BlockTakenShare(_)
                 | Self::Mitigation { .. }
                 | Self::HitRow(_)
+                | Self::ShotAttack(_)
                 | Self::HitEffects(_)
                 | Self::HeadshotArmorPenetration(_)
                 | Self::BehindArmorPenetration(_)
@@ -1408,7 +1412,7 @@ fn filled(cell: Option<&str>) -> Option<&str> {
 }
 
 /// The entries of a list cell, trimmed; empty for an empty cell.
-pub(crate) fn list_of(cell: Option<&str>) -> Vec<String> {
+pub fn list_of(cell: Option<&str>) -> Vec<String> {
     filled(cell).map_or_else(Vec::new, |cell| {
         cell.split(LIST_SEPARATOR)
             .map(str::trim)
@@ -1814,6 +1818,7 @@ fn effects_of(row: &AbilityData, fired: bool) -> Vec<Effect> {
     );
     if far_shot(row) {
         effects.push(Effect::DamageShare(FAR_SHOT_MOST));
+        effects.push(Effect::ShotAttack(FAR_SHOT.to_owned()));
     }
     effects.extend(whole(row.power_level_override).map(Effect::PowerLevel));
     effects.extend(
@@ -2678,7 +2683,13 @@ mod tests {
             "weapon_tag": "Spear"
         })))
         .expect("passive");
-        assert_eq!(javelin.effects, [Effect::DamageShare(1.0)]);
+        assert_eq!(
+            javelin.effects,
+            [
+                Effect::DamageShare(1.0),
+                Effect::ShotAttack("BonusDMGOverDistance".to_owned())
+            ]
+        );
         assert_eq!(javelin.scale, Scale::Distance(1.0 / 0.025));
     }
 

@@ -4000,7 +4000,6 @@ mod tests {
 
     use nw_bus::test_support::test_bus;
     use nw_bus::{HandoffOffer, Subscription};
-    use nw_content::respawn_points::nearest_respawn_point;
     use nw_db::test_db::with_test_schema;
     use nw_db::{
         GLOBAL_MIGRATOR, NewCharacter, WORLD_MIGRATOR, character_items, character_position,
@@ -4021,6 +4020,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::travel_rules::tests::respawn_rules;
     use nw_formats::objectstream::lowercase_crc32;
 
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB, TEST_PLAYER_HEALTH};
@@ -4717,7 +4717,7 @@ mod tests {
         const MOB_X: f32 = 1000.0;
         /// Within the light sword swing's reach of the mob's middle: its capsule passes 1.06 m
         /// ahead, 0.3 m long each way and 0.3 m round, and the test mob is 0.5 m round
-        /// (`player-attacks-25810808.json`).
+        /// (the installed player attack table).
         const SWORD_REACH_M: f32 = 1.2;
         const PLAYER_X: f32 = MOB_X + SWORD_REACH_M;
         with_databases(async |db| {
@@ -5420,6 +5420,9 @@ mod tests {
         const RESPAWN: Duration = Duration::from_millis(300);
         const MOB_X: f32 = 1000.0;
         const PLAYER_X: f32 = MOB_X + 2.0;
+        /// A made-up respawn point.
+        const RESPAWN_POINT: u64 = 0x5e5b_0001;
+        const RESPAWN_PLACE: [f32; 3] = [MOB_X + 100.0, 40.0, 30.0];
         with_databases(async |db| {
             let ada = character(db).await;
             let bus = test_bus().await;
@@ -5432,6 +5435,10 @@ mod tests {
                 &bus,
                 LoopSettings {
                     combat,
+                    content: Arc::new(PlayerContent {
+                        travel: respawn_rules(&[(RESPAWN_POINT, RESPAWN_PLACE)]),
+                        ..PlayerContent::default()
+                    }),
                     ..settings(world_id, "sim")
                 },
                 db,
@@ -5474,8 +5481,8 @@ mod tests {
                     .is_err(),
                 "dead until it asks"
             );
-            // The respawn puts it at the retail respawn point nearest to where it died.
-            let [x, y, z] = nearest_respawn_point([PLAYER_X, Y, Z]);
+            // The respawn puts it at the level's respawn point.
+            let [x, y, z] = RESPAWN_PLACE;
             let request = respawn_request(gateway.connection(CONNECTION));
             input(&bus, world_id, sim.id(), &request).await;
             let step = move_to_point(gateway.connection(CONNECTION), [x + STEP_M, y, z]);

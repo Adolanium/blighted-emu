@@ -2626,7 +2626,6 @@ pub(crate) fn siege_points(
     let fort = data
         .war_forts
         .fort(territory)
-        .filter(|fort| !fort.is_invasion_fort())
         .ok_or_else(|| format!("no war fort with capture points in territory {territory}"))?;
     let mut points: Vec<_> = fort.points.iter().collect();
     points.sort_by_key(|point| (point.number == CLAIM_POINT_NUMBER, point.number));

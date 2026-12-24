@@ -51,8 +51,8 @@
 //!   difficulty that is a mob or a start object ([`completable`]). The carapaces, membranes and
 //!   difficulty 5 and 6 cores have no retail entity table yet, so the breaches that need them
 //!   never start (an encounter that cannot end would hold its place's mobs for nothing);
-//! - a breach runs at its place's difficulty ([`Encounter::difficulty`], Observed per place from
-//!   the retail world map): its spawns of a target with one slice per difficulty spawn that
+//! - a breach runs at the difficulty of its territory's level when it comes
+//!   ([`DungeonRun::set_breach_levels`]): its spawns of a target with one slice per difficulty spawn that
 //!   difficulty's slice and mob ([`TargetSlice::difficulty`], [`TargetSlice::difficulty_mobs`]);
 //! - its success fires its difficulty's reward event ([`Encounter::rewards`]) for each player
 //!   within the rewards' radius (Observed: each won retail breach gave the own player
@@ -87,6 +87,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::Point;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_sim_core::slayer_script::levels::LevelAction;
 use nw_sim_core::{Position, weighted};
 use nw_world::catacomb_tiles::turned_point;
 use nw_world::collision::Geometry;
@@ -106,7 +107,7 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Body, Player, SimWorld, Vitals};
-use crate::mob_ai::script_mob_ai;
+use crate::mob_ai::{ObjectivePlace, script_mob_ai};
 use crate::objectives::Event;
 
 /// What the name of an encounter's intro stage holds, in lower case (`Intro 1 - Play`,
@@ -197,11 +198,15 @@ pub(super) trait ScriptHost {
         at: [f32; 3],
         yaw_deg: f32,
     ) -> Option<u64>;
-    /// Whether slice `slice` is a start object of the encounter objects table: it spawns as
-    /// that retail object card, also where the mob prefab table names a mob of its slice (the
-    /// Preiddeu Farms supplies `DestructibleSupplies_A_12MB04`: a standing prefab that retail
-    /// hurt, whose start object row holds its retail card and its break).
-    fn is_start_object(&self, _slice: &str) -> bool {
+    /// Whether slice `slice` is a start object that takes hits: it spawns as that object, also
+    /// where the mob prefab table names a mob of its slice (the Preiddeu Farms supplies
+    /// `DestructibleSupplies_A_12MB04`, whose break the object plays).
+    fn is_defended_object(&self, _slice: &str) -> bool {
+        false
+    }
+    /// Whether slice `slice` is a start object that runs an encounter of its own: its card
+    /// stands beside the mobs it spawns ([`NestedEncounter`]).
+    fn is_encounter_object(&self, _slice: &str) -> bool {
         false
     }
     /// Removes encounter mob or start object `entity`.
@@ -523,6 +528,17 @@ struct GatherClock {
     next: usize,
 }
 
+/// The card of a mob target slice that runs an encounter of its own. Observed: a wave of the
+/// corrupted priest's encounter spawns `dg_enc_restlessshores_01_corruptedpriest_monolith`,
+/// whose root holds an encounter manager and the entities a client plays by itself (`Beam`,
+/// `Audio_Monolith_Beam`). Inferred: the card goes with the last mob of its slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NestedEncounter {
+    object: u64,
+    /// The target, the slice and the stage of its mobs ([`EncounterMob`]).
+    place: (usize, usize, usize),
+}
+
 /// The run of one encounter.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct EncounterRun {
@@ -531,6 +547,8 @@ struct EncounterRun {
     top: usize,
     stages: Vec<StageRun>,
     mobs: Vec<EncounterMob>,
+    /// The standing cards of its mob slices that run an encounter of their own.
+    nested: Vec<NestedEncounter>,
     /// The comebacks of its area spawners' dead mobs not made yet.
     refills: Vec<Refill>,
     /// The mobs its slice spawns' delayed events make later.
@@ -636,6 +654,21 @@ pub(crate) struct DungeonRun {
     /// The encounters of an instance's script that never start ([`never_starts`]): they stay
     /// idle and the run ends without them. All false in the open world.
     dormant: Vec<bool>,
+    /// Where each encounter stands with the level's own script ([`Self::wait_for_script`]);
+    /// empty for a run without one.
+    spawned: Vec<Spawned>,
+    /// The level's own script is in its last state.
+    script_at_end: bool,
+}
+
+/// What the level's own script did with an encounter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spawned {
+    /// The script did not spawn it, or took it away.
+    No,
+    Yes,
+    /// The script took it away and spawned it again: it starts from new.
+    Again,
 }
 
 /// Whether `encounter` never starts by itself: the first stage it runs (its first top stage, or
@@ -769,23 +802,42 @@ fn wave_order(script: &mut LevelScript) -> Vec<Option<usize>> {
 }
 
 /// The encounters of one alias spawner: one of them is its choice at a time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SpawnGroup {
     /// Its encounters, by index.
+    encounters: Vec<usize>,
+    /// Its encounters whose objectives can be met.
     members: Vec<usize>,
     /// The member that is its choice (an index into `members`).
     chosen: usize,
+    /// What its next choice is picked by.
+    seed: u64,
+    /// Its encounters take their difficulty from their territory's level
+    /// ([`Encounter::level_difficulty`]).
+    by_level: bool,
+    /// It has no choice until [`DungeonRun::set_breach_levels`] gives its next breach the
+    /// difficulty of its territory's level.
+    awaits_level: bool,
 }
 
 impl SpawnGroup {
-    /// The member picked by `seed` (a share of the members by [`mixed`]).
-    fn pick(&mut self, seed: u64) {
+    /// Picks a member by [`Self::seed`] (a share of the members by [`mixed`]).
+    fn pick(&mut self) {
         let count = u64::try_from(self.members.len()).unwrap_or(u64::MAX).max(1);
-        self.chosen = usize::try_from(mixed(seed) % count).unwrap_or_default();
+        self.chosen = usize::try_from(mixed(self.seed) % count).unwrap_or_default();
+    }
+
+    /// Its last choice ended and its respawn time is over: the next one is picked by `seed`.
+    fn come_again(&mut self, seed: u64) {
+        self.seed = seed;
+        self.awaits_level = self.by_level;
+        self.pick();
     }
 
     fn choice(&self) -> Option<usize> {
-        self.members.get(self.chosen).copied()
+        (!self.awaits_level)
+            .then(|| self.members.get(self.chosen).copied())
+            .flatten()
     }
 }
 
@@ -874,20 +926,20 @@ fn spawn_groups(script: &LevelScript, can_end: &[bool]) -> (Vec<SpawnGroup>, Vec
         .map(|(index, encounter)| {
             let name = encounter.spawn_group.as_deref()?;
             let group = *by_name.entry(name).or_insert_with(|| {
-                groups.push(SpawnGroup {
-                    members: Vec::new(),
-                    chosen: 0,
-                });
+                groups.push(SpawnGroup::default());
                 groups.len() - 1
             });
+            let of = &mut groups[group];
+            of.encounters.push(index);
+            of.by_level |= encounter.level_difficulty.is_some();
             if can_end.get(index).copied().unwrap_or(true) {
-                groups[group].members.push(index);
+                of.members.push(index);
             }
             Some(group)
         })
         .collect();
     for (index, group) in (0_u64..).zip(groups.iter_mut()) {
-        group.pick(index);
+        group.come_again(index);
     }
     (groups, group_of)
 }
@@ -919,7 +971,59 @@ impl DungeonRun {
             wins: std::collections::BTreeSet::new(),
             held_by,
             dormant,
+            spawned: Vec::new(),
+            script_at_end: false,
         }
+    }
+
+    /// Every encounter waits until the level's own script spawns it. Observed: the spawner of
+    /// each of the 309 encounters of the levels with a script has `m_spawnOnEnable` false, and
+    /// the scripts name them in their calls of context entry 0x3b8.
+    pub(super) fn wait_for_script(&mut self) {
+        self.spawned = vec![Spawned::No; self.script.encounters.len()];
+    }
+
+    /// No script spawns the encounters any more: each one stands.
+    pub(super) fn go_on_without_script(&mut self) {
+        self.spawned.clear();
+    }
+
+    /// The level's own script did `actions`: it spawns encounters and takes them away. `at_end`:
+    /// it is in its last state.
+    pub(super) fn follow_script(&mut self, actions: &[(usize, LevelAction)], at_end: bool) {
+        self.script_at_end = at_end;
+        for (_, action) in actions {
+            let (name, comes, slice) = match *action {
+                LevelAction::Spawn { object, slice, .. } => (object, true, slice),
+                LevelAction::Despawn(object) => (object, false, None),
+                _ => continue,
+            };
+            for (index, spawned) in self.spawned.iter_mut().enumerate() {
+                let own = &self.script.encounters[index];
+                let encounter = &own.name;
+                let other = comes && own.given.is_some() && own.given != slice;
+                if lowercase_crc32(encounter) != name || other {
+                    continue;
+                }
+                let idle = self.encounters[index].status == EncounterStatus::Idle;
+                *spawned = match (comes, *spawned) {
+                    (false, _) => Spawned::No,
+                    (true, Spawned::No) if !idle => Spawned::Again,
+                    (true, Spawned::No) => Spawned::Yes,
+                    (true, stands) => stands,
+                };
+                tracing::debug!(%encounter, ?spawned, "the level script");
+            }
+        }
+    }
+
+    /// Whether encounter `index` is in the level: its script spawned it, or there is none. One
+    /// that only a script puts there never is without one.
+    pub(super) fn stands(&self, index: usize) -> bool {
+        self.spawned.get(index).map_or_else(
+            || self.script.encounters[index].given.is_none(),
+            |spawned| *spawned != Spawned::No,
+        )
     }
 
     /// Whether encounter `index` does not run now: it waits for the encounter before it in its
@@ -953,6 +1057,11 @@ impl DungeonRun {
             daily,
             ..Self::new(instance, trial_variant(script, daily))
         }
+    }
+
+    /// Whether it runs the daily trial.
+    pub(super) const fn is_daily(&self) -> bool {
+        self.daily
     }
 
     /// Whether encounter `index` may run: it is of no spawn group, or its group's choice.
@@ -1041,17 +1150,48 @@ impl DungeonRun {
         }
     }
 
+    /// Gives each group that waits for its territory's level the difficulty at `level_of` that
+    /// territory (`None`: not known yet) and picks its breach among those that can end at it
+    /// ([`completable`]). A breach keeps the difficulty of the time it came (Inferred: the number
+    /// of a retail map point did not change in place, findings 2026-11-11 player states).
+    pub(super) fn set_breach_levels(
+        &mut self,
+        level_of: &impl Fn(u16) -> Option<u32>,
+        is_object: &impl Fn(&str) -> bool,
+    ) {
+        for group in self.groups.iter_mut().filter(|group| group.awaits_level) {
+            let encounters = &mut self.script.encounters;
+            let difficulties: Option<Vec<Option<u32>>> = group
+                .encounters
+                .iter()
+                .map(|index| match &encounters[*index].level_difficulty {
+                    Some(by_level) => Some(by_level.at(level_of(by_level.territory)?)),
+                    None => Some(encounters[*index].difficulty),
+                })
+                .collect();
+            let Some(difficulties) = difficulties else {
+                continue;
+            };
+            for (index, difficulty) in group.encounters.iter().zip(difficulties) {
+                encounters[*index].difficulty = difficulty;
+            }
+            group.members = group
+                .encounters
+                .iter()
+                .copied()
+                .filter(|index| completable(&encounters[*index], is_object))
+                .collect();
+            group.awaits_level = false;
+            group.pick();
+        }
+    }
+
     /// Its level script.
     pub(super) fn script(&self) -> &LevelScript {
         &self.script
     }
 
-    /// Whether it runs the daily twins of a trial's encounters ([`trial_variant`]).
-    pub(super) const fn daily(&self) -> bool {
-        self.daily
-    }
-
-    /// Whether its run ended (every encounter done, or an expedition's last boss task).
+    /// Whether its run ended (every encounter done, or its level script won it).
     pub(super) const fn completed(&self) -> bool {
         self.completed
     }
@@ -1068,11 +1208,6 @@ impl DungeonRun {
     pub(super) fn running_top(&self, index: usize) -> Option<usize> {
         let run = self.encounters.get(index)?;
         (run.status == EncounterStatus::Running).then_some(run.top)
-    }
-
-    /// Whether a living player is within encounter `index`'s volume.
-    pub(super) fn engaged(&self, index: usize) -> bool {
-        self.encounters.get(index).is_some_and(|run| run.engaged)
     }
 
     /// Where the encounters stand that run with a living player in them.
@@ -1145,9 +1280,10 @@ impl DungeonRun {
     /// and each stage's in stage order. An idle or due encounter has not started; a done one
     /// succeeded.
     pub(super) fn client_status(&self, index: usize) -> Option<(u32, Vec<u32>)> {
-        use super::encounter_roots::{
+        use nw_messages::encounter_state::{
             STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED,
         };
+
         let run = self.encounters.get(index)?;
         let manager = match run.status {
             EncounterStatus::Idle | EncounterStatus::Due(_) => STATUS_NOT_STARTED,
@@ -1465,9 +1601,13 @@ impl DungeonRun {
             let chosen = group
                 .and_then(|group| self.groups.get(group))
                 .is_none_or(|group| group.choice() == Some(index));
-            let held = self.held(index);
+            let held = self.held(index) || !self.stands(index);
             let run = &mut self.encounters[index];
             let shown = owned.get(index).copied().unwrap_or(true) && chosen && !held;
+            if let Some(spawned @ Spawned::Again) = self.spawned.get_mut(index) {
+                *spawned = Spawned::Yes;
+                reset(run, host);
+            }
             // The state before the tick, for the debug lines of its changes (only when they
             // are written).
             let before = (self.open_world.is_some() && tracing::enabled!(tracing::Level::DEBUG))
@@ -1488,7 +1628,7 @@ impl DungeonRun {
                         && let Some(group) = group.and_then(|group| self.groups.get_mut(group))
                     {
                         // It came back after its respawn time: the group picks its next choice.
-                        group.pick(now_ms);
+                        group.come_again(now_ms);
                     }
                     if !runs {
                         break 'tick;
@@ -1538,16 +1678,17 @@ impl DungeonRun {
                 }
             }
         }
-        // The run ends with the encounters that start ([`never_starts`]).
-        let mut counted = self
-            .encounters
-            .iter()
-            .zip(&self.dormant)
-            .filter(|(_, dormant)| !**dormant)
-            .map(|(run, _)| run.status)
+        // The run ends with the encounters that start ([`never_starts`]). With a script of its own
+        // it ends in the script's last state, when each encounter the script spawned is done: a
+        // solo trial spawns its boss or its daily boss, never both.
+        let mut counted = (0..self.encounters.len())
+            .filter(|index| !self.dormant[*index] && self.stands(*index))
+            .map(|index| self.encounters[index].status)
             .peekable();
-        let all_done =
-            counted.peek().is_some() && counted.all(|status| status == EncounterStatus::Done);
+        let script_ended = self.spawned.is_empty() || self.script_at_end;
+        let all_done = script_ended
+            && counted.peek().is_some()
+            && counted.all(|status| status == EncounterStatus::Done);
         if all_done && !self.completed {
             self.completed = true;
             outcomes.push(ScriptOutcome::Completed);
@@ -1860,6 +2001,7 @@ fn tick_encounter(
         })
     });
     bury(run, host, now_ms);
+    nested_due(run, host);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
     hazard_areas_due(run, host, now_ms);
@@ -2133,6 +2275,9 @@ fn reset(run: &mut EncounterRun, host: &mut impl ScriptHost) {
         host.remove(mob.entity);
         mob.gone = true;
     }
+    for nested in &run.nested {
+        host.remove(nested.object);
+    }
     for area in &run.hazard_areas {
         host.end_effects(&area.given, &area.effects, area.object);
     }
@@ -2209,6 +2354,20 @@ fn bury(run: &mut EncounterRun, host: &mut impl ScriptHost, now_ms: u64) {
             Some(_) => {}
         }
     }
+}
+
+/// Takes away the nested encounter cards of `run` with no living mob left.
+fn nested_due(run: &mut EncounterRun, host: &mut impl ScriptHost) {
+    let mobs = &run.mobs;
+    run.nested.retain(|nested| {
+        let stands = mobs.iter().any(|mob| {
+            !mob.gone && mob.died_ms.is_none() && (mob.target, mob.slice, mob.stage) == nested.place
+        });
+        if !stands {
+            host.remove(nested.object);
+        }
+        stands
+    });
 }
 
 fn start_stage(
@@ -2481,7 +2640,7 @@ fn spawn_one(
         .enumerate()
         .filter(|(_, slice)| of_difficulty(target, slice, difficulty))
         .filter_map(|(index, slice)| {
-            if host.is_start_object(&slice.path) {
+            if host.is_defended_object(&slice.path) {
                 return None;
             }
             let mob = spawner_mob(encounter, slice, difficulty)?;
@@ -2616,6 +2775,15 @@ fn spawn_one(
         };
         let at = at_of(number);
         spawn_nested_objects(host, &target.slices[slice], at, yaw_of(number));
+        let own = &target.slices[slice];
+        if host.is_encounter_object(&own.path)
+            && let Some(object) = host.spawn_object((&own.path, Some(own.guid)), at, yaw_of(number))
+        {
+            run.nested.push(NestedEncounter {
+                object,
+                place: (spawn.target, slice, stage),
+            });
+        }
         let members = &target.slices[slice].members;
         if !members.is_empty() {
             // A spawner slice of mixed mobs makes each point spawner's mob at its own place.
@@ -3669,6 +3837,9 @@ impl ScriptHost for SimHost<'_> {
         ) {
             Ok(entities) => {
                 let entity = entities.first().copied()?;
+                if let Some(buckets) = &mob.buckets {
+                    self.world.mobs.set_gm_buckets(entity, buckets.clone());
+                }
                 if self.mutated {
                     self.world.mutate_mob(entity);
                 }
@@ -3721,8 +3892,12 @@ impl ScriptHost for SimHost<'_> {
         self.world.encounter_objects.spawn(slice, at, yaw_deg)
     }
 
-    fn is_start_object(&self, slice: &str) -> bool {
-        self.world.encounter_objects.is_kind(slice)
+    fn is_defended_object(&self, slice: &str) -> bool {
+        self.world.encounter_objects.is_defended(slice)
+    }
+
+    fn is_encounter_object(&self, slice: &str) -> bool {
+        self.world.encounter_objects.is_encounter(slice)
     }
 
     fn remove(&mut self, entity: u64) {
@@ -3748,7 +3923,7 @@ impl ScriptHost for SimHost<'_> {
         let nearest = objectives
             .iter()
             .min_by(|(_, a), (_, b)| a.distance(at).total_cmp(&b.distance(at)))
-            .copied();
+            .map(|(entity, place)| (*entity, ObjectivePlace::at(*place)));
         if let Some(mind) = self.world.mobs.tree_mut(mob) {
             mind.set_attack_objective(nearest);
         }
@@ -3924,7 +4099,11 @@ impl SimWorld {
                     chests = script.chests.len(),
                     "dungeon script"
                 );
-                Some(DungeonRun::of_trial(instance, script, daily))
+                let mut run = DungeonRun::of_trial(instance, script, daily);
+                if self.has_level_script() {
+                    run.wait_for_script();
+                }
+                Some(run)
             });
             self.encounter_roots = self.dungeon_run.as_ref().map_or_else(
                 super::encounter_roots::EncounterRoots::default,
@@ -3958,13 +4137,12 @@ impl SimWorld {
         let outcomes = run.tick(host, &view, &owned, now_ms);
         let owned = vec![true; run.script.encounters.len()];
         self.show_encounters(&mut run, &owned, now_ms);
-        self.tick_gates(&run, now_ms);
-        self.expedition_encounter_events(&run);
-        // An expedition ends at its last boss's task, not when every encounter of its level
-        // script is done ([`SimWorld::expedition_reached_end`]).
+        self.tick_gates(&mut run, now_ms);
+        // A level script can win its run before every encounter is done
+        // ([`SimWorld::expedition_reached_end`]).
         if !run.completed && self.expedition_reached_end() {
             run.completed = true;
-            self.instance_run_ended(&run, "the last boss task ended", now_ms);
+            self.instance_run_ended(&run, "the level script won it", now_ms);
         }
         for outcome in outcomes {
             match outcome {
@@ -4006,7 +4184,7 @@ impl SimWorld {
             instance_run.mark_run_ended();
         }
         self.complete_mutated_instance(now_ms);
-        self.complete_expedition_run(now_ms);
+        self.complete_expedition_run();
         self.game_mode_completed(now_ms);
         self.soul_trial_ended(now_ms);
     }
@@ -4025,7 +4203,6 @@ impl SimWorld {
         }
     }
 
-    /// The places of the players, for a script's view.
     /// Whether a player in this sim plays game mode `game_mode`'s daily trial: it holds the
     /// mode's daily trial flag and not its done flag ([`daily_trial_flags`]).
     fn daily_trial_player(&mut self, game_mode: &str) -> bool {
@@ -4037,6 +4214,7 @@ impl SimWorld {
         })
     }
 
+    /// The places of the players, for a script's view.
     fn see_players(&mut self, view: &mut ScriptView) {
         view.cutscenes_ended = std::mem::take(&mut self.cutscenes_ended);
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
@@ -4089,6 +4267,9 @@ impl SimWorld {
         let Some(mut run) = self.world_events.take() else {
             return;
         };
+        run.set_breach_levels(&|territory| self.territories.level(territory), &|slice| {
+            self.encounter_objects.is_kind(slice)
+        });
         let mut view = ScriptView {
             events,
             ..ScriptView::default()
@@ -4129,15 +4310,9 @@ impl SimWorld {
         self.world_events = Some(run);
     }
 
-    /// The start objects of the open world's encounters table, each with the variation row of
-    /// its slice's selected variant in this build's tables
-    /// ([`EncounterObjects::with_variation_rows`]).
+    /// The start objects of the open world's encounters table.
     pub(super) fn open_world_objects(&self) -> EncounterObjects {
-        let content = &self.content;
-        EncounterObjects::build(&content.encounter_objects).with_variation_rows(|slice| {
-            let variant = content.dungeon_scripts.slice_variant(slice)?;
-            content.variation_rows.row(&variant.table, &variant.id)
-        })
+        EncounterObjects::build(&self.content.encounter_objects)
     }
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its
@@ -4169,8 +4344,11 @@ impl SimWorld {
     fn show_encounters(&mut self, run: &mut DungeonRun, owned: &[bool], now_ms: u64) {
         for (index, owned) in owned.iter().enumerate() {
             if let Some((manager, stages)) = run.client_status(index) {
-                let shown = *owned && run.chosen(index);
+                let shown = *owned && run.chosen(index) && run.stands(index);
                 self.encounter_roots.set(index, shown, manager, &stages);
+                if let Some(difficulty) = run.script.encounters[index].difficulty {
+                    self.encounter_roots.set_difficulty(index, difficulty);
+                }
                 self.encounter_roots
                     .set_objective(index, |tasks| run.objective_phase(index, tasks));
             }
@@ -4296,7 +4474,7 @@ impl SimWorld {
 mod tests {
     use std::collections::HashMap;
 
-    use nw_world::dungeon_scripts::{SpawnerMember, Target, TargetSlice};
+    use nw_world::dungeon_scripts::{LevelDifficulty, SpawnerMember, Target, TargetSlice};
 
     use super::*;
 
@@ -4316,6 +4494,8 @@ mod tests {
     const LAKESIDE_CART: &str = "io_preddieuencounter_lakeside_cart";
     /// The storm priest's swarmer portal, a nested object ([`NESTED_OBJECTS`]).
     const CHAPLAIN_PORTAL: &str = "damned_cultist_chaplain_portal";
+    /// A mob slice that runs an encounter of its own ([`NestedEncounter`]).
+    const NESTED_ENCOUNTER: &str = "corruptedpriest_monolith";
     /// The start object of `WorldEvent_Enc_99B_MSQ_YonasRetreat` (`The Gates of Great Cleave`).
     const YONAS_RETREAT_OBJECT: &str = "io_99b_msq_05_yonasretreatprox";
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
@@ -4377,6 +4557,7 @@ mod tests {
                 LAKESIDE_CART,
                 CHAPLAIN_PORTAL,
                 YONAS_RETREAT_OBJECT,
+                NESTED_ENCOUNTER,
             ]
             .iter()
             .any(|part| slice.contains(part));
@@ -4387,6 +4568,9 @@ mod tests {
                 self.object_yaws.push(yaw_deg);
                 self.next
             })
+        }
+        fn is_encounter_object(&self, slice: &str) -> bool {
+            slice.contains(NESTED_ENCOUNTER)
         }
         fn remove(&mut self, entity: u64) {
             self.health.remove(&entity);
@@ -4481,6 +4665,7 @@ mod tests {
                     vitals_id: vitals.to_owned(),
                     category_id: String::new(),
                     level: LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -4565,6 +4750,57 @@ mod tests {
             targets: vec![target(BOSS_VITALS), target(ADD_VITALS)],
             ..Encounter::default()
         }
+    }
+
+    /// The level script of the encounter hears its wave and its mob once, and a start over once.
+    #[test]
+    fn a_level_script_hears_the_waves_of_an_encounter_and_its_start_over() {
+        use nw_formats::objectstream::lowercase_crc32;
+        use nw_sim_core::slayer_script::levels::LevelEvent;
+
+        use super::super::level_scripts::EncounterWatch;
+
+        let mut encounter = boss_encounter();
+        encounter.stages[0].user_wave = true;
+        let name = lowercase_crc32(&encounter.name);
+        let stage = lowercase_crc32(&encounter.stages[0].name);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut watch = EncounterWatch::default();
+        assert_eq!(watch.events(&run), [], "nobody is there yet");
+        let mut host = Host::default();
+        let near = view(&[PLACE]);
+        let mut heard = Vec::new();
+        for tick in 0..3 {
+            run.tick(&mut host, &near, &[], T0 + tick);
+            heard.extend(watch.events(&run));
+        }
+        let count = |event: LevelEvent| heard.iter().filter(|other| **other == event).count();
+        assert_eq!(count(LevelEvent::BossSpawned(name)), 1);
+        assert_eq!(
+            count(LevelEvent::WaveStart {
+                encounter: name,
+                wave: 0
+            }),
+            1
+        );
+        assert_eq!(
+            count(LevelEvent::StageStart {
+                encounter: name,
+                stage
+            }),
+            1
+        );
+        let nobody = ScriptView {
+            living: Vec::new(),
+            ..view(&[PLACE])
+        };
+        let mut later = Vec::new();
+        for second in 0..=u64::from(2 * GRACE_S) {
+            run.tick(&mut host, &nobody, &[], T0 + 10 + second * 1_000);
+            later.extend(watch.events(&run));
+        }
+        let over = |event: &&LevelEvent| **event == LevelEvent::Destroyed(name);
+        assert_eq!(later.iter().filter(over).count(), 1, "{later:?}");
     }
 
     /// `QuestMorgaine`: `EncounterBoss` and `EncounterBossDaily` name one slice; the run keeps
@@ -4790,8 +5026,8 @@ mod tests {
         assert_eq!(
             run.client_status(0),
             Some((
-                super::super::encounter_roots::STATUS_IN_PROGRESS,
-                vec![super::super::encounter_roots::STATUS_IN_PROGRESS]
+                nw_messages::encounter_state::STATUS_IN_PROGRESS,
+                vec![nw_messages::encounter_state::STATUS_IN_PROGRESS]
             ))
         );
         // The gather ends the object.
@@ -5349,6 +5585,9 @@ mod tests {
                 },
                 place: nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, PLACE),
             },
+            off: false,
+            script: 0,
+            struck: false,
         }];
         (level, first_intro_phase)
     }
@@ -5571,6 +5810,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
             offset,
             slices: vec![slice.to_owned()],
@@ -5996,6 +6236,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mob_slice_with_its_own_encounter_shows_a_card_until_its_mobs_are_dead() {
+        const CARD: u64 = 1;
+        let path = format!("slices/dg_enc_{NESTED_ENCOUNTER}.dynamicslice");
+        let mut encounter = boss_encounter();
+        encounter.targets[BOSS].slices[0].path.clone_from(&path);
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(
+            host.spawned,
+            [(path, PLACE), (BOSS_VITALS.to_owned(), PLACE)]
+        );
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert!(host.removed.is_empty(), "its mob lives");
+        host.kill(BOSS_VITALS);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3);
+        assert_eq!(host.removed, [CARD]);
+    }
+
+    #[test]
     fn a_spawn_of_a_nested_encounter_slice_makes_each_of_its_mobs() {
         // The storm priest's minion portal: one spawn of the nested encounter slice makes its
         // two swarmers (retail `12-9_demonstorm2`: two `Corruption_Swarmer_Chaplain_Minion` at
@@ -6214,6 +6475,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
             percent,
         };
@@ -6431,6 +6693,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             ..TargetSlice::default()
         };
@@ -6441,6 +6704,7 @@ mod tests {
                 vitals_id: SWARMER_DT1.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             difficulty_mobs: [(2, SWARMER_DT2), (3, SWARMER_DT3)]
                 .into_iter()
@@ -6451,6 +6715,7 @@ mod tests {
                             vitals_id: vitals.to_owned(),
                             category_id: String::new(),
                             level: LEVEL,
+                            buckets: None,
                         },
                     )
                 })
@@ -6663,6 +6928,7 @@ mod tests {
                         vitals_id: TEST_MOB.to_owned(),
                         category_id: String::new(),
                         level: TEST_LEVEL,
+                        buckets: None,
                     }),
                     ..TargetSlice::default()
                 }],
@@ -6979,6 +7245,7 @@ mod tests {
             vitals_id: TEST_MOB.to_owned(),
             category_id: category.to_owned(),
             level: TEST_LEVEL,
+            buckets: None,
         };
         let mut host = SimHost {
             world: &mut world,
@@ -7114,6 +7381,42 @@ mod tests {
     }
 
     #[test]
+    fn a_breach_takes_the_difficulty_of_its_territory_s_level_when_it_comes() {
+        const TERRITORY: u16 = 4;
+        let by_level = Encounter {
+            difficulty: None,
+            level_difficulty: Some(LevelDifficulty {
+                territory: TERRITORY,
+                steps: vec![1, 2],
+            }),
+            ..breach(PLACE, 1)
+        };
+        let mut run = DungeonRun::of_open_world(script(vec![by_level]), open_rules(), &|_| false);
+        run.set_breach_levels(&|_| None, &|_| false);
+        assert!(!run.chosen(0), "no breach before the level is known");
+        let level = |level: u32| move |territory| (territory == TERRITORY).then_some(level);
+        run.set_breach_levels(&level(1), &|_| false);
+        assert!(run.chosen(0));
+        assert_eq!(run.script().encounters[0].difficulty, Some(2));
+        run.set_breach_levels(&level(0), &|_| false);
+        assert_eq!(
+            run.script().encounters[0].difficulty,
+            Some(2),
+            "it keeps the difficulty of the time it came"
+        );
+        run.groups[0].come_again(T0);
+        run.set_breach_levels(&level(0), &|_| false);
+        assert_eq!(run.script().encounters[0].difficulty, Some(1));
+        run.groups[0].come_again(T0);
+        run.set_breach_levels(&level(30), &|_| false);
+        assert_eq!(
+            run.script().encounters[0].difficulty,
+            Some(2),
+            "a level past the last step has the last one's"
+        );
+    }
+
+    #[test]
     fn a_breach_that_cannot_end_at_its_difficulty_is_never_chosen() {
         // Difficulty 3: the tracked alias has no slice of it, so its objective cannot be met.
         let run =
@@ -7152,6 +7455,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             }),
             spawned_slices: vec![spawned.to_owned()],
             family: family.to_owned(),
@@ -7335,6 +7639,7 @@ mod tests {
                     vitals_id: vitals.to_owned(),
                     category_id: String::new(),
                     level: LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -7453,6 +7758,95 @@ mod tests {
         assert!(!free.held(0));
     }
 
+    /// The encounters of a level with a script of its own wait for it: one starts when the script
+    /// spawns it, begins again when the script takes it away and spawns it once more, and the run
+    /// ends in the script's last state without the ones the script never spawned. When the script
+    /// fails, all of them start.
+    #[test]
+    fn the_encounters_of_a_level_with_a_script_wait_for_it() {
+        const DAILY: &str = "EncounterBossDaily";
+        const TICK_MS: u64 = 100;
+        const HEALTHY: u32 = 1;
+        let twin = Encounter {
+            name: DAILY.to_owned(),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![boss_encounter(), twin]));
+        run.wait_for_script();
+        let boss = lowercase_crc32(&run.script.encounters[BOSS].name);
+        let spawn = (
+            0,
+            LevelAction::Spawn {
+                object: boss,
+                state: HEALTHY,
+                slice: None,
+            },
+        );
+        let gone = (0, LevelAction::Despawn(boss));
+        let mut host = Host::default();
+        let mut now = T0;
+        let mut tick = |run: &mut DungeonRun, host: &mut Host| {
+            now += TICK_MS;
+            run.tick(host, &view(&[PLACE]), &[], now)
+        };
+        tick(&mut run, &mut host);
+        assert_eq!(run.encounters[BOSS].status, EncounterStatus::Idle);
+        run.follow_script(&[spawn], false);
+        tick(&mut run, &mut host);
+        assert_eq!(run.encounters[BOSS].status, EncounterStatus::Running);
+        assert_eq!(run.encounters[ADDS].status, EncounterStatus::Idle);
+
+        run.encounters[BOSS].status = EncounterStatus::Done;
+        assert!(tick(&mut run, &mut host).is_empty() || !run.completed());
+        run.follow_script(&[gone, spawn], false);
+        tick(&mut run, &mut host);
+        assert_eq!(
+            run.encounters[BOSS].status,
+            EncounterStatus::Running,
+            "the script brought it again"
+        );
+        run.encounters[BOSS].status = EncounterStatus::Done;
+        tick(&mut run, &mut host);
+        assert!(!run.completed(), "the script goes on");
+        run.follow_script(&[], true);
+        assert!(tick(&mut run, &mut host).contains(&ScriptOutcome::Completed));
+
+        let mut failed = DungeonRun::new(Uuid::nil(), run.script.clone());
+        failed.wait_for_script();
+        assert!(!failed.stands(BOSS));
+        failed.go_on_without_script();
+        tick(&mut failed, &mut host);
+        assert_eq!(failed.encounters[ADDS].status, EncounterStatus::Running);
+    }
+
+    /// A spawner without a slice of its own holds an encounter for each slice the script can give
+    /// it: only the one of the slice given is there, and none without a script.
+    #[test]
+    fn a_script_gives_a_spawner_one_encounter() {
+        const GIVEN: [u8; 16] = [1; 16];
+        const OTHER: [u8; 16] = [2; 16];
+        const HEALTHY: u32 = 1;
+        let of = |given| Encounter {
+            given: Some(given),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![of(GIVEN), of(OTHER)]));
+        assert!(!run.stands(0) && !run.stands(1), "no script gives one");
+        run.wait_for_script();
+        let object = lowercase_crc32(&run.script.encounters[0].name);
+        let spawn = |slice| LevelAction::Spawn {
+            object,
+            state: HEALTHY,
+            slice,
+        };
+        run.follow_script(&[(0, spawn(None))], false);
+        assert!(!run.stands(0) && !run.stands(1));
+        run.follow_script(&[(0, spawn(Some(GIVEN)))], false);
+        assert!(run.stands(0) && !run.stands(1));
+        run.follow_script(&[(0, LevelAction::Despawn(object))], false);
+        assert!(!run.stands(0));
+    }
+
     /// The solo trial `TrialSeason02Q12` (retail `Break-Some-Eggs-SOUL-TRIAL`): the fodder
     /// encounter's setup has no end, so the encounter never starts, and the trial ends with its
     /// boss.
@@ -7540,6 +7934,7 @@ mod tests {
                     vitals_id: SANDWORM.to_owned(),
                     category_id: String::new(),
                     level: SANDWORM_LEVEL,
+                    buckets: None,
                 }),
                 ..TargetSlice::default()
             }],
@@ -7598,6 +7993,7 @@ mod tests {
                 vitals_id: TORNADO.to_owned(),
                 category_id: String::new(),
                 level: LEVEL,
+                buckets: None,
             },
         };
         let hazard = Target {
@@ -7787,6 +8183,7 @@ mod tests {
                 vitals_id: vitals.to_owned(),
                 category_id: String::new(),
                 level: 60,
+                buckets: None,
             },
             offset: [0.0; 3],
             respawn_s,
@@ -7952,6 +8349,7 @@ mod tests {
                             vitals_id: ELEMENTAL.to_owned(),
                             category_id: String::new(),
                             level: 60,
+                            buckets: None,
                         },
                     })
                     .collect(),

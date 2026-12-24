@@ -79,8 +79,8 @@ mod afflictions;
 mod afk;
 mod anti_cheat;
 mod arena_match;
-mod asset_script;
 mod attack;
+mod bag_gather;
 mod barber;
 mod block_handover;
 mod boss_phases;
@@ -143,10 +143,11 @@ mod kill_rewards;
 pub(crate) mod land_claims;
 mod layer;
 mod layer_switch;
-mod level_assets;
 mod level_boards;
 mod level_doors;
 mod level_flow;
+mod level_objects;
+mod level_scripts;
 mod linked_bosses;
 mod live_stats;
 pub mod locked_doors;
@@ -154,6 +155,7 @@ mod loot_bag;
 mod members;
 mod meta_achievements;
 mod missions;
+mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
 mod mob_shot;
@@ -219,7 +221,6 @@ mod staff;
 mod stamina;
 mod standing;
 mod stated_solids;
-mod statics;
 mod status_effects;
 mod storage_search;
 pub(crate) mod store_purchase;
@@ -236,6 +237,8 @@ pub mod transmog;
 mod travel;
 mod trial_scripts;
 mod turrets;
+mod tutorial_flow;
+mod tutorial_view;
 mod walked_floor;
 mod wallet;
 mod war_fight;
@@ -244,13 +247,15 @@ mod wars;
 mod world_event_doors;
 pub(crate) mod world_map;
 
-use asset_script::Step;
+use bag_gather::{
+    GatherCounters, bag_emptied, bag_loot, chest_gather_ended, chest_gather_started,
+    interactor_target,
+};
 use combat_status::CombatTimer;
-use encounter::{BAG_PREFIX, Order, Shove, Tutorial};
+use encounter::{Order, Shove, Tutorial};
 pub(crate) use gathering::DepletedNode;
 use gathering::{GATHERABLE_ENTITY_BASE, KeptGathers, Nodes, OpenGather};
 use gear::{Gear, HandMove, ItemReason, unix_ns};
-use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
 use members::{
     CARD_REFRESH_BUNDLES, EntityKind, MobCard, OwnCard, OwnClock, OwnPlaces, OwnTeleport, OwnTick,
@@ -265,10 +270,8 @@ pub(crate) use quest_walk::{Outcome, QuestWalk};
 use replica::{RemoteCandidate, Replica, ReplicaSource};
 use slots::Slots;
 use stamina::Stamina;
-use statics::{
-    GatherCounters, STATIC_ENTITY_BASE, StaticViews, bag_emptied, bag_loot, chest_gather_ended,
-    chest_gather_started, facet_of, interactor_target,
-};
+use tutorial_flow::{LevelStep, PlayerAt};
+use tutorial_view::{TUTORIAL_ENTITY_BASE, TutorialView};
 
 pub use attack::{Blow, INPUT_RECORD_MS};
 pub use gathering::GATHER_REACH_M;
@@ -293,7 +296,6 @@ use crate::tail_trace::{
     BundleEntity, BundlePart, EntityClock, InputPart, JoinSite, PartClock, PlayGroup, input_part,
 };
 use crate::tick_pool::map_parts;
-use nw_content::ftue_entities::{self, FACET_LEN, FtueLevel};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::progression::Progression;
 use nw_content::store::EntitlementIndexes;
@@ -1445,11 +1447,9 @@ struct Player {
     /// Its name tag was set since its login: from then on its cards carry the name tag
     /// ([`Player::name_tag`]).
     name_tag_set: bool,
-    /// The tutorial's static level entities it sees.
-    statics: StaticViews,
-    /// The tutorial's asset entities it sees.
-    assets: AssetViews,
-    /// The solids of the asset entities it sees ([`crate::asset_solids`]): its ground stands on
+    /// The tutorial's entities it sees.
+    tutorial_view: TutorialView,
+    /// The solids of the tutorial's entities it sees ([`crate::asset_solids`]): its ground stands on
     /// them over the level's.
     solids: Option<Arc<CollisionIndex>>,
     /// Its travel state: what a save keeps and the travel that runs.
@@ -1994,8 +1994,8 @@ impl SimWorld {
         let mut stations = crafting::Stations::build(
             &content.stations,
             &content.structure_costs,
+            content.town_stations.trading_posts(),
             &content.town_props,
-            &content.station_buildings,
         );
         let claim_entities = claim_entities::ClaimEntities::place(
             &mut stations,
@@ -2007,6 +2007,7 @@ impl SimWorld {
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
+        mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -3579,6 +3580,7 @@ impl SimWorld {
         for entity in self.mobs.take_respawned() {
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
+            self.mob_effects.remove(&entity);
         }
         for entity in self.mobs.take_slept() {
             self.mob_timelines.forget(entity);
@@ -3927,17 +3929,8 @@ impl SimWorld {
         let Some(quest) = self.content.tutorial_quest.clone() else {
             return;
         };
-        let (mut tutorial, orders) = Tutorial::start(
-            number,
-            quest,
-            &self.content.tutorial_level,
-            &mut self.mobs,
-            now_ms,
-        );
-        // The expansion is in the player's first achievement state.
-        if let Some(bit) = self.achievement_rules.expansion() {
-            tutorial.achievement(bit, now_ms);
-        }
+        let (tutorial, orders) =
+            Tutorial::start(number, quest, &self.content.tutorial_level, now_ms);
         if let Some(old) = self.tutorials.insert(number, tutorial) {
             old.end(&mut self.mobs);
         }
@@ -3961,8 +3954,13 @@ impl SimWorld {
                 continue;
             };
             tutorial.player_alive(alive);
+            let player_at = PlayerAt {
+                position,
+                view_m: self.settings.interest_radius_m,
+                server_ms: self.server_ms,
+            };
             let mut orders =
-                tutorial.tick(&mut self.mobs, &self.content.kill_types, position, now_ms);
+                tutorial.tick(&mut self.mobs, &self.content.kill_types, player_at, now_ms);
             // Items the player already holds meet the item tasks that start later.
             let carried = self
                 .player_by_number(number)
@@ -3970,7 +3968,7 @@ impl SimWorld {
                 .and_then(|player| player.gear.as_ref().map(Gear::carried))
                 .unwrap_or_default();
             if let Some(tutorial) = self.tutorials.get_mut(&number) {
-                orders.extend(tutorial.sync_held(&held_items(&carried), &mut self.mobs, now_ms));
+                orders.extend(tutorial.sync_held(&held_items(&carried), now_ms));
             }
             self.carry_out(number, orders, now_ms);
             self.update_quest_tracker(number);
@@ -4663,7 +4661,7 @@ impl SimWorld {
                         run.script()
                             .trigger_areas
                             .iter()
-                            .filter(|area| area.volume.contains(at))
+                            .filter(|area| !area.struck && area.volume.contains(at))
                             .map(|area| area.name.as_str()),
                     );
                 }
@@ -4834,7 +4832,6 @@ impl SimWorld {
         let mut pending = orders;
         while !pending.is_empty() {
             let mut gained = Vec::new();
-            let mut set_bits = Vec::new();
             for order in pending.drain(..) {
                 if self.mob_order(entity, number, &order, now_ms) {
                     continue;
@@ -4843,29 +4840,45 @@ impl SimWorld {
                     self.place_player(entity, position, Some(facing), Placement::Drop, now_ms);
                     continue;
                 }
+                if let Order::Cast { mob, spell, cast } = order {
+                    self.show_tutorial_cast(entity, (mob, spell), cast);
+                    continue;
+                }
                 let Some(mut player) = self.world.get_mut::<Player>(entity) else {
                     return;
                 };
                 match order {
                     Order::Achievement(id) => {
                         player.flow.set_achievement(&self.achievement_rules, &id);
-                        set_bits.extend(self.achievement_rules.bit(&id));
                     }
-                    Order::Asset(asset, step) => {
-                        tracing::debug!(player = number, asset, ?step, "level asset");
+                    Order::Level(step) => {
+                        let view = &mut player.tutorial_view;
                         match step {
-                            Step::Show => {
-                                player.assets.show(asset, asset_gde_ref(number, asset));
+                            LevelStep::Show(index, states) => {
+                                let entities = &self.content.tutorial_level.entities;
+                                view.show((number, index), entities[index].card, states);
                             }
-                            Step::Cast(cast) => {
-                                let gde_ref = spell_gde_ref(number, asset, cast.number);
-                                player.assets.cast(asset, gde_ref, cast);
-                            }
-                            Step::Change(change) => player.assets.change(asset, change),
-                            Step::Hide => player.assets.hide(asset),
+                            LevelStep::Change(index, members) => view.change(index, members),
+                            LevelStep::Hide(index) => view.hide(index),
+                            LevelStep::Creature { .. } | LevelStep::MovePlayer(..) => {}
                         }
-                        player.solids = self.content.asset_solids.shown(player.assets.indices());
+                        player.solids = self
+                            .content
+                            .asset_solids
+                            .shown(player.tutorial_view.indices());
                     }
+                    Order::FillBag(index) => {
+                        // Retail sends the bag's container contents ~300 ms after its card;
+                        // the client refuses a take-all on an empty container.
+                        let items = player
+                            .backstory
+                            .as_deref()
+                            .map(|backstory| self.content.kits.bag(backstory))
+                            .unwrap_or_default();
+                        let loot = bag_loot(player.character, items);
+                        player.tutorial_view.change(index, loot);
+                    }
+                    Order::EndCast(cast) => player.tutorial_view.hide_cast(cast),
                     Order::RemoveItem(id, count) => {
                         if let Some(gear) = player.gear.as_mut() {
                             remove_quest_item(gear, &id, count, unix_ns(self.server_ms));
@@ -4897,31 +4910,6 @@ impl SimWorld {
                             tracing::warn!(player = number, item = %id, "tutorial item not given");
                         }
                     }
-                    Order::ShowIsland => {
-                        let statics = &self.content.tutorial_level.statics;
-                        player.statics.show_island(statics);
-                        // Retail sends the bag's container contents ~300 ms after its card;
-                        // the client refuses a take-all on an empty container.
-                        let items = player
-                            .backstory
-                            .as_deref()
-                            .map(|backstory| self.content.kits.bag(backstory))
-                            .unwrap_or_default();
-                        let loot = bag_loot(player.character, items);
-                        player.statics.queue(statics, &BAG_PREFIX, loot);
-                    }
-                    Order::StaticChange(prefix, change) => {
-                        player.statics.change(
-                            &self.content.tutorial_level.statics,
-                            &prefix,
-                            change,
-                        );
-                    }
-                    Order::HideStatic(prefix) => {
-                        player
-                            .statics
-                            .hide(&self.content.tutorial_level.statics, &prefix);
-                    }
                     Order::AcceptGather(request) => {
                         let accept = gather_answer(
                             number,
@@ -4934,7 +4922,7 @@ impl SimWorld {
                             chest_gather_started(request.target_entity, &mut player.gathers);
                         player.extra_members.extend(started);
                     }
-                    Order::EndGather(request) => {
+                    Order::EndGather(request, at) => {
                         let end = gather_end(number, request);
                         send_now(&mut self.combat_messages, &player.connection, &end);
                         let ended = chest_gather_ended(request.target_entity, &mut player.gathers);
@@ -4946,7 +4934,7 @@ impl SimWorld {
                         let version = player.list_version;
                         let tracked = player.loot.track_opened(
                             request.target,
-                            encounter::CHEST_AT,
+                            at,
                             self.server_ms,
                             self.server_ms.saturating_add(encounter::CHEST_LOCKOUT_MS),
                             version,
@@ -4980,6 +4968,7 @@ impl SimWorld {
                         send_now(&mut self.combat_messages, &player.connection, &[blow]);
                     }
                     Order::MoveTo(..)
+                    | Order::Cast { .. }
                     | Order::PlayMove { .. }
                     | Order::Swing { .. }
                     | Order::Shove { .. } => {}
@@ -4988,9 +4977,6 @@ impl SimWorld {
             let Some(tutorial) = self.tutorials.get_mut(&number) else {
                 break;
             };
-            for bit in set_bits {
-                tutorial.achievement(bit, now_ms);
-            }
             for (id, quantity) in &gained {
                 pending.extend(tutorial.event(
                     Event::ItemGained {
@@ -5091,6 +5077,7 @@ impl SimWorld {
         self.cancel_camp_build(entity, interaction);
         self.rest_interaction_ended(entity, interaction);
         self.turret_interaction_ended(entity, interaction);
+        self.gate_interaction_ended(entity, interaction);
         self.outpost_rush_shed_closed(entity, Some(interaction));
         self.leave_station(entity, interaction);
         self.close_container(entity);
@@ -5221,6 +5208,10 @@ impl SimWorld {
             .of_interaction(request.target_entity, request.gatherable);
         player.open_interaction = (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
         self.mount_interaction(entity, now_ms);
+        // An object of an instance's level script can have any kind (its NPCs are talked to).
+        if self.gate_interaction(entity, number, request, name) {
+            return;
+        }
         match request.kind {
             TALK_KIND => self.talk(entity, number, request, name, now_ms),
             TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
@@ -5665,10 +5656,14 @@ impl SimWorld {
         let Some(run) = self.tutorials.get_mut(&number) else {
             return Ok(());
         };
-        run.client_message(&message, now_ms);
         let mobs = &mut self.mobs;
         let orders = match message {
-            ClientFacetMsg::QteCompleted { .. } => run.lesson_done(mobs, now_ms),
+            ClientFacetMsg::QteCompleted { sequence, .. } => {
+                run.lesson_done(sequence, mobs, now_ms)
+            }
+            ClientFacetMsg::TriggerAreaPassthrough { entity, .. } => {
+                run.passed(&entity, mobs, now_ms)
+            }
             ClientFacetMsg::CinematicStarted { cinematic, .. } => {
                 run.event(Event::CinematicStarted(cinematic), mobs, now_ms)
             }
@@ -5684,23 +5679,20 @@ impl SimWorld {
             ClientFacetMsg::EquipItem { .. } => equipped
                 .map(|item| run.event(Event::Equipped(&item), mobs, now_ms))
                 .unwrap_or_default(),
-            ClientFacetMsg::TakeAllItems { container, .. } if run.take_bag(&container, now_ms) => {
+            ClientFacetMsg::TakeAllItems { container, .. } => {
+                let Some((bag, facet, goes)) = run.take_bag(&container, mobs, now_ms) else {
+                    return Ok(());
+                };
                 let items = backstory
                     .as_deref()
                     .map(|backstory| self.content.kits.bag(backstory))
                     .unwrap_or_default();
-                player.statics.queue(
-                    &self.content.tutorial_level.statics,
-                    &BAG_PREFIX,
-                    bag_emptied(items.len()),
-                );
-                player
-                    .extra_members
-                    .push(interactor_target(facet_of(&BAG_PREFIX)));
-                let mut orders: Vec<Order> = items
+                player.tutorial_view.change(bag, bag_emptied(items.len()));
+                player.extra_members.push(interactor_target(facet));
+                let given = items
                     .iter()
-                    .map(|item| Order::GiveItem(item.item_id.clone(), 1))
-                    .collect();
+                    .map(|item| Order::GiveItem(item.item_id.clone(), 1));
+                let mut orders: Vec<Order> = goes.into_iter().chain(given).collect();
                 let item_ids: Vec<&str> = items.iter().map(|item| item.item_id.as_str()).collect();
                 orders.extend(run.event(Event::ContainerLooted { items: &item_ids }, mobs, now_ms));
                 orders
@@ -6270,7 +6262,6 @@ impl SimWorld {
             positions,
             cards,
             mob_looks: &content.mob_looks,
-            level: &content.tutorial_level,
             nodes: &self.nodes,
             encounter_roots: &self.encounter_roots,
             encounter_objects: &self.encounter_objects,
@@ -6687,8 +6678,7 @@ impl SimWorld {
                     ended_gather: None,
                     name_tag_gather: None,
                     name_tag_set: false,
-                    statics: StaticViews::default(),
-                    assets: AssetViews::default(),
+                    tutorial_view: TutorialView::default(),
                     solids: None,
                     arena: instances::ArenaPlayer::of(arrival.progression.arena.clone()),
                     season,
@@ -6983,8 +6973,6 @@ struct Neighbourhood<'a> {
     positions: HashMap<u64, Position>,
     cards: HashMap<u64, MobCard>,
     mob_looks: &'a MobLooks,
-    /// The tutorial level's static and asset entities.
-    level: &'a FtueLevel,
     /// The open world's gather nodes.
     nodes: &'a Nodes,
     /// The open world's encounter roots.
@@ -7096,8 +7084,7 @@ impl Neighbourhood<'_> {
                     .collect()
             };
             if !positions_only() && vitals.spawned && !hold_world {
-                numbers.extend(player.statics.numbers());
-                numbers.extend(player.assets.numbers());
+                numbers.extend(player.tutorial_view.numbers());
                 numbers.extend(self.nodes.numbers_near(own_position, self.view_radius_m));
                 numbers.extend(
                     self.encounter_roots
@@ -7822,17 +7809,6 @@ impl Neighbourhood<'_> {
                 });
             }
             parts.bundle(BundlePart::Own);
-            let statics_ids = player.flow.phase_id().map(|phase_id| {
-                let player_gde_ref = raw_id_of_entity(own);
-                let mut player_facet = [0; FACET_LEN];
-                player_facet.copy_from_slice(&player_gde_ref[..FACET_LEN]);
-                player_facet.reverse();
-                ftue_entities::SessionIds {
-                    player_gde_ref,
-                    player_facet,
-                    phase_id,
-                }
-            });
             let mut kinds = EntityClock::new();
             for number in numbers {
                 if (music::PERFORMANCE_ENTITY_BASE..crafting::STATION_ENTITY_BASE).contains(&number)
@@ -7898,7 +7874,7 @@ impl Neighbourhood<'_> {
                     }
                     continue;
                 }
-                if (GATHERABLE_ENTITY_BASE..STATIC_ENTITY_BASE).contains(&number) {
+                if (GATHERABLE_ENTITY_BASE..TUTORIAL_ENTITY_BASE).contains(&number) {
                     kinds.at(BundleEntity::Nodes);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
@@ -7965,18 +7941,14 @@ impl Neighbourhood<'_> {
                     }));
                     continue;
                 }
-                if number >= STATIC_ENTITY_BASE {
-                    kinds.at(BundleEntity::Statics);
-                    let (Some(ids), Some(slot)) = (statics_ids, player.slots.slot(number)) else {
+                if number >= TUTORIAL_ENTITY_BASE {
+                    kinds.at(BundleEntity::Tutorial);
+                    let (Some(phase), Some(slot)) =
+                        (player.flow.phase_id(), player.slots.slot(number))
+                    else {
                         continue;
                     };
-                    groups.extend(if number >= ASSET_ENTITY_BASE {
-                        player.assets.group(number, slot, self.level, &ids)
-                    } else {
-                        player
-                            .statics
-                            .group(number, slot, &self.level.statics, &ids)
-                    });
+                    groups.extend(player.tutorial_view.group(number, slot, phase));
                     continue;
                 }
                 let seen = match (self.cards.get(&number), self.positions.get(&number)) {
@@ -8592,6 +8564,22 @@ pub(crate) mod tests {
             position: [x, 10.0, 50.0],
             ..VitalsSpawn::default()
         }
+    }
+
+    /// The look of vitals id `vitals_id` alone, whose body stands `body_s` after its death and
+    /// `skinned_body_s` after it is skinned.
+    pub(super) fn looks_with_body(
+        vitals_id: u32,
+        body_s: f32,
+        skinned_body_s: f32,
+    ) -> crate::player_content::MobLooks {
+        let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&format!(
+            r#"[{{"vitals_id":{vitals_id},"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
+                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
+                "drawn_members":[],"body_s":{body_s},"skinned_body_s":{skinned_body_s}}}]"#
+        ))
+        .expect("table");
+        crate::player_content::MobLooks::of(&prefabs).0
     }
 
     /// A world of `sim-a` with the test mob spawns `spawns`.
@@ -9259,7 +9247,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB)
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -10446,6 +10434,7 @@ pub(crate) mod tests {
                     INTRO_UNLOCK_BIT,
                 )]),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -10575,6 +10564,7 @@ pub(crate) mod tests {
             Arc::new(PlayerContent {
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -10582,19 +10572,16 @@ pub(crate) mod tests {
         let who = connection(1);
         // The player stands at the chest it opens: the looted entry stays listed within the
         // loot container's 80 m (finding D11, retail newchar 2026-09-18 216.86 s to 282.33 s).
-        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
-        admit.position = Point::from(encounter::CHEST_AT);
+        let mut admit = admit_at(1, tutorial_flow::tests::CHEST_AT[0], true);
+        admit.position = Point::from(Position::of_point(tutorial_flow::tests::CHEST_AT));
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let spawn_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, spawn_at);
         world.heard_from(&who);
         let pressed_at = spawn_at + 33;
-        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
-        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
-            .copy_from_slice(&encounter::CHEST_PREFIX);
         let request = InteractionRequest {
-            target,
-            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            target: encounter::tests::named(tutorial_flow::tests::CHEST_ID),
+            target_entity: tutorial_flow::tests::CHEST_ID,
             interaction: 7,
             kind: 14,
             gatherable: None,
@@ -10764,23 +10751,21 @@ pub(crate) mod tests {
             Arc::new(PlayerContent {
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
         world.set_table(&table(&["sim-a"])).expect("table");
         let who = connection(1);
-        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
-        admit.position = Point::from(encounter::CHEST_AT);
+        let mut admit = admit_at(1, tutorial_flow::tests::CHEST_AT[0], true);
+        admit.position = Point::from(Position::of_point(tutorial_flow::tests::CHEST_AT));
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let spawn_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, spawn_at);
         world.heard_from(&who);
-        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
-        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
-            .copy_from_slice(&encounter::CHEST_PREFIX);
         let request = InteractionRequest {
-            target,
-            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            target: encounter::tests::named(tutorial_flow::tests::CHEST_ID),
+            target_entity: tutorial_flow::tests::CHEST_ID,
             interaction: 7,
             kind: 14,
             gatherable: None,
@@ -11311,8 +11296,14 @@ pub(crate) mod tests {
         const CRAFT_MS: u64 = 1_057;
         const TICK_MS: u64 = 33;
         const SKIN_MS: u64 = 7_500;
+        const SKINNED_BODY_MS: u64 = 5_500;
+        const SKINNED_BODY_S: f32 = 5.5;
+        const BODY_S: f32 = 305.6;
         const LETHAL: u32 = 100_000;
         let mut world = beach_world();
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(lowercase_crc32(TEST_MOB), BODY_S, SKINNED_BODY_S);
+        world.content = Arc::new(content);
         let who = connection(1);
         let entity = world.by_connection[&who];
         let mut now = NOW + OWN_CARD_DELAY_MS;
@@ -11573,11 +11564,7 @@ pub(crate) mod tests {
         assert_eq!(holds(&world, PORK), 1, "the quest drop");
         let shown = |world: &SimWorld| world.mobs.corpses().any(|(mob, _)| mob == boar);
         assert!(shown(&world), "a skinned corpse stays a while");
-        step(
-            &mut world,
-            &mut now,
-            nw_content::corpse_times::SKINNED_CORPSE_MS,
-        );
+        step(&mut world, &mut now, SKINNED_BODY_MS);
         assert!(!shown(&world), "then it goes");
 
         // The Light Ration at the campfire, then the turn-in at Aelstrom.
@@ -12030,7 +12017,7 @@ pub(crate) mod tests {
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "drawn_members":[]}}]"#,
             encounter::tests::sailor_vitals()
         );
         let prefabs = nw_content::mob_prefabs::MobPrefabs::parse(&prefab).expect("table");
@@ -12047,6 +12034,7 @@ pub(crate) mod tests {
                 mob_looks,
                 kill_types: encounter::tests::kill_types(),
                 tutorial_quest: Some(encounter::tests::tree()),
+                tutorial_level: tutorial_flow::tests::level(),
                 ..PlayerContent::default()
             }),
         );
@@ -12074,7 +12062,7 @@ pub(crate) mod tests {
             sailor_cards(&output.messages, &owner).is_empty(),
             "the first sailor comes later, as on retail"
         );
-        let card_at = NOW + encounter::FIRST_SAILOR_DELAY_MS;
+        let card_at = NOW + tutorial_flow::tests::FIRST_SAILOR_MS;
         let output = tick(&mut world, card_at + 33);
         let first = sailor_cards(&output.messages, &owner);
         assert_eq!(first.len(), 1, "the owner sees its waiting sailor");
@@ -12100,7 +12088,7 @@ pub(crate) mod tests {
                 &owner,
                 ClientFacetMsg::QteCompleted {
                     header,
-                    sequence: 0,
+                    sequence: tutorial_flow::tests::LESSON,
                 },
                 card_at,
             )
@@ -12109,7 +12097,7 @@ pub(crate) mod tests {
         let max = sailor.health.max();
         sailor.health.take(max);
         let mut seen = Vec::new();
-        let last_step = 5 + encounter::LAST_SAILOR_DELAY_MS / 33;
+        let last_step = 5 + tutorial_flow::tests::LAST_SAILOR_MS / 33;
         for step in 2..last_step {
             let output = tick(&mut world, card_at + 33 * step);
             seen.extend(sailor_cards(&output.messages, &owner));
@@ -13993,7 +13981,7 @@ pub(crate) mod tests {
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{SAILOR_ASSET_HEX}","sub_id":2,
                 "alc_component":5,"vitals_component":9,
                 "first_members":[{{"component":5,"class":{},"body":"{body}"}}],
-                "death_members":[],"seen":1}}]"#,
+                "death_members":[],"drawn_members":[]}}]"#,
             nw_formats::objectstream::lowercase_crc32(TEST_MOB),
             nw_messages::ALC_TYPE_INDEX
         );
@@ -14559,6 +14547,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// The wire value of the first slot's state `state`.
+    fn wire_state(state: u64) -> Vec<u8> {
+        vec![u8::try_from(state).expect("a one byte state")]
+    }
+
     /// [`runner_world`] over the combat data `data` (its weapon and stance rows).
     fn runner_world_over(data: nw_content::combat::CombatData) -> SimWorld {
         let combat = crate::config::tests::committed().combat_settings(
@@ -14572,22 +14565,18 @@ pub(crate) mod tests {
 
     #[test]
     fn the_script_runner_gives_the_own_state_the_client_s_stand_then_its_sprint_start() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
         const RECORDS: u16 = 30;
         const FRAME_MS: u64 = 33;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
         // With the weapon away, the first record of a move key starts `Nav_Start` and then, in
         // the next resolve pass, `Sprint_Start` over it, as the client plays (live try
         // 2026-12-03, record 869).
-        let (idle, moving) = (wire_state("Idle"), wire_state("Sprint_Start"));
+        let (idle, moving) = (
+            wire_state(slayer::body_state::IDLE),
+            wire_state(slayer::body_state::SPRINT),
+        );
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
         let a = connection(1);
@@ -14638,7 +14627,6 @@ pub(crate) mod tests {
     /// keyboard (forward key) and with the pad (left stick), the weapon away: the sprint's stop.
     #[test]
     fn a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14651,13 +14639,10 @@ pub(crate) mod tests {
         /// The offset of an `IfFragmentDone` with no `ExitOffsetSeconds`. Observed (client build
         /// 25810808): the test's maker `FUN_142c120c0` sets 0.2 s.
         const UNNAMED_EXIT_OFFSET_MS: u64 = 200;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (stop, idle) = (wire_state("Nav_Stop"), wire_state("Idle"));
+        let (stop, idle) = (
+            wire_state(slayer::body_state::NAV),
+            wire_state(slayer::body_state::IDLE),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             join(&mut world, 1, 0.0);
@@ -14721,7 +14706,6 @@ pub(crate) mod tests {
     /// `Sprint_Start` to `Idle` and held the body still. With the keyboard and with the pad.
     #[test]
     fn a_short_run_let_go_in_its_sprint_start_stops_with_the_stop_and_slides() {
-        use nw_content::fragment_states::FragmentStates;
         /// The slayer state child (slayer note).
         const STATE: usize = 13;
         const FIRST: u16 = 40;
@@ -14732,13 +14716,10 @@ pub(crate) mod tests {
         const FRAME_MS: u64 = 33;
         /// The least slide after the release: the client's own went on 0.26 m and more.
         const LEAST_SLIDE_M: f32 = 0.1;
-        let layout = nw_content::layout::repo_layout();
-        let states = FragmentStates::load(&layout).expect("fragment states");
-        let wire_state = |fragment: &str| {
-            let (_, state) = states.of(fragment).expect("state");
-            vec![state + 1]
-        };
-        let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
+        let (start, stop) = (
+            wire_state(slayer::body_state::SPRINT),
+            wire_state(slayer::body_state::NAV),
+        );
         for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
             let mut world = runner_world();
             // inside the level: at x 0 a step west leaves it
@@ -16253,7 +16234,7 @@ pub(crate) mod tests {
 
         let request = InteractionRequest {
             target: bag,
-            target_entity: statics::facet_of(&bag[..8].try_into().expect("prefix")),
+            target_entity: nw_messages::facet_of_raw_id(&bag),
             interaction: INTERACTION,
             kind: LOOT_KIND,
             gatherable: None,
@@ -18898,8 +18879,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_shown_fog_wall_stops_a_push_and_a_hidden_one_does_not() {
-        use nw_content::ftue_entities::AssetEntity;
         use nw_world::collision::{Body, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::tutorial_level::{EntityCard, TutorialEntity, TutorialLevel};
         /// The fog wall 3 m east of the start, 0.5 m thick and 10 m long, 4 m high.
         const WALL_EAST_M: f32 = 3.0;
         let start = TUTORIAL_START_ON_SHIP;
@@ -18925,19 +18906,28 @@ pub(crate) mod tests {
             ..LevelCollision::default()
         };
         let mut content = PlayerContent::default();
-        content.tutorial_level.assets = vec![AssetEntity {
-            asset: [7; 16],
-            asset_sub_id: 2,
-            retail_gde_ref: [0; 16],
-            position: Some(wall),
-            spawns: Vec::new(),
-            changes: Vec::new(),
-            despawns: Vec::new(),
-        }];
+        let card = EntityCard::Asset {
+            id: [7; 16],
+            sub_id: 2,
+        };
+        content.tutorial_level = Arc::new(TutorialLevel {
+            entities: vec![TutorialEntity {
+                slice: "fogwall.dynamicslice".to_owned(),
+                card,
+                position: wall,
+                stands: false,
+                sent: true,
+                aoi_radius_m: None,
+                states: Vec::new(),
+                cues: Vec::new(),
+                encounter: None,
+            }],
+            creatures: Vec::new(),
+        });
         content.asset_solids = crate::asset_solids::AssetSolids::of(
             &collision,
             &Arc::new(CollisionIndex::new(collision.clone())),
-            &content.tutorial_level.assets,
+            &content.tutorial_level.entities,
         );
         let mut world = tutorial_world_with(ship_ground(), Arc::new(content));
         let entity = world.player_by_number(1).expect("player");
@@ -18953,10 +18943,10 @@ pub(crate) mod tests {
             x: start.x + 2.0 * WALL_EAST_M,
             ..start
         };
-        world.carry_out(1, vec![Order::Asset(0, Step::Show)], NOW);
+        world.carry_out(1, vec![Order::Level(LevelStep::Show(0, Vec::new()))], NOW);
         let stopped = world.push_reach(entity, start, to);
         assert!(stopped.x < wall[0], "the wall stops it: {stopped:?}");
-        world.carry_out(1, vec![Order::Asset(0, Step::Hide)], NOW);
+        world.carry_out(1, vec![Order::Level(LevelStep::Hide(0))], NOW);
         assert!(
             (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3,
             "no wall once hidden"
@@ -18970,8 +18960,9 @@ pub(crate) mod tests {
         /// The step of a place in retail's own state, m.
         const PLACE_STEP_M: f32 = 1.0 / 64.0;
         let mut world = tutorial_world_on(Arc::new(FlatGround(WATER_SEABED_M)));
-        let water = encounter::WATER_AT;
-        world.carry_out(1, vec![Order::MoveTo(water, encounter::WATER_FACING)], NOW);
+        let water = Position::of_point(tutorial_flow::tests::WATER_AT);
+        let facing = tutorial_flow::tests::WATER_YAW;
+        world.carry_out(1, vec![Order::MoveTo(water, facing)], NOW);
         assert_eq!(body_of_first(&world), water);
         let swim = nw_sim_core::character::swim_floor(OCEAN_LEVEL_M);
         let mut shown: std::collections::VecDeque<Position> =

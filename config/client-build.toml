@@ -3,3 +3,6 @@
 # Override it with the environment variable NW_CLIENT_STEAM_BUILD_ID. The value is text, so put
 # quotes inside it: NW_CLIENT_STEAM_BUILD_ID='"25810808"'.
 steam_build_id = "25810808"
+# The SHA-256 of that build's official Bin64/NewWorld.exe. The content tool refuses another install:
+# it reads parts of the program at fixed addresses. Override: NW_CLIENT_NEW_WORLD_EXE_SHA256.
+new_world_exe_sha256 = "30fe6461f929ba44178376a72f0765dc5da28ccba20e5006a60a229babd74033"

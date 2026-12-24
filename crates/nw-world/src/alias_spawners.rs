@@ -163,7 +163,7 @@ pub(crate) const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
 type PlacedSlice<'a> = (Position, &'a str, [u8; GUID_LEN]);
 
 /// Placed slices by the metre square of their place, in their order.
-struct PlacedSlices<'a> {
+pub(crate) struct PlacedSlices<'a> {
     by_cell: HashMap<[i32; 2], Vec<PlacedSlice<'a>>>,
 }
 
@@ -176,8 +176,25 @@ impl<'a> PlacedSlices<'a> {
         Self { by_cell }
     }
 
+    /// The slices of `capitals`.
+    pub(crate) fn of_capitals(capitals: &'a [Capital]) -> Self {
+        Self::of(capitals.iter().filter_map(|capital| {
+            let (asset, _) = capital_asset(&capital.slice_asset_id)?;
+            Some((capital.position, capital.slice_name.as_str(), asset))
+        }))
+    }
+
+    /// The slices `children`, which the capitals' slices place.
+    pub(crate) fn of_children(children: &'a [ChildSlice]) -> Self {
+        Self::of(
+            children
+                .iter()
+                .map(|child| (child.position, child.slice.as_str(), child.asset)),
+        )
+    }
+
     /// The first slice on `place` whose asset `shows` holds for.
-    fn on(
+    pub(crate) fn on(
         &self,
         place: &Position,
         shows: impl Fn([u8; GUID_LEN]) -> bool,
@@ -194,9 +211,9 @@ impl<'a> PlacedSlices<'a> {
 }
 
 /// A vitals spawn as a key: its vitals id and the bits of its place.
-type SpawnKey = (u32, [u32; 3]);
+pub(crate) type SpawnKey = (u32, [u32; 3]);
 
-fn key_of(spawn: &VitalsSpawn) -> SpawnKey {
+pub(crate) fn key_of(spawn: &VitalsSpawn) -> SpawnKey {
     (spawn.vitals_id, spawn.position.map(f32::to_bits))
 }
 
@@ -266,15 +283,8 @@ impl SpawnLooks {
         children: &[ChildSlice],
         has_look: impl Fn(u32, [u8; GUID_LEN]) -> bool,
     ) -> usize {
-        let capital_slices = PlacedSlices::of(capitals.iter().filter_map(|capital| {
-            let (asset, _) = capital_asset(&capital.slice_asset_id)?;
-            Some((capital.position, capital.slice_name.as_str(), asset))
-        }));
-        let child_slices = PlacedSlices::of(
-            children
-                .iter()
-                .map(|child| (child.position, child.slice.as_str(), child.asset)),
-        );
+        let capital_slices = PlacedSlices::of_capitals(capitals);
+        let child_slices = PlacedSlices::of_children(children);
         let mut added = 0;
         for (index, spawn) in vitals.iter().enumerate() {
             if self.dropped.contains(&index) || self.by_spawn.contains_key(&key_of(spawn)) {

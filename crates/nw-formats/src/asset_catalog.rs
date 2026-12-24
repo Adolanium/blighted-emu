@@ -17,6 +17,8 @@ pub const ASSET_CATALOG_ENTRY: &str = "assetcatalog.catalog";
 pub const SLICE_SUB_ID: u32 = 2;
 /// The file extension of a dynamic slice (the slice a spawner or a placement spawns).
 pub const DYNAMIC_SLICE_EXTENSION: &str = ".dynamicslice";
+/// The folder of the slices in the paks.
+pub const SLICES_FOLDER: &str = "slices/";
 
 const MAGIC: &[u8; 4] = b"RASC";
 const VERSION: u32 = 1;

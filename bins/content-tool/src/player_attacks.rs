@@ -129,8 +129,8 @@ const CONDITION: &str = "Condition";
 const ALLIES_ONLY: &str = "AffectAlliesOnly";
 const NEW_ACTION: &str = "NewAction";
 const NEW_FRAGMENT: &str = "NewFragment";
-const DAMAGE_ROW: &str = "DamageTableRow";
-const RANGED_ATTACK_NAME: &str = "RangedAttackName";
+pub(crate) const DAMAGE_ROW: &str = "DamageTableRow";
+pub(crate) const RANGED_ATTACK_NAME: &str = "RangedAttackName";
 pub(crate) const SPELL_NAME: &str = "SpellName";
 const TRUE_TEXT: &str = "true";
 
@@ -508,16 +508,7 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
             .map(|(delay_s, _, _)| delay_s)
             .min_by(f32::total_cmp)
     };
-    let removed_s = script
-        .timed_events()
-        .filter(|(_, id, event)| {
-            *event == TriggerEvent::Trigger
-                && script
-                    .entity(*id)
-                    .is_some_and(|entity| entity.destroys_slice)
-        })
-        .map(|(delay_s, _, _)| delay_s)
-        .min_by(f32::total_cmp);
+    let removed_s = script.lifetime_s();
     script
         .entities
         .iter()
@@ -648,7 +639,7 @@ pub fn slice_flight(root: &Element) -> Option<Flight> {
 }
 
 /// The slice path of prefab `prefab` (`Items/Weapons/basic_arrow`).
-fn slice_path(prefab: &str) -> String {
+pub(crate) fn slice_path(prefab: &str) -> String {
     let prefab = prefab.to_lowercase();
     let prefab = prefab.strip_suffix(SLICE_SUFFIX).unwrap_or(&prefab);
     format!("{SLICE_PREFIX}{prefab}{SLICE_SUFFIX}")
@@ -664,6 +655,19 @@ pub(crate) struct WeaponStance {
     ammo_prefab: Option<String>,
     equip_types: BTreeSet<String>,
     definitions: BTreeSet<String>,
+}
+
+/// A player weapon stance that shoots.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shooter<'a> {
+    /// Its `MannequinTag` cell.
+    pub(crate) cell: &'a str,
+    /// Its attach database.
+    pub(crate) attach: &'a str,
+    /// Its ranged profile.
+    pub(crate) profile: &'a str,
+    /// The projectile prefab of its default ammunition.
+    pub(crate) ammo_prefab: Option<&'a str>,
 }
 
 /// The data of the bundle that the build reads.
@@ -841,6 +845,19 @@ impl BundleRows {
                     .filter_map(|weapon| weapon.ammo_prefab.clone()),
             )
             .collect()
+    }
+
+    /// The stance tags, attach database, ranged profile and ammo prefab of each player weapon
+    /// stance with a ranged profile.
+    pub(crate) fn shooters(&self) -> impl Iterator<Item = Shooter<'_>> {
+        self.weapons.iter().filter_map(|(cell, weapon)| {
+            Some(Shooter {
+                cell,
+                attach: weapon.attach.as_deref()?,
+                profile: weapon.profile.as_deref()?,
+                ammo_prefab: weapon.ammo_prefab.as_deref(),
+            })
+        })
     }
 
     /// The attach databases the player weapons name.

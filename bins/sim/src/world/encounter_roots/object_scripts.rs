@@ -49,6 +49,8 @@ const PORTAL_OPEN_ENDS_MS: u64 = 12_050;
 /// close.
 const PORTAL_FIRST_END_DONE_MS: u64 = 13_000;
 const PORTAL_LAST_ENDS_DONE_MS: u64 = 14_000;
+/// The timeline version of a card.
+const CARD_VERSION: u64 = 2;
 /// The timeline versions of its changes (Observed: 3, 5, 6).
 const PORTAL_OPEN_VERSION: u64 = 3;
 const PORTAL_CLOSE_VERSION: u64 = 5;
@@ -112,6 +114,27 @@ pub(super) struct ObjectScript {
     slice: &'static str,
     /// In time order.
     steps: &'static [ScriptStep],
+}
+
+impl ObjectScript {
+    /// Puts each timeline the script plays back to its card's state in `members`: not played yet
+    /// (Observed on the portal's four cards). The object table gives a timeline that runs from
+    /// its start as already playing.
+    pub(super) fn at_card(&self, members: &mut [BundleMember]) {
+        let played = |component| {
+            self.steps.iter().flat_map(|step| step.changes).any(|change| {
+                matches!(change, ScriptChange::TimelinePlays { component: of, .. } if *of == component)
+            })
+        };
+        for member in members {
+            if played(member.component)
+                && let Some(card) =
+                    timeline_member(member.component, &TimelineState::unplayed(CARD_VERSION))
+            {
+                *member = card;
+            }
+        }
+    }
 }
 
 /// The scripted start objects.

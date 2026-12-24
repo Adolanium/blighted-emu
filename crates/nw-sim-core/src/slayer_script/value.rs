@@ -1249,6 +1249,15 @@ impl Instruction {
                         first.offset.wrapping_sub(second.offset) as u128 & mask(size),
                     ));
                 }
+                // The low four bytes of two ends of one list give its byte count (Observed:
+                // `FUN_1461eae70` counts its list of flags so).
+                (Value::LowAddress(first), Value::LowAddress(second))
+                    if self == Self::Sub && size == DWORD && first.region == second.region =>
+                {
+                    return Ok(Value::Bits(
+                        first.offset.wrapping_sub(second.offset) as u128 & mask(size),
+                    ));
+                }
                 (Value::Address(first), Value::Address(second)) if self == Self::Sub => {
                     return Ok(Value::Difference(first, second));
                 }
@@ -1838,6 +1847,23 @@ mod tests {
         let mixed = apply(Instruction::Xor, stretched, node(2, 0x40)).unwrap();
         let unmarked = apply(Instruction::And, mixed, Value::Bits(UNMARK)).unwrap();
         assert_eq!(apply(Instruction::Xor, unmarked, stretched), Ok(other));
+    }
+
+    /// Observed: `FUN_1461eae70` counts the flags of a list by the low halves of its two ends.
+    #[test]
+    fn the_low_halves_of_two_ends_of_a_list_give_its_count() {
+        const COUNT: i64 = 10;
+        let low = |region, offset| {
+            Value::Address(Address { region, offset })
+                .part(0, DWORD)
+                .unwrap()
+        };
+        let list = Region::Heap(3);
+        let less = |end, start| Instruction::Sub.apply(DWORD, [Some(end), Some(start), None]);
+        let (start, end) = (low(list, 0), low(list, COUNT));
+        assert_eq!(less(end, start), Ok(Value::Bits(COUNT as u128)));
+        let other = low(Region::Heap(4), 0);
+        assert!(less(end, other).is_err(), "the ends of two lists");
     }
 
     #[test]

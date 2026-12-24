@@ -6,10 +6,8 @@
 //! encounter's `AI_Wall_Collision` box on the deck and the Thorpe arena's fog-wall gate
 //! (`ftue_v2_enc_thorpe_gate_fogwall.dynamicslice`, two gate meshes).
 //!
-//! An asset entity of the tutorial table names its slice and where it came into view; the
-//! deferred slice of that slice whose spawner places it there is its own (Observed: the boat
-//! wreck at 484.350, 848.598, 91.383 against the retail 484.350, 848.598, 91.366, the fog wall at
-//! 474.000, 238.000, 23.000 against 474.000, 238.000, 22.985).
+//! A new entity of the tutorial table names its slice and its place; the deferred slice of that
+//! slice whose spawner places it there is its own.
 //!
 //! The open world's settlement stations are such slices too ([`SliceSolids`]): the sim spawns
 //! each at its slot's place ([`crate::world`] town stations), and their solids stand in every
@@ -28,20 +26,20 @@
 
 use std::sync::Arc;
 
-use nw_content::ftue_entities::AssetEntity;
 use nw_world::collision::{Body, DeferredSlice, LevelCollision, SliceState};
 use nw_world::collision_index::CollisionIndex;
+use nw_world::tutorial_level::{EntityCard, TutorialEntity};
 
-/// How far an asset entity's place may be from its deferred slice's origin, m (our choice: the
-/// retail places are within 0.02 m of them; deferred slices of one kind stand metres apart).
+/// How far an entity's place may be from its deferred slice's origin, m (our choice: a place on
+/// the wire is within 0.02 m of it; deferred slices of one kind stand metres apart).
 const ASSET_MATCH_M: f32 = 0.5;
 
-/// The solids of each tutorial asset entity.
+/// The solids of each tutorial entity.
 #[derive(Debug, Clone, Default)]
 pub struct AssetSolids {
     /// The level's collision, whose shapes the solids use.
     level: Option<Arc<CollisionIndex>>,
-    /// The placed shapes of each asset entity, by index in the level table.
+    /// The placed shapes of each entity, by index in the level table.
     bodies: Vec<Vec<Body>>,
 }
 
@@ -53,20 +51,20 @@ impl PartialEq for AssetSolids {
 }
 
 impl AssetSolids {
-    /// The solids of each of `assets` in `collision`, whose index is `level`.
+    /// The solids of each of `entities` in `collision`, whose index is `level`.
     pub fn of(
         collision: &LevelCollision,
         level: &Arc<CollisionIndex>,
-        assets: &[AssetEntity],
+        entities: &[TutorialEntity],
     ) -> Self {
-        let bodies = assets
+        let bodies = entities
             .iter()
-            .map(|asset| {
-                asset
-                    .position
-                    .and_then(|at| {
-                        collision.deferred_at(asset.asset, asset.asset_sub_id, at, ASSET_MATCH_M)
-                    })
+            .map(|entity| {
+                let EntityCard::Asset { id, sub_id } = entity.card else {
+                    return Vec::new();
+                };
+                collision
+                    .deferred_at(id, sub_id, entity.position, ASSET_MATCH_M)
                     .map(|deferred| spawned_bodies(deferred, SliceState::Healthy))
                     .unwrap_or_default()
             })
@@ -77,7 +75,7 @@ impl AssetSolids {
         }
     }
 
-    /// The asset entities that have solids.
+    /// The entities that have solids.
     pub fn solid_assets(&self) -> usize {
         self.bodies
             .iter()
@@ -85,7 +83,7 @@ impl AssetSolids {
             .count()
     }
 
-    /// The solids of the shown asset entities `shown` (indices in the level table); `None` when
+    /// The solids of the shown entities `shown` (indices in the level table); `None` when
     /// they have none.
     pub fn shown(&self, shown: impl Iterator<Item = usize>) -> Option<Arc<CollisionIndex>> {
         let bodies: Vec<Body> = shown
@@ -229,15 +227,20 @@ mod tests {
         }
     }
 
-    fn asset(at: [f32; 3]) -> AssetEntity {
-        AssetEntity {
-            asset: [7; 16],
-            asset_sub_id: 2,
-            retail_gde_ref: [0; 16],
-            position: Some(at),
-            spawns: Vec::new(),
-            changes: Vec::new(),
-            despawns: Vec::new(),
+    fn asset(at: [f32; 3]) -> TutorialEntity {
+        TutorialEntity {
+            slice: "fogwall.dynamicslice".to_owned(),
+            card: EntityCard::Asset {
+                id: [7; 16],
+                sub_id: 2,
+            },
+            position: at,
+            stands: false,
+            sent: true,
+            aoi_radius_m: None,
+            states: Vec::new(),
+            cues: Vec::new(),
+            encounter: None,
         }
     }
 

@@ -9,15 +9,13 @@
 //! `DelayedEventComponentReplicatedState` 3139), each on the component number of its slice.
 //! Each component keeps its number in every placement of one slice.
 //!
-//! The table file holds one row per entrance slice, mined from the retail captures (the
-//! `entrancetable` bin of the capture tools): the slice name (lower case, as the level's
-//! capitals name it), the component of its entrance state, and the slice's other spawn members
-//! as retail sent them (the most common set and body of its cards). An entrance slice that no
-//! capture shows has no row.
+//! The table file (`content-tool dungeon-entrances`) holds one row per entrance slice of the
+//! game paks: the slice name (lower case, as the level's capitals name it), the component of its
+//! entrance state, and the first states of the slice's other components that the entity sends.
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::instances::InstanceMode;
 use crate::layout::{ContentLayout, DUNGEON_ENTRANCES};
@@ -36,43 +34,25 @@ pub enum DungeonEntrancesError {
     /// The file is not the table.
     #[error("dungeon entrances table: {0}")]
     Json(#[from] serde_json::Error),
-    /// A member's hex does not read.
-    #[error("dungeon entrances table: slice {slice}: {source}")]
-    Hex {
-        /// The slice of the row.
-        slice: String,
-        /// Why.
-        source: hex::FromHexError,
-    },
-}
-
-#[derive(Deserialize)]
-struct TableFile {
-    entrances: Vec<EntranceRow>,
-}
-
-#[derive(Deserialize)]
-struct EntranceRow {
-    slice: String,
-    entrance_component: u64,
-    members: Vec<String>,
 }
 
 /// The network entity of one entrance slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntranceSlice {
     /// The slice name, lower case (`dungeon/entrance/dungeonentrance_amrine`).
     pub slice: String,
     /// The component number of its `DungeonEntranceReplicatedState`.
     pub entrance_component: u64,
     /// Its other spawn states, each as the bytes of one bundle member (component, class, body).
+    #[serde(with = "crate::hex_list")]
     pub members: Vec<Vec<u8>>,
 }
 
-/// The entrance slices of a level.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The entrance slices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DungeonEntrances {
-    slices: Vec<EntranceSlice>,
+    /// The rows.
+    pub entrances: Vec<EntranceSlice>,
 }
 
 impl DungeonEntrances {
@@ -94,44 +74,23 @@ impl DungeonEntrances {
     ///
     /// Returns [`DungeonEntrancesError`] when the text is not the table.
     pub fn parse(text: &str) -> Result<Self, DungeonEntrancesError> {
-        let file: TableFile = serde_json::from_str(text)?;
-        let slices = file
-            .entrances
-            .into_iter()
-            .map(|row| {
-                let members = row
-                    .members
-                    .iter()
-                    .map(hex::decode)
-                    .collect::<Result<_, _>>()
-                    .map_err(|source| DungeonEntrancesError::Hex {
-                        slice: row.slice.clone(),
-                        source,
-                    })?;
-                Ok(EntranceSlice {
-                    slice: row.slice.to_lowercase(),
-                    entrance_component: row.entrance_component,
-                    members,
-                })
-            })
-            .collect::<Result<_, DungeonEntrancesError>>()?;
-        Ok(Self { slices })
+        Ok(serde_json::from_str(text)?)
     }
 
     /// The row of the entrance slice named `slice` (any case).
     pub fn of_slice(&self, slice: &str) -> Option<&EntranceSlice> {
         let slice = slice.to_lowercase();
-        self.slices.iter().find(|row| row.slice == slice)
+        self.entrances.iter().find(|row| row.slice == slice)
     }
 
     /// How many slices it holds.
     pub const fn len(&self) -> usize {
-        self.slices.len()
+        self.entrances.len()
     }
 
     /// Whether it holds no slice.
     pub const fn is_empty(&self) -> bool {
-        self.slices.is_empty()
+        self.entrances.is_empty()
     }
 }
 
@@ -597,12 +556,10 @@ mod tests {
         );
     }
 
-    /// The row of the Gawain entrance as the capture tools mined it from 6 retail cards: the
-    /// slayer script on component 2, the detection volume on 4, the entrance state on 3.
+    /// A row of the table: the slayer script on component 2, the entrance state on 3.
     const TABLE: &str = r#"{"entrances": [{
-        "cards": 6,
         "entrance_component": 3,
-        "members": ["02a23401040001812000", "04ae05010f0002fe85b7befcd20002fe85b7ecc2eb0002fe85b7befcd20002fe85b7ecc2eb"],
+        "members": ["02a234010400010200"],
         "slice": "dungeon/gawain/dungeonentrance_questgawain"
     }]}"#;
 
@@ -614,18 +571,17 @@ mod tests {
             .of_slice("Dungeon/Gawain/DungeonEntrance_QuestGawain")
             .expect("the row, in any case");
         assert_eq!(row.entrance_component, 3);
-        assert_eq!(row.members.len(), 2);
+        assert_eq!(row.members.len(), 1);
         assert_eq!(
             row.members[0],
-            hex::decode("02a23401040001812000").expect("hex")
+            hex::decode("02a234010400010200").expect("hex")
         );
         assert!(table.of_slice("dungeon/entrance/other").is_none());
     }
 
     #[test]
-    fn bad_hex_names_its_slice() {
+    fn bad_hex_is_an_error() {
         let text = r#"{"entrances": [{"slice": "a", "entrance_component": 2, "members": ["zz"]}]}"#;
-        let error = DungeonEntrances::parse(text).expect_err("bad hex");
-        assert!(error.to_string().contains("slice a"));
+        assert!(DungeonEntrances::parse(text).is_err());
     }
 }

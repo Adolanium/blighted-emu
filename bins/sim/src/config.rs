@@ -838,6 +838,7 @@ impl SimConfig {
         CombatSettings {
             data,
             spawns,
+            script_spawns: Arc::default(),
             ai,
             scripts,
             wake_radius_m: combat.wake_radius_m.unwrap_or(self.interest_radius_m),

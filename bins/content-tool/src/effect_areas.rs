@@ -45,20 +45,15 @@ use nw_formats::pak::PakError;
 use nw_world::collision::{Affine, IDENTITY_AFFINE, compose};
 use nw_world::dungeon_scripts::{Detector, DungeonScripts, DungeonScriptsError};
 use nw_world::effect_areas::{EffectArea, EffectAreas, EffectAreasError, StageAreas, slice_areas};
-use nw_world::level_script::{
-    ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, pak_path, slice_script,
-};
+use nw_world::level_script::{ENCOUNTER_STAGE_TYPE, LevelScriptError, SliceScript, slice_script};
 
 use crate::collision::{CollisionError, PakIndex, detector_volume, level_slice_places};
 use crate::dungeon_scripts::affine_of;
+use crate::spell_slices::prefab_slice;
 use crate::world::{WorldBuildError, stream_of};
 
 /// What made the file.
 const SOURCE: &str = "content-tool effect-areas (game paks and content bundle)";
-/// The folder of the spell slices' paths (`SpellPrefabPath` is relative to it).
-const SLICES_FOLDER: &str = "slices/";
-/// The extension of a spell slice's pak entry.
-const DYNAMIC_SLICE_EXTENSION: &str = ".dynamicslice";
 /// The slices [`read_slices`] parses at one time: `read_each` keeps every parsed slice of its
 /// call until it returns, and all the open world's slices at once took more than 28 GB.
 const SLICES_PER_READ: usize = 2048;
@@ -269,13 +264,8 @@ fn spell_slices(tables: &Tables) -> BTreeMap<String, String> {
         .iter()
         .flat_map(|table| &table.rows)
         .filter_map(|row| {
-            let hint = row.spell_prefab_path.as_deref()?.trim();
-            (!hint.is_empty()).then(|| {
-                (
-                    row.spell_id.to_lowercase(),
-                    format!("{SLICES_FOLDER}{}{DYNAMIC_SLICE_EXTENSION}", pak_path(hint)),
-                )
-            })
+            let path = prefab_slice(row.spell_prefab_path.as_deref())?;
+            Some((row.spell_id.to_lowercase(), path))
         })
         .collect()
 }

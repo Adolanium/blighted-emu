@@ -13,6 +13,7 @@
 
 use bevy_ecs::entity::Entity;
 use nw_messages::NS_PER_MS;
+use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::facet::{FacetHeader, component, facet_entity};
 use nw_messages::game_mode_participant::{
     ActiveGameMode, GAME_MODE_PARTICIPANT_COMPONENT, GameModeParticipantState, MutationContextWire,
@@ -226,6 +227,17 @@ pub(super) fn participant_of(number: u64) -> ParticipantRef {
     }
 }
 
+/// Where the raw id of a game mode entity comes from.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ModeId {
+    /// Made in this namespace.
+    Made(u64),
+    /// The level places it: the entity id of its capital. The client then joins its states to
+    /// its own object (Observed: the Empyrean Forge's mode entity carries the id of the capital
+    /// of its level script slice, and the states of its dial puzzles' pieces).
+    Capital(u64),
+}
+
 /// The facet entity of the game mode entity of raw id `gde_ref`: the first half of the raw id,
 /// low byte first.
 pub(super) fn mode_facet(gde_ref: &[u8; RAW_ID_LEN]) -> u64 {
@@ -352,9 +364,8 @@ impl SimWorld {
         position: Position,
         state: GameModeState,
     ) -> (u64, [u8; RAW_ID_LEN]) {
-        self.place_game_mode_entity_with(component, namespace, asset, position, state, |_| {
-            Vec::new()
-        })
+        let id = ModeId::Made(namespace);
+        self.place_game_mode_entity_with(component, id, asset, position, state, |_| Vec::new())
     }
 
     /// [`Self::place_game_mode_entity_on`] with the members `extra` makes from the entity's raw
@@ -363,17 +374,20 @@ impl SimWorld {
     pub(super) fn place_game_mode_entity_with(
         &mut self,
         component: u64,
-        namespace: u64,
+        id: ModeId,
         asset: Option<[u8; RAW_ID_LEN]>,
         position: Position,
         state: GameModeState,
         extra: impl FnOnce(&[u8; RAW_ID_LEN]) -> Vec<BundleMember>,
     ) -> (u64, [u8; RAW_ID_LEN]) {
-        let namespace = namespace ^ self.me.generation;
+        let generation = self.me.generation;
         let mut gde_ref = [0; RAW_ID_LEN];
         let entity = self.stations.place_camp(|number| {
-            // A slot key is far below `usize::MAX` on the 64-bit targets the server runs on.
-            gde_ref = dynamic_ref(namespace, number as usize);
+            gde_ref = match id {
+                // A slot key is far below `usize::MAX` on the 64-bit targets the server runs on.
+                ModeId::Made(namespace) => dynamic_ref(namespace ^ generation, number as usize),
+                ModeId::Capital(capital) => gde_ref_of(capital),
+            };
             Station {
                 gde_ref,
                 position,

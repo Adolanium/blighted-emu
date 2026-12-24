@@ -247,7 +247,6 @@ mod tests {
     use super::*;
     use nw_content::town_props::TownProps;
     use nw_world::claim_plots::ClaimPlotSlice;
-    use nw_world::station_buildings::StationBuildings;
 
     use crate::world::slots::Slot;
 
@@ -285,12 +284,8 @@ mod tests {
     }
 
     fn placed() -> (Stations, ClaimEntities) {
-        let mut stations = Stations::build(
-            &[],
-            &StructureCosts::default(),
-            &TownProps::default(),
-            &StationBuildings::default(),
-        );
+        let mut stations =
+            Stations::build(&[], &StructureCosts::default(), &[], &TownProps::default());
         let far = PlacedClaimPlot {
             position: [0.0, 0.0, 0.0],
             ..claim_10_plot()

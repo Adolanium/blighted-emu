@@ -16,9 +16,7 @@
 //! `SecretDoorA`; Inferred from the slots: in `tile1_ba` each lever stands 2 m from the door of
 //! its letter and 25 m from the other).
 
-use nw_content::dungeon_gates::{
-    Entry, Gate, GateAction, GateLevel, GateRule, GateRuleSet, LevelRules, TimelineRole, Trigger,
-};
+use nw_content::dungeon_gates::{Gate, GateLevel, GatePart, StatePlay, TimelineRole};
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
 use nw_world::catacomb_tiles::PropGate;
 
@@ -64,75 +62,73 @@ fn gate_of(index: usize, prop: &SecretProp) -> Gate {
         position: prop.piece.position,
         yaw_deg: prop.piece.yaw_deg,
         position_component: Some(prop.piece.position_component),
-        gatherable_component: Some(prop.gate.gatherable_component),
         timelines: prop.gate.timelines.clone(),
         interact_component: prop.gate.interact_component,
+        parts: vec![part_of(prop)],
+        ..Gate::default()
     }
 }
 
-/// Every secret door and lever of `props` as the gates of the run, with their rules: each
-/// stands closed (4); a lever's pull start opens its door (8, the door's open timeline); its end
-/// moves the lever (8, its own timeline). A door without its lever stays closed and a lever
-/// without its door only moves (Inferred).
-pub(super) fn secret_gates(props: &[SecretProp]) -> (GateLevel, LevelRules) {
-    let gates: Vec<Gate> = props
-        .iter()
-        .enumerate()
-        .map(|(index, prop)| gate_of(index, prop))
-        .collect();
-    let mut rule_sets: Vec<GateRuleSet> = gates
-        .iter()
-        .map(|gate| GateRuleSet {
-            gate: gate.name.clone(),
-            entry: Entry::Present {
-                state: Some(HEALTHY_GATHERABLE),
-            },
-            rules: Vec::new(),
-        })
-        .collect();
+/// The gatherable part of `prop`: its change to 8 plays a door's open timeline, a lever's own.
+fn part_of(prop: &SecretProp) -> GatePart {
+    let timelines = &prop.gate.timelines;
+    let opens = if prop.slot.starts_with(DOOR_SLOT) {
+        timelines
+            .iter()
+            .find(|timeline| timeline.role() == TimelineRole::Open)
+    } else {
+        timelines.first()
+    };
+    GatePart {
+        name: prop.slot.clone(),
+        position: prop.piece.position,
+        component: prop.gate.gatherable_component,
+        gatherable: None,
+        first: HEALTHY_GATHERABLE,
+        plays: opens
+            .map(|timeline| StatePlay {
+                from: HEALTHY_GATHERABLE,
+                to: DEPLETED_GATHERABLE,
+                component: timeline.component,
+                delay_s: 0.0,
+                every_s: None,
+                resumes: false,
+            })
+            .into_iter()
+            .collect(),
+        use_plays: Vec::new(),
+        plate_radius_m: None,
+        stops: Vec::new(),
+    }
+}
+
+/// Every secret door and lever of `props` as the gates of the run, each closed (4), with the
+/// door each lever opens by index: a lever's pull start opens its door (8), its end moves the
+/// lever (8). A door without its lever stays closed and a lever without its door only moves
+/// (Inferred).
+pub(super) fn secret_gates(props: &[SecretProp]) -> (GateLevel, Vec<(usize, usize)>) {
+    let mut levers = Vec::new();
     for (lever, prop) in props.iter().enumerate() {
         let Some(letter) = prop.slot.strip_prefix(LEVER_SLOT) else {
             continue;
         };
-        let switch = gates[lever].name.clone();
-        rule_sets[lever].rules.push(GateRule {
-            when: Trigger::SwitchUsed {
-                switch: switch.clone(),
-            },
-            then: GateAction::Set {
-                state: DEPLETED_GATHERABLE,
-                timeline: gates[lever]
-                    .timelines
-                    .first()
-                    .map(|timeline| timeline.name.clone()),
-            },
-        });
         let door = props.iter().position(|other| {
             other.room == prop.room && other.slot.strip_prefix(DOOR_SLOT) == Some(letter)
         });
-        if let Some(door) = door {
-            rule_sets[door].rules.push(GateRule {
-                when: Trigger::SwitchStarted { switch },
-                then: GateAction::Set {
-                    state: DEPLETED_GATHERABLE,
-                    timeline: gates[door]
-                        .timeline(TimelineRole::Open)
-                        .map(|timeline| timeline.name.clone()),
-                },
-            });
-        }
+        levers.extend(door.map(|door| (lever, door)));
     }
+    let gates = props
+        .iter()
+        .enumerate()
+        .map(|(index, prop)| gate_of(index, prop))
+        .collect();
     (
         GateLevel {
             script_slice: RUN_SCRIPT.to_owned(),
             gates,
             ..GateLevel::default()
         },
-        LevelRules {
-            script_slice: RUN_SCRIPT.to_owned(),
-            gates: rule_sets,
-            ..LevelRules::default()
-        },
+        levers,
     )
 }
 
@@ -141,7 +137,9 @@ mod tests {
     use nw_content::dungeon_gates::GateTimeline;
     use nw_messages::timeline_state::TimelineState;
 
-    use super::super::super::gates::{GateChange, LevelGates, gatherable_member, timeline_member};
+    use super::super::super::gates::{
+        GateChange, GateRules, LevelGates, gatherable_member, timeline_member,
+    };
     use super::*;
 
     const NOW_MS: u64 = 431_572;
@@ -184,6 +182,7 @@ mod tests {
             name: name.to_owned(),
             component,
             length_s: GATE_S,
+            loops: false,
         };
         prop(
             room,
@@ -203,18 +202,25 @@ mod tests {
                 name: "Handle".to_owned(),
                 component: LEVER_TIMELINE,
                 length_s: LEVER_S,
+                loops: false,
             }],
         )
     }
 
     /// The gates of `props` in the world, each with its index as its slot key.
     fn live(props: &[SecretProp]) -> (LevelGates, Vec<GateChange>) {
-        let (level, rules) = secret_gates(props);
-        let (mut gates, spawns) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        let (level, levers) = secret_gates(props);
+        let (mut gates, spawns) =
+            LevelGates::new(&level, GateRules::Levers(levers), &|_| None, NAMESPACE);
         for index in 0..props.len() {
             gates.set_number(index, Some(index as u64));
         }
         (gates, spawns)
+    }
+
+    /// What changes by `now_ms`.
+    fn step(gates: &mut LevelGates, now_ms: u64) -> Vec<GateChange> {
+        gates.happened(&[], &|_| None, &|_| false, now_ms).0
     }
 
     /// Every door and lever stands closed at the run's start: gatherable 4, the door's close
@@ -249,8 +255,9 @@ mod tests {
             door(1, "SecretDoorA"),
         ];
         let (mut gates, _) = live(&props);
-        gates.switch_started(LEVER_A as u64);
-        let opened = gates.step(&[], NOW_MS);
+        let at = gates.switch_place(LEVER_A as u64).expect("the lever");
+        gates.switch_used(LEVER_A as u64, 1, at, false);
+        let opened = step(&mut gates, NOW_MS);
         assert_eq!(
             opened.len(),
             2,
@@ -265,8 +272,8 @@ mod tests {
         assert!(members.contains(&gatherable_member(GATHERABLE, DEPLETED_GATHERABLE)));
         let open_start = timeline_member(OPEN_TIMELINE, &TimelineState::start(6));
         assert!(open_start.is_some_and(|member| members.contains(&member)));
-        gates.switch_used(LEVER_A as u64);
-        let pulled = gates.step(&[], NOW_MS + PULL_MS);
+        gates.switch_used(LEVER_A as u64, 1, at, true);
+        let pulled = step(&mut gates, NOW_MS + PULL_MS);
         let lever_changes: Vec<&GateChange> = pulled
             .iter()
             .filter(|change| matches!(change, GateChange::Change { gate, .. } if *gate == LEVER_A))
@@ -280,7 +287,7 @@ mod tests {
             panic!("a change");
         };
         assert!(members.contains(&gatherable_member(GATHERABLE, DEPLETED_GATHERABLE)));
-        let ended = gates.step(&[], NOW_MS + PULL_MS + LEVER_MS);
+        let ended = step(&mut gates, NOW_MS + PULL_MS + LEVER_MS);
         let lever_end = timeline_member(LEVER_TIMELINE, &TimelineState::end(7, LEVER_S));
         assert!(ended.iter().any(|change| matches!(
             change,

@@ -14,8 +14,8 @@
 //! director's news comes ([`SimWorld::war_instance_news`]), the roster's players on an
 //! open-world sim get the raid invite, and the accept brings the loading screen and the move
 //! ([`super::raids`]).
-//! A player arrives at its side's Observed arrival place, else at the fort's first Observed one
-//! (the spawn camps of the sides are Unknown).
+//! A player arrives at one of its side's respawn points (`RespawnPoint` slices of the fort and
+//! its war camp; Observed: every retail arrival is within 3 m of one).
 //!
 //! **The fight** (Observed in the six war forts of the table; times of the ES ledger from its
 //! 3454 at 1783537199900): the siege data entity (card and 4103) is in the instance from the
@@ -215,6 +215,7 @@ impl WarFight {
     }
 
     /// The slot key of its siege data entity, once it spawned.
+    #[cfg(test)]
     pub(super) const fn siege_entity(&self) -> Option<u64> {
         self.siege
     }
@@ -315,15 +316,15 @@ impl WarFight {
     }
 
     /// The fort's major structures as they are now: each gate of
-    /// [`nw_content::war_forts::WarFort::major_structures`] by its facet entity, with its place,
+    /// [`nw_content::war_forts::FortStructure::major`] by its facet entity, with its place,
     /// its kind, its health in percent and its buildable state (Observed, `RS_offensive_war`;
-    /// [`nw_content::war_forts::MajorStructure`]).
+    /// the same field).
     fn majors(&self) -> Vec<(u64, MajorState)> {
         self.structures
             .iter()
             .filter_map(|run| {
                 let body = &run.body;
-                let kind = self.fort.major_kind(&body.structure.gde_ref)?;
+                let kind = body.structure.major?;
                 Some((
                     body.structure.facet_entity(),
                     MajorState {
@@ -412,7 +413,7 @@ impl WarFight {
             .iter()
             .map(|point| {
                 let header = FacetHeader {
-                    target: point.facet,
+                    target: point.facet.target(point.key()),
                     entity: point.key(),
                 };
                 ServerMessage::War(if began {
@@ -652,7 +653,7 @@ impl SimWorld {
     ///
     /// [`RespawnRefusal::TooSoon`] before the next wave.
     pub(super) fn war_respawn(
-        &self,
+        &mut self,
         entity: Entity,
         now_ms: u64,
     ) -> Result<Option<Position>, RespawnRefusal> {
@@ -676,10 +677,16 @@ impl SimWorld {
             return Err(RespawnRefusal::TooSoon);
         }
         let side = self.war_side(entity).unwrap_or(SIDE_DEFENDER);
-        Ok(fight
-            .fort
-            .arrival(side)
-            .map(|[x, y, z]| Position { x, y, z }))
+        let fort = fight.fort.clone();
+        Ok(self.war_arrival(&fort, side))
+    }
+
+    /// One of the arrival places of `side` in `fort` (Inferred: any of them, as the client's
+    /// `RespawnPoint` slices name no order).
+    pub(super) fn war_arrival(&mut self, fort: &WarFort, side: u8) -> Option<Position> {
+        let roll = self.dice.below(u32::MAX) as usize;
+        fort.arrival(side, roll)
+            .map(|[x, y, z]| Position { x, y, z })
     }
 
     /// The 2252 of the client of `connection`: a player in a war instance leaves the war (module
@@ -817,7 +824,7 @@ impl SimWorld {
     /// (Inferred: the retail group has no place state).
     fn spawn_siege(&mut self, fight: &mut WarFight, value: u64) {
         let fort = &fight.fort;
-        // An invasion fort has no claim point: its entity stands at its invasion's place.
+        // An invasion has no claim point: its entity stands at its invasion's place.
         let place = fort
             .points
             .iter()
@@ -1168,11 +1175,11 @@ mod tests {
                   "card_component": 0, "state_component": 2},
         "points": [
           {"number": 1, "asset": "33333333333333333333333333333333",
-           "gde_ref": "aabbccddeeff00112222222222222222", "facet": "0a0b0c0d0e0f0002",
+           "gde_ref": "aabbccddeeff00112222222222222222", "facet": {"xor": "0000000000000000", "component": "f90a0c1e30424458"},
            "place": [5972.198, 5363.1045, 56.932175], "kind": 4, "position": "020d010345baa19645a798d6132103b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 3},
           {"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [5902.4795, 5428.118, 57.691372], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#
     }

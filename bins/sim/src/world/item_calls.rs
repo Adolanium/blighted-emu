@@ -33,12 +33,12 @@ use nw_world::capitals::capital_of_facet;
 
 use super::anti_cheat::Suspect;
 use super::attack::Vitals;
+use super::bag_gather::interactor_target;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gear::{Gear, ItemReason, ItemRefusal, MovedStack};
 use super::loot_bag::{bag_contents, bag_namespace, storage_emptied, storage_member};
 use super::passives::EventCause;
 use super::stamina::Stamina;
-use super::statics::interactor_target;
 use super::storage_search::SearchFor;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;

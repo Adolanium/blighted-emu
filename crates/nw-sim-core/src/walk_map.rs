@@ -16,6 +16,8 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use nw_content::measured::mob_body_radius_m;
+
 use crate::movement::{CapsuleContact, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
@@ -50,64 +52,14 @@ const LAYER_M: f32 = 1.0;
 /// 100 MB of answers).
 const MAX_KEPT_CELLS: usize = 4_000_000;
 
-/// The walk map's body radius of each mob kind that retail shows wider than [`MOB_BODY`]'s
-/// (`walk_map_kinds.tsv`: the kind's creature slice asset, its moving retail places, the share
-/// of them on the map per radius, its radius). Measured 2026-12-07 by `mapcheck` over 1,223 retail
-/// ledgers on the terrain of the client's cookie rule (findings `2026-11-24-walk-map-phase0.md`,
-/// section 16): 381 kinds with 300 or more moving places, 182 of them wider (117 at 0.5 m, 38 at
-/// 0.75 m, 27 at 1 m). Live 2026-11-29 21:44:13: a `Withered_Beetle` stood 0.4 m from the
-/// Preiddeu Farms gate wall, seen half in it; retail beetles of its kind keep 0.5 m (99.53 % of
-/// 4,460 moving places on the map of 0.5 m).
-const KIND_TABLE: &str = include_str!("walk_map_kinds.tsv");
-/// The columns of a [`KIND_TABLE`] line: the asset and the radius.
-const KIND_ASSET_COLUMN: usize = 0;
-const KIND_RADIUS_COLUMN: usize = 3;
-/// A comment line of [`KIND_TABLE`] starts so.
-const KIND_COMMENT: char = '#';
 /// The bytes of a creature slice asset.
 const ASSET_LEN: usize = 16;
-/// Hex digits per byte.
-const HEX_DIGITS: usize = 2;
-/// The base of a hex digit.
-const HEX_RADIX: u32 = 16;
-
-/// The kinds of [`KIND_TABLE`], read once.
-fn kind_radii() -> &'static HashMap<[u8; ASSET_LEN], f32> {
-    static KINDS: std::sync::OnceLock<HashMap<[u8; ASSET_LEN], f32>> = std::sync::OnceLock::new();
-    KINDS.get_or_init(|| {
-        KIND_TABLE
-            .lines()
-            .filter(|line| !line.starts_with(KIND_COMMENT) && !line.trim().is_empty())
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                let asset = asset_of(columns.get(KIND_ASSET_COLUMN)?)?;
-                let radius = columns.get(KIND_RADIUS_COLUMN)?.parse().ok()?;
-                Some((asset, radius))
-            })
-            .collect()
-    })
-}
-
-/// The asset of 32 hex digits `hex`.
-fn asset_of(hex: &str) -> Option<[u8; ASSET_LEN]> {
-    if hex.len() != ASSET_LEN * HEX_DIGITS {
-        return None;
-    }
-    let mut asset = [0; ASSET_LEN];
-    for (index, byte) in asset.iter_mut().enumerate() {
-        let digits = hex.get(index * HEX_DIGITS..(index + 1) * HEX_DIGITS)?;
-        *byte = u8::from_str_radix(digits, HEX_RADIX).ok()?;
-    }
-    Some(asset)
-}
-
 /// The walk map's body radius of a mob of creature slice asset `asset`, m: its kind's measured
-/// radius ([`KIND_TABLE`]), else [`MOB_BODY`]'s.
+/// radius ([`mob_body_radius_m`]), else [`MOB_BODY`]'s. Live 2026-11-29 21:44:13: a
+/// `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in it; retail
+/// beetles of its kind keep 0.5 m (99.53 % of 4,460 moving places on the map of 0.5 m).
 pub fn kind_radius_m(asset: &[u8; ASSET_LEN]) -> f32 {
-    kind_radii()
-        .get(asset)
-        .copied()
-        .unwrap_or(MOB_BODY.radius_m)
+    mob_body_radius_m(asset).unwrap_or(MOB_BODY.radius_m)
 }
 
 /// The size and the limits of the body that a map is for.
@@ -759,25 +711,18 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_table_reads_and_a_kind_without_a_measure_takes_the_default_radius() {
-        /// The kinds of the table file (its lines but the comments).
-        const KINDS: usize = 182;
+    fn a_measured_kind_is_wider_and_a_kind_without_a_measure_takes_the_default_radius() {
         /// The withered beetle's slice and its measured radius.
-        const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
+        const BEETLE: u128 = 0x513a_1940_e64c_55d0_8f70_7dd0_4ffd_9773;
         const BEETLE_M: f32 = 0.5;
         assert_eq!(kind_radius_m(&[0; ASSET_LEN]), MOB_BODY.radius_m);
-        assert_eq!(kind_radii().len(), KINDS);
         assert!(
-            kind_radii()
-                .values()
-                .all(|radius| *radius > MOB_BODY.radius_m),
+            nw_content::measured::MOB_BODY_RADII
+                .iter()
+                .all(|(_, radius)| *radius > MOB_BODY.radius_m),
             "only the wider kinds are listed"
         );
-        assert_eq!(
-            kind_radius_m(&asset_of(BEETLE).expect("an asset")),
-            BEETLE_M
-        );
-        assert_eq!(asset_of("0"), None);
+        assert_eq!(kind_radius_m(&BEETLE.to_be_bytes()), BEETLE_M);
     }
 
     /// A thick closed solid whose faces are all far from a body deep in it: its floor is the

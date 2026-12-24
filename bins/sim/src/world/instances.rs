@@ -1494,7 +1494,7 @@ impl SimWorld {
             self.war_levels.get(&war.territory).copied(),
         ) else {
             return InstanceOpened::Refused {
-                reason: format!("no capture shows the fort of territory {}", war.territory),
+                reason: format!("territory {} has no fort", war.territory),
             };
         };
         if self.settings.level.folder != nw_messages::level_info::OPEN_WORLD_LEVEL.folder {
@@ -1502,7 +1502,7 @@ impl SimWorld {
                 reason: "a war instance runs on the open world level".to_owned(),
             };
         }
-        let fight = WarFight::new(war, fort.clone(), level);
+        let fight = WarFight::new(war, self.opened_fort(fort, war), level);
         self.mob_changes.add(self.mobs.set_cells(|_| false));
         self.mob_changes
             .add(self.mobs.set_cells(|at| fight.frames(at.x, at.y)));

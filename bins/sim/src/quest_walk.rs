@@ -552,14 +552,15 @@ pub(crate) mod tests {
                 continue;
             };
             let spawn_looks = level_spawn_looks(&layout, &world_file, encounters.as_ref(), looks);
-            let (spawns, _, _) = level_sim_spawns(
+            let spawns = level_sim_spawns(
                 folder,
                 SimRole::Instance,
                 &world_file,
                 &spawn_looks,
                 &level.content,
                 &vec![None; world_file.vitals.len()],
-            );
+            )
+            .spawns;
             for (vitals_id, (count, at)) in looks.without_look(spawns.iter(), &spawn_looks) {
                 without.entry(vitals_id).or_insert((0, at)).0 += count;
             }

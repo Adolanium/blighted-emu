@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -644,8 +645,9 @@ pub struct PlayerScript {
     pub texts: Vec<String>,
     /// The functions, by address.
     pub functions: Vec<Function>,
-    /// The program's data sections, by address, with no two runs touching.
-    pub data: Vec<DataBytes>,
+    /// The program's data sections, by address, with no two runs touching. The level scripts
+    /// share them ([`crate::level_scripts::LevelScripts::load`]).
+    pub data: Arc<Vec<DataBytes>>,
     /// The program's thread-local data as each thread starts with it: the template of its TLS
     /// directory (its raw data, then its zero fill).
     pub thread_template: Vec<u8>,
@@ -879,10 +881,10 @@ mod tests {
                     end: End::Return { rax: 0, xmm0: 1 },
                 }],
             }],
-            data: vec![DataBytes {
+            data: std::sync::Arc::new(vec![DataBytes {
                 address: 0x1_4a32_7900,
                 bytes: vec![1, 2, 3],
-            }],
+            }]),
             thread_template: vec![4, 5],
             item_classes: vec![ItemClass {
                 number: 0x6e,

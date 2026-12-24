@@ -10,7 +10,7 @@ use crate::interact_tags::InteractTagged;
 use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
 use crate::time_of_day::TimeOfDayPoints;
-use crate::travel_slices::{HousingPlot, Teleporter};
+use crate::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
 /// A world position in metres: x, y, z (z up).
 pub type Position = [f32; 3];
@@ -66,6 +66,8 @@ pub struct WorldFile {
     pub instanced_gathers: Vec<InstancedGather>,
     /// The placed slices that stand on a vitals spawn ([`ChildSlice`]).
     pub child_slices: Vec<ChildSlice>,
+    /// The respawn points of the capitals and spawned slices.
+    pub respawn_points: Vec<RespawnPoint>,
 }
 
 /// What an awake mob does without a target.

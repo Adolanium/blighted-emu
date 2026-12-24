@@ -6,16 +6,15 @@
 //! the states of the slice's components, and a client with no card offers no use there (live
 //! 2026-11-14: no station use in a town reached the server).
 //!
-//! The table file holds, mined from the retail captures (13,635 station groups of 415 ledgers,
-//! the `townstations`, `stationslices` and `claimtiers` probes and `townstations.py` of the
-//! capture tools):
+//! `content-tool town-stations` makes the table from the game paks. It holds:
 //!
 //! - one slot per craft and settlement: its territory, its upgrade (the claim progression's
 //!   `SettlementProgressionCategory`, Blacksmithing 0 to Smelting 9), its place state, and
 //!   whether it shows the `_alt` look at tier 5 (13 settlements x 10 crafts; every tier of a slot
 //!   stands at the same place);
 //! - one slice per upgrade, station type and look: its station type and name from the slice's
-//!   components, its asset, and the states of its components as retail sent them.
+//!   components, its asset, and the first states of its components;
+//! - one trading post per settlement: its place state and that of its building.
 //!
 //! Which tier a slot shows (Observed): a crafting station (upgrades 0 to 4) is of station type
 //! claim tier + 2, 6,598 of 6,785 sightings; a refining station (5 to 9) of claim tier + 3 at
@@ -24,7 +23,7 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, TOWN_STATIONS};
 use crate::town_props::ASSET_ID_LEN;
@@ -65,7 +64,7 @@ pub enum TownStationsError {
     /// A hex cell does not read.
     #[error("town stations table: {what} {index}: {source}")]
     Hex {
-        /// A slot or a slice.
+        /// A slot, a slice or a trading post.
         what: &'static str,
         /// Its place in the file.
         index: usize,
@@ -90,28 +89,71 @@ pub enum TownStationsError {
     },
 }
 
-#[derive(Deserialize)]
-struct TableFile {
-    slots: Vec<SlotRow>,
-    slices: Vec<SliceRow>,
+/// The table file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownStationsFile {
+    /// The station places.
+    pub slots: Vec<SlotRow>,
+    /// The station slices.
+    pub slices: Vec<SliceRow>,
+    /// The trading posts.
+    #[serde(default)]
+    pub trading_posts: Vec<TradingPostRow>,
 }
 
-#[derive(Deserialize)]
-struct SlotRow {
-    territory: u16,
-    upgrade: u8,
-    place: String,
-    alt: bool,
+/// A slot of the table file ([`TownStationSlot`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotRow {
+    /// Its settlement's territory id.
+    pub territory: u16,
+    /// Its upgrade.
+    pub upgrade: u8,
+    /// Its place state, as the hex of one bundle member.
+    pub place: String,
+    /// It shows the `_alt` look at tier 5.
+    pub alt: bool,
 }
 
-#[derive(Deserialize)]
-struct SliceRow {
-    upgrade: u8,
-    station_type: String,
-    name: String,
-    alt: bool,
-    asset: String,
-    members: Vec<String>,
+/// A slice of the table file ([`TownStationSlice`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceRow {
+    /// Its upgrade.
+    pub upgrade: u8,
+    /// Its station type.
+    pub station_type: String,
+    /// The name its interaction's answer carries.
+    pub name: String,
+    /// It is the `_alt` look.
+    pub alt: bool,
+    /// Its pak path, for a reader of the file.
+    #[serde(default)]
+    pub slice: String,
+    /// The slice asset's id, as hex.
+    pub asset: String,
+    /// The states of its components, each as the hex of one bundle member.
+    pub members: Vec<String>,
+}
+
+/// A trading post of the table file ([`TownTradingPost`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradingPostRow {
+    /// Its settlement's territory id.
+    pub territory: u16,
+    /// Its place state, as the hex of one bundle member.
+    pub place: String,
+    /// The place state of its building, as the hex of one bundle member.
+    pub building: String,
+}
+
+/// The trading post of a settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownTradingPost {
+    /// Its settlement's territory id.
+    pub territory: u16,
+    /// Its place state, as the bytes of one bundle member.
+    pub place: Vec<u8>,
+    /// The place state of its building, as the bytes of one bundle member.
+    pub building: Vec<u8>,
 }
 
 /// One station place of a settlement.
@@ -151,6 +193,7 @@ pub struct TownStationSlice {
 pub struct TownStations {
     slots: Vec<TownStationSlot>,
     slices: Vec<TownStationSlice>,
+    trading_posts: Vec<TownTradingPost>,
 }
 
 impl TownStations {
@@ -172,7 +215,7 @@ impl TownStations {
     ///
     /// Returns [`TownStationsError`] when the text is not the table.
     pub fn parse(text: &str) -> Result<Self, TownStationsError> {
-        let file: TableFile = serde_json::from_str(text)?;
+        let file: TownStationsFile = serde_json::from_str(text)?;
         let slots = file
             .slots
             .iter()
@@ -196,12 +239,40 @@ impl TownStations {
             .enumerate()
             .map(|(index, row)| slice(index, row))
             .collect::<Result<_, TownStationsError>>()?;
-        Ok(Self { slots, slices })
+        let trading_posts = file
+            .trading_posts
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let bytes = |text: &str| {
+                    hex::decode(text).map_err(|source| TownStationsError::Hex {
+                        what: "trading post",
+                        index,
+                        source,
+                    })
+                };
+                Ok(TownTradingPost {
+                    territory: row.territory,
+                    place: bytes(&row.place)?,
+                    building: bytes(&row.building)?,
+                })
+            })
+            .collect::<Result<_, TownStationsError>>()?;
+        Ok(Self {
+            slots,
+            slices,
+            trading_posts,
+        })
     }
 
     /// The slots.
     pub fn slots(&self) -> &[TownStationSlot] {
         &self.slots
+    }
+
+    /// The settlements' trading posts.
+    pub fn trading_posts(&self) -> &[TownTradingPost] {
+        &self.trading_posts
     }
 
     /// The slices of upgrade `upgrade`, every tier and look.
