@@ -611,7 +611,6 @@ mod tests {
 
     use super::*;
     use crate::ai_trace::{read_creatures, trace_ledger};
-    use crate::ftue_entities::read_ledger;
 
     /// The retail capture of a new character's tutorial and beach (2026-09-18).
     const LEDGER: &str = "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin";
@@ -649,7 +648,7 @@ mod tests {
         let layout = repo_layout();
         let data = AiData::load(&layout).expect("run `content-tool ai-data` first");
         let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS)).expect("creature table");
-        let ledger = read_ledger(&repo().join(LEDGER)).expect("ledger");
+        let ledger = std::fs::read(repo().join(LEDGER)).expect("ledger");
         (data, trace_ledger(&ledger, &creatures))
     }
 

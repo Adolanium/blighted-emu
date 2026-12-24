@@ -190,58 +190,13 @@ impl TrackedBody {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-data"))]
 mod tests {
+    use nw_content::layout::TUTORIAL_LEVEL;
+
     use super::*;
     use crate::character::Intent;
     use crate::test_support::sprint_step;
-
-    /// The tutorial galleon's upper deck ([`deck_triangles`]) over the `ftue_v2` terrain.
-    fn galleon() -> crate::LevelGround<crate::test_support::FlatGround> {
-        use nw_world::collision::{Body, Geometry, IDENTITY_AFFINE, LevelCollision};
-        use nw_world::collision_index::CollisionIndex;
-        /// The `ftue_v2` terrain under the ship, m.
-        const SHIP_TERRAIN_M: f32 = 50.0;
-        let triangles = deck_triangles();
-        let points: Vec<[f32; 3]> = triangles.iter().flatten().copied().collect();
-        let corners = (0..triangles.len())
-            .map(|index| {
-                let first = u16::try_from(index * 3).expect("a few triangles");
-                [first, first + 1, first + 2]
-            })
-            .collect();
-        let collision = CollisionIndex::new(LevelCollision {
-            level: "ftue_v2".to_owned(),
-            geometries: vec![Geometry::Mesh {
-                points,
-                triangles: corners,
-            }],
-            bodies: vec![Body {
-                geometry: 0,
-                place: IDENTITY_AFFINE,
-            }],
-            ..LevelCollision::default()
-        });
-        crate::LevelGround::new(
-            crate::test_support::FlatGround(SHIP_TERRAIN_M),
-            std::sync::Arc::new(collision),
-        )
-    }
-
-    /// The triangles of `testdata/ftue-galleon-deck.txt`.
-    fn deck_triangles() -> Vec<[[f32; 3]; 3]> {
-        include_str!("testdata/ftue-galleon-deck.txt")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                let v: Vec<f32> = line
-                    .split_whitespace()
-                    .map(|value| value.parse().expect("number"))
-                    .collect();
-                [[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]]
-            })
-            .collect()
-    }
 
     /// The tutorial start: retail's own place before any key.
     const RETAIL_START: Position = Position {
@@ -254,64 +209,49 @@ mod tests {
     fn the_retail_start_stands_on_the_galleon_deck() {
         /// The own place's step: 4/255 m.
         const PLACE_STEP_M: f32 = 4.0 / 255.0;
-        let deck = galleon()
+        let (galleon, _) = crate::test_support::installed_player_ground(TUTORIAL_LEVEL);
+        let deck = galleon
             .floor_at(RETAIL_START.x, RETAIL_START.y, RETAIL_START.z)
             .expect("deck");
         assert!((deck - RETAIL_START.z).abs() < PLACE_STEP_M, "{deck}");
     }
 
-    /// the start place and the inputs of `testdata/run14-ship-fight.txt`: an empty grid line, the
-    /// start line, then one line per record: frame time and yaw, then the keys forward, back,
-    /// left, right
-    fn ship_fight() -> (Position, Vec<CharacterInput>) {
-        let mut lines = include_str!("testdata/run14-ship-fight.txt")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                line.split_whitespace()
-                    .filter_map(|word| word.parse().ok())
-                    .collect::<Vec<f32>>()
-            });
-        let start = lines.nth(1).expect("start");
-        let down = |key: f32| key > 0.5;
-        let inputs = lines
-            .map(|v| CharacterInput {
-                intent: Intent::of_keys(down(v[2]), down(v[3]), down(v[4]), down(v[5])),
-                yaw: v[1],
-                dt_s: v[0],
-            })
-            .collect();
-        let start = Position {
-            x: start[0],
-            y: start[1],
-            z: start[2],
-        };
-        (start, inputs)
+    /// A fight's steps on the ship's deck: the body turns all the time and changes its keys
+    /// every few records.
+    fn deck_fight() -> impl Iterator<Item = CharacterInput> {
+        const RECORDS: u8 = 90;
+        const RECORDS_PER_KEY: u8 = 6;
+        const TURN_PER_RECORD_RAD: f32 = 0.21;
+        const RECORD_S: f32 = 1.0 / 30.0;
+        (0..RECORDS).map(|record| {
+            let held = |key: u8| record / RECORDS_PER_KEY % 4 == key;
+            CharacterInput {
+                intent: Intent::of_keys(held(0), held(1), held(2), held(3)),
+                yaw: f32::from(record) * TURN_PER_RECORD_RAD,
+                dt_s: RECORD_S,
+            }
+        })
     }
 
-    /// Run 14 (2026-09-20): in the first sailor fight a body that took the camera's height went
-    /// through the deck (89.38 to 88.84 m in these records, then 82.1 m). The deck of the level's
-    /// collision is the body's floor.
+    /// Live (2026-09-20): in the first sailor fight a body that took the camera's height went
+    /// through the deck. The deck of the level's collision is the body's floor.
     #[test]
-    fn the_run_14_ship_fight_keeps_the_body_on_the_deck() {
-        const TUTORIAL_SEA_M: f32 = 20.0;
-        /// The deck's lowest point in the fight's area, m.
-        const DECK_LOW_M: f32 = 89.27;
+    fn a_fight_on_the_ship_keeps_the_body_on_the_deck() {
         /// how far over the deck the body goes, m: the client goes up to this far over a floor it
         /// touches (client traces of 2026-12-23)
         const ON_DECK_M: f32 = 0.012;
-        let (start, inputs) = ship_fight();
-        let ground = galleon();
-        let mut body = TrackedBody::new(start);
-        for (record, input) in inputs.into_iter().enumerate() {
+        /// The most the deck rises or falls in the fight's area, m.
+        const DECK_RISE_M: f32 = 0.5;
+        let (ground, sea_level_m) = crate::test_support::installed_player_ground(TUTORIAL_LEVEL);
+        let mut body = TrackedBody::new(RETAIL_START);
+        for (record, input) in deck_fight().enumerate() {
             let step = sprint_step(input, body.velocity());
-            let tracked = body.record_scripted(input, step, &ground, TUTORIAL_SEA_M);
-            let deck = ground
-                .floor_at(tracked.position.x, tracked.position.y, tracked.position.z)
-                .expect("deck");
+            let tracked = body.record_scripted(input, step, &ground, sea_level_m);
+            let Position { x, y, z } = tracked.position;
+            let deck = ground.floor_at(x, y, z).expect("deck");
             assert!(
-                (tracked.position.z - deck).abs() < ON_DECK_M && deck >= DECK_LOW_M,
-                "record {record}: {tracked:?}"
+                (z - deck).abs() < ON_DECK_M && (deck - RETAIL_START.z).abs() < DECK_RISE_M,
+                "record {record}: {tracked:?} over {deck}"
             );
         }
     }

@@ -1480,11 +1480,9 @@ mod tests {
         }
     }
 
-    /// The creature animation rows of the tutorial's creatures and the beach boar (made by
-    /// `content-tool creature-animations` from build 25810808).
+    /// The installed creature animation table.
     fn table() -> CreatureAnimations {
-        CreatureAnimations::parse(include_str!("testdata/creature-animations-tutorial.json"))
-            .expect("fixture")
+        CreatureAnimations::load(&nw_content::layout::repo_layout()).expect("creature animations")
     }
 
     fn creature(retail: &RetailCreature) -> Animations {
@@ -1760,10 +1758,20 @@ mod tests {
     }
 
     #[test]
-    fn every_fixture_creature_has_animations() {
+    fn every_creature_with_a_spawn_and_an_idle_has_animations() {
         let table = table();
         let animations = animations_of(&table);
-        assert_eq!(animations.len(), table.len());
+        // turrets, hazards and boss helpers of the game data have no spawn or no idle
+        for (asset, creature) in table.iter() {
+            let stands = [Role::Spawn, Role::Idle]
+                .into_iter()
+                .all(|role| role.by_rule(creature).is_some());
+            assert!(
+                !stands || animations.contains_key(asset),
+                "{}",
+                creature.slice
+            );
+        }
         for retail in &RETAIL_CREATURES {
             assert!(animations.contains_key(&retail.asset));
         }

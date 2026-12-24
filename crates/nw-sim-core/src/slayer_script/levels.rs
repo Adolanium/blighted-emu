@@ -984,7 +984,7 @@ impl<'s> LevelRunner<'s> {
             at,
             slice.iter().copied().chain([0; SLICE_BYTES - ASSET_ID_LEN]),
         )?;
-        self.write_text(at.at(SLICE_PATH), &String::new())
+        self.write_text(at.at(SLICE_PATH), "")
     }
 
     /// Runs `seconds` of the script with what happened, `events`, in the level as `view` shows
