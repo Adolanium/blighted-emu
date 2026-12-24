@@ -1997,6 +1997,10 @@
               "proof": "tests"
             },
             {
+              "check": "A player who hangs at a wall's edge does not slow the server (2026-12-24, tests only): the fall speed grew for as long as the player ran against the wall, and the work with it. It now stops at the client's 100 m/s. Two bots hung there in the tutorial until the server lost its players.",
+              "proof": "tests"
+            },
+            {
               "check": "A step-up starts on a rock face that leans back, up to 30 degrees from upright (2026-12-24, tests; the client's own limits). Before, the server found no step-up there, slid down the rock or jumped, and the player's jump animation broke.",
               "proof": "tests"
             },
