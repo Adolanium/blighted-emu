@@ -32,7 +32,7 @@ use crate::slice_events::{EventSlice, event, field, number};
 use crate::structure_boxes::structure_boxes;
 
 /// The component of a state entity.
-const STATE_EVENTS: u32 = 0xFBC2_6126;
+pub(crate) const STATE_EVENTS: u32 = 0xFBC2_6126;
 /// The name of each state's entity, lower case.
 const STATE_WORDS: [(&str, u8); 3] = [
     ("healthy", HEALTHY_GATHERABLE),
@@ -43,7 +43,7 @@ const STATE_WORDS: [(&str, u8); 3] = [
 type Start = (u64, f32);
 
 /// The first bytes of a class id, as the slices' readers name it.
-fn class_head(class: &[u8]) -> u32 {
+pub(crate) fn class_head(class: &[u8]) -> u32 {
     class
         .first_chunk()
         .map_or(0, |head| u32::from_be_bytes(*head))

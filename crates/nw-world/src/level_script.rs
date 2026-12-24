@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use crate::collision::Geometry;
 use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
-use crate::slice_triggers::{TriggerEvent, TriggeredEntity};
+use crate::slice_triggers::TriggerEvent;
 use crate::travel_slices::descendants;
 
 /// The component that runs a Slayer script on its entity (its replicated state is
@@ -309,14 +309,6 @@ pub const DELAY_NAME: u32 = 0x63bf_7cb0;
 /// The name CRC of a delayed event's `m_startDelayOnInit` (the lower-case CRC-32 of that client
 /// string, `FUN_143075ae0`).
 pub const START_ON_INIT_NAME: u32 = 0x59e3_80bd;
-/// `{FBC26126-32AE-4734-881E-D374235A9C5C}`: a state of a gatherable (`FUN_14337e780`, its fields
-/// `FUN_143379420`). Observed in `boar.dynamicslice`: one on each of the entities `Healthy` and
-/// `Depleted` below `Gatherable_States`.
-pub const GATHERABLE_STATE_TYPE: [u8; UUID_SIZE] = [
-    0xfb, 0xc2, 0x61, 0x26, 0x32, 0xae, 0x47, 0x34, 0x88, 0x1e, 0xd3, 0x74, 0x23, 0x5a, 0x9c, 0x5c,
-];
-/// The entity of a gatherable's state after its gather.
-const DEPLETED_STATE: &str = "Depleted";
 /// `{28E4C1A4-B9B4-8675-59E8-A21527D9DA65}` `DestroyGDEComponent` (client `FUN_14338f3f0`): a
 /// trigger of its entity removes the slice it stands in, with what the slice spawned. Observed:
 /// the lightning hazard's `Destroy` entity, triggered 33 s after the slice started by its
@@ -402,6 +394,14 @@ pub const ACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
 pub const DEACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
     0xad, 0xc0, 0x76, 0x0a, 0x6d, 0x9b, 0x43, 0x29, 0xaf, 0xc4, 0x9c, 0xa1, 0x17, 0x03, 0x43, 0x4b,
 ];
+/// `{0D3B86F8-458D-4045-8CE6-24A8D4A83859}` (`FUN_145ce37a0`; its name is Unknown, not in the
+/// client's class texts): a clip that triggers the entity its layer binds at its start. Inferred
+/// from its use: it binds a [`DESTROY_GDE_TYPE`] entity at the end of the death timelines.
+pub const TRIGGER_CLIP_TYPE: [u8; UUID_SIZE] = [
+    0x0d, 0x3b, 0x86, 0xf8, 0x45, 0x8d, 0x40, 0x45, 0x8c, 0xe6, 0x24, 0xa8, 0xd4, 0xa8, 0x38, 0x59,
+];
+/// How deep under its clip entry a trigger clip's `ApplyToAllChildren` lies.
+const CLIP_CHILDREN_DEPTH: usize = 2;
 /// Objective classes (`m_objectives` entries).
 pub mod objective_type {
     use super::UUID_SIZE;
@@ -921,13 +921,11 @@ pub enum ReplicatedKind {
     DelayedEvent {
         /// The delay ([`DELAY_NAME`]).
         delay_s: f32,
-        /// Its event (`m_eventData`); `None` when it names no entity.
-        event: Option<TriggeredEntity>,
+        /// The entity of its event (`m_eventData.m_entityRef`) and the event (`m_type`);
+        /// `None` when it names no entity.
+        event: Option<(u64, TriggerEvent)>,
         /// Its delay starts when the slice starts (`m_startDelayOnInit`, [`START_ON_INIT_NAME`]).
         starts_on_init: bool,
-        /// Its delay starts at a trigger of its entity (`m_startDelayOnTrigger`,
-        /// `FUN_143075ae0`).
-        starts_on_trigger: bool,
     },
     /// A placement obstruction.
     PlacementObstruction,
@@ -1027,12 +1025,6 @@ pub struct ScriptEntity {
     /// The entity and event its gatherable controller sends when a gather starts
     /// (`m_gatheringStartEvent`); `None` when it names no entity.
     pub gathering_start: Option<(u64, TriggerEvent)>,
-    /// The event its vitals component sends when it dies (`m_onDeathEvent`, `FUN_1468f81b0`);
-    /// `None` when it names no entity.
-    pub death_event: Option<TriggeredEntity>,
-    /// The event its gatherable state component sends when the gatherable comes into the state
-    /// (`m_onStateEnterEvent`, `FUN_143379420`); `None` when it names no entity.
-    pub state_enter_event: Option<TriggeredEntity>,
     /// The layers of its timeline component (`LayerEntityAssignments`): each layer id with the
     /// entity it drives.
     pub timeline_layers: Vec<([u8; UUID_SIZE], u64)>,
@@ -1179,10 +1171,9 @@ impl SliceScript {
             .filter_map(|component| match &component.kind {
                 ReplicatedKind::DelayedEvent {
                     delay_s,
-                    event: Some(sent),
+                    event: Some((entity, event)),
                     starts_on_init: true,
-                    ..
-                } => Some((*delay_s, sent.entity, sent.event)),
+                } => Some((*delay_s, *entity, *event)),
                 _ => None,
             })
     }
@@ -1197,81 +1188,6 @@ impl SliceScript {
             })
             .map(|(delay_s, _, _)| delay_s)
             .min_by(f32::total_cmp)
-    }
-
-    /// How long the body of the slice's creature stands after its death: from its death event to
-    /// the slice's removal ([`Self::removal_s`]); `None` for one that nothing in its slice
-    /// removes. Observed (`boar.dynamicslice`): its death triggers `OnDeathEvent`, whose delays
-    /// run through `PreDeath` and `Body_Dissolve` to `Death`, the [`DESTROY_GDE_TYPE`] entity.
-    pub fn body_s(&self) -> Option<f32> {
-        let death = self.entities.iter().find_map(|entity| entity.death_event)?;
-        self.removal_s(death)
-    }
-
-    /// How long that body stands after it is skinned: from the event of its gatherable's
-    /// [`DEPLETED_STATE`] to the slice's removal.
-    pub fn skinned_body_s(&self) -> Option<f32> {
-        let depleted = self
-            .entities
-            .iter()
-            .filter(|entity| entity.name == DEPLETED_STATE)
-            .find_map(|entity| entity.state_enter_event)?;
-        self.removal_s(depleted)
-    }
-
-    /// The time from event `first` to the first trigger of a [`DESTROY_GDE_TYPE`] entity,
-    /// through the slice's delayed events: a trigger starts the delays that start on one, an
-    /// activation those that start with their entity. An event for the local player's client
-    /// alone starts nothing here.
-    fn removal_s(&self, first: TriggeredEntity) -> Option<f32> {
-        let mut due = vec![(0.0_f32, first)];
-        let mut sent = Vec::new();
-        while let Some(next) = (0..due.len()).min_by(|a, b| due[*a].0.total_cmp(&due[*b].0)) {
-            let (at_s, data) = due.swap_remove(next);
-            if data.local_player_only || sent.contains(&data) {
-                continue;
-            }
-            sent.push(data);
-            for entity in self.reached(&data) {
-                if data.event == TriggerEvent::Trigger && entity.destroys_slice {
-                    return Some(at_s);
-                }
-                due.extend(entity.replicated.iter().filter_map(|component| {
-                    let ReplicatedKind::DelayedEvent {
-                        delay_s,
-                        event,
-                        starts_on_init,
-                        starts_on_trigger,
-                    } = &component.kind
-                    else {
-                        return None;
-                    };
-                    let starts = match data.event {
-                        TriggerEvent::Trigger => *starts_on_trigger,
-                        TriggerEvent::Activate => *starts_on_init,
-                        _ => false,
-                    };
-                    event
-                        .filter(|_| starts)
-                        .map(|event| (at_s + delay_s, event))
-                }));
-            }
-        }
-        None
-    }
-
-    /// The entities event `data` reaches: its own, and those below it when it applies to them.
-    fn reached<'s>(
-        &'s self,
-        data: &'s TriggeredEntity,
-    ) -> impl Iterator<Item = &'s ScriptEntity> + 's {
-        self.entities.iter().filter(move |entity| {
-            entity.id == data.entity
-                || (data.apply_recursively
-                    && std::iter::successors(entity.parent, |parent| self.entity(*parent)?.parent)
-                        .take(self.entities.len())
-                        .any(|parent| parent == data.entity))
-        })
     }
 
     /// The transform of entity `id` relative to the slice's placement: its `m_worldTM` when it
@@ -1633,9 +1549,7 @@ struct Names {
     max_spawn_count: u32,
     spawn_on_startup: u32,
     gathering_start_event: u32,
-    death_event: u32,
-    state_enter_event: u32,
-    start_on_trigger: u32,
+    apply_to_all_children: u32,
     schedule_id: u32,
     value: u32,
     invert: u32,
@@ -1732,9 +1646,7 @@ impl Names {
             max_spawn_count: lowercase_crc32("m_maxSpawnCount"),
             spawn_on_startup: lowercase_crc32("m_spawnOnStartup"),
             gathering_start_event: lowercase_crc32("m_gatheringStartEvent"),
-            death_event: lowercase_crc32("m_onDeathEvent"),
-            state_enter_event: lowercase_crc32("m_onStateEnterEvent"),
-            start_on_trigger: lowercase_crc32("m_startDelayOnTrigger"),
+            apply_to_all_children: lowercase_crc32("ApplyToAllChildren"),
             schedule_id: lowercase_crc32("m_scheduleId"),
             value: lowercase_crc32("Value"),
             invert: lowercase_crc32("m_invert"),
@@ -2058,25 +1970,16 @@ fn references(list: Option<&Element>, names: &Names) -> Result<Vec<u64>, LevelSc
     Ok(ids)
 }
 
-/// The event that `component` holds in its field `name_crc` (an `m_entityRef`, an `m_type` and
-/// whom it reaches); `None` without the field, or when it names no entity.
-fn sent_event(
+/// The entity and event of delayed event component `component` (`m_eventData`: its
+/// `m_entityRef` and `m_type`); `None` when it names no entity.
+fn delayed_event(
     component: &Element,
-    name_crc: u32,
     names: &Names,
-) -> Result<Option<TriggeredEntity>, LevelScriptError> {
-    let Some(data) = find(component, name_crc, FIELD_DEPTH) else {
-        return Ok(None);
-    };
-    let Some((entity, event)) = entity_event(data, names)? else {
-        return Ok(None);
-    };
-    Ok(Some(TriggeredEntity {
-        entity,
-        event,
-        apply_recursively: flag(data, names.recursive)?,
-        local_player_only: flag(data, names.local_player_only)?,
-    }))
+) -> Result<Option<(u64, TriggerEvent)>, LevelScriptError> {
+    match find(component, names.event_data, FIELD_DEPTH) {
+        Some(data) => entity_event(data, names),
+        None => Ok(None),
+    }
 }
 
 /// The entity and event of event data `data` (an `m_entityRef` and an `m_type`); `None` when
@@ -2383,9 +2286,8 @@ fn replicated(
         },
         DELAYED_EVENT_TYPE => ReplicatedKind::DelayedEvent {
             delay_s: find(component, DELAY_NAME, FIELD_DEPTH).map_or(Ok(0.0), Element::as_f32)?,
-            event: sent_event(component, names.event_data, names)?,
+            event: delayed_event(component, names)?,
             starts_on_init: flag(component, START_ON_INIT_NAME)?,
-            starts_on_trigger: flag(component, names.start_on_trigger)?,
         },
         PLACEMENT_OBSTRUCTION_TYPE => ReplicatedKind::PlacementObstruction,
         INTERACT_TYPE => ReplicatedKind::Interact,
@@ -2431,6 +2333,11 @@ pub enum ClipAction {
     Activate,
     /// [`DEACTIVATE_CLIP_TYPE`]: the entity is off while the clip plays.
     Deactivate,
+    /// [`TRIGGER_CLIP_TYPE`]: the entity gets a trigger as the clip starts.
+    Trigger {
+        /// The entity's children get it too (`ApplyToAllChildren`).
+        to_children: bool,
+    },
     /// Any other clip (an animation, an effect, an event).
     Other,
 }
@@ -2490,6 +2397,12 @@ pub fn timeline_asset_layers(root: &Element) -> Result<Vec<TimelineLayer>, Level
             let action = match clip.children.first().map(|kind| kind.type_id) {
                 Some(ACTIVATE_CLIP_TYPE) => ClipAction::Activate,
                 Some(DEACTIVATE_CLIP_TYPE) => ClipAction::Deactivate,
+                Some(TRIGGER_CLIP_TYPE) => ClipAction::Trigger {
+                    to_children: find(clip, names.apply_to_all_children, CLIP_CHILDREN_DEPTH)
+                        .map(Element::as_bool)
+                        .transpose()?
+                        .unwrap_or_default(),
+                },
                 _ => ClipAction::Other,
             };
             clips.push(TimelineClip {
@@ -2603,10 +2516,6 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                 let vitals = text(component, CREATURE_VITALS_NAME, FIELD_DEPTH)?;
                 read.creature_vitals = (!vitals.is_empty()).then_some(vitals);
                 read.has_vitals = true;
-                read.death_event = sent_event(component, names.death_event, names)?;
-            }
-            GATHERABLE_STATE_TYPE => {
-                read.state_enter_event = sent_event(component, names.state_enter_event, names)?;
             }
             BUFF_BUCKETS_TYPE => buckets = spawner_buckets(component)?,
             VARIANT_PROVIDER_TYPE => {
@@ -2879,79 +2788,6 @@ pub(crate) mod tests {
             &Transform::default()
         ));
         assert!(same_place(&script.spawned_placement_of(2), &child));
-    }
-
-    /// The delays of a boar: its death starts a long wait and then its dissolve, whose end
-    /// removes it; its skinning starts the dissolve alone.
-    #[test]
-    fn a_body_stands_for_the_delays_from_its_death_to_its_removal() {
-        const ROOT: u64 = 1;
-        const DYING: u64 = 2;
-        const WAITS: u64 = 3;
-        const DISSOLVES: u64 = 4;
-        const REMOVES: u64 = 5;
-        const DEPLETED: u64 = 6;
-        const DYING_S: f32 = 0.5;
-        const WAIT_S: f32 = 300.0;
-        const DISSOLVE_S: f32 = 5.5;
-        let sent = |entity: u64, apply_recursively: bool| TriggeredEntity {
-            entity,
-            event: TriggerEvent::Trigger,
-            apply_recursively,
-            local_player_only: false,
-        };
-        let delay = |delay_s: f32, event: TriggeredEntity, on_trigger: bool| ReplicatedComponent {
-            kind: ReplicatedKind::DelayedEvent {
-                delay_s,
-                event: Some(event),
-                starts_on_init: !on_trigger,
-                starts_on_trigger: on_trigger,
-            },
-            index: 1,
-        };
-        let entity = |id: u64, parent: u64, replicated: Vec<ReplicatedComponent>| ScriptEntity {
-            id,
-            parent: Some(parent),
-            replicated,
-            ..ScriptEntity::default()
-        };
-        let boar = |recursive: bool| SliceScript {
-            entities: vec![
-                ScriptEntity {
-                    id: ROOT,
-                    death_event: Some(sent(DYING, recursive)),
-                    ..ScriptEntity::default()
-                },
-                entity(DYING, ROOT, Vec::new()),
-                // below the entity the death triggers
-                entity(
-                    WAITS,
-                    DYING,
-                    vec![
-                        delay(DYING_S, sent(DISSOLVES, true), false),
-                        delay(WAIT_S, sent(DISSOLVES, true), true),
-                    ],
-                ),
-                entity(
-                    DISSOLVES,
-                    ROOT,
-                    vec![delay(DISSOLVE_S, sent(REMOVES, true), true)],
-                ),
-                ScriptEntity {
-                    destroys_slice: true,
-                    ..entity(REMOVES, ROOT, Vec::new())
-                },
-                ScriptEntity {
-                    name: DEPLETED_STATE.to_owned(),
-                    state_enter_event: Some(sent(DISSOLVES, true)),
-                    ..entity(DEPLETED, ROOT, Vec::new())
-                },
-            ],
-        };
-        assert_eq!(boar(true).body_s(), Some(WAIT_S + DISSOLVE_S));
-        assert_eq!(boar(true).skinned_body_s(), Some(DISSOLVE_S));
-        assert_eq!(boar(false).body_s(), None, "its death reaches no delay");
-        assert_eq!(SliceScript::default().body_s(), None);
     }
 
     const ENCOUNTER: u64 = 0xa6;
@@ -4144,7 +3980,6 @@ pub(crate) mod tests {
                         vec![
                             Element::with_value(DELAY_NAME, DELAY_S.to_be_bytes().to_vec()),
                             value("m_startDelayOnInit", &[1]),
-                            value("m_startDelayOnTrigger", &[0]),
                             named(
                                 "m_eventData",
                                 vec![
@@ -4175,14 +4010,8 @@ pub(crate) mod tests {
             replicated[1].kind,
             ReplicatedKind::DelayedEvent {
                 delay_s: DELAY_S,
-                event: Some(TriggeredEntity {
-                    entity: DESTROYER,
-                    event: TriggerEvent::Trigger,
-                    apply_recursively: false,
-                    local_player_only: false,
-                }),
+                event: Some((DESTROYER, TriggerEvent::Trigger)),
                 starts_on_init: true,
-                starts_on_trigger: false,
             }
         );
         assert!(script.entities[1].destroys_slice && !script.entities[0].destroys_slice);
@@ -4520,6 +4349,7 @@ pub(crate) mod tests {
         const OTHER_LAYER: [u8; UUID_SIZE] = [0x85; UUID_SIZE];
         const STARTS: [f32; 2] = [3.172, 15.403];
         const OTHER_START: f32 = 10.108;
+        const TRIGGER_START: f32 = 12.5;
         let randomizer = typed(
             named(
                 "element",
@@ -4624,6 +4454,10 @@ pub(crate) mod tests {
                 )],
             );
             action.type_id = kind;
+            let to_children = lowercase_crc32("ApplyToAllChildren");
+            action
+                .children
+                .push(Element::with_value(to_children, vec![1]));
             named("element", vec![action])
         };
         let layer = |id: [u8; UUID_SIZE], clips: &[(f32, [u8; UUID_SIZE])]| {
@@ -4654,7 +4488,13 @@ pub(crate) mod tests {
                             (STARTS[1], ACTIVATE_CLIP_TYPE),
                         ],
                     ),
-                    layer(OTHER_LAYER, &[(OTHER_START, [0; UUID_SIZE])]),
+                    layer(
+                        OTHER_LAYER,
+                        &[
+                            (OTHER_START, [0; UUID_SIZE]),
+                            (TRIGGER_START, TRIGGER_CLIP_TYPE),
+                        ],
+                    ),
                 ],
             )],
         );
@@ -4675,7 +4515,10 @@ pub(crate) mod tests {
                 },
                 TimelineLayer {
                     id: OTHER_LAYER,
-                    clips: vec![clip_of(OTHER_START, ClipAction::Other)],
+                    clips: vec![
+                        clip_of(OTHER_START, ClipAction::Other),
+                        clip_of(TRIGGER_START, ClipAction::Trigger { to_children: true }),
+                    ],
                 },
             ],
             "each layer's clips, in order, with what they do"

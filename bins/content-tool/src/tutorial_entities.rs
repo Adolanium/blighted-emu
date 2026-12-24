@@ -490,21 +490,25 @@ impl SliceReader<'_> {
                 entity,
                 event: TriggerEvent::Trigger,
                 recursive,
+                local_player_only,
                 ..
             } => Some(Event {
                 entity: *entity,
                 kind: TRIGGER,
                 recursive: *recursive,
+                local_player_only: *local_player_only,
             }),
             Action::EntityEvent {
                 entity,
                 event: TriggerEvent::Activate,
                 recursive,
+                local_player_only,
                 ..
             } => Some(Event {
                 entity: *entity,
                 kind: ACTIVATE,
                 recursive: *recursive,
+                local_player_only: *local_player_only,
             }),
             _ => None,
         }))

@@ -1583,8 +1583,7 @@ impl SimWorld {
 
     /// The corpses whose time came at `now_ms` go, by the delays of their creature's own slice: a
     /// skinned one its time after its skinning ([`MobLook::skinned_body_s`]), any other its time
-    /// after its death ([`MobLook::body_s`]). One that nothing in its slice removes stays until
-    /// its respawn.
+    /// after its death ([`MobLook::body_s`]). One without a time stays until its respawn.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
@@ -3984,6 +3983,19 @@ pub(crate) mod tests {
         assert!(shows_corpse(&world, mob));
         world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
         assert!(!shows_corpse(&world, mob));
+    }
+
+    /// A structure that is not built yet has no health, but it did not die.
+    #[test]
+    fn a_mob_with_no_health_that_did_not_die_is_no_corpse() {
+        let (mut world, mob) = world_with_a_body();
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        assert!(!shows_corpse(&world, mob));
+        world.bury_corpses(u64::MAX);
+        assert!(world.mobs.get_mut(mob).is_some(), "it still stands");
+        world.mobs.died(mob, 0);
+        assert!(shows_corpse(&world, mob), "and nothing buried it");
     }
 
     /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its

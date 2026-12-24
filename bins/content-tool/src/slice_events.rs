@@ -6,7 +6,9 @@
 //! entity (`m_type` 0 to 3), with its children when it is recursive. A triggered timeline does
 //! its `OnTriggerAction`, an activated one plays when it has `RunOnActivate`; a delayed event
 //! sends its own event later. A timeline that plays activates the entities its activate clips
-//! name. `FUN_145c5ed50` and `FUN_145c62f30`: only a timeline the server controls sends its
+//! name, and triggers those of its trigger clips ([`nw_world::level_script::TRIGGER_CLIP_TYPE`]). A triggered event list
+//! (`{EA210BD0-1072-C3D6-25F0-82BBBECB0BFB}`, `m_events`) sends its events. An event for the local player's client alone
+//! (`m_localPlayerOnly`) does nothing on the server. `FUN_145c5ed50` and `FUN_145c62f30`: only a timeline the server controls sends its
 //! state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,8 +17,8 @@ use nw_content::dungeon_gates::GateTimeline;
 
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::level_script::{
-    ClipAction, SliceScript, TIMELINE_ASSET_NAME, TimelineClip, TimelineLayer, asset,
-    timeline_asset_layers,
+    ClipAction, DESTROY_GDE_TYPE, SliceScript, TIMELINE_ASSET_NAME, TimelineClip, TimelineLayer,
+    asset, timeline_asset_layers,
 };
 use nw_world::prefab_slices::DELAYED_EVENT;
 use nw_world::slice_components::{SlicePart, entity_ref, slice_parts};
@@ -41,6 +43,7 @@ pub(crate) struct Event {
     pub(crate) entity: u64,
     pub(crate) kind: u32,
     pub(crate) recursive: bool,
+    pub(crate) local_player_only: bool,
 }
 
 /// What happens to an entity or component.
@@ -93,12 +96,18 @@ pub(crate) fn event(element: &Element) -> Option<Event> {
         entity: entity_ref(field(element, "m_entityRef")?)?,
         kind: number(element, "m_type"),
         recursive: flag(element, "m_applyRecursively"),
+        local_player_only: flag(element, "m_localPlayerOnly"),
     })
 }
 
 /// The events of the list `name` of `part`.
 pub(crate) fn events(part: &SlicePart<'_>, name: &str) -> Vec<Event> {
-    let list = part.field(name).into_iter();
+    events_of(part.field(name))
+}
+
+/// The events of `list`; none without one.
+pub(crate) fn events_of(list: Option<&Element>) -> Vec<Event> {
+    let list = list.into_iter();
     list.flat_map(|list| &list.children)
         .filter_map(event)
         .collect()
@@ -148,14 +157,20 @@ impl<'a> SliceTimelines<'a> {
         Ok(length)
     }
 
+    /// Reads the timeline assets of `script`.
+    pub(crate) fn read(&mut self, script: &SliceScript) -> Result<(), DungeonScriptsBuildError> {
+        for asset in script.timeline_assets() {
+            self.length(&asset.path)?;
+        }
+        Ok(())
+    }
+
     /// The timelines of `script` with their lengths ([`SliceScript::timelines`]).
     pub(crate) fn timelines(
         &mut self,
         script: &SliceScript,
     ) -> Result<Vec<GateTimeline>, DungeonScriptsBuildError> {
-        for asset in script.timeline_assets() {
-            self.length(&asset.path)?;
-        }
+        self.read(script)?;
         Ok(script.timelines(|path| self.lengths.get(path).copied().unwrap_or_default()))
     }
 }
@@ -248,6 +263,7 @@ impl<'a> EventSlice<'a> {
                 entity,
                 kind: ACTIVATE,
                 recursive: false,
+                local_player_only: false,
             };
             self.causes(event, 0.0, &causes)
         };
@@ -269,6 +285,21 @@ impl<'a> EventSlice<'a> {
         .collect()
     }
 
+    /// When the first of `events`, all sent at one time, removes the slice: the first trigger of a
+    /// [`DESTROY_GDE_TYPE`] entity; `None` when none does.
+    pub(crate) fn removal_s(&self, events: &[Event]) -> Option<f32> {
+        let removes = |id: u64| {
+            let mut parts = self.entities.get(&id).into_iter().flat_map(|e| &e.parts);
+            parts.any(|part| part.class == DESTROY_GDE_TYPE)
+        };
+        let all = events.iter().flat_map(|event| self.happens(*event));
+        all.filter(|(what, _)| {
+            matches!(what, Happening::Reached { entity, kind: TRIGGER } if removes(*entity))
+        })
+        .map(|(_, at_s)| at_s)
+        .min_by(f32::total_cmp)
+    }
+
     /// What the delayed event `part` does once it starts to count, `at_s` after the first event.
     fn counts(&self, part: &SlicePart<'_>, at_s: f32, causes: &Causes) -> Vec<Timed> {
         let delay_s = part.float("m_timeDelaySeconds").unwrap_or_default();
@@ -287,7 +318,8 @@ impl<'a> EventSlice<'a> {
     /// What `event` does, `at_s` after its first cause.
     fn causes(&self, event: Event, at_s: f32, causes: &Causes) -> Vec<Timed> {
         let mut all = Vec::new();
-        let Some(entity) = self.entities.get(&event.entity) else {
+        let sent = !event.local_player_only;
+        let Some(entity) = self.entities.get(&event.entity).filter(|_| sent) else {
             return all;
         };
         let mut causes = causes.clone();
@@ -299,6 +331,7 @@ impl<'a> EventSlice<'a> {
             entity: id,
             kind,
             recursive,
+            ..
         } = event;
         all.push((Happening::Reached { entity: id, kind }, at_s));
         for part in &entity.parts {
@@ -320,12 +353,7 @@ impl<'a> EventSlice<'a> {
                         let component = u64::from(component);
                         all.push((Happening::Timeline { component }, at_s));
                     }
-                    for (entity, clip_s) in self.activates(part) {
-                        let next = Event {
-                            entity,
-                            kind: ACTIVATE,
-                            recursive: true,
-                        };
+                    for (next, clip_s) in self.clip_events(part) {
                         all.extend(self.causes(next, at_s + clip_s, &causes));
                     }
                 }
@@ -335,8 +363,9 @@ impl<'a> EventSlice<'a> {
             {
                 all.extend(self.counts(part, at_s, &causes));
             } else if kind == TRIGGER {
-                // The parts that pass a trigger on: an event list, a proxy.
-                for next in events(part, "m_events") {
+                // The parts that pass a trigger on: an event list, a proxy. A list deeper in a part
+                // belongs to one of its states.
+                for next in events_of(field(part.element, "m_events")) {
                     all.extend(self.causes(next, at_s, &causes));
                 }
             }
@@ -356,8 +385,9 @@ impl<'a> EventSlice<'a> {
         all
     }
 
-    /// The entities the activate clips of `part`, a timeline component, switch on, and when.
-    fn activates(&self, part: &SlicePart<'_>) -> Vec<(u64, f32)> {
+    /// The events that the activate and trigger clips of `part`, a timeline component, send, and
+    /// when.
+    fn clip_events(&self, part: &SlicePart<'_>) -> Vec<(Event, f32)> {
         let layers = descendants(part.element)
             .into_iter()
             .find(|element| element.name_crc == Some(TIMELINE_ASSET_NAME))
@@ -373,12 +403,21 @@ impl<'a> EventSlice<'a> {
             .flat_map(|layer| {
                 let entities = bound.iter().filter(|(id, _)| *id == layer.id);
                 entities.flat_map(|(_, entity)| {
-                    let on = |clip: &&TimelineClip| clip.action == ClipAction::Activate;
-                    layer
-                        .clips
-                        .iter()
-                        .filter(on)
-                        .map(|clip| (*entity, clip.start_s))
+                    let sent = |clip: &TimelineClip| {
+                        let (kind, recursive) = match clip.action {
+                            ClipAction::Activate => (ACTIVATE, true),
+                            ClipAction::Trigger { to_children } => (TRIGGER, to_children),
+                            ClipAction::Deactivate | ClipAction::Other => return None,
+                        };
+                        let event = Event {
+                            entity: *entity,
+                            kind,
+                            recursive,
+                            local_player_only: false,
+                        };
+                        Some((event, clip.start_s))
+                    };
+                    layer.clips.iter().filter_map(sent)
                 })
             })
             .collect()
@@ -392,7 +431,7 @@ pub(crate) mod tests {
 
     use crate::slice_states::tests::{component, element, slice_of};
 
-    const DELAY_S: f32 = 2.0;
+    pub(crate) const DELAY_S: f32 = 2.0;
     const FIRST: u64 = 1;
     const SECOND: u64 = 2;
 
@@ -453,6 +492,7 @@ pub(crate) mod tests {
             entity: FIRST,
             kind: TRIGGER,
             recursive: false,
+            local_player_only: false,
         });
         assert_eq!(
             happens,

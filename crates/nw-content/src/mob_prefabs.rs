@@ -58,8 +58,8 @@ pub struct MobPrefab {
     pub drawn_members: Vec<PrefabMember>,
     /// Whether it is an object, not a mob: it stands and its slice has no damage receiver.
     pub object: bool,
-    /// How long its body stands after its death, s: the delays its slice runs from its death
-    /// event to its own removal; `None` for a body nothing removes, or in an older table.
+    /// How long its body stands after its death, s: as its slice says, else a measured time or the
+    /// default; `None` for a body that stays until the respawn, or in an older table.
     pub body_s: Option<f32>,
     /// How long that body stands after it is skinned, s; `None` for one nobody can skin, or in
     /// an older table.

@@ -954,7 +954,7 @@ fn run_step(
         }
         Step::MobPrefabs => {
             let tables = ContentBundle::load(layout)?.tables;
-            let report = build_mob_prefabs(&source()?, &tables, layout)?;
+            let report = build_mob_prefabs(&source()?, &paks()?, &tables, layout)?;
             print_mob_prefabs(&report);
             vec![FileRef::build(MOB_PREFABS)]
         }
@@ -1957,6 +1957,7 @@ fn print_mob_prefabs(report: &MobPrefabsReport) {
         report.creature_slices,
         report.slices_read
     );
+    println!("  bodies of the creature slices: {:?}", report.bodies);
     if !report.uncatalogued.is_empty() {
         println!(
             "  not in the asset catalog: {}",

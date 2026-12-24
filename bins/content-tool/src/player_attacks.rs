@@ -1959,7 +1959,6 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::write_object_stream;
-    use nw_world::slice_triggers::TriggeredEntity;
 
     use super::*;
 
@@ -2841,14 +2840,8 @@ mod tests {
         let delayed = |delay_s: f32, entity: u64, event: TriggerEvent| ReplicatedComponent {
             kind: ReplicatedKind::DelayedEvent {
                 delay_s,
-                event: Some(TriggeredEntity {
-                    entity,
-                    event,
-                    apply_recursively: false,
-                    local_player_only: false,
-                }),
+                event: Some((entity, event)),
                 starts_on_init: true,
-                starts_on_trigger: false,
             },
             index: 1,
         };
@@ -2999,14 +2992,8 @@ mod tests {
         let delayed = |entity: u64, event: TriggerEvent| ReplicatedComponent {
             kind: ReplicatedKind::DelayedEvent {
                 delay_s: 2.9,
-                event: Some(TriggeredEntity {
-                    entity,
-                    event,
-                    apply_recursively: false,
-                    local_player_only: false,
-                }),
+                event: Some((entity, event)),
                 starts_on_init: true,
-                starts_on_trigger: false,
             },
             index: 1,
         };

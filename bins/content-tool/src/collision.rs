@@ -3198,7 +3198,7 @@ fn layer_turns(
                 .filter_map(|clip| match clip.action {
                     ClipAction::Activate => Some((clip.start_s, true)),
                     ClipAction::Deactivate => Some((clip.start_s, false)),
-                    ClipAction::Other => None,
+                    ClipAction::Trigger { .. } | ClipAction::Other => None,
                 })
                 .collect()
         })

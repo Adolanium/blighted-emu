@@ -2539,7 +2539,7 @@ impl CageBuilder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_ai::classes::{CLASSES, Class};
 
     use super::*;
@@ -3586,7 +3586,7 @@ mod tests {
 
     /// An asset reference as `m_spawnOnHitAsset` holds it (Observed in
     /// `drowned_miner_bomb.dynamicslice`): the GUID, then at byte 48 the length of the path hint.
-    fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
+    pub(crate) fn asset_value(name: &str, guid: [u8; 16], hint: &str) -> Element {
         const HINT_LENGTH_AT: usize = 48;
         let mut value = guid.to_vec();
         value.resize(HINT_LENGTH_AT, 0);

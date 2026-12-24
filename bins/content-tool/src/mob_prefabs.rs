@@ -22,8 +22,7 @@
 //! The vitals state of a mob is the sim's own, and so are the status effects: a mob sends them
 //! only when it has some, so the prefab gives their component alone. An object, whose health the
 //! sim never changes, has its row's vitals here. At death the delayed events of the slice's
-//! [`ON_DEATH_ENTITY`] start with their delay, and the last of the events they start removes the
-//! body ([`SliceScript::body_s`]).
+//! [`ON_DEATH_ENTITY`] start with their delay; when the body goes: [`crate::body_times`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -47,10 +46,14 @@ use nw_world::prefab_slices::{
 use nw_world::slice_components::ReplicatedComponent;
 use serde::Serialize;
 
+use crate::body_times::{BodyRule, BodyTimes};
+use crate::collision::PakIndex;
 use crate::creature_animations::{AssetId, SpawnerSlices, object_root, read_entries};
+use crate::dungeon_scripts::PakSlices;
 use crate::encounter_slices::object_vitals;
 use crate::error::ToolError;
 use crate::minions::minion_rows;
+use crate::slice_events::{EventSlice, SliceTimelines};
 use crate::slice_states::{
     BOSS_PHASE, FIRST_LIST_VERSION, INTERACT, TEMPORARY_AFFILIATION, rest_state,
 };
@@ -171,7 +174,27 @@ struct CreatureSlice<'a> {
     asset: AssetId,
     sub_id: u32,
     slice: PrefabSlice<'a>,
-    script: SliceScript,
+    body: BodyTimes,
+}
+
+/// The slice at `path` with the root element `root`, as a creature; `timelines` reads the
+/// timelines its events start.
+fn creature_slice<'a>(
+    path: &str,
+    root: &'a Element,
+    (asset, sub_id): (AssetId, u32),
+    slice: PrefabSlice<'a>,
+    timelines: &mut SliceTimelines<'_>,
+) -> Result<CreatureSlice<'a>, ToolError> {
+    let script = script_of(path, root)?;
+    timelines.read(&script)?;
+    let events = EventSlice::new(root, &script, &timelines.layers);
+    Ok(CreatureSlice {
+        asset,
+        sub_id,
+        slice,
+        body: BodyTimes::of(path, &events),
+    })
 }
 
 /// What the members of the prefabs are made with.
@@ -523,8 +546,8 @@ fn slice_entry(
         own_row: row.own,
         spawners: row.spawners,
         object,
-        body_s: creature.script.body_s(),
-        skinned_body_s: creature.script.skinned_body_s(),
+        body_s: creature.body.after_death_s(object),
+        skinned_body_s: creature.body.skinned_s,
     })
 }
 
@@ -568,6 +591,8 @@ pub struct MobPrefabsReport {
     pub uncatalogued: Vec<String>,
     /// Visible paperdoll items without an item row, shown as index [`NO_ITEM_INDEX`].
     pub unindexed_items: BTreeSet<String>,
+    /// The creature slices whose body goes, or stays, by each rule.
+    pub bodies: BTreeMap<BodyRule, usize>,
 }
 
 /// The vitals id and the asset of `entry`.
@@ -590,6 +615,7 @@ fn minion_entries(
     tables: &Tables,
     assets: &HashMap<String, (AssetId, u32)>,
     rules: &Rules,
+    timelines: &mut SliceTimelines<'_>,
     entries: &[PrefabEntry],
 ) -> Result<Vec<PrefabEntry>, ToolError> {
     let known: HashSet<(u32, String)> = entries.iter().map(key_of).collect();
@@ -622,12 +648,7 @@ fn minion_entries(
         let Some(slice) = PrefabSlice::of(&root) else {
             continue;
         };
-        let creature = CreatureSlice {
-            asset,
-            sub_id,
-            slice,
-            script: script_of(&path, &root)?,
-        };
+        let creature = creature_slice(&path, &root, (asset, sub_id), slice, timelines)?;
         for row in rows.get(&asset).into_iter().flatten() {
             if !known.contains(&(lowercase_crc32(row), hex::encode(asset))) {
                 minions.push(slice_entry(&creature, row, RowUse::default(), rules)?);
@@ -645,6 +666,7 @@ fn minion_entries(
 /// Returns [`ToolError`] when the paks cannot be read or a state cannot be written.
 fn mob_prefabs(
     source: &GameSource,
+    index: &PakIndex,
     tables: &Tables,
 ) -> Result<(Vec<PrefabEntry>, MobPrefabsReport), ToolError> {
     let mut assets = HashMap::new();
@@ -657,6 +679,7 @@ fn mob_prefabs(
     )?;
     let spawned = SpawnerSlices::read(source)?.every_row();
     let rules = Rules::of(tables)?;
+    let mut timelines = SliceTimelines::new(PakSlices::new(index));
     let mut report = MobPrefabsReport::default();
     let mut entries = Vec::new();
     report.slices_read = source.for_each_entry(
@@ -676,19 +699,15 @@ fn mob_prefabs(
             report
                 .unindexed_items
                 .extend(visible_items(&slice, &rules.kits).1);
-            let creature = CreatureSlice {
-                asset,
-                sub_id,
-                slice,
-                script: script_of(path, &root)?,
-            };
+            let creature = creature_slice(path, &root, (asset, sub_id), slice, &mut timelines)?;
+            *report.bodies.entry(creature.body.rule).or_default() += 1;
             for (row, row_use) in vitals_rows(&creature, &spawned) {
                 entries.push(slice_entry(&creature, row, row_use, &rules)?);
             }
             Ok(())
         },
     )?;
-    let minions = minion_entries(source, tables, &assets, &rules, &entries)?;
+    let minions = minion_entries(source, tables, &assets, &rules, &mut timelines, &entries)?;
     report.minions = minions.len();
     entries.extend(minions);
     entries.sort_by_cached_key(key_of);
@@ -710,10 +729,11 @@ fn mob_prefabs(
 /// Returns [`ToolError`] when the paks cannot be read or the table cannot be written.
 pub fn build_mob_prefabs(
     source: &GameSource,
+    index: &PakIndex,
     tables: &Tables,
     layout: &ContentLayout,
 ) -> Result<MobPrefabsReport, ToolError> {
-    let (entries, report) = mob_prefabs(source, tables)?;
+    let (entries, report) = mob_prefabs(source, index, tables)?;
     let path = layout.file(MOB_PREFABS);
     let text = serde_json::to_vec_pretty(&entries).map_err(MobPrefabsError::from)?;
     write_atomic(&path, &text).map_err(|source| MobPrefabsError::Io { path, source })?;
@@ -847,7 +867,7 @@ mod tests {
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(root).expect("a creature"),
-            script: SliceScript::default(),
+            body: BodyTimes::default(),
         };
         slice_entry(&creature, ROW, row, &rules()).expect("entry")
     }
@@ -945,7 +965,7 @@ mod tests {
             asset: ASSET,
             sub_id: nw_formats::asset_catalog::SLICE_SUB_ID,
             slice: PrefabSlice::of(&root).expect("a creature"),
-            script: SliceScript::default(),
+            body: BodyTimes::default(),
         };
         let spawned = HashMap::from([(
             ASSET,

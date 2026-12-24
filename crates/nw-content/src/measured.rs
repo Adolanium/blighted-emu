@@ -2,6 +2,8 @@
 //! The numbers the servers need that no client file and no `Server.pak` file gives: each was
 //! measured on retail, and this file is the one place that holds them, with the proof of each.
 //!
+//! - **Bodies** ([`DEFAULT_CORPSE_MS`], [`MEASURED_BODIES`]): how long the body of a creature
+//!   stays whose own slice does not say when it goes.
 //! - **Mob body radii** ([`MOB_BODY_RADII`]): the walk map's body radius of each mob kind that
 //!   retail shows wider than the default 0.25 m. The slices' `m_agentRadius` does not fit: with
 //!   its 0.5 m, three of five sets of moving retail mobs keep under 99 % of their places.
@@ -12,6 +14,108 @@
 //!   20; `enemyMultBonus` 60, Starstone 100; a time to beat of 2400 for all but four), and retail
 //!   runs do not follow them. The time to beat is in the first state of every run. Inferred: an expedition with no measured mutated run
 //!   scores a normal kill as Tempest's Heart does.
+
+/// How long the body of a creature stays when its slice does not say, [`MEASURED_BODIES`] does not
+/// hold it and players do not build it. Inferred for each such creature: it is the median of the
+/// creatures whose bodies retail removed (most humanoids stay 6 s), and no retail session shows a
+/// death of one.
+pub const DEFAULT_CORPSE_MS: u64 = 6_065;
+
+/// How a creature's body goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasuredBody {
+    /// It stays until its respawn, or until its encounter takes it away.
+    Stays,
+    /// It goes this long after the death, ms.
+    Goes(u64),
+}
+
+/// The creature slices that do not say when their body goes, but whose deaths retail shows; sorted
+/// by slice.
+///
+/// Observed, the body stays: the lever of the Cutlass Keys dungeon and the tether target of the
+/// Shattered Mountain dungeon came back dead minutes after the death. The bodies of the bloodbeast,
+/// the torso boss and the Thorpe of the tutorial were still there after 78 s, 28 s and 110 s;
+/// that they stay longer is Inferred.
+///
+/// Inferred, its encounter takes the body away: the Flamekeeper bosses, the eyeballs and the
+/// lightning pylons. Their bodies went with the other mobs of their fight.
+pub const MEASURED_BODIES: &[(&str, MeasuredBody)] = &[
+    (
+        "slices/catacombs/gameplay/spawners/pointspawners/enemyvariants/dg_catacombs_extraction_bloodbeast.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/characters/catacombsboss/flamekeeper/catacombs_flamekeeper_boss.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/characters/evil_knight_flamekeeper_boss.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/characters/namedcharacters/quests/ftue_v2_thorpe.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/characters/seasons/season_02/season_02_flamekeeper_boss_q12.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/characters/spellslices/corrupted_leviathan/corruptedleviathan_eyeball.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    // Observed: four deaths.
+    (
+        "slices/characters/spellslices/inquisitor_cleric_ignite.dynamicslice",
+        MeasuredBody::Goes(1_000),
+    ),
+    (
+        "slices/characters/torso_boss.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    // Observed: three deaths of one moment.
+    (
+        "slices/characters/worldboss/wingedisabella/winged_isabella_worldboss_corruption_fissure.dynamicslice",
+        MeasuredBody::Goes(6_070),
+    ),
+    (
+        "slices/dungeon/cutlasskeys/dungeon_cutlasskeys00_lever_damagable_gatherable.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/dungeon/raids/cutlasskeys00/raid_cutlasskeys00_tentacle_eyeball_001.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/dungeon/raids/cutlasskeys00/raid_cutlasskeys00_tentacle_eyeball_002.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/dungeon/raids/cutlasskeys00/raid_cutlasskeys00_tentacle_eyeball_003.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/dungeon/shattermountain/dungeon_shattermtn00_spellcorruptedtethertarget.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/worldevents/universal/gimmicks/traps/gimmick_lightningpylon_damageable_b.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+    (
+        "slices/worldevents/universal/gimmicks/traps/gimmick_lightningpylon_damageable_b_02.dynamicslice",
+        MeasuredBody::Stays,
+    ),
+];
+
+/// How the body of the creature slice `slice` (lower case) goes; `None` for one not measured.
+pub fn measured_body(slice: &str) -> Option<MeasuredBody> {
+    MEASURED_BODIES
+        .binary_search_by_key(&slice, |(known, _)| known)
+        .ok()
+        .map(|at| MEASURED_BODIES[at].1)
+}
 
 /// The bytes of a creature slice asset.
 const ASSET_LEN: usize = 16;
@@ -347,6 +451,14 @@ pub const GLACIAL_TARN_RUN: ExpeditionRun = ExpeditionRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_measured_bodies_are_in_order() {
+        assert!(MEASURED_BODIES.is_sorted_by_key(|(slice, _)| slice));
+        for (slice, body) in MEASURED_BODIES {
+            assert_eq!(measured_body(slice), Some(*body));
+        }
+    }
 
     #[test]
     fn a_wide_mob_kind_has_its_measured_radius_and_no_other_kind_has_one() {
