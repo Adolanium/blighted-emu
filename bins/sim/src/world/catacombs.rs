@@ -2558,6 +2558,7 @@ pub(in crate::world) mod tests {
                 name: timeline.to_owned(),
                 component: 3,
                 length_s: 3.325,
+                loops: false,
             }],
             interact_component: None,
         };

@@ -14,6 +14,12 @@
 //! 8 s close). Starstone's arena blocker spawns with a card and a position when the boss fight
 //! starts and its slot stops at the boss encounter's success.
 //!
+//! A looped timeline ([`nw_content::dungeon_gates::GateTimeline::loops`]) sends no end: it plays
+//! until a change stops it ([`GatePart::stops`]; Observed: the Ennead console's played for 337 s).
+//! Each lap starts the timelines its clips name again, and one that still plays sends nothing for
+//! that. What the last lap started plays to its own end after the loop stops (Observed: 5.83 s on
+//! that console).
+//!
 //! What spawns, changes and removes a gate is the level's own script ([`super::level_scripts`]).
 //! Which timelines a change of state starts is the slice's data ([`GatePart::plays`]).
 //!
@@ -41,11 +47,14 @@
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
 //! the blockers and doors that stop them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
-use nw_content::dungeon_gates::{Gate, GateBreak, GateLevel, GatePart, ObjectArea, TimelineRole};
+use nw_content::dungeon_gates::{
+    Gate, GateBreak, GateLevel, GatePart, ObjectArea, StatePlay, StopPlace, TimelineRole,
+};
 use nw_content::gathering::Gatherables;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::combat::{DamageDealtMsg, DamageItem, HIT_TAG, NEUTRAL_SCALE};
@@ -149,15 +158,34 @@ pub(super) enum GateChange {
     },
 }
 
-/// A timeline start or end that goes out later.
+/// A timeline start or stop that goes out later.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DueTimeline {
     due_ms: u64,
     /// The part whose change it belongs to.
     part: usize,
     component: u64,
-    length_s: f32,
-    starts: bool,
+    does: DueAct,
+}
+
+/// What a timeline does when it is due.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DueAct {
+    /// It starts; `every_s` and `resumes` as [`StatePlay`] has them.
+    Start { every_s: Option<f32>, resumes: bool },
+    /// It comes to its end; `of_lap` when a looped timeline started it.
+    End { of_lap: bool },
+    /// It is looped, and stops.
+    Stop(StopPlace),
+}
+
+/// Where a looped timeline is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LoopPlace {
+    /// It plays since then, from there, seconds.
+    Plays { since_ms: u64, at_s: f32 },
+    /// It stands here, seconds.
+    Stands { at_s: f32 },
 }
 
 /// How a gate's part is used: its gatherable's times.
@@ -208,6 +236,8 @@ struct LiveGate {
     /// The version of its timeline lists (one counter per entity).
     version: u64,
     due: Vec<DueTimeline>,
+    /// Where each of its looped timelines is, once it played, by component.
+    loops: BTreeMap<u64, LoopPlace>,
     /// Its slot key in [`super::crafting::Stations`].
     number: Option<u64>,
     /// The mob that is it, for a creature.
@@ -238,6 +268,25 @@ pub(super) fn seconds_ms(seconds: f32) -> u64 {
     )]
     let ms = (seconds.max(0.0) * MS_PER_S) as u64;
     ms
+}
+
+/// `ms` in seconds.
+fn seconds_of(ms: u64) -> f32 {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the hours of a run in milliseconds"
+    )]
+    let ms = ms as f32;
+    ms / MS_PER_S
+}
+
+/// Where a looped timeline of `length_s` is after `played_s`.
+fn in_lap(played_s: f32, length_s: f32) -> f32 {
+    if length_s > 0.0 {
+        played_s % length_s
+    } else {
+        0.0
+    }
 }
 
 /// The 1647 member of component `component` in `state`; `None` (logged) when it cannot encode.
@@ -324,6 +373,7 @@ impl LiveGate {
                 .collect(),
             version: entry_version(&def),
             due: Vec::new(),
+            loops: BTreeMap::new(),
             number: None,
             mob: None,
             health: None,
@@ -408,6 +458,7 @@ impl LiveGate {
         self.present = true;
         self.usable = true;
         self.due.clear();
+        self.loops.clear();
         for (part, def) in self.parts.iter_mut().zip(&self.def.parts) {
             *part = LivePart {
                 state: state.unwrap_or(def.first),
@@ -464,63 +515,169 @@ impl LiveGate {
         self.version += 1;
         let def: &GatePart = &self.def.parts[part];
         let mut members = vec![gatherable_member(def.component, state)];
-        let plays: Vec<(u64, f32)> = def
-            .plays
-            .iter()
-            .filter(|play| play.from == from && play.to == state)
-            .map(|play| (play.component, play.delay_s))
-            .collect();
-        self.due.retain(|due| due.part != part);
-        members.extend(self.play(part, &plays, now_ms));
+        // What a lap of a looped timeline started still comes to its end.
+        self.due
+            .retain(|due| due.part != part || due.does == DueAct::End { of_lap: true });
+        let stops = def.stops.iter();
+        let stops = stops.filter(|stop| stop.from == from && stop.to == state);
+        self.due.extend(stops.map(|stop| DueTimeline {
+            due_ms: now_ms.saturating_add(seconds_ms(stop.delay_s)),
+            part,
+            component: stop.component,
+            does: DueAct::Stop(stop.at),
+        }));
+        let plays = def.plays.iter();
+        let plays = plays.filter(|play| play.from == from && play.to == state);
+        self.due.extend(plays.map(|play| {
+            let StatePlay {
+                component,
+                delay_s,
+                every_s,
+                resumes,
+                ..
+            } = *play;
+            DueTimeline {
+                due_ms: now_ms.saturating_add(seconds_ms(delay_s)),
+                part,
+                component,
+                does: DueAct::Start { every_s, resumes },
+            }
+        }));
+        members.extend(self.run_timelines(now_ms));
         Some(members)
     }
 
     /// Starts the timelines `plays` (component, delay) for part `part`; gives the states of
     /// those that start now.
     fn play(&mut self, part: usize, plays: &[(u64, f32)], now_ms: u64) -> Vec<BundleMember> {
-        for (component, delay_s) in plays {
-            let known = self.def.timelines.iter();
-            let length_s = known
-                .filter(|timeline| timeline.component == *component)
-                .map(|timeline| timeline.length_s)
-                .next()
-                .unwrap_or_default();
-            self.due.push(DueTimeline {
+        self.due
+            .extend(plays.iter().map(|(component, delay_s)| DueTimeline {
                 due_ms: now_ms.saturating_add(seconds_ms(*delay_s)),
                 part,
                 component: *component,
-                length_s,
-                starts: true,
-            });
-        }
+                does: DueAct::Start {
+                    every_s: None,
+                    resumes: false,
+                },
+            }));
         self.run_timelines(now_ms)
     }
 
-    /// The states of the timelines that start or end by `now_ms`.
+    /// The states of the timelines that start or stop by `now_ms`.
     fn run_timelines(&mut self, now_ms: u64) -> Vec<BundleMember> {
         let mut members = Vec::new();
-        while let Some(at) = self.due.iter().position(|due| due.due_ms <= now_ms) {
+        while let Some(at) = self.next_due(now_ms) {
             let due = self.due.remove(at);
-            self.version += 1;
-            let state = if due.starts {
-                // A timeline that starts again drops its last end.
-                self.due
-                    .retain(|other| other.component != due.component || other.starts);
-                self.due.push(DueTimeline {
-                    due_ms: due.due_ms.saturating_add(seconds_ms(due.length_s)),
-                    starts: false,
-                    ..due
-                });
-                TimelineState::start(self.version)
-            } else {
-                TimelineState::end(self.version, due.length_s)
+            let known = self.def.timelines.iter();
+            let mut timeline = known
+                .filter(|timeline| timeline.component == due.component)
+                .map(|timeline| (timeline.length_s, timeline.loops));
+            let (length_s, loops) = timeline.next().unwrap_or_default();
+            let state = match due.does {
+                DueAct::Start { every_s, resumes } if loops => {
+                    self.lap(due, every_s);
+                    self.start_loop(due, length_s, resumes)
+                }
+                DueAct::Start { every_s, .. } => {
+                    self.lap(due, every_s);
+                    self.start_once(due, length_s, every_s.is_some())
+                }
+                DueAct::End { .. } => Some(TimelineState::end(self.version + 1, length_s)),
+                DueAct::Stop(place) => self.stop_loop(due, length_s, place),
             };
-            merge_members(
-                &mut members,
-                timeline_member(due.component, &state).as_slice(),
-            );
+            if let Some(state) = state {
+                self.version += 1;
+                merge_members(
+                    &mut members,
+                    timeline_member(due.component, &state).as_slice(),
+                );
+            }
         }
         members
+    }
+
+    /// The place in `due` of the first change that is due by `now_ms`.
+    fn next_due(&self, now_ms: u64) -> Option<usize> {
+        let due = self.due.iter().enumerate();
+        due.filter(|(_, due)| due.due_ms <= now_ms)
+            .min_by_key(|(_, due)| due.due_ms)
+            .map(|(at, _)| at)
+    }
+
+    /// The next lap of a looped timeline starts the timeline of `due` again, `every_s` later.
+    fn lap(&mut self, due: DueTimeline, every_s: Option<f32>) {
+        let lap_ms = every_s.map(seconds_ms).filter(|lap_ms| *lap_ms > 0);
+        self.due.extend(lap_ms.map(|lap_ms| DueTimeline {
+            due_ms: due.due_ms.saturating_add(lap_ms),
+            ..due
+        }));
+    }
+
+    /// The timeline of `due` plays from its start to its end; `None` when a lap starts one that
+    /// still plays, which has that state already.
+    fn start_once(
+        &mut self,
+        due: DueTimeline,
+        length_s: f32,
+        of_lap: bool,
+    ) -> Option<TimelineState> {
+        // A timeline that starts again drops its last end.
+        let ends = |other: &DueTimeline| {
+            other.component == due.component && matches!(other.does, DueAct::End { .. })
+        };
+        let plays = self.due.iter().any(ends);
+        self.due.retain(|other| !ends(other));
+        self.due.push(DueTimeline {
+            due_ms: due.due_ms.saturating_add(seconds_ms(length_s)),
+            does: DueAct::End { of_lap },
+            ..due
+        });
+        (!of_lap || !plays).then(|| TimelineState::start(self.version + 1))
+    }
+
+    /// The looped timeline of `due` plays, from where it stands when it `resumes`; `None` when
+    /// it plays already.
+    fn start_loop(
+        &mut self,
+        due: DueTimeline,
+        length_s: f32,
+        resumes: bool,
+    ) -> Option<TimelineState> {
+        let at_s = match self.loops.get(&due.component).filter(|_| resumes) {
+            Some(LoopPlace::Plays { .. }) => return None,
+            Some(LoopPlace::Stands { at_s }) => in_lap(*at_s, length_s),
+            None => 0.0,
+        };
+        let plays = LoopPlace::Plays {
+            since_ms: due.due_ms,
+            at_s,
+        };
+        self.loops.insert(due.component, plays);
+        Some(TimelineState::resumed(self.version + 1, at_s))
+    }
+
+    /// The looped timeline of `due` stops at `place`; `None` when its state does not change.
+    fn stop_loop(
+        &mut self,
+        due: DueTimeline,
+        length_s: f32,
+        place: StopPlace,
+    ) -> Option<TimelineState> {
+        let at_s = match (place, self.loops.get(&due.component)) {
+            (StopPlace::Off, _) => {
+                self.loops.remove(&due.component);
+                return None;
+            }
+            (StopPlace::Here, Some(LoopPlace::Plays { since_ms, at_s })) => {
+                let played_ms = due.due_ms.saturating_sub(*since_ms);
+                in_lap(at_s + seconds_of(played_ms), length_s)
+            }
+            (StopPlace::Here, _) => return None,
+            (StopPlace::Start, _) => 0.0,
+            (StopPlace::End, _) => length_s,
+        };
+        self.loops.insert(due.component, LoopPlace::Stands { at_s });
+        Some(TimelineState::paused(self.version + 1, at_s))
     }
 
     /// It takes a hit of `amount` at `now_ms`; `None` when it takes none now. Gives the changes,
@@ -1738,11 +1895,13 @@ fn part_use(gatherables: &Gatherables, name: &str) -> Option<PartUse> {
 
 #[cfg(test)]
 pub(in crate::world) mod tests {
-    use nw_content::dungeon_gates::{GateTimeline, StatePlay, UsePlay};
+    use nw_content::dungeon_gates::{GateTimeline, StateStop, UsePlay};
 
     use super::super::crafting::{CARD_COMPONENT, Stations};
     use super::super::slots::Slot;
     use super::*;
+    use nw_messages::timeline_state::{PLAYING, STOPPED};
+    use nw_messages::wire::Reader;
 
     const NOW: u64 = 10_000;
     const GATE_S: f32 = 8.0;
@@ -1771,6 +1930,8 @@ pub(in crate::world) mod tests {
             to,
             component,
             delay_s: 0.0,
+            every_s: None,
+            resumes: false,
         };
         GatePart {
             name: name.to_owned(),
@@ -1784,6 +1945,7 @@ pub(in crate::world) mod tests {
             ],
             use_plays: Vec::new(),
             plate_radius_m: None,
+            stops: Vec::new(),
         }
     }
 
@@ -1802,11 +1964,13 @@ pub(in crate::world) mod tests {
                     name: "Timeline_Close".to_owned(),
                     component: CLOSE_TIMELINE,
                     length_s: GATE_S,
+                    loops: false,
                 },
                 GateTimeline {
                     name: "Timeline_Open".to_owned(),
                     component: OPEN_TIMELINE,
                     length_s: GATE_S,
+                    loops: false,
                 },
             ],
             ..Gate::default()
@@ -1889,6 +2053,98 @@ pub(in crate::world) mod tests {
             body_of(change_of(&ended, 0).expect("end"), OPEN_TIMELINE),
             Some(TimelineState::end(ENTRY + 3, GATE_S).body().expect("end"))
         );
+    }
+
+    /// A gate whose looped timeline plays while it is healthy and starts its other timeline each
+    /// lap; its change to depleted stops the loop at `at`.
+    fn looped(at: StopPlace, resumes: bool) -> LevelGates {
+        let mut level = level();
+        let gate = &mut level.gates[0];
+        gate.timelines[0].length_s = LAP_S;
+        gate.timelines[0].loops = true;
+        let back = |component, delay_s, every_s, resumes| StatePlay {
+            from: DEPLETED_GATHERABLE,
+            to: HEALTHY_GATHERABLE,
+            component,
+            delay_s,
+            every_s,
+            resumes,
+        };
+        let part = &mut gate.parts[0];
+        part.first = DEPLETED_GATHERABLE;
+        part.plays = vec![
+            back(CLOSE_TIMELINE, 0.0, None, resumes),
+            back(OPEN_TIMELINE, CLIP_S, Some(LAP_S), false),
+        ];
+        part.stops = vec![StateStop {
+            from: HEALTHY_GATHERABLE,
+            to: DEPLETED_GATHERABLE,
+            component: CLOSE_TIMELINE,
+            delay_s: 0.0,
+            at,
+        }];
+        closed(&level).0
+    }
+
+    const LAP_S: f32 = 6.0;
+    const LAP_MS: u64 = 6_000;
+    const CLIP_S: f32 = 0.5;
+    const CLIP_MS: u64 = 500;
+
+    /// The bytes of `state`.
+    fn body(state: &TimelineState) -> Option<Vec<u8>> {
+        Some(state.body().expect("body"))
+    }
+
+    #[test]
+    fn a_looped_timeline_plays_until_a_change_stops_it() {
+        const LAPS: u64 = 20;
+        let mut gates = looped(StopPlace::Off, false);
+        let changes = gates.act(&[sets(EXIT_DOOR, HEALTHY)], NOW);
+        let on = change_of(&changes, 0).expect("the loop starts");
+        let started = body(&TimelineState::start(ENTRY + 2));
+        assert_eq!(body_of(on, CLOSE_TIMELINE), started);
+        let clip = quiet(&mut gates, NOW + CLIP_MS);
+        let clip = change_of(&clip, 0).expect("its clip starts the other");
+        assert_eq!(
+            body_of(clip, OPEN_TIMELINE),
+            body(&TimelineState::start(ENTRY + 3))
+        );
+        let last = NOW + LAPS * LAP_MS + CLIP_MS;
+        for now_ms in (NOW + CLIP_MS..=last).step_by(100) {
+            assert_eq!(quiet(&mut gates, now_ms), [], "no end at {now_ms}");
+        }
+        let changes = gates.act(&[sets(EXIT_DOOR, DEPLETED)], last + 1);
+        let off = change_of(&changes, 0).expect("the state changes");
+        assert_eq!(off.len(), 1, "the loop stops without a state");
+        assert_eq!(quiet(&mut gates, last + GATE_MS - 1), []);
+        let ended = quiet(&mut gates, last + GATE_MS);
+        assert_eq!(
+            body_of(change_of(&ended, 0).expect("end"), OPEN_TIMELINE),
+            body(&TimelineState::end(ENTRY + 5, GATE_S)),
+            "what the last lap started plays to its end"
+        );
+        assert_eq!(quiet(&mut gates, last + LAPS * LAP_MS), [], "no more laps");
+    }
+
+    #[test]
+    fn a_paused_loop_goes_on_from_where_it_stood() {
+        const PLAYED_MS: u64 = LAP_MS + 1_500;
+        const HEAD_S: f32 = 1.5;
+        let mut gates = looped(StopPlace::Here, true);
+        gates.act(&[sets(EXIT_DOOR, HEALTHY)], NOW);
+        let changes = gates.act(&[sets(EXIT_DOOR, DEPLETED)], NOW + PLAYED_MS);
+        let paused = body_of(change_of(&changes, 0).expect("it pauses"), CLOSE_TIMELINE);
+        let changes = gates.act(&[sets(EXIT_DOOR, HEALTHY)], NOW + 2 * PLAYED_MS);
+        let resumed = body_of(change_of(&changes, 0).expect("it goes on"), CLOSE_TIMELINE);
+        let head = |body: Option<Vec<u8>>| {
+            let body = body.expect("a state");
+            let state = TimelineState::read(&mut Reader::new(&body)).expect("read");
+            let plays = state.play_states.expect("states").elements[0];
+            (plays, state.play_heads.expect("heads").elements[0])
+        };
+        assert_eq!(head(paused), (STOPPED, HEAD_S));
+        assert_eq!(head(resumed), (PLAYING, HEAD_S));
     }
 
     #[test]
@@ -2181,12 +2437,15 @@ pub(in crate::world) mod tests {
             name: "Timeline_Lever".to_owned(),
             component: CLOSE_TIMELINE,
             length_s: LEVER_S,
+            loops: false,
         }];
         lever.parts[0].plays = vec![StatePlay {
             from: HEALTHY_GATHERABLE,
             to: DEPLETED_GATHERABLE,
             component: CLOSE_TIMELINE,
             delay_s: 0.0,
+            every_s: None,
+            resumes: false,
         }];
         let at = position(lever.position);
         let level = GateLevel {

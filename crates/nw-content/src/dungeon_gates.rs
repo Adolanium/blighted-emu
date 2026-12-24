@@ -91,6 +91,9 @@ pub struct GateTimeline {
     /// Its length, seconds: the latest clip end of its `.timeline` asset (Inferred; Observed
     /// equal to the retail end bodies: Amrine 8.0, Starstone 7.0, Dynasty 2.125 and 1.5).
     pub length_s: f32,
+    /// It starts again at its end (`LOOP`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loops: bool,
 }
 
 impl GateTimeline {
@@ -344,6 +347,9 @@ pub struct GatePart {
     pub first: u8,
     /// The timelines each change of its state starts.
     pub plays: Vec<StatePlay>,
+    /// The looped timelines each change of its state stops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<StateStop>,
     /// The timelines the start of a player's use starts.
     pub use_plays: Vec<UsePlay>,
     /// A pressure plate's radius, metres: a player on it uses it. `None` for a part that a
@@ -362,6 +368,43 @@ pub struct StatePlay {
     pub component: u64,
     /// How long after the change it starts, seconds.
     pub delay_s: f32,
+    /// How long after each start it starts again, seconds: a lap of the looped timeline whose
+    /// clip starts it; `None` for one that starts once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_s: Option<f32>,
+    /// It goes on from where it paused (the timeline action `Play`, not `Reset and Play`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumes: bool,
+}
+
+/// A looped timeline that a change of a part's state stops.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StateStop {
+    /// The state before.
+    pub from: u8,
+    /// The state after.
+    pub to: u8,
+    /// The timeline's component.
+    pub component: u64,
+    /// How long after the change it stops, seconds.
+    pub delay_s: f32,
+    /// Where it stops.
+    pub at: StopPlace,
+}
+
+/// Where a timeline stops: the timeline actions 2 and 4 to 6 (Observed: `FUN_145cbc400` names
+/// them), or none of them when its entity goes off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopPlace {
+    /// Its entity goes off, and its state does not change.
+    Off,
+    /// Where it is (`Pause`).
+    Here,
+    /// At its start (`Reset and Pause`).
+    Start,
+    /// At its end (`Reset to End and Pause`, `Simulate to End and Pause`).
+    End,
 }
 
 /// A timeline that the start of a use starts.
@@ -438,6 +481,9 @@ pub enum EntityComponent {
         component: u64,
         /// Its length, seconds (as [`GateTimeline::length_s`]).
         length_s: f32,
+        /// It starts again at its end (as [`GateTimeline::loops`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        loops: bool,
     },
     /// A delayed event (3139) of `delay_s` seconds.
     DelayedEvent {
@@ -653,6 +699,7 @@ mod tests {
             name: name.to_owned(),
             component: 3,
             length_s: 1.5,
+            loops: false,
         };
         assert_eq!(timeline("TimelineToDepleted").role(), TimelineRole::Open);
         assert_eq!(timeline("TimelineToHealthy").role(), TimelineRole::Close);

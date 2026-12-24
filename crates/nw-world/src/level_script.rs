@@ -916,6 +916,8 @@ pub enum ReplicatedKind {
     Timeline {
         /// The asset (`None` when the component names none).
         asset: Option<AssetRef>,
+        /// It starts again at its end (`LOOP`).
+        loops: bool,
     },
     /// A delayed event: after its delay it sends its event to its entity.
     DelayedEvent {
@@ -1357,7 +1359,7 @@ impl SliceScript {
             .iter()
             .flat_map(|entity| &entity.replicated)
             .filter_map(|component| match &component.kind {
-                ReplicatedKind::Timeline { asset } => asset.as_ref(),
+                ReplicatedKind::Timeline { asset, .. } => asset.as_ref(),
                 _ => None,
             })
     }
@@ -1374,10 +1376,11 @@ impl SliceScript {
                     .map(move |component| (owner, component))
             })
             .filter_map(|(owner, component)| match &component.kind {
-                ReplicatedKind::Timeline { asset } => Some(GateTimeline {
+                ReplicatedKind::Timeline { asset, loops } => Some(GateTimeline {
                     name: owner.name.clone(),
                     component: u64::from(component.index),
                     length_s: asset.as_ref().map_or(0.0, |asset| length_of(&asset.path)),
+                    loops: *loops,
                 }),
                 _ => None,
             })
@@ -1503,6 +1506,7 @@ struct Names {
     child_optional: u32,
     user_wave: u32,
     spawn_timeline: u32,
+    loops: u32,
     spawn_delay: u32,
     count: u32,
     spawn_locations: u32,
@@ -1600,6 +1604,7 @@ impl Names {
             child_optional: lowercase_crc32("m_childStagesOptional"),
             user_wave: lowercase_crc32("m_userWave"),
             spawn_timeline: lowercase_crc32("m_spawnTimeline"),
+            loops: lowercase_crc32("LOOP"),
             spawn_delay: lowercase_crc32("m_spawnDelay"),
             count: lowercase_crc32("m_count"),
             spawn_locations: lowercase_crc32("m_spawnLocations"),
@@ -2283,6 +2288,7 @@ fn replicated(
         GATHERABLE_CONTROLLER_TYPE => ReplicatedKind::Gatherable,
         TIMELINE_TYPE => ReplicatedKind::Timeline {
             asset: asset(find(component, TIMELINE_ASSET_NAME, FIELD_DEPTH))?,
+            loops: flag(component, names.loops)?,
         },
         DELAYED_EVENT_TYPE => ReplicatedKind::DelayedEvent {
             delay_s: find(component, DELAY_NAME, FIELD_DEPTH).map_or(Ok(0.0), Element::as_f32)?,
@@ -4003,7 +4009,7 @@ pub(crate) mod tests {
         assert_eq!(replicated[0].index, OPEN_INDEX);
         assert!(matches!(
             &replicated[0].kind,
-            ReplicatedKind::Timeline { asset: Some(asset) }
+            ReplicatedKind::Timeline { asset: Some(asset), .. }
                 if asset.path == "timelines/gate/gate_open.timeline"
         ));
         assert_eq!(

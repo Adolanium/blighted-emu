@@ -91,11 +91,14 @@ fn part_of(prop: &SecretProp) -> GatePart {
                 to: DEPLETED_GATHERABLE,
                 component: timeline.component,
                 delay_s: 0.0,
+                every_s: None,
+                resumes: false,
             })
             .into_iter()
             .collect(),
         use_plays: Vec::new(),
         plate_radius_m: None,
+        stops: Vec::new(),
     }
 }
 
@@ -179,6 +182,7 @@ mod tests {
             name: name.to_owned(),
             component,
             length_s: GATE_S,
+            loops: false,
         };
         prop(
             room,
@@ -198,6 +202,7 @@ mod tests {
                 name: "Handle".to_owned(),
                 component: LEVER_TIMELINE,
                 length_s: LEVER_S,
+                loops: false,
             }],
         )
     }

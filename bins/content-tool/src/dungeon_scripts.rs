@@ -2058,7 +2058,9 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     .replicated
                     .iter()
                     .find_map(|component| match &component.kind {
-                        ReplicatedKind::Timeline { asset: Some(asset) } => Some(asset.path.clone()),
+                        ReplicatedKind::Timeline {
+                            asset: Some(asset), ..
+                        } => Some(asset.path.clone()),
                         _ => None,
                     })
             else {

@@ -52,7 +52,8 @@ use crate::dungeon_scripts::{
 };
 use crate::extra_members::FTUE_ISLAND_TYPE_INDEX;
 use crate::slice_events::{
-    ACTIVATE, Event, EventSlice, Happening, SliceTimelines, TRIGGER, Timed, event, events, field,
+    ACTIVATE, Event, EventSlice, Happening, SliceTimelines, TRIGGER, Timed, TimelineStart, event,
+    events, field,
 };
 use crate::slice_states::{
     CONTAINER, ComponentClass, FIRST_LIST_VERSION, TEMPORARY_AFFILIATION, member, rest_state, uuid,
@@ -284,7 +285,7 @@ impl SliceReader<'_> {
             let told = loading && at_s == 0.0;
             let at = millis(at_s);
             match what {
-                Happening::Timeline { component } => {
+                Happening::Timeline(TimelineStart { component, .. }) => {
                     let length_s = self.lengths.get(&component).copied().unwrap_or_default();
                     if !told {
                         steps.push((
@@ -295,6 +296,8 @@ impl SliceReader<'_> {
                     let end = TimelineState::end(TIMELINE_ENDS, length_s);
                     steps.push((millis(at_s + length_s), timeline(component, &end)?));
                 }
+                // no tutorial slice loops a timeline that the server sends
+                Happening::TimelineStops { .. } => {}
                 Happening::DelayStarts { component, delay_s } => {
                     if !told {
                         steps.push((at, delay(component, delay_s, false)?));

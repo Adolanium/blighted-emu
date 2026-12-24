@@ -160,7 +160,9 @@ impl Reader<'_> {
     /// The length of a timeline component of `kind`.
     fn timeline_length(&mut self, kind: &ReplicatedKind) -> Result<f32, DungeonScriptsBuildError> {
         match kind {
-            ReplicatedKind::Timeline { asset: Some(asset) } => self.assets.length(&asset.path),
+            ReplicatedKind::Timeline {
+                asset: Some(asset), ..
+            } => self.assets.length(&asset.path),
             _ => Ok(0.0),
         }
     }
@@ -315,8 +317,9 @@ impl Reader<'_> {
             for component in &entity.replicated {
                 let index = u64::from(component.index);
                 components.push(match &component.kind {
-                    ReplicatedKind::Timeline { .. } => EntityComponent::Timeline {
+                    ReplicatedKind::Timeline { loops, .. } => EntityComponent::Timeline {
                         component: index,
+                        loops: *loops,
                         length_s: self.timeline_length(&component.kind)?,
                     },
                     ReplicatedKind::DelayedEvent { delay_s, .. } => EntityComponent::DelayedEvent {

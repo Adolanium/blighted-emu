@@ -796,18 +796,21 @@ impl EncounterRoots {
                     EntityComponent::Timeline {
                         component,
                         length_s,
+                        loops,
                     },
                     EVENT_ACTIVATE,
                 ) => {
                     root.play(component, None);
-                    self.due.push((
-                        now_ms.saturating_add(seconds_ms(length_s)),
-                        index,
-                        DueChange::TimelineEnd {
-                            component,
-                            length_s,
-                        },
-                    ));
+                    if !loops {
+                        self.due.push((
+                            now_ms.saturating_add(seconds_ms(length_s)),
+                            index,
+                            DueChange::TimelineEnd {
+                                component,
+                                length_s,
+                            },
+                        ));
+                    }
                 }
                 (EntityComponent::DelayedEvent { component, delay_s }, EVENT_TRIGGER) => {
                     root.change(BundleMember {
@@ -3134,6 +3137,7 @@ pub(in crate::world) mod tests {
                 EntityComponent::Timeline {
                     component: TIMELINE,
                     length_s: 1.0,
+                    loops: false,
                 },
                 EntityComponent::DelayedEvent {
                     component: DELAYED,

@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use nw_content::dungeon_gates::{GateBox, GateBreak, GatePart, StatePlay, UsePlay};
+use nw_content::dungeon_gates::{GateBox, GateBreak, GatePart, StatePlay, StateStop, UsePlay};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, LOCKED_GATHERABLE};
 use nw_world::level_script::{
@@ -28,7 +28,7 @@ use nw_world::slice_components::SlicePart;
 use nw_world::travel_slices::descendants;
 
 use crate::dungeon_scripts::position_of;
-use crate::slice_events::{EventSlice, event, field, number};
+use crate::slice_events::{Event, EventSlice, TimelineStart, event, field, number};
 use crate::structure_boxes::structure_boxes;
 
 /// The component of a state entity.
@@ -40,7 +40,7 @@ const STATE_WORDS: [(&str, u8); 3] = [
     ("locked", LOCKED_GATHERABLE),
 ];
 /// A timeline that starts, and when.
-type Start = (u64, f32);
+type Start = (TimelineStart, f32);
 
 /// The first bytes of a class id, as the slices' readers name it.
 pub(crate) fn class_head(class: &[u8]) -> u32 {
@@ -49,14 +49,8 @@ pub(crate) fn class_head(class: &[u8]) -> u32 {
         .map_or(0, |head| u32::from_be_bytes(*head))
 }
 
-/// The timelines of `slice` that start when a part with the state entities `states` goes `from` >
-/// `to`.
-fn state_plays(
-    slice: &EventSlice<'_>,
-    states: &[(u8, &Element)],
-    from: u8,
-    to: u8,
-) -> Vec<StatePlay> {
+/// The events that a part with the state entities `states` sends when it goes `from` > `to`.
+fn way_events(states: &[(u8, &Element)], from: u8, to: u8) -> Vec<Event> {
     let ways = [
         (
             from,
@@ -71,7 +65,7 @@ fn state_plays(
             "m_onStateEnterTransitionEvents",
         ),
     ];
-    let mut starts: Vec<Start> = Vec::new();
+    let mut sent = Vec::new();
     for (state, other, always, of_mask) in ways {
         for (_, component) in states.iter().filter(|(word, _)| *word == state) {
             let own = descendants(component);
@@ -87,29 +81,63 @@ fn state_plays(
                 .filter(|way| number(way, "m_transitioningState") & u32::from(other) != 0)
                 .filter_map(|way| field(way, "m_events"))
                 .flat_map(|list| &list.children);
-            for next in find(always).into_iter().chain(masked).filter_map(event) {
-                starts.extend(slice.timelines(next));
-            }
+            sent.extend(find(always).into_iter().chain(masked).filter_map(event));
         }
     }
-    first_of_each(starts)
-        .map(|(component, delay_s)| StatePlay {
+    sent
+}
+
+/// The timelines of `slice` that start when a part with the state entities `states` goes `from` >
+/// `to`.
+fn state_plays(
+    slice: &EventSlice<'_>,
+    states: &[(u8, &Element)],
+    from: u8,
+    to: u8,
+) -> Vec<StatePlay> {
+    let events = way_events(states, from, to).into_iter();
+    first_of_each(events.flat_map(|event| slice.timelines(event)))
+        .map(|(start, delay_s)| StatePlay {
+            from,
+            to,
+            component: start.component,
+            delay_s,
+            every_s: start.every_s,
+            resumes: start.resumes,
+        })
+        .collect()
+}
+
+/// The looped timelines of `slice` that stop at the same change.
+fn state_stops(
+    slice: &EventSlice<'_>,
+    states: &[(u8, &Element)],
+    from: u8,
+    to: u8,
+) -> Vec<StateStop> {
+    let events = way_events(states, from, to).into_iter();
+    events
+        .flat_map(|event| slice.stops(event))
+        .map(|(component, at, delay_s)| StateStop {
             from,
             to,
             component,
             delay_s,
+            at,
         })
         .collect()
 }
 
 /// The first start of each timeline.
-fn first_of_each(starts: Vec<Start>) -> impl Iterator<Item = Start> {
-    let mut first: BTreeMap<u64, f32> = BTreeMap::new();
-    for (component, delay_s) in starts {
-        let held = first.entry(component).or_insert(delay_s);
-        *held = held.min(delay_s);
+fn first_of_each(starts: impl IntoIterator<Item = Start>) -> impl Iterator<Item = Start> {
+    let mut first: BTreeMap<u64, Start> = BTreeMap::new();
+    for start in starts {
+        let held = first.entry(start.0.component).or_insert(start);
+        if start.1 < held.1 {
+            *held = start;
+        }
     }
-    first.into_iter()
+    first.into_values()
 }
 
 /// How the players destroy the slice `root`, read as `script`: it has vitals, their death sends
@@ -159,7 +187,10 @@ pub(crate) fn gate_break<'a>(
 /// The first start of each timeline of `starts`, after the start of a use or a death.
 fn use_plays(starts: Vec<Start>) -> Vec<UsePlay> {
     first_of_each(starts)
-        .map(|(component, delay_s)| UsePlay { component, delay_s })
+        .map(|(start, delay_s)| UsePlay {
+            component: start.component,
+            delay_s,
+        })
         .collect()
 }
 
@@ -197,11 +228,16 @@ pub(crate) fn gate_parts(
                 })
                 .collect();
             let locked = states.iter().any(|(state, _)| *state == LOCKED_GATHERABLE);
-            let plays = STATE_WORDS
+            let ways = STATE_WORDS
                 .iter()
                 .flat_map(|(_, from)| STATE_WORDS.iter().map(move |(_, to)| (*from, *to)))
-                .filter(|(from, to)| from != to)
+                .filter(|(from, to)| from != to);
+            let plays = ways
+                .clone()
                 .flat_map(|(from, to)| state_plays(&slice, &states, from, to))
+                .collect();
+            let stops = ways
+                .flat_map(|(from, to)| state_stops(&slice, &states, from, to))
                 .collect();
             let use_starts = part
                 .field("m_gatheringStartEvent")
@@ -220,6 +256,7 @@ pub(crate) fn gate_parts(
                     HEALTHY_GATHERABLE
                 },
                 plays,
+                stops,
                 use_plays: use_plays(use_starts),
                 plate_radius_m: part
                     .flag("m_isProximityGatherable")
@@ -417,6 +454,8 @@ mod tests {
             to,
             component: u64::from(component),
             delay_s,
+            every_s: None,
+            resumes: false,
         };
         let plays: Vec<StatePlay> = part
             .plays

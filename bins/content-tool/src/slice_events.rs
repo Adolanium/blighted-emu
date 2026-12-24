@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nw_content::dungeon_gates::GateTimeline;
+use nw_content::dungeon_gates::{GateTimeline, StopPlace};
 
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::level_script::{
@@ -32,8 +32,14 @@ use crate::slice_states::{ENVIRONMENT_SERVER_CONTROLLED, ENVIRONMENT_SERVER_STRI
 pub(crate) const TRIGGER: u32 = 0;
 const UNTRIGGER: u32 = 1;
 pub(crate) const ACTIVATE: u32 = 2;
-/// The actions of a triggered timeline that make it run: play, and play from its start.
-const RUNS: [u32; 2] = [1, 3];
+const DEACTIVATE: u32 = 3;
+/// The timeline actions (Observed: `FUN_145cbc400` names each).
+const PLAY: u32 = 1;
+const PAUSE: u32 = 2;
+const RESET_AND_PLAY: u32 = 3;
+const RESET_AND_PAUSE: u32 = 4;
+const RESET_TO_END_AND_PAUSE: u32 = 5;
+const SIMULATE_TO_END_AND_PAUSE: u32 = 6;
 /// How deep an event can cause another.
 const MOST_CAUSES: usize = 16;
 
@@ -50,8 +56,11 @@ pub(crate) struct Event {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Happening {
     /// A timeline the server controls starts.
-    Timeline {
+    Timeline(TimelineStart),
+    /// A looped timeline the server controls stops.
+    TimelineStops {
         component: u64,
+        at: StopPlace,
     },
     /// A delayed event starts to count, or sends its event.
     DelayStarts {
@@ -66,6 +75,16 @@ pub(crate) enum Happening {
         entity: u64,
         kind: u32,
     },
+}
+
+/// The start of a timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TimelineStart {
+    pub(crate) component: u64,
+    /// The lap of the looped timeline whose clip starts it, seconds.
+    pub(crate) every_s: Option<f32>,
+    /// It goes on from where it paused.
+    pub(crate) resumes: bool,
 }
 
 /// Something that happens, and when: seconds after the first event.
@@ -184,11 +203,23 @@ pub(crate) struct EventEntity<'a> {
     pub(crate) parts: Vec<SlicePart<'a>>,
 }
 
+/// What an event makes a timeline do.
+#[derive(Clone, Copy)]
+enum TimelineAct {
+    /// It plays; `resumes` as for [`TimelineStart::resumes`].
+    Plays {
+        resumes: bool,
+    },
+    Stops(StopPlace),
+}
+
 /// The causes of an event: what each did, and how many there are.
 #[derive(Clone, Default)]
 struct Causes {
     done: BTreeSet<(u64, u32)>,
     depth: usize,
+    /// The lap of the looped timeline among them, seconds.
+    lap_s: Option<f32>,
 }
 
 /// A slice, and the layers of its timelines' assets by pak path.
@@ -257,7 +288,7 @@ impl<'a> EventSlice<'a> {
             let others = on.iter().filter(|other| **other != entity);
             let causes = Causes {
                 done: others.map(|other| (*other, ACTIVATE)).collect(),
-                depth: 0,
+                ..Causes::default()
             };
             let event = Event {
                 entity,
@@ -276,10 +307,20 @@ impl<'a> EventSlice<'a> {
     }
 
     /// The server's timelines that `event` starts.
-    pub(crate) fn timelines(&self, event: Event) -> Vec<(u64, f32)> {
+    pub(crate) fn timelines(&self, event: Event) -> Vec<(TimelineStart, f32)> {
         let all = self.happens(event).into_iter();
         all.filter_map(|(what, at_s)| match what {
-            Happening::Timeline { component } => Some((component, at_s)),
+            Happening::Timeline(start) => Some((start, at_s)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The server's looped timelines that `event` stops, where, and when.
+    pub(crate) fn stops(&self, event: Event) -> Vec<(u64, StopPlace, f32)> {
+        let all = self.happens(event).into_iter();
+        all.filter_map(|(what, at_s)| match what {
+            Happening::TimelineStops { component, at } => Some((component, at, at_s)),
             _ => None,
         })
         .collect()
@@ -338,22 +379,39 @@ impl<'a> EventSlice<'a> {
             if part.class == TIMELINE {
                 let timelines = part.field("m_timelines");
                 for timeline in timelines.iter().flat_map(|list| &list.children) {
-                    let runs = match kind {
-                        TRIGGER => RUNS.contains(&number(timeline, "OnTriggerAction")),
-                        UNTRIGGER => RUNS.contains(&number(timeline, "OnUntriggerAction")),
-                        ACTIVATE => flag(timeline, "RunOnActivate"),
-                        _ => false,
-                    };
-                    if !runs {
+                    let Some(act) = timeline_act(timeline, kind) else {
                         continue;
-                    }
+                    };
+                    let loops = flag(timeline, "LOOP");
                     let server = [ENVIRONMENT_SERVER_CONTROLLED, ENVIRONMENT_SERVER_STRICT]
                         .contains(&number(timeline, "Environment"));
-                    if let Some(component) = part.number("m_replicationIndex").filter(|_| server) {
-                        let component = u64::from(component);
-                        all.push((Happening::Timeline { component }, at_s));
-                    }
-                    for (next, clip_s) in self.clip_events(part) {
+                    let component = part.number("m_replicationIndex").filter(|_| server);
+                    let component = component.map(u64::from);
+                    let resumes = match act {
+                        TimelineAct::Plays { resumes } => resumes,
+                        TimelineAct::Stops(at) => {
+                            all.extend(component.filter(|_| loops).map(|component| {
+                                (Happening::TimelineStops { component, at }, at_s)
+                            }));
+                            continue;
+                        }
+                    };
+                    all.extend(component.map(|component| {
+                        let start = TimelineStart {
+                            component,
+                            every_s: causes.lap_s,
+                            resumes: loops && resumes,
+                        };
+                        (Happening::Timeline(start), at_s)
+                    }));
+                    let (clips, length_s) = self.clip_events(part);
+                    let causes = Causes {
+                        lap_s: causes
+                            .lap_s
+                            .or((loops && length_s > 0.0).then_some(length_s)),
+                        ..causes.clone()
+                    };
+                    for (next, clip_s) in clips {
                         all.extend(self.causes(next, at_s + clip_s, &causes));
                     }
                 }
@@ -386,20 +444,22 @@ impl<'a> EventSlice<'a> {
     }
 
     /// The events that the activate and trigger clips of `part`, a timeline component, send, and
-    /// when.
-    fn clip_events(&self, part: &SlicePart<'_>) -> Vec<(Event, f32)> {
+    /// when; and the timeline's length, seconds: its latest clip end.
+    fn clip_events(&self, part: &SlicePart<'_>) -> (Vec<(Event, f32)>, f32) {
         let layers = descendants(part.element)
             .into_iter()
             .find(|element| element.name_crc == Some(TIMELINE_ASSET_NAME))
             .and_then(|element| asset(Some(element)).ok().flatten())
-            .and_then(|asset| self.layers.get(&asset.path));
+            .and_then(|asset| self.layers.get(&asset.path))
+            .map_or(&[][..], Vec::as_slice);
+        let clips = layers.iter().flat_map(|layer| &layer.clips);
+        let length_s = clips.map(|clip| clip.end_s).fold(0.0, f32::max);
         let bound = self
             .script
             .entity(part.entity_id)
             .map_or(&[][..], |entity| entity.timeline_layers.as_slice());
-        layers
-            .into_iter()
-            .flatten()
+        let events = layers
+            .iter()
             .flat_map(|layer| {
                 let entities = bound.iter().filter(|(id, _)| *id == layer.id);
                 entities.flat_map(|(_, entity)| {
@@ -420,15 +480,38 @@ impl<'a> EventSlice<'a> {
                     layer.clips.iter().filter_map(sent)
                 })
             })
-            .collect()
+            .collect();
+        (events, length_s)
+    }
+}
+
+/// What an event of `kind` makes `timeline` do; `None` when it does nothing.
+fn timeline_act(timeline: &Element, kind: u32) -> Option<TimelineAct> {
+    let action = match kind {
+        TRIGGER => number(timeline, "OnTriggerAction"),
+        UNTRIGGER => number(timeline, "OnUntriggerAction"),
+        ACTIVATE if flag(timeline, "RunOnActivate") => RESET_AND_PLAY,
+        DEACTIVATE => return Some(TimelineAct::Stops(StopPlace::Off)),
+        _ => return None,
+    };
+    match action {
+        PLAY => Some(TimelineAct::Plays { resumes: true }),
+        RESET_AND_PLAY => Some(TimelineAct::Plays { resumes: false }),
+        PAUSE => Some(TimelineAct::Stops(StopPlace::Here)),
+        RESET_AND_PAUSE => Some(TimelineAct::Stops(StopPlace::Start)),
+        RESET_TO_END_AND_PAUSE | SIMULATE_TO_END_AND_PAUSE => {
+            Some(TimelineAct::Stops(StopPlace::End))
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use nw_world::level_script::slice_script;
+    use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, slice_script};
 
+    use crate::ai_data::tests::asset_value;
     use crate::slice_states::tests::{component, element, slice_of};
 
     pub(crate) const DELAY_S: f32 = 2.0;
@@ -506,6 +589,97 @@ pub(crate) mod tests {
             ],
             "and an event does not cause itself"
         );
+    }
+
+    /// A looped timeline whose clip triggers another one.
+    #[test]
+    fn a_looped_timeline_starts_what_its_clips_name_each_lap() {
+        const LOOPED: u64 = 3;
+        const CLIP: u64 = 4;
+        const LAP_S: f32 = 9.0;
+        const CLIP_S: f32 = 0.5;
+        const LAYER: [u8; 16] = [7; 16];
+        const PATH: &str = "libs/timeline/test_loop.timeline";
+        let number = |name: &str, value: u32| element(name, &value.to_be_bytes(), Vec::new());
+        let timeline = |index: u64, action: u32, more: Vec<Element>| {
+            let mut fields = vec![
+                number("Environment", ENVIRONMENT_SERVER_CONTROLLED),
+                number("OnTriggerAction", action),
+                number("OnUntriggerAction", PAUSE),
+            ];
+            fields.extend(more);
+            let one = element("element", &[], fields);
+            let index = u32::try_from(index).expect("a component");
+            component(
+                TIMELINE,
+                index,
+                vec![element("m_timelines", &[], vec![one])],
+            )
+        };
+        let id = element("id", &SECOND.to_be_bytes(), Vec::new());
+        let layer = element(
+            "element",
+            &[],
+            vec![
+                Element::with_value(LAYER_ID_NAME, LAYER.to_vec()),
+                element("entityID", &[], vec![id]),
+            ],
+        );
+        let looped = vec![
+            set("LOOP"),
+            asset_value("TimelineAsset", [1; 16], PATH),
+            Element::with_children(LAYER_ASSIGNMENTS_NAME, vec![layer]),
+        ];
+        let root = slice_of(vec![
+            (FIRST, true, vec![timeline(LOOPED, PLAY, looped)]),
+            (
+                SECOND,
+                true,
+                vec![timeline(CLIP, RESET_AND_PLAY, Vec::new())],
+            ),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let looped = script.timelines(|_| LAP_S);
+        let marks: Vec<bool> = looped.iter().map(|timeline| timeline.loops).collect();
+        assert_eq!(marks, [true, false]);
+        let clip = |start_s, end_s, action| TimelineClip {
+            start_s,
+            end_s,
+            action,
+        };
+        let layers = HashMap::from([(
+            PATH.to_owned(),
+            vec![TimelineLayer {
+                id: LAYER,
+                clips: vec![
+                    clip(CLIP_S, CLIP_S, ClipAction::Trigger { to_children: false }),
+                    clip(0.0, LAP_S, ClipAction::Other),
+                ],
+            }],
+        )]);
+        let slice = EventSlice::new(&root, &script, &layers);
+        let event = |entity, kind| Event {
+            entity,
+            kind,
+            recursive: false,
+            local_player_only: false,
+        };
+        let start = |component, every_s, resumes| TimelineStart {
+            component,
+            every_s,
+            resumes,
+        };
+        assert_eq!(
+            slice.timelines(event(FIRST, TRIGGER)),
+            [
+                (start(LOOPED, None, true), 0.0),
+                (start(CLIP, Some(LAP_S), false), CLIP_S),
+            ]
+        );
+        for (kind, at) in [(UNTRIGGER, StopPlace::Here), (DEACTIVATE, StopPlace::Off)] {
+            assert_eq!(slice.stops(event(FIRST, kind)), [(LOOPED, at, 0.0)]);
+            assert_eq!(slice.stops(event(SECOND, kind)), [], "it does not loop");
+        }
     }
 
     #[test]
