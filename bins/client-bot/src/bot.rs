@@ -639,6 +639,8 @@ pub struct BotReport {
     pub reconnects: Vec<String>,
     /// How each of its quests ended ([`Quester::lines`]).
     pub quests: Vec<String>,
+    /// What it decided and when ([`crate::diary`]).
+    pub diary: Vec<String>,
     /// The results of its actions ([`Judge::lines`]).
     pub verdicts: Vec<String>,
     /// What the bot saw of the other bots ([`crate::sight`]).
@@ -783,6 +785,11 @@ impl FleetBot for LightBot {
                     lines.extend(quester.in_hand());
                     lines
                 })
+                .unwrap_or_default(),
+            diary: self
+                .brain
+                .quests()
+                .map(|quester| quester.diary().lines().map(str::to_owned).collect())
                 .unwrap_or_default(),
             verdicts: self.judge.lines(),
             sight: self.sight.lines(),

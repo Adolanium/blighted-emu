@@ -28,6 +28,7 @@ pub mod claims;
 pub mod climb;
 pub mod config;
 pub mod detour;
+pub mod diary;
 pub mod dress;
 pub mod duet;
 pub mod dungeon;

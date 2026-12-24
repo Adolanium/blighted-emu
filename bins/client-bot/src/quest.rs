@@ -37,6 +37,7 @@ use nw_messages::level_info::{OPEN_WORLD_LEVEL, TUTORIAL_LEVEL};
 use nw_messages::objectives::{ObjectiveRecord, TaskEntry, TaskWireState};
 
 use crate::brain::distance;
+use crate::diary::Diary;
 use crate::dungeon::WayIn;
 use crate::errand::{
     Counter, Errands, KILL_ROUNDS, ObjectUse, RoundRule, Rounds, Scene, object_raw_id,
@@ -194,6 +195,18 @@ pub enum QuestNext {
     Done,
 }
 
+impl QuestNext {
+    /// The step in few words, for the diary.
+    fn brief(&self) -> String {
+        match self {
+            Self::Walk { to: [x, y], .. } => format!("walk to ({x:.1}, {y:.1})"),
+            Self::Fight { at: [x, y] } => format!("fight at ({x:.1}, {y:.1})"),
+            Self::Play { recipe, .. } => format!("play {recipe}"),
+            step => format!("{step:?}"),
+        }
+    }
+}
+
 /// What a player does with an item of the bag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemAct {
@@ -277,6 +290,11 @@ pub struct Quester {
     lines: Vec<String>,
     /// The last step, and how many task states the bot had of the objective then.
     last: Option<(QuestNext, usize)>,
+    /// The task of the last step of an objective's tasks.
+    task: Option<String>,
+    /// Why the tasks before it did not go on in the last step.
+    refused: Vec<String>,
+    diary: Diary,
 }
 
 impl Quester {
@@ -302,6 +320,9 @@ impl Quester {
             lesson_done: false,
             lines: Vec::new(),
             last: None,
+            task: None,
+            refused: Vec::new(),
+            diary: Diary::default(),
             guide,
             guides: Arc::default(),
         }
@@ -636,6 +657,11 @@ impl Quester {
         self.errands.lines()
     }
 
+    /// What the bot decided and when ([`Diary`]).
+    pub const fn diary(&self) -> &Diary {
+        &self.diary
+    }
+
     /// The report lines of the tour.
     pub fn tour_lines(&self) -> Vec<String> {
         self.tour.as_ref().map(Tour::lines).unwrap_or_default()
@@ -644,14 +670,25 @@ impl Quester {
     /// The next thing to do at `now_ms`, standing at `here` (east and north, m) in `world`. A bot
     /// that fished puts its pole away before it walks on or waits.
     pub fn step(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> QuestNext {
+        self.task = None;
+        self.refused.clear();
         let next = self.choose(world, here, now_ms);
-        match next {
+        let next = match next {
             QuestNext::Walk { .. } | QuestNext::Stand => self
                 .fisher
                 .put_away(world.fishing(), here, now_ms)
                 .unwrap_or(next),
             _ => next,
+        };
+        let whose = self.task.as_ref().or(self.list.front());
+        let whose = whose.map_or("no quest", String::as_str);
+        let mut what = format!("{whose}: {}", next.brief());
+        for refused in &self.refused {
+            what.push_str("; not ");
+            what.push_str(refused);
         }
+        self.diary.note(here, what);
+        next
     }
 
     /// The next thing the quests and the tour ask for.
@@ -892,9 +929,11 @@ impl Quester {
                     {
                         self.acted = Some((crc, now_ms + ACT_AGAIN_MS));
                     }
+                    self.task = Some(task.id.clone());
                     return Ok(next);
                 }
                 Err(reason) => {
+                    self.refused.push(format!("{}: {reason}", task.id));
                     if artifact {
                         // the other perks are open too, and this one would start their rounds over
                         self.stalled.push(crc);

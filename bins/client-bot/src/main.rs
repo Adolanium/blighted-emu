@@ -406,6 +406,9 @@ fn print_run(
         for quest in &bot.quests {
             println!("bot {seat} quest {quest}");
         }
+        for step in &bot.diary {
+            println!("bot {seat} step {step}");
+        }
         for seen in &bot.sight {
             println!("bot {seat} saw {seen}");
         }
