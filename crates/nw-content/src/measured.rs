@@ -14,6 +14,10 @@
 //!   20; `enemyMultBonus` 60, Starstone 100; a time to beat of 2400 for all but four), and retail
 //!   runs do not follow them. The time to beat is in the first state of every run. Inferred: an expedition with no measured mutated run
 //!   scores a normal kill as Tempest's Heart does.
+//! - **Mob prefabs** ([`prefabs`]): what retail shows of a creature slice that the install does not
+//!   say.
+
+pub mod prefabs;
 
 /// How long the body of a creature stays when its slice does not say, [`MEASURED_BODIES`] does not
 /// hold it and players do not build it. Inferred for each such creature: it is the median of the

@@ -102,6 +102,10 @@ pub struct GimmickExplosion {
     pub delayed_events: Vec<ExplosionEvent>,
 }
 
+/// The [`GimmickSpawnGroup::level`] of a spawner that leaves its object at the level of its
+/// vitals row.
+pub const ROW_LEVEL: u32 = 0;
+
 /// One gimmick area spawner of the open world: it keeps its live count of a vitals object
 /// standing at its locations all year.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -110,6 +114,9 @@ pub struct GimmickSpawnGroup {
     pub capital: [f32; 3],
     /// The asset GUID of the slice it spawns (sub id 2).
     pub asset: [u8; 16],
+    /// The level its spawner gives the object (`m_vitalsLevel`), or [`ROW_LEVEL`].
+    #[serde(default)]
+    pub level: u32,
     /// Its spawner: the slice, live count, respawn range and locations. It has no schedule.
     pub spawns: SeasonalSpawnGroup,
     /// What its object spawns when it breaks, when its slice has a spawner of a slice that
@@ -221,6 +228,7 @@ mod tests {
         table.gimmicks.push(GimmickSpawnGroup {
             capital: [6855.0, 2286.0, 44.0],
             asset: [15; 16],
+            level: 10,
             spawns: SeasonalSpawnGroup {
                 schedule: String::new(),
                 live_count: 18,

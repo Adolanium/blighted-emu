@@ -33,8 +33,8 @@ use nw_world::level_script::{
     AssetRef, ScriptEntity, SliceScript, SpawnerKind, SpawnerRules, Transform,
 };
 use nw_world::seasonal_spawns::{
-    ExplosionEvent, GimmickExplosion, GimmickSpawnGroup, SeasonalSpawnGroup, SeasonalSpawns,
-    SpawnLocation,
+    ExplosionEvent, GimmickExplosion, GimmickSpawnGroup, ROW_LEVEL, SeasonalSpawnGroup,
+    SeasonalSpawns, SpawnLocation,
 };
 
 use crate::ai_data::impact_parts;
@@ -293,6 +293,10 @@ fn gimmick_groups(
         groups.push(GimmickSpawnGroup {
             capital: position_of(&capital),
             asset: asset.guid,
+            level: entity
+                .variant
+                .as_ref()
+                .map_or(ROW_LEVEL, |variant| variant.level),
             spawns,
             explosion,
         });

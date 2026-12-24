@@ -12,7 +12,9 @@
 //! A prefab that stands and has no damage receiver is an object, not a mob
 //! ([`MobPrefab::object`]): a boss attack object that carries its boss's vitals (the siren's
 //! tornado), a hazard, a beam. Observed: 73 of 73 retail standing prefabs without one were never
-//! hurt. An object is no vitals id's default and no mob of a slice; it shows by its card alone.
+//! hurt. So is a standing prefab with one that retail never hurt
+//! ([`crate::measured::prefabs::MEASURED_OBJECTS`]). An object is no vitals id's default and no
+//! mob of a slice; it shows by its card alone.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -20,6 +22,9 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use nw_formats::objectstream::lowercase_crc32;
+
+use crate::Tables;
 use crate::layout::{ContentLayout, MOB_PREFABS};
 
 /// Bytes of a slice asset GUID.
@@ -56,8 +61,11 @@ pub struct MobPrefab {
     pub death_members: Vec<PrefabMember>,
     /// The paperdoll states it sends right after a fresh spawn card (its draw).
     pub drawn_members: Vec<PrefabMember>,
-    /// Whether it is an object, not a mob: it stands and its slice has no damage receiver.
+    /// Whether it is an object, not a mob: it stands, and its slice has no damage receiver or
+    /// retail never hurt it.
     pub object: bool,
+    /// Whether its vitals id is the row its slice names itself.
+    pub own_row: bool,
     /// How long its body stands after its death, s: as its slice says, else a measured time or the
     /// default; `None` for a body that stays until the respawn, or in an older table.
     pub body_s: Option<f32>,
@@ -146,6 +154,9 @@ struct PrefabRow {
     /// It is an object.
     #[serde(default)]
     object: bool,
+    /// It is the slice that retail showed most for its row.
+    #[serde(default)]
+    measured_look: bool,
     #[serde(default)]
     body_s: Option<f32>,
     #[serde(default)]
@@ -155,10 +166,37 @@ struct PrefabRow {
 /// A vitals id and the slice asset of one of its prefabs.
 pub type PrefabKey = (u32, [u8; ASSET_ID_LEN]);
 
-/// How a prefab ranks as its vitals id's default: it moves, the number of its row's
-/// spawners that spawn it, its slice names the row, then the lowest asset. A standing prefab of a vitals id that also moves
-/// is an object of that mob (the siren's tornado), not its look.
-type DefaultRank = (bool, u32, bool, Reverse<[u8; ASSET_ID_LEN]>);
+/// How a prefab ranks as its vitals id's default: it is the row's measured look
+/// ([`crate::measured::prefabs::MEASURED_LOOKS`]), it moves, the number of its row's spawners that
+/// spawn it, its slice names the row, then the lowest asset. A standing prefab of a vitals id that
+/// also moves is an object of that mob (the siren's tornado), not its look.
+type DefaultRank = (bool, bool, u32, bool, Reverse<[u8; ASSET_ID_LEN]>);
+
+/// The `MinionVitalsId` of each vitals row that names one, by vitals id: the row of what the
+/// creature summons. A level row has its base row's.
+pub fn minion_vitals(tables: &Tables) -> HashMap<u32, &str> {
+    let of_base: HashMap<u32, &str> = tables
+        .vitals_base_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let minion = row.minion_vitals_id.as_deref()?;
+            Some((lowercase_crc32(&row.vitals_id), minion))
+        })
+        .collect();
+    let of_levels: HashMap<u32, &str> = tables
+        .vitals_level_variant_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let minion = of_base.get(&lowercase_crc32(&row.base_vitals_id))?;
+            Some((lowercase_crc32(&row.vitals_id), *minion))
+        })
+        .collect();
+    let mut minions = of_levels;
+    minions.extend(of_base);
+    minions
+}
 
 /// Every prefab in the table, by vitals id and asset.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -193,10 +231,16 @@ impl MobPrefabs {
         let mut defaults: HashMap<u32, DefaultRank> = HashMap::new();
         for row in rows {
             let vitals_id = row.vitals_id;
-            let (spawners, own_row) = (row.spawners, row.own_row);
+            let (measured, spawners) = (row.measured_look, row.spawners);
             let prefab = prefab_of(row)?;
             if !prefab.object {
-                let rank = (!prefab.stands(), spawners, own_row, Reverse(prefab.asset));
+                let rank = (
+                    measured,
+                    !prefab.stands(),
+                    spawners,
+                    prefab.own_row,
+                    Reverse(prefab.asset),
+                );
                 let best = defaults.entry(vitals_id).or_insert(rank);
                 *best = rank.max(*best);
             }
@@ -277,6 +321,7 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
         death_members: members(row.death_members, "death_members")?,
         drawn_members: members(row.drawn_members, "drawn_members")?,
         object: row.object,
+        own_row: row.own_row,
         body_s: row.body_s,
         skinned_body_s: row.skinned_body_s,
     })
@@ -354,11 +399,15 @@ mod tests {
     }
 
     #[test]
-    fn a_default_moves_then_is_most_spawned_then_names_its_row() {
+    fn a_default_is_measured_then_moves_then_is_most_spawned_then_names_its_row() {
         const SPAWNED: &str = r#","spawners":1"#;
         const OWN: &str = r#","own_row":true"#;
         let sailor = Some(SAILOR_ASSET.to_owned());
         for (best, other) in [
+            (
+                standing(SAILOR_ASSET, r#","measured_look":true"#),
+                row(OTHER_ASSET, SPAWNED),
+            ),
             (row(SAILOR_ASSET, ""), standing(OTHER_ASSET, SPAWNED)),
             (
                 row(SAILOR_ASSET, r#","spawners":2"#),
@@ -445,6 +494,41 @@ mod tests {
             }]
         );
         assert_eq!(table.prefab(1), None);
+    }
+
+    #[test]
+    fn a_level_row_has_the_minions_of_its_base_row() {
+        let base = serde_json::json!(
+            {"vitals_id": "Test_Caster", "minion_vitals_id": "Test_Minion",
+                "can_drop_loot": true, "health_initial": "100", "health_min": 0}
+        );
+        let level = |id: &str, base: &str| {
+            serde_json::from_value(serde_json::json!({"vitals_id": id, "base_vitals_id": base}))
+                .expect("level row")
+        };
+        let tables = Tables {
+            vitals_base_data: vec![crate::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![serde_json::from_value(base).expect("base row")],
+            }],
+            vitals_level_variant_data: vec![crate::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    level("Test_Caster_60", "Test_Caster"),
+                    level("Test_Wolf_60", "Test_Wolf"),
+                ],
+            }],
+            ..Tables::default()
+        };
+        assert_eq!(
+            minion_vitals(&tables),
+            HashMap::from([
+                (lowercase_crc32("Test_Caster"), "Test_Minion"),
+                (lowercase_crc32("Test_Caster_60"), "Test_Minion"),
+            ])
+        );
     }
 
     #[test]

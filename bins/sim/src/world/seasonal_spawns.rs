@@ -713,6 +713,7 @@ mod tests {
         content.seasonal_spawns.gimmicks = vec![GimmickSpawnGroup {
             capital: [CAPITAL_X, 10.0, 50.0],
             asset: BARREL_ASSET,
+            level: nw_world::seasonal_spawns::ROW_LEVEL,
             spawns: SeasonalSpawnGroup {
                 schedule: String::new(),
                 name: "Barrels".to_owned(),

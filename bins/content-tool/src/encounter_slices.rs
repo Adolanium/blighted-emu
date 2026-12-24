@@ -16,7 +16,9 @@
 //!
 //! Every other component has its rest state ([`crate::slice_states`]). A variation component
 //! names the row of its variant in the variation table of this build; a vitals component has the
-//! health of its vitals row at the row's own level.
+//! health of its vitals row at the row's own level, or at the level that the spawner of its gimmick
+//! group gives it. Observed (retail): the barrel `gimmick_static_pirate_explosive_barrel_10_12mb06`
+//! had 48 health at level 10, its spawner's `m_vitalsLevel`, and `..._6_12mb01` 30 at level 6.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -34,7 +36,6 @@ use nw_messages::encounter_state::{
     STATUS_NOT_STARTED, manager_body, spawn_tag_body,
 };
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
-use nw_messages::variation_state::{VARIATION_TYPE_INDEX, variation_body};
 use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_messages::{BundleMember, MemberState, VitalsData, VitalsState};
 use nw_sim_core::combat::{first_vitals, mob_max_health};
@@ -43,14 +44,14 @@ use nw_world::catacomb_tiles::CatacombTiles;
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::level_script::{SPAWNER_SETTINGS_TYPE, VARIATION_DATA_TYPE};
 use nw_world::prefab_slices::ALC;
-use nw_world::seasonal_spawns::SeasonalSpawns;
+use nw_world::seasonal_spawns::{ROW_LEVEL, SeasonalSpawns};
 use nw_world::slice_components::{ReplicatedComponent, replicated_components};
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::vitals_levels;
 use crate::error::ToolError;
 use crate::slice_spawns::SliceSpawns;
-use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state};
+use crate::slice_states::{ENCOUNTER_MANAGER, ENCOUNTER_STAGE, member, rest_state, variation};
 use crate::war_forts::Slice;
 
 /// A quaternion that turns nothing.
@@ -75,6 +76,8 @@ struct Named {
     objects: BTreeSet<String>,
     /// The target slices that spawn a mob.
     mobs: BTreeSet<String>,
+    /// The level that a spawner gives each object it names one for.
+    levels: BTreeMap<String, u32>,
 }
 
 impl Named {
@@ -124,15 +127,27 @@ impl Named {
                 .chain(&seasonal.ffa_chests)
                 .map(|group| group.slice.clone()),
         );
+        named.levels.extend(
+            seasonal
+                .gimmicks
+                .iter()
+                .filter(|gimmick| gimmick.level != ROW_LEVEL)
+                .map(|gimmick| (gimmick.spawns.slice.clone(), gimmick.level)),
+        );
         Ok(named)
     }
 }
+
+/// The vitals of an object of each vitals row, by lower-case id.
+type RowVitals = HashMap<String, VitalsState>;
 
 /// The rows a first state is made with.
 struct Rows {
     variants: VariationRows,
     /// The vitals of an object of each vitals row at the row's own level, by lower-case id.
-    vitals: HashMap<String, VitalsState>,
+    vitals: RowVitals,
+    /// The same at the level that its spawner gives it, by object slice.
+    level_vitals: BTreeMap<String, RowVitals>,
     /// The encounters that run at a difficulty.
     graded: BTreeSet<String>,
     /// The target slices that spawn a mob.
@@ -155,7 +170,12 @@ pub fn build_encounter_slices(
     let spawns = SliceSpawns::read(index, named.objects.iter().cloned())?;
     let rows = Rows {
         variants: VariationRows::from_tables(tables),
-        vitals: object_vitals(tables)?,
+        vitals: object_vitals(tables, None)?,
+        level_vitals: named
+            .levels
+            .into_iter()
+            .map(|(path, level)| Ok((path, object_vitals(tables, Some(level))?)))
+            .collect::<Result<_, ToolError>>()?,
         graded: named
             .encounters
             .iter()
@@ -243,7 +263,7 @@ fn root_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
             };
             member(component, state)
         });
-    let mut members = first_members(&components, None, rows);
+    let mut members = first_members(&components, None, rows, &rows.vitals);
     members.extend(tag);
     Some(members)
 }
@@ -262,18 +282,24 @@ fn object_members(slice: &Slice, rows: &Rows) -> Option<Vec<BundleMember>> {
         (manager.auto_activate && manager.auto_activate_delay_ms == 0)
             .then(|| manager.stages.first().copied())?
     });
-    Some(first_members(&components, running, rows))
+    let vitals = rows.level_vitals.get(&slice.path).unwrap_or(&rows.vitals);
+    Some(first_members(&components, running, rows, vitals))
 }
 
-/// The first members of `components`, whose encounter runs the stage of entity `running`.
+/// The first members of `components`, whose encounter runs the stage of entity `running` and
+/// whose vitals are of `vitals`.
 fn first_members(
     components: &[ReplicatedComponent],
     running: Option<u64>,
     rows: &Rows,
+    vitals: &RowVitals,
 ) -> Vec<BundleMember> {
     components
         .iter()
-        .filter_map(|component| Some(member(component, first_state(component, running, rows)?)))
+        .filter_map(|component| {
+            let state = first_state(component, running, rows, vitals)?;
+            Some(member(component, state))
+        })
         .collect()
 }
 
@@ -281,6 +307,7 @@ fn first_state(
     component: &ReplicatedComponent,
     running: Option<u64>,
     rows: &Rows,
+    vitals: &RowVitals,
 ) -> Option<MemberState> {
     let recorded = |class, body| Some(MemberState::Recorded { class, body });
     match component.class {
@@ -300,15 +327,8 @@ fn first_state(
             }
             recorded(STAGE_CLASS, history.body())
         }
-        VARIATION_DATA_TYPE => {
-            let row = rows.variants.row(
-                component.text("m_variationTableUniqueName")?,
-                component.text("m_selectedVariant")?,
-            )?;
-            recorded(VARIATION_TYPE_INDEX, variation_body(row))
-        }
-        VITALS => rows
-            .vitals
+        VARIATION_DATA_TYPE => variation(component, &rows.variants),
+        VITALS => vitals
             .get(&component.text("m_rowReference")?.to_lowercase())
             .cloned()
             .map(MemberState::Vitals),
@@ -316,8 +336,8 @@ fn first_state(
     }
 }
 
-/// The vitals of an object of each vitals row ([`Rows::vitals`]).
-pub(crate) fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsState>, ToolError> {
+/// The vitals of an object of each vitals row at `level`, or at the row's own level.
+pub(crate) fn object_vitals(tables: &Tables, level: Option<u32>) -> Result<RowVitals, ToolError> {
     let combat = CombatData::from_tables(tables, &CombatRows::default())?;
     let of_row = |row: &str, level: u32| {
         let vitals_id = lowercase_crc32(row);
@@ -335,8 +355,8 @@ pub(crate) fn object_vitals(tables: &Tables) -> Result<HashMap<String, VitalsSta
     };
     Ok(vitals_levels(tables)
         .into_iter()
-        .filter_map(|(row, level)| {
-            let vitals = of_row(&row, level)?;
+        .filter_map(|(row, own_level)| {
+            let vitals = of_row(&row, level.unwrap_or(own_level))?;
             Some((row, vitals))
         })
         .collect())
@@ -358,7 +378,8 @@ mod tests {
         let tables = Tables::default();
         Rows {
             variants: VariationRows::from_tables(&tables),
-            vitals: HashMap::new(),
+            vitals: RowVitals::new(),
+            level_vitals: BTreeMap::new(),
             graded: graded.iter().map(|path| (*path).to_owned()).collect(),
             mobs: BTreeSet::new(),
         }
@@ -435,6 +456,50 @@ mod tests {
                 Some(manager_body(STATUS_NOT_STARTED)),
                 Some(History::default().body())
             )
+        );
+    }
+
+    #[test]
+    fn an_object_has_the_vitals_of_its_spawner_s_level() {
+        const ROW: &str = "Test_Barrel";
+        const OWN_HEALTH: u32 = 100;
+        const LEVEL_HEALTH: u32 = 48;
+        let of_health =
+            |health| RowVitals::from([(ROW.to_lowercase(), VitalsState::creature_health(health))]);
+        let barrel = read(
+            vec![
+                component(POSITION, 1, Vec::new()),
+                component(
+                    VITALS,
+                    2,
+                    vec![Element::with_value(
+                        lowercase_crc32("m_rowReference"),
+                        ROW.as_bytes().to_vec(),
+                    )],
+                ),
+            ],
+            Vec::new(),
+        );
+        let vitals = |rows: &Rows| {
+            object_members(&barrel, rows)
+                .expect("an object")
+                .into_iter()
+                .find_map(|member| match member.state {
+                    MemberState::Vitals(vitals) => Some(vitals),
+                    _ => None,
+                })
+        };
+        let mut rows = rows(&[]);
+        rows.vitals = of_health(OWN_HEALTH);
+        assert_eq!(
+            vitals(&rows),
+            Some(VitalsState::creature_health(OWN_HEALTH))
+        );
+        rows.level_vitals
+            .insert(PATH.to_owned(), of_health(LEVEL_HEALTH));
+        assert_eq!(
+            vitals(&rows),
+            Some(VitalsState::creature_health(LEVEL_HEALTH))
         );
     }
 

@@ -28,8 +28,8 @@ use nw_content::buff_buckets::SpawnerBuckets;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::level_script::{
-    AREA_SPAWNER_TYPE, AssetRef, BUFF_BUCKETS_TYPE, POINT_SPAWNER_TYPE, SliceScript, VitalsVariant,
-    asset, spawner_buckets,
+    AREA_SPAWNER_TYPE, AssetRef, BUFF_BUCKETS_TYPE, POINT_SPAWNER_TYPE, PREFAB_SPAWNER_TYPE,
+    SliceScript, VitalsVariant, asset, spawner_buckets,
 };
 use crate::records::{Capital, PathMode, PatrolPath, WaypointTask};
 use crate::travel_slices::{AXES, SliceEntities, TRANSLATION_AT, capital_point, descendants};
@@ -346,8 +346,13 @@ impl SpawnerCreature {
     /// What the spawner slice whose root element is `root` spawns; `None` for a slice without a
     /// point or area spawner component, without a vitals row, or without a slice or alias.
     pub fn of(root: &Element) -> Option<Self> {
+        Self::of_spawner(root, is_mob_spawner)
+    }
+
+    /// What the first spawner below `root` that `is_spawner` holds for spawns.
+    fn of_spawner(root: &Element, is_spawner: fn(&Element) -> bool) -> Option<Self> {
         let all = descendants(root);
-        let spawner = all.iter().find(|element| is_mob_spawner(element))?;
+        let spawner = all.iter().find(|element| is_spawner(element))?;
         let vitals_id = all.iter().find_map(|element| {
             let table = element.child(VITALS_TABLE_FIELD)?.as_string().ok()?;
             let row = element.child(VITALS_ROW_FIELD)?.as_string().ok()?;
@@ -402,23 +407,40 @@ impl SpawnerCreature {
     /// `worldevent_ai_edengrove_area01_yeticave_00_spawn01.dynamicslice` holds three point
     /// spawner entities, each with its own row (`Wolf_Elemental_Ice_60`,
     /// `Wolf_Elemental_Ice_65_ELITE`) beside its spawner.
+    ///
+    /// A plain prefab spawner is one too when its own entity names the row. Observed: the entity
+    /// `Spawn` of `rw_siren_cannonball_complete_gatherable_cage_namedlarge` holds the row
+    /// `Undead_Pirate_Brute_70_ELITE_RW` and a prefab spawner of `undead_pirate_brute`, and
+    /// retail showed that slice with that row 19 times.
     pub fn all_of(root: &Element) -> Vec<Self> {
         let all = descendants(root);
-        let by_entity: Vec<Self> = SliceEntities::of(&all)
+        let entities = SliceEntities::of(&all);
+        let mut spawners: Vec<Self> = entities
             .all()
             .filter_map(|(_, entity)| Self::of(entity))
             .collect();
-        if by_entity.is_empty() {
-            Self::of(root).into_iter().collect()
-        } else {
-            by_entity
+        if spawners.is_empty() {
+            spawners.extend(Self::of(root));
         }
+        // A point or area spawner holds a prefab spawner as its base class.
+        spawners.extend(
+            entities
+                .all()
+                .filter(|(_, entity)| !descendants(entity).into_iter().any(is_mob_spawner))
+                .filter_map(|(_, entity)| Self::of_spawner(entity, is_prefab_spawner)),
+        );
+        spawners
     }
 }
 
 /// Whether `element` is a point or an area spawner component.
 fn is_mob_spawner(element: &Element) -> bool {
     [POINT_SPAWNER_TYPE, AREA_SPAWNER_TYPE].contains(&element.type_id)
+}
+
+/// Whether `element` is a plain prefab spawner component.
+fn is_prefab_spawner(element: &Element) -> bool {
+    element.type_id == PREFAB_SPAWNER_TYPE
 }
 
 /// The slice and the alias that spawner component `spawner` names; `None` when it names neither.
@@ -583,6 +605,49 @@ mod tests {
             .filter_map(|(slice, _)| Some(slice?.path))
             .collect();
         assert_eq!(paths, [RAT, RAT]);
+    }
+
+    #[test]
+    fn a_prefab_spawner_is_a_creature_s_when_its_entity_names_the_row() {
+        const BRUTE: &str = "slices/characters/undead_pirate_brute.dynamicslice";
+        const BRUTE_ROW: &str = "Undead_Pirate_Brute_70_ELITE_RW";
+        let spawner = |kind| typed(kind, vec![reference(SLICE_ASSET_FIELD, [3; 16], BRUTE)]);
+        let vitals = Element::with_children(
+            0,
+            vec![
+                Element::with_value(VITALS_TABLE_FIELD, VITALS_TABLE.as_bytes().to_vec()),
+                Element::with_value(VITALS_ROW_FIELD, BRUTE_ROW.as_bytes().to_vec()),
+            ],
+        );
+        let entity = |id: u64, components: Vec<Element>| {
+            let mut children = vec![Element::with_children(
+                lowercase_crc32("Id"),
+                vec![named("Id", id.to_be_bytes().to_vec())],
+            )];
+            children.extend(components);
+            typed(ENTITY, children)
+        };
+        let rows = |entities: Vec<Element>| -> Vec<(String, Option<String>)> {
+            SpawnerCreature::all_of(&Element::with_children(0, entities))
+                .into_iter()
+                .map(|creature| (creature.vitals_id, creature.slice.map(|slice| slice.path)))
+                .collect()
+        };
+        let brute = [(BRUTE_ROW.to_owned(), Some(BRUTE.to_owned()))];
+        assert_eq!(
+            rows(vec![
+                entity(1, vec![spawner(PREFAB_SPAWNER_TYPE)]),
+                entity(2, vec![vitals.clone(), spawner(PREFAB_SPAWNER_TYPE)]),
+            ]),
+            brute,
+            "an effect's spawner names no row"
+        );
+        let point = typed(POINT_SPAWNER_TYPE, vec![spawner(PREFAB_SPAWNER_TYPE)]);
+        assert_eq!(
+            rows(vec![entity(1, vec![vitals, point])]).len(),
+            1,
+            "a point spawner is counted once"
+        );
     }
 
     #[test]

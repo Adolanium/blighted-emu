@@ -20,7 +20,7 @@ use nw_content::datatable_overrides::{self, DatatableOverrideError};
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
 use nw_content::level_scripts::LevelScripts;
-use nw_content::mob_prefabs::MobPrefabs;
+use nw_content::mob_prefabs::{MobPrefabs, minion_vitals};
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
@@ -389,11 +389,18 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
                 looks,
                 assets,
                 // A summon of an object's slice spawns no mob.
-                prefabs
-                    .iter()
-                    .filter(|(_, prefab)| !prefab.object)
-                    .map(|((vitals_id, asset), _)| (asset, vitals_id))
-                    .collect::<SliceVitals>(),
+                SliceVitals::of(
+                    prefabs
+                        .iter()
+                        .filter(|(_, prefab)| !prefab.object)
+                        .map(|((vitals_id, asset), prefab)| (vitals_id, asset, prefab.own_row)),
+                    minion_vitals(&bundle.tables)
+                        .into_iter()
+                        .map(|(caster, minion)| {
+                            (caster, nw_formats::objectstream::lowercase_crc32(minion))
+                        })
+                        .collect(),
+                ),
                 prefabs
                     .iter()
                     .filter(|(_, prefab)| prefab.stands())
@@ -406,7 +413,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             (
                 MobLooks::default(),
                 LookAssets::new(),
-                SliceVitals::new(),
+                SliceVitals::default(),
                 Vec::new(),
             )
         }

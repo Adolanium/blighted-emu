@@ -421,9 +421,57 @@ struct Names {
 
 /// The slice asset of each vitals id's default look (the mob prefab table's).
 pub type LookAssets = HashMap<u32, [u8; ASSET_ID_LEN]>;
-/// The vitals id of each creature slice asset of the mob prefab table: what a tree's
-/// `ExecuteSpawn` of that slice spawns.
-pub type SliceVitals = HashMap<[u8; ASSET_ID_LEN], u32>;
+
+/// What a tree's `ExecuteSpawn` of a creature slice spawns ([`SliceVitals::summoned`]).
+#[derive(Debug, Clone, Default)]
+pub struct SliceVitals {
+    /// The vitals id of each slice asset: its own row, else the lowest it shows.
+    own: HashMap<[u8; ASSET_ID_LEN], u32>,
+    /// The vitals ids and slice assets with a prefab.
+    shown: HashSet<(u32, [u8; ASSET_ID_LEN])>,
+    /// The vitals id of the minions of each caster's.
+    minions: HashMap<u32, u32>,
+}
+
+impl SliceVitals {
+    /// The summons of `mobs`, the vitals id and slice asset of each prefab that is a mob and
+    /// whether the row is the slice's own, by casters with the minion rows `minions`
+    /// ([`nw_content::mob_prefabs::minion_vitals`]).
+    pub fn of(
+        mobs: impl IntoIterator<Item = (u32, [u8; ASSET_ID_LEN], bool)>,
+        minions: HashMap<u32, u32>,
+    ) -> Self {
+        let mut own: HashMap<[u8; ASSET_ID_LEN], (bool, u32)> = HashMap::new();
+        let mut shown = HashSet::new();
+        for (vitals_id, asset, own_row) in mobs {
+            shown.insert((vitals_id, asset));
+            let rank = (!own_row, vitals_id);
+            own.entry(asset)
+                .and_modify(|best| *best = rank.min(*best))
+                .or_insert(rank);
+        }
+        Self {
+            own: own
+                .into_iter()
+                .map(|(asset, (_, vitals_id))| (asset, vitals_id))
+                .collect(),
+            shown,
+            minions,
+        }
+    }
+
+    /// The vitals id of slice `asset` that a mob of `caster` summons: the caster's minion row
+    /// when that slice shows it, else the slice's own. Observed (retail): the skeleton slice that
+    /// the ancient guardian mage summons, whose own row is `Skeleton_Minion`, stood 25 times with
+    /// the row `AncientGuardian_Mage_Minion_61`. Inferred: from the `MinionVitalsId` of the mage.
+    fn summoned(&self, asset: &[u8; ASSET_ID_LEN], caster: u32) -> Option<u32> {
+        self.minions
+            .get(&caster)
+            .copied()
+            .filter(|minion| self.shown.contains(&(*minion, *asset)))
+            .or_else(|| self.own.get(asset).copied())
+    }
+}
 
 /// The shared AI of a sim: the data, its runtime, the tick rates, and the slice of each vitals
 /// id's look.
@@ -507,7 +555,7 @@ impl MobAi {
             names,
             rates,
             looks,
-            slice_vitals: SliceVitals::new(),
+            slice_vitals: SliceVitals::default(),
             standing: HashSet::new(),
             chase_data,
             body_radii: body_radii
@@ -555,9 +603,10 @@ impl MobAi {
         self
     }
 
-    /// The vitals id of creature slice asset `asset`: what a summon of that slice spawns.
-    pub fn summoned_vitals(&self, asset: &[u8; ASSET_ID_LEN]) -> Option<u32> {
-        self.slice_vitals.get(asset).copied()
+    /// The vitals id of the mobs that a mob of vitals id `caster` summons with creature slice
+    /// asset `asset`.
+    pub fn summoned_vitals(&self, asset: &[u8; ASSET_ID_LEN], caster: u32) -> Option<u32> {
+        self.slice_vitals.summoned(asset, caster)
     }
 
     /// The AI data file of `layout` with the waypoint task names `tasks` (the level's and the
@@ -5994,6 +6043,31 @@ mod tests {
         z: GROUND_Z,
     };
     const TEST_MOB: &str = "Test_Mob";
+
+    #[test]
+    fn a_summon_has_its_caster_s_minion_row_when_the_slice_shows_it() {
+        const SKELETON: [u8; ASSET_ID_LEN] = [1; ASSET_ID_LEN];
+        const RAT: [u8; ASSET_ID_LEN] = [2; ASSET_ID_LEN];
+        let [mage, other, minion, own, lowest]: [u32; 5] = [50, 51, 40, 30, 20];
+        let summons = SliceVitals::of(
+            [
+                (lowest, SKELETON, false),
+                (own, SKELETON, true),
+                (minion, SKELETON, false),
+                (own, RAT, false),
+                (lowest, RAT, false),
+            ],
+            HashMap::from([(mage, minion)]),
+        );
+        assert_eq!(summons.summoned(&SKELETON, mage), Some(minion));
+        assert_eq!(summons.summoned(&SKELETON, other), Some(own), "its own row");
+        assert_eq!(
+            summons.summoned(&RAT, mage),
+            Some(lowest),
+            "no rat of the minion row, and no own row"
+        );
+        assert_eq!(summons.summoned(&[3; ASSET_ID_LEN], mage), None);
+    }
 
     /// A ground that rises `rise` metres per metre east of `START`.
     struct Ramp {
