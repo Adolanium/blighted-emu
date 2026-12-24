@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
 use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
@@ -250,7 +251,7 @@ fn is_random_encounter_scene(path: &str) -> bool {
 /// The slices a walk below a spawner reads.
 trait ScriptSource {
     /// The script of the slice at `path`; `None` for a path that is no slice.
-    fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError>;
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, ToolError>;
 
     /// The slices `spawner` names, with their weights ([`named_slices`]).
     fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError>;
@@ -263,7 +264,7 @@ struct PakScripts<'s, 'a> {
 }
 
 impl ScriptSource for PakScripts<'_, '_> {
-    fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError> {
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, ToolError> {
         Ok(read_script(self.slices, path, self.missing)?)
     }
 
@@ -535,8 +536,8 @@ mod tests {
     struct Scripts(HashMap<String, SliceScript>);
 
     impl ScriptSource for Scripts {
-        fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError> {
-            Ok(self.0.get(path).cloned())
+        fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, ToolError> {
+            Ok(self.0.get(path).cloned().map(Arc::new))
         }
 
         fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError> {

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::catacombs::CatacombRules;
@@ -22,7 +23,7 @@ use nw_world::catacomb_tiles::{
     root_position, tile_pictures, variation_slice,
 };
 use nw_world::dungeon_scripts::Encounter;
-use nw_world::level_script::{Transform, slice_script};
+use nw_world::level_script::{SliceScript, Transform};
 
 use crate::collision::{AssetKey, PakIndex, build_slices_collision};
 use crate::dungeon_gates::latest_clip_end;
@@ -59,22 +60,17 @@ pub struct CatacombTilesReport {
 }
 
 /// The root of the slice at `path` in `slices`.
-fn root_of(slices: &mut PakSlices<'_>, path: &str) -> Result<Option<Element>, ToolError> {
+fn root_of(slices: &mut PakSlices<'_>, path: &str) -> Result<Option<Arc<Element>>, ToolError> {
     Ok(slices.root(path)?)
 }
 
-/// Adds to `lengths` the length of each timeline asset of the slice `path` with root `root`
-/// that it lacks (seconds, the latest clip end; 0 for an asset not in the paks).
+/// Adds to `lengths` the length of each timeline asset of `script` that it lacks (seconds, the
+/// latest clip end; 0 for an asset not in the paks).
 fn timeline_lengths(
     slices: &mut PakSlices<'_>,
-    path: &str,
-    root: &Element,
+    script: &SliceScript,
     lengths: &mut HashMap<String, f32>,
 ) -> Result<(), ToolError> {
-    let script = slice_script(root).map_err(|source| CatacombTilesError::Slice {
-        slice: path.to_owned(),
-        source,
-    })?;
     for asset in script.timeline_assets() {
         if lengths.contains_key(&asset.path) {
             continue;
@@ -87,18 +83,14 @@ fn timeline_lengths(
     Ok(())
 }
 
-/// The slices the slot entities of the gameplay slice `root` spawn.
-fn spawned_slices(slice: &str, root: &Element) -> Result<BTreeSet<String>, ToolError> {
-    let script = slice_script(root).map_err(|source| CatacombTilesError::Slice {
-        slice: slice.to_owned(),
-        source,
-    })?;
-    Ok(script
+/// The slices the slot entities of the gameplay slice `script` spawn.
+fn spawned_slices(script: &SliceScript) -> BTreeSet<String> {
+    script
         .entities
         .iter()
         .filter_map(|entity| entity.spawner.as_ref()?.slice.as_ref())
         .map(|spawned| spawned.path.clone())
-        .collect())
+        .collect()
 }
 
 /// `encounters` once per slot and slice, each weighed by how many times it came (an alias slot
@@ -177,13 +169,17 @@ pub fn build_catacomb_tiles(
     let mut by_variation = BTreeMap::new();
     let mut lengths: HashMap<String, f32> = HashMap::new();
     for (variation, slice) in &variations {
-        let root = root_of(&mut slices, slice)?.ok_or_else(|| CatacombTilesError::NoAsset {
-            slice: slice.clone(),
-        })?;
-        let mut spawned: HashMap<String, Element> = HashMap::new();
-        for path in spawned_slices(slice, &root)? {
-            if let Some(spawned_root) = root_of(&mut slices, &path)? {
-                timeline_lengths(&mut slices, &path, &spawned_root, &mut lengths)?;
+        let (root, script) = root_of(&mut slices, slice)?
+            .zip(slices.script(slice)?)
+            .ok_or_else(|| CatacombTilesError::NoAsset {
+                slice: slice.clone(),
+            })?;
+        let mut spawned: HashMap<String, Arc<Element>> = HashMap::new();
+        for path in spawned_slices(&script) {
+            if let Some((spawned_root, script)) =
+                root_of(&mut slices, &path)?.zip(slices.script(&path)?)
+            {
+                timeline_lengths(&mut slices, &script, &mut lengths)?;
                 spawned.insert(path, spawned_root);
             }
         }
@@ -216,13 +212,9 @@ pub fn build_catacomb_tiles(
         .iter()
         .filter(|(path, _)| path.starts_with(POWER_UP_FOLDER))
     {
-        let Some(root) = root_of(&mut slices, path)? else {
+        let Some(script) = slices.script(path)? else {
             continue;
         };
-        let script = slice_script(&root).map_err(|source| CatacombTilesError::Slice {
-            slice: path.clone(),
-            source,
-        })?;
         let position_component =
             root_position(&script).ok_or_else(|| CatacombTilesError::NoPosition {
                 slice: path.clone(),

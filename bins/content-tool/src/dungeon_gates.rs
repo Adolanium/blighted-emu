@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::dungeon_gates::{
@@ -143,7 +144,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn script(&mut self, path: &str) -> Result<Option<SliceScript>, DungeonScriptsBuildError> {
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
         read_script(
             &mut self.assets.slices,
             path,

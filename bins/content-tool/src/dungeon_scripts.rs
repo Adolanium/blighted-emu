@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::instances::InstanceCatalog;
@@ -176,7 +177,16 @@ pub trait SliceSource {
     /// # Errors
     ///
     /// Returns [`DungeonScriptsBuildError`] when the entry cannot be read or decoded.
-    fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError>;
+    fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError>;
+
+    /// The script of the slice at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonScriptsBuildError`] when the entry cannot be read or decoded.
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+        parsed_script(self, path)
+    }
 
     /// The catalog path of each dynamic slice GUID, when the source has an asset catalog.
     ///
@@ -213,10 +223,27 @@ pub trait SliceSource {
     }
 }
 
-/// The pak entries, read once each.
+/// The script of the slice at `path` of `source`, parsed from its root.
+fn parsed_script(
+    source: &mut (impl SliceSource + ?Sized),
+    path: &str,
+) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+    let Some(root) = source.root(path)? else {
+        return Ok(None);
+    };
+    slice_script(&root)
+        .map(|script| Some(Arc::new(script)))
+        .map_err(|source| DungeonScriptsBuildError::Script {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// The pak entries, read and parsed once each.
 pub struct PakSlices<'a> {
     index: &'a PakIndex,
-    read: HashMap<String, Option<Element>>,
+    read: HashMap<String, Option<Arc<Element>>>,
+    scripts: HashMap<String, Option<Arc<SliceScript>>>,
     /// The catalog path of each dynamic slice GUID, read at the first stored path that is no
     /// entry.
     catalog: Option<HashMap<[u8; ASSET_ID_LEN], String>>,
@@ -228,6 +255,7 @@ impl<'a> PakSlices<'a> {
         Self {
             index,
             read: HashMap::new(),
+            scripts: HashMap::new(),
             catalog: None,
         }
     }
@@ -253,16 +281,25 @@ impl<'a> PakSlices<'a> {
 }
 
 impl SliceSource for PakSlices<'_> {
-    fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
+    fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
         if let Some(known) = self.read.get(path) {
             return Ok(known.clone());
         }
         let mut root = None;
         for (entry, bytes) in self.index.read_each(&[path.to_owned()], |_, bytes| bytes) {
-            root = Some(slice_root(&entry, bytes?)?);
+            root = Some(Arc::new(slice_root(&entry, bytes?)?));
         }
         self.read.insert(path.to_owned(), root.clone());
         Ok(root)
+    }
+
+    fn script(&mut self, path: &str) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+        if let Some(known) = self.scripts.get(path) {
+            return Ok(known.clone());
+        }
+        let script = parsed_script(self, path)?;
+        self.scripts.insert(path.to_owned(), script.clone());
+        Ok(script)
     }
 
     fn slice_catalog(
@@ -577,7 +614,7 @@ fn retail_placed_encounter(
         [0.0, 0.0, half_yaw.sin(), half_yaw.cos()],
         UNIT_SCALE,
     );
-    let spawned = (placement.name, placement.slice, &script, placed);
+    let spawned = (placement.name, placement.slice, &*script, placed);
     lone_encounter(source, spawned, mobs, points, report).map(Some)
 }
 
@@ -620,7 +657,7 @@ fn arena_encounter(
     let name = script
         .entity(arena.main_entity)
         .map_or("", |root| root.name.as_str());
-    let spawned = (name, capital.script.as_str(), &script, capital.place);
+    let spawned = (name, capital.script.as_str(), &*script, capital.place);
     let encounter = lone_encounter(source, spawned, mobs, points, report)?;
     Ok(Some(Encounter {
         arena: Some(arena),
@@ -1054,7 +1091,7 @@ pub fn build_dungeon_scripts(
             }
         }
         if is_breach_group(&script) {
-            let cap = slices.root(&script)?.as_ref().and_then(difficulty_cap);
+            let cap = slices.root(&script)?.as_deref().and_then(difficulty_cap);
             for encounter in &mut group.encounters {
                 encounter.level_difficulty = difficulties.of(encounter.position, cap);
                 report.level_difficulties += usize::from(encounter.level_difficulty.is_some());
@@ -1349,19 +1386,12 @@ pub(crate) fn read_script(
     source: &mut impl SliceSource,
     path: &str,
     missing: &mut Vec<String>,
-) -> Result<Option<SliceScript>, DungeonScriptsBuildError> {
-    let Some(root) = source.root(path)? else {
-        if !missing.iter().any(|known| known == path) {
-            missing.push(path.to_owned());
-        }
-        return Ok(None);
-    };
-    slice_script(&root)
-        .map(Some)
-        .map_err(|source| DungeonScriptsBuildError::Script {
-            path: path.to_owned(),
-            source,
-        })
+) -> Result<Option<Arc<SliceScript>>, DungeonScriptsBuildError> {
+    let script = source.script(path)?;
+    if script.is_none() && !missing.iter().any(|known| known == path) {
+        missing.push(path.to_owned());
+    }
+    Ok(script)
 }
 
 /// The turn of `place` from `from`'s yaw, degrees counter-clockwise (Observed: the holdout's
@@ -2427,7 +2457,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 return Ok(None);
             }
             let script = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
-            let Some(row) = script.as_ref().and_then(SliceScript::creature_vitals) else {
+            let Some(row) = script.as_deref().and_then(SliceScript::creature_vitals) else {
                 return Ok(None);
             };
             if rows.iter().any(|(known, _)| known.vitals_id == row) {
@@ -2953,8 +2983,8 @@ mod tests {
     struct Slices(HashMap<String, Element>);
 
     impl SliceSource for Slices {
-        fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
-            Ok(self.0.get(path).cloned())
+        fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
+            Ok(self.0.get(path).cloned().map(Arc::new))
         }
     }
 
@@ -3364,7 +3394,7 @@ mod tests {
     }
 
     impl SliceSource for MovedSlices {
-        fn root(&mut self, path: &str) -> Result<Option<Element>, DungeonScriptsBuildError> {
+        fn root(&mut self, path: &str) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
             self.slices.root(path)
         }
 

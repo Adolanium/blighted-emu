@@ -362,7 +362,7 @@ impl CatacombTile {
     pub fn of(
         slice: &str,
         root: &Element,
-        root_of: impl Fn(&str) -> Option<Element>,
+        root_of: impl Fn(&str) -> Option<Arc<Element>>,
         asset_of: impl Fn(&str) -> Option<[u8; GUID_LEN]>,
         length_of: impl Fn(&str) -> f32,
     ) -> Result<Self, CatacombTilesError> {

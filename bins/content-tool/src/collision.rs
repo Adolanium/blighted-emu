@@ -60,8 +60,9 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS};
 use nw_content::town_props::{TownProps, TownPropsError};
@@ -367,8 +368,33 @@ pub enum CollisionError {
 
 /// Every pak entry by path.
 pub struct PakIndex {
-    paks: Vec<PathBuf>,
+    paks: Vec<IndexedPak>,
     entries: HashMap<String, (usize, PakEntry)>,
+}
+
+/// One pak of a [`PakIndex`].
+struct IndexedPak {
+    path: PathBuf,
+    /// The open pak that no worker reads now: an open reads the pak's whole entry list, so a
+    /// read of one entry after the other keeps it.
+    idle: Mutex<Option<PakArchive<File>>>,
+}
+
+impl IndexedPak {
+    /// Its idle open pak, else a new one.
+    fn take(&self) -> Result<PakArchive<File>, PakError> {
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        idle.map_or_else(|| PakArchive::open(&self.path), Ok)
+    }
+
+    /// Keeps `archive` for the next read.
+    fn give_back(&self, archive: PakArchive<File>) {
+        *self.idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(archive);
+    }
 }
 
 /// Entries read by one worker from one pak (our choice: few central-directory reads, many
@@ -391,6 +417,13 @@ impl PakIndex {
                 entries.entry(entry.path.clone()).or_insert((index, entry));
             }
         }
+        let paks = paks
+            .into_iter()
+            .map(|path| IndexedPak {
+                path,
+                idle: Mutex::default(),
+            })
+            .collect();
         Ok(Self { paks, entries })
     }
 
@@ -434,17 +467,21 @@ impl PakIndex {
             })
             .collect();
         in_parallel(&work, |(pak, entries)| {
-            let archive = PakArchive::open(&self.paks[*pak]);
-            match archive {
-                Ok(mut archive) => entries
-                    .iter()
-                    .map(|entry| {
-                        let read = archive
-                            .read(entry, &KrakenDecompressor)
-                            .map(|bytes| visit(&entry.path, bytes));
-                        (entry.path.clone(), read)
-                    })
-                    .collect::<Vec<_>>(),
+            let pak = &self.paks[*pak];
+            match pak.take() {
+                Ok(mut archive) => {
+                    let read = entries
+                        .iter()
+                        .map(|entry| {
+                            let read = archive
+                                .read(entry, &KrakenDecompressor)
+                                .map(|bytes| visit(&entry.path, bytes));
+                            (entry.path.clone(), read)
+                        })
+                        .collect::<Vec<_>>();
+                    pak.give_back(archive);
+                    read
+                }
                 Err(error) => {
                     let message = error.to_string();
                     entries
@@ -453,7 +490,7 @@ impl PakIndex {
                             (
                                 entry.path.clone(),
                                 Err(PakError::Io {
-                                    path: self.paks[*pak].clone(),
+                                    path: pak.path.clone(),
                                     source: std::io::Error::other(message.clone()),
                                 }),
                             )
@@ -483,7 +520,11 @@ impl PakIndex {
             .entries
             .get(path)
             .ok_or_else(|| CollisionError::Missing(path.to_owned()))?;
-        Ok(PakArchive::open(&self.paks[*pak])?.read(entry, &KrakenDecompressor)?)
+        let pak = &self.paks[*pak];
+        let mut archive = pak.take()?;
+        let read = archive.read(entry, &KrakenDecompressor);
+        pak.give_back(archive);
+        Ok(read?)
     }
 }
 
