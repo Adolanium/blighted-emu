@@ -30,9 +30,13 @@ const WAY_MAP_FILE: &str = "way-map.bin";
 /// The cost of a metre off the roads, in metres of road (Inferred: a player on foot follows a
 /// road that is not much longer).
 const OFF_ROAD_COST: f32 = 1.6;
-/// The cost of a metre of swimming, in metres of road (Inferred: a swimmer comes on at about a
-/// third of the speed of a run).
-const SWIM_COST: f32 = 4.0;
+/// How fast a player runs and swims, m/s (Observed: retail players run at 5.5, and
+/// `newchar-retail-2026-09-18` 1792695842170 ms swims at 3.0 with the forward key alone).
+const RUN_MPS: f32 = 5.5;
+const SWIM_MPS: f32 = 3.0;
+/// The cost of a metre of swimming, in metres of road: the time it takes beside a metre off the
+/// roads.
+const SWIM_COST: f32 = OFF_ROAD_COST * RUN_MPS / SWIM_MPS;
 /// The cost of a climb, in metres of road (Inferred: a player goes round when the way round is
 /// short).
 const CLIMB_COST_M: f32 = 15.0;
@@ -56,8 +60,9 @@ const LOOK_AHEAD_M: f32 = 4.0;
 /// How many points of its way after the last one the bot looks for its own place among.
 const POINTS_AHEAD: usize = 12;
 /// How long a bot may come no farther on its way before the cell ahead is closed, ms: longer
-/// than one round of the detour ([`crate::detour`]).
-const STUCK_ON_WAY_MS: u64 = 12_000;
+/// than one round of the detour ([`crate::detour`]), and shorter than the wait of the stop rule
+/// ([`crate::hang`]), so the bot tries a new way first.
+const STUCK_ON_WAY_MS: u64 = 7_000;
 
 /// A side of a door has its floor within this, m: nearer than the door itself (retail puts the
 /// player 3 m from it).
@@ -717,6 +722,39 @@ mod tests {
         let mut map = WayMap::new(CELL_M);
         map.put_chunk([0, 0], &cells);
         map
+    }
+
+    /// Land with 20 m of water between [`FROM`] and [`TO`], and a bridge over it on the row
+    /// `bridge`.
+    fn river(bridge: i32) -> WayMap {
+        let cells: Vec<Vec<Floor>> = cells_of([0, 0])
+            .map(|[column, row]| {
+                let kind = if (6..16).contains(&column) && row != bridge {
+                    GroundKind::Water
+                } else {
+                    GroundKind::Land
+                };
+                vec![Floor::at(FLOOR_M, kind).with_steps(u8::MAX)]
+            })
+            .collect();
+        let mut map = WayMap::new(CELL_M);
+        map.put_chunk([0, 0], &cells);
+        map
+    }
+
+    #[test]
+    fn a_bot_swims_where_the_way_over_land_takes_longer() {
+        const NEAR_BRIDGE: i32 = 5;
+        const FAR_BRIDGE: i32 = 10;
+        let swims = |bridge| {
+            let map = river(bridge);
+            find_way(&map, FROM, TO, &[]).iter().any(|point| {
+                let floors = map.floors(map.cell_at(point.place));
+                floors[0].kind == GroundKind::Water
+            })
+        };
+        assert!(!swims(NEAR_BRIDGE));
+        assert!(swims(FAR_BRIDGE));
     }
 
     #[test]
