@@ -390,6 +390,7 @@ fn tree_pose(
             creature.tag_state(&[], &tag_names)
         }),
         facing: mind.turned().then_some(mind.yaw()),
+        stood_up: mobs.stood_up(entity),
     })
 }
 

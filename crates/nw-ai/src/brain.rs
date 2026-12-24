@@ -229,6 +229,10 @@ pub trait World {
     /// spawns, on target `target_index` of an enclosing `ForEachTargetDecorator`): a leaf it
     /// cannot run fails, so that no tree goes on as if it had run.
     fn can_act(&self, kind: &NodeKind, target_index: Option<u32>) -> bool;
+    /// Whether the mob may start the CAGE action `action` now. One that already plays goes on.
+    fn can_play(&self, _action: &CageAction) -> bool {
+        true
+    }
     /// Whether the mob follows a patrol path (`SelectWaypointAction` advances it; Inferred: the
     /// action cannot plan without one, or every mob's Patrol sub-tree would take it).
     fn has_patrol(&self) -> bool;
@@ -1282,7 +1286,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 .and_then(Value::as_vec3)
                 .is_some(),
             NodeKind::Cage(cage) => {
-                cage.nav_ray_cast.check_at_execution || self.clearance(&cage.nav_ray_cast)
+                (cage.nav_ray_cast.check_at_execution || self.clearance(&cage.nav_ray_cast))
+                    && (self.state(slot).is_some()
+                        || self
+                            .task(&cage.task)
+                            .and_then(|task| self.cage_action(task))
+                            .is_none_or(|(_, action)| self.world.can_play(action)))
             }
             NodeKind::Navigation(nav) => {
                 (nav.cage.nav_ray_cast.check_at_execution || self.clearance(&nav.cage.nav_ray_cast))
