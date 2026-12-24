@@ -52,7 +52,7 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
         instance_spawns: instance_spawns(&config, &level, &content_dir)?,
         ..level.content.quest_guide.clone()
     };
-    let mut world = offline_world(&config, &level)?;
+    let mut world = offline_world(&config, &level, false)?;
     let lower_only = only.map(str::to_lowercase);
     let quests: Vec<(String, String)> = level
         .content
@@ -131,20 +131,26 @@ pub(crate) fn offline_slot() -> Result<SimSlot, RunError> {
 }
 
 /// A world of `level` under `config` that runs offline: a sim of its own, with no database and
-/// no bus (the quest walk's).
-pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
+/// no bus (the quest walk's). Its mobs walk by the walk map when `walk_map` is on.
+pub(crate) fn offline_world(
+    config: &SimConfig,
+    level: &LoadedLevel,
+    walk_map: bool,
+) -> Result<SimWorld, RunError> {
     let (settings, combat, spawn_ai) = world_parts(config, level)?;
     let me = offline_slot()?;
+    let ground = level.world_ground(walk_map);
     let mut world = SimWorld::new(
         settings,
         WorldIds::random(START_MS).map_err(RunError::WorldIds)?,
-        level.ground.clone(),
+        ground.ground,
         me,
         combat,
         Arc::clone(&level.content),
     );
     world.set_mob_ai(spawn_ai);
-    world.set_mob_ground(level.mob_ground.clone());
+    world.set_entity_states(ground.entity_states);
+    world.set_mob_ground(ground.mob_ground);
     world.set_design(&level.design);
     Ok(world)
 }
@@ -508,7 +514,7 @@ pub(crate) mod tests {
                     .expect("level"),
             )
         }));
-        let world = offline_world(&config, &level).expect("world");
+        let world = offline_world(&config, &level, false).expect("world");
         (config, level, world)
     }
 

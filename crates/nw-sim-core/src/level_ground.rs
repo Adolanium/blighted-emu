@@ -20,7 +20,8 @@ use nw_content::layout::ContentLayout;
 use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::{
-    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex, RestTops,
+    CollisionIndex, EntityStates, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex,
+    RestTops,
 };
 use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
@@ -123,6 +124,16 @@ impl<T: Ground> LevelGround<T> {
     pub fn with_roads(self, roads: Arc<RoadMap>) -> Self {
         Self {
             roads: Some(roads),
+            ..self
+        }
+    }
+
+    /// The same ground whose stated solids stand by `states`
+    /// ([`CollisionIndex::with_entity_states`]).
+    #[must_use]
+    pub fn with_entity_states(self, states: Arc<EntityStates>) -> Self {
+        Self {
+            collision: Arc::new(self.collision.with_entity_states(states)),
             ..self
         }
     }

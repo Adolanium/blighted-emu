@@ -14,14 +14,15 @@ use std::collections::BTreeMap;
 use nw_content::generated::MountTypeData;
 use nw_content::mounts::MountSurface;
 use nw_formats::objectstream::lowercase_crc32;
+use serde::{Deserialize, Serialize};
 
 use super::MachineError;
-use super::components::flag;
+use super::components::{flag, is_set};
 use super::extras::tell;
 use super::machine::{Arguments, Machine, Returned};
 use super::player::PlayerHost;
 use super::steps::StepAction;
-use super::value::{Address, DWORD, QWORD, Value};
+use super::value::{Address, BYTE, DWORD, QWORD, Value};
 use crate::character::MountNow;
 
 /// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
@@ -40,8 +41,8 @@ const KIND: (i64, u64) = (0x78, 0x1_438e_c770);
 /// `FUN_1438edeb0`).
 const DASHING: (i64, u64) = (0xa0, 0x1_438e_f080);
 /// Slot `0xa8`: (interface, on): the script starts or ends the dash (ctx `0x1658`
-/// `FUN_1448a00a0`). The server's mount dashes by the same rule of its own, the dash key and the
-/// stamina, and [`DASHING`] reads that back.
+/// `FUN_1448a00a0`). It writes the bit that [`DASHING`] reads (`FUN_1438ff350`), so the speed
+/// changes with the script's own record.
 const SET_DASH: (i64, u64) = (0xa8, 0x1_438f_f350);
 /// Slot `0xb0`: it walks.
 const WALKING: (i64, u64) = (0xb0, 0x1_438e_f2f0);
@@ -105,6 +106,8 @@ pub(super) const METHODS: &[(i64, u64)] = &[
 
 /// The argument of [`LEAVE`] with the reason.
 const LEAVE_REASON: usize = 1;
+/// The argument of [`SET_DASH`] that turns the dash on.
+const SET_DASH_ON: usize = 1;
 
 /// The map from a column's name to its value in a type row (ctx `0x1548` `FUN_144894eb0`): the
 /// mask of the buckets, and the buckets (each a count and its first node). The server's rows
@@ -221,7 +224,7 @@ fn rider_columns(row: &MountTypeData) -> [(&'static str, &String); 23] {
 }
 
 /// The rows of a player's mount on the host.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct MountRows {
     /// Each type's row, once the script asked for it.
     types: BTreeMap<u32, Address>,
@@ -346,7 +349,26 @@ pub(super) fn answer(
             return Some(paid.map(|paid| tell(machine, paid)));
         }
         _ if function == DASHING.1 => flag(now.is_some_and(|now| now.dashing)),
-        _ if function == SET_DASH.1 => Returned::integer(Value::Bits(0)),
+        _ if function == SET_DASH.1 => {
+            let on = match arguments.integers[SET_DASH_ON]
+                .part(0, BYTE)
+                .and_then(is_set)
+            {
+                Ok(on) => on,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(now) = machine
+                .host
+                .components
+                .state
+                .mount
+                .as_mut()
+                .and_then(|mount| mount.now.as_mut())
+            {
+                now.dashing = on;
+            }
+            return Some(Ok(tell(machine, StepAction::MountDash(on))));
+        }
         _ if function == WALKING.1 => flag(mount.is_some_and(|mount| mount.walking)),
         _ if function == MADE_TO_WALK.1 || function == AREA_WALK.1 => flag(false),
         _ if function == TYPE_ROW.1 => {
@@ -569,7 +591,7 @@ mod local_data_tests {
     fn a_player_with_no_mount_reads_none() {
         let (mut machine, objects) = player();
         give(&mut machine, &objects, PlayerState::default());
-        let not_read = [STAMINA.0, SUMMON.0, LEAVE.0];
+        let not_read = [STAMINA.0, SUMMON.0, LEAVE.0, SET_DASH.0];
         for (slot, _) in METHODS.iter().filter(|(slot, _)| !not_read.contains(slot)) {
             assert_eq!(
                 asks(&mut machine, &objects, *slot).bits().unwrap(),

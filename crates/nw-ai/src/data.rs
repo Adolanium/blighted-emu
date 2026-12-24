@@ -531,7 +531,7 @@ pub struct FragmentVariant {
     pub length: FragmentLength,
     /// Its procedural clips (`CAGE-Damage`, `CAGE-RangedAttack`, `Homing`, ...).
     pub windows: Vec<ProcWindow>,
-    /// The root motion of its main animation over its length (the skeleton root's ground-plane
+    /// The root motion of its animations over its length (the skeleton root's ground-plane
     /// offset from its place at the start, in the mob's frame then: right, forward; no
     /// multiplier), for an entry of an action with a [`CageAction::motion_multiplier`] whose
     /// root moves; `None` else.

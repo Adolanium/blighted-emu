@@ -312,6 +312,10 @@
           "proof": "tests",
           "checks": [
             {
+              "check": "A player's own movement goes on over a map border as it was (2026-12-23, tests): the running script, its horse and its speed travel with the player. Before, the script started again on the new sim, and the client was pulled back by up to 3.3 m (live 2026-12-23).",
+              "proof": "tests"
+            },
+            {
               "check": "1,000 bots cross cell borders.",
               "proof": "bots"
             },
@@ -505,6 +509,10 @@
           "name": "Layers and the map cut",
           "proof": "tests",
           "checks": [
+            {
+              "check": "A gather object near a border has one state on both sides, and one state per layer (2026-12-23, tests): one player at a time uses it, and it goes and comes back for everyone at once. `content-tool map-cut` lists the real objects that stand near a border.",
+              "proof": "tests"
+            },
             {
               "check": "The map is cut into connected blocks with short borders in quiet land, from the real roads, settlements, quest places and spawns (`content-tool map-cut`); it replaces the column stripes. `--check` prints each border, what it passes and the smallest way from a town to a border. On the real map (2026-12-22): 16 blocks, and no border nearer than 300 m to a settlement.",
               "proof": "tests"
@@ -1990,6 +1998,34 @@
             },
             {
               "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Not proved on a real ticket: no capture or log holds one.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player on foot steps onto an object only where the client finds a step-up (2026-12-23, tests). Before, a runner who touched a wall with a low rim was put 0.48 m up on it, while the client slid along it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player on foot goes up an edge of up to 0.4 m bit by bit as it walks or jumps against it, and slides along a higher one until its step-up animation starts (2026-12-24, tests). The height is read from the client's records of the live test. Before, the server put the body up to 0.65 m higher in one input record, and stopped it at a low edge in a jump.",
+              "proof": "tests"
+            },
+            {
+              "check": "A step-up starts on a rock face that leans back, up to 30 degrees from upright (2026-12-24, tests; the client's own limits). Before, the server found no step-up there, slid down the rock or jumped, and the player's jump animation broke.",
+              "proof": "tests"
+            },
+            {
+              "check": "An attack's lunge ends at the attack's own distance from its target (2026-12-24, tests). Before, the server stopped it 1.2 m too early and pulled the player back.",
+              "proof": "tests"
+            },
+            {
+              "check": "The angle test of a sprint's turn with a drawn weapon uses the client's own rough arithmetic and rotation (2026-12-24, tests of the arithmetic). Not proven: a change from a diagonal to the other side is at the limit of that test. The server can still turn there when the client does not, which pulls the player back by about 1 m.",
+              "proof": "tests"
+            },
+            {
+              "check": "After an attack's sprint delay the sprint starts in the same input record as on the client (2026-12-24, tests). Before, the server started it one record early.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's body meets a mob where the client still shows the mob, 0.2 s after its place on the server (2026-12-23, tests). The time is our own choice from the client's records of the live test. Before, a mob that lunged pulled the player by up to 0.66 m.",
               "proof": "tests"
             }
           ]
@@ -3611,6 +3647,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob starts a shot, or a spell aimed at its target, only at a target inside its combat vision, for most mobs 30 m (2026-12-23, tests). This is what the longest hits in the retail recordings show. Before, a pistoleer hit a rider 97.6 m away (live 2026-12-23).",
+              "proof": "tests"
+            },
+            {
               "check": "Since 2026-11-10 (tests only): world events start and track players by the encounter's own detection volume (box, sphere, cylinder or capsule; 559 encounters have one), a stage that waits for a start object spawns it and ends when a player gathers it (44 start object slices from retail captures), and players near an event get its root entity with the event's status and each stage's status history, as retail sends them (240 of the 329 open world encounters; the other 89 slices are in no retail capture).",
               "proof": "tests"
             },
@@ -3853,6 +3893,10 @@
             {
               "check": "Mob steps stop at the players' bodies (2026-12-12, tests): a mob's move, strafe and root motion stop where its body meets a near player's body at its height, not only its target's. Live 2026-12-12 swordsmen strafed to 0.30 m of the player's middle and most fight pull-backs put the player back into the swordsman; retail keeps the player outside (p1 0.34 m beyond the body).",
               "proof": "tests"
+            },
+            {
+              "check": "A withered swarmancer calls one beetle with each of its command attacks, as in the Lost Legacy trial (2026-12-23, tests): it comes 1.5 m beside the swarmancer, takes no hits while it stands up, charges once and is gone. The times are the ones of the retail recordings. Before, no beetle came.",
+              "proof": "tests"
             }
           ]
         },
@@ -3944,6 +3988,10 @@
           "name": "Corpses",
           "proof": "tests",
           "checks": [
+            {
+              "check": "A dead mob stays down (2026-12-23, tests): the server always sends the last moment of the death animation once. Before, about every other corpse of some kinds (seen live on wolves) missed it, got up and fell again.",
+              "proof": "tests"
+            },
             {
               "check": "Retail times per creature.",
               "proof": "tests"
@@ -4309,7 +4357,15 @@
               "proof": "tests"
             },
             {
-              "check": "After the cannons fire, a player walks into the cave through the north wall's gap and out through the south wall's gap; a wall that comes back on a player moves the player out of it",
+              "check": "The Fire Cannon of a cave wall shoots a cannonball that the players near it see (2026-12-24, tests). The start of the timeline, the shot, the ball's state and the place where it hits are checked against retail recordings of four cannons. For the two other cannons on the map the ball's way comes from the game's files alone. Not done: whether the ball hurts a player is not known, so it hurts nobody.",
+              "proof": "tests"
+            },
+            {
+              "check": "After the cannons fire, a player walks into the cave through the north wall's gap and out through the south wall's gap. Played live on 2026-12-23 with a map border through the cave: the two cannons were fired on two different sims, and no wall held the player. An earlier run that day failed there, because the second sim never heard of the shot.",
+              "proof": "live"
+            },
+            {
+              "check": "The cave works standing, crouched and crawling; a wall that comes back on a player moves the player out of it; a player who arrives inside a solid is moved out; a second player sees the same wall and can use the cannon after it grows back.",
               "proof": "tests"
             },
             {
@@ -5588,6 +5644,10 @@
             },
             {
               "check": "A dismount does not end a quick course, and a course starts only within 180 m of its Start node (2026-12-17, tests). Bug (live 2026-12-17, Dogma Tour): a mob knocked the rider off the mount mid course; the server ended the course and started it again at the next mount, 1,180 m past the Start, so the finish did nothing. In two retail rides the rider got off mid course, mounted again and still finished; in 72 retail course starts the course went active at most 171 m before the Start hit. Only the course's time ends it now, and hits count while the player rides. Whether retail counts a hit on foot is Unknown. Not seen live.",
+              "proof": "tests"
+            },
+            {
+              "check": "A horse jumps, dashes and goes over low fences, curbs, crates and rocks as the client's own horse does (2026-12-23, tests against the client's records). Before, the server's horse jumped 1.0 m high in place of 1.8 m, stood before a low solid that the client went over (up to 1.1 m apart), and began and ended its dash a record early (0.11 m apart). Not done: at an edge under 0.4 m the client's horse loses a part of its speed for a moment, the server's does not.",
               "proof": "tests"
             }
           ]
@@ -7208,7 +7268,8 @@
   ],
   "nextSteps": [
     "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
-    "**Live test of the Fire Cannon walls (2026-12-21):** rebuild the level collision of every level (`content-tool collision`, collision file version 8), then the sim. Fire both cannons of A Most Mysterious Tablet: the walls should open about 2.5 s after the fire. Walk in through the north wall and out through the south wall. Stand in a gap until about 30 s after the fire: the player should be moved to the point beside the wall just before it closes, never held in it. Chop a tree: its stump should block the player as on retail.",
+    "**The rest of the Fire Cannon cave (2026-12-23):** one player went in and out live. Still to play: go in and out standing, crouched and prone. Stand in a gap until the wall comes back: the player should be moved to the point beside it, never held in it. A second player on the other side of the wall should see the same wall and should be able to use the cannon after it grows back. Chop a tree: its stump should block the player as on retail.",
+    "**Live test of the play fixes of 2026-12-23:** ride a horse over a map border at full speed: no pull back. Ride away from a pistoleer: its shots should stop soon after 30 m. Kill some wolves: the bodies should stay down. Open the layer list: one player should read as one player.",
     "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool world` (world file version 11) and `content-tool design`, then `content-tool mob-prefabs` (with the captures), `content-tool creature-animations` and `content-tool ai-data` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors, the Season 2 sulfur elemental waves, the laser beams of the Holdout chamber and of Everfall, and the falling axes and fire pits of the catacombs.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
@@ -7359,6 +7420,7 @@
   ],
   "done": [
     "**All content from your own install (2026-12-23, tests only):** `just content` now builds every table the servers read from the host's own client and their own `Server.pak`. The servers compute what was a list of seen values before: breach difficulty, the state of gates and level objects, the waves of an invasion, the upgrades of a fort, town props by station tier, elite mob buffs and the tutorial's objects. The test samples that came from recordings are gone from the tree.",
+    "**Fixes from a live play (2026-12-23):** the Fire Cannon cave walls now have one state on both sides of a map border; a player's movement goes on unchanged over a border; a stop in the game's own movement script now stops the body at once on the server too; mobs no longer shoot at targets far outside their sight; dead mobs stay down; long waits of the server when many inputs come at once are split between players. The cave was played live once, in and out; the rest has tests only.",
     "**Fire Cannon walls and other state solids (2026-12-21):** the walls of A Most Mysterious Tablet now open on the server after the cannon fires, so a player can walk into and out of the cave, and they close again when the cannon grows back. A wall that comes back on a player moves the player out instead of holding it. The same rule now holds for every level solid that belongs to one state of its object (gather nodes, doors, barriers, swap slices), for players and mobs. A player set down inside a solid (a respawn, a login, a script move) now lands on the nearest free place. The walls now open and close at the cannon timeline's own times, and a player in the gap goes to the cannon's own teleport point. Tree, mineral and plant stumps of the game's variant rows now stand after a harvest. The mobs' walk map no longer lets a mob stand deep inside a closed wall. Tests only; not played live yet.",
     "**Mob looks from slices (2026-12-20):** a mob kind that no capture showed now gets its spawn card and members from its creature slice in the game data, so the client can show it. The rule matches retail cards on most captured kinds. Tests only; not seen live yet.",
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
@@ -7759,5 +7821,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-24",
-  "lastCommit": "b9f4dcbe"
+  "lastCommit": "dfad613e"
 }

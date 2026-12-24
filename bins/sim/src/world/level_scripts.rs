@@ -471,7 +471,7 @@ impl SimWorld {
                         .filter(|(_, has)| *has)
                         .map(|(status, _)| status)
                         .collect(),
-                    effects: held_status_effects(&player.status_effects, rules)
+                    effects: held_status_effects(&player.status_effects, rules, None)
                         .into_iter()
                         .map(|held| held.id)
                         .collect(),

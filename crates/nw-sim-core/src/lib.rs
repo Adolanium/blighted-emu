@@ -17,6 +17,7 @@ pub mod hit_tests;
 pub mod interest;
 pub mod level_ground;
 pub mod map_cut;
+mod mount_ride;
 pub mod movement;
 pub mod new_player;
 mod round_bottom;
@@ -35,7 +36,8 @@ pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, wa
 pub use camera_check::CameraView;
 pub use cells::{CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, level_bounds};
 pub use character::{
-    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, landing_place, out_of_solid,
+    CapsuleShape, Character, CharacterInput, Intent, MountPace, MountPaces, Posture,
+    is_deep_in_solid, landing_place, out_of_solid,
 };
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,

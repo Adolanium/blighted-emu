@@ -1562,7 +1562,7 @@ impl SimWorld {
             return BTreeSet::new();
         };
         let player = &mut *player;
-        let held = held_status_effects(&player.status_effects, &self.content.status_effects);
+        let held = held_status_effects(&player.status_effects, &self.content.status_effects, None);
         if let Err(error) = player.script.ask_conditions(held) {
             tracing::error!(player = player.number, %error, "player script condition stopped");
             return BTreeSet::new();

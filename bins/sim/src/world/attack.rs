@@ -2433,7 +2433,8 @@ impl SimWorld {
     /// (`AICharacterCollider_*` filters block the player's, `default.collisionfilters`), and in
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
-    /// swings along the client's view swept the air behind the mob.
+    /// swings along the client's view swept the air behind the mob. Each body stands where the
+    /// player's client shows the mob ([`super::mob_trail::MobTrails::shown`]).
     pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<(u64, CharacterBody)> {
         // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
         // `at` from the place grid (not every awake mob).
@@ -2445,6 +2446,7 @@ impl SimWorld {
         living.extend(self.mobs.living_awake_near(at));
         living
             .into_iter()
+            .map(|(mob, place)| (mob, self.mob_trails.shown(mob).unwrap_or(place)))
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
                 let body = self
@@ -7681,6 +7683,33 @@ pub(super) mod tests {
         let behind = f64::from(hit_from(FACING_AWAY));
         let front = f64::from(hit_from(FACING_TOWARD));
         assert!(behind > front, "behind {behind}, front {front}");
+    }
+
+    /// A mob that lunges stops the player's body where the client still shows the mob, and not
+    /// where it went since (client trace of 2026-12-23, record 7976: 0.66 m off).
+    #[test]
+    fn a_player_s_body_meets_a_mob_where_its_client_shows_it() {
+        const LUNGE_M: f32 = 1.0;
+        const TICK_MS: u64 = 33;
+        let mut world = awake_fight_at(MOB_X + 2.0);
+        let mob = mob_entity(0);
+        let now = world.mobs.get(mob).expect("the mob").position;
+        let before = Position {
+            x: now.x + LUNGE_M,
+            ..now
+        };
+        let mut met = |trail: &[Position]| {
+            world.mob_trails = Default::default();
+            for (at, tick) in trail.iter().zip(0..) {
+                world
+                    .mob_trails
+                    .record(NOW + tick * TICK_MS, std::iter::once((mob, *at)));
+            }
+            let (_, body) = world.character_bodies_near(now)[0];
+            body.x
+        };
+        assert!((met(&[before, now]) - before.x).abs() < f32::EPSILON);
+        assert!((met(&[now; 10]) - now.x).abs() < f32::EPSILON, "it came");
     }
 
     #[test]

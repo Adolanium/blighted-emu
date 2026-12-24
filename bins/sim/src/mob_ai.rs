@@ -37,6 +37,9 @@
 //!   fallback or the slice config (for example `Leash_Time_Limit`: the cvar values are Unknown,
 //!   so the leash takes the branch without a time limit).
 
+mod aimed_shot;
+mod called_beetle;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1421,7 +1424,7 @@ pub struct Thought {
     /// The encounter events its tree sent (`EncounterEventDecorator`), for the encounter that
     /// spawned it (dungeon scripts).
     pub encounter_events: Vec<NameId>,
-    /// The mobs its tree spawned (`ExecuteSpawn`).
+    /// The mobs its tree spawned (`ExecuteSpawn`) or its attack called ([`called_beetle`]).
     pub summons: Vec<Summon>,
     /// The slice triggers its tree and its CAGE actions ran (`TriggerEntity`): each goes to
     /// its clients as a 3135 (oquests triggers note, section 1.3).
@@ -1506,8 +1509,8 @@ impl Others<'_> {
     };
 }
 
-/// A tree's `ExecuteSpawn`: `count` mobs of creature slice `asset` at `at` (the node's
-/// `TargetPosBlackboardKey`), else at the summoner.
+/// A tree's `ExecuteSpawn` or an attack's call: `count` mobs of creature slice `asset` at `at` (the
+/// node's `TargetPosBlackboardKey`), else at the summoner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summon {
     /// The creature slice asset (`Slice`).
@@ -1516,6 +1519,20 @@ pub struct Summon {
     pub count: u32,
     /// Where they spawn; `None`: at the summoner.
     pub at: Option<Position>,
+}
+
+impl Summon {
+    /// The summon with its place on the floor of `ground` there.
+    #[must_use]
+    pub fn on_the_floor(self, ground: &dyn Ground) -> Self {
+        Self {
+            at: self.at.map(|at| Position {
+                z: ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z),
+                ..at
+            }),
+            ..self
+        }
+    }
 }
 
 /// The surroundings of a mob in one step.
@@ -4481,6 +4498,10 @@ impl TreeMind {
                     let tags = self.brain.tags();
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, now_ms);
+                    let turn = || self.state.picks.unit();
+                    thought
+                        .summons
+                        .extend(called_beetle::called(ai, task, at, turn));
                     // The action's `TriggerEntity` activities run as it starts, each when the
                     // conditions of its branches hold.
                     if let Some(cage) = ai.data().cage_actions.get(action as usize) {
@@ -5122,6 +5143,11 @@ impl View<'_> {
 }
 
 impl World for View<'_> {
+    fn can_play(&self, action: &CageAction) -> bool {
+        self.target.is_none_or(|target| target.visible)
+            || !aimed_shot::aims_at_target(self.ai, action)
+    }
+
     fn now_ms(&self) -> u64 {
         self.now_ms
     }

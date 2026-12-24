@@ -299,6 +299,18 @@ impl EntityStates {
         }
     }
 
+    /// The states of the same entity parts, each healthy, for one more world on the level: what
+    /// a harvest turns in one world stays in that world.
+    #[must_use]
+    pub fn fresh(&self) -> Self {
+        Self {
+            parts: self.parts.clone(),
+            depleted: self.parts.iter().map(|_| AtomicBool::new(false)).collect(),
+            areas: self.areas.clone(),
+            timelines: self.timelines.clone(),
+        }
+    }
+
     /// The places in `parts` of the parts of `entity`.
     fn slots_of(&self, entity: u64) -> std::ops::Range<usize> {
         let start = self.parts.partition_point(|(id, _)| *id < entity);
@@ -320,6 +332,15 @@ impl EntityStates {
                 SliceState::Healthy
             }
         })
+    }
+
+    /// The box of the bodies of each part that a timeline turns (a cannon's wall).
+    pub fn timed_areas(&self) -> impl Iterator<Item = &Bounds> {
+        self.parts
+            .iter()
+            .zip(&self.areas)
+            .filter(|((_, part), _)| *part != HARVEST_PART)
+            .map(|(_, area)| area)
     }
 
     /// Puts every part of level entity `entity` (by its GDE id) in `state`: the box of the parts
@@ -583,8 +604,8 @@ pub struct WorldTriangles {
 #[derive(Debug, Clone, Default)]
 pub struct CollisionIndex {
     shapes: Arc<Shapes>,
-    bodies: Vec<PlacedBody>,
-    grid: BoxGrid,
+    bodies: Arc<Vec<PlacedBody>>,
+    grid: Arc<BoxGrid>,
     states: Arc<EntityStates>,
 }
 
@@ -746,9 +767,19 @@ impl CollisionIndex {
         let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
         Self {
             shapes,
-            bodies,
-            grid,
+            bodies: Arc::new(bodies),
+            grid: Arc::new(grid),
             states,
+        }
+    }
+
+    /// The same bodies, shared and not copied, that stand by `states` ([`EntityStates::fresh`]
+    /// of this index's own).
+    #[must_use]
+    pub fn with_entity_states(&self, states: Arc<EntityStates>) -> Self {
+        Self {
+            states,
+            ..self.clone()
         }
     }
 
@@ -2688,6 +2719,8 @@ mod tests {
         assert_eq!(states.set(CANNON, SliceState::Depleted), None, "no change");
         assert_eq!(floors(&level), [false, true]);
         assert_eq!(floors(&mobs), [false, true]);
+        let other_layer = level.with_entity_states(Arc::new(states.fresh()));
+        assert_eq!(floors(&other_layer), [true, false], "a world of its own");
         assert!(level.raycast([10.0, -5.0, 1.0], [10.0, 5.0, 1.0]).is_none());
         assert!(!level.contains([10.0, 0.0, 1.0]));
         states.set(CANNON, SliceState::Healthy);

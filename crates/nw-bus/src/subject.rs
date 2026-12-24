@@ -71,6 +71,12 @@ pub fn sim_block(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.block")
 }
 
+/// Sim to the sims beside it on its layer: how the gather nodes near them stand
+/// ([`crate::NodeNews`]).
+pub fn sim_nodes(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.nodes")
+}
+
 /// Director to sim, request/reply: take a player.
 pub fn sim_admit(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.admit")

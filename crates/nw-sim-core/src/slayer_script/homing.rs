@@ -16,7 +16,6 @@ use super::steps::HomingStep;
 use crate::among::CharacterBody;
 use crate::character::{ScriptedStep, wrap_angle, yaw_axes};
 use crate::steering::yaw_gap;
-use crate::tracking::HOMING_STOP_GAP_M;
 
 /// The frame rate an exponential turn counts in (`_DAT_14808c56c`).
 const EXPONENTIAL_FRAME_RATE: f32 = 30.000_028;
@@ -143,17 +142,19 @@ impl HomingRun {
         .or(self.target);
     }
 
-    /// Turns and moves the step `asked` of the body `body` in a record of `frame_s` seconds, with
-    /// the target `locked` of the player's lock and the bodies `bodies` around it. Once it moved
-    /// by time, the clip and the keys move the body no more until the step ends, there or not
-    /// (`FUN_14460af50`: while `+0x184` is above 0).
+    /// Turns and moves the step `asked` of the body `body`, with the target `locked` of the
+    /// player's lock and the bodies `bodies` around it, in a record that takes its layer `layer_s`
+    /// seconds on: its times are the layer's, with the layer's speed (`FUN_144893e70`, which
+    /// `FUN_14460b180`, `FUN_14460b370` and `FUN_144620bd0` ask). Once it moved by time, the clip
+    /// and the keys move the body no more until the step ends, there or not (`FUN_14460af50`:
+    /// while `+0x184` is above 0).
     #[must_use]
     pub fn drive(
         &mut self,
         asked: ScriptedStep,
         body: HomingBody,
         (locked, bodies): (Option<u64>, &[Target]),
-        frame_s: f32,
+        layer_s: f32,
     ) -> ScriptedStep {
         let asked = if self.moved_s > 0.0 {
             ScriptedStep {
@@ -176,7 +177,7 @@ impl HomingRun {
             // With no target it can still turn to the keys' way; it moves to targets only.
             let falls_back = self.step.falls_back_to_input;
             let yaw = if falls_back {
-                self.turn(asked.yaw, self.way_rad, frame_s)
+                self.turn(asked.yaw, self.way_rad, layer_s)
             } else {
                 asked.yaw
             };
@@ -188,19 +189,18 @@ impl HomingRun {
         if distance <= CLOSE {
             return asked;
         }
-        let yaw = self.turn(asked.yaw, (-to[0]).atan2(to[1]), frame_s);
+        let yaw = self.turn(asked.yaw, (-to[0]).atan2(to[1]), layer_s);
         if !self.step.moves || self.arrived {
             return ScriptedStep { yaw, ..asked };
         }
         let by_time = self.step.velocity_mps <= 0.0;
-        let gap = target.radius_m + HOMING_STOP_GAP_M + self.step.stop_distance_m;
-        let goal = self.goal(at, middle, distance, gap);
+        let goal = self.goal(at, middle, distance, self.step.stop_distance_m);
         let left = [goal[0] - at[0], goal[1] - at[1]];
         let left_m = left[0].hypot(left[1]);
         let move_m = if by_time {
-            self.by_time(at, goal, frame_s)
+            self.by_time(at, goal, layer_s)
         } else if left_m > CLOSE {
-            let share = (self.step.velocity_mps * frame_s / left_m).min(1.0);
+            let share = (self.step.velocity_mps * layer_s / left_m).min(1.0);
             left.map(|part| part * share)
         } else {
             [0.0; 2]
@@ -220,7 +220,8 @@ impl HomingRun {
         }
     }
 
-    /// Where the body goes: `gap` metres before the target's middle line, its own place when it
+    /// Where the body goes: `gap` metres before the target's middle line, whatever the radius of
+    /// either body (`FUN_14460af50`), its own place when it
     /// is nearer, and no farther from its start than [`HomingStep::most_distance_m`].
     fn goal(&self, at: [f32; 2], middle: [f32; 2], distance: f32, gap: f32) -> [f32; 2] {
         if distance <= gap {
@@ -245,8 +246,8 @@ impl HomingRun {
 
     /// The move of a record by time: the smooth step `(3 - 2t)t²` of the way from the start to
     /// `goal`, at most the whole [`HomingStep::most_distance_m`] over the duration a second.
-    fn by_time(&mut self, at: [f32; 2], goal: [f32; 2], frame_s: f32) -> [f32; 2] {
-        self.moved_s += frame_s;
+    fn by_time(&mut self, at: [f32; 2], goal: [f32; 2], layer_s: f32) -> [f32; 2] {
+        self.moved_s += layer_s;
         let duration_s = self.step.duration_s;
         let time = if duration_s > 0.0 {
             (self.moved_s / duration_s).min(1.0)
@@ -260,16 +261,16 @@ impl HomingRun {
         if self.step.most_distance_m <= 0.0 || duration_s <= 0.0 {
             return step;
         }
-        let most_m = self.step.most_distance_m / duration_s * frame_s;
+        let most_m = self.step.most_distance_m / duration_s * layer_s;
         if step_m <= most_m {
             return step;
         }
         step.map(|part| part * most_m / step_m)
     }
 
-    /// The yaw `from` turned toward `to` for `frame_s` seconds. It stops once it is there, but
+    /// The yaw `from` turned toward `to` for `layer_s` seconds. It stops once it is there, but
     /// for [`HomingStep::turns_on`].
-    fn turn(&mut self, from: f32, to: f32, frame_s: f32) -> f32 {
+    fn turn(&mut self, from: f32, to: f32, layer_s: f32) -> f32 {
         if self.turned {
             self.yaw = from;
             return from;
@@ -278,9 +279,9 @@ impl HomingRun {
         let rate = self.step.turn_rate;
         let most = if self.step.exponential {
             let kept = (1.0 - rate).clamp(0.0, 1.0);
-            (1.0 - kept.powf(frame_s * EXPONENTIAL_FRAME_RATE)) * gap.abs()
+            (1.0 - kept.powf(layer_s * EXPONENTIAL_FRAME_RATE)) * gap.abs()
         } else {
-            (rate * frame_s).to_radians()
+            (rate * layer_s).to_radians()
         };
         let turn = gap.clamp(-most, most);
         self.turned = turn.abs() <= CLOSE && !self.step.turns_on;
@@ -297,6 +298,7 @@ mod tests {
     const REACH_M: f32 = 5.0;
     const DURATION_S: f32 = 0.3;
     const RADIUS_M: f32 = 0.4;
+    const STOP_M: f32 = 1.2;
     const REST: ScriptedStep = ScriptedStep {
         move_m: [0.0; 2],
         yaw: 0.0,
@@ -319,7 +321,7 @@ mod tests {
             height_weight: 0.0,
             cone_width_m: 0.0,
             moves: true,
-            stop_distance_m: 0.0,
+            stop_distance_m: STOP_M,
             duration_s: DURATION_S,
             velocity_mps: 0.0,
             most_distance_m: 0.0,
@@ -376,13 +378,14 @@ mod tests {
         HomingRun::new(step, body, 0.0)
     }
 
-    /// The body goes to a target in reach and stops before its capsule, turned to it.
+    /// The body goes to a target in reach and stops at the clip's distance from its middle, turned
+    /// to it.
     #[test]
     fn it_takes_the_body_to_its_target() {
         let target = foe(1.0, 3.0);
         let (at, yaw) = play(from_rest(step()), &[(1, target)]);
         let left = (target.x - at[0]).hypot(target.y - at[1]);
-        assert!((left - RADIUS_M - HOMING_STOP_GAP_M).abs() < 0.01, "{at:?}");
+        assert!((left - STOP_M).abs() < 0.01, "{at:?}");
         assert!((yaw - (-1.0_f32).atan2(3.0)).abs() < 0.01, "{yaw}");
     }
 
@@ -398,7 +401,53 @@ mod tests {
         };
         let (at, _) = play_with(from_rest(step()), clip, &[(1, target)]);
         let left = target.y - at[1];
-        assert!((left - RADIUS_M - HOMING_STOP_GAP_M).abs() < 0.01, "{at:?}");
+        assert!((left - STOP_M).abs() < 0.01, "{at:?}");
+    }
+
+    /// the client's own places in a lunge of the void gauntlet's heavy attack (client trace of
+    /// 2026-12-24, records 2615 to 2621): it ends 1 m from the mob's middle, and its time is the
+    /// attack layer's, slower than the records. ours ended 2.2 m from the mob
+    #[test]
+    fn a_lunge_goes_as_the_client_s() {
+        const CLOSE_M: f32 = 0.02;
+        const START: [f32; 2] = [7776.906, 3573.032];
+        const MOB: [f32; 2] = [7775.336, 3576.029];
+        /// how far each record took the layer on, s, and where the client was after it
+        const RECORDS: [(f32, [f32; 2]); 7] = [
+            (0.033_33, [7776.824, 3573.188]),
+            (0.027_04, [7776.662, 3573.492]),
+            (0.026_88, [7776.454, 3573.889]),
+            (0.026_88, [7776.229, 3574.313]),
+            (0.026_88, [7776.021, 3574.702]),
+            (0.033_33, [7775.843, 3575.044]),
+            (0.033_33, [7775.795, 3575.132]),
+        ];
+        let lunge = HomingStep {
+            stop_distance_m: 1.0,
+            duration_s: 0.2,
+            most_distance_m: 4.25,
+            radius_m: 3.75,
+            ..step()
+        };
+        let body = |at: [f32; 2]| HomingBody {
+            at: [at[0], at[1], 0.0],
+            input_way_rad: None,
+        };
+        let yaw = (START[0] - MOB[0]).atan2(MOB[1] - START[1]);
+        let mut run = HomingRun::new(lunge, body(START), yaw);
+        let mut at = START;
+        for (layer_s, client) in RECORDS {
+            let bodies = [(1, foe(MOB[0], MOB[1]))];
+            let done = run.drive(
+                ScriptedStep { yaw, ..REST },
+                body(at),
+                (None, &bodies),
+                layer_s,
+            );
+            at = [at[0] + done.move_m[0], at[1] + done.move_m[1]];
+            let off_m = (at[0] - client[0]).hypot(at[1] - client[1]);
+            assert!(off_m < CLOSE_M, "{at:?}, the client {client:?}");
+        }
     }
 
     /// A homing with a velocity goes by it.

@@ -12,16 +12,6 @@ use crate::character::{
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
 
-/// How far from the edge of its target's capsule an attack's `Homing` clip leaves the middle of
-/// the body, m. Observed, attack motion study 2026-12-01 (`attackmotion` over 284 retail ledgers,
-/// attacks retail's own slayer state confirms, no movement key, the nearest mob within 30
-/// degrees of the view): from a gap of 1.5 to 4.25 m to the mob's capsule, retail's own place
-/// went in until a median 0.59 to 0.76 m was left (0.69 or 0.70 m in five of the seven 0.5 m
-/// bins, great sword and spear alike), farther than the animation's root motion goes (2.97 m
-/// from 3.5 to 4 m, where the root motion is 1.77 m) and less far than it from a short gap
-/// (0.56 m from 1 to 1.5 m); from under 0.5 m it did not move (median 0.00 m, n 60).
-pub const HOMING_STOP_GAP_M: f32 = 0.7;
-
 /// What one record did to a tracked body.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tracked {
@@ -68,11 +58,6 @@ impl TrackedBody {
     /// The angle at which a scripted step stops at what it meets ([`Character::set_halt_arc`]).
     pub fn set_halt_arc(&mut self, degrees: Option<f32>) {
         self.character.set_halt_arc(degrees);
-    }
-
-    /// Whether it faces the camera and strafes ([`Character::set_faces_camera`]).
-    pub const fn set_faces_camera(&mut self, faces_camera: bool) {
-        self.character.set_faces_camera(faces_camera);
     }
 
     /// Its equip load category.

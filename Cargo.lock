@@ -3669,6 +3669,7 @@ name = "nw-sim-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "lz4_flex",
  "metrics",
  "nw-content",
  "nw-formats",
@@ -3677,6 +3678,7 @@ dependencies = [
  "postcard",
  "proptest",
  "rustc-hash 2.1.3",
+ "safe_arch",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

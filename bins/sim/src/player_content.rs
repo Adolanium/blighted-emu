@@ -1253,10 +1253,6 @@ pub struct PlayerContent {
     /// The solids of the level's deferred slices, the settlement stations' among them; empty
     /// until the sim sets them from the level collision.
     pub slice_solids: SliceSolids,
-    /// The states of the level entities whose solids stand in one state only, shared with the
-    /// players' and the mobs' collision ([`crate::world`]'s `set_entity_state`); none until the
-    /// sim sets them from the level collision.
-    pub entity_states: Arc<nw_world::collision_index::EntityStates>,
     /// The root groups of the open world's encounter slices, in the town props table form;
     /// empty until the sim loads their file.
     pub encounter_roots: nw_content::town_props::TownProps,
@@ -2228,7 +2224,6 @@ impl PlayerContent {
             town_stations: nw_content::town_stations::TownStations::default(),
             station_buildings: nw_world::station_buildings::StationBuildings::default(),
             slice_solids: SliceSolids::default(),
-            entity_states: Arc::default(),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
             entrance_entities: Vec::new(),

@@ -724,10 +724,33 @@ pub struct HandoffMotion {
     pub body: Character,
     /// What the player's script plays.
     pub runner: RunnerMotion,
+    /// The player's script itself; `None` for a player with no runner yet.
+    pub script: Option<CarriedScript>,
     /// The mount's stamina and dash.
     pub mount: MountMotion,
     /// The client's own state stream; `None` when the giver sent its client no own state yet.
     pub own: Option<OwnStream>,
+}
+
+/// A player's script at a handoff: the client's own script runs on, so the taker's does too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarriedScript {
+    /// The runner ([`nw_sim_core::slayer_script::runner::RunnerTemplate::pack`]).
+    pub runner: Vec<u8>,
+    /// The velocities of the body's last step, m/s: asked, gone and its own.
+    pub last_mps: [[f32; 3]; 3],
+    /// The immunities that are on, by the step that gave each: whether a hit shows the text.
+    pub immune: Vec<(Option<u32>, bool)>,
+    /// Its grit is on.
+    pub grit: bool,
+    /// It takes no reaction to hits.
+    pub no_reaction: bool,
+    /// Its block is up.
+    pub guards: bool,
+    /// The quick slot its last quick slot key named.
+    pub quick_slot: Option<u32>,
+    /// How many hits its client was told of.
+    pub hits_told: u8,
 }
 
 /// The own ALC states of a player at a handoff: the taker's states go on from them, so the client
@@ -2274,6 +2297,15 @@ impl GatewayOutput {
 }
 
 impl SimInput {
+    /// The connection it comes from.
+    pub const fn connection(&self) -> &ConnectionRef {
+        match self {
+            Self::ClientMessage { connection, .. }
+            | Self::RoundTrip { connection, .. }
+            | Self::Left { connection } => connection,
+        }
+    }
+
     /// About the bytes of this input in a batch.
     pub fn size_bytes(&self) -> usize {
         let envelope = match self {
@@ -2978,6 +3010,16 @@ mod tests {
                     settings: 2,
                     auto_traverse: true,
                 },
+                script: Some(CarriedScript {
+                    runner: vec![1, 2, 3],
+                    last_mps: [[1.0, 2.0, 0.0], [1.0, 1.5, 0.0], [0.0; 3]],
+                    immune: vec![(Some(7), true), (None, false)],
+                    grit: true,
+                    no_reaction: false,
+                    guards: true,
+                    quick_slot: Some(4),
+                    hits_told: 9,
+                }),
                 mount: MountMotion {
                     stamina: 80.0,
                     regen_delay_s: 1.5,

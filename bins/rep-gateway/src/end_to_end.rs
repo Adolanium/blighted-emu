@@ -48,7 +48,7 @@ use sim::combat::test_support::test_data;
 use sim::config::{SimConfig, load_sim_config};
 use sim::server::{Databases, LoopSettings, serve as serve_sim};
 use sim::world_scope::{MetricsPage, WorldScope, follow};
-use sim::worlds::{Shared, serve_worlds};
+use sim::worlds::{Shared, WorldGround, serve_worlds};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -543,8 +543,7 @@ async fn start_sim(config: &SimConfig, global: &PgPool, world_pool: &PgPool) -> 
     let sim = if worlds.len() == 1 {
         let served = serve_sim(
             settings,
-            Arc::new(NoGround),
-            Arc::new(NoGround),
+            no_ground(),
             bus,
             databases,
             std::future::pending(),
@@ -561,8 +560,7 @@ async fn start_sim(config: &SimConfig, global: &PgPool, world_pool: &PgPool) -> 
             bus,
             page,
             settings,
-            ground: Arc::new(NoGround),
-            mob_ground: Arc::new(NoGround),
+            ground: Box::new(no_ground),
         };
         tokio::spawn(async move {
             let (_stop, stopped) = watch::channel(false);
@@ -577,6 +575,15 @@ async fn start_sim(config: &SimConfig, global: &PgPool, world_pool: &PgPool) -> 
             .expect("decode");
     }
     sim
+}
+
+/// A world's ground with no ground on it.
+fn no_ground() -> WorldGround {
+    WorldGround {
+        ground: Arc::new(NoGround),
+        mob_ground: Arc::new(NoGround),
+        entity_states: Arc::default(),
+    }
 }
 
 /// The layer with this number.

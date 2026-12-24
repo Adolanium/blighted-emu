@@ -138,10 +138,11 @@ pub(super) const CAMP_TURNED: u64 = 0x1_447d_09a0;
 /// retail request of about 400 names one, of kind 64). The server has no bones, so the body
 /// stays where the keys and the clip bring it.
 pub(super) const ALIGN_TO_INTERACTION: u64 = 0x1_4484_d9b0;
+/// the ctx's entry `0xb90`: takes off the status effects that are over in this record
+/// (`FUN_144036cd0`). the script asks for it in its update, so the record still starts with them
+pub(super) const END_STATUS_EFFECTS: u64 = 0x1_448a_1090;
 /// The ctx's entries that only the client's own parts carry out:
 ///
-/// - `0xb90` (`0x1448a1090`) drops the predicted status effects (`FUN_144036cd0`); the server
-///   gives the script its own list of effects anew for each record.
 /// - `0x1270` (`0x1448a2a40`) and `0x1278` (`0x1448a26d0`) go to the client facet of the
 ///   `InteractorComponent`.
 /// - `0x1298` (`0x144891110`) ends the client's repeat of its last craft.
@@ -150,8 +151,7 @@ pub(super) const ALIGN_TO_INTERACTION: u64 = 0x1_4484_d9b0;
 /// - `0x1660` (`0x1448a01a0`) keeps the rider's walk key; the server reads it from the record.
 /// - `0x16e8` (`0x1448a66b0`) names the steps of a cast (`Fishing: Action - CastStartAction`) to
 ///   the client facet of the `FishingComponent`, which tells the server itself.
-pub(super) const CLIENT_PARTS: [u64; 8] = [
-    0x1_448a_1090,
+pub(super) const CLIENT_PARTS: [u64; 7] = [
     0x1_448a_2a40,
     0x1_448a_26d0,
     0x1_4489_1110,
@@ -418,6 +418,10 @@ pub(super) fn answer(
         | LOG_FORMAT
         | LOG_CHANNEL => Ok(Returned::integer(Value::Bits(0))),
         _ if CLIENT_SCREEN.contains(&function) || CLIENT_PARTS.contains(&function) => {
+            Ok(Returned::integer(Value::Bits(0)))
+        }
+        END_STATUS_EFFECTS => {
+            machine.host.held_status_effects.retain(|held| !held.over);
             Ok(Returned::integer(Value::Bits(0)))
         }
         KEEP_JUMP_MODIFIER => keep_jump_modifier(machine, arguments),
@@ -919,6 +923,7 @@ mod local_data_tests {
                 categories,
                 stacks: 1,
                 jump: None,
+                over: false,
             }]);
             call(&mut machine, objects.ctx, entry, &[], &[]);
             let events = take_steps(&mut machine.host).into_iter();
@@ -931,6 +936,27 @@ mod local_data_tests {
             told(CTX_GATHERING_TOOL_AWAY, vec![]),
             [StepAction::ToolAway]
         );
+    }
+
+    /// an effect that is over is there until the script asks for the ends
+    #[test]
+    fn an_effect_that_is_over_goes_when_the_script_asks() {
+        const CTX_END_STATUS_EFFECTS: i64 = 0xb90;
+        const OVER: u32 = 0x1234;
+        const STAYS: u32 = 0x5678;
+        let (mut machine, objects) = player();
+        let effect = |id| HeldStatusEffect {
+            id,
+            categories: vec![],
+            stacks: 1,
+            jump: None,
+            over: id == OVER,
+        };
+        machine
+            .host
+            .set_status_effects([OVER, STAYS].map(effect).to_vec());
+        call(&mut machine, objects.ctx, CTX_END_STATUS_EFFECTS, &[], &[]);
+        assert_eq!(machine.host.held_status_effects, [effect(STAYS)]);
     }
 
     /// A jump on a jump pad keeps the kind and the scalar of the held effects of the category, as
@@ -955,6 +981,7 @@ mod local_data_tests {
                     kind: *kind,
                     scalar: f64::from(SCALAR),
                 }),
+                over: false,
             };
             machine
                 .host
@@ -1146,7 +1173,7 @@ mod local_data_tests {
     fn a_grapple_ends_for_a_player_on_none() {
         const CTX_GRAPPLE_ENDS: i64 = 0x1290;
         let (mut machine, objects) = player();
-        super::super::motion::reset(&mut machine.host, &objects, 0.0).unwrap();
+        super::super::motion::reset(&mut machine.host, &objects, [0.0, 1.0]).unwrap();
         call(&mut machine, objects.ctx, CTX_GRAPPLE_ENDS, &[], &[]);
         assert!(take_steps(&mut machine.host).is_empty());
     }

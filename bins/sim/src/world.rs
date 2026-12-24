@@ -67,7 +67,7 @@ use nw_sim_core::{
     MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen, SpatialGrid,
     StartBeach, TrackedBody, at_tutorial_exit,
 };
-use nw_world::collision_index::CollisionIndex;
+use nw_world::collision_index::{CollisionIndex, EntityStates};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -133,6 +133,7 @@ mod hit_shape;
 mod housing_states;
 mod ice_pylons;
 mod influence;
+mod input_cut;
 mod input_throttle;
 pub(crate) mod instances;
 mod invasions;
@@ -200,6 +201,7 @@ mod script_events;
 mod script_facts;
 mod script_slices;
 mod script_step;
+mod script_travel;
 mod scripts;
 mod seasonal_spawns;
 mod seasons;
@@ -687,6 +689,12 @@ pub struct WorldSettings {
 }
 
 impl WorldSettings {
+    /// How far over a sim line a player of this sim sees, m: it walks the hand-off margin past the
+    /// line and sees its interest radius from there.
+    pub(crate) fn shared_radius_m(&self) -> f32 {
+        self.interest_radius_m + self.handoff_margin_m
+    }
+
     /// The threads for `items` pieces of work when `per_thread` of them are worth a thread.
     fn threads_for(&self, items: usize, per_thread: usize) -> usize {
         self.tick_threads.min(items / per_thread).max(1)
@@ -1094,6 +1102,9 @@ struct Player {
     input_counter: Option<u16>,
     /// The server time its input records may still move its body by ([`InputTime`]).
     input_time: InputTime,
+    /// The newest record of the player's first input here, when it is run in parts
+    /// ([`SimWorld::older_inputs`]).
+    first_input_to: Option<u16>,
     /// Its body moved since the server last gave its client the body's place ([`StopSync`]).
     stop_sync: StopSync,
     /// The client's time of that record on the sim's clock ([`input_clock_after`]).
@@ -1608,6 +1619,9 @@ pub struct SimWorld {
     /// The mobs' ground: the solids of their `AI` filter and the navigation marks (the players'
     /// ground until [`Self::set_mob_ground`]).
     mob_ground: Arc<dyn Ground + Send + Sync>,
+    /// The states that the stated solids of both grounds stand by
+    /// ([`Self::set_entity_states`]); none until then.
+    entity_states: Arc<EntityStates>,
     /// The floor the players walked on: where a server push may go.
     walked_floor: walked_floor::WalkedFloor,
     /// What the viewers were last sent of each player ([`replica`]).
@@ -1803,6 +1817,8 @@ pub struct SimWorld {
     ice_pylons: Vec<ice_pylons::IcePylon>,
     /// The projectile entities of the shots that fly or stick ([`shot_entity`]).
     live_shots: Vec<shot_entity::LiveShot>,
+    /// The balls of the Fire Cannons on their way ([`gathering::wall_cannon`]).
+    cannon_balls: Vec<gathering::wall_cannon::FlyingBall>,
     /// The duels of this sim's players ([`duel`]).
     duels: duel::Duels,
     /// The arena match of this instance sim ([`arena_match`]).
@@ -1987,12 +2003,6 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
-        // No player and no walk map cell is there yet: only the level collision takes it.
-        for capital in level_doors::depleted_capitals(&content.level_doors) {
-            content
-                .entity_states
-                .set(capital, nw_world::collision::SliceState::Depleted);
-        }
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
@@ -2074,6 +2084,7 @@ impl SimWorld {
             placed_traps: Vec::new(),
             ice_pylons: Vec::new(),
             live_shots: Vec::new(),
+            cannon_balls: Vec::new(),
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
@@ -2119,6 +2130,7 @@ impl SimWorld {
             settings,
             ids,
             mob_ground: Arc::clone(&ground),
+            entity_states: Arc::default(),
             ground,
             me,
             cells: None,
@@ -2138,6 +2150,15 @@ impl SimWorld {
     /// The mobs' ground (`run::LoadedLevel::mob_ground`); set before the first cells.
     pub fn set_mob_ground(&mut self, ground: Arc<dyn Ground + Send + Sync>) {
         self.mob_ground = ground;
+    }
+
+    /// The states of this world's own that the stated solids of its grounds stand by, with the
+    /// level's depleted doors open; set before the first player and walk map cell.
+    pub fn set_entity_states(&mut self, states: Arc<EntityStates>) {
+        for capital in level_doors::depleted_capitals(&self.content.level_doors) {
+            states.set(capital, nw_world::collision::SliceState::Depleted);
+        }
+        self.entity_states = states;
     }
 
     /// The mobs' way searches run off the tick, on `threads` threads of this world's own, over the
@@ -2325,6 +2346,7 @@ impl SimWorld {
             slots: Slots::new(),
         };
         self.spawn(arrival, motion, replication, now_ms, admit.handoffs, now_ms);
+        self.prepare_script(admit.entity);
         self.arena_arrived(admit.entity);
         self.transmog_arrived(admit.entity, admit.login);
         if admit.login {
@@ -2508,7 +2530,11 @@ impl SimWorld {
         );
         if !enters && let Some(motion) = &offer.motion {
             self.go_on_after_handoff(offer.entity, motion, arrival_position, now_ms);
+            if let Some(entity) = self.player_by_number(offer.entity) {
+                self.free_arrival(entity, now_ms);
+            }
         }
+        self.prepare_script(offer.entity);
         self.arena_arrived(offer.entity);
         self.transmog_arrived(offer.entity, false);
         if enters {
@@ -2567,6 +2593,11 @@ impl SimWorld {
             player
                 .slayer
                 .go_on_from(motion.runner.clone(), motion.counter);
+            if let Some(script) = &motion.script {
+                player
+                    .script
+                    .go_on_from(script, &self.combat.scripts, number);
+            }
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
                 player.own_spawned_ms = Some(own.spawn_ms);
@@ -2928,8 +2959,7 @@ impl SimWorld {
         let mut clock_ahead = None;
         for (record, seen) in records.iter().zip(views).rev() {
             // A drawn weapon with the pad's strafe camera on strafes the stick as the keys
-            // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`;
-            // the body faces the camera with a drawn weapon, `nw_sim_core::Character::set_faces_camera`);
+            // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`);
             // with the setting off, the unchanged client's, the stick runs where it points.
             let strafes = weapon.is_some_and(|weapon| weapon.drawn)
                 && stick_strafes(player.slayer.settings());
@@ -2971,7 +3001,10 @@ impl SimWorld {
                     frame_s = input.dt_s,
                     "input record past the server's time"
                 );
-                if !first_input {
+                let of_first_input = player
+                    .first_input_to
+                    .is_some_and(|newest| !attack::counter_is_newer(counter, newest));
+                if !first_input && !of_first_input {
                     clock_ahead = Some((counter, input.dt_s));
                 }
             }
@@ -3243,7 +3276,12 @@ impl SimWorld {
             Placement::Stand => to,
             Placement::Drop => self
                 .over_player_ground_at(entity, to, |ground, at, sea_level_m| {
-                    nw_sim_core::out_of_solid(ground, at, sea_level_m)
+                    nw_sim_core::out_of_solid(
+                        ground,
+                        at,
+                        nw_sim_core::CapsuleShape::Default,
+                        sea_level_m,
+                    )
                 })
                 .flatten()
                 .unwrap_or(to),
@@ -5686,11 +5724,17 @@ impl SimWorld {
             if starts.len() == most {
                 break;
             }
-            // A dead player stays until its respawn: the next sim could not revive it.
+            // A dead player stays until its respawn: the next sim could not revive it. One that
+            // gathers or homes stays until that ends: the next sim does not know of it.
             if player.frozen
                 || now_ms < player.no_handoff_before_ms
                 || vitals.health.is_dead()
                 || travel::moved_by_server(&player)
+                || player.script.homes()
+                || self
+                    .open_gathers
+                    .iter()
+                    .any(|gather| gather.ends_for(player.number))
             {
                 continue;
             }
@@ -5704,9 +5748,13 @@ impl SimWorld {
             };
             player.frozen = true;
             let carried = quests_of(quests, now_ms, &player);
+            let mut offer = handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode);
+            if let Some(motion) = &mut offer.motion {
+                motion.script = player.script.carried(&self.combat.scripts, player.number);
+            }
             starts.push(HandoffStart {
                 target: target.clone(),
-                offer: handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode),
+                offer,
             });
         }
         starts
@@ -6312,7 +6360,7 @@ impl SimWorld {
         }
         abilities.restore_cooldowns(
             &arrival.progression.ability_cooldowns,
-            (self.last_now_ms, self.server_ms),
+            (self.server_ms_at, self.server_ms),
         );
         let arrival_masteries = tradeskill::arrival_masteries(
             &arrival.progression.masteries,
@@ -6396,6 +6444,7 @@ impl SimWorld {
                     },
                     input_counter: None,
                     input_time: InputTime::default(),
+                    first_input_to: None,
                     stop_sync: StopSync::default(),
                     script: script_step::PlayerScript::default(),
                     input_clock_ms: None,
@@ -8141,6 +8190,7 @@ fn handoff_offer(
             counter: player.input_counter,
             body: player.tracked.carried(),
             runner: player.slayer.carried(),
+            script: None,
             mount: player.mount.carried_motion(),
             own: player.own_spawned_ms.map(|spawn_ms| OwnStream {
                 spawn_ms,

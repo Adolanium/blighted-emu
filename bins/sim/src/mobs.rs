@@ -893,6 +893,12 @@ pub struct Invulnerable {
     pub display_immune: bool,
 }
 
+/// How a mob that stands up shows it: its `Invulnerability` clip has `ShowImmuneOnHit` false, and
+/// the retail beetles sent `invulnerability` alone.
+const STANDS_UP: Invulnerable = Invulnerable {
+    display_immune: false,
+};
+
 /// Metres between mobs spawned together (a GM command, a tree's summon), on a ring around the
 /// point.
 pub(crate) const SPAWN_SPACING_M: f32 = 2.0;
@@ -1058,6 +1064,10 @@ struct Summoned {
     spawn: VitalsSpawn,
     /// The creature slice it shows (its tree's `ExecuteSpawn` slice).
     asset: [u8; ASSET_ID_LEN],
+    /// Until when it stands up; `None` once it stands.
+    stands_up_until_ms: Option<u64>,
+    /// It stood up after it was summoned.
+    stood_up: bool,
 }
 
 /// What every mind reads in a tick.
@@ -1289,6 +1299,13 @@ impl Mobs {
                 self.invulnerable.remove(&index);
             }
         }
+    }
+
+    /// Whether mob `entity` was summoned and its stand-up is over.
+    pub fn stood_up(&self, entity: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.summoned.get(&index))
+            .is_some_and(|summoned| summoned.stood_up)
     }
 
     /// How mob `entity` shows that it takes no hits; `None` while it takes them.
@@ -2115,8 +2132,9 @@ impl Mobs {
     /// summon's place (else the summoner's) on a ring, awake. A slice without a vitals id in the
     /// mob prefab table (no retail card of it) spawns nothing: the client could not show it.
     /// A summoned mob never respawns; it goes with its corpse, or when it is left alone
-    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets).
-    fn summon(&mut self, owner: u32, summon: Summon) {
+    /// (Inferred: no retail capture shows what becomes of the adds of a boss that resets). It
+    /// waits and takes no hits while it stands up ([`TreeMind::stands_up_ms`]).
+    fn summon(&mut self, owner: u32, summon: Summon, now_ms: u64) {
         let Some(vitals_id) = self.ai.summoned_vitals(&summon.asset) else {
             tracing::debug!(
                 owner = mob_entity(owner),
@@ -2149,6 +2167,10 @@ impl Mobs {
                 return;
             };
             self.extra.next = self.extra.after(index);
+            let stands_up_ms = mob.tree().and_then(|mind| mind.stands_up_ms(&self.ai));
+            if stands_up_ms.is_some() {
+                self.invulnerable.insert(index, STANDS_UP);
+            }
             self.enter(index, mob);
             self.wake_index(index);
             self.summoned.insert(
@@ -2156,8 +2178,37 @@ impl Mobs {
                 Summoned {
                     spawn,
                     asset: summon.asset,
+                    stands_up_until_ms: stands_up_ms.map(|stands_ms| now_ms + stands_ms),
+                    stood_up: false,
                 },
             );
+        }
+    }
+
+    /// The summoned mobs whose stand-up is over by `now_ms` go on, and those that kill themselves
+    /// go.
+    fn age_summoned(&mut self, now_ms: u64) {
+        let mut gone = Vec::new();
+        for (index, summoned) in &mut self.summoned {
+            if summoned
+                .stands_up_until_ms
+                .take_if(|until| *until <= now_ms)
+                .is_some()
+            {
+                self.invulnerable.remove(index);
+                summoned.stood_up = true;
+            }
+            if self
+                .live
+                .get(index)
+                .and_then(Mob::tree)
+                .is_some_and(|mind| mind.kills_itself(&self.ai, now_ms))
+            {
+                gone.push(*index);
+            }
+        }
+        for index in gone {
+            self.unsummon(index);
         }
     }
 
@@ -2166,6 +2217,7 @@ impl Mobs {
         if self.summoned.remove(&index).is_some() {
             self.live.remove(&index);
             self.awake.remove(&index);
+            self.invulnerable.remove(&index);
             self.left.push(mob_entity(index));
         }
     }
@@ -2326,6 +2378,7 @@ impl Mobs {
         }
         let mut clock = PartClock::new();
         self.respawn_due(now_ms);
+        self.age_summoned(now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
         crate::tail_trace::awake(self.awake.len());
@@ -2338,6 +2391,13 @@ impl Mobs {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
             for (index, mob) in self.live.awake_mut() {
                 if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
+                    continue;
+                }
+                if self
+                    .summoned
+                    .get(index)
+                    .is_some_and(|summoned| summoned.stands_up_until_ms.is_some())
+                {
                     continue;
                 }
                 // A stunned paced mob waits as a frozen one (a tree mob's own step holds it,
@@ -2399,7 +2459,7 @@ impl Mobs {
                 self.encounter_events.push((mob_entity(step.index), name));
             }
             for summon in step.summons {
-                self.summon(step.index, summon);
+                self.summon(step.index, summon.on_the_floor(ground), now_ms);
             }
             let mob = mob_entity(step.index);
             self.triggers
@@ -3727,6 +3787,7 @@ mod tests {
                 count: ADDS,
                 at: None,
             },
+            0,
         );
         assert_eq!(mobs.live_entities().len(), before, "no card, no mob");
         mobs.summon(
@@ -3736,6 +3797,7 @@ mod tests {
                 count: ADDS,
                 at: None,
             },
+            0,
         );
         let adds: Vec<u64> = mobs
             .live_entities()
@@ -4261,7 +4323,15 @@ mod tests {
 
     /// One test mob at [`SPAWN_X`] whose slice has the visions `ambient` and `combat`.
     fn mob_with_vision(ambient: nw_ai::data::Vision, combat: Option<nw_ai::data::Vision>) -> Mobs {
-        let mut data = crate::mob_ai::test_support::test_ai_data();
+        mob_of_data(crate::mob_ai::test_support::test_ai_data(), ambient, combat)
+    }
+
+    /// [`mob_with_vision`] with the AI data `data`.
+    fn mob_of_data(
+        mut data: nw_ai::data::AiData,
+        ambient: nw_ai::data::Vision,
+        combat: Option<nw_ai::data::Vision>,
+    ) -> Mobs {
         data.archetypes[0].ambient_vision = Some(ambient);
         data.archetypes[0].combat_vision = combat;
         let ai = crate::mob_ai::MobAi::new(
@@ -4347,6 +4417,44 @@ mod tests {
             "the player is past the combat vision"
         );
         assert_eq!(mobs.target(mob_entity(0)), Some(PLAYER), "kept");
+    }
+
+    #[test]
+    fn a_mob_shoots_only_at_a_player_inside_its_combat_vision() {
+        // Retail: a damned pistoleer (combat vision 30 m) hit a rider 34.7 m away and never
+        // again up to 100 m; live 2026-12-23 22:08:49 our undead pistoleer hit one 97.6 m away.
+        // The player stands in the test attack's reach; only the vision changes.
+        const CLOSE_M: f32 = 2.0;
+        const RUN_MS: u64 = 5_000;
+        const SHORT_VISION: nw_ai::data::Vision = nw_ai::data::Vision {
+            distance_m: 1.0,
+            ..COMMON_COMBAT
+        };
+        let shots = |clip: &str, vision: nw_ai::data::Vision| {
+            let mut data = crate::mob_ai::test_support::test_ai_data();
+            let damage = data.intern("CAGE-Damage");
+            let kind = data.intern(clip);
+            let name = data.intern("RangedAttackName");
+            let attack = data.intern(crate::mob_ai::test_support::TEST_RANGED_ATTACK);
+            for window in data
+                .cage_actions
+                .iter_mut()
+                .flat_map(|action| &mut action.variants)
+                .flat_map(|variant| &mut variant.windows)
+                .filter(|window| window.kind == damage)
+            {
+                window.kind = kind;
+                window.params.push((name, attack));
+            }
+            let mut mobs = mob_of_data(data, COMMON_AMBIENT, Some(vision));
+            run(&mut mobs, &[player_seen_at(0.0, CLOSE_M)], 0, RUN_MS).len()
+        };
+        assert!(
+            shots("CAGE-RangedAttack", COMMON_COMBAT) > 0,
+            "in its vision"
+        );
+        assert_eq!(shots("CAGE-RangedAttack", SHORT_VISION), 0, "past it");
+        assert!(shots("CAGE-Damage", SHORT_VISION) > 0, "a blow needs none");
     }
 
     #[test]
@@ -5232,6 +5340,8 @@ mod tests {
 /// `content-tool ai-data` first).
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
+    mod called_beetle;
+
     use std::time::{Duration, Instant};
 
     use nw_ai::AiData;
@@ -5364,7 +5474,13 @@ mod retail_tests {
         );
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
-        combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let slice_vitals = kinds
+            .iter()
+            .map(|(id, asset)| (*asset, lowercase_crc32(id)))
+            .collect();
+        combat.ai = Arc::new(
+            MobAi::new(retail_data(), AiRates::default(), looks).with_slice_vitals(slice_vitals),
+        );
         let mut mobs = Mobs::new(spawns.into(), &combat);
         mobs.set_ai(design_ai);
         mobs.set_cells(every);

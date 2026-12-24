@@ -3,7 +3,7 @@
 //! server had it a little earlier (its interpolation and the network), and a mob's lunge moves it
 //! metres in a few ticks. Retail confirms a melee hit on a target up to 0.2 s back
 //! (`javelin.server-melee-hit-confirmation-max-lookback-time-sec`), so a swing tests the mob at
-//! each of its places of that time.
+//! each of its places of that time. A player's body meets the mob at the oldest of them.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -44,6 +44,15 @@ impl MobTrails {
             .into_iter()
             .flat_map(|trail| trail.iter().map(|(_, at)| *at))
     }
+
+    /// Where the players' clients show mob `mob` now: its place [`TRAIL_MS`] ago, or its first one
+    /// when it is younger. Our choice, the age that retail's server uses is Unknown. Observed
+    /// (client traces of 2026-12-23): a player's body went on for 6 records (0.2 s) through the
+    /// place where our lunging mob stood already (record 7976), and for 3 in front of a charging
+    /// one (17124); a client shows a mob at most 0.35 s late (`FUN_141031800`).
+    pub(super) fn shown(&self, mob: u64) -> Option<Position> {
+        self.trails.get(&mob)?.front().map(|(_, at)| *at)
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +78,7 @@ mod tests {
             [at(1.0), at(2.0)],
             "older places go"
         );
+        assert_eq!(trails.shown(MOB), Some(at(1.0)), "the oldest one is shown");
         trails.record(TRAIL_MS + 2 * TICK_MS, std::iter::empty());
         assert_eq!(trails.recent(MOB).count(), 0, "a gone mob is forgotten");
     }
