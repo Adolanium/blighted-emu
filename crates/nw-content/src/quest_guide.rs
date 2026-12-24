@@ -164,7 +164,7 @@ pub struct LevelRecords {
     /// The vitals spawns.
     pub spawns: Vec<LevelSpawn>,
     /// The slices the capitals spawn: the GDE id and the place.
-    pub slices: Vec<(u64, Place)>,
+    pub slices: Vec<PlacedSlice>,
     /// The capitals and the slices they spawn, as objects a player may use.
     pub objects: Vec<LevelObject>,
     /// The gates of the level scripts that the level's capitals place.
@@ -282,10 +282,21 @@ fn flat(place: Place) -> [f32; 2] {
 /// The CRC-32s of a spawn's lowercase vitals id and spawner category.
 type SpawnKind = (u32, u32);
 
+/// A slice that a level spawns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlacedSlice {
+    /// Its GDE id.
+    pub id: u64,
+    /// Its place.
+    pub place: Place,
+    /// Its variant, empty for none.
+    pub variant: String,
+}
+
 /// The level joins the guide reads: places by NPC, territory, volume tag and enemy.
 struct LevelIndex<'a> {
     npc_places: HashMap<u32, Place>,
-    actors: HashMap<[i64; 3], Vec<u64>>,
+    actors: HashMap<[i64; 3], Vec<&'a PlacedSlice>>,
     territory_spots: HashMap<u32, Place>,
     volumes: &'a [(String, Place)],
     /// The spawns of each vitals id and spawner category, in level order.
@@ -354,9 +365,12 @@ impl<'a> LevelIndex<'a> {
             });
             spawns[at].1.push(spawn);
         }
-        let mut actors: HashMap<[i64; 3], Vec<u64>> = HashMap::new();
-        for (id, place) in &level.slices {
-            actors.entry(place_cell(*place)).or_default().push(*id);
+        let mut actors: HashMap<[i64; 3], Vec<&PlacedSlice>> = HashMap::new();
+        for slice in &level.slices {
+            actors
+                .entry(place_cell(slice.place))
+                .or_default()
+                .push(slice);
         }
         Self {
             npc_places,
@@ -374,11 +388,17 @@ impl<'a> LevelIndex<'a> {
         self.npc_places.get(&lowercase_crc32(npc)).copied()
     }
 
-    /// The GDE id of the one slice spawned at `place`; `None` when no slice or more than one
-    /// is (which one is the NPC is then Unknown).
-    fn actor(&self, place: Place) -> Option<u64> {
-        match self.actors.get(&place_cell(place))?.as_slice() {
-            [only] => Some(*only),
+    /// The GDE id of the slice spawned at `place` that is the NPC `npc`: the only one there, or the
+    /// one with the variant of its id (retail: `@01_Aelstrom` on the beach has the id of
+    /// `01_aelstrommb_01`, `newchar-linux-2026-09-12` at 1792415762766 ms). `None` when no slice
+    /// is, or when more than one is there and none has its name.
+    fn actor(&self, npc: &str, place: Place) -> Option<u64> {
+        let here = self.actors.get(&place_cell(place))?;
+        let named = here
+            .iter()
+            .find(|slice| slice.variant.eq_ignore_ascii_case(npc));
+        match (named, here.as_slice()) {
+            (Some(slice), _) | (None, [slice]) => Some(slice.id),
             _ => None,
         }
     }
@@ -1414,7 +1434,7 @@ fn placed_npc(id: &str, index: &TableIndex<'_>, places: &LevelIndex<'_>) -> Opti
         id: row.npc_id.clone(),
         name: row.generic_name.clone(),
         place,
-        actor: places.actor(place),
+        actor: places.actor(id, place),
     })
 }
 
@@ -1764,12 +1784,21 @@ mod tests {
             }])
             .collect(),
             slices: vec![
-                (
-                    GIVER_ACTOR,
-                    [GIVER_PLACE[0] + 0.05, GIVER_PLACE[1], GIVER_PLACE[2]],
-                ),
-                (TALKER_ACTOR, TALKER_PLACE),
-                (TALKER_ACTOR + 1, TALKER_PLACE),
+                PlacedSlice {
+                    id: GIVER_ACTOR,
+                    place: [GIVER_PLACE[0] + 0.05, GIVER_PLACE[1], GIVER_PLACE[2]],
+                    ..PlacedSlice::default()
+                },
+                PlacedSlice {
+                    id: TALKER_ACTOR,
+                    place: TALKER_PLACE,
+                    variant: TALKER.to_lowercase(),
+                },
+                PlacedSlice {
+                    id: TALKER_ACTOR + 1,
+                    place: TALKER_PLACE,
+                    variant: "npc_hidden".to_owned(),
+                },
             ],
             ..LevelRecords::default()
         }
@@ -1925,8 +1954,8 @@ mod tests {
         );
         assert_eq!(
             guide.npc(TALKER).expect("the talker").actor,
-            None,
-            "two slices share its cell: which one is it is Unknown"
+            Some(TALKER_ACTOR),
+            "two slices share its cell, and one has its name"
         );
     }
 

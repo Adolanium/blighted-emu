@@ -18,7 +18,8 @@ use nw_content::interact_tags::variant_tags;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE, TUTORIAL_LEVEL, WORLD};
 use nw_content::music_charts::MusicCharts;
 use nw_content::quest_guide::{
-    self, CoursePath, GatherPoint, LevelObject, LevelRecords, LevelSpawn, ModeSpawn, STORAGE_TAG,
+    self, CoursePath, GatherPoint, LevelObject, LevelRecords, LevelSpawn, ModeSpawn, PlacedSlice,
+    STORAGE_TAG,
 };
 use nw_content::town_stations::{TownStationSlot, TownStations};
 use nw_formats::objectstream::lowercase_crc32;
@@ -710,7 +711,11 @@ fn level_records(
         slices: world
             .spawned
             .iter()
-            .map(|slice| (slice.id, slice.position))
+            .map(|slice| PlacedSlice {
+                id: slice.id,
+                place: slice.position,
+                variant: slice.variant.clone(),
+            })
             .collect(),
         objects: level_objects(world, tables),
         gates: Vec::new(),
