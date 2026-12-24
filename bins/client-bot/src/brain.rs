@@ -30,6 +30,7 @@ use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::{aim_at, yaw_toward};
 use crate::catacombs::Delve;
 use crate::chests::ChestRun;
+use crate::climb::Climb;
 use crate::detour::Detour;
 use crate::dress::{Dress, bag_place};
 use crate::duet::Duet;
@@ -1871,19 +1872,28 @@ impl Brain {
                     self.play(how.recipe, &choices, body, moment)?;
                 }
             }
-            Heading::Climb(to) | Heading::Leap(to) => {
-                if body.world().mounted() {
-                    stop(body);
-                    self.play(DISMOUNT, &Choices::default(), body, moment)?;
-                } else {
-                    face(here, to, body);
-                    let recipe = match heading {
-                        Heading::Leap(_) if body.world().run_map().is_empty() => PAD_JUMP,
-                        Heading::Leap(_) => GAP_JUMP,
-                        _ => CLIMB,
-                    };
-                    self.play(recipe, &Choices::default(), body, moment)?;
+            Heading::Climb(_) | Heading::Leap(_) if body.world().mounted() => {
+                stop(body);
+                self.play(DISMOUNT, &Choices::default(), body, moment)?;
+            }
+            Heading::Climb(top) => {
+                let climb = Climb::onto(moment.feet, top);
+                if climb.jumps() {
+                    face(here, flat(top), body);
+                    self.play(CLIMB, &Choices::default(), body, moment)?;
+                } else if let Some(steady) = steer(here, flat(top), 0.0, body) {
+                    body.steer(steady);
                 }
+                body.climb_to(top, climb.jumps());
+            }
+            Heading::Leap(landing) => {
+                face(here, landing, body);
+                let recipe = if body.world().run_map().is_empty() {
+                    PAD_JUMP
+                } else {
+                    GAP_JUMP
+                };
+                self.play(recipe, &Choices::default(), body, moment)?;
             }
             Heading::Toward(place) => {
                 walk(

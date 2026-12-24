@@ -25,6 +25,7 @@ pub mod camera;
 pub mod catacombs;
 pub mod chests;
 pub mod claims;
+pub mod climb;
 pub mod config;
 pub mod detour;
 pub mod dress;

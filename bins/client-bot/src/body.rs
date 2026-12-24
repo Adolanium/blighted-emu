@@ -24,7 +24,9 @@
 use std::collections::VecDeque;
 
 use nw_carrier::MESSAGE_CHANNEL;
-use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORDS, NO_EMOTE};
+use nw_messages::client_input::{
+    INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORDS, MoveKeys, NO_EMOTE,
+};
 use nw_messages::facet::component;
 use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
 use nw_messages::game_mode::GameModeClientMsg;
@@ -40,6 +42,7 @@ use nw_rep_client::rep::{Received, RepClient, RepError};
 use thiserror::Error;
 
 use crate::camera::camera_of;
+use crate::climb::{Climb, ClimbName};
 use crate::options::entry_options;
 use crate::recipe::{LockTarget, Recipe, RecipeError, Step};
 use crate::sends::{Choices, Fill, Known, ObjectRef, OwnSend, Prepared, PreparedSends, SendError};
@@ -222,6 +225,8 @@ pub struct Body {
     interaction: Option<Bit8>,
     /// The raw id of the target the bot is locked on.
     lock: Option<[u8; RAW_ID_LEN]>,
+    /// The floor the bot climbs to, and whether by a mantle ([`Self::climb_to`]).
+    climb_to: Option<([f32; 3], bool)>,
     queue: VecDeque<QueuedFrame>,
     next_frame_us: Option<u64>,
     owed: Vec<Answer>,
@@ -248,6 +253,7 @@ impl Body {
             },
             interaction: None,
             lock: None,
+            climb_to: None,
             queue: VecDeque::new(),
             next_frame_us: None,
             owed: Vec::new(),
@@ -289,6 +295,26 @@ impl Body {
     /// The steady controls and view of the frames while no recipe plays.
     pub fn steer(&mut self, steady: Steady) {
         self.steady = steady;
+    }
+
+    /// Climbs to `top`, the middle of a floor, by a mantle or a step-up: the first record that comes
+    /// near enough names the climb. It ends when the bot lets go of the forward key, or of the jump
+    /// key of a mantle.
+    pub const fn climb_to(&mut self, top: [f32; 3], mantle: bool) {
+        self.climb_to = Some((top, mantle));
+    }
+
+    /// The climb that a record with the keys `keys`, of the feet at `feet`, names.
+    fn climb_named(&mut self, keys: MoveKeys, feet: [f32; 3]) -> Option<ClimbName> {
+        let (top, mantle) = self.climb_to?;
+        let climb = Climb::onto(feet, top);
+        let holds = keys.forward && (keys.jump || !mantle);
+        if !holds || climb.near() {
+            self.climb_to = None;
+        }
+        (holds && climb.near())
+            .then(|| climb.named(mantle))
+            .flatten()
     }
 
     /// The steady controls and view.
@@ -732,6 +758,7 @@ impl Body {
         if self.world.swims() {
             record.bit_0 = record.bit_0.map(swim_flags);
         }
+        record.after_position = self.climb_named(record.move_keys(), [place.x, place.y, place.z()]);
         let locked_on = self.lock_after(lock);
         let shown = View {
             frame: self.counter,
@@ -929,6 +956,31 @@ mod tests {
         body.world = World::with_target(TARGET, PLACE, true);
         assert_eq!(body.lock_after(LockStep::Keep), None);
         assert_eq!(body.lock(), None, "a dead target ends the lock");
+    }
+
+    #[test]
+    fn a_climb_is_named_once_and_only_near_the_ledge() {
+        const TOP: [f32; 3] = [10.5, 5.0, 32.0];
+        let run = MoveKeys {
+            forward: true,
+            ..MoveKeys::default()
+        };
+        let jump = MoveKeys { jump: true, ..run };
+        let (far, near) = ([8.0, 5.0, 30.0], [9.5, 5.0, 30.0]);
+        let mut body = Body::new(InputDevice::Keys, InputHead::default());
+        assert_eq!(body.climb_named(jump, near), None, "no climb");
+        body.climb_to(TOP, true);
+        assert_eq!(body.climb_named(jump, far), None, "too far");
+        assert!(body.climb_named(jump, near).is_some());
+        assert_eq!(body.climb_named(jump, near), None, "once");
+        body.climb_to(TOP, true);
+        assert_eq!(body.climb_named(run, far), None);
+        assert_eq!(body.climb_named(jump, near), None, "the jump key went up");
+        body.climb_to(TOP, false);
+        assert!(
+            body.climb_named(run, near).is_some(),
+            "a step-up on the run"
+        );
     }
 
     #[test]
