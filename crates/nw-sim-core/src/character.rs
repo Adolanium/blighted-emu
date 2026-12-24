@@ -103,6 +103,8 @@ pub const WALL_HEIGHT_M: f32 = FLOOR_SEARCH_ABOVE_M;
 /// where the server kept the rise's pull, landed a record before the client and took it over
 /// into its landing roll in the air.
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
+/// the fastest a scripted body falls, m/s (`FUN_142a29f70`, `0x147f41164` and `0x147f41470`)
+const MAX_FALL_MPS: f32 = 100.0;
 /// How far below the sea a swimming body's feet are, m (Observed: the retail own place at 18.59 m
 /// in the tutorial sea of level 20, every record of the swim to shore).
 pub const SWIM_DEPTH_M: f32 = 1.41;
@@ -1109,6 +1111,9 @@ const TOUCH_ROUNDING_M: f32 = 5e-4;
 /// the longest part of a step that [`slide_over_floors`] looks for a new contact in, m. Inferred:
 /// our choice, longer parts meet an edge late (0.021 m off the client with 0.055 m)
 const TOUCH_PART_M: f32 = 0.02;
+/// the least a part of a step goes on, m: its planes hold a body that goes less, and so they do in
+/// the parts after it
+const LEAST_PART_M: f32 = 1e-6;
 /// how many contacts one part of a step may meet
 const TOUCHES_PER_PART: usize = 6;
 /// the least cosine between the normals of two contacts that are the same plane
@@ -1295,6 +1300,10 @@ fn slide_over_floors(
             moved = clip_to_pushes(part, &pushes);
         }
         gone = add_share(gone, moved, 1.0);
+        let is_held = dot(moved, moved) <= LEAST_PART_M * LEAST_PART_M;
+        if is_held && pushes.len() == known {
+            break;
+        }
         for (normal, _) in &pushes[known..] {
             if touched
                 .iter()
@@ -2115,7 +2124,7 @@ impl Character {
         self.script_fall_mps = if supported || step.gravity <= 0.0 {
             0.0
         } else {
-            self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s
+            (self.script_fall_mps + step.gravity * FALL_GRAVITY_MPS2 * dt_s).min(MAX_FALL_MPS)
         };
         if on_floor && !lifts && !leaves_rim && !keeps_height {
             let rise_m = self.follow_floor(next, ground);
@@ -2608,6 +2617,44 @@ mod tests {
         let down_m = character.position().z - START.z;
         assert!((down_m - CLIENT_DOWN_M).abs() < CLOSE_M, "went {down_m}");
         assert!(character.is_grounded());
+    }
+
+    /// two runners hung at a wall's edge in the tutorial (live 2026-12-24 08:05 to 08:06 UTC): their
+    /// fall speed grew for as long as they ran, and the work of a record with it
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_runner_held_at_an_edge_falls_no_faster_than_the_client() {
+        const START: Position = Position {
+            x: 695.1074,
+            y: 367.16492,
+            z: 21.336151,
+        };
+        /// the way its keys push it each record
+        const PUSH_M: [f32; 2] = [-0.152, 0.102];
+        /// a minute of records
+        const RECORDS: u16 = 1800;
+        let (ground, sea) = crate::test_support::installed_player_ground("ftue_v2");
+        let mut character = Character::new(START);
+        let step = ScriptedStep {
+            move_m: PUSH_M,
+            yaw: 0.0,
+            lift_m: 0.0,
+            gravity: 1.0,
+        };
+        let mut fastest_mps = 0.0_f32;
+        for _ in 0..RECORDS {
+            character.step_scripted(input(1, 0), step, &ground, sea);
+            fastest_mps = fastest_mps.max(character.script_fall_mps);
+        }
+        assert!(
+            character.position().horizontal_distance(START) < PLAYER_RADIUS_M,
+            "it hangs there: {:?}",
+            character.position()
+        );
+        assert!(
+            (fastest_mps - MAX_FALL_MPS).abs() < CLOSE,
+            "fell at {fastest_mps} m/s"
+        );
     }
 
     /// the client's own trace of 2026-12-23, records 1753 to 1757: it jumps at a rock, stops at
