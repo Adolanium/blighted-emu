@@ -1004,7 +1004,7 @@
           "proof": "tests",
           "checks": [
             {
-              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, capture, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
+              "check": "Every content file has one place: `local-data/content/<build>/` with topic folders (`game-data`, `levels/<level>`, `combat`, `mobs`, `instances`, `open-world`, `wars`, `activities`, `services`, `retail`). One registry in `nw-content` gives each path, its source (retail, install, derived, merged) and the step that makes it; every program reads its files through it. Maps stay in `content/map/`.",
               "proof": "tests"
             },
             {
@@ -1058,6 +1058,18 @@
             {
               "check": "A pak opens at byte 0 and reads only its directory, not its whole body; the pinned retail paks open.",
               "proof": "tests"
+            },
+            {
+              "check": "Every table the servers read is built from the host's own client install and their own `Server.pak` (2026-12-23, tests): `just content` in an empty content folder makes every file, and a local test does this build and fails when a file is absent or empty. No step needs a file from another person.",
+              "proof": "tests"
+            },
+            {
+              "check": "The numbers that no client file and no `Server.pak` file gives (how long a body stays, how wide some mobs are, an expedition's time to beat and its points) stand in one source file, `crates/nw-content/src/measured.rs`, each with its proof (2026-12-23, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Live check of a server that runs on tables built only from the install: the tutorial, one breach, one invasion, one war, one expedition and one Outpost Rush match.",
+              "proof": "none"
             }
           ]
         }
@@ -3266,6 +3278,10 @@
             {
               "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
               "proof": "tests"
+            },
+            {
+              "check": "The respawn points, town points, shrine points and inn names come from the level's own objects (2026-12-23, tests). Before, they were three lists in the server's code. A dead player whose client names no point comes back at the nearest town, outpost, shrine or permanent camp.",
+              "proof": "tests"
             }
           ]
         },
@@ -3350,8 +3366,8 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all cursed chests stand at their 35 spawn group places (Cursed Stash and Cursed Hoard): the groups are read, but the encounter objects table has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`, so the sim spawns none and logs a warning for each group (PC stack, 2026-12-12).",
-              "proof": "none"
+              "check": "Free-for-all cursed chests stand at their 35 spawn group places (Cursed Stash and Cursed Hoard). Their two objects are in the encounter objects table since it is built from the paks (2026-12-23, tests). A live check is open.",
+              "proof": "tests"
             },
             {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
@@ -3421,7 +3437,7 @@
               "proof": "none"
             },
             {
-              "check": "Corrupted breaches run through the encounter runner: each breach spawn group runs one of its breaches at one of its points at a time, at the difficulty its place shows on the retail world map, with that difficulty's mobs, and picks again after its respawn time.",
+              "check": "Corrupted breaches run through the encounter runner: each breach spawn group runs one of its breaches at one of its points at a time, with its difficulty's mobs, and picks again after its respawn time. The server computes the difficulty from the territory's level and the game's own difficulty table (2026-12-23, tests); before, it was read from a list of seen places.",
               "proof": "tests"
             },
             {
@@ -3429,8 +3445,8 @@
               "proof": "tests"
             },
             {
-              "check": "Breach monoliths and hives, and every breach of difficulty 5 or 6, do not start yet: their carapace, membrane, pylon or core has no retail entity table.",
-              "proof": "none"
+              "check": "Breach monoliths and hives, and breaches of difficulty 5 and up, have their membranes, pylons and cores in the encounter objects table since it is built from the paks (2026-12-23, tests). A live check is open.",
+              "proof": "tests"
             },
             {
               "check": "Breaches on the world map (map data state) and the contribution state are not sent.",
@@ -3554,6 +3570,10 @@
             },
             {
               "check": "One row per point spawner place on the open world (2026-12-19, tests): the level lists 64 spawns of another row beside a point spawner's own row on its place (a hound beside a coyote, an avalancher beside a frost fiend), so two mobs stood on one point. Retail showed the spawner's own row alone at 17 of the 18 such places a player passed. The alias spawner file now lists every spawner that names its row, and the sim drops the other row there. Needs a `content-tool alias-spawners` rerun.",
+              "proof": "tests"
+            },
+            {
+              "check": "The mob table is built from the paks: each spawnable creature's looks, vitals, stamina and delayed events come from its own slice, and an elite mob rolls its buffs from the game's buff buckets as it spawns (2026-12-23, tests). Open: a few seen looks are not made, and the minions that a `SpawnSlice` clip brings do not spawn.",
               "proof": "tests"
             }
           ]
@@ -3961,6 +3981,10 @@
             },
             {
               "check": "The seven tutorial trigger boxes that retail completed a quarter turn off also count in that quarter-turned box (tests only, 2026-11-17): the captain's cutscene starts at the foot of the cave's slope as on retail (three retail runs), not halfway to the pool.",
+              "proof": "tests"
+            },
+            {
+              "check": "The tutorial's level objects run by the rules of their own slices (2026-12-23, tests): what a player sees near them, the triggers, the delayed events, the chests and the captain's bag. Before, the server played back a list of seen object states. A live check is open.",
               "proof": "tests"
             }
           ]
@@ -5841,7 +5865,7 @@
               "proof": "none"
             },
             {
-              "check": "Expedition gates work as retail (tests only, 2026-11-11): each gate, door, light bridge, portal stone and arena blocker of a level is its own network entity (card, position, gatherable state, timelines). A gate opens and closes with its state (4 closed, 8 open) and the matching timeline in the same tick. The rules of 28 levels are mined from retail runs (a door opens at its encounter's success or its switch; the boss door closes at the fight's start and opens with the portal stone at the kill). On a level with no mined rule every gate is open, so a run cannot block.",
+              "check": "Expedition gates work by the level's own rules (2026-12-23, tests): each gate, door, light bridge, portal stone and arena blocker is its own network entity, and the server runs the game's compiled level scripts and the state rules of each object, so a gate opens and closes for the reason the script gives. A level whose gate has no script or state rule keeps the gate in its first state. A live check is open.",
               "proof": "tests"
             },
             {
@@ -6733,7 +6757,7 @@
               "proof": "tests"
             },
             {
-              "check": "The fort's invasion encounter runs its defense stage and eight waves with the mobs, places and times of the retail captures; a wave starts on its schedule once the wave before it is dead.",
+              "check": "The fort's invasion encounter runs its defense stage and eight waves with the mobs, places and times of its own encounter slice (2026-12-23, tests); a wave starts on its schedule once the wave before it is dead.",
               "proof": "tests"
             },
             {
@@ -6749,7 +6773,7 @@
               "proof": "tests"
             },
             {
-              "check": "The invasion mobs walk the lanes of the retail captures (per spawn place, the longest walk its mobs made), then on to the claim point.",
+              "check": "The invasion mobs go for the fort's objectives as the fort's own slices say (2026-12-23, tests): each spawner has its lanes, each objective has its kind and its lanes, and a mob takes the first kind of its list that still stands in its lane, then the claim point. No client file holds a path of a lane.",
               "proof": "tests"
             },
             {
@@ -6879,6 +6903,10 @@
             {
               "check": "The war and race chat lines seen in the game client.",
               "proof": "none"
+            },
+            {
+              "check": "War forts, invasion forts and Outpost Rush structures are built from the forts' own slices (2026-12-23, tests): places, tiers, health, gates, turrets, spawn groups and wave starts. The structures a fort shows follow the upgrades of its territory.",
+              "proof": "tests"
             }
           ]
         },
@@ -7175,6 +7203,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check: a server on tables built only from the install (2026-12-23, tests only).**\n\n- Build the content again with `just content` (the world files, the mob table, the expedition, war, invasion, breach, town and tutorial tables are new), then start the servers.\n- Tutorial: play it from the ship to the beach; the triggers, the chests and the captain's bag must work.\n- Breach: win one portal, one hive and one monolith; look at the difficulty on the map.\n- Expedition: run Amrine and Starstone; each gate must open, and none may stay shut for good.\n- War and invasion: the fort's gates, turrets and the invasion waves.\n- Outpost Rush: build a gate and a turret.\n- Town: lights, stations, house plots and the trading post.\n- Die in the open world and at an expedition boss: you must come back at a point of the level.",
     "**Live test of the Fire Cannon walls (2026-12-21):** rebuild the level collision of every level (`content-tool collision`, collision file version 8), then the sim. Fire both cannons of A Most Mysterious Tablet: the walls should open about 2.5 s after the fire. Walk in through the north wall and out through the south wall. Stand in a gap until about 30 s after the fire: the player should be moved to the point beside the wall just before it closes, never held in it. Chop a tree: its stump should block the player as on retail.",
     "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool world` (world file version 11) and `content-tool design`, then `content-tool mob-prefabs` (with the captures), `content-tool creature-animations` and `content-tool ai-data` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors, the Season 2 sulfur elemental waves, the laser beams of the Holdout chamber and of Everfall, and the falling axes and fire pits of the catacombs.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
@@ -7325,6 +7354,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**All content from your own install (2026-12-23, tests only):** `just content` now builds every table the servers read from the host's own client and their own `Server.pak`. The servers compute what was a list of seen values before: breach difficulty, the state of gates and level objects, the waves of an invasion, the upgrades of a fort, town props by station tier, elite mob buffs and the tutorial's objects. The test samples that came from recordings are gone from the tree.",
     "**Fire Cannon walls and other state solids (2026-12-21):** the walls of A Most Mysterious Tablet now open on the server after the cannon fires, so a player can walk into and out of the cave, and they close again when the cannon grows back. A wall that comes back on a player moves the player out instead of holding it. The same rule now holds for every level solid that belongs to one state of its object (gather nodes, doors, barriers, swap slices), for players and mobs. A player set down inside a solid (a respawn, a login, a script move) now lands on the nearest free place. The walls now open and close at the cannon timeline's own times, and a player in the gap goes to the cannon's own teleport point. Tree, mineral and plant stumps of the game's variant rows now stand after a harvest. The mobs' walk map no longer lets a mob stand deep inside a closed wall. Tests only; not played live yet.",
     "**Mob looks from slices (2026-12-20):** a mob kind that no capture showed now gets its spawn card and members from its creature slice in the game data, so the client can show it. The rule matches retail cards on most captured kinds. Tests only; not seen live yet.",
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
@@ -7724,6 +7754,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-21",
-  "lastCommit": "68c0bd7c"
+  "updated": "2026-12-24",
+  "lastCommit": "b9f4dcbe"
 }
