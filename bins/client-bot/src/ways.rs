@@ -432,6 +432,22 @@ fn leads_on(map: &WayMap, cell: Cell) -> bool {
     })
 }
 
+/// Whether a hole that no way leads out of lies beside the slanted step `step` from `at`: a bot
+/// that misses the edge slides into it (live 2026-12-25: a bot did, at (7750, 1346)).
+fn hole_beside(map: &WayMap, at: FloorRef, step: usize) -> bool {
+    let [column, row] = at.cell;
+    let [east, north] = STEPS[step];
+    let Some(foot) = map.floor(at) else {
+        return false;
+    };
+    [[column + east, row], [column, row + north]]
+        .into_iter()
+        .filter_map(|cell| map.nearest_floor(cell, foot.height_m()))
+        .filter(|side| gaps_from(map, *side).is_empty())
+        .filter_map(|side| map.floor(side))
+        .any(|side| side.height_m() < foot.height_m() && side.steps == 0 && side.climbs == 0)
+}
+
 /// The narrow openings from the floor `from` of `map`.
 fn gaps_from(map: &WayMap, from: FloorRef) -> &[WayGap] {
     map.gaps().get(&from).map_or(&[], Vec::as_slice)
@@ -506,6 +522,9 @@ fn search(
         let steps = (0..STEPS.len()).filter_map(|step| map.next(at, step));
         let climbs = (0..STEPS.len()).filter_map(|step| {
             let slanted = STEPS[step].iter().all(|cells| *cells != 0);
+            if slanted && hole_beside(map, at, step) {
+                return None;
+            }
             let extra = if slanted {
                 SLANTED_CLIMB_COST_M
             } else {
@@ -1430,6 +1449,38 @@ mod tests {
             }
         }
         panic!("the bot stands at {feet:?}");
+    }
+
+    #[test]
+    fn no_climb_goes_over_a_corner_beside_a_hole() {
+        const FOOT: Cell = [2, 2];
+        const SOUTH_EAST: usize = 7;
+        const HOLE_M: f32 = -2.2;
+        let climbs = |beside: Floor| {
+            let cells: Vec<Vec<Floor>> = cells_of([0, 0])
+                .map(|cell| match cell {
+                    FOOT => vec![Floor::at(FLOOR_M, GroundKind::Land).with_climbs(1 << SOUTH_EAST)],
+                    [2, 1] => vec![beside],
+                    [3, 1] => vec![Floor::at(FLOOR_M + LEDGE_M, GroundKind::Land).with_steps(1)],
+                    _ => Vec::new(),
+                })
+                .collect();
+            let mut map = WayMap::new(CELL_M);
+            map.put_chunk([0, 0], &cells);
+            let foot = FloorRef {
+                cell: FOOT,
+                floor: 0,
+            };
+            assert!(map.climb(foot, SOUTH_EAST).is_some());
+            !hole_beside(&map, foot, SOUTH_EAST)
+        };
+        let hole = Floor::at(FLOOR_M + HOLE_M, GroundKind::Land);
+        assert!(!climbs(hole));
+        assert!(climbs(hole.with_steps(1)), "a way leads out of it");
+        assert!(
+            climbs(Floor::at(FLOOR_M, GroundKind::Land)),
+            "it is no hole"
+        );
     }
 
     #[test]
