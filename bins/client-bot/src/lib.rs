@@ -67,6 +67,7 @@ pub mod social;
 pub mod spectator;
 pub mod spread;
 pub mod store;
+pub mod territories;
 pub mod tour;
 pub mod travel;
 pub mod turret_slices;

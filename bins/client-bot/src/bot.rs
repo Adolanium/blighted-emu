@@ -11,14 +11,16 @@ use std::time::Duration;
 use nw_formats::hit_volumes::HitVolumes;
 use nw_formats::player_builds::PlayerBuilds;
 use nw_formats::quest_guide::QuestGuide;
+use nw_formats::territory_plots::TerritoryPlots;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
 use nw_messages::war_signup::{SIDE_ATTACKER, SIDE_DEFENDER};
 use nw_messages::{InputDevice, InputHead};
 use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
+use serde::de::DeserializeOwned;
 
 use crate::areas::Areas;
-use crate::body::{Body, BodyError};
+use crate::body::{Body, BodyError, report};
 use crate::brain::{
     BLOCK, Brain, DODGE, DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT,
     EQUIP_ITEM, Game, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
@@ -42,6 +44,7 @@ use crate::sends::PreparedSends;
 use crate::setup::{Setup, teleport_line};
 use crate::sight::{Posts, Sight};
 use crate::store::Catalog;
+use crate::territories::Territories;
 use crate::verdict::{Judge, Played};
 use crate::war::War;
 use crate::wardrobe::Wardrobe;
@@ -52,21 +55,26 @@ const REGISTERED: u32 = 0;
 /// The file name of the quest guide in a level's folder.
 const QUEST_GUIDE_FILE: &str = "quest-guide.json";
 
+/// The content table of the file `path`.
+fn read_table<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let told = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let bytes = std::fs::read(path).map_err(|error| told(&error))?;
+    serde_json::from_slice(&bytes).map_err(|error| told(&error))
+}
+
 /// The quest guide of each level that has one in the levels folder `levels`.
 fn level_guides(levels: &Path) -> Result<LevelGuides, String> {
-    let told = |path: &Path, error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let told = |error: &dyn std::fmt::Display| format!("{}: {error}", levels.display());
     let mut guides = LevelGuides::new();
-    for entry in std::fs::read_dir(levels).map_err(|error| told(levels, &error))? {
+    for entry in std::fs::read_dir(levels).map_err(|error| told(&error))? {
         let path = entry
-            .map_err(|error| told(levels, &error))?
+            .map_err(|error| told(&error))?
             .path()
             .join(QUEST_GUIDE_FILE);
         if !path.is_file() {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|error| told(&path, &error))?;
-        let guide: QuestGuide =
-            serde_json::from_slice(&bytes).map_err(|error| told(&path, &error))?;
+        let guide: QuestGuide = read_table(&path)?;
         guides.insert(guide.level.clone(), Arc::new(guide));
     }
     if guides.is_empty() {
@@ -139,6 +147,8 @@ pub struct Kit {
     pub items: Option<Arc<PlayerBuilds>>,
     /// What their blunderbusses hit.
     pub hit_volumes: Option<Arc<HitVolumes>>,
+    /// The territories they report as they go into and out of them.
+    pub territory_plots: Option<Arc<TerritoryPlots>>,
     /// The seed of the bots' builds and fights: seat `n` uses `seed + n`.
     pub seed: u64,
 }
@@ -231,6 +241,7 @@ impl Kit {
             builds: Vec::new(),
             items: None,
             hit_volumes: None,
+            territory_plots: None,
             seed: 0,
             tour: false,
             visits: Vec::new(),
@@ -390,9 +401,7 @@ impl Kit {
                 return Err(format!("a bot with a build needs a built {action} recipe"));
             }
         }
-        let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let table: PlayerBuilds = serde_json::from_slice(&text)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let table: PlayerBuilds = read_table(path)?;
         self.seed = seed;
         self.builds = match how {
             BuildSource::Grown => Vec::new(),
@@ -414,10 +423,17 @@ impl Kit {
     ///
     /// Returns the reason when the file does not read.
     pub fn with_hit_volumes(mut self, path: &Path) -> Result<Self, String> {
-        let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
-        let text = std::fs::read(path).map_err(|error| failed(&error))?;
-        let volumes = serde_json::from_slice(&text).map_err(|error| failed(&error))?;
-        self.hit_volumes = Some(Arc::new(volumes));
+        self.hit_volumes = Some(Arc::new(read_table(path)?));
+        Ok(self)
+    }
+
+    /// This kit with the territories of the file `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the file does not read.
+    pub fn with_territory_plots(mut self, path: &Path) -> Result<Self, String> {
+        self.territory_plots = Some(Arc::new(read_table(path)?));
         Ok(self)
     }
 
@@ -572,6 +588,11 @@ impl Kit {
                 .as_ref()
                 .map(|(guides, _)| Areas::new(Arc::clone(guides), seat_seed))
                 .unwrap_or_default(),
+            territories: self
+                .territory_plots
+                .as_ref()
+                .map(|table| Territories::new(Arc::clone(table)))
+                .unwrap_or_default(),
             connected_ms: 0,
             now_ms: 0,
             kept: None,
@@ -594,6 +615,8 @@ pub struct LightBot {
     hang: Hang,
     /// The trigger areas it walks into and reports.
     areas: Areas,
+    /// The territories it goes into and out of and reports.
+    territories: Territories,
     /// The bot's time at the start of this connection and at its last tick, ms: the clock goes
     /// on over a new login, for the waits of the bot do.
     connected_ms: u64,
@@ -645,7 +668,8 @@ pub struct BotReport {
     pub verdicts: Vec<String>,
     /// What the bot saw of the other bots ([`crate::sight`]).
     pub sight: Vec<String>,
-    /// The trigger areas it reported ([`Areas::lines`]).
+    /// The trigger areas and the territories it reported ([`Areas::lines`],
+    /// [`Territories::lines`]).
     pub areas: Vec<String>,
     /// Where its walks and the way map did not agree ([`crate::ways::Way::leads`]).
     pub ways: Vec<String>,
@@ -691,6 +715,9 @@ impl FleetBot for LightBot {
             for area in self.areas.look(self.body.world(), now_ms) {
                 self.body.report_area(client, &area)?;
             }
+            for call in self.territories.look(self.body.world(), now_ms) {
+                report(client, &call)?;
+            }
         }
         // The course starts once the setup is done: no game master line in a measured part.
         if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
@@ -733,6 +760,7 @@ impl FleetBot for LightBot {
         self.body = Body::new(self.kit.device, self.kit.head.clone());
         self.judge.cut();
         self.areas.leave();
+        self.territories.leave();
         self.brain.reconnecting(why);
     }
 
@@ -793,7 +821,7 @@ impl FleetBot for LightBot {
                 .unwrap_or_default(),
             verdicts: self.judge.lines(),
             sight: self.sight.lines(),
-            areas: self.areas.lines().to_vec(),
+            areas: [self.areas.lines(), self.territories.lines()].concat(),
             ways: self.brain.way_leads(),
             growth: {
                 let masteries: Vec<&str> = self

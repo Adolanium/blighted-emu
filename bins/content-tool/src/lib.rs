@@ -77,6 +77,7 @@ pub mod structure_boxes;
 pub mod table_check;
 pub mod territory_areas;
 pub mod territory_names;
+pub mod territory_plots;
 pub mod tile_ways;
 pub mod town_stations;
 pub mod tutorial_entities;

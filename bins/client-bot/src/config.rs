@@ -184,6 +184,11 @@ pub struct FleetConfig {
     /// presses the attack key and fires no pellets.
     #[serde(default)]
     pub hit_volumes_file: Option<PathBuf>,
+    /// The territories of the open world (`open-world/territory-plots.json` of the content folder,
+    /// written by `content-tool territory-plots`): a bot reports with it each one it goes into and
+    /// out of. Left out: it reports none.
+    #[serde(default)]
+    pub territory_plots_file: Option<PathBuf>,
     /// Where a bot's build comes from (with `builds_file`).
     #[serde(default)]
     pub build_source: BuildSource,

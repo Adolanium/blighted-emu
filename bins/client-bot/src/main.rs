@@ -266,6 +266,10 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         Some(path) => kit.with_hit_volumes(path)?,
         None => kit,
     };
+    let kit = match &config.fleet.territory_plots_file {
+        Some(path) => kit.with_territory_plots(path)?,
+        None => kit,
+    };
     let kit = Arc::new(
         match &config.fleet.builds_file {
             Some(path) => kit.with_builds(

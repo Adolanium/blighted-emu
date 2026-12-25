@@ -29,5 +29,6 @@ pub mod quest_guide;
 pub mod rigid;
 pub mod rnr;
 pub mod skeleton;
+pub mod territory_plots;
 pub mod tile_ways;
 pub mod way_map;

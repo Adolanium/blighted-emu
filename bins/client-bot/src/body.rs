@@ -235,6 +235,16 @@ pub struct Body {
     played: Vec<Played>,
 }
 
+/// Sends a `call` that the client makes by itself.
+///
+/// # Errors
+///
+/// Returns [`BodyError`] when the call does not encode or go out.
+pub fn report(client: &mut RepClient, call: &ClientFacetMsg) -> Result<(), BodyError> {
+    client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?;
+    Ok(())
+}
+
 impl Body {
     /// A body on `device` whose inputs carry the head `head` (the head of a retail input: its
     /// meaning is Unknown, `nw_rep_client::rewrite::SENT_AS_RECORDED`).
@@ -587,8 +597,7 @@ impl Body {
             entity_facet: area.entity,
             extra: area.target,
         };
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?;
-        Ok(())
+        report(client, &call)
     }
 
     /// Reads one server message and sends the answers the client owes for it.

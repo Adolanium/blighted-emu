@@ -140,5 +140,8 @@ arrive_m = 2.0
 # The hit volumes of the creatures (`content-tool hit-volumes` writes them): a bot names by them
 # what its blunderbuss hits. Left out, it fires no pellets.
 # hit_volumes_file = "local-data/content/25810808/combat/hit-volumes.json"
+# The territories of the open world (`content-tool territory-plots` writes them): a bot reports each
+# one it goes into and out of, as the client does. Left out, it reports none.
+# territory_plots_file = "local-data/content/25810808/open-world/territory-plots.json"
 # The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
 # build_seed = 0

@@ -80,6 +80,7 @@ use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::table_check::{Severity, check_tables};
 use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
+use content_tool::territory_plots::write_territory_plots;
 use content_tool::tile_ways::write_tile_ways;
 use content_tool::town_stations::build_town_stations;
 use content_tool::tutorial_entities::{TutorialEntitiesReport, build_tutorial_entities};
@@ -104,8 +105,9 @@ use nw_content::layout::{
     PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
     RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
     SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TOWN_PROPS,
-    TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER, WATER_LEVELS, WAY_MAP, write_atomic,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TERRITORY_PLOTS,
+    TOWN_PROPS, TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER, WATER_LEVELS, WAY_MAP,
+    write_atomic,
 };
 use nw_content::level_scripts::LevelScripts;
 use nw_content::manifest::{record, record_made_from};
@@ -460,6 +462,9 @@ enum Command {
     /// Writes the hit volumes of the creatures (`combat/hit-volumes.json`), from the install: what
     /// a client names when a spread shot hits. Read by the light client bot.
     HitVolumes,
+    /// Writes the territories of the open world with the level objects a client names for them
+    /// (`open-world/territory-plots.json`), from the install. Read by the light client bot.
+    TerritoryPlots,
     /// Writes the player build table (`combat/player-builds.json`): each weapon mastery's tree
     /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
     /// for the light client bot. Needs no game install.
@@ -1115,6 +1120,17 @@ fn run_step(
             );
             vec![FileRef::build(HIT_VOLUMES)]
         }
+        Step::TerritoryPlots => {
+            let report = write_territory_plots(layout, &source()?)?;
+            println!(
+                "{}: {} territories, {} plots, {} plots without a territory",
+                report.path.display(),
+                report.territories,
+                report.plots,
+                report.without_territory
+            );
+            vec![FileRef::build(TERRITORY_PLOTS)]
+        }
         Step::PlayerBuilds => {
             let report = write_player_builds(layout, context.remote_gameplay)?;
             println!(
@@ -1360,6 +1376,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::MapCut { check: true, .. } => print_map_cut(&check_map_cut(&layout)?),
         Command::MapCut { check: false, .. } => with_build_levels(Step::MapCut)?,
         Command::HitVolumes => with_build_levels(Step::HitVolumes)?,
+        Command::TerritoryPlots => with_build_levels(Step::TerritoryPlots)?,
         Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
         Command::TileWays => with_build_levels(Step::TileWays)?,
         Command::WayMap { levels } => at_levels(Step::WayMap, &levels)?,

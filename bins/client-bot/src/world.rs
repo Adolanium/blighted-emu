@@ -85,6 +85,7 @@ use crate::run_map::RunMap;
 use crate::sends::{ObjectRef, SyncedClock};
 use crate::social::{self, Social};
 use crate::store::Catalog;
+use crate::territories::SectorPhases;
 use crate::war::WarNews;
 
 /// The two weapon slots of a player, 24 and 25.
@@ -532,6 +533,8 @@ pub struct World {
     level_folder: Option<&'static str>,
     /// The phase of the private instance the character is in; 0 outside one.
     instance_phase: u64,
+    /// The phases of the sectors of the world ([`SectorPhases`]).
+    sectors: SectorPhases,
     /// Whether the own character rides.
     mounted: bool,
     /// The own mount (CRC-32 of its lowercase id; 0: none), once a state named it.
@@ -731,6 +734,7 @@ impl World {
                 });
             }
             ServerMessage::UpdatePhasing(phasing) => {
+                self.sectors.read(&phasing.entries);
                 self.instance_phase = phasing
                     .entries
                     .iter()
@@ -2586,6 +2590,11 @@ impl World {
     /// The phase of the private instance the character is in; 0 outside one.
     pub const fn instance_phase(&self) -> u64 {
         self.instance_phase
+    }
+
+    /// The phases of the sectors of the world.
+    pub const fn sectors(&self) -> &SectorPhases {
+        &self.sectors
     }
 
     /// The own player's place, as the server told it last.
