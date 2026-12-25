@@ -2902,8 +2902,11 @@ impl SimWorld {
         let combat = Arc::clone(&self.combat.data);
         let bodies_started = Instant::now();
         let targets: Vec<Target> = self.character_bodies_near(server_at);
-        let characters: Vec<nw_sim_core::CharacterBody> =
-            targets.iter().map(|(_, body)| *body).collect();
+        let characters: Vec<nw_sim_core::CharacterBody> = targets
+            .iter()
+            .filter(|(mob, _)| !self.passes_bodies(*mob))
+            .map(|(_, body)| *body)
+            .collect();
         // The other players it fights stop no body, and a homing goes to them as to the mobs.
         let targets: Vec<Target> = targets
             .into_iter()

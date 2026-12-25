@@ -3031,6 +3031,12 @@ impl Mobs {
         self.tree(entity).map(TreeMind::yaw)
     }
 
+    /// whether the collision of mob `entity` with characters was off at `at_ms`, a moment ago
+    pub fn passed_bodies(&self, entity: u64, at_ms: u64) -> bool {
+        self.tree(entity)
+            .is_some_and(|mind| mind.passed_bodies(at_ms))
+    }
+
     /// Mob `entity` can block with guard `guard` (a test's mob of a type without one).
     #[cfg(test)]
     pub fn set_guard(&mut self, entity: u64, guard: MobGuard) {

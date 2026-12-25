@@ -22,6 +22,7 @@ use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameMode
 use nw_sim_core::slayer_script::components::{
     ComponentTables, GatheringWork, InteractionPlace, PlayerHit, SpellPlace,
 };
+use nw_sim_core::slayer_script::facets::attacks_face_with_body;
 use nw_sim_core::slayer_script::homing::{HomingBody, HomingRun, Target};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::slayer_script::motion::{BodyStep, ClipStep, ScriptMotion};
@@ -1223,7 +1224,8 @@ pub(super) fn run_body(
     } = run.motion.body_step(run.clip_step, frame_s);
     let homing_body = HomingBody {
         at: [from.x, from.y, from.z],
-        input_way_rad: input_way(input),
+        input_way_rad: input_way(input)
+            .filter(|_| !attacks_face_with_body(player.slayer.settings())),
     };
     let mut events = Vec::new();
     for event in run.events {

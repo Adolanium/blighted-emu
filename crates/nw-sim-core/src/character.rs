@@ -57,6 +57,12 @@ const LOW_STEP_BEHIND_M: f32 = 0.1;
 const LOW_STEP_UP_LESS: f32 = 0.01;
 /// how much of its depth in a floor a body is pushed out per second (`FUN_1410da990`)
 pub(crate) const PUSH_OUT_PER_S: f32 = 2.0;
+/// the rounds after which the client takes the planes of a push as at odds (`FUN_141108970`)
+const PUSH_ROUNDS: u32 = 20;
+/// the most a plane may miss of its push when the push is settled, m/s (`FUN_141108970`)
+const PUSH_SETTLED_MPS: f32 = 0.01;
+/// how much of a push that did not settle the body takes (`FUN_141108970`)
+const UNSETTLED_PUSH_SHARE: f32 = 0.5;
 /// the least depth that pushes a body out, m. Inferred: our choice, over the rounding of a touch
 pub(crate) const LEAST_DEPTH_M: f32 = 0.01;
 /// The most the floor falls under a walking body in one input record before it falls, m
@@ -753,9 +759,9 @@ fn keep_head_room(
 /// steps to `to` no deeper into it: the floor over its feet there (the floor search from the
 /// feet, a solid's top) is no higher than at `from`. A body set down in a solid (an unstuck or
 /// a teleport) is not held in it, as the client's body leaves it (live 2026-12-11, an unstuck
-/// into rocks: the client's body moved out at 0.3 to 0.5 m/s; the client's push-out rule is
-/// Unknown), and one that is in a solid goes no further in. The same rule as a character's
-/// body ([`crate::AmongCharacters`]).
+/// into rocks: the client's body moved out at 0.3 to 0.5 m/s; it pushes a body out of each contact,
+/// `FUN_1410da990`, ours only out of a character's body, [`push_out`]), and one that is in a solid
+/// goes no further in. The same rule as a character's body ([`crate::AmongCharacters`]).
 fn leaves_solid(
     ground: &(impl Ground + ?Sized),
     from: Position,
@@ -1102,6 +1108,41 @@ fn clip_to_planes(want: [f32; 2], planes: &[SidePlane]) -> [f32; 2] {
         .unwrap_or([0.0, 0.0])
 }
 
+/// `held` (the part of a step that `planes` leave, `push_s` seconds long) with the push of the
+/// characters' bodies that the capsule is in, each [`PUSH_OUT_PER_S`] of its depth, from any depth.
+/// Observed (client trace of 2026-12-24, no keys held, records 15765 to 15775): out of a mob 0.0919 m
+/// in a record at 1.378 m deep, then each step 0.933 of the one before. as in the client
+/// (`FUN_141108970`), each plane in turn adds what it misses, until none misses more than
+/// [`PUSH_SETTLED_MPS`]. planes that do not agree in [`PUSH_ROUNDS`] rounds leave half of it, so two
+/// bodies nearly face to face throw no body far along them. the client's walls push too, ours only
+/// hold: with that push five of eight recorded plays went a little further off the client away from
+/// the walls that are shut on the server only
+fn push_out(held: [f32; 2], planes: &[SidePlane], push_s: f32) -> [f32; 2] {
+    let pushes = |&(_, room_m, of_character, _): &SidePlane| of_character && room_m < 0.0;
+    if !planes.iter().any(pushes) {
+        return held;
+    }
+    let mut way = held;
+    for round in 0..=PUSH_ROUNDS {
+        let mut most_missed_m = 0.0_f32;
+        for plane in planes {
+            let &(push, room_m, ..) = plane;
+            let least_m = if pushes(plane) {
+                -PUSH_OUT_PER_S * push_s * room_m
+            } else {
+                -room_m.max(0.0)
+            };
+            let missed_m = (least_m - (way[0] * push[0] + way[1] * push[1])).max(0.0);
+            way = [way[0] + push[0] * missed_m, way[1] + push[1] * missed_m];
+            most_missed_m = most_missed_m.max(missed_m);
+        }
+        if round < PUSH_ROUNDS && most_missed_m <= PUSH_SETTLED_MPS * push_s {
+            return way;
+        }
+    }
+    way.map(|part_m| part_m * UNSETTLED_PUSH_SHARE)
+}
+
 /// how near a floor's contact stops the capsule, m. Observed (client traces of 2026-12-23): it goes
 /// along a face or an edge 0.001 to 0.012 m off it
 const TOUCH_GAP_M: f32 = 0.005;
@@ -1359,7 +1400,8 @@ pub struct Slide {
 /// against the planes of its contacts. A part that a side stops whole ends the slide. The height
 /// stays `to`'s; `to` itself where no side takes a part. A step's face with its top at most
 /// `plain_step_m` over the feet is no side; a scripted body in the air has no such step
-/// (`None`). With `step_up` (the way of a body that
+/// (`None`). A character's body that the capsule is in pushes it out over the `push_s` seconds of
+/// the step, also where the step is none ([`push_out`]). With `step_up` (the way of a body that
 /// the automatic step-up may take: a move toward where it faces), a step's face up to the
 /// automatic step-up's height is no side where the step-up takes the body
 /// ([`auto_step_up_holds`], from the face's contact); the answer then also says whether it
@@ -1373,8 +1415,7 @@ pub struct Slide {
 /// (`CharacterDriller` `ManifoldUpdate` `ManifoldPlane` `HitFraction` `PlaneDistance`
 /// `IsMaxSlopeBlocker`, `FUN_1410fc930`): Observed (strings of the function). Inferred: it
 /// solves the motion against those planes, so a capsule that meets a face keeps the part of its
-/// step along it, and one that meets an edge, a post or a rail goes round it; the solver's code
-/// is Unknown.
+/// step along it, and one that meets an edge, a post or a rail goes round it.
 ///
 /// Before, a step's walls were rays: one at 1.3 m over the feet along the step, upright lines at
 /// the capsule's radius and, for the rest of a stopped step, tries turned 15° at a time. A rail,
@@ -1397,6 +1438,7 @@ pub fn slide_along_solids(
     shape: CapsuleShape,
     plain_step_m: Option<f32>,
     step_up: Option<[f32; 2]>,
+    push_s: Option<f32>,
 ) -> Slide {
     let step = [to.x - from.x, to.y - from.y];
     let step_m = step[0].hypot(step[1]);
@@ -1406,7 +1448,7 @@ pub fn slide_along_solids(
         met_character: false,
         against: None,
     };
-    if step_m <= f32::EPSILON {
+    if step_m <= f32::EPSILON && push_s.is_none() {
         return slide;
     }
     #[allow(
@@ -1419,6 +1461,7 @@ pub fn slide_along_solids(
     #[allow(clippy::cast_precision_loss, reason = "a few parts")]
     let share = (parts as f32).recip();
     let part = [step[0] * share, step[1] * share];
+    let part_s = push_s.map(|push_s| push_s * share);
     let mut contacts = Vec::new();
     // the faces of one step share its verdict
     let mut verdict = None;
@@ -1450,7 +1493,8 @@ pub fn slide_along_solids(
             slide.against = cosines.chain(slide.against).reduce(f32::min);
         }
         planes.retain(|(.., ridden)| !ridden);
-        let moved = clip_to_planes(part, &planes);
+        let held = clip_to_planes(part, &planes);
+        let moved = part_s.map_or(held, |part_s| push_out(held, &planes, part_s));
         let clipped = moved != part;
         slid |= clipped;
         slide.met_character |=
@@ -1847,13 +1891,14 @@ impl Character {
         let step_up = climbs.then_some(self.heading);
         let plain_step_m = rides.then_some(STEP_UP_M);
         let shape = self.capsule_shape();
-        let slide = slide_along_solids(ground, start, free, shape, plain_step_m, step_up);
+        let push_s = self.mount.is_none().then_some(dt_s);
+        let slide = slide_along_solids(ground, start, free, shape, plain_step_m, step_up, push_s);
         let mut next = slide.end;
         let halts = self.halts(&slide);
         if halts {
             next = Position { z: free.z, ..start };
             self.speed_mps = 0.0;
-        } else if next != free {
+        } else if next != free && distance > f32::EPSILON {
             // A slide along the level's solids keeps the step's speed, as a controller that clips
             // each frame's move to its contact planes does. A full stop ends the speed. A
             // character's body takes the motion into it: the body goes on at the share of its
@@ -1864,7 +1909,8 @@ impl Character {
                 self.heading = [(next.x - start.x) / kept, (next.y - start.y) / kept];
             }
             if kept <= f32::EPSILON || slide.met_character {
-                self.speed_mps *= kept / start.horizontal_distance(free);
+                // a push out of a body can take it further than its step
+                self.speed_mps *= (kept / start.horizontal_distance(free)).min(1.0);
             }
         }
         let distance = start.horizontal_distance(next);
@@ -2301,6 +2347,7 @@ impl Character {
 mod tests {
     use super::*;
     use crate::test_support::sprint;
+    use crate::{AmongCharacters, CharacterBody};
 
     /// One input record at 30 Hz.
     const DT: f32 = 1.0 / 30.0;
@@ -2760,6 +2807,62 @@ mod tests {
                 character
             })
             .collect()
+    }
+
+    /// a mob's body pushes a body with no move straight out of it at twice the depth per second,
+    /// also from deeper than the capsule's radius, a mount not. ours stayed in it. two mobs nearly
+    /// face to face throw it no further than one of them would push it
+    #[test]
+    fn a_mob_pushes_a_body_out() {
+        const MOB_RADIUS_M: f32 = 0.98;
+        const RECORDS: usize = 60;
+        const LEFT_M: f32 = 0.03;
+        const NEARLY_FACING_M: f32 = 0.02;
+        let mob = |[x_m, y_m]: [f32; 2]| CharacterBody {
+            x: origin().x + x_m,
+            y: origin().y + y_m,
+            feet_m: origin().z,
+            radius_m: MOB_RADIUS_M,
+            height_m: 2.0,
+            half_line_m: [0.0; 2],
+        };
+        let stand = |character: &mut Character, characters: &[CharacterBody]| {
+            let still = ScriptedStep {
+                move_m: [0.0; 2],
+                yaw: 0.0,
+                lift_m: 0.0,
+                gravity: 1.0,
+            };
+            let ground = AmongCharacters {
+                ground: &Flat,
+                characters,
+                player_height_m: CapsuleShape::Default.height_m(),
+            };
+            character.step_scripted(input(0, 0), still, &ground, SEA)
+        };
+        let first_push_m =
+            |apart_m: f32| (MOB_RADIUS_M + PLAYER_RADIUS_M - apart_m) * PUSH_OUT_PER_S * DT;
+        for apart_m in [1.0, 0.012] {
+            let mobs = [mob([-apart_m, 0.0])];
+            let mut character = Character::new(origin());
+            let [first_m, side_m] = stand(&mut character, &mobs);
+            assert!((first_m - first_push_m(apart_m)).abs() < 1e-4, "{first_m}");
+            assert!(side_m.abs() < 1e-4, "{side_m}");
+            for _ in 1..RECORDS {
+                stand(&mut character, &mobs);
+            }
+            let out_m = character.position().x - origin().x;
+            let left_m = MOB_RADIUS_M + PLAYER_RADIUS_M - apart_m - out_m;
+            assert!((0.0..LEFT_M).contains(&left_m), "{left_m}");
+        }
+        let mut rider = Character::new(origin());
+        rider.mount(riding_paces());
+        assert_eq!(stand(&mut rider, &[mob([-1.0, 0.0])]), [0.0; 2]);
+        for off_m in [0.0, NEARLY_FACING_M, -NEARLY_FACING_M] {
+            let mobs = [mob([-1.0, 0.0]), mob([1.0, off_m])];
+            let [x, y] = stand(&mut Character::new(origin()), &mobs);
+            assert!(x.hypot(y) <= first_push_m(1.0), "{off_m}: {x} {y}");
+        }
     }
 
     /// in a jump over a fountain's rim the client goes along the floor under its middle as soon as
@@ -3946,6 +4049,7 @@ mod tests {
             to,
             CapsuleShape::Default,
             Some(STEP_UP_M),
+            None,
             None,
         )
         .end;

@@ -2446,7 +2446,10 @@ impl SimWorld {
         living.extend(self.mobs.living_awake_near(at));
         living
             .into_iter()
-            .map(|(mob, place)| (mob, self.mob_trails.shown(mob).unwrap_or(place)))
+            .map(|(mob, place)| {
+                let shown = self.mob_trails.shown(mob);
+                (mob, shown.map_or(place, |(_, shown_at)| shown_at))
+            })
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
                 let body = self
@@ -2456,6 +2459,14 @@ impl SimWorld {
                 (mob, body)
             })
             .collect()
+    }
+
+    /// whether mob `mob` goes through the players' bodies where their clients show it: a clip has its
+    /// collision off
+    pub(super) fn passes_bodies(&self, mob: u64) -> bool {
+        self.mob_trails
+            .shown(mob)
+            .is_some_and(|(shown_ms, _)| self.mobs.passed_bodies(mob, shown_ms))
     }
 
     /// Fires the shot of `swing` at `now_ms`: it flies, or hits at once, along the aim
