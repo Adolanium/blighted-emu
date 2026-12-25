@@ -38,6 +38,7 @@ use nw_messages::{
     BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState,
     WorldPosition,
 };
+use nw_sim_core::{Ground, LevelGround};
 use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of, transform_vector};
 use nw_world::collision_index::CollisionIndex;
 use nw_world::station_buildings::StationBuildings;
@@ -200,6 +201,17 @@ impl TownStationsShown {
 }
 
 impl SimWorld {
+    /// `look` over the level's ground with the solids of the settlements' stations, trading post
+    /// buildings and props, as every player's ground has them: for a place that no player's body
+    /// stands at yet. Over the level's ground alone, a login on the Prydwen trading post's floor
+    /// (112.71 m) put the player on the terrain under it (111.41 m; live 2026-12-25).
+    pub(super) fn over_town_ground<T>(&self, look: impl FnOnce(&dyn Ground) -> T) -> T {
+        match &self.town_stations.solids {
+            Some(solids) => look(&LevelGround::new(&*self.ground, Arc::clone(solids))),
+            None => look(&*self.ground),
+        }
+    }
+
     /// Shows each settlement station at the tier its claim has now ([`TownStationsShown::sync`]).
     /// The tutorial has no settlement; the content of an instance's level has no station slot
     /// ([`crate::run::load_level`]).
@@ -686,6 +698,50 @@ mod tests {
             (floor - (at.z() + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,
             "{floor}"
         );
+    }
+
+    /// A login saved on a trading post's floor arrives on that floor, not on the terrain under
+    /// the building; so does a teleport to it (live 2026-12-25, Prydwen: saved at 112.71 m,
+    /// back at 111.41 m).
+    #[test]
+    fn a_login_on_a_trading_post_s_floor_arrives_on_it() {
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection};
+        use nw_bus::Point;
+        use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::settlements::TRADING_POST_BUILDING;
+        const TERRAIN_M: f32 = 20.0;
+        const FLOOR_M: f32 = 21.3;
+        const FLOOR_HALF_M: f32 = 0.1;
+        const FLOOR_TOLERANCE_M: f32 = 1e-3;
+        let mut place = IDENTITY_AFFINE;
+        place[2][3] = FLOOR_M - FLOOR_HALF_M;
+        let collision = LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [20.0, 20.0, FLOOR_HALF_M],
+            }],
+            deferred: vec![DeferredSlice {
+                slice: TRADING_POST_BUILDING.id,
+                sub_id: TRADING_POST_BUILDING.sub_id,
+                origin: OWN_FRAME_ORIGIN,
+                bodies: vec![Body { geometry: 0, place }],
+                healthy: Vec::new(),
+                depleted: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        };
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let mut world = world();
+        world.ground = Arc::new(nw_sim_core::test_support::FlatGround(TERRAIN_M));
+        world.town_stations.solids =
+            SliceSolids::of(&collision, &index).index(vec![Body { geometry: 0, place }]);
+        let mut saved = admit_at(1, 0.0, true);
+        saved.position.z = FLOOR_M;
+        let (x, y) = (saved.position.x, saved.position.y);
+        world.admit(&saved, NOW, SERVER_TIME).expect("admit");
+        let arrived = world.leave(&connection(1)).expect("left").position.z;
+        assert!((arrived - FLOOR_M).abs() < FLOOR_TOLERANCE_M, "{arrived}");
+        let drop = world.teleport_drop_start(Point { x, y, z: FLOOR_M });
+        assert!((drop - FLOOR_M).abs() < FLOOR_TOLERANCE_M, "{drop}");
     }
 
     /// A town prop's solids stand where its card's place state puts the prop's slice: moved,
