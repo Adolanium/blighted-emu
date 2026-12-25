@@ -20,6 +20,7 @@ use nw_content::generated::Tables;
 use nw_content::mounts::MountSurface;
 use nw_content::status_effects::{JumpModifier, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::FishingState;
 use serde::{Deserialize, Serialize};
 
 use super::MachineError;
@@ -592,6 +593,8 @@ pub struct PlayerState {
     pub performance_grade: Option<u32>,
     /// The paperdoll slot of the instrument it plays there.
     pub performance_instrument: Option<u32>,
+    /// The fishing state its record counts for.
+    pub fishing: FishingState,
     /// The emote it asks for and may play: the CRC of its id.
     pub emote_allowed: Option<u32>,
     /// It is stealthed.
@@ -646,6 +649,7 @@ impl Default for PlayerState {
             performance_stage: 0,
             performance_grade: None,
             performance_instrument: None,
+            fishing: FishingState::FishingUnequipped,
             emote_allowed: None,
             stealthed: false,
             in_tutorial: false,

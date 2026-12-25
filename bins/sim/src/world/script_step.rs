@@ -868,6 +868,7 @@ pub(super) fn run_record(
         },
         player.script.last,
     );
+    let fishing = player.fishing.record_state(facts.record.row_14);
     let state = script_state(
         player,
         facts.vitals,
@@ -892,6 +893,7 @@ pub(super) fn run_record(
             ),
             performance: facts.world.performance,
             attributes: player.attribute_values(content),
+            fishing,
             emote_allowed: emote_allowed(content, player, facts.record),
             in_tutorial: facts.world.in_tutorial,
             road: road_under(ground.ground, feet),

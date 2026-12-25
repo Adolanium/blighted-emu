@@ -108,9 +108,10 @@ pub const INPUT_RATE_HZ: u32 = 30;
 pub const INPUT_FRAME_S: f32 = 1.0 / INPUT_RATE_HZ as f32;
 /// Most records in one input. Observed: no retail input of the five captures held more.
 pub const MAX_HISTORY_RECORDS: usize = 5;
-/// Row 14 (a `u8`, meaning Unknown) of the newest retail record. Observed: 1 in all 364,426
-/// newest records of the five retail captures that held row 14; 2,093 held no row 14 (as many
-/// as held no frame time).
+/// Row 14 of the newest retail record: the fishing state the client is in, here
+/// [`crate::FishingState::FishingUnequipped`] (the script's `FUN_144897bc0` reads it). Observed:
+/// 1 in all 364,426 newest records of the five retail captures that held row 14; 2,093 held no
+/// row 14 (as many as held no frame time).
 pub const ROW_14_VALUE: u8 = 1;
 
 /// A position in an input record: big-endian `f32` world x and y, and a `u16` height from

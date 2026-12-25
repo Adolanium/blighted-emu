@@ -11,7 +11,7 @@ use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
-use nw_messages::{DATA_BITS_ACTIVE, MAX_MAPPED_SLOTS, with_floor_bit};
+use nw_messages::{DATA_BITS_ACTIVE, FishingState, MAX_MAPPED_SLOTS, with_floor_bit};
 use nw_sim_core::character::{PLAYER_RADIUS_M, floor_steepness};
 use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
@@ -200,6 +200,8 @@ pub(super) struct Surroundings {
     pub(super) performance: ScriptPerformance,
     /// The value of each attribute.
     pub(super) attributes: [u32; ATTRIBUTE_COUNT],
+    /// The fishing state its record counts for ([`super::fishing::PlayerFishing::record_state`]).
+    pub(super) fishing: FishingState,
     /// The emote its record asks for, when it may play it.
     pub(super) emote_allowed: Option<u32>,
     /// It is in the tutorial.
@@ -289,6 +291,7 @@ pub(super) fn script_state(
         performance_stage: around.performance.stage as u8,
         performance_grade: around.performance.grade,
         performance_instrument: around.performance.instrument,
+        fishing: around.fishing,
         emote_allowed: around.emote_allowed,
         stealthed: player.stealthed,
         in_tutorial: around.in_tutorial,

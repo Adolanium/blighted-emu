@@ -611,11 +611,6 @@ impl PlayerMusicState {
         }
     }
 
-    /// Whether it plays in a performance: the attack key plays notes.
-    pub(super) const fn performing(&self) -> bool {
-        self.performing.is_some()
-    }
-
     /// Its own state for the next bundle: the whole state with the first card (with the
     /// lockout when one runs), the changes after one, else none.
     pub(super) fn take_own_member(&mut self, first: bool, server_ms: u64) -> Option<BundleMember> {
@@ -1321,14 +1316,6 @@ impl SimWorld {
                 performance.pending.zone_players = Some(count);
             }
         }
-    }
-
-    /// Whether the attack key of the client of `connection` plays music: it performs.
-    pub fn music_holds_attack(&self, connection: &ConnectionRef) -> bool {
-        self.by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .is_some_and(|player| player.music.performing())
     }
 }
 

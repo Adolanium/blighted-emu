@@ -282,22 +282,23 @@ mod local_data_tests {
 
     use nw_content::ContentBundle;
     use nw_content::combat::CombatSource;
+    use nw_content::fishing::FISHING_POLE_CLASS;
     use nw_content::gathering::Gatherables;
     use nw_content::layout::{PLAYER_BUILDS, repo_layout};
     use nw_content::player_abilities::PlayerAbilities;
-    use nw_content::player_items::PlayerItems;
+    use nw_content::player_items::{PlayerItem, PlayerItems};
     use nw_content::status_effects::{
         JUMP_PADS_CATEGORY, JumpKind, JumpModifier, StatusEffectRules,
     };
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::player_builds::{PlayerBuilds, WeaponMastery};
-    use nw_messages::ClientActivity;
     use nw_messages::abilities::MAX_MAPPED_SLOTS;
     use nw_messages::alc::{DATA_BITS_ACTIVE, with_floor_bit};
     use nw_messages::client_input::{Bit8, GATHER_KIND, InputPosition, InteractionRequest};
     use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice, JUMP_PAD_FLAG_BIT};
-    use nw_messages::paperdoll::SlotBits;
+    use nw_messages::paperdoll::{SlotBits, slot};
     use nw_messages::wire::RAW_ID_LEN;
+    use nw_messages::{ClientActivity, FishingState, Hands, PerformanceStage};
 
     use super::super::CONTROL_FREE;
     use super::super::buses::{Interaction, PlayerAbilities as AbilitiesOfPlayer, PlayerBuses};
@@ -406,6 +407,9 @@ mod local_data_tests {
         presses: Option<(u16, u32)>,
         /// The place its camera is locked on.
         locked_on: Option<InputPosition>,
+        /// The fishing states the server gives it, each from its record on, with the gear it then
+        /// has.
+        fishing: Vec<(u16, FishingState, PlayerGear)>,
         /// The round trip of its network.
         round_trip: Duration,
         /// The record before which it changes the sim.
@@ -496,6 +500,7 @@ mod local_data_tests {
                 holds: Vec::new(),
                 effects: None,
                 spell_says: None,
+                fishing: Vec::new(),
                 round_trip: Duration::ZERO,
                 next_sim_at: None,
             }
@@ -571,6 +576,14 @@ mod local_data_tests {
                     record.row_3_position = Some(target);
                 }
                 before = controls;
+                let mut state = scene.state;
+                let given = scene.fishing.iter().rfind(|(from, ..)| *from <= counter);
+                if let Some((from, fishing, now_has)) = given {
+                    state.fishing = *fishing;
+                    if *from == counter {
+                        gear = now_has.clone();
+                    }
+                }
                 let facts = RunnerFacts {
                     control: CONTROL_FREE,
                     body: PlayerBody {
@@ -578,7 +591,7 @@ mod local_data_tests {
                         ..body
                     },
                     gear: &gear,
-                    state: scene.state,
+                    state,
                     spell_place: asks_for_ray.then_some(SpellPlace::Passed),
                     gathering: scene.gathering.unwrap_or_default(),
                     cooldowns: PlayerCooldowns::default(),
@@ -868,18 +881,7 @@ mod local_data_tests {
                 active: in_hand,
                 attached: in_hand,
                 worn: tool
-                    .map(|tool| WornItem {
-                        slot: GATHER_HAND,
-                        classes: tool.classes.clone(),
-                        facts: ItemFacts {
-                            weapon: tool.weapon,
-                            equippable: true,
-                            tags: tool.tags.clone(),
-                            gathers: tool.gathers.clone(),
-                            ..ItemFacts::default()
-                        },
-                        loaded_ammo: 0,
-                    })
+                    .map(|tool| worn_tool(GATHER_HAND, tool))
                     .into_iter()
                     .collect(),
                 ..PlayerGear::default()
@@ -1138,6 +1140,189 @@ mod local_data_tests {
         let heavy = play(&sword, &[REST, (30, &[ClientKey::Attack]), (60, &[])]);
         assert_eq!(base(&heavy), [SWORD_IDLE, CHARGE, HEAVY, SWORD_IDLE]);
         assert_eq!(hit_rows(&heavy), [HEAVY_ROW]);
+    }
+
+    /// `tool` in paperdoll slot `slot`.
+    fn worn_tool(slot: u32, tool: &PlayerItem) -> WornItem {
+        WornItem {
+            slot,
+            classes: tool.classes.clone(),
+            facts: ItemFacts {
+                weapon: tool.weapon,
+                equippable: true,
+                tags: tool.tags.clone(),
+                gathers: tool.gathers.clone(),
+                ..ItemFacts::default()
+            },
+            loaded_ammo: 0,
+        }
+    }
+
+    /// A sword put away, as a player has it with a tool in the hands.
+    fn sword_put_away() -> PlayerGear {
+        let mut sword = gear(MAIN_HAND_1);
+        sword.sheathed = SlotBits::of(MAIN_HAND_1..=OFF_HAND_1);
+        sword
+    }
+
+    /// The sword put away and `pole` in its slot, and in the gather hand with `in_hand`.
+    fn with_pole(pole: &PlayerItem, in_hand: bool) -> PlayerGear {
+        const FISHING_SLOT: u32 = 37;
+        let mut gear = sword_put_away();
+        gear.worn.push(worn_tool(FISHING_SLOT, pole));
+        if in_hand {
+            let hands = Hands {
+                drawn: Some(slot::GATHERABLE_HAND),
+                active: Some(MAIN_HAND_1),
+                attached: true,
+                ..Hands::default()
+            };
+            gear.worn.push(worn_tool(slot::GATHERABLE_HAND, pole));
+            gear.sheathed = hands.sheathed();
+            gear.attached = hands.attached();
+        }
+        gear
+    }
+
+    /// The game's first fishing pole.
+    fn fishing_pole() -> &'static PlayerItem {
+        let is_pole =
+            |item: &PlayerItem| item.classes.iter().any(|class| class == FISHING_POLE_CLASS);
+        let mut items = arsenal().items.iter().map(|(_, item)| item);
+        items.find(|item| item.weapon && is_pole(item)).unwrap()
+    }
+
+    /// The attack key held to a charged heavy attack, let go, then pressed short.
+    const ATTACK_KEY: [(u16, &[ClientKey]); 4] = [
+        (30, &[ClientKey::Attack]),
+        (40, &[]),
+        (3, &[ClientKey::Attack]),
+        (40, &[]),
+    ];
+
+    /// The attacks of the sword that the player of `scene` plays while it holds `keys`, and its
+    /// hits.
+    fn swings(scene: &Scene, keys: &[(u16, &[ClientKey])]) -> (Vec<u32>, Vec<u32>) {
+        let records = play_scene(template(), scene, keys).unwrap();
+        let mut played = base(&records);
+        played.retain(|sequence| [CHARGE, LIGHT, HEAVY].contains(sequence));
+        (played, hit_rows(&records))
+    }
+
+    /// the attack key swings a sword that is put away, so the two tests after this one say
+    /// something
+    #[test]
+    fn the_attack_key_swings_with_nothing_in_the_way() {
+        let scene = Scene {
+            gear: sword_put_away(),
+            ..Scene::default()
+        };
+        let (played, _) = swings(&scene, &[&[REST][..], &ATTACK_KEY].concat());
+        assert_eq!(played, [CHARGE, HEAVY, CHARGE, LIGHT]);
+    }
+
+    /// the attack key fishes with the pole out: the script swings no weapon in any fishing state
+    /// the pole is out in
+    #[test]
+    fn the_attack_key_swings_no_weapon_with_the_pole_out() {
+        use FishingState::{FishingEnded, FishingEquipped, StartedEquippingFishing};
+        const TAKES_OUT: u16 = REST.0 + 2;
+        const EQUIP_RECORDS: u16 = 16;
+        const OUT: u16 = TAKES_OUT + EQUIP_RECORDS;
+        const FISHES: u16 = OUT + REST.0;
+        let pole = fishing_pole();
+        let mut swung = Vec::new();
+        for value in FishingEquipped.value()..=FishingEnded.value() {
+            let fishes = FishingState::of(value).unwrap();
+            let scene = Scene {
+                gear: with_pole(pole, false),
+                fishing: vec![
+                    (TAKES_OUT, StartedEquippingFishing, with_pole(pole, false)),
+                    (OUT, FishingEquipped, with_pole(pole, true)),
+                    (FISHES, fishes, with_pole(pole, true)),
+                ],
+                ..Scene::default()
+            };
+            let toggle: [(u16, &[ClientKey]); 3] =
+                [REST, (1, &[ClientKey::Fishing]), (FISHES - TAKES_OUT, &[])];
+            let (played, hits) = swings(&scene, &[&toggle[..], &ATTACK_KEY].concat());
+            if !played.is_empty() || !hits.is_empty() {
+                swung.push((fishes, played, hits));
+            }
+        }
+        assert!(swung.is_empty(), "{swung:?}");
+    }
+
+    /// a client that claims an old fishing state gains nothing: with the pole in the hand the script
+    /// does the same in each state, whatever the keys
+    #[test]
+    fn a_false_fishing_state_changes_nothing_with_the_pole_in_the_hand() {
+        use ClientKey::{Ability1, Attack, Block, Dodge, Forward, Jump, Weapon2};
+        const CLAIMS_AT: u16 = 4;
+        const KEYS: [(u16, &[ClientKey]); 13] = [
+            (CLAIMS_AT + 2, &[]),
+            (12, &[Attack]),
+            (4, &[]),
+            (6, &[Block]),
+            (4, &[Block, Attack]),
+            (3, &[Ability1]),
+            (8, &[Forward]),
+            (2, &[Forward, Dodge]),
+            (14, &[Forward]),
+            (3, &[Jump]),
+            (3, &[Weapon2]),
+            (4, &[Attack]),
+            (8, &[]),
+        ];
+        let pole = fishing_pole();
+        let steps = |claimed: FishingState| -> Vec<RunnerStep> {
+            let scene = Scene {
+                gear: with_pole(pole, true),
+                fishing: vec![
+                    (1, FishingState::FishingEquipped, with_pole(pole, true)),
+                    (CLAIMS_AT, claimed, with_pole(pole, true)),
+                ],
+                ..Scene::default()
+            };
+            let records = play_scene(template(), &scene, &KEYS).unwrap();
+            records.into_iter().map(|record| record.step).collect()
+        };
+        let honest = steps(FishingState::FishingEquipped);
+        let states = FishingState::FishingUnequipped.value()..=FishingState::FishingEnded.value();
+        let claims: Vec<FishingState> = states.filter_map(FishingState::of).collect();
+        let changed = errors_of(&claims, |claimed| {
+            let first = steps(*claimed)
+                .iter()
+                .zip(&honest)
+                .position(|(now, then)| now != then);
+            first
+                .map(|at| format!("{claimed:?} from record {}", at + 1))
+                .into_iter()
+                .collect()
+        });
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// the attack key plays notes in a performance: the script swings no weapon in any stage
+    #[test]
+    fn the_attack_key_swings_no_weapon_in_a_performance() {
+        const STAGES: std::ops::RangeInclusive<u8> =
+            PerformanceStage::WaitingToJoin as u8..=PerformanceStage::PostShow as u8;
+        for performance_stage in STAGES {
+            let scene = Scene {
+                gear: sword_put_away(),
+                state: PlayerState {
+                    performance_stage,
+                    ..Scene::default().state
+                },
+                ..Scene::default()
+            };
+            let (played, hits) = swings(&scene, &[&[REST][..], &ATTACK_KEY].concat());
+            assert!(
+                played.is_empty() && hits.is_empty(),
+                "{performance_stage}: {played:?}"
+            );
+        }
     }
 
     /// A light attack with the key held again before its end goes into the second charge of the

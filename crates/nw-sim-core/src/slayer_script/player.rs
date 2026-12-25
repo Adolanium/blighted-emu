@@ -520,13 +520,10 @@ const CONSTANT_ANSWERS: [(u64, bool); 6] = [
 /// The ctx's entry `0x8f0` (`FUN_1448a4810`): (ctx, event, number, parameter); sends the event
 /// (`CAGE.OutOfStamina`) to the client's own screens. The server has none, so it does nothing.
 const GAME_EVENT: u64 = 0x1_448a_4810;
-/// The ctx's entry `0x1518` (`FUN_144897bc0`): (ctx, state); whether the fishing state of the
-/// current input record ([`RECORD_FISHING`]) is the one asked for. With the console variable
-/// `javelin.fishing.enable-fishing` off it is true for state 0 whatever the record holds; the
-/// record of a player who cannot fish holds 0, so the host needs no variable.
+/// The ctx's entry `0x1518` (`FUN_144897bc0`): (ctx, state); whether the fishing state is the one
+/// asked for. The client reads it from its current input record (`+0x470`); that is only a claim,
+/// so the server gives the state it checked ([`super::components::PlayerState::fishing`]).
 const FISHING_STATE_IS: u64 = 0x1_4489_7bc0;
-/// The input record's fishing state, a byte.
-const RECORD_FISHING: i64 = 0x470;
 /// The ctx's entry `0x1330` (`FUN_144897990`): (ctx, share, immobilized, most); asks the
 /// `PlayerComponent`'s interface (entry `0x68`) whether the bag weighs more than a share of its
 /// limit: the second argument, a float, or with the third [`IMMOBILIZED_SCALE`] (the
@@ -1409,8 +1406,7 @@ impl Host for PlayerHost {
             }
             Target::Code(Code::Function(GAME_EVENT)) => Ok(Returned::integer(Value::Bits(0))),
             Target::Code(Code::Function(FISHING_STATE_IS)) => {
-                let record = input_record(machine, arguments)?;
-                let state = machine.read(record.at(RECORD_FISHING), BYTE)?.bits()?;
+                let state = u128::from(machine.host.components.state.fishing.value());
                 let asked = arguments.integers[1].bits()? & u128::from(u8::MAX);
                 Ok(Returned::integer(Value::Bits(u128::from(state == asked))))
             }
@@ -2711,6 +2707,7 @@ mod tests {
 pub(super) mod local_data_tests {
     use std::sync::Arc;
 
+    use nw_messages::FishingState;
     use nw_messages::client_input::{Bit8, InputPosition, InputRecord};
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
     use nw_messages::client_keys::{ClientControls, InputDevice};
@@ -3618,8 +3615,13 @@ pub(super) mod local_data_tests {
             low_byte(ctx_slot(machine, &objects, slot, &given))
         };
         assert_eq!(ask(&mut machine, IGNORED_BY_AI, &[]), OFF);
-        assert_eq!(ask(&mut machine, FISHING_STATE, &[OFF]), ON);
-        assert_eq!(ask(&mut machine, FISHING_STATE, &[ON]), OFF);
+        for held in [FishingState::FishingUnequipped, FishingState::CastStart] {
+            machine.host.components.state.fishing = held;
+            for asked in [FishingState::FishingUnequipped, FishingState::CastStart] {
+                let says = ask(&mut machine, FISHING_STATE, &[asked.value().into()]);
+                assert_eq!(says, u128::from(held == asked), "{held:?} {asked:?}");
+            }
+        }
         assert_eq!(ask(&mut machine, HAS_LOADED, &[]), OFF);
         set_gear(&mut machine, &objects, &gear(MAIN_HAND_2)).unwrap();
         assert_eq!(

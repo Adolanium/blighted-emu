@@ -2804,9 +2804,9 @@ impl SimWorld {
     /// Reads one input message of the player of `connection`, received at `now_ms`: the travel
     /// keys, the mount keys (a dash or a ride changes the speeds the move takes), the move
     /// ([`Self::move_from_input`]), the interaction, the swings at quest objects, the fishing
-    /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6) unless
-    /// a fishing pole or a song holds the attack key. Each record holds the fields it leaves out
-    /// as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
+    /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6). The
+    /// player's script swings no weapon with the fishing pole out or in a performance. Each record
+    /// holds the fields it leaves out as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
     /// that is new to the server (a lost input before) reads the newer one's flags, view and
     /// camera, as the client's own record held them. A player frozen for its handoff reads no
     /// input: its offer carries its last record, and the taker runs the newer ones (live
