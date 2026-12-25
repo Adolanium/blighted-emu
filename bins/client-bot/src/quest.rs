@@ -1718,12 +1718,17 @@ const fn waits_on_server(task: &GuideTask) -> bool {
     }
 }
 
-/// The walk out of the place of `task`: straight away from it, until [`LEAVE_M`] off.
+/// The walk out of the places of `task`: straight away from the nearest one, until [`LEAVE_M`]
+/// off.
 fn leave(task: &GuideTask, here: [f32; 2]) -> QuestNext {
-    let Some(place) = task.places.first().copied() else {
+    let nearest = task
+        .places
+        .iter()
+        .map(|place| (distance(here, *place), *place))
+        .min_by(|(a, _), (b, _)| a.total_cmp(b));
+    let Some((away, place)) = nearest else {
         return QuestNext::Stand;
     };
-    let away = distance(here, place);
     if away >= LEAVE_M {
         return QuestNext::Stand;
     }
@@ -2138,6 +2143,23 @@ mod tests {
             !ended_unkilled(&QuestGuide::default(), &world, &sailor),
             "his kill counts"
         );
+    }
+
+    #[test]
+    fn a_place_is_left_from_the_one_of_its_marks_that_is_nearest() {
+        const FAR: [f32; 2] = [1000.0, 0.0];
+        let task = GuideTask {
+            places: vec![FAR, [0.0, 0.0]],
+            ..GuideTask::default()
+        };
+        assert_eq!(
+            leave(&task, [10.0, 0.0]),
+            QuestNext::Walk {
+                to: [LEAVE_M + GO_REACH_M, 0.0],
+                arrive_m: GO_REACH_M,
+            }
+        );
+        assert_eq!(leave(&task, [LEAVE_M, 0.0]), QuestNext::Stand);
     }
 
     #[test]
