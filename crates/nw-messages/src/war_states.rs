@@ -154,10 +154,13 @@ pub struct WarStatus {
     /// The company that won (Observed: set at [`WAR_PHASE_RESOLVED`] for a won war; zero
     /// before, and for a lost invasion).
     pub winner: [u8; RAW_ID_LEN],
-    /// A byte (Observed: 0 or 2, 2 with `value` 1,500,000; meaning Unknown).
+    /// The camp tier of the attacker, 0 to 2 (Inferred: `m_warCampTier` of the client's
+    /// `WarDetails`; Observed: it goes with the cost in `value`).
     pub flag: u8,
-    /// A value (Observed: 1,500,000, 750,000 or 150,000 for a war, 0 for an invasion; meaning
-    /// Unknown).
+    /// The cost of the declaration, hundredths of a coin (Inferred: `m_declarationCost` of
+    /// `WarDetails`). Observed in 188 retail wars: 181 have the `War Cost` of
+    /// `playerbaseattributes.pbadb` for their tier (750,000, 1,000,000, 1,500,000), 7 have a
+    /// fifth of it; 0 for an invasion.
     pub value: u32,
     /// The state of the war's instance ([`INSTANCE_RUNNING`] once it runs, 0 before).
     pub instance_state: u8,

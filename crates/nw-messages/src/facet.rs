@@ -668,11 +668,15 @@ pub enum ClientFacetMsg {
         area: [u8; RAW_ID_LEN],
         /// Its facet entity.
         area_entity: u64,
-        /// An id of unknown meaning.
+        /// The facet target of the area's `TerritoryComponent`: `(area_entity ^ child) + component`
+        /// with the ids in the slice of the area's plot (Observed: 1,098 retail areas have one
+        /// value each).
         extra: u64,
         /// The `TerritoryID` of the area (retail: 40148, the start beach's watchtower).
         territory: u16,
-        /// A number of unknown meaning (0 at the first entry, other values later).
+        /// The CRC-32 of the lowercase id of the achievement the entry unlocks: the area's
+        /// `DiscoveredAchievement` at its circle, its `ChartedAchievement` at its shape; 0 for
+        /// none (Observed: 5,348 of 5,348 retail calls).
         unknown: u32,
     },
     /// 6733: the player walked into a territory (the fallback of the territory detector;
@@ -713,7 +717,9 @@ pub enum ClientFacetMsg {
         area: [u8; RAW_ID_LEN],
         /// Its facet entity.
         area_entity: u64,
-        /// An id of unknown meaning.
+        /// The facet target of the area's `TerritoryComponent`: `(area_entity ^ child) + component`
+        /// with the ids in the slice of the area's plot (Observed: 1,098 retail areas have one
+        /// value each).
         extra: u64,
         /// The `TerritoryID` of the area.
         territory: u16,
