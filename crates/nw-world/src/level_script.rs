@@ -343,6 +343,21 @@ pub const LUCK_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
 ];
 /// `m_successProbability` of [`LUCK_CONSTRAINT_TYPE`], percent (its class's default is 100).
 const SUCCESS_PROBABILITY_NAME: u32 = 0x92d6_2c46;
+/// `{A1FB6D1A-345B-4E55-B2C8-0972B4DF2F40}` `PointLocationComponentServerFacet`: a location of an
+/// area spawner. Observed (slices, build 25810808): the locations of one spawner have one
+/// `m_probability` (0.25 for Weaver's Fen's six, 0.2 for the five of a First Light hunt). Observed
+/// (retail captures): an encounter stood at each of 11 visits to the six, so it is the share of a
+/// location in the pick, not a chance that nothing comes.
+pub const POINT_LOCATION_TYPE: [u8; UUID_SIZE] = [
+    0xa1, 0xfb, 0x6d, 0x1a, 0x34, 0x5b, 0x4e, 0x55, 0xb2, 0xc8, 0x09, 0x72, 0xb4, 0xdf, 0x2f, 0x40,
+];
+/// `{0F540F27-68E2-4EEB-B560-2D94E3A2C27D}` `DetectionVolumeConstraintComponentServerFacet`: its
+/// spawner spawns there only while `m_minTrackedAgents` players (1 in every slice) are in the
+/// entity's detection volume, and with `m_despawnOnEmpty` the spawn goes `m_despawnOnEmptyDelay`
+/// seconds after the last one left (Observed: 60 in Weaver's Fen, 10 in First Light).
+pub const PLAYERS_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
+    0x0f, 0x54, 0x0f, 0x27, 0x68, 0xe2, 0x4e, 0xeb, 0xb5, 0x60, 0x2d, 0x94, 0xe3, 0xa2, 0xc2, 0x7d,
+];
 /// `{1ADB6EF8-E043-FE2E-2351-E6E288346391}` `Javelin::PrefabSpawnRandomizer` (type name
 /// `FUN_143bf2190`, field list `FUN_143bf01e0`: `m_minSpawnCount`, `m_maxSpawnCount`,
 /// `m_normalSpawnTime`, `m_belowMinSpawnTime`, `m_spawnOnStartup`): it triggers some of the
@@ -1056,6 +1071,11 @@ pub struct ScriptEntity {
     pub luck_percent: Option<f32>,
     /// The day phases its spawner spawns in ([`TIME_OF_DAY_CONSTRAINT`]); `None` for always.
     pub time_of_day: Option<TimeOfDay>,
+    /// Its share as a location of an area spawner ([`POINT_LOCATION_TYPE`]).
+    pub location_share: Option<f32>,
+    /// The seconds a spawn at it stays without a player in its detection volume
+    /// ([`PLAYERS_CONSTRAINT_TYPE`]); `None` when it stays for good.
+    pub empty_despawn_s: Option<u32>,
     /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
     /// on; `None` without one.
     pub damage_box: Option<DamageBox>,
@@ -1583,6 +1603,9 @@ struct Names {
     rigid_configuration: u32,
     collision_shape: u32,
     collision_filter: u32,
+    location_share: u32,
+    despawn_on_empty: u32,
+    despawn_on_empty_delay: u32,
     script_name: u32,
     behavior_trees: u32,
     script_to_client: u32,
@@ -1683,6 +1706,9 @@ impl Names {
             rigid_configuration: lowercase_crc32("m_configuration"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             collision_filter: lowercase_crc32("m_strFilter"),
+            location_share: lowercase_crc32("m_probability"),
+            despawn_on_empty: lowercase_crc32("m_despawnOnEmpty"),
+            despawn_on_empty_delay: lowercase_crc32("m_despawnOnEmptyDelay"),
             script_name: lowercase_crc32("m_scriptName"),
             behavior_trees: lowercase_crc32("m_behaviorTreeAssets"),
             script_to_client: lowercase_crc32("m_replicateToClient"),
@@ -2505,6 +2531,16 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             read.luck_percent = find(constraint, SUCCESS_PROBABILITY_NAME, FIELD_DEPTH)
                 .map(Element::as_f32)
                 .transpose()?;
+        }
+        if let Some(location) = typed_descendant(component, POINT_LOCATION_TYPE) {
+            read.location_share = find(location, names.location_share, FIELD_DEPTH)
+                .map(Element::as_f32)
+                .transpose()?;
+        }
+        if let Some(constraint) = typed_descendant(component, PLAYERS_CONSTRAINT_TYPE)
+            && flag(constraint, names.despawn_on_empty)?
+        {
+            read.empty_despawn_s = Some(number(constraint, names.despawn_on_empty_delay)?);
         }
         if let Some(constraint) = typed_descendant(component, TIME_OF_DAY_CONSTRAINT) {
             read.time_of_day = Some(TimeOfDay::of(constraint));
@@ -3721,6 +3757,58 @@ pub(crate) mod tests {
                 ..TimeOfDay::default()
             })
         );
+    }
+
+    /// The location `sp01` of the Weaver's Fen group
+    /// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen_3526710220`): share 0.25, empty after
+    /// 60 s.
+    #[test]
+    fn a_location_keeps_its_share_and_how_long_a_spawn_stays_without_a_player() {
+        const SHARE: f32 = 0.25;
+        const EMPTY_S: u32 = 60;
+        let facet = |type_id, children| {
+            named(
+                "element",
+                vec![typed(named("m_serverFacetPtr", children), type_id)],
+            )
+        };
+        let players = |despawns: u8| {
+            facet(
+                PLAYERS_CONSTRAINT_TYPE,
+                vec![
+                    value("m_minTrackedAgents", &1_u32.to_be_bytes()),
+                    value("m_despawnOnEmpty", &[despawns]),
+                    value("m_despawnOnEmptyDelay", &EMPTY_S.to_be_bytes()),
+                ],
+            )
+        };
+        let share = facet(
+            POINT_LOCATION_TYPE,
+            vec![value("m_probability", &SHARE.to_be_bytes())],
+        );
+        let slice = named(
+            "root",
+            vec![named(
+                "Components",
+                vec![named(
+                    "element",
+                    vec![named(
+                        "Entities",
+                        vec![
+                            entity(1, "sp01", vec![share, players(1)]),
+                            entity(2, "sp02", vec![players(0)]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+
+        let script = slice_script(&slice).expect("script");
+
+        assert_eq!(script.entities[0].location_share, Some(SHARE));
+        assert_eq!(script.entities[0].empty_despawn_s, Some(EMPTY_S));
+        assert_eq!(script.entities[1].location_share, None);
+        assert_eq!(script.entities[1].empty_despawn_s, None);
     }
 
     /// An area spawner component (`catacombs_extraction_sustainwave`) is a spawner: its alias,

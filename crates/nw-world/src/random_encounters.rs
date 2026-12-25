@@ -33,7 +33,8 @@
 //! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
 //! locations lie 50 to 370 m from the capital; nor its `..._Master_Hunt_The_Hunter` masters.
 //! The level lists mobs on the places of 17 of those 30 too; the sims hold back every spawn on
-//! a master's place ([`master_place_spawns`]).
+//! a master's place ([`master_place_spawns`]). The hunts and the encounters of Weaver's Fen are in
+//! the dungeon scripts ([`crate::dungeon_scripts::AreaChoice`]).
 //!
 //! Observed (data, build 25810808, live 2026-12-12): the level also lists the mobs of every scene
 //! of a master at the master spawner's own place ([`RandomEncounter::listed`]): 44 mobs of two
@@ -451,10 +452,37 @@ impl EncounterSpawns {
 }
 
 /// The starts of the slice file names (lower case) of the random encounter masters' capitals: the
-/// 242 of the zones and the one of Ebonscale Reach.
-const MASTER_PREFIXES: [&str; 2] = [
+/// 242 of the zones, the one of Ebonscale Reach and the two of Weaver's Fen
+/// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen`). Observed (data, build 25810808): the
+/// level lists the mobs of every encounter of a Weaver's Fen group on the group's own place too, 18
+/// on each. Observed (retail captures, 11 visits): its encounters stood at its locations only.
+const MASTER_PREFIXES: [&str; 3] = [
     "worldevent_randomencounter_spawner_master_",
     "worldevent_randomencounter_spawner_15ec_all_",
+    "dynamicevent_spawngroup_randomeencounters_weaversfen_",
+];
+
+/// The starts of the slice file names (lower case) of the capitals of the other event spawners that
+/// stand their mob at a location of their own near a player, and of a season's encounters: the loot
+/// goblins (15), the mega turkeys (8), Stinky (2), the yeti of Great Cleave and the encounters of
+/// the Rafflebones season (14).
+///
+/// Observed (data, build 25810808): the level lists one mob of the event, and no other mob, on each
+/// of these 40 places. The slices name the event of each: the turkeys' spawners have the schedule
+/// `TurkeyTerror`; the season's spawn `encounter_rafflebones_portal`, which has the schedule
+/// `FortunesOfTheBold` (it ended 2023-08-30); the goblins', Stinky's and the yeti's
+/// (`WorldEvent_GreatCleave_Yeti_Spawner`) have locations that wait for a player. Of these only the
+/// goblins' spawner at 6241.8 7526.4 and Stinky's night spawner at 11626.5 4571.0 have a location on
+/// their own place. Observed (retail captures): a goblin (1 play) and Stinky (2 plays, both by
+/// night) stood on these two; of the 38 others, players came within 40 m of 18 in 73 visits, and
+/// none saw the mob of the place. The dungeon scripts stand the encounters
+/// ([`crate::dungeon_scripts::AreaChoice`]), but for the season's.
+const EVENT_PREFIXES: [&str; 5] = [
+    "worldevent_lootgoblin_spawner_",
+    "worldevent_megaturkey_spawner_",
+    "worldevent_stinky_spawner",
+    "worldevent_greatcleave_yeti_spawner_",
+    "fortunesofthebold_rafflebones_encounter_",
 ];
 
 /// The separators of the folders of a capital's slice path (the level writes `\`).
@@ -477,8 +505,9 @@ fn file_starts_with(slice: &str, prefixes: &[&str]) -> bool {
         })
 }
 
-/// The indexes of the vitals spawns of `world` on the own place of a random encounter master's
-/// capital, the masters this file holds or not, but for the spawns of the choices of `masters`.
+/// The indexes of the vitals spawns of `world` on the own place of the capital of a random
+/// encounter master, the masters this file holds or not, or of an event spawner
+/// ([`EVENT_PREFIXES`]), but for the spawns of the choices of `masters`.
 ///
 /// Observed (data, build 25810808, open world): the level lists 946 vitals spawns on the
 /// places of the 212 masters of the file, which their scenes' mobs already hold back, and 133
@@ -501,7 +530,10 @@ pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> Ha
     let places: Vec<&Position> = world
         .capitals
         .iter()
-        .filter(|capital| is_master_slice(&capital.slice_name))
+        .filter(|capital| {
+            is_master_slice(&capital.slice_name)
+                || file_starts_with(&capital.slice_name, &EVENT_PREFIXES)
+        })
         .map(|capital| &capital.position)
         .collect();
     world
@@ -674,14 +706,19 @@ mod tests {
         }
     }
 
-    /// A Darkness hunt master the file does not hold, and a master it holds: the spawns on their
-    /// capitals' place go, but for a choice's own; a spawn on another capital stays (live
-    /// 2026-12-19: 9 beetles piled on the master at 9736.0 1278.0).
+    /// A hunt master and a Weaver's Fen group the file does not hold, and a master it holds: the
+    /// spawns on their capitals' place go, but for a choice's own; a spawn on another capital stays
+    /// (live 2026-12-19: 9 beetles piled on the master at 9736.0 1278.0). The same for a loot goblin's
+    /// spawner: two retail plays passed the one at 9211.7 3252.2 and saw no goblin.
     #[test]
     fn the_spawns_on_a_masters_own_place_go_but_a_choices_own() {
         const DARKNESS: Position = [9736.0, 1278.0, 60.91];
+        const WEAVERS_FEN: Position = [11212.0, 4854.0, 45.0];
         const BEETLE: &str = "FL_Beetle_Baby";
+        const GRAVEDIGGER: &str = "Undead_GraveDigger_32";
         const GHOST: &str = "Ghost_Charred_Named_01";
+        const GOBLIN: &str = "Loot_Goblin";
+        const GOBLIN_SPAWNER: Position = [9211.7, 3252.15, 77.43];
         let capital = |slice_name: &str, position| Capital {
             slice_name: slice_name.to_owned(),
             position,
@@ -699,8 +736,16 @@ mod tests {
                 FIRST,
             ),
             capital(
+                "CoatGen\\8dbeafcc\\DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen_3526710220.dynamicslice",
+                WEAVERS_FEN,
+            ),
+            capital(
                 "CoatGen\\bfe3fdb9\\PointSpawner_1wp_Stand_1840994968.dynamicslice",
                 SECOND,
+            ),
+            capital(
+                "WorldEvents/RewardingExploration/LootGoblin/WorldEvent_LootGoblin_Spawner_06SW",
+                GOBLIN_SPAWNER,
             ),
         ];
         world.vitals = vec![
@@ -710,12 +755,14 @@ mod tests {
             spawn(BEETLE, DARKNESS),
             spawn(BEETLE, [DARKNESS[0] + ROUNDING_M, DARKNESS[1], DARKNESS[2]]),
             spawn(GHOST, FIRST),
+            spawn(GRAVEDIGGER, WEAVERS_FEN),
+            spawn(GOBLIN, GOBLIN_SPAWNER),
         ];
         let (masters, _) = EncounterSpawns::of(&table(), LEVEL, &world.vitals);
 
         let held = master_place_spawns(&world, &masters);
 
-        assert_eq!(held, HashSet::from([3, 4, 5]));
+        assert_eq!(held, HashSet::from([3, 4, 5, 6, 7]));
     }
 
     #[test]

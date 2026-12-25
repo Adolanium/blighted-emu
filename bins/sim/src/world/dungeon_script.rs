@@ -61,6 +61,9 @@
 //!   `Darkness_Any_GlobalSuccess` goes to no player (Observed: none in the own game events of
 //!   28 won breaches and 3 won Myrkgard events, batch E2 `breach_events.txt`).
 //!
+//! The hunts of First Light and the scenes of Weaver's Fen are the encounters of area spawners
+//! that wait for players ([`area_groups`]).
+//!
 //! The darkness events of Myrkgard (findings `2026-11-13-catacomb-erosion.md` section E2) are
 //! open world encounters of their spawn slices (`Enc_Darkness_Major_Portal_SM_01_Spawn` and four
 //! more: two portals, three monoliths), at difficulty 6 (Observed: their portals' cores were
@@ -101,8 +104,10 @@ use nw_world::records::PatrolPath;
 use nw_world::slice_data::GUID_LEN;
 use uuid::Uuid;
 
+mod area_groups;
 mod key_arena;
 
+use super::day_night::holds;
 use super::encounter_roots::EncounterObjects;
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
@@ -644,6 +649,8 @@ pub(crate) struct DungeonRun {
     groups: Vec<SpawnGroup>,
     /// The group of each encounter, by index.
     group_of: Vec<Option<usize>>,
+    /// The groups that stand encounters only near players ([`Encounter::area_choice`]).
+    area_groups: Vec<area_groups::AreaGroup>,
     /// Whether it runs the daily twin of each encounter that has one ([`trial_variant`]).
     daily: bool,
     /// The players who were at the end of each encounter that ended, by encounter index
@@ -968,6 +975,7 @@ impl DungeonRun {
             sent_events: Vec::new(),
             groups,
             group_of,
+            area_groups: Vec::new(),
             daily: false,
             wins: std::collections::BTreeSet::new(),
             held_by,
@@ -1067,6 +1075,14 @@ impl DungeonRun {
 
     /// Whether encounter `index` may run: it is of no spawn group, or its group's choice.
     pub(super) fn chosen(&self, index: usize) -> bool {
+        if self
+            .script
+            .encounters
+            .get(index)
+            .is_some_and(|encounter| encounter.area_choice.is_some())
+        {
+            return self.area_groups.iter().any(|group| group.stands(index));
+        }
         self.group_of
             .get(index)
             .copied()
@@ -1146,6 +1162,7 @@ impl DungeonRun {
             open_world: Some(rules),
             groups,
             group_of,
+            area_groups: area_groups::area_groups(&script),
             dormant,
             ..Self::new(Uuid::nil(), script)
         }
@@ -1597,11 +1614,14 @@ impl DungeonRun {
     ) -> Vec<ScriptOutcome> {
         let mut outcomes = Vec::new();
         let mut done_now: Vec<usize> = Vec::new();
+        if let Some(rules) = self.open_world {
+            for group in &mut self.area_groups {
+                group.tick(&self.script, &self.encounters, view, rules, owned, now_ms);
+            }
+        }
         for (index, encounter) in self.script.encounters.iter().enumerate() {
             let group = self.group_of.get(index).copied().flatten();
-            let chosen = group
-                .and_then(|group| self.groups.get(group))
-                .is_none_or(|group| group.choice() == Some(index));
+            let chosen = self.chosen(index);
             let held = self.held(index) || !self.stands(index);
             let run = &mut self.encounters[index];
             let shown = owned.get(index).copied().unwrap_or(true) && chosen && !held;
@@ -1806,6 +1826,11 @@ impl EncounterState {
 /// tick. It waits idle until a player is near, resets when every player left for its grace
 /// period while a fight of it is still open ([`only_timed_stages_left`]), and starts again
 /// [`OpenWorldRules::respawn_ms`] after its end.
+///
+/// The encounter of an area group ([`area_groups`]) runs from the time its group stands it until
+/// the group takes it away, wherever the player is. Observed (retail): the mobs of two hunts of
+/// First Light stood with the player 82 and 84 m away, out of the encounter's own volume (35 m at
+/// most).
 fn open_world_step(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -1814,6 +1839,10 @@ fn open_world_step(
     rules: OpenWorldRules,
     now_ms: u64,
 ) -> bool {
+    let grouped = encounter.area_choice.is_some();
+    if grouped && run.status != EncounterStatus::Done {
+        return true;
+    }
     let near = view
         .everyone
         .iter()
@@ -1823,7 +1852,7 @@ fn open_world_step(
         EncounterStatus::Done => {
             note_deaths(run, host, now_ms);
             let done = *run.done_ms.get_or_insert(now_ms);
-            if now_ms.saturating_sub(done) >= respawn_ms(encounter, rules, done) {
+            if !grouped && now_ms.saturating_sub(done) >= respawn_ms(encounter, rules, done) {
                 reset(run, host);
             }
             false
@@ -4311,7 +4340,8 @@ impl SimWorld {
     }
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its
-    /// own cells in their time of day ([`super::day_night::TimedPlaces`]) and in their schedule
+    /// own cells in their time of day (that of their slice, [`super::day_night::TimedPlaces`], and
+    /// that of their spawner) and in their schedule
     /// ([`super::schedule_gate`]). An encounter out of its time or its schedule resets as one of
     /// another sim's cell does; one that runs keeps running.
     fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
@@ -4328,6 +4358,7 @@ impl SimWorld {
                         .content
                         .time_of_day
                         .slice_holds(&encounter.slice, phase, running)
+                    && holds(encounter.time_of_day.as_ref(), phase, running)
                     && (running || self.schedule_allows(encounter.schedule.as_ref(), unix_ms))
             })
             .collect()
@@ -6870,6 +6901,41 @@ mod tests {
         );
     }
 
+    /// `WorldEvent_Stinky_Spawner` and `WorldEvent_Stinky_Spawner_Night` spawn one encounter
+    /// slice: by day the one runs, by night the other, and a running one goes when its time ends
+    /// (`m_despawnOnTimeEnd`). Retail showed Stinky on the night spawner's location (11626.5 4570.9)
+    /// in the night phase (`MOUNT-cap3`).
+    #[test]
+    fn an_encounter_runs_only_in_the_time_of_day_of_its_spawner() {
+        use crate::world::tests::{table, world_with_spawns};
+        const NOW_MS: u64 = 1_800_000_000_000;
+        let window = |day| {
+            Some(nw_world::time_of_day::TimeOfDay {
+                day,
+                night: !day,
+                despawn_on_end: true,
+                ..nw_world::time_of_day::TimeOfDay::default()
+            })
+        };
+        let stinky = |day| Encounter {
+            time_of_day: window(day),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::of_open_world(
+            script(vec![stinky(true), stinky(false)]),
+            open_rules(),
+            &|_| false,
+        );
+        for encounter in &mut run.encounters {
+            encounter.status = EncounterStatus::Running;
+        }
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let day = world.day_phase() == nw_messages::DAY_PHASE;
+
+        assert_eq!(world.runs_here(&run, NOW_MS), [day, !day]);
+    }
+
     /// The tick step and the mobs of [`wave_world`].
     const WAVE_STEP_MS: u64 = 500;
     const WAVE_MOBS: u32 = 2;
@@ -7479,6 +7545,116 @@ mod tests {
         let plain =
             DungeonRun::of_open_world(script(vec![boss_encounter()]), open_rules(), &|_| false);
         assert!(plain.chosen(0), "an encounter of no group always may run");
+    }
+
+    /// [`breach`] as the only choice of an area spawner of a First Light hunt.
+    fn hunt(place: [f32; 3]) -> Encounter {
+        Encounter {
+            spawn_group: None,
+            difficulty: Some(1),
+            grace_period_s: HUNT_GRACE_S,
+            spawner: Some(nw_world::level_script::SpawnerRules {
+                kind: nw_world::level_script::SpawnerKind::Area,
+                live_count: 1,
+                respawn_s: [120.0, 120.0],
+                spawn_on_enable: true,
+                respawn_after_death: false,
+                maintain_population: true,
+            }),
+            area_choice: Some(nw_world::dungeon_scripts::AreaChoice {
+                spawner: "worldevent_randomencounter_spawner_master_1#2".to_owned(),
+                location: 0,
+                location_share: 0.2,
+                percent: 20,
+                radius_m: 100.0,
+                empty_s: HUNT_GRACE_S,
+            }),
+            ..breach(place, 1)
+        }
+    }
+
+    /// `m_gracePeriod` and `m_despawnOnEmptyDelay` of the First Light hunts, seconds.
+    const HUNT_GRACE_S: u32 = 10;
+
+    /// Retail stood the mobs of two First Light hunts with the player 82 and 84 m away; the
+    /// hunt's own volume has 35 m.
+    #[test]
+    fn a_hunt_stands_its_mob_with_the_player_out_of_its_own_volume() {
+        const AWAY_M: f32 = 82.0;
+        let hunter = [PLACE[0] + AWAY_M, PLACE[1], PLACE[2]];
+        let far = [PLACE[0] + 101.0, PLACE[1], PLACE[2]];
+        let mut run =
+            DungeonRun::of_open_world(script(vec![hunt(PLACE)]), open_rules(), &|_| false);
+        let mut host = Host::default();
+
+        run.tick(&mut host, &view(&[far]), &[], T0);
+        assert!(!run.chosen(0));
+        run.tick(&mut host, &view(&[hunter]), &[], T0 + 1);
+        run.tick(&mut host, &view(&[hunter]), &[], T0 + 2);
+        assert!(run.chosen(0));
+        assert_eq!(host.spawned.len(), 2);
+
+        run.tick(&mut host, &view(&[far]), &[], T0 + 3);
+        let gone = T0 + 3 + u64::from(HUNT_GRACE_S) * MS_PER_S;
+        run.tick(&mut host, &view(&[far]), &[], gone - 1);
+        assert!(host.removed.is_empty());
+        run.tick(&mut host, &view(&[far]), &[], gone);
+        assert!(!run.chosen(0));
+        assert_eq!(host.removed.len(), 2, "its mobs go with it");
+    }
+
+    /// `MSQ11-lv45`: an encounter of Weaver's Fen ended at 722.253 s and its root went at
+    /// 732.260 s.
+    #[test]
+    fn an_ended_hunt_goes_after_its_grace_period_and_comes_after_its_cooldown() {
+        const COOLDOWN_MS: u64 = 120_000;
+        let mut run =
+            DungeonRun::of_open_world(script(vec![hunt(PLACE)]), open_rules(), &|_| false);
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        host.kill(SWARMER_DT1);
+        let outcomes = run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert!(outcomes.contains(&ScriptOutcome::EncounterDone(0)));
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3);
+
+        let gone = T0 + 3 + u64::from(HUNT_GRACE_S) * MS_PER_S;
+        run.tick(&mut host, &view(&[PLACE]), &[], gone - 1);
+        assert!(run.chosen(0));
+        run.tick(&mut host, &view(&[PLACE]), &[], gone);
+        assert!(!run.chosen(0));
+        run.tick(&mut host, &view(&[PLACE]), &[], gone + COOLDOWN_MS - 1);
+        assert!(!run.chosen(0));
+        run.tick(&mut host, &view(&[PLACE]), &[], gone + COOLDOWN_MS);
+        assert!(run.chosen(0));
+    }
+
+    /// The groups near players leave a breach's group as it was: the same choices at the same
+    /// times, one at a time.
+    #[test]
+    fn a_breach_group_chooses_the_same_with_and_without_a_hunt() {
+        const HOUR_MS: u64 = 3_600_000;
+        const TICK_MS: usize = 10_000;
+        let other = [PLACE[0] + 150.0, PLACE[1], PLACE[2]];
+        let breaches = || vec![breach(PLACE, 2), breach(other, 2)];
+        let mut with_hunt = breaches();
+        with_hunt.push(hunt(PLACE));
+        let mut picks = [breaches(), with_hunt].map(|encounters| {
+            let mut run = DungeonRun::of_open_world(script(encounters), open_rules(), &|_| false);
+            let mut host = Host::default();
+            (T0..T0 + HOUR_MS)
+                .step_by(TICK_MS)
+                .map(|now_ms| {
+                    run.tick(&mut host, &view(&[PLACE, other]), &[], now_ms);
+                    host.kill(SWARMER_DT2);
+                    [run.chosen(0), run.chosen(1)]
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(picks[0], picks[1]);
+        assert!(picks[0].iter().all(|[first, second]| first != second));
+        picks[0].dedup();
+        assert!(picks[0].len() > 1, "the group picked again");
     }
 
     /// A target slice of `family` whose spawner slice spawns `spawned` (the point spawner of a

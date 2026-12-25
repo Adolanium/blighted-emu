@@ -109,7 +109,7 @@ fn in_force(window: TimeOfDay, phase: u32) -> bool {
 
 /// Whether a thing with time of day `window` (none: always) exists in phase `phase`; `live`
 /// when it exists now, so that one whose time ends without `m_despawnOnTimeEnd` stays.
-fn holds(window: Option<&TimeOfDay>, phase: u32, live: bool) -> bool {
+pub(super) fn holds(window: Option<&TimeOfDay>, phase: u32, live: bool) -> bool {
     window.is_none_or(|window| in_force(*window, phase) || (live && !window.despawn_on_end))
 }
 

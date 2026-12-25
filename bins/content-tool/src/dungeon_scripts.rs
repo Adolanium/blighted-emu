@@ -21,17 +21,20 @@ use nw_content::dungeon_gates::object_child;
 use nw_content::instances::InstanceCatalog;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
-use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, slice_assets_in};
+use nw_formats::asset_catalog::{
+    ASSET_CATALOG_ENTRY, AssetCatalogError, paths_of, slice_assets_in,
+};
 use nw_formats::azcs::AzcsError;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::PakError;
+use nw_world::area_levels::AreaLevels;
 use nw_world::capitals::{capital_id, parse_capitals};
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
-    AliasMob, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
-    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice, Spawn,
-    SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective, Target, TargetMob,
-    TargetSlice, TimedMob, TriggerArea,
+    AliasMob, AreaChoice, AreaRefill, Arena, Chest, Detector, DungeonScripts, DungeonScriptsError,
+    EffectArea, Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec,
+    RandomizerChoice, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
+    Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::effect_areas::prism_mesh;
 use nw_world::level_script::{
@@ -44,12 +47,14 @@ use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{Capital, PatrolPath};
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::spawner_slices::SpawnerSlice;
+use nw_world::territory_areas::LevelTerritoryAreas;
 
 use crate::breach_difficulty::{BreachDifficulties, difficulty_cap};
 use crate::collision::{PakIndex, detector_volume};
 use crate::dungeon_gates::listed_encounters;
 use crate::object_scripts::object_encounters;
 use crate::roads::without_azcs;
+use crate::world::area_levels;
 
 /// The pak folder of the catacombs gameplay tiles.
 const CATACOMB_TILE_FOLDER: &str = "slices/catacombs/gameplay/tiles/";
@@ -63,6 +68,8 @@ const CAPITALS_SUFFIX: &str = ".capitals.json";
 const SLICES_DIR: &str = "slices";
 /// The suffix of an alias asset.
 const ALIAS_SUFFIX: &str = ".aliasasset";
+/// The sub id of an alias asset in the asset catalog (Observed: all 480 of the build).
+const ALIAS_SUB_ID: u32 = 0;
 /// The marks of a slice's difficulty at the end of its file name (`corruption_swarmer_dt3`,
 /// `darkness_hazard_corruption_minor_l2`; Observed in the corrupted breaches' aliases).
 const DIFFICULTY_MARKS: [&str; 2] = ["dt", "l"];
@@ -224,6 +231,44 @@ pub trait SliceSource {
             .cloned()
             .unwrap_or_else(|| asset.path.clone()))
     }
+
+    /// The pak path of the alias asset `asset` names: its stored path when that is an entry, else
+    /// the catalog's path of its GUID, else the stored path.
+    ///
+    /// Observed: the hunt master `worldevent_randomencounter_spawner_master_3926997818` stores
+    /// `alias_randomencounter_darknesshunt_09fl.aliasasset` without its folder; the other five
+    /// masters of the alias store the whole path. Retail stood hunts of it
+    /// (`20261202-153729-574`, 8996 1339).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonScriptsBuildError`] when the entry or the catalog cannot be read.
+    fn alias_path(&mut self, asset: &AssetRef) -> Result<String, DungeonScriptsBuildError> {
+        if self.root(&asset.path)?.is_some() {
+            return Ok(asset.path.clone());
+        }
+        Ok(self
+            .alias_of(&asset.guid)?
+            .unwrap_or_else(|| asset.path.clone()))
+    }
+
+    /// The catalog path of the alias asset `guid`; `None` for a source without an asset catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonScriptsBuildError`] when the catalog cannot be read.
+    fn alias_of(
+        &mut self,
+        _guid: &[u8; ASSET_ID_LEN],
+    ) -> Result<Option<String>, DungeonScriptsBuildError> {
+        Ok(None)
+    }
+
+    /// The mob level of the area at `place` of the level that is built; `None` where no area
+    /// gives one.
+    fn area_level(&self, _place: [f32; 3]) -> Option<u32> {
+        None
+    }
 }
 
 /// The script of the slice at `path` of `source`, parsed from its root.
@@ -250,6 +295,8 @@ pub struct PakSlices<'a> {
     /// The catalog path of each dynamic slice GUID, read at the first stored path that is no
     /// entry.
     catalog: Option<HashMap<[u8; ASSET_ID_LEN], String>>,
+    /// The areas of the level that is built and their mob levels; none for an instance.
+    areas: Option<(LevelTerritoryAreas, AreaLevels)>,
 }
 
 impl<'a> PakSlices<'a> {
@@ -260,6 +307,7 @@ impl<'a> PakSlices<'a> {
             read: HashMap::new(),
             scripts: HashMap::new(),
             catalog: None,
+            areas: None,
         }
     }
 
@@ -310,6 +358,27 @@ impl SliceSource for PakSlices<'_> {
     ) -> Result<Option<&HashMap<[u8; ASSET_ID_LEN], String>>, DungeonScriptsBuildError> {
         self.catalog().map(Some)
     }
+
+    fn area_level(&self, place: [f32; 3]) -> Option<u32> {
+        let (areas, levels) = self.areas.as_ref()?;
+        let [x, y, _] = place;
+        levels.level_at(&areas.areas, x, y)
+    }
+
+    fn alias_of(
+        &mut self,
+        guid: &[u8; ASSET_ID_LEN],
+    ) -> Result<Option<String>, DungeonScriptsBuildError> {
+        let key = (*guid, ALIAS_SUB_ID);
+        let mut path = None;
+        for (_, bytes) in self
+            .index
+            .read_each(&[ASSET_CATALOG_ENTRY.to_owned()], |_, bytes| bytes)
+        {
+            path = paths_of(&bytes?, &HashSet::from([key]))?.remove(&key);
+        }
+        Ok(path)
+    }
 }
 
 /// The ObjectStream root of the pak entry `path` of `bytes`.
@@ -350,6 +419,9 @@ pub struct DungeonScriptsReport {
     /// Encounters of an alias spawner (one per alias slice and spawn point), of
     /// [`Self::encounters`].
     pub grouped_encounters: usize,
+    /// Encounters that are choices of an area spawner with players at its locations
+    /// ([`AreaChoice`]).
+    pub area_encounters: usize,
     /// Mobs of grouped encounters' difficulties that come from a sibling difficulty's row.
     pub sibling_mobs: usize,
     /// Grouped encounters of the open world whose difficulty follows their territory's level.
@@ -381,6 +453,8 @@ const ONE_MOB: u32 = 1;
 /// The weight of a spawner's own slice beside its alias's entries (as an alias entry without a
 /// `Percent`).
 const DIRECT_SLICE_PERCENT: u32 = 0;
+/// The weight of the one slice of an area spawner without an alias.
+const WHOLE_PERCENT: u32 = 100;
 /// The rotation quaternion (x, y, z, w) of no rotation.
 const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The separator of a pak path, and the doubled one of a generated capital's slice name.
@@ -402,8 +476,9 @@ const DARKNESS_EVENT_PREFIX: &str = "enc_darkness_";
 /// `darkness_core_major_portal_dt6`, `Playthrough_Part_18` near 9767, 9614 and 9869, 9416).
 const DARKNESS_EVENT_DIFFICULTY: u32 = 6;
 /// The file names of the open world's spawn group slices start with one of these (lower case).
-const SPAWN_GROUP_PREFIXES: [&str; 4] = [
+const SPAWN_GROUP_PREFIXES: [&str; 5] = [
     "worldevent_",
+    "dynamicevent_spawngroup_",
     "worldboss_",
     BREACH_GROUP_PREFIX,
     DARKNESS_EVENT_PREFIX,
@@ -467,6 +542,17 @@ pub(crate) fn file_name(path: &str) -> &str {
 const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
+/// The folders below [`SLICES_DIR`] of the event spawners that wait for players at locations of
+/// their own: the loot goblins (15, 10 of them named without the slices folder by their capital),
+/// Stinky and the mega turkeys. Observed (retail captures): the goblins stood on their locations
+/// only (0.0 to 1.2 m at 7488 3876, 6242 7526, 11498 2952 and 12889 7151, 4.9 m at 9690 9192). In
+/// 25 visits within 40 m of the own place of 7 spawners none stood there; the spawner at 6242 7526
+/// has a location on its own place, and there one did.
+const WAITING_EVENT_FOLDERS: [&str; 2] = [
+    "worldevents/rewardingexploration/",
+    "worldevents/holiday/turkeyterror/",
+];
+
 /// Whether the slice at `path` is a spawn group of the open world.
 pub(crate) fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
@@ -475,10 +561,14 @@ pub(crate) fn is_spawn_group(path: &str) -> bool {
         && path
             .strip_prefix(SLICES_DIR)
             .is_some_and(|rest| rest.starts_with(PATH_SEPARATOR));
+    let without_folder = WAITING_EVENT_FOLDERS
+        .iter()
+        .any(|folder| path.starts_with(folder));
     named_event
-        || SPAWN_GROUP_PREFIXES
-            .iter()
-            .any(|prefix| file.starts_with(prefix))
+        || (!without_folder
+            && SPAWN_GROUP_PREFIXES
+                .iter()
+                .any(|prefix| file.starts_with(prefix)))
 }
 
 /// The file name start of a key arena of the open world. Observed: the world file holds two
@@ -1077,6 +1167,10 @@ pub fn build_dungeon_scripts(
     }
     let points = encounter_points(index, OPEN_WORLD_LEVEL, &names)?;
     let difficulties = BreachDifficulties::read(index, &mut slices, layout)?;
+    slices.areas = Some((
+        LevelTerritoryAreas::load(layout, OPEN_WORLD_LEVEL)?,
+        area_levels(tables),
+    ));
     let mut open_world = LevelScript {
         level: OPEN_WORLD_LEVEL.to_owned(),
         ..LevelScript::default()
@@ -1255,6 +1349,20 @@ pub fn build_level(
                 continue;
             };
             if spawned_script.manager().is_some() {
+                // With one location the spawner's own place is that location (Observed: Stinky's
+                // night spawner and the one of Yonas's retreat).
+                let places = player_locations(&level_script, entity, placement);
+                if is_spawn_group(script) && places.len() > 1 {
+                    let whole = AliasSlice {
+                        slice: spawned.clone(),
+                        percent: WHOLE_PERCENT,
+                    };
+                    let group = area_group(script, entity);
+                    let choices =
+                        area_choices(source, mobs, report, (entity, &group), &[whole], &places)?;
+                    level.encounters.extend(choices);
+                    continue;
+                }
                 let encounter = build_encounter(
                     source,
                     mobs,
@@ -1298,7 +1406,7 @@ pub fn build_level(
             } else {
                 places
             };
-            let group = format!("{script}#{}", entity.id);
+            let group = area_group(script, entity);
             for choice in read_alias(source, &alias.path, &mut report.missing_slices)? {
                 let path = source.asset_path(&choice.slice)?;
                 let Some(spawned_script) = read_script(source, &path, &mut report.missing_slices)?
@@ -1325,7 +1433,17 @@ pub fn build_level(
                     level.encounters.push(encounter);
                 }
             }
-        } else if spawner.alias.is_none() {
+        } else if let Some(alias) = &spawner.alias {
+            let places = player_locations(&level_script, entity, placement);
+            if is_spawn_group(script) && !places.is_empty() && alias.path.ends_with(ALIAS_SUFFIX) {
+                let alias = source.alias_path(alias)?;
+                let entries = read_alias(source, &alias, &mut report.missing_slices)?;
+                let group = area_group(script, entity);
+                let choices =
+                    area_choices(source, mobs, report, (entity, &group), &entries, &places)?;
+                level.encounters.extend(choices);
+            }
+        } else {
             for (slice, spawned_script) in &given {
                 let encounter = build_encounter(
                     source,
@@ -1344,6 +1462,106 @@ pub fn build_level(
     Ok(Some(level))
 }
 
+/// The name of the group that the encounters of spawner entity `entity` of the slice at `script`
+/// are the choices of.
+fn area_group(script: &str, entity: &ScriptEntity) -> String {
+    format!("{script}#{}", entity.id)
+}
+
+/// A location of an area spawner that waits for players: its place and what a choice there takes
+/// from it.
+type PlayerLocation = (Transform, AreaChoice);
+
+/// The locations of the area spawner `entity` of `script` (placed at `placement`), when each of
+/// them stands its spawn only near a player; none for another spawner.
+fn player_locations(
+    script: &SliceScript,
+    entity: &ScriptEntity,
+    placement: Transform,
+) -> Vec<PlayerLocation> {
+    entity
+        .spawner
+        .iter()
+        .filter(|_| {
+            entity
+                .rules
+                .is_some_and(|rules| rules.kind == SpawnerKind::Area)
+        })
+        .flat_map(|spawner| spawner.locations.iter().enumerate())
+        .map(|(location, id)| {
+            let point = script.entity(*id)?;
+            Some((
+                placement.then(&script.placement_of(*id)),
+                AreaChoice {
+                    location,
+                    location_share: point.location_share?,
+                    radius_m: point.detection_radius_m?,
+                    empty_s: point.empty_despawn_s?,
+                    ..AreaChoice::default()
+                },
+            ))
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
+/// The encounters of the area spawner `entity` (`group`): each of `entries` (the entries of its
+/// alias, or its one slice) at each of `places`. None when an entry is no fight that the server
+/// runs ([`is_fight`]): without it the shares of the others would be wrong. Observed: the mimics
+/// of First Light (16 masters) wait for a player's gather of the statue or tree that is the
+/// encounter's own entity, and the sandworm sightings (6) spawn blasts and no mob.
+fn area_choices(
+    source: &mut impl SliceSource,
+    mobs: MobSources<'_>,
+    report: &mut DungeonScriptsReport,
+    (entity, group): (&ScriptEntity, &str),
+    entries: &[AliasSlice],
+    places: &[PlayerLocation],
+) -> Result<Vec<Encounter>, DungeonScriptsBuildError> {
+    let mut scripts = Vec::new();
+    for entry in entries {
+        let path = source.asset_path(&entry.slice)?;
+        match read_script(source, &path, &mut report.missing_slices)? {
+            Some(script) if is_fight(&script) => scripts.push((path, script, entry.percent)),
+            _ => return Ok(Vec::new()),
+        }
+    }
+    let mut encounters = Vec::with_capacity(scripts.len() * places.len());
+    for (path, script, percent) in &scripts {
+        for (place, choice) in places {
+            // The level lists the mobs at the spawner's own place, not at its locations.
+            let encounter =
+                build_encounter(source, mobs, report, (entity, path, script, *place), &[])?;
+            encounters.push(Encounter {
+                area_choice: Some(AreaChoice {
+                    spawner: group.to_owned(),
+                    percent: *percent,
+                    ..choice.clone()
+                }),
+                ..encounter
+            });
+        }
+    }
+    report.area_encounters += encounters.len();
+    Ok(encounters)
+}
+
+/// Whether the encounter of `script` is a fight: a stage waits for the deaths of its spawns, and
+/// none for a player's work on an entity of the slice.
+fn is_fight(script: &SliceScript) -> bool {
+    let kinds = || {
+        script
+            .entities
+            .iter()
+            .filter_map(|entity| entity.stage.as_ref())
+            .flat_map(|stage| &stage.objectives)
+            .map(|objective| &objective.kind)
+    };
+    script.manager().is_some()
+        && kinds().any(|kind| matches!(kind, ObjectiveKind::SliceDestroyed { .. }))
+        && !kinds().any(|kind| matches!(kind, ObjectiveKind::EntityActiveState { .. }))
+}
+
 /// The encounter of `spawned_script` (the slice at `path`), spawned by the level script entity
 /// `entity` at `placed`, with the encounter points `points` of its level.
 fn build_encounter(
@@ -1358,6 +1576,7 @@ fn build_encounter(
     let bodies = std::mem::take(&mut builder.bodies);
     encounter.spawner = entity.rules;
     encounter.schedule.clone_from(&entity.schedule);
+    encounter.time_of_day = entity.time_of_day;
     if entity.schedule.is_some() {
         report.encounters_with_schedule += 1;
     }
@@ -1471,6 +1690,8 @@ struct EncounterBuilder<'a, S> {
     target_index: HashMap<(String, String), usize>,
     /// What [`assign_creatures`] needs of each target slice read.
     bodies: SliceBodies,
+    /// The level of the area at the encounter's place ([`SliceSource::area_level`]).
+    area_level: Option<u32>,
 }
 
 /// What the builder read of the target slices for [`assign_creatures`].
@@ -1492,6 +1713,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             targets: Vec::new(),
             target_index: HashMap::new(),
             bodies: SliceBodies::default(),
+            area_level: None,
         }
     }
 
@@ -1505,6 +1727,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         let Some((root, manager)) = script.manager() else {
             return Ok(Encounter::default());
         };
+        self.area_level = self.source.area_level(position_of(&placed));
         // Stage index of each stage entity, in stream order.
         let stage_ids: Vec<u64> = script
             .entities
@@ -1643,6 +1866,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             targets: std::mem::take(&mut self.targets),
             spawner: None,
             spawn_group: None,
+            area_choice: None,
             difficulty: None,
             level_difficulty: None,
             rewards: None,
@@ -1650,6 +1874,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             map_type: None,
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
+            time_of_day: None,
             arena: None,
             given: None,
         })
@@ -1851,11 +2076,16 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 )
             })
             .collect();
+        let area_level = self.area_level;
+        // Observed (retail captures): the two loot goblins whose spawner takes the level of its
+        // area came with it (8 at 7487.8 3876.3 and 46 at 12889.4 7151.3; the row's level is 25).
         let mut target_mob = |variant: VitalsVariant| {
-            let level = match variant.level {
-                0 => level_of(&variant.vitals_id),
-                level => level,
-            };
+            let level = area_level
+                .filter(|_| variant.takes_area_level)
+                .unwrap_or_else(|| match variant.level {
+                    0 => level_of(&variant.vitals_id),
+                    level => level,
+                });
             if level == 0 {
                 self.report.levelless_mobs += 1;
             }
@@ -2824,8 +3054,8 @@ mod tests {
     use nw_world::level_script::{
         AREA_SPAWNER_TYPE, AREA_STATUS_EFFECT_TYPE, CLIP_END_NAME, CLIP_START_NAME,
         DETECTABLE_OBJECT_TYPE, DETECTION_VOLUME_TYPE, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME,
-        PREFAB_SPAWN_RANDOMIZER_TYPE, SPAWNER_SETTINGS_TYPE, TIMELINE_CLIPS_NAME,
-        TIMELINE_LAYERS_NAME, TIMELINE_TYPE,
+        PLAYERS_CONSTRAINT_TYPE, POINT_LOCATION_TYPE, PREFAB_SPAWN_RANDOMIZER_TYPE,
+        SPAWNER_SETTINGS_TYPE, TIMELINE_CLIPS_NAME, TIMELINE_LAYERS_NAME, TIMELINE_TYPE,
     };
     use nw_world::level_script::{
         CREATURE_VITALS_NAME, CREATURE_VITALS_TYPE, DELAYED_EVENT_TYPE, DESTROY_GDE_TYPE,
@@ -4665,6 +4895,323 @@ mod tests {
         ));
     }
 
+    /// The alias of [`area_group_level`], its path stored as `stored`.
+    fn group_alias(stored: &str) -> Element {
+        asset("m_aliasAsset", 9, stored)
+    }
+
+    /// The master slice, alias and second encounter of [`area_group_level`].
+    const MASTER: &str = "coatgen/1/dynamicevent_spawngroup_randomeencounters_test.dynamicslice";
+    const GROUP_ALIAS: &str = "sharedassets/genericassets/aliasassets/randomencounter/alias_randomencounter_test.aliasasset";
+    const SECOND_ENCOUNTER: &str = "slices/worldevents/test/enc_worldevent_second.dynamicslice";
+
+    /// [`level`] with an area spawner of live count 2 at two locations, each with a player volume
+    /// of 100 m, that spawns `spawned` ([`group_alias`] names [`ENCOUNTER`] and `second`).
+    fn area_group_level(spawned: Element, second: Element) -> Slices {
+        const LIVE_COUNT: u32 = 2;
+        let area = typed(
+            named(
+                "element",
+                vec![
+                    spawned,
+                    value("m_liveCount", &LIVE_COUNT.to_be_bytes()),
+                    value("m_minRespawnRange", &300.0_f64.to_be_bytes()),
+                    value("m_maxRespawnRange", &0.0_f64.to_be_bytes()),
+                    value("m_spawnOnEnable", &[1]),
+                    named(
+                        "m_locations",
+                        vec![
+                            named("element", vec![id_holder("EntityId", 2)]),
+                            named("element", vec![id_holder("EntityId", 3)]),
+                        ],
+                    ),
+                ],
+            ),
+            AREA_SPAWNER_TYPE,
+        );
+        let location = |at: [f32; 3]| {
+            vec![
+                transform(1, at),
+                typed(
+                    named(
+                        "element",
+                        vec![value("m_probability", &0.25_f32.to_be_bytes())],
+                    ),
+                    POINT_LOCATION_TYPE,
+                ),
+                typed(
+                    named(
+                        "element",
+                        vec![
+                            value("m_minTrackedAgents", &1_u32.to_be_bytes()),
+                            value("m_despawnOnEmpty", &[1]),
+                            value("m_despawnOnEmptyDelay", &60_u32.to_be_bytes()),
+                        ],
+                    ),
+                    PLAYERS_CONSTRAINT_TYPE,
+                ),
+                typed(
+                    named(
+                        "element",
+                        vec![named(
+                            "m_shape",
+                            vec![named(
+                                "element",
+                                vec![value("m_Radius", &100.0_f32.to_be_bytes())],
+                            )],
+                        )],
+                    ),
+                    DETECTION_VOLUME_TYPE,
+                ),
+            ]
+        };
+        let entry = |guid, path, percent: u32| {
+            named(
+                "element",
+                vec![
+                    asset("slice", guid, path),
+                    value("Percent", &percent.to_be_bytes()),
+                ],
+            )
+        };
+        let Slices(mut slices) = level();
+        slices.insert(
+            MASTER.to_owned(),
+            slice(vec![
+                entity(1, "SpawnGroup", vec![transform(NO_PARENT, [0.0; 3]), area]),
+                entity(2, "sp01", location([10.0, 0.0, 0.0])),
+                entity(3, "sp02", location([0.0, 20.0, 0.0])),
+            ]),
+        );
+        slices.insert(
+            GROUP_ALIAS.to_owned(),
+            named(
+                "root",
+                vec![named(
+                    "slices",
+                    vec![entry(5, ENCOUNTER, 20), entry(6, SECOND_ENCOUNTER, 14)],
+                )],
+            ),
+        );
+        slices.insert(SECOND_ENCOUNTER.to_owned(), second);
+        Slices(slices)
+    }
+
+    /// The encounters of [`MASTER`] of `source`, placed at [`PLACE`].
+    fn area_group_encounters(source: &mut impl SliceSource) -> Vec<Encounter> {
+        let place = Transform {
+            translation: PLACE.map(f64::from),
+            ..Transform::default()
+        };
+        build_level(
+            source,
+            MASTER,
+            place,
+            MobSources {
+                levels: &HashMap::new(),
+                families: &HashMap::new(),
+                creatures: &CreatureRows::new(),
+                variants: &NO_VARIANTS,
+            },
+            &[],
+            &mut DungeonScriptsReport::default(),
+        )
+        .expect("build")
+        .expect("level")
+        .encounters
+    }
+
+    /// The Weaver's Fen group (`..._WeaversFen_3526710220`): each encounter of its alias at each of
+    /// its locations, with the location's share, volume and delay.
+    #[test]
+    fn an_area_spawner_with_player_volumes_gives_each_encounter_at_each_location() {
+        let Slices(plain) = level();
+        let mut source = area_group_level(group_alias(GROUP_ALIAS), plain[ENCOUNTER].clone());
+
+        let encounters = area_group_encounters(&mut source);
+
+        let choice = |location, percent| {
+            Some(AreaChoice {
+                spawner: format!("{MASTER}#1"),
+                location,
+                location_share: 0.25,
+                percent,
+                radius_m: 100.0,
+                empty_s: 60,
+            })
+        };
+        let first = [PLACE[0] + 10.0, PLACE[1], PLACE[2]];
+        let second = [PLACE[0], PLACE[1] + 20.0, PLACE[2]];
+        let found: Vec<_> = encounters
+            .iter()
+            .map(|encounter| {
+                (
+                    encounter.slice.as_str(),
+                    encounter.position,
+                    encounter.area_choice.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (ENCOUNTER, first, choice(0, 20)),
+                (ENCOUNTER, second, choice(1, 20)),
+                (SECOND_ENCOUNTER, first, choice(0, 14)),
+                (SECOND_ENCOUNTER, second, choice(1, 14)),
+            ]
+        );
+        assert!(encounters.iter().all(|encounter| {
+            encounter.spawn_group.is_none()
+                && encounter
+                    .spawner
+                    .is_some_and(|rules| rules.live_count == 2 && rules.respawn_s == [300.0, 0.0])
+        }));
+    }
+
+    /// `WorldEvent_LootGoblin_Spawner_*` names its one encounter with no alias: retail goblins
+    /// stood on its locations (7488 3876, 12889 7151, 6242 7526), none at the spawner's own place.
+    #[test]
+    fn an_area_spawner_of_one_encounter_gives_it_at_each_location() {
+        let Slices(plain) = level();
+        let goblin = asset("m_sliceAsset", 1, ENCOUNTER);
+        let mut source = area_group_level(goblin, plain[ENCOUNTER].clone());
+
+        let found: Vec<_> = area_group_encounters(&mut source)
+            .into_iter()
+            .map(|encounter| {
+                let choice = encounter.area_choice.expect("a choice of an area group");
+                (encounter.position, choice.location, choice.percent)
+            })
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                ([PLACE[0] + 10.0, PLACE[1], PLACE[2]], 0, WHOLE_PERCENT),
+                ([PLACE[0], PLACE[1] + 20.0, PLACE[2]], 1, WHOLE_PERCENT),
+            ]
+        );
+    }
+
+    /// The loot goblin's spawner slice sets `m_useTerritoryLevelOverride`: retail showed a goblin
+    /// of level 46 at 12889.4 7151.3, in an area of level 46.
+    #[test]
+    fn an_encounter_mob_takes_the_level_of_its_area_when_its_spawner_says_so() {
+        const AREA_LEVEL: u32 = 46;
+        const OWN_LEVEL: u32 = 25;
+        struct InArea(Slices);
+        impl SliceSource for InArea {
+            fn root(
+                &mut self,
+                path: &str,
+            ) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
+                self.0.root(path)
+            }
+
+            fn area_level(&self, _place: [f32; 3]) -> Option<u32> {
+                Some(AREA_LEVEL)
+            }
+        }
+        let level_with = |takes_area_level: u8| {
+            let Slices(plain) = level();
+            let goblin = asset("m_sliceAsset", 1, ENCOUNTER);
+            let Slices(mut slices) = area_group_level(goblin, plain[ENCOUNTER].clone());
+            let variant = typed(
+                named(
+                    "element",
+                    vec![
+                        value("m_vitalsTableRowId", VITALS.as_bytes()),
+                        value("m_vitalsLevel", &OWN_LEVEL.to_be_bytes()),
+                        value("m_useTerritoryLevelOverride", &[takes_area_level]),
+                    ],
+                ),
+                VARIANT_PROVIDER_TYPE,
+            );
+            slices.insert(
+                SPAWNER.to_owned(),
+                slice(vec![entity(20, "Spawner", vec![variant])]),
+            );
+            let encounters = area_group_encounters(&mut InArea(Slices(slices)));
+            let mob = encounters[0]
+                .targets
+                .iter()
+                .flat_map(|target| &target.slices)
+                .find_map(|target| target.mob.as_ref());
+            mob.expect("the spawner's mob").level
+        };
+
+        assert_eq!(level_with(1), AREA_LEVEL);
+        assert_eq!(level_with(0), OWN_LEVEL);
+    }
+
+    /// The hunt master `worldevent_randomencounter_spawner_master_3926997818` stores its alias
+    /// without the folder.
+    #[test]
+    fn an_alias_stored_without_its_folder_is_found_by_its_guid() {
+        struct AliasCatalog(Slices);
+        impl SliceSource for AliasCatalog {
+            fn root(
+                &mut self,
+                path: &str,
+            ) -> Result<Option<Arc<Element>>, DungeonScriptsBuildError> {
+                self.0.root(path)
+            }
+
+            fn alias_of(
+                &mut self,
+                guid: &[u8; ASSET_ID_LEN],
+            ) -> Result<Option<String>, DungeonScriptsBuildError> {
+                Ok((*guid == [9; ASSET_ID_LEN]).then(|| GROUP_ALIAS.to_owned()))
+            }
+        }
+        let Slices(plain) = level();
+        let bare = file_name(GROUP_ALIAS);
+        let mut source = AliasCatalog(area_group_level(
+            group_alias(bare),
+            plain[ENCOUNTER].clone(),
+        ));
+
+        assert_eq!(area_group_encounters(&mut source).len(), 4);
+    }
+
+    /// `enc_worldevent_mimic_statue_bear`: `Wave_01 - Objective: Interact with the Statue` waits
+    /// until the statue's entity goes off.
+    #[test]
+    fn a_group_with_an_encounter_that_waits_for_a_player_s_work_is_left_out() {
+        let statue = typed(
+            named(
+                "element",
+                vec![named(
+                    "m_objectives",
+                    vec![named(
+                        "element",
+                        vec![typed(
+                            named(
+                                "element",
+                                vec![
+                                    id_holder("m_targetEntityId", 10),
+                                    value("m_completeOnDeactivated", &[1]),
+                                ],
+                            ),
+                            objective_type::ENTITY_ACTIVE_STATE,
+                        )],
+                    )],
+                )],
+            ),
+            ENCOUNTER_STAGE_TYPE,
+        );
+        let Slices(plain) = level();
+        let mut mimic = plain[ENCOUNTER].clone();
+        let entities = &mut mimic.children[0].children[0].children[0].children;
+        entities.push(entity(13, "Wave_00", vec![transform(10, [0.0; 3]), statue]));
+
+        let encounters =
+            area_group_encounters(&mut area_group_level(group_alias(GROUP_ALIAS), mimic));
+
+        assert!(encounters.is_empty(), "{encounters:?}");
+    }
+
     #[test]
     fn a_breach_slice_names_its_difficulty_at_the_end() {
         assert_eq!(
@@ -4706,6 +5253,17 @@ mod tests {
         assert!(
             !is_spawn_group("coatgen/1/enc_worldevent_sporepuff.dynamicslice"),
             "a named world event that is no spawn group"
+        );
+        assert_eq!(
+            placed_script(
+                "WorldEvents/RewardingExploration/LootGoblin/WorldEvent_LootGoblin_Spawner_06SW",
+                is_spawn_group
+            )
+            .as_deref(),
+            Some(
+                "slices/worldevents/rewardingexploration/lootgoblin/worldevent_lootgoblin_spawner_06sw.dynamicslice"
+            ),
+            "a waiting event spawner, in the slices folder"
         );
         assert!(!is_breach_group(myrkgard), "an event is no breach group");
         assert!(!is_darkness_event(
