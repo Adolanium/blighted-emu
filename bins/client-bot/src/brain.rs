@@ -691,8 +691,8 @@ impl Activity {
     }
 }
 
-/// Steers `body` from `here` toward `target` with forward held, and a side key while
-/// `sidestep` steps round an obstacle; an open-world walk also turns off its goal while its
+/// Steers `body` from `here` toward `target` with forward held, or with the keys of `sidestep`
+/// while it gets round an obstacle; an open-world walk also turns off its goal while its
 /// `detour` goes round a wall. `false` once `here` is within `arrive_m`.
 fn walk(
     sidestep: &mut Sidestep,
@@ -709,8 +709,8 @@ fn walk(
     if let Some(detour) = detour {
         steady.view[0] += detour.turn(here, now_ms);
     }
-    let controls = match sidestep.key(here, now_ms) {
-        Some(side) => steady.controls.with_keys(&[ClientKey::Forward, side]),
+    let controls = match sidestep.keys(here, now_ms) {
+        Some(keys) => ClientControls::new(body.device()).with_keys(keys),
         None => steady.controls,
     };
     body.steer(Steady { controls, ..steady });
@@ -916,36 +916,48 @@ pub const SIDESTEP_MS: u64 = 500;
 /// obstacle starts again, ms.
 pub const WALK_BREAK_MS: u64 = 250;
 
-/// A player's way round a door post, a rock or a ledge on its way: with forward held, it holds a side
-/// key for a moment when it stops coming on, the other side each time.
+/// How far a bot that slides along a wall must come before its next tries start with a side step
+/// again, m.
+pub const FREE_AFTER_M: f32 = 1.0;
+/// The keys a player tries in turn when the body stops coming on: round it on one side, on the
+/// other, over it, and back from it.
+pub const WAYS_FREE: [&[ClientKey]; 4] = [
+    &[ClientKey::Forward, ClientKey::Left],
+    &[ClientKey::Forward, ClientKey::Right],
+    &[ClientKey::Forward, ClientKey::Jump],
+    &[ClientKey::Back],
+];
+
+/// A player's way round a door post, a rock or a ledge on its way: it holds the next keys of
+/// [`WAYS_FREE`] for a moment each time it stops coming on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sidestep {
     /// Where the bot stood when it last came on, and when, ms.
     anchor: Option<([f32; 2], u64)>,
-    /// The side key held, and until when, ms.
-    side: Option<(ClientKey, u64)>,
-    /// Whether the next step goes right.
-    right_next: bool,
+    /// The keys held, and until when, ms.
+    held: Option<(&'static [ClientKey], u64)>,
+    /// Where the first try of the row was made, and how many were made.
+    tries: Option<([f32; 2], usize)>,
     /// When the walk last took a step, ms.
     stepped_ms: Option<u64>,
 }
 
 impl Sidestep {
-    /// The side key to hold with forward at `here` at `now_ms`, if any.
-    pub fn key(&mut self, here: [f32; 2], now_ms: u64) -> Option<ClientKey> {
+    /// The keys to hold instead of forward at `here` at `now_ms`, if any.
+    pub fn keys(&mut self, here: [f32; 2], now_ms: u64) -> Option<&'static [ClientKey]> {
         if self
             .stepped_ms
             .is_some_and(|stepped_ms| now_ms.saturating_sub(stepped_ms) > WALK_BREAK_MS)
         {
             self.anchor = None;
-            self.side = None;
+            self.held = None;
         }
         self.stepped_ms = Some(now_ms);
-        if let Some((key, until_ms)) = self.side {
+        if let Some((keys, until_ms)) = self.held {
             if now_ms < until_ms {
-                return Some(key);
+                return Some(keys);
             }
-            self.side = None;
+            self.held = None;
             self.anchor = Some((here, now_ms));
         }
         match self.anchor {
@@ -953,14 +965,14 @@ impl Sidestep {
                 if now_ms.saturating_sub(since_ms) < STUCK_AFTER_MS {
                     return None;
                 }
-                let key = if self.right_next {
-                    ClientKey::Right
-                } else {
-                    ClientKey::Left
-                };
-                self.right_next = !self.right_next;
-                self.side = Some((key, now_ms + SIDESTEP_MS));
-                Some(key)
+                let (first, made) = self
+                    .tries
+                    .filter(|(first, _)| distance(*first, here) < FREE_AFTER_M)
+                    .unwrap_or((here, 0));
+                let keys = WAYS_FREE[made % WAYS_FREE.len()];
+                self.tries = Some((first, made + 1));
+                self.held = Some((keys, now_ms + SIDESTEP_MS));
+                Some(keys)
             }
             _ => {
                 self.anchor = Some((here, now_ms));
@@ -2152,38 +2164,41 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_that_stops_coming_on_steps_aside_one_side_then_the_other() {
+    fn a_bot_that_stops_coming_on_tries_each_side_a_jump_and_a_step_back() {
         const FRAME_MS: u64 = 33;
         const ON: [f32; 2] = [5.0, 6.0];
+        const FREE: [f32; 2] = [ON[0] + FREE_AFTER_M, ON[1]];
         let mut sidestep = Sidestep::default();
-        // The keys of a walk that stands at `ON` every frame from `from_ms` to `to_ms`.
-        let mut stand = |from_ms: u64, to_ms: u64| {
+        // The keys of a walk that stands at `place` every frame from `from_ms` to `to_ms`.
+        let mut stand = |place: [f32; 2], from_ms: u64, to_ms: u64| {
             (from_ms..=to_ms)
                 .step_by(usize::try_from(FRAME_MS).expect("small"))
-                .map(|now_ms| sidestep.key(ON, now_ms))
+                .map(|now_ms| sidestep.keys(place, now_ms))
                 .collect::<Vec<_>>()
         };
-        let first_watch = stand(0, STUCK_AFTER_MS - FRAME_MS);
-        assert!(
-            first_watch.iter().all(Option::is_none),
-            "it may still come on"
-        );
-        let step = stand(STUCK_AFTER_MS, STUCK_AFTER_MS + SIDESTEP_MS - FRAME_MS);
-        assert!(
-            step.iter().all(|key| *key == Some(ClientKey::Left)),
-            "held for the step: {step:?}"
-        );
-        let after_ms = STUCK_AFTER_MS + SIDESTEP_MS + FRAME_MS;
-        let second_watch = stand(after_ms, after_ms + STUCK_AFTER_MS + FRAME_MS);
+        let mut from_ms = 0;
+        for keys in WAYS_FREE.into_iter().chain([WAYS_FREE[0], WAYS_FREE[1]]) {
+            let watch = stand(ON, from_ms, from_ms + STUCK_AFTER_MS - FRAME_MS);
+            assert!(watch.iter().all(Option::is_none), "it may still come on");
+            from_ms += STUCK_AFTER_MS;
+            let step = stand(ON, from_ms, from_ms + SIDESTEP_MS - FRAME_MS);
+            assert!(
+                step.iter().all(|held| *held == Some(keys)),
+                "held for the step: {step:?}"
+            );
+            from_ms += SIDESTEP_MS;
+        }
+        stand(FREE, from_ms, from_ms + STUCK_AFTER_MS - FRAME_MS);
+        from_ms += STUCK_AFTER_MS;
         assert_eq!(
-            second_watch.last(),
-            Some(&Some(ClientKey::Right)),
-            "still stuck: the other side"
+            stand(FREE, from_ms, from_ms),
+            [Some(WAYS_FREE[0])],
+            "it came on, so the row starts again"
         );
-        let after_fight_ms = after_ms + STUCK_AFTER_MS * 10;
+        let after_fight_ms = from_ms + STUCK_AFTER_MS * 10;
         assert_eq!(
-            stand(after_fight_ms, after_fight_ms).first(),
-            Some(&None),
+            stand(FREE, after_fight_ms, after_fight_ms),
+            [None],
             "a break in the walk starts the watch again"
         );
     }
