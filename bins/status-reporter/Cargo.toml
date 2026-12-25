@@ -33,7 +33,6 @@ axum.workspace = true
 nw-content = { workspace = true, features = ["test-util"] }
 # The metric names the reporter reads, checked against the servers that write them.
 rep-gateway.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
 toml.workspace = true
 

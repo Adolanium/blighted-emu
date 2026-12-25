@@ -21,8 +21,6 @@ pub const STREAM_ROUTE: &str = "/api/live/stream";
 pub const VIEW_ROUTE: &str = "/api/live/view";
 /// The name of each stream event.
 pub const STATE_EVENT: &str = "state";
-/// The content type of the stream.
-pub const EVENT_STREAM: &str = "text/event-stream";
 
 /// The live routes.
 pub fn live_routes() -> Router<AppState> {
@@ -89,6 +87,8 @@ mod tests {
     const LISTEN: &str = "127.0.0.1:9180";
     const INTERVAL: Duration = Duration::from_millis(10);
     const EVENT_TEXT: &str = "sim sim-a joined";
+    /// The content type of the stream.
+    const EVENT_STREAM: &str = "text/event-stream";
     const WAIT: Duration = Duration::from_secs(5);
 
     fn app(live: Option<Live>) -> axum::Router {

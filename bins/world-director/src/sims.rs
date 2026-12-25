@@ -250,11 +250,6 @@ impl SimRegistry {
         })
     }
 
-    /// The live instance sims of `level` (free or running), by id.
-    pub fn instance_sims(&self, level: &str) -> Vec<SimSlot> {
-        self.slots_where(|live| live.level == level && live.instance.is_some())
-    }
-
     /// Every live instance sim with the instance it runs, by id.
     pub fn running_instances(&self) -> Vec<(SimSlot, Option<RunningInstance>)> {
         self.sims
@@ -291,13 +286,6 @@ impl SimRegistry {
     /// The level of the live sim `id`.
     pub fn level_of(&self, id: &BusId) -> Option<String> {
         self.sims.get(id).map(|live| live.level.clone())
-    }
-
-    /// The live sim `id` of generation `generation`.
-    pub fn is_live(&self, slot: &SimSlot) -> bool {
-        self.sims
-            .get(&slot.id)
-            .is_some_and(|live| live.generation == slot.generation)
     }
 
     fn slots_where(&self, keep: impl Fn(&Live) -> bool) -> Vec<SimSlot> {
@@ -731,7 +719,6 @@ mod tests {
         );
         assert_eq!(sims.free_instance_sims(DUNGEON), vec![slot("inst-1")]);
         assert_eq!(sims.free_instance_sims(LEVEL), vec![slot("inst-3")]);
-        assert_eq!(sims.instance_sims(DUNGEON).len(), 2);
         assert_eq!(
             sims.free_slots(&[]),
             MAX_PLAYERS,
@@ -740,10 +727,11 @@ mod tests {
         let reported = sims.running_instances();
         assert_eq!(reported.len(), 3);
         assert!(reported.contains(&(slot("inst-2"), Some(running(7)))));
-        assert!(sims.is_live(&slot("inst-1")));
-        assert!(!sims.is_live(&SimSlot {
+        assert_ne!(sims.beats(&slot("inst-1")), NO_BEATS);
+        let restarted = SimSlot {
             generation: STARTED_AT_MS + 1,
             ..slot("inst-1")
-        }));
+        };
+        assert_eq!(sims.beats(&restarted), NO_BEATS);
     }
 }

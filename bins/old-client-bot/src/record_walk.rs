@@ -357,6 +357,7 @@ impl RecordWalker {
     }
 
     /// Whether it walks a way around solids now.
+    #[cfg(test)]
     pub const fn on_way(&self) -> bool {
         self.way.is_some()
     }
@@ -943,7 +944,8 @@ impl LevelGrounds {
         }
     }
 
-    /// Only `ground` of level `level` (a test, a run on one level).
+    /// Only `ground` of level `level`.
+    #[cfg(test)]
     pub fn of_one(level: &str, ground: WalkGround) -> Self {
         Self {
             layout: None,
@@ -1173,6 +1175,7 @@ impl Mover {
     }
 
     /// Whether keys wait for their frames.
+    #[cfg(test)]
     pub fn pressing(&self) -> bool {
         !self.keys.is_empty()
     }
