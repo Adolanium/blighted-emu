@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use nw_reflect::{TypeId, decode_type_id, encode_type_id};
+use nw_reflect::{TypeId, decode_type_id};
 
 use crate::abilities::{ABILITY_TYPE_INDEX, AbilityState};
 use crate::achievements::{ACHIEVEMENT_TYPE_INDEX, AchievementState};
@@ -783,11 +783,15 @@ impl BundleMember {
     /// Returns [`MessageError::Prefix`] when the integer does not fit the prefix code.
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
+        self.write(&mut writer)?;
+        Ok(writer.finish())
+    }
+
+    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         writer
             .prefixed(self.component)?
-            .bytes(&encode_type_id(&self.state.class())?);
-        self.state.write(&mut writer)?;
-        Ok(writer.finish())
+            .type_id(&self.state.class())?;
+        self.state.write(writer)
     }
 
     /// Reads the member at the start of `bytes` (the integer, the class type id and the state)
@@ -849,7 +853,7 @@ impl BundlePayload {
                 })?;
             writer.prefixed(group.interest)?.u8(count);
             for member in &group.members {
-                writer.bytes(&member.encode()?);
+                member.write(&mut writer)?;
             }
         }
         Ok(writer.finish())

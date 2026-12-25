@@ -78,6 +78,7 @@ impl GmLines {
     }
 
     /// The help lines sent after the setup (none in a retail run).
+    #[cfg(test)]
     pub fn help_after_setup(&self) -> u32 {
         self.used
             .iter()

@@ -185,7 +185,6 @@ AGID_ENABLE_VARIABLE = b"javelin.enable-agid-account-linking"
 AGID_COOLDOWN_SECS_VARIABLE = b"javelin.agid-link-modal-cooldown-secs"
 AGID_BUTTON_COOLDOWN_VARIABLE = b"javelin.agid-link-modal-button-cooldown"
 MOV_R8D_IMM32 = bytes.fromhex("41b8")
-INT32_LEN = 4
 # The largest signed 32-bit integer, about 68 years in seconds. A cooldown
 # this long never elapses while the client is running, so once a cooldown
 # starts (if it ever starts) the Lua gate never clears again.
@@ -264,7 +263,6 @@ MOV_DWORD_RAX = bytes.fromhex("c780")
 MOV_QWORD_RAX = bytes.fromhex("48c780")
 MOV_BYTE_RAX = bytes.fromhex("c680")
 DWORD_LEN = 4
-POINTER_LEN = 8
 
 OFFICIAL_NAME = "NewWorld.exe"
 BACKUP_NAME = "NewWorld.exe.orig"

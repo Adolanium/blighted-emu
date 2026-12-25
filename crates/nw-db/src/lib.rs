@@ -106,9 +106,8 @@ pub use contact::{
 };
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
-    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, TOWERS_PER_TERRITORY,
-    control_points, in_race_window, is_tower, running_captures, store_capture, store_control_point,
-    with_bonus,
+    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, control_points, in_race_window,
+    is_tower, running_captures, store_capture, store_control_point, with_bonus,
 };
 pub use economy_check::{
     ChangeKind, EconomyChange, EconomyDay, EconomyTotals, JumpRule, ReasonJump, check_economy_day,
@@ -118,7 +117,7 @@ pub use entitlements::{
     AccountConsumable, AccountEntitlement, Purchase, Wallet, account_consumables,
     account_entitlements, buy_consumable, buy_entitlement, give_marks, use_consumable, wallet,
 };
-pub use entity::{MAX_ENTITY_NUMBER, next_entity_number};
+pub use entity::next_entity_number;
 pub use error::DbError;
 pub use faction::SavedFaction;
 pub use gather_nodes::{

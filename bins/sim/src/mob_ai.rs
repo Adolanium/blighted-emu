@@ -653,11 +653,6 @@ impl MobAi {
         self.runtime.data()
     }
 
-    /// The tick rates.
-    pub const fn rates(&self) -> &AiRates {
-        &self.rates
-    }
-
     /// The archetype index of the creature slice asset `asset`.
     pub fn archetype_of(&self, asset: &[u8; ASSET_ID_LEN]) -> Option<u32> {
         let data = self.data();

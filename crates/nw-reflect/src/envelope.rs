@@ -8,7 +8,7 @@
 
 use thiserror::Error;
 
-use crate::type_index::{TypeId, TypeIndexError, decode_type_id, encode_type_id};
+use crate::type_index::{MAX_TYPE_ID_LEN, TypeId, TypeIndexError, decode_type_id, write_type_id};
 
 /// Envelope flag: 8 sender bytes follow the flags byte.
 pub const ENVELOPE_SENDER: u8 = 0x01;
@@ -23,6 +23,8 @@ pub const TYPE_PRESENT: u8 = 1;
 const KNOWN_FLAGS: u8 = ENVELOPE_SENDER | ENVELOPE_RECIPIENT;
 const FLAGS_LEN: usize = 1;
 const PRESENCE_LEN: usize = 1;
+/// Bytes before the body of an envelope with every field at its longest.
+const MAX_HEAD_LEN: usize = FLAGS_LEN + 2 * PEER_ID_LEN + PRESENCE_LEN + MAX_TYPE_ID_LEN;
 
 /// Failure from the envelope codec.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -78,10 +80,7 @@ impl Envelope {
 
     /// The file slot of the message type, or `None` for an inline UUID.
     pub const fn type_index(&self) -> Option<u64> {
-        match self.type_id {
-            TypeId::FileSlot(index) => Some(index),
-            TypeId::InlineUuid(_) => None,
-        }
+        self.type_id.file_slot()
     }
 
     /// Writes the envelope.
@@ -97,12 +96,13 @@ impl Envelope {
         if self.recipient.is_some() {
             flags |= ENVELOPE_RECIPIENT;
         }
-        let mut out = vec![flags];
+        let mut out = Vec::with_capacity(MAX_HEAD_LEN + self.body.len());
+        out.push(flags);
         for id in [self.sender, self.recipient].into_iter().flatten() {
             out.extend_from_slice(&id);
         }
         out.push(TYPE_PRESENT);
-        out.extend(encode_type_id(&self.type_id)?);
+        write_type_id(&self.type_id, &mut out)?;
         out.extend_from_slice(&self.body);
         Ok(out)
     }
@@ -114,35 +114,43 @@ impl Envelope {
     /// Returns [`EnvelopeError`] when the bytes are short, a flag or the presence byte is not
     /// supported, or the type id is cut short.
     pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
-        let head = Head::read(bytes)?;
+        let view = EnvelopeView::read(bytes)?;
         Ok(Self {
-            sender: head.sender,
-            recipient: head.recipient,
-            type_id: head.type_id,
-            body: head.body.to_vec(),
+            sender: view.sender,
+            recipient: view.recipient,
+            type_id: view.type_id,
+            body: view.body.to_vec(),
         })
     }
 
     /// The file slot of the message type of the envelope `bytes`, read without copying the
     /// body; `None` for an inline UUID or bytes that do not read.
     pub fn type_index_of(bytes: &[u8]) -> Option<u64> {
-        match Head::read(bytes).ok()?.type_id {
-            TypeId::FileSlot(index) => Some(index),
-            TypeId::InlineUuid(_) => None,
-        }
+        EnvelopeView::read(bytes).ok()?.type_id.file_slot()
     }
 }
 
-/// The fields before the body, and the body bytes.
-struct Head<'a> {
-    sender: Option<[u8; PEER_ID_LEN]>,
-    recipient: Option<[u8; PEER_ID_LEN]>,
-    type_id: TypeId,
-    body: &'a [u8],
+/// One message envelope whose body stays in the bytes it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeView<'a> {
+    /// Sender id (flag `0x01`).
+    pub sender: Option<[u8; PEER_ID_LEN]>,
+    /// Recipient id (flag `0x02`).
+    pub recipient: Option<[u8; PEER_ID_LEN]>,
+    /// Message type.
+    pub type_id: TypeId,
+    /// Message body.
+    pub body: &'a [u8],
 }
 
-impl<'a> Head<'a> {
-    fn read(bytes: &'a [u8]) -> Result<Self, EnvelopeError> {
+impl<'a> EnvelopeView<'a> {
+    /// Reads an envelope without copying the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeError`] when the bytes are short, a flag or the presence byte is not
+    /// supported, or the type id is cut short.
+    pub fn read(bytes: &'a [u8]) -> Result<Self, EnvelopeError> {
         let mut rest = bytes;
         let flags = take(&mut rest, FLAGS_LEN)?[0];
         if flags & !KNOWN_FLAGS != 0 {

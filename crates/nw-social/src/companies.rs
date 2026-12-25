@@ -399,7 +399,8 @@ impl SocialWorld {
         }
     }
 
-    fn members_of(&self, company: Uuid) -> Vec<Uuid> {
+    /// The members of `company` in join order; none when it does not exist.
+    pub(crate) fn members_of(&self, company: Uuid) -> Vec<Uuid> {
         self.companies
             .get(&company)
             .map(|company| company.members.clone())

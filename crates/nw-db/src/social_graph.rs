@@ -6,8 +6,10 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::conflicts::treasury_change;
 use crate::error::{DbError, is_unique_violation};
 use crate::player_raids::{PlayerRaidRecord, load_player_raids};
+use crate::progression::from_column;
 use crate::territory::move_upkeep_due;
 
 /// Bytes of a stored crest.
@@ -369,10 +371,6 @@ pub(crate) fn fixed<const N: usize>(
     bytes.try_into().map_err(|_| DbError::OutOfRange { field })
 }
 
-pub(crate) fn narrow<T: TryFrom<i64>>(value: i64, field: &'static str) -> Result<T, DbError> {
-    T::try_from(value).map_err(|_| DbError::OutOfRange { field })
-}
-
 fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
     let (
         id,
@@ -393,7 +391,7 @@ fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
         SocialSettings {
             profanity_filter: filter,
             language: language
-                .map(|value| narrow(value, LANGUAGE_FIELD))
+                .map(|value| from_column(value, LANGUAGE_FIELD))
                 .transpose()?,
             streamer_mode: fixed(streamer, STREAMER_MODE_FIELD)?,
             crossplay: crossplay
@@ -401,9 +399,9 @@ fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
                 .transpose()?,
             voice_active: voice,
             icon: icon.map(|bytes| fixed(bytes, ICON_FIELD)).transpose()?,
-            level: narrow(level, LEVEL_FIELD)?,
-            faction: narrow(i64::from(faction), FACTION_FIELD)?,
-            pronoun: narrow(i64::from(pronoun), PRONOUN_FIELD)?,
+            level: from_column(level, LEVEL_FIELD)?,
+            faction: from_column(i64::from(faction), FACTION_FIELD)?,
+            pronoun: from_column(i64::from(pronoun), PRONOUN_FIELD)?,
             last_online_ms: ms_of(online),
             company_left_at_ms: ms_of(left),
         },
@@ -416,18 +414,18 @@ fn company_of(row: CompanyRow) -> Result<Company, DbError> {
     Ok(Company {
         id,
         name,
-        faction: narrow(i64::from(faction), FACTION_FIELD)?,
+        faction: from_column(i64::from(faction), FACTION_FIELD)?,
         crest: fixed(crest, CREST_FIELD)?,
         motd,
         motd_author: author,
         motd_at_ms: ms_of(motd_at),
         siege_hour: siege,
-        treasury: narrow(treasury, TREASURY_FIELD)?,
+        treasury: from_column(treasury, TREASURY_FIELD)?,
         withdrawal_limit: limit
-            .map(|limit| narrow(limit, TREASURY_FIELD))
+            .map(|limit| from_column(limit, TREASURY_FIELD))
             .transpose()?,
-        renames: narrow(i64::from(renames), COUNT_FIELD)?,
-        crest_changes: narrow(i64::from(crests), COUNT_FIELD)?,
+        renames: from_column(i64::from(renames), COUNT_FIELD)?,
+        crest_changes: from_column(i64::from(crests), COUNT_FIELD)?,
     })
 }
 
@@ -512,7 +510,7 @@ pub async fn load_social(world: &PgPool) -> Result<SocialRecords, DbError> {
         Ok(CompanyMember {
             character,
             company,
-            rank: narrow(i64::from(rank), RANK_FIELD)?,
+            rank: from_column(i64::from(rank), RANK_FIELD)?,
         })
     })
     .collect::<Result<_, DbError>>()?;
@@ -574,7 +572,7 @@ pub async fn load_social(world: &PgPool) -> Result<SocialRecords, DbError> {
             id,
             character,
             company,
-            amount: narrow(amount, AMOUNT_FIELD)?,
+            amount: from_column(amount, AMOUNT_FIELD)?,
         })
     })
     .collect::<Result<_, DbError>>()?;
@@ -625,10 +623,10 @@ pub async fn company_listings(
                     id,
                     name,
                     governor,
-                    faction: narrow(i64::from(faction), FACTION_FIELD)?,
+                    faction: from_column(i64::from(faction), FACTION_FIELD)?,
                     crest: fixed(crest, CREST_FIELD)?,
-                    members: narrow(members, COUNT_FIELD)?,
-                    claims: narrow(claims, COUNT_FIELD)?,
+                    members: from_column(members, COUNT_FIELD)?,
+                    claims: from_column(claims, COUNT_FIELD)?,
                     siege_hour,
                 })
             },
@@ -965,30 +963,11 @@ pub async fn change_treasury(
     {
         return Ok(None);
     }
-    let balance: Option<i64> = sqlx::query_scalar(
-        "UPDATE company SET treasury = treasury + $2 \
-         WHERE company_id = $1 AND treasury + $2 >= 0 RETURNING treasury",
-    )
-    .bind(company)
-    .bind(change)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let Some(balance) = balance else {
-        return Ok(None);
-    };
-    sqlx::query(
-        "INSERT INTO company_treasury_log (company_id, character_id, change, balance, reason) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(company)
-    .bind(character)
-    .bind(change)
-    .bind(balance)
-    .bind(reason.name())
-    .execute(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-    narrow(balance, TREASURY_FIELD).map(Some)
+    let balance = treasury_change(&mut transaction, company, character, change, reason).await?;
+    if balance.is_some() {
+        transaction.commit().await?;
+    }
+    Ok(balance)
 }
 
 /// Stores coin owed to a character (world migration 0031). A second store of the same id changes

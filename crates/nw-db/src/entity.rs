@@ -6,9 +6,6 @@ use sqlx::PgPool;
 
 use crate::error::DbError;
 
-/// The largest entity number: the 5-byte prefix code of a bundle member holds 35 bits.
-pub const MAX_ENTITY_NUMBER: u64 = (1 << 35) - 1;
-
 /// A new entity number of the world.
 ///
 /// # Errors
@@ -42,6 +39,5 @@ mod tests {
         })
         .await;
         assert_eq!(numbers, vec![1, 2, 3]);
-        assert!(numbers.iter().all(|number| *number <= MAX_ENTITY_NUMBER));
     }
 }

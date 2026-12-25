@@ -197,19 +197,27 @@ impl Names {
 
 /// Every element under `root` (itself first), depth first.
 pub fn descendants(root: &Element) -> Vec<&Element> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
-    while let Some(element) = stack.pop() {
-        found.push(element);
-        stack.extend(element.children.iter().rev());
-    }
-    found
+    elements_under(root).collect()
 }
 
-fn find(root: &Element, name: u32) -> Option<&Element> {
-    descendants(root)
-        .into_iter()
-        .find(|element| element.name_crc == Some(name))
+/// The elements of [`descendants`], one by one.
+fn elements_under(root: &Element) -> impl Iterator<Item = &Element> {
+    let mut stack = vec![root];
+    std::iter::from_fn(move || {
+        let element = stack.pop()?;
+        stack.extend(element.children.iter().rev());
+        Some(element)
+    })
+}
+
+/// The elements named `name` under `root` (itself first), depth first.
+pub(crate) fn all_named(root: &Element, name: u32) -> impl Iterator<Item = &Element> {
+    elements_under(root).filter(move |element| element.name_crc == Some(name))
+}
+
+/// The first element named `name` under `root`.
+pub(crate) fn find(root: &Element, name: u32) -> Option<&Element> {
+    all_named(root, name).next()
 }
 
 /// The house type of a plot's dynamic slice; `None` for a slice without a plot component.

@@ -159,12 +159,12 @@ impl SocialWorld {
                     character, other, ..
                 } => vec![*character, *other],
                 StoreOp::CreateCompany { founder, .. } => vec![*founder],
-                StoreOp::UpdateCompany(company) => self.members_of_company(company.id),
+                StoreOp::UpdateCompany(company) => self.members_of(company.id),
                 StoreOp::SetMember(member) => vec![member.character],
                 StoreOp::RemoveMember { character, .. } => vec![*character],
                 StoreOp::AddInvite(invite) => vec![invite.character, invite.inviter],
                 StoreOp::RemoveInvite { company, character } => {
-                    let mut touched = self.members_of_company(*company);
+                    let mut touched = self.members_of(*company);
                     touched.push(*character);
                     touched
                 }
@@ -202,13 +202,6 @@ impl SocialWorld {
         }
     }
 
-    fn members_of_company(&self, company: Uuid) -> Vec<Uuid> {
-        self.companies
-            .get(&company)
-            .map(|company| company.members.clone())
-            .unwrap_or_default()
-    }
-
     /// Sends every state that changed of the players this input touched, their group and
     /// company included.
     pub(crate) fn refresh_views(&mut self, now_ms: u64) {
@@ -232,8 +225,8 @@ impl SocialWorld {
             if let Some(raid) = person.raid.and_then(|raid| self.raids.get(&raid)) {
                 circle.extend(raid.seats.iter().map(|(member, _)| *member));
             }
-            if let Some((company, _)) = person.company {
-                circle.extend(self.members_of_company(company));
+            if let Some(company) = person.company.and_then(|(id, _)| self.companies.get(&id)) {
+                circle.extend(company.members.iter().copied());
             }
         }
         for character in circle {
@@ -472,8 +465,11 @@ impl SocialWorld {
         let group = raid_group
             .or_else(|| self.people.get(&character).and_then(|person| person.group))
             .map_or(NO_ID, |group| *group.as_bytes());
-        let mut invites: Vec<(&[u8; 16], &crate::world::GroupInvite)> =
-            self.group_invites.iter().collect();
+        let mut invites: Vec<(&[u8; 16], &crate::world::GroupInvite)> = self
+            .group_invites
+            .iter()
+            .filter(|(_, invite)| invite.invitee == character || invite.inviter == character)
+            .collect();
         invites.sort_by_key(|(id, invite)| (invite.created_ms, **id));
         let pick = |inbound: bool| -> Vec<GroupInviteData> {
             invites

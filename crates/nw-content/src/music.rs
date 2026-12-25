@@ -331,11 +331,6 @@ impl MusicRules {
         pages.dedup();
         pages
     }
-
-    /// Every instrument paperdoll slot.
-    pub fn instrument_slots(&self) -> impl Iterator<Item = u32> + '_ {
-        self.instruments.values().copied()
-    }
 }
 
 #[cfg(test)]
@@ -476,7 +471,6 @@ mod tests {
                 missed: 0,
             }
         );
-        assert_eq!(rules.instrument_slots().collect::<Vec<_>>(), [40]);
         assert_eq!(
             rules.page_achievements(),
             [

@@ -5,7 +5,7 @@
 //! Multi-byte integers are big-endian. `FUN_140876cd0` and `FUN_1408770e0` call `WS2_32` ordinal 8.
 //! The matching readers call ordinal 14.
 
-use crate::type_index::{decode_type_index_prefix, encode_type_index_prefix};
+use crate::type_index::{decode_type_index_prefix, write_type_index_prefix};
 
 /// Octets in one raw byte.
 pub(crate) const U8_OCTETS: usize = 1;
@@ -187,7 +187,7 @@ pub(crate) fn read_u64(reader: &mut Reader<'_>) -> Result<u64, RegistrationError
 
 pub(crate) fn write_prefix_len(out: &mut Vec<u8>, len: usize) -> Result<(), RegistrationError> {
     // usize is at most 64 bits on every supported target.
-    out.extend(encode_type_index_prefix(len as u64)?);
+    write_type_index_prefix(len as u64, out)?;
     Ok(())
 }
 

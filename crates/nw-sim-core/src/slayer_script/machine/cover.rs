@@ -13,11 +13,13 @@ use std::time::Instant;
 use nw_content::player_script::{HostCall, Node, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Arguments, Host, Left, Machine, Run, Target, block_at};
+use super::code::Callee;
+use super::registers::Cell;
+use super::{Arguments, Host, Machine, Run, Target};
 use crate::slayer_script::MachineError;
 use crate::slayer_script::memory::Pieces;
-use crate::slayer_script::plan::{Exit, Inputs, Place, Plan, Plans, Step};
-use crate::slayer_script::value::{Code, ObjectId, Value};
+use crate::slayer_script::plan::{Exit, Place, Plan, Plans, Step};
+use crate::slayer_script::value::{Code, ObjectId};
 
 /// How many times a function is run through while blocks of it are still not reached: each time
 /// it comes with other arguments.
@@ -128,12 +130,12 @@ struct Reached {
     tries: u32,
 }
 
-/// A way of a branch that a path did not take: its first block, and the cells and the stack of
+/// A way of a branch that a path did not take: its first block, and the registers and the stack of
 /// the function there. What the script's objects hold is what the paths before it left: they
 /// stay (nothing is freed), and only which calls are made counts.
 struct Fork {
     next: Place,
-    cells: Vec<Option<Value>>,
+    registers: Vec<Cell>,
     stack: Pieces,
     constant: FxHashSet<u32>,
 }
@@ -290,19 +292,22 @@ impl Cover {
         let mut forks = Vec::new();
         let mut met = FxHashSet::default();
         loop {
-            while let Ok(block) = block_at(plan, path.next) {
+            while let Ok(block) = path.next.map(|number| &plan.blocks[number]) {
                 if !met.insert(block.start) {
                     break;
                 }
                 if let Some(reached) = locked(&self.functions).get_mut(&address) {
                     reached.blocks.insert(block.start);
                 }
-                run.block = block.start;
+                run.entered = block.code;
                 let mut goes_on = true;
-                for step in &block.steps {
+                let mut at = block.code;
+                for (step, end) in &block.steps {
                     path.machine.blocks_left = MOST_BLOCKS;
-                    let constant = path.is_constant(plans, plan, &mut run, step);
-                    if let Err(error) = path.machine.step(&mut run, step) {
+                    let constant = path.is_constant(plans, plan, &mut run, step, at);
+                    let ran = path.machine.run_between(&mut run, at, *end);
+                    at = *end;
+                    if let Err(error) = ran {
                         self.stopped(path.machine, address, &error);
                         // The path goes on after a call that failed as if it gave 0.
                         let Step::Call { integer, float, .. } = step else {
@@ -310,7 +315,8 @@ impl Cover {
                             break;
                         };
                         for cell in [integer, float].into_iter().flatten() {
-                            path.machine.cells[run.cells + *cell as usize] = Some(Value::Bits(0));
+                            let register = run.registers.first + *cell as usize;
+                            path.machine.registers.set(register, Cell::small(0));
                         }
                     }
                     path.keep(step, constant);
@@ -323,9 +329,17 @@ impl Cover {
                     _ => true,
                 };
                 path.machine.blocks_left = MOST_BLOCKS;
-                let natural = match (path.machine.leave(&mut run, block), &block.exit) {
-                    (Ok(Left::To(place)), _) => place,
-                    (Ok(Left::Returned(_)), _) => break,
+                let left = path.machine.run_between(&mut run, at, block.moves_at);
+                let natural = match (left, &block.exit) {
+                    (Ok(_), Exit::Branch { taken, next, .. }) => {
+                        if run.held {
+                            *taken
+                        } else {
+                            *next
+                        }
+                    }
+                    (Ok(_), Exit::Goto(next)) => *next,
+                    (Ok(_), Exit::Return { .. } | Exit::Leave) => break,
                     (Err(error), Exit::Branch { taken, .. }) => {
                         self.stopped(path.machine, address, &error);
                         *taken
@@ -340,7 +354,10 @@ impl Cover {
                     .iter()
                     .map(|(cell, value)| (*cell, path.holds(plan, *value)))
                     .collect();
-                if let Err(error) = path.machine.set_variables(&mut run, block, &mut Vec::new()) {
+                let set = path
+                    .machine
+                    .run_between(&mut run, block.moves_at, block.goes_at);
+                if let Err(error) = set {
                     self.stopped(path.machine, address, &error);
                     break;
                 }
@@ -351,7 +368,7 @@ impl Cover {
                     && !one_way
                 {
                     for other in [taken, next] {
-                        let new = block_at(plan, *other).is_ok_and(|to| !met.contains(&to.start));
+                        let new = other.is_ok_and(|to| !met.contains(&plan.blocks[to].start));
                         if *other != natural && new {
                             forks.push(path.fork(&run, *other));
                         }
@@ -362,7 +379,7 @@ impl Cover {
             let Some(fork) = forks.pop() else { break };
             path.take(&run, fork);
         }
-        path.machine.exit(&run);
+        path.machine.exit(&run, []);
     }
 }
 
@@ -372,7 +389,7 @@ impl<'s, H: Host> Path<'_, 's, H> {
         let stack = self.machine.frames.last();
         Fork {
             next,
-            cells: self.machine.cells[run.cells..].to_vec(),
+            registers: self.machine.registers.from(run.registers.first),
             stack: stack.map(|(_, stack)| stack.clone()).unwrap_or_default(),
             constant: self.constant.clone(),
         }
@@ -380,8 +397,8 @@ impl<'s, H: Host> Path<'_, 's, H> {
 
     /// Goes on from `fork`.
     fn take(&mut self, run: &Run<'_, 's>, fork: Fork) {
-        self.machine.cells.truncate(run.cells);
-        self.machine.cells.extend(fork.cells);
+        let first = run.registers.first;
+        self.machine.registers.put(first, &fork.registers);
         if let Some((_, stack)) = self.machine.frames.last_mut() {
             *stack = fork.stack;
         }
@@ -390,32 +407,39 @@ impl<'s, H: Host> Path<'_, 's, H> {
     }
 
     /// Whether what `step` sets is a constant answer: the value of constant answers, or the
-    /// result of a function that gives a constant and does nothing else.
+    /// result of a function that gives a constant and does nothing else. The operations of `step`
+    /// start at `at`.
     fn is_constant(
         &mut self,
         plans: &Plans<'s>,
         plan: &Plan<'s>,
         run: &mut Run<'_, 's>,
-        step: &Step<'s>,
+        step: &Step,
+        at: u32,
     ) -> bool {
         match step {
             Step::Let { value, .. } => self.holds(plan, *value),
-            Step::Call { inputs, .. } => {
-                self.callee(run, inputs)
+            Step::Call { named, .. } => {
+                self.callee(run, at, *named)
                     .is_some_and(|address| match plans.of(address) {
                         Some(plan) => gives_a_constant(plan),
                         None => H::is_constant(address),
                     })
             }
-            Step::Memory(_) => false,
+            Step::Memory => false,
         }
     }
 
-    /// The function of the program that `inputs` calls.
-    fn callee(&mut self, run: &mut Run<'_, 's>, inputs: &Inputs<'_>) -> Option<u64> {
-        let code = match self.machine.target(run, inputs.callee).ok()? {
-            Target::Slot { table, slot } => self.machine.code_at(table.at(slot)).ok()?,
-            Target::Code(code) => code,
+    /// The function of the program that a call goes to, as the operations from `at` to `named` name
+    /// it.
+    fn callee(&mut self, run: &mut Run<'_, 's>, at: u32, named: u32) -> Option<u64> {
+        self.machine.run_between(run, at, named).ok()?;
+        let code = match run.callee {
+            Callee::Plan(plan) => return Some(plan.function.address),
+            Callee::Other(Target::Slot { table, slot }) => {
+                self.machine.code_at(table.at(slot)).ok()?
+            }
+            Callee::Other(Target::Code(code)) => code,
         };
         match code {
             Code::Function(address) => Some(address),
@@ -423,7 +447,7 @@ impl<'s, H: Host> Path<'_, 's, H> {
         }
     }
 
-    fn keep(&mut self, step: &Step<'_>, constant: bool) {
+    fn keep(&mut self, step: &Step, constant: bool) {
         match step {
             Step::Let { cell, .. } => cell.iter().for_each(|cell| self.mark(*cell, constant)),
             Step::Call { integer, float, .. } => {
@@ -431,7 +455,7 @@ impl<'s, H: Host> Path<'_, 's, H> {
                     self.mark(*cell, constant);
                 }
             }
-            Step::Memory(_) => {}
+            Step::Memory => {}
         }
     }
 
@@ -446,7 +470,7 @@ impl<'s, H: Host> Path<'_, 's, H> {
     /// Whether `node` is made of constants and constant answers alone.
     fn holds(&self, plan: &Plan<'_>, node: NodeId) -> bool {
         if let Some(cell) = plan.cell(node) {
-            return u32::try_from(cell).is_ok_and(|cell| self.constant.contains(&cell));
+            return self.constant.contains(&cell);
         }
         let mut inputs = Vec::new();
         let node = &plan.function.nodes[node as usize];

@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::conflicts::treasury_change;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
-use crate::social_graph::{TreasuryReason, narrow};
+use crate::social_graph::TreasuryReason;
 
 const TERRITORY_FIELD: &str = "town project territory id";
 const KIND_FIELD: &str = "town project progression type";
@@ -199,23 +199,23 @@ fn project_of(columns: ProjectColumns) -> Result<TownProject, DbError> {
     ) = columns;
     let buff = match buff_crc.zip(buff_ms) {
         Some((crc, ms)) => Some(ProjectBuff {
-            crc: narrow(crc, PROJECT_FIELD)?,
+            crc: from_column(crc, PROJECT_FIELD)?,
             duration_ms: from_column(ms, TIME_FIELD)?,
         }),
         None => None,
     };
     Ok(TownProject {
-        territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
-        kind: narrow(i64::from(kind), KIND_FIELD)?,
-        project: narrow(project, PROJECT_FIELD)?,
+        territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
+        kind: from_column(i64::from(kind), KIND_FIELD)?,
+        project: from_column(project, PROJECT_FIELD)?,
         upgrade: upgrade
-            .map(|upgrade| narrow(i64::from(upgrade), NUMBER_FIELD))
+            .map(|upgrade| from_column(i64::from(upgrade), NUMBER_FIELD))
             .transpose()?,
-        level: narrow(i64::from(level), NUMBER_FIELD)?,
+        level: from_column(i64::from(level), NUMBER_FIELD)?,
         buff,
-        state: narrow(i64::from(state), NUMBER_FIELD)?,
-        points: narrow(i64::from(points), NUMBER_FIELD)?,
-        needed: narrow(i64::from(needed), NUMBER_FIELD)?,
+        state: from_column(i64::from(state), NUMBER_FIELD)?,
+        points: from_column(i64::from(points), NUMBER_FIELD)?,
+        needed: from_column(i64::from(needed), NUMBER_FIELD)?,
         company,
         started_ms: from_column(started, TIME_FIELD)?,
         ends_ms: from_column(ends, TIME_FIELD)?,
@@ -255,8 +255,8 @@ pub async fn lifestyle_buffs(world: &PgPool) -> Result<Vec<LifestyleBuff>, DbErr
     rows.into_iter()
         .map(|(territory, buff, ends)| {
             Ok(LifestyleBuff {
-                territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
-                buff: narrow(buff, PROJECT_FIELD)?,
+                territory: from_column(i64::from(territory), TERRITORY_FIELD)?,
+                buff: from_column(buff, PROJECT_FIELD)?,
                 ends_ms: from_column(ends, TIME_FIELD)?,
             })
         })
@@ -277,7 +277,7 @@ pub async fn start_town_project(
     world: &PgPool,
     start: &ProjectStart,
 ) -> Result<ProjectStarted, DbError> {
-    let territory: i16 = narrow(i64::from(start.territory), TERRITORY_FIELD)?;
+    let territory: i16 = from_column(i64::from(start.territory), TERRITORY_FIELD)?;
     let at_ms = to_column(start.at_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
     let owner: Option<Uuid> = sqlx::query_scalar(
@@ -365,7 +365,7 @@ pub async fn start_town_project(
     .bind(start.upgrade.map(i16::from))
     .bind(i16::from(start.level))
     .bind(i16::from(PROJECT_ACTIVE))
-    .bind(narrow::<i32>(i64::from(start.needed), NUMBER_FIELD)?)
+    .bind(from_column::<i32>(i64::from(start.needed), NUMBER_FIELD)?)
     .bind(start.company)
     .bind(start.character)
     .bind(at_ms)
@@ -404,7 +404,7 @@ pub async fn cancel_town_project(
          WHERE p.territory_id = $1 AND p.project_crc = $2 AND p.state = $5 AND p.ends_ms > $6 \
          AND o.territory_id = p.territory_id AND o.company_id = $3",
     )
-    .bind(narrow::<i16>(i64::from(territory), TERRITORY_FIELD)?)
+    .bind(from_column::<i16>(i64::from(territory), TERRITORY_FIELD)?)
     .bind(i64::from(project))
     .bind(company)
     .bind(i16::from(PROJECT_CANCELLED))
@@ -430,7 +430,7 @@ pub async fn add_project_points(
     points: u32,
     at_ms: u64,
 ) -> Result<ProjectProgress, DbError> {
-    let territory: i16 = narrow(i64::from(territory), TERRITORY_FIELD)?;
+    let territory: i16 = from_column(i64::from(territory), TERRITORY_FIELD)?;
     let at = to_column(at_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
     let added: Option<PointsColumns> = sqlx::query_as(
@@ -441,7 +441,7 @@ pub async fn add_project_points(
     .bind(territory)
     .bind(i16::from(kind))
     .bind(upgrade.map(i16::from))
-    .bind(narrow::<i32>(i64::from(points), NUMBER_FIELD)?)
+    .bind(from_column::<i32>(i64::from(points), NUMBER_FIELD)?)
     .bind(i16::from(PROJECT_ACTIVE))
     .bind(at)
     .fetch_optional(&mut *transaction)

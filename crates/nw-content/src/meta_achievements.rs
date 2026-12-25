@@ -220,7 +220,6 @@ pub struct MetaRow<'a> {
 pub struct MetaAchievementRules {
     rules: Vec<MetaRule>,
     by_id: HashMap<String, usize>,
-    by_crc: HashMap<u32, usize>,
     /// The objective ids of each lowercase `QuestArcTag`.
     arcs: HashMap<String, Vec<String>>,
     /// The achievement ids of each lowercase `AchievementData` category.
@@ -307,7 +306,6 @@ impl MetaAchievementRules {
                 hidden: row.hidden,
             });
             rules.by_id.insert(key, index);
-            rules.by_crc.insert(lowercase_crc32(row.id), index);
         }
         for (tag, objective) in arcs {
             rules
@@ -336,11 +334,6 @@ impl MetaAchievementRules {
         self.by_id
             .get(&id.to_lowercase())
             .map(|index| &self.rules[*index])
-    }
-
-    /// The meta achievement whose wire id is `crc`.
-    pub fn rule_by_crc(&self, crc: u32) -> Option<&MetaRule> {
-        self.by_crc.get(&crc).map(|index| &self.rules[*index])
     }
 
     /// The meta achievements of the window tab `category` (CRC-32 of the lowercase
@@ -576,7 +569,11 @@ mod tests {
     fn rows_name_their_kind_and_tab() {
         let rules = rules();
         assert_eq!(rules.rules().len(), 7, "the first row of an id wins");
-        let poi = rules.rule_by_crc(POI_1).expect("poi");
+        let poi = rules
+            .rules()
+            .iter()
+            .find(|rule| rule.crc == POI_1)
+            .expect("poi");
         assert_eq!(poi.kind, MetaKind::Untracked("PoiChartedCount".to_owned()));
         assert_eq!(poi.category, PLACES_TAB);
         assert_eq!(rules.in_category(PLACES_TAB).len(), 1);

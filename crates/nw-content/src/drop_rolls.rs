@@ -25,7 +25,7 @@ use crate::loot::DropGearScore;
 use crate::perks::chance_hit;
 use crate::progression::LEVEL_TABLE;
 
-/// Separates the ends of a `GSLimitT{n}` cell (`160-200`).
+/// Separates the ends of a gear score range cell (`160-200`).
 const RANGE_SEPARATOR: char = '-';
 /// Tiers with a `GSLimitT{n}` column.
 const LIMIT_TIERS: usize = 5;
@@ -53,8 +53,8 @@ pub struct DropRolls {
     mobs: Vec<MobLootGearScore>,
 }
 
-/// A `GSLimitT{n}` cell as its range.
-fn limit(cell: &str) -> Option<(u32, u32)> {
+/// A gear score range cell (`160-200`) as its ends.
+pub(crate) fn gear_score_range(cell: &str) -> Option<(u32, u32)> {
     let (low, high) = cell.split_once(RANGE_SEPARATOR)?;
     Some((low.trim().parse().ok()?, high.trim().parse().ok()?))
 }
@@ -76,11 +76,11 @@ impl DropRolls {
                 (
                     row.level_number,
                     [
-                        limit(&row.gs_limit_t1),
-                        limit(&row.gs_limit_t2),
-                        limit(&row.gs_limit_t3),
-                        limit(&row.gs_limit_t4),
-                        limit(&row.gs_limit_t5),
+                        gear_score_range(&row.gs_limit_t1),
+                        gear_score_range(&row.gs_limit_t2),
+                        gear_score_range(&row.gs_limit_t3),
+                        gear_score_range(&row.gs_limit_t4),
+                        gear_score_range(&row.gs_limit_t5),
                     ],
                 )
             });
@@ -191,7 +191,7 @@ mod tests {
 
     fn rolls() -> DropRolls {
         let mut limits = [None; LIMIT_TIERS];
-        limits[4] = limit("626 - 695");
+        limits[4] = gear_score_range("626 - 695");
         DropRolls::build(
             [(2, [None; LIMIT_TIERS]), (1, limits)],
             [
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn a_level_range_stops_at_the_mob_ceiling() {
         let mut limits = [None; LIMIT_TIERS];
-        limits[4] = limit("626-700");
+        limits[4] = gear_score_range("626-700");
         let rolls = DropRolls::build(
             [(0, limits)],
             [MobLootGearScore {

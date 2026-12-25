@@ -238,11 +238,6 @@ pub fn read_member_header(reader: &mut Reader<'_>) -> Option<(u64, u64)> {
     Some((component, class))
 }
 
-/// Whether `class` has a reader here.
-pub fn has_reader(class: u64) -> bool {
-    LAYOUTS.iter().any(|layout| layout.class == class)
-}
-
 /// Reads one body of `class` from `reader`; `None` when the class has no reader here or the
 /// bytes do not fit its layout.
 pub fn read_body(class: u64, reader: &mut Reader<'_>) -> Option<()> {
@@ -466,8 +461,6 @@ mod tests {
         assert!(!reads(SLAYER_SCRIPT_TYPE_INDEX, "0104000103012a"));
         // Another slot.
         assert!(!reads(INTERACT_TYPE_INDEX, "02020000000a"));
-        assert!(!has_reader(1));
-        assert!(has_reader(OWNERSHIP_TYPE_INDEX));
     }
 
     /// A force-grab spell body with a short rotation and no attachment (ids replaced).
