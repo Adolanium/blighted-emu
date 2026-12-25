@@ -35,6 +35,7 @@ use nw_world::records::{
     Capital, ChildSlice, HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi,
     WorldFile,
 };
+use nw_world::refresh_zones::set_refresh_zones;
 use nw_world::slice_data::{
     GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice, distribution_gde_id,
 };
@@ -60,6 +61,7 @@ use crate::error::ToolError;
 use crate::plant_gatherables::{
     PlantGatherables, PlantSlice, plant_points, plant_slice_keys, variation_gatherables,
 };
+use crate::refresh_zones::ZoneSlices;
 use crate::slice_meta::{slice_key, slice_pak_path};
 use crate::source::GameSource;
 
@@ -671,8 +673,11 @@ pub fn run_world(
         .collect::<Result<Vec<_>, _>>()?;
     let timed_assets = timed_by_asset(catalog.as_deref(), &built, &chunks, &timed)?;
     let placed = PlacedSlices::read(source, &built, catalog.as_deref())?;
+    let zone_slices = ZoneSlices::read(source)?;
     for ((world, _), chunks) in built.iter_mut().zip(&chunks) {
         placed.take_spawner_rules(world, &levels_of_areas);
+        world.refresh_zones = zone_slices.placed(placed.placed_capitals(world));
+        set_refresh_zones(&mut world.vitals, &world.refresh_zones);
         if world.level.name == OPEN_WORLD_LEVEL {
             let groups = placed.groups_of(world);
             stand_groups(world, &groups);
@@ -1002,7 +1007,7 @@ fn slice_children(
                 children.aliases.insert(path, entries);
             } else {
                 let script = slice_script(&root).map_err(read)?;
-                let mobs = spawner_mobs(&script);
+                let mobs = spawner_mobs(&script, &root);
                 if !mobs.is_empty() {
                     children.spawner_mobs.insert(path.clone(), mobs);
                 }

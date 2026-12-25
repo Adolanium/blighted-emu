@@ -51,7 +51,8 @@ use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
 use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
-use crate::records::{Capital, Position, SpawnAi, VitalsSpawn, WorldFile};
+use crate::records::{Capital, Position, SpawnAi, SpawnerRespawn, VitalsSpawn, WorldFile};
+use crate::refresh_zones::set_refresh_zones;
 
 /// One mob of a choice.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -67,6 +68,9 @@ pub struct SceneMob {
     pub takes_area_level: bool,
     /// Its world place.
     pub position: Position,
+    /// The respawn times of its spawner; its refresh zones are not known here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respawn: Option<SpawnerRespawn>,
 }
 
 /// One choice of a master: a scene slice at one of the master's locations.
@@ -231,11 +235,12 @@ impl RandomEncounters {
                     position: mob.position,
                     is_encounter: false,
                     territory_ids: territory_ids.clone(),
-                    respawn: None,
+                    respawn: mob.respawn.clone(),
                 });
                 world.vitals_ai.push(SpawnAi::default());
             }
         }
+        set_refresh_zones(&mut world.vitals[added_from..], &world.refresh_zones);
         world.vitals.len() - added_from
     }
 
@@ -426,6 +431,8 @@ pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> Ha
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level_script::SpawnerKind;
+    use crate::refresh_zones::{RefreshZone, ZoneShape, ZoneUse};
 
     const LEVEL: &str = "newworld_vitaeeterna";
     const SOLDIER: &str = "Sand_Elemental_Soldier";
@@ -450,8 +457,8 @@ mod tests {
             vitals_id: row.to_owned(),
             category_id: CATEGORY.to_owned(),
             level: 60,
-            takes_area_level: false,
             position,
+            ..SceneMob::default()
         }
     }
 
@@ -659,6 +666,50 @@ mod tests {
             encounters.add_unlisted_spawns(&mut world),
             0,
             "nothing twice"
+        );
+    }
+
+    #[test]
+    fn an_added_spawn_has_the_respawn_times_of_its_mobs_spawner_in_the_worlds_zones() {
+        const HALF_SIDE_M: f32 = 5.0;
+        let [x, y, z] = FIRST;
+        let around = ZoneShape {
+            corners: vec![
+                [x - HALF_SIDE_M, y - HALF_SIDE_M],
+                [x + HALF_SIDE_M, y - HALF_SIDE_M],
+                [x + HALF_SIDE_M, y + HALF_SIDE_M],
+                [x - HALF_SIDE_M, y + HALF_SIDE_M],
+            ],
+            heights: [z - HALF_SIDE_M, z + HALF_SIDE_M],
+            ..ZoneShape::default()
+        };
+        let mut world = WorldFile::default();
+        world.level.name = LEVEL.to_owned();
+        world.refresh_zones = vec![RefreshZone {
+            spawners: around,
+            ..RefreshZone::default()
+        }];
+        let mut encounters = table();
+        encounters.encounters[0].choices.truncate(1);
+        let times = SpawnerRespawn {
+            kind: SpawnerKind::Point,
+            range_s: [360.0, 0.0],
+            zone_use: ZoneUse::Refresh,
+            zones: Vec::new(),
+        };
+        encounters.encounters[0].choices[0].mobs = vec![SceneMob {
+            respawn: Some(times.clone()),
+            ..mob(SOLDIER, FIRST)
+        }];
+
+        assert_eq!(encounters.add_unlisted_spawns(&mut world), 1);
+
+        assert_eq!(
+            world.vitals[0].respawn,
+            Some(SpawnerRespawn {
+                zones: vec![0],
+                ..times
+            })
         );
     }
 

@@ -34,6 +34,7 @@ pub mod quest_volumes;
 pub mod quick_courses;
 pub mod random_encounters;
 pub mod records;
+pub mod refresh_zones;
 pub mod roads;
 pub mod script;
 pub mod seasonal_spawns;

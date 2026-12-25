@@ -45,7 +45,9 @@ use nw_sim_core::{
     walk_within, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
+use nw_world::records::SpawnerRespawn;
 pub use nw_world::records::VitalsSpawn;
+use nw_world::refresh_zones::RefreshZone;
 use nw_world::spawner_buckets::SpawnBuckets;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -56,7 +58,7 @@ use crate::mob_ai::{
 };
 use crate::objectives::KillTypes;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
-use comeback::{Comeback, Waiting};
+use comeback::{Comeback, Waiting, ZoneVisits};
 use live::LiveMobs;
 pub use live::NEAR_REACH_M;
 
@@ -861,6 +863,9 @@ pub struct Mobs {
     respawn_ms: u64,
     /// the last [`RESPAWN_LOOK_MS`] in which the dead mobs were looked at
     respawn_look: Option<u64>,
+    /// the refresh zones of the level ([`Mobs::set_refresh_zones`])
+    refresh_zones: Arc<[RefreshZone]>,
+    zone_visits: ZoneVisits,
     /// Whether a dead world mob comes back ([`CombatSettings::world_mobs_respawn`]).
     world_mobs_respawn: bool,
     /// Looked up many times per awake mob on every tick, so with a fast hash.
@@ -1236,6 +1241,8 @@ impl Mobs {
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
             respawn_look: None,
+            refresh_zones: Arc::from([]),
+            zone_visits: ZoneVisits::default(),
             world_mobs_respawn: combat.world_mobs_respawn,
             live: LiveMobs::new(),
             owned: FxHashSet::default(),
@@ -1260,6 +1267,12 @@ impl Mobs {
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
         }
+    }
+
+    /// takes the refresh zones of the level, that the spawns name by index
+    /// ([`nw_world::records::SpawnerRespawn::zones`])
+    pub fn set_refresh_zones(&mut self, zones: Arc<[RefreshZone]>) {
+        self.refresh_zones = zones;
     }
 
     /// Gives each spawn of `boxes` its hit box and its spawner's respawn time: the spawn of the
@@ -2425,7 +2438,7 @@ impl Mobs {
             player_grid.insert(player.entity, player.position);
         }
         let mut clock = PartClock::new();
-        self.respawn_due(&player_grid, now_ms);
+        self.respawn_due(players, &player_grid, now_ms);
         self.age_summoned(now_ms);
         clock.mob(MobPart::Respawn);
         self.wake_near(players);
@@ -2627,11 +2640,11 @@ impl Mobs {
         std::mem::take(&mut self.casts)
     }
 
-    /// Respawns the dead world and GM mobs whose time came ([`comeback`]) with the players of
-    /// `players`, but no held one ([`Mobs::hold_gm`]); on a sim whose world mobs do not respawn
-    /// ([`CombatSettings::world_mobs_respawn`]) the GM mobs only. Looks one time in each
-    /// [`RESPAWN_LOOK_MS`].
-    fn respawn_due(&mut self, players: &SpatialGrid<u64>, now_ms: u64) {
+    /// Respawns the dead world and GM mobs whose time came ([`comeback`]) with the players
+    /// `players` (`player_grid` holds them by place), but no held one ([`Mobs::hold_gm`]); on a
+    /// sim whose world mobs do not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs
+    /// only. Looks one time in each [`RESPAWN_LOOK_MS`].
+    fn respawn_due(&mut self, players: &[Seen], player_grid: &SpatialGrid<u64>, now_ms: u64) {
         let look = Some(now_ms / RESPAWN_LOOK_MS);
         if std::mem::replace(&mut self.respawn_look, look) == look {
             return;
@@ -2647,16 +2660,30 @@ impl Mobs {
             })
             .filter_map(|(index, mob)| Some((*index, mob.dead_since_ms?)))
             .collect();
+        let places: Vec<Position> = players.iter().map(|player| player.position).collect();
+        let mut zone_visits = std::mem::take(&mut self.zone_visits);
+        zone_visits.look(
+            &self.refresh_zones,
+            dead.iter()
+                .filter_map(|(index, died_ms)| Some((*died_ms, self.spawner_of(*index)?))),
+            &places,
+            now_ms,
+        );
+        self.zone_visits = zone_visits;
         let mut waiting = Vec::with_capacity(dead.len());
         for (index, died_ms) in dead {
             let Some(place) = self.spawn_of(index).map(position_of) else {
                 continue;
             };
             let comeback = self.comeback_of(index);
+            let zone_emptied = self.spawner_of(index).is_some_and(|spawner| {
+                self.zone_visits
+                    .emptied(spawner, &self.refresh_zones, now_ms)
+            });
             let Some(mob) = self.live.get_mut(&index) else {
                 continue;
             };
-            if players
+            if player_grid
                 .near(place)
                 .any(|(_, player)| player.distance(place) <= comeback::NEAR_M)
             {
@@ -2667,6 +2694,7 @@ impl Mobs {
                 place,
                 died_ms,
                 visited_ms: mob.visited_ms,
+                zone_emptied,
                 comeback,
             });
         }
@@ -2684,7 +2712,7 @@ impl Mobs {
     }
 
     /// What spawn `index` waits for when it is dead: its design override's time, else its
-    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the rule of its kind.
+    /// structure spawner's ([`Mobs::set_structure_boxes`]), else the rule of its spawner.
     fn comeback_of(&self, index: u32) -> Comeback {
         let own_ms = self
             .overrides
@@ -2695,12 +2723,21 @@ impl Mobs {
         if let Some(own_ms) = own_ms {
             return Comeback::After(own_ms);
         }
-        let spawn = self.spawn_of(index);
-        let creature_type = spawn
+        let creature_type = self
+            .spawn_of(index)
             .and_then(|spawn| self.data.mob_type(spawn.vitals_id))
             .and_then(|kind| kind.creature_type.as_deref());
-        let spawner = spawn.and_then(|spawn| spawn.respawn);
-        Comeback::of(creature_type, spawner, self.respawn_ms)
+        Comeback::of(
+            creature_type,
+            self.spawner_of(index),
+            &self.refresh_zones,
+            self.respawn_ms,
+        )
+    }
+
+    /// The respawn times of the spawner of spawn `index`.
+    fn spawner_of(&self, index: u32) -> Option<&SpawnerRespawn> {
+        self.spawn_of(index)?.respawn.as_ref()
     }
 
     /// Wakes the mobs near the players that moved far enough since their last scan.
@@ -3918,7 +3955,7 @@ mod tests {
         mob.health.take(mob.health.max());
         mobs.died(add, 1);
         let nobody = SpatialGrid::new(comeback::NEAR_M).expect("grid");
-        mobs.respawn_due(&nobody, u64::MAX);
+        mobs.respawn_due(&[], &nobody, u64::MAX);
         assert!(
             mobs.live.contains_key(&spawn_index(add).expect("index")),
             "no respawn"
@@ -4855,6 +4892,57 @@ mod tests {
         assert_eq!(mobs.take_respawned(), [entity]);
     }
 
+    /// a player in the refresh zone of a dead mob keeps it away however far off he stands; it
+    /// comes back once the zone was empty for its short circuit time
+    #[test]
+    fn a_dead_mob_comes_back_when_its_refresh_zone_is_empty() {
+        use nw_world::level_script::SpawnerKind;
+        use nw_world::refresh_zones::{RefreshTimes, ZoneShape, ZoneUse};
+        const SIDE_M: f32 = 200.0;
+        const FAR_M: f32 = 90.0;
+        const LEFT_MS: u64 = 150_000;
+        const EMPTY_MS: u64 = 120_000;
+        let shape = ZoneShape {
+            corners: vec![
+                [SPAWN_X - SIDE_M, ROW_Y - SIDE_M],
+                [SPAWN_X + SIDE_M, ROW_Y - SIDE_M],
+                [SPAWN_X + SIDE_M, ROW_Y + SIDE_M],
+                [SPAWN_X - SIDE_M, ROW_Y + SIDE_M],
+            ],
+            ignores_height: true,
+            ..ZoneShape::default()
+        };
+        let mut mobs = mobs(vec![VitalsSpawn {
+            respawn: Some(SpawnerRespawn {
+                kind: SpawnerKind::Point,
+                range_s: [360.0, 0.0],
+                zone_use: ZoneUse::Refresh,
+                zones: vec![0],
+            }),
+            ..spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)
+        }]);
+        mobs.set_refresh_zones(Arc::from([RefreshZone {
+            config: "ConfigF_SpawnScaling".to_owned(),
+            times: RefreshTimes {
+                respawn_s: 300.0,
+                limited_s: 90.0,
+                empty_s: 120.0,
+            },
+            spawners: shape.clone(),
+            players: shape,
+        }]));
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 0);
+        tick(&mut mobs, &[player_at(SPAWN_X + FAR_M)], LEFT_MS);
+        tick(&mut mobs, &[], LEFT_MS + EMPTY_MS - 1);
+        assert!(mobs.take_respawned().is_empty());
+        tick(&mut mobs, &[], LEFT_MS + EMPTY_MS);
+        assert_eq!(mobs.take_respawned(), [entity]);
+    }
+
     /// The level lists an alias spawner once per alias entry; the sim runs one mob for it, of
     /// one entry's look, picked anew at each spawn.
     #[test]
@@ -5457,6 +5545,7 @@ mod tests {
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
     mod called_beetle;
+    mod comeback_replay;
 
     use std::time::{Duration, Instant};
 

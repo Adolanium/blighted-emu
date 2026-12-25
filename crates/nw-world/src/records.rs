@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::instanced_loot::InstancedGather;
 use crate::interact_tags::InteractTagged;
 use crate::level_script::SpawnerKind;
+use crate::refresh_zones::{RefreshZone, ZoneUse};
 use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
 use crate::time_of_day::TimeOfDayPoints;
@@ -69,6 +70,8 @@ pub struct WorldFile {
     pub child_slices: Vec<ChildSlice>,
     /// The respawn points of the capitals and spawned slices.
     pub respawn_points: Vec<RespawnPoint>,
+    /// The refresh zones of the capitals ([`SpawnerRespawn::zones`] names them by index).
+    pub refresh_zones: Vec<RefreshZone>,
 }
 
 /// What an awake mob does without a target.
@@ -229,13 +232,17 @@ pub struct VitalsSpawn {
 }
 
 /// The respawn times of the spawner of a vitals spawn.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpawnerRespawn {
     /// The kind of its spawner.
     pub kind: SpawnerKind,
     /// The least and the most time, seconds ([`crate::level_script::SpawnerRules::respawn_s`]);
     /// many a point spawner has 360 and 0.
     pub range_s: [f32; 2],
+    /// What the refresh zones do to it.
+    pub zone_use: ZoneUse,
+    /// The refresh zones it belongs to, by index in [`WorldFile::refresh_zones`].
+    pub zones: Vec<u32>,
 }
 
 impl WorldFile {

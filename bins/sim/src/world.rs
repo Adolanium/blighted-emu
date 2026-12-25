@@ -2015,6 +2015,7 @@ impl SimWorld {
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_spawn_buckets(Arc::clone(&content.spawn_buckets));
+        mobs.set_refresh_zones(Arc::clone(&content.refresh_zones));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));

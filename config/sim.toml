@@ -201,9 +201,10 @@ reach_margin_m = 1.0
 # The shortest time between two attacks of a player, in milliseconds. The retail sword, the
 # fastest tutorial weapon, hits every 400 ms.
 min_attack_interval_ms = 400
-# How long no player may be near a killed normal mob, or near its dead camp, before it comes back,
-# in milliseconds. Retail: 120 s. A player who stays waits 2.5 times as long after the kill, 300 s.
-# Named mobs (90 s), elites and mobs with a spawner time of their own do not use this value.
+# How long no player may be near a killed mob, or near its dead camp, before it comes back, in
+# milliseconds. Retail: 120 s. If a player stays, it comes back 2.5 times as long after the kill,
+# 300 s. Only for a mob whose spawner has no comeback time, and for a normal mob in the refresh
+# zones where play does not show the game's time (`comeback.rs`). All others use the game's times.
 mob_respawn_ms = 120000
 # The shortest time from a player's death to its respawn request, in milliseconds.
 min_respawn_ms = 2000

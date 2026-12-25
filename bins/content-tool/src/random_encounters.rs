@@ -5,7 +5,7 @@
 //! slices) at each of its locations, and the world place and vitals row of each mob of the
 //! scene there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,6 +17,8 @@ use nw_world::random_encounters::{
     EncounterChoice, HeldSpawner, MASTER_PREFIX, RandomEncounter, RandomEncounters, SceneMob,
 };
 use nw_world::records::{VitalsSpawn, WorldFile};
+use nw_world::refresh_zones::{ZoneUse, zone_uses};
+use nw_world::spawner_mobs::respawn_of;
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
@@ -91,12 +93,22 @@ pub fn is_master(path: &str) -> bool {
     file_name(path).to_lowercase().starts_with(MASTER_PREFIX)
 }
 
-/// The mobs of `script` (a scene slice) placed in `frame`: each spawner entity with a vitals row.
-pub fn scene_mobs(script: &SliceScript, frame: &Transform) -> Vec<SceneMob> {
+/// The mobs of `script` (a scene slice) placed in `frame`: each spawner entity with a vitals row,
+/// with its respawn times. The refresh zones use its spawners as `uses` says ([`zone_uses`]).
+pub fn scene_mobs(
+    script: &SliceScript,
+    uses: &HashMap<u64, ZoneUse>,
+    frame: &Transform,
+) -> Vec<SceneMob> {
     script
         .entities
         .iter()
-        .filter_map(|entity| scene_mob(script, entity, frame))
+        .filter_map(|entity| {
+            Some(SceneMob {
+                respawn: respawn_of(entity, uses),
+                ..scene_mob(script, entity, frame)?
+            })
+        })
         .collect()
 }
 
@@ -111,6 +123,7 @@ fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> 
         level: variant.level,
         takes_area_level: variant.takes_area_level,
         position: position_of(&frame.then(&script.placement_of(entity.id))),
+        respawn: None,
     })
 }
 
@@ -149,7 +162,7 @@ fn scenes_of(
     let Some(script) = source.script(path)? else {
         return Ok(Vec::new());
     };
-    let mobs = scene_mobs(&script, frame);
+    let mobs = scene_mobs(&script, &source.zone_uses(path)?, frame);
     if !mobs.is_empty() {
         return Ok(vec![(path.to_owned(), percent, mobs)]);
     }
@@ -260,6 +273,9 @@ trait ScriptSource {
 
     /// The slices `spawner` names, with their weights ([`named_slices`]).
     fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError>;
+
+    /// What the refresh zones do to the spawners of the slice at `path` ([`zone_uses`]).
+    fn zone_uses(&mut self, path: &str) -> Result<HashMap<u64, ZoneUse>, ToolError>;
 }
 
 /// The slices of the paks, with the paths named but not in them.
@@ -275,6 +291,11 @@ impl ScriptSource for PakScripts<'_, '_> {
 
     fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError> {
         named_slices(self.slices, spawner, self.missing)
+    }
+
+    fn zone_uses(&mut self, path: &str) -> Result<HashMap<u64, ZoneUse>, ToolError> {
+        let root = self.slices.root(path)?;
+        Ok(root.map(|root| zone_uses(&root)).unwrap_or_default())
     }
 }
 
@@ -481,9 +502,10 @@ pub fn build_random_encounters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
-    use nw_world::level_script::{AssetRef, ScheduleConstraint, VitalsVariant};
+    use nw_world::level_script::{
+        AssetRef, ScheduleConstraint, SpawnerKind, SpawnerRules, VitalsVariant,
+    };
 
     const SOLDIER: &str = "Sand_Elemental_Soldier";
     const CATEGORY: &str = "Sand_Elemental_Soldier_16BS01";
@@ -535,7 +557,7 @@ mod tests {
             ],
         };
 
-        let mobs = scene_mobs(&script, &at(CAPITAL));
+        let mobs = scene_mobs(&script, &HashMap::new(), &at(CAPITAL));
 
         assert_eq!(
             mobs,
@@ -543,10 +565,32 @@ mod tests {
                 vitals_id: SOLDIER.to_owned(),
                 category_id: CATEGORY.to_owned(),
                 level: LEVEL,
-                takes_area_level: false,
                 position: [109.25, 200.5, 30.0],
+                ..SceneMob::default()
             }]
         );
+    }
+
+    /// The point spawners of the scene slices respawn after 360 s (build 25810808).
+    #[test]
+    fn a_scene_mob_has_the_respawn_times_of_its_spawner_and_what_the_zones_do_to_it() {
+        const COOLDOWN_S: [f32; 2] = [360.0, 0.0];
+        let mut script = rabbit_scene();
+        script.entities[0].rules = Some(SpawnerRules {
+            kind: SpawnerKind::Point,
+            live_count: 0,
+            respawn_s: COOLDOWN_S,
+            spawn_on_enable: true,
+            respawn_after_death: true,
+            maintain_population: false,
+        });
+        let uses = HashMap::from([(SPAWNER_ID, ZoneUse::Refresh)]);
+
+        let mobs = scene_mobs(&script, &uses, &at(CAPITAL));
+
+        let respawn = mobs[0].respawn.as_ref().expect("its times");
+        assert_eq!(respawn.range_s, COOLDOWN_S);
+        assert_eq!(respawn.zone_use, ZoneUse::Refresh);
     }
 
     const RABBIT: &str = "Jackrabbit_Named_00";
@@ -575,6 +619,10 @@ mod tests {
                 .iter()
                 .map(|slice| (slice.path.clone(), WHOLE_WEIGHT))
                 .collect())
+        }
+
+        fn zone_uses(&mut self, _path: &str) -> Result<HashMap<u64, ZoneUse>, ToolError> {
+            Ok(HashMap::new())
         }
     }
 

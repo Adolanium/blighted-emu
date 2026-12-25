@@ -67,6 +67,7 @@ use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
+use nw_world::refresh_zones::RefreshZone;
 use nw_world::sign_boards::SignBoard;
 use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
@@ -1220,6 +1221,8 @@ pub struct PlayerContent {
     pub spawn_looks: Arc<SpawnLooks>,
     /// The buff buckets of the sim level's spawns ([`crate::mobs::Mobs::set_spawn_buckets`]).
     pub spawn_buckets: Arc<SpawnBuckets>,
+    /// The refresh zones of the sim's level ([`crate::mobs::Mobs::set_refresh_zones`]).
+    pub refresh_zones: Arc<[RefreshZone]>,
     /// The buff buckets of the vitals rows and spawners.
     pub buff_buckets: BuffBuckets,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
@@ -2215,6 +2218,7 @@ impl PlayerContent {
             camp_slices: CampSlices::default(),
             spawn_looks: Arc::default(),
             spawn_buckets: Arc::default(),
+            refresh_zones: Arc::default(),
             buff_buckets: BuffBuckets::from_tables(tables),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),

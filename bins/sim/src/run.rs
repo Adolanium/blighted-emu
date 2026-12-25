@@ -558,6 +558,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     );
     content.spawn_looks = Arc::new(spawn_looks);
     content.spawn_buckets = Arc::new(level_spawn_buckets(&layout, &world_file));
+    content.refresh_zones = Arc::from(world_file.refresh_zones.as_slice());
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");
