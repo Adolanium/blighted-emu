@@ -2,6 +2,7 @@ name = "climb_ledge"
 action = "climb_ledge"
 status = "built"
 pad = false
+held = ["Forward"]
 
 [proof]
 ledger = "own/newchar-linux-2026-09-12/ledger.bin"

@@ -93,8 +93,9 @@ const GROUP: u32 = ChatChannel::Group as u32;
 const RAID: u32 = ChatChannel::Raid as u32;
 const WHISPER: u32 = ChatChannel::Whisper as u32;
 const RECRUITMENT: u32 = ChatChannel::Recruitment as u32;
-/// The kind of the ping (Observed: 404 of 411 retail pings).
-const PING_KIND: u8 = 0;
+/// The kind of the ping (Observed: 4 of the 7 retail pings that name a place; the empty one of
+/// each login has 0).
+const PING_KIND: u8 = 2;
 /// The first two groups of a raid.
 const FIRST_GROUP: u8 = 0;
 const SECOND_GROUP: u8 = 1;

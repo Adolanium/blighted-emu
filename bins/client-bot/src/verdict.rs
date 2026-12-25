@@ -1529,11 +1529,11 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         "turret_fire" => return came(Sign::Message(AUTHORITATIVE_PROJECTILE_TYPE_INDEX)),
         // `joining_defending_war_2` 1781982110847 ms, 10 of 11, 640 ms.
         "repeater_fire" => return came(Sign::Message(TURRET_HITSCAN_RESULT_TYPE_INDEX)),
-        // `Valoth Retail Fight` 1793044634077 ms: the answer of a shot.
+        // `WEAPON-CODEX` 1789546459230 ms, 40 ms: 3,941 of 3,966 shots.
         SPREAD_SHOT_RECIPE => return came(Sign::Message(SPREADSHOT_PROCESSED_TYPE_INDEX)),
         // CAP-0009 1793933633793 ms, 19 of 19, 68 ms.
         "match_ready" => return vec![Expect::Ready],
-        // `Valoth Retail Fight` 1793044282686 ms, 18 of 18, 55 ms.
+        // `newchar-retail-2026-09-18` 1792695766317 ms, 45 ms; `newchar-linux-2026-09-12`, 42 ms.
         "tutorial_lesson" => return came(Sign::Encounter),
         // `gorgon_arva_2` 1782932618726 ms, 26 of 26, 29 to 152 ms.
         "spectate_stop" => return came(Sign::State(SPECTATOR_CAM_TYPE_INDEX)),
