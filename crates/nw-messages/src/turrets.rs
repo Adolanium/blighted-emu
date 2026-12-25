@@ -31,8 +31,9 @@
 //! `BuilderComponentServerFacet_RequestBuildDefensiveStructure`, 17 calls, all in
 //! `fort-equipements-territory`) is [`BuildDefensiveStructureMsg`]: the header (the player's
 //! builder component and entity), the structure's `GdeRef` (its raw id and its facet entity,
-//! as in [`TurretAim`]), a facet target (meaning Unknown: it differs on each structure and is not
-//! the facet rule of any of its slice's components that this table holds), and the choice, a
+//! as in [`TurretAim`]), the facet target of one of its components (Observed: `(entity ^ child) +
+//! component`; 9 calls share child `4bbab59d8286419a` and component `0f39e0d2d96ec24f`, 5 calls
+//! share another pair; which component it is: not found yet), and the choice, a
 //! big-endian `u32` (Observed 0 to 4: the ballista, the repeater, the explosive launcher, the
 //! fire barrel dropper and the horn of resilience of the socket's tier). The client sends it
 //! after the server accepted its interaction of kind 62 (`OpenTurretSelection`) on the structure,
@@ -269,7 +270,7 @@ pub struct BuildDefensiveStructureMsg {
     pub header: FacetHeader,
     /// The structure's `GdeRef`.
     pub structure: [u8; TURRET_GDE_REF_LEN],
-    /// A facet target (meaning Unknown).
+    /// The facet target of a component of the structure (module doc).
     pub facet: u64,
     /// The choice.
     pub choice: u32,
