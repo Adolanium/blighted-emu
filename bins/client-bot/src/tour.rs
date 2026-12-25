@@ -1962,7 +1962,8 @@ fn faction_member(scene: &Scene<'_>) -> Result<(), String> {
 }
 
 fn place_camp(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
-    let placement = camp::placement(&guide_of(notes)?, scene)?;
+    let guide = guide_of(notes)?;
+    let placement = camp::placement(&guide, scene)?;
     Ok(play(camp::CAMP_RECIPE, vec![placement]))
 }
 
@@ -1988,7 +1989,8 @@ fn camp_skin(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     if !scene.world.holdings().camped() {
         return Err("the bot has no camp".to_owned());
     }
-    let skin = Fill::CampSkin(camp::skin(&guide_of(notes)?, scene.world)?);
+    let guide = guide_of(notes)?;
+    let skin = Fill::CampSkin(camp::skin(&guide, scene.world)?);
     Ok(play("camp_skin", vec![(SET_CAMP_SKIN_TYPE_INDEX, skin)]))
 }
 

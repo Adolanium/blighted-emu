@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn a_reward_is_looked_for_at_an_event_the_bot_can_beat() {
         let world = World::with_map_points([point(1, 2, 100.0), point(2, 1, PLACE[0])]);
-        let place = |reward| place_of_reward(&guide(), &world, [0.0, 0.0], reward);
+        let place = |reward: &str| place_of_reward(&guide(), &world, [0.0, 0.0], reward);
         assert_eq!(place(&REWARD.to_lowercase()), Some(PLACE));
         assert_eq!(place("Another_Reward"), None);
     }
