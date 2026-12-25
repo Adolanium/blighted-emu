@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The script's functions as the machine runs them. A [`Plan`] is made the first time a function
 //! runs, and all machines of a template share it. It gives each value that a block keeps for
-//! later (a temporary, a call's results, a path variable) a cell, by number, and each jump its
-//! block, so that a run looks nothing up by name. What the function computes stays as the table
-//! has it.
+//! later (a temporary, a call's results, a path variable) a cell, which is a register by number,
+//! and each jump its block, so that a run looks nothing up by name. The values between them are
+//! the operations of [`super::machine::code`].
 
 use std::sync::OnceLock;
 
 use nw_content::player_script::{
-    Block, Condition, End, Function, Node, NodeId, Operation, PlayerScript, TempKey,
+    Block, End, Function, Node, NodeId, Operation, PlayerScript, TempKey, TextId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::MachineError;
+use super::machine::code::{Compiler, FIRST_OWN, Listed};
 use super::value::Instruction;
 
 /// The registers of each kind that pass arguments.
 pub(super) const REGISTER_ARGUMENTS: usize = 4;
-/// The cell of a node that has none.
-const NO_CELL: u32 = u32::MAX;
 
 /// Every function of a table, and the instructions its texts name.
 #[derive(Debug)]
@@ -50,7 +50,24 @@ impl<'s> Plans<'s> {
     /// The plan of the function at `address`; `None` for a function the table does not have.
     pub(super) fn of(&self, address: u64) -> Option<&Plan<'s>> {
         let number = *self.numbers.get(&address)?;
-        Some(self.plans[number].get_or_init(|| Plan::new(&self.script.functions[number])))
+        Some(self.numbered(number))
+    }
+
+    /// The plan of function `number` of the table.
+    pub(super) fn numbered(&self, number: usize) -> &Plan<'s> {
+        self.plans[number].get_or_init(|| Plan::new(self, &self.script.functions[number]))
+    }
+
+    /// The number of the function at `address` in the table.
+    pub(super) fn number_of(&self, address: u64) -> Option<u32> {
+        self.numbers
+            .get(&address)
+            .and_then(|number| u32::try_from(*number).ok())
+    }
+
+    /// A text of the table.
+    pub(super) fn text(&self, text: TextId) -> &'s str {
+        self.script.text(text)
     }
 
     /// The instruction the text `mnemonic` names.
@@ -59,28 +76,28 @@ impl<'s> Plans<'s> {
     }
 }
 
-/// The inputs of a call.
+/// The arguments of a call.
 #[derive(Debug)]
 pub(super) struct Inputs<'s> {
-    pub(super) callee: NodeId,
     pub(super) integers: [NodeId; REGISTER_ARGUMENTS],
     pub(super) floats: [NodeId; REGISTER_ARGUMENTS],
     pub(super) stack: &'s [NodeId],
 }
 
 /// An operation of a block, its results in cells.
-#[derive(Debug)]
-pub(super) enum Step<'s> {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Step {
     /// The cell holds the value from here on (`None`: nothing reads it).
     Let { cell: Option<u32>, value: NodeId },
     /// The cells hold what the call gives in rax and in xmm0 (`None`: nothing reads it).
     Call {
         integer: Option<u32>,
         float: Option<u32>,
-        inputs: Inputs<'s>,
+        /// The operation after the ones that name the callee.
+        named: u32,
     },
     /// A store, a copy or a fill.
-    Memory(&'s Operation),
+    Memory,
 }
 
 /// A place in the function a path goes on at: the number of its block, or the address no block
@@ -88,59 +105,81 @@ pub(super) enum Step<'s> {
 pub(super) type Place = Result<usize, u64>;
 
 /// The end of a block.
-#[derive(Debug)]
-pub(super) enum Exit<'s> {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Exit {
+    /// Returns, with this value in rax.
     Return {
         rax: NodeId,
-        xmm0: NodeId,
     },
     Branch {
-        condition: Condition,
         flags: NodeId,
         taken: Place,
         next: Place,
     },
-    Goto(Option<Place>),
-    Tail {
-        inputs: Inputs<'s>,
-        own_stack: bool,
-    },
+    Goto(Place),
+    /// Goes past the function's end, or returns what a callee gives.
+    Leave,
 }
 
 /// A block.
 #[derive(Debug)]
-pub(super) struct PlannedBlock<'s> {
+pub(super) struct PlannedBlock {
     pub(super) start: u64,
-    pub(super) steps: Vec<Step<'s>>,
+    /// Its first operation.
+    pub(super) code: u32,
+    /// Its steps, each with the operation after its last.
+    pub(super) steps: Vec<(Step, u32)>,
     /// The path variables set on the way out: the cell and the value of each. The end reads the
     /// values from before.
     pub(super) moves: Vec<(u32, NodeId)>,
-    pub(super) exit: Exit<'s>,
+    /// The first operation of [`PlannedBlock::moves`], after the ones of the end.
+    pub(super) moves_at: u32,
+    /// The operation after the moves.
+    pub(super) goes_at: u32,
+    pub(super) exit: Exit,
 }
 
 /// A function.
 #[derive(Debug)]
 pub(super) struct Plan<'s> {
     pub(super) function: &'s Function,
-    pub(super) blocks: Vec<PlannedBlock<'s>>,
+    pub(super) blocks: Vec<PlannedBlock>,
     /// The number of the block it starts with.
     pub(super) first: Place,
-    /// How many cells it has.
-    pub(super) cells: usize,
-    /// The cell of each node ([`NO_CELL`]: none).
-    cell_of: Vec<u32>,
+    /// Its operations, and what they name.
+    pub(super) listed: Listed,
+    /// How many registers it has.
+    pub(super) registers: usize,
+    /// The first register for values in between.
+    pub(super) between: usize,
+    /// The cell of each node, which is a register (`None`: worked out where it is used).
+    cell_of: Vec<Option<u32>>,
     /// Which register arguments a value of it names. A caller need not work out the others.
     pub(super) integers: [bool; REGISTER_ARGUMENTS],
     pub(super) floats: [bool; REGISTER_ARGUMENTS],
+    /// The numbers of the stack arguments it names; their registers lie from
+    /// [`FIRST_OWN`] on, in this order.
+    pub(super) stack: Vec<u8>,
 }
 
 impl<'s> Plan<'s> {
-    fn new(function: &'s Function) -> Self {
-        let (cell_of, cells) = cells_of(function);
-        let cell = |node: NodeId| {
-            let cell = cell_of[node as usize];
-            (cell != NO_CELL).then_some(cell)
-        };
+    fn new(plans: &Plans<'s>, function: &'s Function) -> Self {
+        let mut stack = Vec::new();
+        for node in &function.nodes {
+            if let Node::StackArg(number) = node
+                && !stack.contains(number)
+            {
+                stack.push(*number);
+            }
+        }
+        let first_cell = FIRST_OWN + stack.len() as u32;
+        let cells = cells_of(function);
+        let cell_of: Vec<Option<u32>> = cells
+            .cell_of
+            .iter()
+            .map(|cell| cell.map(|cell| first_cell + cell))
+            .collect();
+        let cell = |node: NodeId| cell_of[node as usize];
         let named: FxHashMap<Name, u32> = (0..)
             .zip(&function.nodes)
             .filter_map(|(id, node)| Some((Name::of(id, node)?, cell(id)?)))
@@ -151,50 +190,18 @@ impl<'s> Plan<'s> {
                 .binary_search_by_key(&start, |block| block.start)
                 .map_err(|_| start)
         };
-        let block = |block: &'s Block| {
-            let mut planned = PlannedBlock {
-                start: block.start,
-                steps: Vec::with_capacity(block.operations.len()),
-                moves: Vec::new(),
-                exit: exit(&block.end, place),
-            };
-            for operation in &block.operations {
-                let step = match operation {
-                    Operation::Let { key, value } => Step::Let {
-                        cell: named.get(&Name::Temp(*key)).copied(),
-                        value: *value,
-                    },
-                    Operation::Call {
-                        at,
-                        callee,
-                        arguments,
-                        floats,
-                        stack,
-                    } => Step::Call {
-                        integer: named.get(&Name::Result(*at)).copied(),
-                        float: named.get(&Name::FloatResult(*at)).copied(),
-                        inputs: Inputs {
-                            callee: *callee,
-                            integers: *arguments,
-                            floats: *floats,
-                            stack,
-                        },
-                    },
-                    // The reader puts them last in a block.
-                    Operation::Assign(pairs) => {
-                        planned.moves.extend(
-                            pairs
-                                .iter()
-                                .filter_map(|(variable, value)| Some((cell(*variable)?, *value))),
-                        );
-                        continue;
-                    }
-                    memory => Step::Memory(memory),
-                };
-                planned.steps.push(step);
-            }
-            planned
-        };
+        let between = first_cell + cells.count;
+        let shared = first_cell..first_cell + cells.shared;
+        let mut compiler = Compiler::new(plans, function, &cell_of, shared, &stack, between);
+        let blocks: Vec<PlannedBlock> = function
+            .blocks
+            .iter()
+            .map(|block| planned(block, &mut compiler, &cell_of, &named, place))
+            .collect();
+        let registers = compiler.registers() as usize;
+        let mut listed = compiler.listed;
+        let starts: Vec<u32> = blocks.iter().map(|block| block.code).collect();
+        listed.link(&starts);
         let names = |node: fn(u8) -> Node| {
             std::array::from_fn(|number| {
                 u8::try_from(number + 1).is_ok_and(|number| function.nodes.contains(&node(number)))
@@ -202,56 +209,186 @@ impl<'s> Plan<'s> {
         };
         Self {
             function,
-            blocks: function.blocks.iter().map(block).collect(),
+            blocks,
             first: place(function.address),
-            cells,
+            listed,
+            registers,
+            between: between as usize,
             cell_of,
             integers: names(Node::Arg),
             floats: names(Node::FloatArg),
+            stack,
         }
     }
 
     /// The cell of `node`, or `None` for a node whose value is worked out where it is used.
     #[inline]
-    pub(super) fn cell(&self, node: NodeId) -> Option<usize> {
-        let cell = self.cell_of[node as usize];
-        (cell != NO_CELL).then_some(cell as usize)
+    pub(super) fn cell(&self, node: NodeId) -> Option<u32> {
+        self.cell_of[node as usize]
+    }
+
+    /// Whether a value of it names the register argument `argument` (the floats follow the
+    /// integers).
+    #[inline]
+    pub(super) const fn reads(&self, argument: usize) -> bool {
+        if argument < REGISTER_ARGUMENTS {
+            self.integers[argument]
+        } else {
+            self.floats[argument - REGISTER_ARGUMENTS]
+        }
+    }
+
+    /// The start of the block with operation `at`; the function's own for one of no block.
+    #[cold]
+    pub(super) fn block_at(&self, at: u32) -> u64 {
+        let blocks = &self.blocks[..self.blocks.partition_point(|block| block.code <= at)];
+        blocks
+            .last()
+            .filter(|_| (at as usize) < self.listed.code.len())
+            .map_or(self.function.address, |block| block.start)
+    }
+
+    /// The error of a read of `cell` when nothing set it.
+    #[cold]
+    pub(super) fn absent(&self, cell: usize) -> MachineError {
+        let node = self
+            .cell_of
+            .iter()
+            .position(|held| held.is_some_and(|held| held as usize == cell))
+            .map(|node| &self.function.nodes[node]);
+        match node {
+            Some(Node::Temp(key)) => MachineError::NoTemp(key.at),
+            Some(Node::Result(at) | Node::FloatResult(at)) => MachineError::NoResult(*at),
+            Some(Node::Var { block, .. }) => MachineError::NoVariable(*block),
+            _ => MachineError::NoArgument(u8::try_from(cell + 1).unwrap_or(u8::MAX)),
+        }
     }
 }
 
-fn exit(end: &End, place: impl Fn(u64) -> Place) -> Exit<'_> {
-    match end {
-        End::Return { rax, xmm0 } => Exit::Return {
-            rax: *rax,
-            xmm0: *xmm0,
-        },
+/// The plan of `block`, its operations added to `compiler`.
+fn planned<'s>(
+    block: &'s Block,
+    compiler: &mut Compiler<'_, 's>,
+    cell_of: &[Option<u32>],
+    named: &FxHashMap<Name, u32>,
+    place: impl Fn(u64) -> Place,
+) -> PlannedBlock {
+    let mut steps = Vec::with_capacity(block.operations.len());
+    let mut moves = Vec::new();
+    let code = compiler.here();
+    for operation in &block.operations {
+        compiler.start_operation();
+        let step =
+            match operation {
+                Operation::Let { key, value } => {
+                    let cell = named.get(&Name::Temp(*key)).copied();
+                    compiler.value_into(*value, cell);
+                    Step::Let {
+                        cell,
+                        value: *value,
+                    }
+                }
+                Operation::Call {
+                    at,
+                    callee,
+                    arguments,
+                    floats,
+                    stack,
+                } => {
+                    let integer = named.get(&Name::Result(*at)).copied();
+                    let float = named.get(&Name::FloatResult(*at)).copied();
+                    compiler.callee(*callee);
+                    let named = compiler.here();
+                    let inputs = Inputs {
+                        integers: *arguments,
+                        floats: *floats,
+                        stack,
+                    };
+                    compiler.call(&inputs, (integer, float), false, false);
+                    Step::Call {
+                        integer,
+                        float,
+                        named,
+                    }
+                }
+                // The reader puts them last in a block.
+                Operation::Assign(pairs) => {
+                    moves.extend(pairs.iter().filter_map(|(variable, value)| {
+                        Some((cell_of[*variable as usize]?, *value))
+                    }));
+                    continue;
+                }
+                memory => {
+                    compiler.memory(memory);
+                    Step::Memory
+                }
+            };
+        steps.push((step, compiler.here()));
+    }
+    compiler.start_operation();
+    let exit = match &block.end {
+        End::Return { rax, xmm0 } => {
+            compiler.give_back(*rax, *xmm0);
+            Exit::Return { rax: *rax }
+        }
         End::Branch {
             condition,
             flags,
             taken,
             next,
-        } => Exit::Branch {
-            condition: *condition,
-            flags: *flags,
-            taken: place(*taken),
-            next: place(*next),
-        },
-        End::Goto(target) => Exit::Goto(target.map(place)),
+        } => {
+            let (taken, next) = (place(*taken), place(*next));
+            compiler.branch(
+                *flags,
+                *condition,
+                moves.is_empty().then_some((taken, next)),
+            );
+            Exit::Branch {
+                flags: *flags,
+                taken,
+                next,
+            }
+        }
+        End::Goto(Some(target)) => Exit::Goto(place(*target)),
+        End::Goto(None) => {
+            compiler.past_end(block.start);
+            Exit::Leave
+        }
         End::Tail {
             callee,
             arguments,
             floats,
             stack,
             own_stack,
-        } => Exit::Tail {
-            inputs: Inputs {
-                callee: *callee,
+        } => {
+            compiler.callee(*callee);
+            let inputs = Inputs {
                 integers: *arguments,
                 floats: *floats,
                 stack,
-            },
-            own_stack: *own_stack,
-        },
+            };
+            compiler.call(&inputs, (None, None), true, *own_stack);
+            Exit::Leave
+        }
+    };
+    let moves_at = compiler.here();
+    if !moves.is_empty() && matches!(exit, Exit::Branch { .. } | Exit::Goto(_)) {
+        compiler.moves(&moves);
+    }
+    let goes_at = compiler.here();
+    match exit {
+        Exit::Branch { taken, next, .. } if !moves.is_empty() => compiler.go(taken, next),
+        Exit::Goto(target) => compiler.go_to(target),
+        _ => {}
+    }
+    PlannedBlock {
+        start: block.start,
+        code,
+        steps,
+        moves,
+        moves_at,
+        goes_at,
+        exit,
     }
 }
 
@@ -304,9 +441,19 @@ impl Reads<'_> {
     }
 }
 
-/// The cell of each node of `function` ([`NO_CELL`]: none), and how many cells it has. The
-/// values that only the block that sets them reads take the same cells in every block.
-fn cells_of(function: &Function) -> (Vec<u32>, usize) {
+/// The cells of a function.
+struct Cells {
+    /// The cell of each node.
+    cell_of: Vec<Option<u32>>,
+    /// How many there are.
+    count: u32,
+    /// How many of these, the first ones, another block than the one that sets them reads.
+    shared: u32,
+}
+
+/// The cells of `function`. The values that only the block that sets them reads take the same
+/// cells in every block.
+fn cells_of(function: &Function) -> Cells {
     let mut reads = Reads {
         nodes: &function.nodes,
         set_in: FxHashMap::default(),
@@ -330,7 +477,7 @@ fn cells_of(function: &Function) -> (Vec<u32>, usize) {
         }
         block.end.each_input(|input| reads.node(number, input));
     }
-    let shared = reads.read.values().filter(|own| !**own).count();
+    let shared = reads.read.values().filter(|own| !**own).count() as u32;
     let mut next_shared = 0;
     let mut next_own = vec![shared; function.blocks.len()];
     let cell_of = (0..)
@@ -339,12 +486,16 @@ fn cells_of(function: &Function) -> (Vec<u32>, usize) {
             let next = match (Name::of(id, node), reads.read.get(&id)) {
                 (Some(_), Some(false)) => &mut next_shared,
                 (Some(name), Some(true)) => &mut next_own[reads.set_in[&name]],
-                _ => return NO_CELL,
+                _ => return None,
             };
             let cell = *next;
             *next += 1;
-            u32::try_from(cell).unwrap_or(NO_CELL)
+            Some(cell)
         })
         .collect();
-    (cell_of, next_own.into_iter().max().unwrap_or(shared))
+    Cells {
+        cell_of,
+        count: next_own.into_iter().max().unwrap_or(shared),
+        shared,
+    }
 }

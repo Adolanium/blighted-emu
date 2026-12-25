@@ -2,6 +2,8 @@
 //! The values the script's functions compute, the flags, and the instructions of
 //! [`nw_content::player_script::Node::Op`].
 
+use std::cmp::Ordering;
+
 use nw_content::player_script::{Condition, FlagKind, TextId};
 use safe_arch::{get_f32_from_m128_s, reciprocal_m128_s, reciprocal_sqrt_m128_s, set_m128_s};
 use serde::{Deserialize, Serialize};
@@ -313,6 +315,20 @@ impl Value {
         }
     }
 
+    /// The address, or the number, `offset` on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::NotAddress`] for any other value.
+    #[inline]
+    pub(super) fn moved(&self, offset: i64) -> Result<Self, MachineError> {
+        match *self {
+            Self::Address(address) => Ok(Self::Address(address.at(offset))),
+            Self::Bits(bits) => Ok(Self::Bits(bits.wrapping_add(offset as u128) & mask(QWORD))),
+            other => Err(MachineError::NotAddress(other)),
+        }
+    }
+
     /// The low float of the value.
     ///
     /// # Errors
@@ -346,13 +362,7 @@ impl Value {
     pub fn part(self, offset: i64, size: u32) -> Result<Self, MachineError> {
         let end = offset + i64::from(size);
         match self {
-            Self::Bits(bits) => {
-                let shift = u32::try_from(offset).map_err(|_| MachineError::Offset(offset))?
-                    * BITS_PER_BYTE;
-                Ok(Self::Bits(
-                    bits.checked_shr(shift).unwrap_or(0) & mask(size),
-                ))
-            }
+            Self::Bits(bits) => part_of_bits(bits, offset, size),
             whole @ (Self::Address(_)
             | Self::Code(_)
             | Self::Kept
@@ -545,6 +555,15 @@ impl Value {
     }
 }
 
+/// `size` bytes of `bits` from byte `offset`, as [`Value::part`] gives them.
+#[inline]
+fn part_of_bits(bits: u128, offset: i64, size: u32) -> Result<Value, MachineError> {
+    let shift = u32::try_from(offset).map_err(|_| MachineError::Offset(offset))? * BITS_PER_BYTE;
+    Ok(Value::Bits(
+        bits.checked_shr(shift).unwrap_or(0) & mask(size),
+    ))
+}
+
 /// The largest alignment a frame pointer is aligned to: the frame's base is a multiple of it.
 const FRAME_ALIGNMENT: i64 = 64;
 /// How far past a multiple of 16 the stack pointer is at a function's entry (the return
@@ -671,6 +690,76 @@ pub fn flags_of(
             })
         }
     }
+}
+
+/// The mask of `size` bytes in a word.
+#[inline]
+pub(super) const fn word_mask(size: u32) -> u64 {
+    mask(size) as u64
+}
+
+/// Whether `condition` holds of the flags of an instruction ([`flags_of`]) on two values that fit
+/// in a word; of a float compare, on the low words of two values. `None` for a condition that takes
+/// the flags themselves.
+#[inline]
+pub(super) fn holds_of_words(
+    kind: FlagKind,
+    condition: Condition,
+    first: u64,
+    second: u64,
+    size: u32,
+) -> Option<bool> {
+    let covered = word_mask(size);
+    let (a, b) = (first & covered, second & covered);
+    let signed = |value: u64| {
+        let unused = u64::BITS - size.clamp(1, QWORD) * BITS_PER_BYTE;
+        (value << unused) as i64 >> unused
+    };
+    Some(match kind {
+        FlagKind::Cmp => match condition {
+            Condition::E => a == b,
+            Condition::Ne => a != b,
+            Condition::B => a < b,
+            Condition::Ae => a >= b,
+            Condition::Be => a <= b,
+            Condition::A => a > b,
+            _ if size > QWORD => return None,
+            Condition::L => signed(a) < signed(b),
+            Condition::Ge => signed(a) >= signed(b),
+            Condition::Le => signed(a) <= signed(b),
+            Condition::G => signed(a) > signed(b),
+            _ => return None,
+        },
+        FlagKind::Test => match condition {
+            Condition::E => a & b == 0,
+            Condition::Ne => a & b != 0,
+            _ if size > QWORD => return None,
+            Condition::S | Condition::L => signed(a & b) < 0,
+            Condition::Ns | Condition::Ge => signed(a & b) >= 0,
+            Condition::Le => signed(a & b) <= 0,
+            Condition::G => signed(a & b) > 0,
+            _ => return None,
+        },
+        FlagKind::Comiss | FlagKind::Ucomiss => {
+            let (a, b) = (f32::from_bits(first as u32), f32::from_bits(second as u32));
+            match condition {
+                Condition::A => a > b,
+                Condition::Be => a.partial_cmp(&b).is_none_or(Ordering::is_le),
+                Condition::Ae => a >= b,
+                Condition::B => a.partial_cmp(&b).is_none_or(Ordering::is_lt),
+                _ => return None,
+            }
+        }
+        FlagKind::Bit if size <= QWORD => {
+            let set = a >> first_bits_bit(b.into(), size) & 1 == 1;
+            match condition {
+                Condition::B => set,
+                Condition::Ae => !set,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// The bit number a bit instruction on `size` bytes reads from `bit`.
@@ -1173,6 +1262,56 @@ impl Instruction {
         }
     }
 
+    /// What [`Instruction::apply`] gives for two inputs that are bits of one word, for the
+    /// instructions the scripts run most; `None` for any other, and where only `apply` tells. The
+    /// compiler makes each of them from [`Instruction::computed`] on its own, with nothing left
+    /// of the others.
+    #[inline]
+    pub(super) fn apply_words(self, size: u32, first: u64, second: Option<u64>) -> Option<u128> {
+        let bits = |number: usize| match number {
+            0 => Ok(first.into()),
+            _ => second
+                .map(u128::from)
+                .ok_or(MachineError::MissingInput(self, number)),
+        };
+        let input = |number: usize| bits(number).map(Value::Bits);
+        macro_rules! alone {
+            ($($instruction:ident)*) => {
+                match self {
+                    $(Self::$instruction => Self::$instruction.computed(size, false, input, bits),)*
+                    _ => return None,
+                }
+            };
+        }
+        let result = alone! {
+            Add Sub Or And Xor Increment Decrement ShiftLeft ShiftRight ShiftRightSigned
+            MultiplySigned MultiplySignedHigh SignExtend
+            AddScalar SubtractScalar MultiplyScalar DivideScalar MinimumScalar MaximumScalar
+        };
+        match result {
+            Ok(Value::Bits(bits)) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// The result of `size` bytes from inputs that are all bits: what [`Instruction::apply`]
+    /// gives for them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when an input is missing or the result is undefined.
+    #[inline]
+    pub(super) fn apply_bits(
+        self,
+        size: u32,
+        inputs: [Option<u128>; 3],
+    ) -> Result<u128, MachineError> {
+        let bits = |number: usize| inputs[number].ok_or(MachineError::MissingInput(self, number));
+        let input = |number: usize| bits(number).map(Value::Bits);
+        self.computed(size, inputs[2].is_some(), input, bits)?
+            .bits()
+    }
+
     /// The result of `size` bytes from `inputs`.
     ///
     /// # Errors
@@ -1289,6 +1428,18 @@ impl Instruction {
         if let Some(moved) = self.moved_lanes(&input, &bits)? {
             return Ok(moved);
         }
+        self.computed(size, inputs[2].is_some(), input, bits)
+    }
+
+    /// The result of `size` bytes, computed from the bits of the inputs; `three`: it has a third.
+    #[inline(always)]
+    fn computed(
+        self,
+        size: u32,
+        three: bool,
+        input: impl Fn(usize) -> Result<Value, MachineError>,
+        bits: impl Fn(usize) -> Result<u128, MachineError>,
+    ) -> Result<Value, MachineError> {
         let shift_count = |number: usize| -> Result<u32, MachineError> {
             let wide = size >= QWORD;
             Ok((bits(number)? as u32) & if wide { 0x3f } else { 0x1f })
@@ -1330,7 +1481,7 @@ impl Instruction {
                 }
             }
             Self::MultiplySigned => {
-                let (first, second) = if inputs[2].is_some() { (1, 2) } else { (0, 1) };
+                let (first, second) = if three { (1, 2) } else { (0, 1) };
                 signed(bits(first)?, size).wrapping_mul(signed(bits(second)?, size)) as u128
             }
             Self::MultiplySignedHigh => {
@@ -1633,10 +1784,7 @@ impl Instruction {
                         Self::EqualPacked => a == b,
                         Self::NotEqualPacked => a != b,
                         Self::LessEqualPacked => a <= b,
-                        _ => !matches!(
-                            a.partial_cmp(&b),
-                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-                        ),
+                        _ => !matches!(a.partial_cmp(&b), Some(Ordering::Less | Ordering::Equal)),
                     }
                 }))
             }
@@ -1717,7 +1865,125 @@ fn rough_reciprocal(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::player_script::CONDITIONS;
+
     use super::*;
+
+    /// The short way to a condition gives what the flags give.
+    #[test]
+    fn a_condition_holds_as_its_flags_say() {
+        const NOT_A_NUMBER: u64 = 0x7fc0_0000;
+        let values = [
+            0,
+            1,
+            0x7f,
+            0x80,
+            NOT_A_NUMBER,
+            0xffff_ffff,
+            0x8000_0000,
+            0x7fff_ffff_ffff_ffff,
+            0x8000_0000_0000_0000,
+            1.5f32.to_bits().into(),
+            (-1.5f32).to_bits().into(),
+            u64::MAX,
+        ];
+        for (kind, size) in [FlagKind::Cmp, FlagKind::Test, FlagKind::Ucomiss]
+            .into_iter()
+            .flat_map(|kind| [BYTE, WORD, DWORD, QWORD, VECTOR].map(|size| (kind, size)))
+        {
+            for (first, second) in values
+                .iter()
+                .flat_map(|first| values.iter().map(move |second| (first, second)))
+            {
+                for (condition, _) in CONDITIONS {
+                    if let Some(holds) = holds_of_words(kind, condition, *first, *second, size) {
+                        let [first, second] =
+                            [*first, *second].map(|bits| Value::Bits(bits.into()));
+                        assert_eq!(
+                            flags_of(kind, first, second, size)
+                                .and_then(|flags| flags.holds(condition)),
+                            Ok(holds),
+                            "{kind:?} {condition:?} of {first:?} and {second:?}, {size} bytes"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bits alone take a short way to the same result.
+    #[test]
+    fn bits_apply_as_values_do() {
+        const VALUES: [u128; 5] = [0, 3, 0x8000_0000, 0x3f80_0000_4000_0000, u128::MAX / 7];
+        for text in [
+            "add",
+            "sub",
+            "and",
+            "or",
+            "xor",
+            "inc",
+            "dec",
+            "neg",
+            "shl",
+            "shr",
+            "sar",
+            "imul",
+            "imul_high",
+            "movsx",
+            "addss",
+            "subss",
+            "mulss",
+            "divss",
+            "minss",
+            "maxss",
+            "addps",
+            "shufps",
+            "pshufd",
+            "psrldq",
+            "movlhps",
+            "div",
+            "bsf",
+            "cvttss2si",
+        ] {
+            let instruction = Instruction::of_mnemonic(text).unwrap();
+            for size in [DWORD, QWORD, VECTOR] {
+                for (first, second) in VALUES
+                    .iter()
+                    .flat_map(|first| VALUES.map(|second| (*first, second)))
+                {
+                    for given in [
+                        [Some(first), None, None],
+                        [Some(first), Some(second), None],
+                        [Some(first), Some(second), Some(DWORD.into())],
+                    ] {
+                        // The code extends from a size, and divides and
+                        // multiplies two registers of one.
+                        if (text == "movsx" && second > u128::from(VECTOR))
+                            || (matches!(text, "div" | "imul_high") && size == VECTOR)
+                        {
+                            continue;
+                        }
+                        assert_eq!(
+                            instruction.apply_bits(size, given).map(Value::Bits),
+                            instruction.apply(size, given.map(|bits| bits.map(Value::Bits))),
+                            "{text} of {given:x?}, {size} bytes"
+                        );
+                        if let [Some(first), second, None] = given
+                            && let Ok(first) = u64::try_from(first)
+                            && let Ok(second) = second.map(u64::try_from).transpose()
+                            && let Some(words) = instruction.apply_words(size, first, second)
+                        {
+                            assert_eq!(
+                                Ok(words),
+                                instruction.apply_bits(size, given),
+                                "{text} of the words {given:x?}, {size} bytes"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn bits(value: u128) -> Option<Value> {
         Some(Value::Bits(value))
