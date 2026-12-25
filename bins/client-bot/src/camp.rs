@@ -119,7 +119,7 @@ pub fn build(
         let site = near.iter().min_by(|a, b| away(a).total_cmp(&away(b)));
         if let Some(site) = site.filter(|site| away(site) > GO_REACH_M) {
             return Ok(QuestNext::Walk {
-                to: *site,
+                to: (*site).into(),
                 arrive_m: GO_REACH_M,
             });
         }
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(
             step(&mut errands, &ready, &[SITE], 0),
             Ok(QuestNext::Walk {
-                to: SITE,
+                to: SITE.into(),
                 arrive_m: GO_REACH_M
             })
         );

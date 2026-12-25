@@ -53,6 +53,7 @@ use crate::pick::{ARTIFACT_KIND, Pick, hunting_place};
 use crate::sends::{Choices, Fill};
 use crate::tour::Tour;
 use crate::war;
+use crate::ways::Goal;
 use crate::world::World;
 
 /// The recipe of a talk with a quest giver: the accept, the hand-in or neither.
@@ -149,10 +150,10 @@ const ACHIEVEMENT_NAME_MARK: char = '_';
 /// What the quests ask of the body next.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuestNext {
-    /// Walk to `to` (east and north, m) until within `arrive_m`.
+    /// Walk to `to` until within `arrive_m`, on its floor.
     Walk {
         /// The place.
-        to: [f32; 2],
+        to: Goal,
         /// How near counts as there, m.
         arrive_m: f32,
     },
@@ -210,7 +211,10 @@ impl QuestNext {
     /// The step in few words, for the diary.
     fn brief(&self) -> String {
         match self {
-            Self::Walk { to: [x, y], .. } => format!("walk to ({x:.1}, {y:.1})"),
+            Self::Walk {
+                to: Goal { place: [x, y], .. },
+                ..
+            } => format!("walk to ({x:.1}, {y:.1})"),
             Self::Fight { at: [x, y] } => format!("fight at ({x:.1}, {y:.1})"),
             Self::Play { recipe, .. } => format!("play {recipe}"),
             step => format!("{step:?}"),
@@ -1264,7 +1268,7 @@ impl Quester {
                     .map(|to| {
                         if distance(here, to) > COURSE_START_M {
                             QuestNext::Walk {
-                                to,
+                                to: to.into(),
                                 arrive_m: COURSE_START_M,
                             }
                         } else {
@@ -1309,7 +1313,7 @@ impl Quester {
                     .ok_or_else(|| format!("song {song} is not in the guide"))?;
                 match task.places.first() {
                     Some(place) if distance(here, *place) > GO_REACH_M => Ok(QuestNext::Walk {
-                        to: *place,
+                        to: (*place).into(),
                         arrive_m: GO_REACH_M,
                     }),
                     _ => self.musician.next(&mut self.errands, &scene, song),
@@ -1318,7 +1322,7 @@ impl Quester {
             TaskKind::ControlPoint => match (battle(world, here), task.places.first()) {
                 (Some(next), _) => Ok(next),
                 (None, Some(place)) if distance(here, *place) > GO_REACH_M => Ok(QuestNext::Walk {
-                    to: *place,
+                    to: (*place).into(),
                     arrive_m: GO_REACH_M,
                 }),
                 (None, Some(_)) => Ok(QuestNext::Stand),
@@ -1446,7 +1450,7 @@ impl Quester {
             })?;
         Ok(if distance(here, place) > GO_MARK_M {
             QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m: GO_MARK_M,
             }
         } else {
@@ -1464,6 +1468,7 @@ impl Quester {
             held => {
                 if held.is_some_and(|(held_crc, _, _)| held_crc == crc) {
                     self.rounds.progress();
+                    self.errands.counted(now_ms);
                 } else {
                     self.rounds = Rounds::default();
                 }
@@ -1484,9 +1489,12 @@ impl Quester {
         now_ms: u64,
     ) -> Result<QuestNext, String> {
         let place = flat(npc.place);
-        if distance(here, place) > TALK_REACH_M {
+        if !self
+            .errands
+            .reached(world, here, now_ms, npc.place, TALK_REACH_M)
+        {
             return Ok(QuestNext::Walk {
-                to: place,
+                to: npc.place.into(),
                 arrive_m: TALK_REACH_M,
             });
         }
@@ -1670,7 +1678,7 @@ const fn acts_once(kind: &TaskKind) -> bool {
 fn at_place(scene: &Scene<'_>, recipe: &'static str, fills: Vec<(u64, Fill)>) -> QuestNext {
     match scene.near.first() {
         Some(place) if distance(scene.here, *place) > GO_REACH_M => QuestNext::Walk {
-            to: *place,
+            to: (*place).into(),
             arrive_m: GO_REACH_M,
         },
         _ => QuestNext::Play {
@@ -1831,7 +1839,8 @@ fn leave(task: &GuideTask, here: [f32; 2]) -> QuestNext {
         to: [
             place[0] + east * (LEAVE_M + GO_REACH_M),
             place[1] + north * (LEAVE_M + GO_REACH_M),
-        ],
+        ]
+        .into(),
         arrive_m: GO_REACH_M,
     }
 }
@@ -2008,7 +2017,7 @@ mod tests {
         assert_eq!(
             quester.step(&world, [0.0, 0.0], 0),
             QuestNext::Walk {
-                to: START,
+                to: START.into(),
                 arrive_m: COURSE_START_M
             }
         );
@@ -2064,7 +2073,7 @@ mod tests {
         assert_eq!(
             quester.step(&World::default(), far, 0),
             QuestNext::Walk {
-                to: at_giver,
+                to: GIVER_PLACE.into(),
                 arrive_m: TALK_REACH_M
             }
         );
@@ -2238,7 +2247,7 @@ mod tests {
                 ..GuideTask::default()
             };
             let door = [DOOR[0], DOOR[1]];
-            matches!(step_of(task, false).0, QuestNext::Walk { to, .. } if to == door)
+            matches!(step_of(task, false).0, QuestNext::Walk { to, .. } if to.place == door)
         };
         let talk = |npc: &str| TaskKind::Talk {
             npc: npc.to_owned(),
@@ -2335,7 +2344,7 @@ mod tests {
         assert_eq!(
             leave(&task, [10.0, 0.0]),
             QuestNext::Walk {
-                to: [LEAVE_M + GO_REACH_M, 0.0],
+                to: [LEAVE_M + GO_REACH_M, 0.0].into(),
                 arrive_m: GO_REACH_M,
             }
         );

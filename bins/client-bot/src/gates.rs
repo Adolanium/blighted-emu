@@ -220,7 +220,7 @@ impl GateKeeper {
         };
         if distance(scene.here, place) > arrive_m && !self.since.contains_key(&key) {
             return Some(QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m,
             });
         }
@@ -363,7 +363,7 @@ mod tests {
         let (mut keeper, mut errands) = (GateKeeper::default(), errands());
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
         let to_lever = Some(QuestNext::Walk {
-            to: flat(LEVER_PLACE),
+            to: LEVER_PLACE.into(),
             arrive_m: USE_REACH_M,
         });
         let first = keeper.step(&script, &mut errands, &scene(&closed, START, 0), &AHEAD);
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(
             step(START, 0),
             Some(QuestNext::Walk {
-                to: flat(LEVER_PLACE),
+                to: flat(LEVER_PLACE).into(),
                 arrive_m: PLATE_ARRIVE_M
             })
         );

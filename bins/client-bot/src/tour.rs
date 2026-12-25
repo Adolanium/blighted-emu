@@ -3082,7 +3082,7 @@ impl At {
             Self::Place(place) => match distance(scene.here, place) {
                 near if near <= NEAR_PLACE_M => Ok(None),
                 way if way <= MOST_WAY_M => Ok(Some(QuestNext::Walk {
-                    to: place,
+                    to: place.into(),
                     arrive_m: ARRIVE_M,
                 })),
                 way => Err(format!("its place is {way:.0} m away")),
@@ -3129,7 +3129,10 @@ impl Visit {
                     hold_ms,
                 }
             }
-            Doing::Walk(to, arrive_m) => QuestNext::Walk { to, arrive_m },
+            Doing::Walk(to, arrive_m) => QuestNext::Walk {
+                to: to.into(),
+                arrive_m,
+            },
             Doing::Fight(at) => QuestNext::Fight { at },
             Doing::Wait => QuestNext::Stand,
             Doing::Seen => {

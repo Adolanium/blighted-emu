@@ -240,7 +240,7 @@ pub fn work_at(
     let Scene { world, here, .. } = *scene;
     if distance(here, place) > EVENT_AREA_M {
         return QuestNext::Walk {
-            to: place,
+            to: place.into(),
             arrive_m: KILL_AREA_M,
         };
     }
@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(
             step(&mut events, &world, [0.0, 0.0], 0),
             QuestNext::Walk {
-                to: PLACE,
+                to: PLACE.into(),
                 arrive_m: KILL_AREA_M
             }
         );

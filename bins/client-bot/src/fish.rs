@@ -95,7 +95,7 @@ impl Fisher {
         self.presses_left = PUT_AWAY_PRESSES;
         if distance(here, spot) > FISH_REACH_M {
             return QuestNext::Walk {
-                to: spot,
+                to: spot.into(),
                 arrive_m: FISH_REACH_M,
             };
         }

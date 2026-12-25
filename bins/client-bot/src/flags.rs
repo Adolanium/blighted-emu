@@ -94,7 +94,7 @@ impl FlagRun {
         let carries = value(FLAGS[other].holder).is_some_and(|id| world.own_entity() == Some(id));
         if carries {
             return self.bases[own].map(|to| QuestNext::Walk {
-                to,
+                to: to.into(),
                 arrive_m: DROPZONE_REACH_M,
             });
         }
@@ -108,7 +108,7 @@ impl FlagRun {
             .find(|place| distance(scene.here, *place) <= POWER_UP_WALK_M);
         if let Some(to) = power_up {
             return Some(QuestNext::Walk {
-                to,
+                to: to.into(),
                 arrive_m: POWER_UP_REACH_M,
             });
         }
@@ -122,7 +122,7 @@ impl FlagRun {
             }
             let Some(pickup) = world.nearest_of_asset(flag.pickup, scene.here) else {
                 return bases[team].map(|to| QuestNext::Walk {
-                    to,
+                    to: to.into(),
                     arrive_m: DROPZONE_REACH_M,
                 });
             };
@@ -190,7 +190,7 @@ mod tests {
         let start = World::in_match_with((OWN, 0), view(&safe), &both);
         assert!(matches!(
             step(&start, RED_BASE),
-            Some(QuestNext::Walk { to, .. }) if to == BLUE_BASE
+            Some(QuestNext::Walk { to, .. }) if to.place == BLUE_BASE
         ));
         assert!(matches!(
             step(&start, BLUE_BASE),
@@ -200,7 +200,7 @@ mod tests {
         let taken = World::in_match_with((OWN, 0), view(&carried), &both[..1]);
         assert!(matches!(
             step(&taken, BLUE_BASE),
-            Some(QuestNext::Walk { to, .. }) if to == RED_BASE
+            Some(QuestNext::Walk { to, .. }) if to.place == RED_BASE
         ));
         let by_a_fellow = [(red.status, SAFE), (blue.status, 0), (blue.holder, OWN + 1)];
         let fellow = World::in_match_with((OWN, 0), view(&by_a_fellow), &both[..1]);

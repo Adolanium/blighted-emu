@@ -153,7 +153,7 @@ impl Gunner {
             .min_by(|a, b| away(a).total_cmp(&away(b)))?;
         if away(turret) > GET_ON_M {
             return Some(QuestNext::Walk {
-                to: flat(turret.place),
+                to: flat(turret.place).into(),
                 arrive_m: GET_ON_M,
             });
         }

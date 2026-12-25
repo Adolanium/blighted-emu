@@ -51,7 +51,7 @@ impl Rescue {
             .min_by(|(_, _, a), (_, _, b)| distance(here, *a).total_cmp(&distance(here, *b)))?;
         if distance(here, place) > USE_REACH_M {
             return Some(QuestNext::Walk {
-                to: place,
+                to: place.into(),
                 arrive_m: USE_REACH_M,
             });
         }
@@ -75,6 +75,7 @@ impl Rescue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ways::Goal;
 
     const FRIEND: u64 = 9;
 
@@ -85,7 +86,10 @@ mod tests {
         assert!(matches!(
             rescue.next(&world, [0.0, 0.0], 0),
             Some(QuestNext::Walk {
-                to: [10.0, 0.0],
+                to: Goal {
+                    place: [10.0, 0.0],
+                    ..
+                },
                 ..
             })
         ));

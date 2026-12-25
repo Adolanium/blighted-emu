@@ -52,7 +52,7 @@ use crate::spread::{SPREAD_SHOT_RECIPE, Shell, ShotPlan};
 use crate::travel::{Travel, Traveller};
 use crate::war::War;
 use crate::wardrobe::Wardrobe;
-use crate::ways::{Heading, Way, WayFinder};
+use crate::ways::{Goal, Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
@@ -428,7 +428,8 @@ pub const DISMOUNT: &str = "dismount";
 pub const CLIMB: &str = "climb_ledge";
 /// The recipe that jumps off the pad under the bot.
 pub const PAD_JUMP: &str = "pad_jump";
-/// The recipe that jumps over a gap in a run: the only leaps of a level made of tiles.
+/// The recipe that jumps on the run: over a gap, the only leaps of a level made of tiles, or over
+/// something low that holds the bot.
 pub const GAP_JUMP: &str = "gap_jump";
 /// Fast travel.
 pub const FAST_TRAVEL: &str = "fast_travel";
@@ -462,6 +463,9 @@ pub const DUNGEON_LEAVE: &str = "dungeon_leave";
 /// A bot that walks at goals for this long and comes no farther than [`CHASE_PROGRESS_M`] gives
 /// up on the goal it walks at, as a player gives up on a goal behind a wall or a ledge, ms.
 pub const CHASE_GIVE_UP_MS: u64 = 10_000;
+/// A bot that walks straight at a goal for this long and comes no farther than
+/// [`CHASE_PROGRESS_M`] goes on by the way map, before it jumps at what is in its way, ms.
+pub const CHASE_WAY_MS: u64 = 2_000;
 /// How far a bot that walks at goals must come to count as progress, m.
 pub const CHASE_PROGRESS_M: f32 = 1.0;
 /// A goal the bot gave up on is a goal again within this distance, m: a mob that comes round the
@@ -990,6 +994,8 @@ impl Sidestep {
 struct Chase {
     /// Where the bot stood when it last came on, and when, ms.
     anchor: Option<([f32; 2], u64)>,
+    /// The goal that no straight walk leads to.
+    by_way: Option<u64>,
     given_up: BTreeSet<u64>,
 }
 
@@ -1006,7 +1012,11 @@ impl Chase {
     fn walk_at(&mut self, entity: u64, here: [f32; 2], now_ms: u64) {
         match self.anchor {
             Some((from, since_ms)) if distance(from, here) < CHASE_PROGRESS_M => {
-                if now_ms.saturating_sub(since_ms) >= CHASE_GIVE_UP_MS {
+                let held_ms = now_ms.saturating_sub(since_ms);
+                if held_ms >= CHASE_WAY_MS {
+                    self.by_way = Some(entity);
+                }
+                if held_ms >= CHASE_GIVE_UP_MS {
                     self.given_up.insert(entity);
                     self.anchor = Some((here, now_ms));
                 }
@@ -1018,6 +1028,7 @@ impl Chase {
     /// The bot stands at its goal.
     const fn arrived(&mut self) {
         self.anchor = None;
+        self.by_way = None;
     }
 }
 
@@ -1641,7 +1652,13 @@ impl Brain {
         if distance(here, goal) > reach_m {
             // Out of reach: walk to the place to fight from, or wait there for the goal to
             // come; no progress gives up on it.
-            if !walk(
+            if self.chase.by_way == Some(entity) && hunt.goals != GoalSource::Dungeon {
+                let to = Goal {
+                    place: stand,
+                    height_m: Some(target[2]),
+                };
+                self.go_by(Travel::Go, to, body, moment)?;
+            } else if !walk(
                 &mut self.sidestep,
                 None,
                 here,
@@ -1800,19 +1817,19 @@ impl Brain {
     /// `false`, with the body standing, once the place is within `arrive_m`.
     fn go_to(
         &mut self,
-        to: [f32; 2],
+        to: Goal,
         arrive_m: f32,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
         let (here, now_ms) = (moment.here, moment.now_ms);
-        if distance(here, to) <= arrive_m {
+        if distance(here, to.place) <= arrive_m && to.is_on_floor(moment.feet[2]) {
             stop(body);
             return Ok(false);
         }
         let travel = self.quester.as_ref().map_or(Travel::Go, |quester| {
             self.traveller
-                .step(quester.guide(), body.world(), here, to, now_ms)
+                .step(quester.guide(), body.world(), here, to.place, now_ms)
         });
         self.go_by(travel, to, body, moment)
     }
@@ -1822,7 +1839,7 @@ impl Brain {
     fn go_by(
         &mut self,
         travel: Travel,
-        to: [f32; 2],
+        to: Goal,
         body: &mut Body,
         moment: &Moment<'_>,
     ) -> Result<bool, BodyError> {
@@ -1866,7 +1883,7 @@ impl Brain {
                 way.lay(body.world().run_map());
                 way.heading(level, moment.feet, to, now_ms)
             }
-            _ => Heading::Toward(to),
+            _ => Heading::Toward(to.place),
         };
         match heading {
             Heading::Wait => stop(body),
@@ -1910,7 +1927,11 @@ impl Brain {
                 };
                 self.play(recipe, &Choices::default(), body, moment)?;
             }
-            Heading::Toward(place) => {
+            Heading::Hop(place) if !body.world().mounted() && !body.world().swims() => {
+                face(here, place, body);
+                self.play(GAP_JUMP, &Choices::default(), body, moment)?;
+            }
+            Heading::Toward(place) | Heading::Hop(place) => {
                 walk(
                     &mut self.sidestep,
                     Some(&mut self.detour),
@@ -1990,13 +2011,13 @@ impl Brain {
             }
             QuestNext::Race { to, mounted } => {
                 let travel = self.traveller.ride(body.world(), mounted, moment.now_ms);
-                self.go_by(travel, to, body, moment)?;
+                self.go_by(travel, to.into(), body, moment)?;
             }
             QuestNext::Fight { at } => {
                 if body.world().mounted() && distance(here, at) > KILL_AREA_M
                     || !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
                 {
-                    self.go_to(at, hunt.arrive_m, body, moment)?;
+                    self.go_to(at.into(), hunt.arrive_m, body, moment)?;
                 }
             }
             QuestNext::Play {
@@ -2015,7 +2036,7 @@ impl Brain {
                 self.played.push(recipe.name.clone());
             }
             QuestNext::Strike { at } => {
-                if !self.go_to(at, hunt.arrive_m, body, moment)? {
+                if !self.go_to(at.into(), hunt.arrive_m, body, moment)? {
                     face(here, at, body);
                     let hands = self.hands(body.world());
                     self.press(Press::Action(LIGHT_ATTACK), hands, body, moment)?;
@@ -2156,6 +2177,10 @@ mod tests {
         chase.walk_at(OTHER, ON, CHASE_GIVE_UP_MS * 2 - 2);
         assert!(!chase.skips(MOB, FAR_M), "coming on starts the wait again");
         chase.walk_at(MOB, ON, CHASE_GIVE_UP_MS * 2);
+        assert!(
+            chase.by_way == Some(MOB),
+            "a goal behind a wall is walked round to"
+        );
         assert!(
             chase.skips(MOB, FAR_M) && !chase.skips(OTHER, FAR_M),
             "no way on for the whole wait, though the goal changed"

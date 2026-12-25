@@ -575,7 +575,7 @@ impl Delve {
         }
         Ok(Some(if distance(scene.here, to) > HOLD_REACH_M {
             QuestNext::Walk {
-                to,
+                to: to.into(),
                 arrive_m: HOLD_REACH_M,
             }
         } else {
@@ -674,7 +674,7 @@ impl Delve {
             if let Some((cell, to)) = to {
                 if self.goes_for(Aim::Room(cell), None, scene.now_ms, AIM_TRY_MS) {
                     return Ok(QuestNext::Walk {
-                        to,
+                        to: to.into(),
                         arrive_m: OBJECT_MATCH_M,
                     });
                 }
@@ -808,9 +808,9 @@ mod tests {
         })
     }
 
-    const fn walk(to: [f32; 2]) -> QuestNext {
+    fn walk(to: [f32; 2]) -> QuestNext {
         QuestNext::Walk {
-            to,
+            to: to.into(),
             arrive_m: OBJECT_MATCH_M,
         }
     }
@@ -864,7 +864,7 @@ mod tests {
         let ready = [(LOCKED_GATE, Some(HEALTHY_GATHERABLE), gate)];
         assert!(matches!(
             step(&mut delve, &ready, FIRST, 1),
-            Ok(QuestNext::Walk { to, .. }) if to == gate
+            Ok(QuestNext::Walk { to, .. }) if to.place == gate
         ));
         let beside = [79.5, 64.0];
         assert!(matches!(
@@ -936,7 +936,7 @@ mod tests {
         let away = [84.0, 64.0];
         assert!(matches!(
             step(&mut delve, &used, away, 2),
-            Ok(QuestNext::Walk { to, .. }) if to == FIRST
+            Ok(QuestNext::Walk { to, .. }) if to.place == FIRST
         ));
         let exit = [(EXIT, None, FIRST)];
         assert_eq!(
