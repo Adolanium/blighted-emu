@@ -1166,6 +1166,8 @@ pub(crate) mod tests {
             default_tags: Vec::new(),
             fragment_ticks: BTreeMap::new(),
             reaction_paces: BTreeMap::new(),
+            reactions: None,
+            grit_windows: BTreeMap::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,
             collider_line_mm: None,

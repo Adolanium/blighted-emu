@@ -3175,6 +3175,16 @@ impl Mobs {
             })
     }
 
+    /// Whether no hit reels mob `entity` at `now_ms` for its stagger ([`TreeMind::holds_stagger`]).
+    pub fn holds_stagger(&self, entity: u64, now_ms: u64) -> bool {
+        spawn_index(entity)
+            .and_then(|index| self.live.get(&index))
+            .is_some_and(|mob| match &mob.mind {
+                Mind::Tree(mind) => mind.holds_stagger(&self.ai, now_ms, self.held.get(&entity)),
+                _ => false,
+            })
+    }
+
     /// A hit reaction of `length_ms` of mob `entity` starts at `now_ms`.
     pub fn react(&mut self, entity: u64, now_ms: u64, length_ms: u64) {
         let ai = Arc::clone(&self.ai);

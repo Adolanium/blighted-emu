@@ -158,6 +158,7 @@ mod missions;
 mod mob_buffs;
 mod mob_cards;
 mod mob_copies;
+mod mob_reaction;
 mod mob_shot;
 mod mob_timeline;
 mod mob_trail;

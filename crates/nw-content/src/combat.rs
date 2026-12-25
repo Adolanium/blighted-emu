@@ -28,6 +28,10 @@ use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 const EFFECT_SEPARATOR: char = '+';
 /// Health and damage mod of a type without them.
 const PLAIN_MOD: f64 = 1.0;
+/// What an empty `StunBreakoutIncrement` cell adds. Observed (retail, class 1927): 93 of 93 hits of
+/// such rows (`Attack_Rampage`, `Vomit_Ball`) raised the count by 1.
+const EMPTY_BREAKOUT: f64 = 1.0;
+
 
 /// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
 /// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
@@ -745,6 +749,8 @@ pub struct AttackRow {
     /// table; the same attacker sequence (own ALC child 15) gave the same length in every
     /// ledger.
     pub creature_hit_stun: u32,
+    /// What its hit does to a creature.
+    pub creature: CreatureHit,
     /// `StaggerDmgModifier`: multiplies the attacker weapon's `BaseStaggerDamage` when it hits a
     /// target whose grit is on; 0 without a number (Observed cells: `0` to `40`, one bad
     /// `0.0.5`).
@@ -790,6 +796,115 @@ impl TauntRow {
                 .unwrap_or_default(),
             boost: row.taunt_threat_boost_percentage.unwrap_or_default(),
         })
+    }
+}
+
+/// How a damage row's attack counts for a creature's reaction (`AttackType`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HitKind {
+    /// `Light`.
+    Light,
+    /// `Heavy`.
+    Heavy,
+    /// `Ability`.
+    Ability,
+    /// Every other cell (`Magic`, `Heartgem`) and an empty one.
+    #[default]
+    Other,
+}
+
+impl HitKind {
+    /// The kind of the `AttackType` cell `cell`.
+    fn of(cell: Option<&str>) -> Self {
+        match cell {
+            Some("Light") => Self::Light,
+            Some("Heavy") => Self::Heavy,
+            Some("Ability") => Self::Ability,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a damage row does to a creature: each cell is the `_AI` one, else the base one (the pair
+/// rule of [`AttackRow::power_level`]).
+///
+/// Observed (retail, a reeling mob's way along the hit in 0.8 s, median, single hits of one known
+/// row): cell 1.5 1.17 m (2,830 hits), 1.25 1.12 m (44), 1.0 0.82 m (108), 0.5 0.41 m (99), 0
+/// 0.00 m (92); 5,656 hits without a reaction 0.00 m.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CreatureHit {
+    /// Its kind.
+    pub kind: HitKind,
+    /// `PowerLevel_AI` and `BlockPowerLevel_AI` ([`Self::power_level`]).
+    power_level: u32,
+    blocked_power_level: u32,
+    /// `NoReaction`: it starts no full-body reaction.
+    pub no_reaction: bool,
+    /// `StunBreakoutIncrement_AI`: what a reaction to it adds to the creature's
+    /// `Chained_Reaction_Count`. Observed (retail, chains of one weapon on solo creatures, whose
+    /// limiter starts at 3): a hatchet's light attacks (0.75) reeled a fourth time in 74 of 74
+    /// chains and a fifth in 3 of 42, a great sword's heavy ones (1.0) a fourth in 6 of 72, a
+    /// great axe's (1.5) a third in 0 of 6.
+    pub breakout: f64,
+    /// `ImpactDistanceY_AI`, `BlockImpactDistanceY_AI` and `CritImpactDistanceY_AI`: the push
+    /// along the hit's way, m.
+    push_m: f64,
+    blocked_push_m: f64,
+    crit_push_m: f64,
+    /// `ImpactDecayRate`, `BlockImpactDecayRate` and `CritImpactDecayRate` (every `_AI` decay
+    /// cell of build 25810808 is empty).
+    decay: f64,
+    blocked_decay: f64,
+    crit_decay: f64,
+}
+
+impl CreatureHit {
+    /// The cells of `row`.
+    pub fn of_row(row: &DamageData) -> Self {
+        let either = |ai: Option<f64>, base: Option<f64>| ai.or(base).unwrap_or_default();
+        let level = |ai: Option<i64>, base: Option<i64>| {
+            ai.or(base)
+                .and_then(|level| u32::try_from(level).ok())
+                .unwrap_or_default()
+        };
+        Self {
+            kind: HitKind::of(row.attack_type.as_deref()),
+            power_level: level(row.power_level_ai, row.power_level),
+            blocked_power_level: level(row.block_power_level_ai, row.block_power_level),
+            no_reaction: row.no_reaction == Some(true),
+            breakout: row
+                .stun_breakout_increment_ai
+                .or(row.stun_breakout_increment)
+                .unwrap_or(EMPTY_BREAKOUT),
+            push_m: either(row.impact_distance_y_ai, row.impact_distance_y),
+            blocked_push_m: either(row.block_impact_distance_y_ai, row.block_impact_distance_y),
+            crit_push_m: either(row.crit_impact_distance_y_ai, row.crit_impact_distance_y),
+            decay: row.impact_decay_rate.unwrap_or_default(),
+            blocked_decay: row.block_impact_decay_rate.unwrap_or_default(),
+            crit_decay: row.crit_impact_decay_rate.unwrap_or_default(),
+        }
+    }
+
+    /// The power level of a hit that was `blocked` or not (Observed: 11 of 11 blocked shield bashes
+    /// and rushes, level 3 and blocked 2, played the creature's `r_B2`).
+    pub const fn power_level(&self, blocked: bool) -> u32 {
+        if blocked {
+            self.blocked_power_level
+        } else {
+            self.power_level
+        }
+    }
+
+    /// The push, m, and its decay of a hit that was `blocked` or a `crit`
+    /// ([`ImpactRow::of_hit`]).
+    pub const fn push(&self, blocked: bool, crit: bool) -> (f64, f64) {
+        if crit {
+            (self.crit_push_m, self.crit_decay)
+        } else if blocked {
+            (self.blocked_push_m, self.blocked_decay)
+        } else {
+            (self.push_m, self.decay)
+        }
     }
 }
 
@@ -1384,6 +1499,7 @@ impl CombatSource {
                         .and_then(|frames| u32::try_from(frames).ok())
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
+                    creature: CreatureHit::of_row(row),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
                     impact: ImpactRow::of_row(index, row),
@@ -2202,6 +2318,37 @@ mod tests {
         assert_eq!(source.attacks[3].block_stamina_mod, 0.0, "not a number");
     }
 
+    /// `1H_Sword_Attack2` (build 25810808): base push 0.5 m, against a creature 1.25 m.
+    #[test]
+    fn a_creature_takes_the_ai_cells_of_a_hit() {
+        let hit = |push_ai: Option<f64>| {
+            let row: DamageData = serde_json::from_value(serde_json::json!({
+                "damage_id": "1H_Sword_Attack2",
+                "attack_type": "Light",
+                "power_level": 1,
+                "power_level_ai": 2,
+                "block_power_level": 1,
+                "impact_distance_y": 0.5,
+                "impact_distance_y_ai": push_ai,
+                "impact_decay_rate": 0.8,
+            }))
+            .expect("a row");
+            CreatureHit::of_row(&row)
+        };
+        let creature = hit(Some(1.25));
+        assert_eq!(creature.kind, HitKind::Light);
+        assert_eq!(
+            (creature.power_level(false), creature.power_level(true)),
+            (2, 1)
+        );
+        assert_eq!(creature.push(false, false), (1.25, 0.8));
+        assert_eq!(
+            hit(None).push(false, false),
+            (0.5, 0.8),
+            "an empty cell takes the base one"
+        );
+    }
+
     #[test]
     fn an_attacker_far_above_its_target_turns_a_level_0_hit_into_level_1() {
         // `LevelDisparityData` (build 25810808): 10 to 20 levels above, level 0 becomes 1; the
@@ -2819,6 +2966,7 @@ mod tests {
                     power_level: 0,
                     hit_stun: 0,
                     creature_hit_stun: 0,
+                    creature: CreatureHit::default(),
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
                     forced: false,

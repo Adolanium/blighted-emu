@@ -57,7 +57,7 @@ use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, Wedge, nearest_volume,
     placed_volumes, turn,
 };
-use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
+use super::mob_timeline::{HitSide, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods, space_between};
 use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
@@ -1611,16 +1611,8 @@ impl SimWorld {
                 .get::<Body>(entity)
                 .map(|body| body.motion.position())
             {
-                let creature_type = self
-                    .mobs
-                    .vitals_of(target)
-                    .and_then(|vitals| self.content.kill_rewards.creature_type(vitals));
-                self.mob_timelines.hurt(
-                    target,
-                    from,
-                    limiter_chain_count(creature_type),
-                    row.creature_hit_stun,
-                );
+                let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
+                self.mob_timelines.hurt(target, blow);
             }
             if view.owner.is_none() && block.is_none() {
                 self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
@@ -7087,6 +7079,7 @@ pub(super) mod tests {
                 power_level: 0,
                 hit_stun: 0,
                 creature_hit_stun: 0,
+                creature: nw_content::combat::CreatureHit::default(),
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,

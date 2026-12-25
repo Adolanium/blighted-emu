@@ -3687,6 +3687,18 @@ impl TreeMind {
         })
     }
 
+    /// It holds `AI_Enable_Stagger` at `now_ms` while it holds the effects `held`: no hit starts
+    /// a full-body reaction on it, also not the one that staggers it or a later one during the
+    /// stagger (Observed: 173 of 174 retail hits that started `Reaction_Staggered` started no
+    /// `Reaction`; 63 of 67 later ones did not).
+    pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
+        self.with_cage(ai, now_ms, held, |mob| {
+            ai.names
+                .enable_stagger
+                .is_some_and(|effect| (mob.has_effect)(effect))
+        })
+    }
+
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)
     /// lands on the mob at `at` at `now_ms` while it holds the effects `held`: with its grit
     /// on, its stamina loses [`MobGuard::grit_loss`] of it (Observed: 3,427 of 40,765 own
@@ -8337,6 +8349,11 @@ mod tests {
             })
             .expect("the hits stagger it");
         assert_eq!(mind.guard_stamina(), Some(0.0));
+        assert!(!mind.grit_on(&ai, staggered_ms, None));
+        assert!(
+            mind.holds_stagger(&ai, staggered_ms, None),
+            "no hit reels it"
+        );
         assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         mind.step(&ai, &mut at, &around(staggered_ms + 1));
         assert_eq!(
