@@ -1942,6 +1942,9 @@ impl Brain {
                     now_ms,
                     body,
                 );
+                if self.detour.hops() && !body.world().mounted() && !body.world().swims() {
+                    self.play(GAP_JUMP, &Choices::default(), body, moment)?;
+                }
             }
         }
         Ok(true)
@@ -2198,7 +2201,11 @@ mod tests {
         const SLIDE_MS: usize = 1_000;
         const ENDS: [[f32; 2]; 2] = [[7718.3, 3757.0], [7721.4, 3760.5]];
         let mut chase = Chase::default();
-        for (at, now_ms) in ENDS.iter().cycle().zip((0..=CHASE_WAY_MS).step_by(SLIDE_MS)) {
+        for (at, now_ms) in ENDS
+            .iter()
+            .cycle()
+            .zip((0..=CHASE_WAY_MS).step_by(SLIDE_MS))
+        {
             assert_eq!(chase.by_way, None);
             chase.walk_at(MOB, *at, now_ms);
         }

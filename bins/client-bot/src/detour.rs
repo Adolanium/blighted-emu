@@ -37,6 +37,8 @@ pub struct Detour {
     failed: u32,
     /// Where the bot stood when the first of them began.
     blocked: Option<[f32; 2]>,
+    /// The bot turned and did not jump yet.
+    hop: bool,
     /// When the walk last took a step, ms.
     stepped_ms: Option<u64>,
     /// When the bot last asked for the unstuck, ms.
@@ -52,6 +54,7 @@ impl Detour {
         {
             self.anchor = None;
             self.turn = None;
+            self.hop = false;
         }
         self.stepped_ms = Some(now_ms);
         if let Some((turn, until_ms)) = self.turn {
@@ -59,6 +62,7 @@ impl Detour {
                 return turn;
             }
             self.turn = None;
+            self.hop = true;
             self.anchor = Some((here, now_ms));
             return 0.0;
         }
@@ -72,6 +76,7 @@ impl Detour {
                 self.failed += 1;
                 self.blocked.get_or_insert(here);
                 self.turn = Some((turn, now_ms + DETOUR_MS));
+                self.hop = true;
                 turn
             }
             Some(_) => {
@@ -92,6 +97,12 @@ impl Detour {
                 0.0
             }
         }
+    }
+
+    /// Whether the bot jumps where it faces now: once as it turns off its goal and once as it
+    /// turns back, for the lip of a hollow that no walk passes.
+    pub fn hops(&mut self) -> bool {
+        std::mem::take(&mut self.hop)
     }
 
     /// Whether the bot asks for the unstuck at `now_ms`: its last [`DETOURS_BEFORE_UNSTUCK`]
@@ -173,6 +184,21 @@ mod tests {
         assert_eq!(detour.turn(farther, back_ms + FRAME_MS), 0.0);
         assert_eq!(detour.failed, 0, "it came on toward the goal");
         assert_eq!(detour.next, 0, "the next detour starts at the first turn");
+    }
+
+    #[test]
+    fn a_blocked_walk_jumps_once_as_it_turns_off_and_once_as_it_turns_back() {
+        let mut detour = Detour::default();
+        let mut hops = Vec::new();
+        for now_ms in (0..=DETOUR_AFTER_MS + DETOUR_MS + FRAME_MS)
+            .step_by(usize::try_from(FRAME_MS).expect("small"))
+        {
+            let turned = detour.turn(AT, now_ms) != 0.0;
+            if detour.hops() {
+                hops.push(turned);
+            }
+        }
+        assert_eq!(hops, [true, false]);
     }
 
     #[test]
