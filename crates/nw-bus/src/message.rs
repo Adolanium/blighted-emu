@@ -781,8 +781,8 @@ pub struct RunnerMotion {
     pub plays: Vec<Layer>,
     /// The record counter in which each layer's fragment started, first layer first.
     pub started: Vec<u16>,
-    /// Seconds into the first slot's sequence; `None` before the runner played one.
-    pub body_s: Option<f32>,
+    /// Seconds into each layer's sequence, first layer first.
+    pub clip_s: Vec<f32>,
     /// The frame time of the record that started the first slot's fragment, s.
     pub body_start_s: f32,
     /// The frame time of the newest record, s.
@@ -3000,7 +3000,7 @@ mod tests {
                 runner: RunnerMotion {
                     plays: Vec::new(),
                     started: vec![25_950, 25_940],
-                    body_s: Some(0.4),
+                    clip_s: vec![0.4, 0.7],
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     accuracy: AccuracyBonus {
