@@ -408,6 +408,7 @@ impl Build {
             damage_table_id: None,
             weapon_item: None,
             default_tags: Vec::new(),
+            nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
             grit_uses_stamina: false,

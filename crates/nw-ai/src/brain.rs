@@ -43,7 +43,7 @@ use crate::keys::{
 };
 use crate::node::{
     EntityQueryParams, FactOp, NodeId, NodeKind, PositionType, SelectPositionParams,
-    SelectionMethod, TrackerParams,
+    SelectionMethod,
 };
 use crate::rng::Rng48;
 use crate::value::{Blackboard, ConditionGroup, KeyId, NameId, Param, Value};
@@ -80,8 +80,6 @@ const UNKNOWN_LENGTH_S: f32 = 1.5;
 const COMPLETION_ALL: i64 = 0;
 const COMPLETION_FIRST: i64 = 1;
 const COMPLETION_ANY: i64 = 2;
-/// `-1` in a target limit: not set.
-const UNSET_LIMIT: f64 = -1.0;
 /// splitmix64 constants for the slot of a child.
 const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
 const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
@@ -219,8 +217,13 @@ pub trait World {
     fn has_status_category(&self, category: &str) -> bool;
     /// A position the trees name.
     fn position(&self, of: PositionType) -> Option<[f32; 3]>;
-    /// How many action targets the tracker's targeting fields find.
-    fn action_targets(&self, params: &TrackerParams) -> u32;
+    /// The planner or the run enters a node with a targeting profile of its own
+    /// ([`NodeKind::targeting`]; `Some`), or leaves the one it entered last (`None`). The targets
+    /// of the innermost such node are the action targets: [`PositionType::ActionTarget`] and the
+    /// `Action_Target_*` keys read them.
+    fn scope_targets(&self, _node: Option<NodeId>) {}
+    /// Whether the innermost node of [`Self::scope_targets`] finds the targets it needs.
+    fn finds_targets(&self) -> bool;
     /// Whether an `EntityQueryCondition` passes: the sim counts the entities the query finds
     /// and holds the count against the node's entry conditions.
     fn entity_query(&self, params: &EntityQueryParams, board: &dyn Blackboard) -> bool;
@@ -1099,6 +1102,22 @@ impl<'a, W: World> Ctx<'a, '_, W> {
 
     /// Plans node `id` at `slot`; its choices go to `choices`. `None`: it does not plan.
     fn plan(&mut self, slot: Slot, id: NodeId, choices: &mut Vec<(Slot, u16)>) -> Option<f32> {
+        let kind = &self.rt.data().node(id).kind;
+        if kind.targeting().is_none() {
+            return self.plan_node(slot, id, choices);
+        }
+        self.world.scope_targets(Some(id));
+        // Inferred: a node whose profile picks nobody does not plan, so a throw at a target
+        // beyond 10 m waits for one. An action that plays goes on.
+        let plays = !kind.is_decorator() && self.state(slot).is_some();
+        let planned = (plays || self.world.finds_targets())
+            .then(|| self.plan_node(slot, id, choices))
+            .flatten();
+        self.world.scope_targets(None);
+        planned
+    }
+
+    fn plan_node(&mut self, slot: Slot, id: NodeId, choices: &mut Vec<(Slot, u16)>) -> Option<f32> {
         let data = self.rt.data();
         let node = data.node(id);
         let utility = match &node.kind {
@@ -1326,13 +1345,6 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 self.cooldown_active(*name) != *invert
             }
             NodeKind::MannequinTag { tag, invert, .. } => self.brain.has_tag(*tag) != *invert,
-            NodeKind::ActionTargetTracker { params, .. } => {
-                let min = self
-                    .number(&params.min_targets)
-                    .filter(|min| *min != UNSET_LIMIT)
-                    .unwrap_or(1.0);
-                f64::from(self.world.action_targets(params)) >= min
-            }
             NodeKind::FrequencyLimiter { .. } => self
                 .brain
                 .limiters
@@ -1511,6 +1523,16 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     }
 
     fn exec(&mut self, slot: Slot, id: NodeId, target: Option<u32>) -> Status {
+        if self.rt.data().node(id).kind.targeting().is_none() {
+            return self.exec_node(slot, id, target);
+        }
+        self.world.scope_targets(Some(id));
+        let status = self.exec_node(slot, id, target);
+        self.world.scope_targets(None);
+        status
+    }
+
+    fn exec_node(&mut self, slot: Slot, id: NodeId, target: Option<u32>) -> Status {
         let data = self.rt.data();
         let kind = &data.node(id).kind;
         match kind {
@@ -2174,12 +2196,16 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         }
     }
 
-    /// The turn an action of facing mode `facing` starts with, radians: the signed angle to
-    /// the target for `AngleToTarget` (`Target_Angle`); else none (Inferred: the angle to a
-    /// destination is Unknown to the trees, and the two `AngleToDestination` actions play with
-    /// a move that ends them).
+    /// The turn an action of facing mode `facing` starts with, radians: the signed angle to its
+    /// action target, else to the target, for `AngleToTarget` (`Target_Angle`); else none
+    /// (Inferred: the angle to a destination is Unknown to the trees, and the two
+    /// `AngleToDestination` actions play with a move that ends them).
     fn facing_rad(&self, facing: Option<FacingMode>) -> f32 {
-        match (facing, self.world.engine_value(EngineKey::TargetAngle)) {
+        let angle = self
+            .world
+            .engine_value(EngineKey::ActionTargetAngle)
+            .or_else(|| self.world.engine_value(EngineKey::TargetAngle));
+        match (facing, angle) {
             (Some(FacingMode::AngleToTarget), Some(Value::Float(degrees))) => degrees.to_radians(),
             _ => NO_FACING_RAD,
         }
@@ -2429,8 +2455,8 @@ mod tests {
             }
         }
 
-        fn action_targets(&self, _params: &TrackerParams) -> u32 {
-            1
+        fn finds_targets(&self) -> bool {
+            true
         }
 
         fn entity_query(&self, _params: &EntityQueryParams, _board: &dyn Blackboard) -> bool {
@@ -3512,8 +3538,8 @@ mod scale_tests {
             Some([0.0; 3])
         }
 
-        fn action_targets(&self, _params: &TrackerParams) -> u32 {
-            1
+        fn finds_targets(&self) -> bool {
+            true
         }
 
         fn entity_query(&self, _params: &EntityQueryParams, _board: &dyn Blackboard) -> bool {

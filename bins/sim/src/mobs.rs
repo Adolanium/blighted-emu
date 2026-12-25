@@ -51,8 +51,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
-    COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, PATH_ASK_LIFE, RemoteFact, Shown,
-    SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
+    COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, NearMob, PATH_ASK_LIFE, RemoteFact,
+    Shown, SpawnAi, SpellCast, Strike, Summon, Surroundings, TreeMind,
 };
 use crate::objectives::KillTypes;
 use crate::tail_trace::{JoinSite, MobPart, PartClock};
@@ -1081,12 +1081,20 @@ struct TickView<'a> {
     ground: &'a (dyn Ground + Sync),
     wake_m: f32,
     now_ms: u64,
-    /// The mobs with networked tags.
-    tagged: &'a [TaggedMob],
+    /// The living mobs that are awake.
+    near: &'a [NearMob],
     /// The status effects on the mobs.
     held: &'a FxHashMap<u64, HeldEffects>,
     /// The way searches off the tick.
     paths: Option<&'a PathPool>,
+}
+
+/// The share of its health bar that `mob` has, 0 to 1.
+fn health_share(mob: &Mob) -> f32 {
+    // A share of a health bar.
+    #[allow(clippy::cast_precision_loss, reason = "a share of a health bar")]
+    let share = mob.health.current() as f32 / mob.health.max().max(1) as f32;
+    share
 }
 
 impl TickView<'_> {
@@ -1132,6 +1140,7 @@ impl TickView<'_> {
         if matches!(mob.mind, Mind::Tree(_)) {
             mob.land(self.ground);
         }
+        let health_share = health_share(mob);
         let Mind::Tree(mind) = &mut mob.mind else {
             return step;
         };
@@ -1142,11 +1151,9 @@ impl TickView<'_> {
             now_ms: self.now_ms,
             seen: &seen,
             ground: self.ground,
-            // A share of a health bar.
-            #[allow(clippy::cast_precision_loss, reason = "a share of a health bar")]
-            health_share: mob.health.current() as f32 / mob.health.max().max(1) as f32,
+            health_share,
             entity: mob_entity(index),
-            tagged: self.tagged,
+            mobs: self.near,
             held: self.held.get(&mob_entity(index)),
             paths: self.paths,
         };
@@ -2411,7 +2418,7 @@ impl Mobs {
         clock.mob(MobPart::Wake);
         self.take_path_answers();
         clock.mob(MobPart::Answers);
-        let tagged = self.tagged_mobs();
+        let near = self.near_mobs();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
@@ -2460,7 +2467,7 @@ impl Mobs {
                 ground,
                 wake_m,
                 now_ms,
-                tagged: &tagged,
+                near: &near,
                 held: &self.held,
                 paths: self.paths.as_ref(),
             };
@@ -2527,17 +2534,19 @@ impl Mobs {
         intents
     }
 
-    /// The awake living tree mobs whose trees gave them networked tags.
-    fn tagged_mobs(&self) -> Vec<TaggedMob> {
+    /// The awake living tree mobs.
+    fn near_mobs(&self) -> Vec<NearMob> {
         self.awake
             .iter()
             .filter_map(|index| {
                 let mob = self.live.get(index)?;
-                let mind = mob.tree().filter(|mind| !mind.nw_tags().is_empty())?;
-                (mob.dead_since_ms.is_none() && !mob.health.is_dead()).then(|| TaggedMob {
+                let mind = mob.tree()?;
+                (mob.dead_since_ms.is_none() && !mob.health.is_dead()).then(|| NearMob {
                     entity: mob_entity(*index),
                     position: mob.position,
                     tags: mind.nw_tags().to_vec(),
+                    in_combat: mind.target().is_some(),
+                    health_share: health_share(mob),
                 })
             })
             .collect()

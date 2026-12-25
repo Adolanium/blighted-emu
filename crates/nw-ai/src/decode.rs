@@ -513,6 +513,14 @@ impl TreeDecoder {
         self.select_position(element)
     }
 
+    /// The asset GUIDs of the targeting profiles the decoded nodes name.
+    pub fn targeting_profiles(&self) -> impl Iterator<Item = [u8; 16]> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.kind.targeting())
+            .map(|targeting| targeting.profile)
+    }
+
     /// The decoded trees and the arena.
     pub fn finish(self) -> DecodedTrees {
         DecodedTrees {

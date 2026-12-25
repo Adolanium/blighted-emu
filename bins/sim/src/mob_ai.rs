@@ -37,10 +37,11 @@
 //!   fallback or the slice config (for example `Leash_Time_Limit`: the cvar values are Unknown,
 //!   so the leash takes the branch without a time limit).
 
+mod action_targets;
 mod aimed_shot;
 mod called_beetle;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,8 +54,7 @@ use nw_ai::data::{
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
-    ActionTarget, EntityQueryParams, NodeId, NodeKind, PositionType, SelectPositionParams,
-    TagOperation, TrackerParams,
+    EntityQueryParams, NodeId, NodeKind, PositionType, SelectPositionParams, TagOperation,
 };
 use nw_ai::rng::Rng48;
 use nw_ai::value::{Blackboard, KeyId, NameId, Param, Value};
@@ -77,6 +77,7 @@ use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
+use self::action_targets::{ActedOn, Aim, NodePick, picking_node};
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
 use crate::mobs::{
     DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre, to_world,
@@ -282,13 +283,13 @@ const FLEE_CONFIG: &str = "Flee";
 /// How far ahead of a fleeing mob it steers, straight away from what it flees (our engineering
 /// limit: the first leg of a way around a solid).
 const FLEE_AHEAD_M: f32 = DETOUR_LEG_M;
-/// `Target_Score` of the target a mob holds. The targeting profile's curves are Unknown (study
-/// section 3.2), so the score itself is Unknown; Inferred: a mob holds only a target it picked,
-/// whose score is above 0, and 1 is the top of a utility. Only the prey and goat trees read
-/// the key (Observed: `Target_Score > 0` and `>= 0.05`, four times each). Without it no prey
-/// fled and no goat fought: the live goat `sheep_churro_8` (archetype 748) held a player 35 s
-/// with no move (sim log 2026-11-12 14:32:52 to 14:33:27): its `HighTargetScore` (node 18123)
-/// failed, so the tree fell to its ambient wander.
+/// `Target_Score` of the target a mob holds. The points of its targeting profile do not name the
+/// target retail picks ([`MindState::perceive`]), so the score itself is Unknown; Inferred: a mob
+/// holds only a target it picked, whose score is above 0, and 1 is the top of a utility. Only the
+/// prey and goat trees read the key (Observed: `Target_Score > 0` and `>= 0.05`, four times each).
+/// Without it no prey fled and no goat fought: the live goat `sheep_churro_8` (archetype 748) held
+/// a player 35 s with no move (sim log 2026-11-12 14:32:52 to 14:33:27): its `HighTargetScore`
+/// (node 18123) failed, so the tree fell to its ambient wander.
 const HELD_TARGET_SCORE: f32 = 1.0;
 /// The status effects of a leash reset (Observed: `ResetToHome` and `DistanceLeash` apply
 /// `ResetAI` or `ResetAINoHeal` while the mob walks home).
@@ -1500,16 +1501,19 @@ pub struct RemoteFact {
     pub overwrite: bool,
 }
 
-/// A mob whose tree gave it networked tags (`UpdateNWTags`), as the other trees see it in one
-/// tick. The slices' own `NWTags` are not in the AI data (Unknown), so only these tags exist.
+/// A living mob as the other mobs' trees see it in one tick.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TaggedMob {
+pub struct NearMob {
     /// The mob.
     pub entity: u64,
     /// Where it is.
     pub position: Position,
-    /// Its tags.
+    /// Its networked tags: its slice's, as its tree changed them (`UpdateNWTags`).
     pub tags: Vec<NameId>,
+    /// It has a target.
+    pub in_combat: bool,
+    /// Its health, 0 to 1.
+    pub health_share: f32,
 }
 
 /// The status effects the sim holds on a mob (put there by players, by its tree and by the
@@ -1542,19 +1546,22 @@ impl HeldEffects {
     }
 }
 
-/// The other mobs a tree's remote actions reach in one step: the mob's own entity and the
-/// tagged mobs.
+/// Those a mob's tree can act on in one step, and the mob's own entity.
 #[derive(Debug, Clone, Copy)]
 struct Others<'a> {
     entity: u64,
-    tagged: &'a [TaggedMob],
+    /// The living players near it ([`Surroundings::seen`]).
+    seen: &'a [Seen],
+    /// The living mobs ([`Surroundings::mobs`]).
+    mobs: &'a [NearMob],
 }
 
 impl Others<'_> {
-    /// No other mob (a step of the engine's own actions, the reaction and the death).
+    /// Nobody (a step of the engine's own actions, the reaction and the death).
     const NONE: Others<'static> = Others {
         entity: 0,
-        tagged: &[],
+        seen: &[],
+        mobs: &[],
     };
 }
 
@@ -1596,8 +1603,8 @@ pub struct Surroundings<'a> {
     pub health_share: f32,
     /// Its own entity.
     pub entity: u64,
-    /// The mobs of the sim with networked tags.
-    pub tagged: &'a [TaggedMob],
+    /// The living mobs of the sim that are awake.
+    pub mobs: &'a [NearMob],
     /// The status effects the sim holds on it.
     pub held: Option<&'a HeldEffects>,
     /// The way searches off the tick; `None`: a search runs in the step that asks it.
@@ -1682,7 +1689,7 @@ struct MindState {
     picks: Rng48,
     run_speed_mps: Option<f32>,
     sight_m: Option<f32>,
-    /// Its networked tags (`UpdateNWTags`).
+    /// Its networked tags ([`NearMob::tags`]).
     nw_tags: Vec<NameId>,
     /// The order another mob gave it (`AssignOrder`), the CRC32 the engine key `AI_Order`
     /// holds until it completes it (`CompleteOrder`; Inferred from the trees, which test
@@ -1690,6 +1697,10 @@ struct MindState {
     order: Option<u32>,
     /// The action target trackers it runs, the innermost last (`ActionTargetTrackerDecorator`).
     trackers: Vec<NodeId>,
+    /// The last picks of the nodes with a targeting profile.
+    node_picks: Vec<NodePick>,
+    /// Its action or move that acts on a node's pick; `None`: it acts on its target.
+    aim: Option<Aim>,
     /// The status effects its tree put on it (`true`) or took off it since the last
     /// [`TreeMind::take_status_changes`] (`StatusEffectDecorator`).
     status_changes: Vec<(NameId, bool)>,
@@ -1850,7 +1861,6 @@ impl ReachCheck {
 struct Perceived {
     target: Option<TargetView>,
     nearest_m: f32,
-    candidates: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2411,16 +2421,17 @@ impl MindState {
         }
     }
 
-    /// Where a mob at `at` that flees its target `target`, else where it was last hit, steers
-    /// to ([`MotionKind::Away`]): [`FLEE_AHEAD_M`] on, straight away from it. `None` when it has
-    /// fled past the distance of its ambient vision (none: at once), or has nothing to flee.
+    /// Where a mob at `at` that flees its target at `target_at`, else where it was last hit,
+    /// steers to ([`MotionKind::Away`]): [`FLEE_AHEAD_M`] on, straight away from it. `None` when
+    /// it has fled past the distance of its ambient vision (none: at once), or has nothing to
+    /// flee.
     fn flight_goal(
         &self,
         ai: &MobAi,
         at: Position,
-        target: Option<TargetView>,
+        target_at: Option<Position>,
     ) -> Option<Position> {
-        let from = target.map(|target| target.position).or(self.last_damage)?;
+        let from = target_at.or(self.last_damage)?;
         let far_m = self.vision(ai, false).map_or(0.0, |(_, distance)| distance);
         (at.horizontal_distance(from) < far_m)
             .then(|| ahead(at, yaw_toward(from, at), FLEE_AHEAD_M))
@@ -2433,12 +2444,15 @@ impl MindState {
         })
     }
 
-    /// Picks the target (the targeting profile's curve formula is Unknown, study section 3.2;
-    /// this rule is Inferred): a mob in a leash reset has none (it walks home); a target is kept
-    /// while the mob may see it (the sim's wake radius), and while locked
+    /// Picks the target by a rule of our own (Inferred), not by the points of the slice's
+    /// targeting profile: where the two differ, this rule names the retail target far more often
+    /// (first picks with no damage done: 708 of 1,037 against 117 for the points multiplied and
+    /// 147 summed; `default_ranged` would take the farthest player and retail took the nearest;
+    /// findings `2026-12-24-mob-target-choice.md`). A mob in a leash reset has none (it walks
+    /// home); a target is kept while the mob may see it (the sim's wake radius), and while locked
     /// (`LockTargetSelection`); else the top threat that it may see; else, for a mob that is not
-    /// `passive`, the nearest player in its ambient vision cone (the slice profile: the angle
-    /// from its facing to each side, and its distance).
+    /// `passive`, the nearest player in its ambient vision cone (the slice profile: the angle from
+    /// its facing to each side, and its distance).
     ///
     /// The combat vision distance does not end a chase (Observed, `aggro/chase.py` over the 19
     /// MSQ ledgers, 2026-11-12: of 147 retail mobs that walked home alive, half still ran at the
@@ -2576,18 +2590,7 @@ impl MindState {
             .iter()
             .map(|player| player.position.horizontal_distance(at))
             .fold(f32::INFINITY, f32::min);
-        let candidates = seen
-            .iter()
-            .filter(|player| {
-                combat
-                    .is_none_or(|(_, distance)| player.position.horizontal_distance(at) <= distance)
-            })
-            .count();
-        Perceived {
-            target,
-            nearest_m,
-            candidates: u32::try_from(candidates).unwrap_or(u32::MAX),
-        }
+        Perceived { target, nearest_m }
     }
 
     /// The world view of this state.
@@ -2599,80 +2602,32 @@ impl MindState {
             now_ms,
             passive,
             target: None,
-            candidates: 0,
             health_share: 1.0,
             ground: None,
             picks: Cell::new(self.picks),
+            node_picks: RefCell::new(self.node_picks.clone()),
+            scope: RefCell::new(self.trackers.clone()),
             others: Others::NONE,
-            seen: &[],
             held: None,
         }
     }
 
-    /// The tag filter of the innermost action target tracker it runs: the tracker's
-    /// `TargetTagFilter`, else that of its `ActionTarget`.
-    fn tracker_filter(&self, ai: &MobAi) -> Option<NameId> {
-        let node = *self.trackers.last()?;
-        let NodeKind::ActionTargetTracker { params, .. } = &ai.data().node(node).kind else {
-            return None;
-        };
-        [params.tag_filter, params.target.tag_filter]
-            .into_iter()
-            .find(|tag| !ai.name(*tag).is_empty())
-    }
-
-    /// The other mobs a remote action of the mob at `at` acts on: the tagged mobs of `others`
-    /// (but itself) with the tag of `target`'s `TargetTagFilter`, else of the innermost tracker's,
-    /// nearest first and at most `m_maxTargets` of them when set; target `index` of them inside a
-    /// `ForEachTargetDecorator`, else all of them with `all`, else the nearest. Inferred: the
-    /// targeting profile's curves are Unknown, so the nearest go first; an action with no tag
-    /// takes the mob's players, on which the sim runs no remote action (a player's slice
-    /// triggers and blackboard are Unknown), so it has none.
-    fn remote_targets(
-        &self,
+    /// Whom its action or move acts on now, when that is a node's pick and not its target.
+    fn acted_on(
+        &mut self,
         ai: &MobAi,
         at: Position,
+        now_ms: u64,
         others: Others<'_>,
-        target: Option<&ActionTarget>,
-        all: bool,
-        index: Option<u32>,
-    ) -> Vec<u64> {
-        let own = target
-            .map(|target| target.tag_filter)
-            .filter(|tag| !ai.name(*tag).is_empty());
-        let Some(tag) = own.or_else(|| self.tracker_filter(ai)) else {
-            return Vec::new();
-        };
-        let mut found: Vec<&TaggedMob> = others
-            .tagged
-            .iter()
-            .filter(|mob| mob.entity != others.entity && mob.tags.contains(&tag))
-            .collect();
-        found.sort_by(|a, b| {
-            let (da, db) = (
-                a.position.horizontal_distance(at),
-                b.position.horizontal_distance(at),
-            );
-            da.total_cmp(&db).then(a.entity.cmp(&b.entity))
-        });
-        let max = target
-            .and_then(|target| target.limits.max_targets.number(&NoBoard))
-            .filter(|max| *max > 0.0);
-        if let Some(max) = max {
-            // A handful of targets.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a handful of targets"
-            )]
-            found.truncate(max as usize);
-        }
-        let entities = found.into_iter().map(|mob| mob.entity);
-        match index {
-            Some(index) => entities.skip(index as usize).take(1).collect(),
-            None if all => entities.collect(),
-            None => entities.take(1).collect(),
-        }
+    ) -> Option<Vec<ActedOn>> {
+        let aim = self.aim?;
+        let mut view = self.view(ai, at, now_ms, false);
+        view.others = others;
+        let targets = view.acted_on(aim.node);
+        let (picks, node_picks) = (view.picks.get(), view.node_picks.into_inner());
+        self.picks = picks;
+        self.node_picks = node_picks;
+        targets
     }
 
     /// The tags after `operations` (`UpdateNWTags`: add or remove each tag); `None` when a
@@ -2697,8 +2652,17 @@ impl MindState {
         Some(tags)
     }
 
-    /// Fires the damage, ranged and spell windows of mob `entity` that are due at `now_ms`.
-    fn fire_windows(&mut self, ai: &MobAi, entity: u64, now_ms: u64, thought: &mut Thought) {
+    /// Fires the damage, ranged and spell windows of mob `entity` that are due at `now_ms`: each
+    /// at every one of `acted_on`, else at its target. A damage window hits no ally: an action
+    /// that acts on one (a leap to the middle of the arena) strikes the mob's target.
+    fn fire_windows(
+        &mut self,
+        ai: &MobAi,
+        entity: u64,
+        now_ms: u64,
+        acted_on: Option<&[ActedOn]>,
+        thought: &mut Thought,
+    ) {
         let (due, later): (Vec<Window>, Vec<Window>) = self
             .windows
             .iter()
@@ -2708,16 +2672,49 @@ impl MindState {
             return;
         };
         let table = arch.damage_table_id.map(|table| ai.name(table).to_owned());
-        let target = self.target.zip(self.target_at);
+        let own = self.target.zip(self.target_at);
+        let placed = |targets: &[ActedOn]| -> Vec<(u64, Position)> {
+            targets
+                .iter()
+                .map(|target| (target.entity, target.position))
+                .collect()
+        };
+        let cast_at = acted_on.map_or_else(|| own.into_iter().collect(), placed);
+        let foes = acted_on.filter(|targets| !targets.iter().any(|target| target.ally));
+        // With no target of its own, its structure attack strikes its objective.
+        let struck = foes.map_or_else(
+            || {
+                own.or_else(|| {
+                    self.attack_objective
+                        .map(|(objective, place)| (objective, place.root))
+                })
+                .into_iter()
+                .collect()
+            },
+            placed,
+        );
         for window in due {
             match window.act {
-                WindowAct::Cast(cast) => thought.casts.push(SpellCast {
-                    spell: ai.name(cast.spell).to_owned(),
-                    target,
-                    aim: cast.aim,
-                    speed_mps: cast.speed_mps,
-                    table: table.clone(),
-                }),
+                WindowAct::Cast(cast) => {
+                    let spell = |target| SpellCast {
+                        spell: ai.name(cast.spell).to_owned(),
+                        target,
+                        aim: cast.aim,
+                        speed_mps: cast.speed_mps,
+                        table: table.clone(),
+                    };
+                    // A spell that opens on the mob opens once.
+                    let aimed_at = if cast.aim { cast_at.len() } else { 1 };
+                    if cast_at.is_empty() {
+                        thought.casts.push(spell(None));
+                    }
+                    thought.casts.extend(
+                        cast_at
+                            .iter()
+                            .take(aimed_at)
+                            .map(|target| spell(Some(*target))),
+                    );
+                }
                 WindowAct::Strike {
                     row,
                     reach,
@@ -2725,16 +2722,11 @@ impl MindState {
                     open_ms,
                     hit,
                 } => {
-                    // With no target of its own, its structure attack strikes its objective.
-                    let struck = target.or_else(|| {
-                        self.attack_objective
-                            .map(|(objective, place)| (objective, place.root))
-                    });
-                    let (Some((target, target_at)), Some(table)) = (struck, &table) else {
+                    let Some(table) = table.as_ref().filter(|_| !struck.is_empty()) else {
                         tracing::debug!(
                             mob = entity,
                             attack = ai.name(row),
-                            reason = if struck.is_none() {
+                            reason = if struck.is_empty() {
                                 "no target"
                             } else {
                                 "no damage table"
@@ -2743,28 +2735,31 @@ impl MindState {
                         );
                         continue;
                     };
-                    thought.hits.push(WindowHit {
-                        target,
-                        target_at,
-                        strike: Strike {
-                            table: table.clone(),
-                            row: ai.name(row).to_owned(),
-                            weapon: arch.weapon_item.map(|item| ai.name(item).to_owned()),
-                            reach,
-                            ranged: ranged.map(|ranged| RangedClip {
-                                attack: ai.name(ranged.attack).to_owned(),
-                                slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
-                                lead: ranged.lead,
-                                lead_max_rad: ranged.lead_max_rad,
-                                speed_mps: ranged.speed_mps,
-                            }),
-                            open_until_ms: (open_ms > 0).then(|| now_ms.saturating_add(open_ms)),
-                            hit: hit.map(|(swing, key)| SwingHit {
-                                swing,
-                                key: ai.name(key).to_lowercase(),
-                            }),
-                        },
-                    });
+                    let strike = Strike {
+                        table: table.clone(),
+                        row: ai.name(row).to_owned(),
+                        weapon: arch.weapon_item.map(|item| ai.name(item).to_owned()),
+                        reach,
+                        ranged: ranged.map(|ranged| RangedClip {
+                            attack: ai.name(ranged.attack).to_owned(),
+                            slice: ranged.slice.map(|slice| ai.name(slice).to_lowercase()),
+                            lead: ranged.lead,
+                            lead_max_rad: ranged.lead_max_rad,
+                            speed_mps: ranged.speed_mps,
+                        }),
+                        open_until_ms: (open_ms > 0).then(|| now_ms.saturating_add(open_ms)),
+                        hit: hit.map(|(swing, key)| SwingHit {
+                            swing,
+                            key: ai.name(key).to_lowercase(),
+                        }),
+                    };
+                    thought
+                        .hits
+                        .extend(struck.iter().map(|(target, target_at)| WindowHit {
+                            target: *target,
+                            target_at: *target_at,
+                            strike: strike.clone(),
+                        }));
                 }
             }
         }
@@ -3015,7 +3010,7 @@ impl MindState {
         ai: &MobAi,
         brain: &mut Brain,
         at: &mut Position,
-        target: Option<TargetView>,
+        target_at: Option<Position>,
         around: &Surroundings<'_>,
         dt_s: f32,
     ) {
@@ -3039,9 +3034,9 @@ impl MindState {
                 .shown
                 .and_then(|shown| ai.cage_action(shown.action))
                 .and_then(|action| action.facing);
-            let toward = match (facing, target) {
-                (Some(FacingMode::AngleToTarget), Some(target)) => {
-                    Some(yaw_toward(*at, target.position))
+            let toward = match (facing, target_at) {
+                (Some(FacingMode::AngleToTarget), Some(target_at)) => {
+                    Some(yaw_toward(*at, target_at))
                 }
                 _ => self.motion_goal().map(|goal| yaw_toward(*at, goal)),
             };
@@ -3064,7 +3059,7 @@ impl MindState {
             speed_mps: self.speed_mps,
         };
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
-        let flight = self.flight_goal(ai, *at, target);
+        let flight = self.flight_goal(ai, *at, target_at);
         // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         let mut short_of_point = false;
         let outcome = match &mut motion.kind {
@@ -3078,20 +3073,20 @@ impl MindState {
                 goal,
                 repath_m,
                 around: picker,
-            } => match target {
+            } => match target_at {
                 None => Some(MotionOutcome::Failed),
-                Some(target) => {
+                Some(target_at) => {
                     let stale = goal.is_none_or(|(_, picked_at)| {
-                        picked_at.horizontal_distance(target.position) > *repath_m
+                        picked_at.horizontal_distance(target_at) > *repath_m
                     });
                     if stale {
                         let picked = picker
                             .and_then(|picker| picker.params(ai, self.archetype))
                             .and_then(|params| {
-                                self.pick_around(ai, *at, target.position, params, around.ground)
+                                self.pick_around(ai, *at, target_at, params, around.ground)
                             })
-                            .unwrap_or(target.position);
-                        *goal = Some((picked, target.position));
+                            .unwrap_or(target_at);
+                        *goal = Some((picked, target_at));
                     }
                     goal.and_then(|(point, _)| {
                         steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
@@ -3104,12 +3099,12 @@ impl MindState {
                 left,
                 until_ms,
                 facing,
-            } => match target {
+            } => match target_at {
                 None => Some(MotionOutcome::Failed),
                 Some(_) if now_ms >= *until_ms => Some(MotionOutcome::Arrived),
-                Some(target) => {
+                Some(target_at) => {
                     mover.strafe_around(
-                        target.position,
+                        target_at,
                         *ideal_m,
                         *left,
                         (&motion.steering, *facing),
@@ -3121,12 +3116,12 @@ impl MindState {
             MotionKind::Flight {
                 goal,
                 around: picker,
-            } => match target {
+            } => match target_at {
                 None => Some(MotionOutcome::Failed),
-                Some(target) => {
+                Some(target_at) => {
                     if goal.is_none() {
                         *goal = picker.params(ai, self.archetype).and_then(|params| {
-                            self.pick_around(ai, *at, target.position, params, around.ground)
+                            self.pick_around(ai, *at, target_at, params, around.ground)
                         });
                     }
                     match *goal {
@@ -3138,7 +3133,7 @@ impl MindState {
                     }
                 }
             },
-            MotionKind::Away => match (target, self.last_damage) {
+            MotionKind::Away => match (target_at, self.last_damage) {
                 (None, None) => Some(MotionOutcome::Failed),
                 _ => match flight {
                     None => Some(MotionOutcome::Arrived),
@@ -3151,13 +3146,7 @@ impl MindState {
         };
         // A move stops at its target's body and at the players' bodies: a run to the target
         // arrives there.
-        let stop = self.clear_of(
-            *at,
-            mover.position,
-            target.map(|target| target.position),
-            around.seen,
-            mover.yaw,
-        );
+        let stop = self.clear_of(*at, mover.position, target_at, around.seen, mover.yaw);
         let outcome = if stop == mover.position {
             outcome
         } else {
@@ -3440,9 +3429,14 @@ impl TreeMind {
                 picks: Rng48::new(seed.rotate_left(1)),
                 run_speed_mps: spawn_ai.and_then(|overrides| overrides.run_speed_mps),
                 sight_m: spawn_ai.and_then(|overrides| overrides.sight_m),
-                nw_tags: Vec::new(),
+                nw_tags: ai
+                    .arch(archetype)
+                    .map(|arch| arch.nw_tags.clone())
+                    .unwrap_or_default(),
                 order: None,
                 trackers: Vec::new(),
+                node_picks: Vec::new(),
+                aim: None,
                 status_changes: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
@@ -4029,7 +4023,7 @@ impl TreeMind {
         &self.brain
     }
 
-    /// Its networked tags (`UpdateNWTags`).
+    /// Its networked tags ([`NearMob::tags`]).
     pub fn nw_tags(&self) -> &[NameId] {
         &self.state.nw_tags
     }
@@ -4259,6 +4253,8 @@ impl TreeMind {
         state.target = None;
         state.threat.clear();
         state.trackers.clear();
+        state.node_picks.clear();
+        state.aim = None;
     }
 
     /// Whether the mind has work at `now_ms`: its tick, a damage window or the end of a
@@ -4324,8 +4320,15 @@ impl TreeMind {
         if had.is_none() && !shared {
             thought.acquired = self.state.target;
         }
+        let others = Others {
+            entity: around.entity,
+            seen: around.seen,
+            mobs: around.mobs,
+        };
+        self.state.drop_old_picks(now_ms);
+        let acted_on = self.state.acted_on(ai, *at, now_ms, others);
         self.state
-            .fire_windows(ai, around.entity, now_ms, &mut thought);
+            .fire_windows(ai, around.entity, now_ms, acted_on.as_deref(), &mut thought);
         if now_ms < self.state.next_tick_ms {
             return thought;
         }
@@ -4339,42 +4342,41 @@ impl TreeMind {
         let dt_s = dt_ms as f32 / MS_PER_S;
         // Inferred: a root (`NoDodge`: the roots and tethers) holds the mob where it stands; it
         // still turns and attacks.
-        let target_at = perceived.target.map(|target| target.position);
+        let target_at = match &acted_on {
+            Some(targets) => targets.first().map(|target| target.position),
+            None => perceived.target.map(|target| target.position),
+        };
         if control.may_dodge() {
             self.state
-                .move_and_turn(ai, &mut self.brain, at, perceived.target, around, dt_s);
+                .move_and_turn(ai, &mut self.brain, at, target_at, around, dt_s);
             self.state
                 .home_in(ai, at, target_at, around.seen, around.ground, now_ms, false);
             // A run that got to its target strikes now: the tree's next action starts in this
             // step and takes the windows of the run away.
             self.state
-                .fire_windows(ai, around.entity, now_ms, &mut thought);
+                .fire_windows(ai, around.entity, now_ms, acted_on.as_deref(), &mut thought);
         } else {
             self.state.speed_mps = 0.0;
             self.state
                 .home_in(ai, at, target_at, around.seen, around.ground, now_ms, true);
         }
-        let others = Others {
-            entity: around.entity,
-            tagged: around.tagged,
-        };
         // A plan that ends at once after an action of the sim is planned again after the
         // action ([`Brain::tick`]).
         for _ in 0..MAX_PLANS_PER_TICK {
             let mut out = Vec::new();
-            let (picks, again) = {
+            let (picks, node_picks, again) = {
                 let mut view = self.state.view(ai, *at, now_ms, passive);
+                view.scope = RefCell::default();
                 view.target = perceived.target;
-                view.candidates = perceived.candidates;
                 view.health_share = around.health_share;
                 view.ground = Some(around.ground);
                 view.others = others;
-                view.seen = around.seen;
                 view.held = around.held;
                 let again = self.brain.tick(&ai.runtime, &view, &mut out);
-                (view.picks.get(), again)
+                (view.picks.get(), view.node_picks.into_inner(), again)
             };
             self.state.picks = picks;
+            self.state.node_picks = node_picks;
             self.apply(ai, *at, now_ms, out, &mut thought, others);
             if !again {
                 break;
@@ -4545,6 +4547,7 @@ impl TreeMind {
                 } => {
                     self.log_decision(ai, others.entity, at, node, task);
                     let tags = self.brain.tags();
+                    self.state.start_aim(ai.data(), slot, node);
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, now_ms);
                     let turn = || self.state.picks.unit();
@@ -4563,6 +4566,7 @@ impl TreeMind {
                     }
                 }
                 Command::EndTask { slot } => {
+                    self.state.end_aim(slot);
                     if self.state.task_slot == Some(slot) {
                         self.state.end_attack();
                         self.state.turn = None;
@@ -4652,6 +4656,12 @@ impl TreeMind {
                         steering,
                         to_waypoint,
                     });
+                    // A point around the target (`PositionType::Target`) follows the mob's own.
+                    if around_target {
+                        self.state.aim = None;
+                    } else {
+                        self.state.start_aim(ai.data(), slot, node);
+                    }
                     self.log_decision(ai, others.entity, at, node, task);
                     self.state.show(ai, slot, task, now_ms);
                     let moved = self
@@ -4731,9 +4741,11 @@ impl TreeMind {
                         steering,
                         to_waypoint: false,
                     });
+                    self.state.start_aim(ai.data(), slot, node);
                     self.state.show(ai, slot, task, now_ms);
                 }
                 Command::StopMotion { slot } => {
+                    self.state.end_aim(slot);
                     if self.state.motion.is_some_and(|motion| motion.slot == slot) {
                         self.state.stop_moving();
                     }
@@ -4783,16 +4795,10 @@ impl TreeMind {
                     NodeKind::TriggerRemoteEntity {
                         trigger,
                         all_targets,
-                        target,
+                        ..
                     } => {
-                        let targets = self.state.remote_targets(
-                            ai,
-                            at,
-                            others,
-                            Some(target),
-                            *all_targets,
-                            target_index,
-                        );
+                        let view = self.acting_view(ai, at, now_ms, others, node);
+                        let targets = view.remote_targets(*all_targets, target_index);
                         thought
                             .remote_triggers
                             .extend(targets.into_iter().map(|mob| (mob, *trigger)));
@@ -4801,26 +4807,17 @@ impl TreeMind {
                         fact,
                         value,
                         overwrite,
-                        target,
+                        ..
                     } => {
-                        let value = {
-                            let view = self.state.view(ai, at, now_ms, passive);
-                            self.brain.resolve(&ai.runtime, &view, value)
-                        };
+                        let view = self.acting_view(ai, at, now_ms, others, node);
+                        let value = self.brain.resolve(&ai.runtime, &view, value);
                         let (Some(key), Some(value)) = (ai.data().key(ai.name(*fact)), value)
                         else {
                             continue;
                         };
                         // Inferred: the node names no `UseAllAvailableTargets`; it sets the fact
                         // on every target.
-                        let targets = self.state.remote_targets(
-                            ai,
-                            at,
-                            others,
-                            Some(target),
-                            true,
-                            target_index,
-                        );
+                        let targets = view.remote_targets(true, target_index);
                         thought
                             .remote_facts
                             .extend(targets.into_iter().map(|mob| RemoteFact {
@@ -4833,9 +4830,8 @@ impl TreeMind {
                     NodeKind::AssignOrder { order } => {
                         // Inferred: the node names no target; the order goes to every action
                         // target of its tracker.
-                        let targets =
-                            self.state
-                                .remote_targets(ai, at, others, None, true, target_index);
+                        let view = self.acting_view(ai, at, now_ms, others, node);
+                        let targets = view.remote_targets(true, target_index);
                         thought
                             .orders
                             .extend(targets.into_iter().map(|mob| (mob, *order)));
@@ -4863,7 +4859,7 @@ impl TreeMind {
                     );
                     thought.encounter_events.push(event);
                 }
-                Command::TrackActionTargets(Some(tracker)) => self.state.trackers.push(tracker),
+                Command::TrackActionTargets(Some(tracker)) => self.state.start_tracker(tracker),
                 Command::TrackActionTargets(None) => {
                     self.state.trackers.pop();
                 }
@@ -4871,6 +4867,26 @@ impl TreeMind {
                 Command::Tag { .. } => {}
             }
         }
+    }
+
+    /// The world as the remote action `node` reads it: its targets are those of the node, else of
+    /// its tracker.
+    fn acting_view<'a>(
+        &'a self,
+        ai: &'a MobAi,
+        at: Position,
+        now_ms: u64,
+        others: Others<'a>,
+        node: NodeId,
+    ) -> View<'a> {
+        let mut view = self.state.view(ai, at, now_ms, self.passive(ai));
+        view.others = others;
+        view.scope = RefCell::new(
+            picking_node(ai.data(), node, &self.state.trackers)
+                .into_iter()
+                .collect(),
+        );
+        view
     }
 
     /// Runs the slice triggers named `trigger` of the mob's archetype: each joins `thought`.
@@ -5165,15 +5181,17 @@ struct View<'a> {
     now_ms: u64,
     passive: bool,
     target: Option<TargetView>,
-    candidates: u32,
     health_share: f32,
     ground: Option<&'a (dyn Ground + Sync)>,
     /// The random numbers of position picks (the tree's own draws are in its brain).
     picks: Cell<Rng48>,
-    /// The other mobs its remote actions reach.
+    /// The last picks of its nodes with a targeting profile.
+    node_picks: RefCell<Vec<NodePick>>,
+    /// The nodes with a targeting profile around the place the tree is at, the innermost last
+    /// ([`World::scope_targets`]).
+    scope: RefCell<Vec<NodeId>>,
+    /// Those its actions can act on.
     others: Others<'a>,
-    /// The living players near it ([`Surroundings::seen`]).
-    seen: &'a [Seen],
     /// The status effects the sim holds on it.
     held: Option<&'a HeldEffects>,
 }
@@ -5274,6 +5292,18 @@ impl World for View<'_> {
             // The engine's leash: the fallback of a mob whose data gives none; else the slice
             // config and the trees' literals hold it.
             EngineKey::CombatLeashDistance => Value::Float(state.chase_fallback_m?),
+            EngineKey::ActionTargetPos => vec3(self.action_targets()?.first()?.position),
+            EngineKey::ActionTargetDist => {
+                let target = *self.action_targets()?.first()?;
+                Value::Float(target.position.horizontal_distance(self.at))
+            }
+            EngineKey::ActionTargetAngle => {
+                let target = *self.action_targets()?.first()?;
+                Value::Float(yaw_gap(state.yaw, yaw_toward(self.at, target.position)).to_degrees())
+            }
+            EngineKey::ActionTargetCount => {
+                Value::Int(i64::try_from(self.action_targets()?.len()).unwrap_or(i64::MAX))
+            }
             _ => return None,
         })
     }
@@ -5302,9 +5332,12 @@ impl World for View<'_> {
         let state = self.state;
         let at = match of {
             PositionType::Own => self.at,
-            PositionType::Target | PositionType::LastKnownTarget | PositionType::ActionTarget => {
-                self.target?.position
-            }
+            PositionType::Target | PositionType::LastKnownTarget => self.target?.position,
+            // Outside of a node that picks, an action is for the mob's own target.
+            PositionType::ActionTarget => match self.action_targets() {
+                Some(targets) => targets.first()?.position,
+                None => self.target?.position,
+            },
             PositionType::SpawnPosition => state.spawn,
             PositionType::LastDamagePosition => state.last_damage?,
             PositionType::WaypointPosition => state.route.as_ref()?.waypoint_pos()?,
@@ -5320,25 +5353,19 @@ impl World for View<'_> {
         Some(point_of(at))
     }
 
-    fn action_targets(&self, params: &TrackerParams) -> u32 {
-        // Inferred: without a tag (or with `Player`), the players the mob could take as targets
-        // within its combat vision (the targeting profile's curves are Unknown); with another
-        // tag, the other mobs that carry it.
-        let tag = [params.tag_filter, params.target.tag_filter]
-            .into_iter()
-            .find(|tag| !self.ai.name(*tag).is_empty());
-        match tag {
-            Some(tag) if self.ai.name(tag) != PLAYER_TAG => {
-                let others = self.others;
-                let tagged = others
-                    .tagged
-                    .iter()
-                    .filter(|mob| mob.entity != others.entity && mob.tags.contains(&tag))
-                    .count();
-                u32::try_from(tagged).unwrap_or(u32::MAX)
+    fn scope_targets(&self, node: Option<NodeId>) {
+        let mut scope = self.scope.borrow_mut();
+        match node {
+            Some(node) => scope.push(node),
+            None => {
+                scope.pop();
             }
-            _ => self.candidates,
         }
+    }
+
+    fn finds_targets(&self) -> bool {
+        self.action_targets()
+            .is_none_or(|targets| !targets.is_empty())
     }
 
     fn entity_query(&self, params: &EntityQueryParams, board: &dyn Blackboard) -> bool {
@@ -5379,13 +5406,14 @@ impl World for View<'_> {
         let found = if !wants_alive {
             0
         } else if tag.is_empty() || tag == PLAYER_TAG {
-            self.seen
+            self.others
+                .seen
                 .iter()
                 .filter(|player| within(player.position))
                 .count()
         } else {
             self.others
-                .tagged
+                .mobs
                 .iter()
                 .filter(|mob| {
                     mob.entity != self.others.entity
@@ -5404,12 +5432,8 @@ impl World for View<'_> {
     }
 
     fn entities_with_tag(&self, tag: &str) -> u32 {
-        // Only the tags trees gave (`UpdateNWTags`) are known: the slices' own `NWTags` are not
-        // in the AI data (Unknown).
         let tagged = self
-            .others
-            .tagged
-            .iter()
+            .mobs_in_reach()
             .filter(|mob| mob.tags.iter().any(|own| self.ai.name(*own) == tag))
             .count();
         u32::try_from(tagged).unwrap_or(u32::MAX)
@@ -5417,20 +5441,17 @@ impl World for View<'_> {
 
     fn can_act(&self, kind: &NodeKind, target_index: Option<u32>) -> bool {
         let state = self.state;
-        let reaches = |target: Option<&ActionTarget>| {
-            !state
-                .remote_targets(self.ai, self.at, self.others, target, true, target_index)
-                .is_empty()
-        };
         match kind {
             NodeKind::ExecuteSpawn { .. }
             | NodeKind::TriggerEntity { .. }
             | NodeKind::SelectWaypoint => true,
-            NodeKind::TriggerRemoteEntity { target, .. } => reaches(Some(target)),
-            NodeKind::SetRemoteFact { fact, target, .. } => {
-                self.ai.data().key(self.ai.name(*fact)).is_some() && reaches(Some(target))
+            NodeKind::SetRemoteFact { fact, .. } => {
+                self.ai.data().key(self.ai.name(*fact)).is_some()
+                    && self.reaches(kind, target_index)
             }
-            NodeKind::AssignOrder { .. } => reaches(None),
+            NodeKind::TriggerRemoteEntity { .. } | NodeKind::AssignOrder { .. } => {
+                self.reaches(kind, target_index)
+            }
             NodeKind::CompleteOrder => state.order.is_some(),
             NodeKind::UpdateNwTags { main, operations } => state
                 .tags_after(std::iter::once(main).chain(operations))
@@ -5560,6 +5581,9 @@ pub mod test_support {
         FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity, TagEffect, Vision,
     };
     use nw_ai::node::PositionType;
+    use nw_ai::targeting::{
+        Curve, CurveForm, SelectionLimits, TargetInput, TargetSelectionMethod, TargetingProfile,
+    };
     use nw_ai::value::{CompareOp, Value};
     use nw_content::player_attacks::Flight;
     use nw_formats::objectstream::lowercase_crc32;
@@ -6012,6 +6036,71 @@ pub mod test_support {
         test_ai_with(test_ai_data(), vitals_ids)
     }
 
+    /// A curve over 0..1 of a targeting profile, with `[slope, exponent, x, y]`.
+    pub fn test_curve(
+        input: TargetInput,
+        form: CurveForm,
+        [slope, exponent, x_intercept, y_intercept]: [f32; 4],
+        input_limits: [f32; 2],
+    ) -> Curve {
+        Curve {
+            input,
+            form,
+            slope,
+            exponent,
+            x_intercept,
+            y_intercept,
+            input_limits,
+            output_limits: [0.0, 1.0],
+            scale: 1.0,
+        }
+    }
+
+    /// Adds the profile of `method` and `curves`, one target and no tag, to `data`.
+    pub fn profile_in(
+        data: &mut AiData,
+        method: TargetSelectionMethod,
+        curves: Vec<Curve>,
+    ) -> [u8; super::ASSET_ID_LEN] {
+        let count = u8::try_from(data.targeting_profiles.len()).expect("a few profiles");
+        let asset = [count + 1; super::ASSET_ID_LEN];
+        data.targeting_profiles.push(TargetingProfile {
+            asset,
+            path: 0,
+            curves,
+            method,
+            limits: SelectionLimits {
+                min: 1,
+                max: 1,
+                top_exclude: 0,
+            },
+            tag_filters: Vec::new(),
+        });
+        asset
+    }
+
+    /// `spellcurves/nearest_target.curveconfiglist`, build 25810808: the nearest ally.
+    pub fn nearest_ally_in(data: &mut AiData) -> [u8; super::ASSET_ID_LEN] {
+        profile_in(
+            data,
+            TargetSelectionMethod::HighestScore,
+            vec![
+                test_curve(
+                    TargetInput::VisualProximity,
+                    CurveForm::Power,
+                    [-1.0, 1.0, 0.0, 1.0],
+                    [1.0, 100.0],
+                ),
+                test_curve(
+                    TargetInput::TargetAllegiance,
+                    CurveForm::Threshold,
+                    [0.0, 1.0, 1.0, 0.0],
+                    [0.0, 1.0],
+                ),
+            ],
+        )
+    }
+
     /// The AI of `data` with the retail tick rates; the mobs of `vitals_ids` show the test
     /// slice.
     pub fn test_ai_with(data: AiData, vitals_ids: &[&str]) -> MobAi {
@@ -6028,12 +6117,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_ai::data::{FragmentLength, ProcWindow};
+    use nw_ai::node::{ActionTarget, AssetRef, TrackerParams};
+    use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
     use nw_sim_core::test_support::FlatGround;
     use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
     use nw_world::records::SpawnAi as DesignSpawn;
 
-    use super::test_support::{TEST_ASSET, test_ai, test_ai_data};
+    use super::test_support::{TEST_ASSET, nearest_ally_in, test_ai, test_ai_data};
     use super::*;
 
     const GROUND_Z: f32 = 10.0;
@@ -6634,7 +6725,7 @@ mod tests {
             ground: &TwoWalls,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -6681,7 +6772,7 @@ mod tests {
             ground: &TwoWalls,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: Some(&pool),
         };
@@ -6746,7 +6837,7 @@ mod tests {
             ground: &Walled,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: Some(&pool),
         };
@@ -6799,7 +6890,7 @@ mod tests {
             ground: &TwoWalls,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -6968,7 +7059,7 @@ mod tests {
                     ground: &ground,
                     health_share: 1.0,
                     entity: 1,
-                    tagged: &[],
+                    mobs: &[],
                     held: None,
                     paths: None,
                 };
@@ -7423,7 +7514,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -7518,11 +7609,11 @@ mod tests {
         NodeId::try_from(data.nodes.len() - 1).expect("node id")
     }
 
-    /// An `ActionTarget` of tag `tag` and no limits.
-    fn tagged_target(tag: NameId) -> ActionTarget {
+    /// An `ActionTarget` of tag `tag`, profile `profile` and no limits.
+    fn action_target(tag: NameId, profile: Option<[u8; ASSET_ID_LEN]>) -> ActionTarget {
         let unset = Param::literal(Value::Int(-1));
         ActionTarget {
-            profile: None,
+            profile: profile.map(|guid| AssetRef { guid, hint: None }),
             tag_filter: tag,
             limits: nw_ai::node::TargetLimits {
                 min_targets: unset,
@@ -7534,27 +7625,32 @@ mod tests {
     }
 
     /// The mob of entity `entity` at `metres` east of `START` with tag `tag`.
-    fn tagged_mob(entity: u64, metres: f32, tag: NameId) -> TaggedMob {
-        TaggedMob {
+    fn tagged_mob(entity: u64, metres: f32, tag: NameId) -> NearMob {
+        NearMob {
             entity,
             position: east(metres),
             tags: vec![tag],
+            in_combat: false,
+            health_share: 1.0,
         }
     }
 
     /// A `TriggerRemoteEntity` (retail `tendril_leviathan_base` `TurnOnMarker`) runs the slice
-    /// trigger on the tagged mobs, the nearest alone without `UseAllAvailableTargets`; with no
-    /// tagged mob the sim cannot run it, so the node fails.
+    /// trigger on the tagged mobs its profile picks (`nearest_target`, build 25810808), the first
+    /// alone without `UseAllAvailableTargets`; with no tagged mob the sim cannot run it, so the
+    /// node fails.
     #[test]
     fn a_remote_trigger_goes_to_the_tagged_mobs_and_fails_without_one() {
         const OWN: u64 = 1;
         let mut data = test_ai_data();
         let trigger = name_in(&mut data, "TurnOnMarker");
         let tag = name_in(&mut data, "Tendril");
+        let profile = nearest_ally_in(&mut data);
+        data.targeting_profiles[0].limits.max = NO_LIMIT;
         let kind = |all_targets| NodeKind::TriggerRemoteEntity {
             trigger,
             all_targets,
-            target: tagged_target(tag),
+            target: action_target(tag, Some(profile)),
         };
         let one = node_in(&mut data, kind(false));
         let all = node_in(&mut data, kind(true));
@@ -7567,16 +7663,21 @@ mod tests {
         ];
         let others = Others {
             entity: OWN,
-            tagged: &tagged,
+            seen: &[],
+            mobs: &tagged,
+        };
+        // The planner asks inside the node's scope.
+        let acts = |view: &View<'_>, node: NodeId| {
+            view.scope_targets(Some(node));
+            let acts = view.can_act(&ai.data().node(node).kind, None);
+            view.scope_targets(None);
+            acts
         };
         {
             let mut view = mind.state.view(&ai, START, 0, false);
-            assert!(
-                !view.can_act(&ai.data().node(one).kind, None),
-                "no mob near"
-            );
+            assert!(!acts(&view, one), "no mob near");
             view.others = others;
-            assert!(view.can_act(&ai.data().node(one).kind, None));
+            assert!(acts(&view, one));
         }
         let mut thought = Thought::default();
         let action = |node| Command::Action {
@@ -7645,7 +7746,7 @@ mod tests {
         };
         let passes = |seen: &[Seen], radius: f32| {
             let mut view = mind.state.view(&ai, START, 0, false);
-            view.seen = seen;
+            view.others.seen = seen;
             view.entity_query(&query(radius), &NoBoard)
         };
         assert!(
@@ -7685,6 +7786,28 @@ mod tests {
                 operations: Vec::new(),
             },
         );
+        let unset = Param::literal(Value::Int(-1));
+        let profile = nearest_ally_in(&mut data);
+        let tracker = node_in(
+            &mut data,
+            NodeKind::ActionTargetTracker {
+                params: Box::new(TrackerParams {
+                    target: action_target(ready, None),
+                    evaluation_ms: unset,
+                    profile: Some(AssetRef {
+                        guid: profile,
+                        hint: None,
+                    }),
+                    tag_filter: ready,
+                    min_targets: unset,
+                    max_targets: unset,
+                    top_exclude: unset,
+                    all_valid_targets: false,
+                    range_behavior: unset,
+                }),
+                child: None,
+            },
+        );
         let strict_kind = NodeKind::UpdateNwTags {
             main: add(true),
             operations: Vec::new(),
@@ -7713,22 +7836,12 @@ mod tests {
         let mut view = other.state.view(&ai, START, 0, false);
         view.others = Others {
             entity: 6,
-            tagged: &tagged,
+            seen: &[],
+            mobs: &tagged,
         };
         assert_eq!(view.entities_with_tag("BurstReady"), 1);
-        let unset = Param::literal(Value::Int(-1));
-        let tracker = TrackerParams {
-            target: tagged_target(0),
-            evaluation_ms: unset,
-            profile: None,
-            tag_filter: ready,
-            min_targets: unset,
-            max_targets: unset,
-            top_exclude: unset,
-            all_valid_targets: false,
-            range_behavior: unset,
-        };
-        assert_eq!(view.action_targets(&tracker), 1);
+        view.scope_targets(Some(tracker));
+        assert!(view.finds_targets());
     }
 
     /// An order another tree gives (`AssignOrder`) is the `AI_Order` engine key until the mob
@@ -7794,7 +7907,7 @@ mod tests {
         let view = mind.state.view(&ai, START, 0, false);
         let unset = Param::literal(Value::Int(-1));
         let projectile = NodeKind::SpawnProjectile(Box::new(nw_ai::node::ProjectileParams {
-            target: tagged_target(0),
+            target: action_target(0, None),
             target_pos: unset,
             use_all_available_targets: true,
             min_targets_per_shot: unset,
@@ -7873,7 +7986,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -7964,7 +8077,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -8068,7 +8181,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -8168,7 +8281,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -8309,7 +8422,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         };
@@ -8369,7 +8482,7 @@ mod tests {
                 ground: &ground,
                 health_share: 1.0,
                 entity: 1,
-                tagged: &[],
+                mobs: &[],
                 held,
                 paths: None,
             };
@@ -8403,7 +8516,7 @@ mod tests {
             ground: &ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held,
             paths: None,
         };
@@ -8523,7 +8636,7 @@ mod tests {
             ground,
             health_share: 1.0,
             entity: 1,
-            tagged: &[],
+            mobs: &[],
             held: None,
             paths: None,
         }
