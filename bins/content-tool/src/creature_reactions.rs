@@ -322,6 +322,8 @@ impl ReactionTables {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::mannequin::GridAction;
+
     use super::*;
 
     const TABLE_PATH: &str = "characters/test/testreactiontableharness.actionlist";
@@ -346,6 +348,18 @@ mod tests {
 
     fn list(tests: &str) -> ActionList {
         ActionList::parse(&list_text(tests)).expect("list")
+    }
+
+    /// A grid's list whose alias map names `action`.
+    fn grid_list(action: &str) -> GridList {
+        GridList {
+            path: format!("Characters\\Test\\test_{action}.actionlist"),
+            aliased: vec![GridAction {
+                name: action.to_owned(),
+                ..GridAction::default()
+            }],
+            ..GridList::default()
+        }
     }
 
     /// The type branch of `boar_reaction.actionlist`, the level test of the corvid's and the

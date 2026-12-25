@@ -1788,6 +1788,15 @@ mod tests {
 
     #[test]
     fn the_files_give_the_retail_tutorial_entries_and_tags() {
+        // the power levels that play `r_R1`, `r_R2` and `r_R3`
+        const WEAK_LEVEL: usize = 1;
+        const LIGHT_LEVEL: usize = 2;
+        const HEAVY_LEVEL: usize = 3;
+        let fronts = |creature: &Animations, levels: [usize; 2]| {
+            let reels = creature.reactions?;
+            let [first, second] = levels.map(|level| reels.plain[level].map(|own| own.front));
+            Some((first?, second?))
+        };
         // The retail values (mob-animation note, sections 3.4 and 4; creature-animation note,
         // sections 1 to 5).
         let sailor = sailor();
@@ -1798,9 +1807,7 @@ mod tests {
         assert_eq!(sailor.attack, entry(109, 71, 0x85));
         assert_eq!(sailor.death, entry(99, 46, 0xa5));
         assert_eq!(
-            sailor
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&sailor, [LIGHT_LEVEL, WEAK_LEVEL]),
             Some((entry(16, 39, 0x6a), entry(12, 39, 0xab)))
         );
         assert_eq!(sailor.alert, Some(entry(2, 2, 0x85)));
@@ -1821,9 +1828,7 @@ mod tests {
             assert_eq!(legion.attack, entry(39, 2, 0x3e));
             assert_eq!(legion.death, entry(151, 50, 0x40));
             assert_eq!(
-                legion
-                    .reactions
-                    .map(|(light, heavy)| (light.front, heavy.front)),
+                fronts(&legion, [LIGHT_LEVEL, HEAVY_LEVEL]),
                 Some((entry(110, 32, 0x96), entry(114, 32, 0x0d)))
             );
             assert_eq!(legion.alert, Some(entry(7, 12, 0x53)));
@@ -1849,9 +1854,7 @@ mod tests {
         assert_eq!(risen.attack, entry(67, 11, 0x78));
         assert_eq!(risen.death, entry(4, 22, 0x8f));
         assert_eq!(
-            risen
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&risen, [LIGHT_LEVEL, HEAVY_LEVEL]),
             Some((entry(13, 20, 0xc9), entry(42, 20, 0x5b)))
         );
         assert_eq!(risen.alert, Some(entry(37, 2, 0xa4)));
@@ -1866,9 +1869,7 @@ mod tests {
         assert_eq!(thorpe.attack, entry(58, 28, 0xa5));
         assert_eq!(thorpe.death, entry(5, 63, 0x14));
         assert_eq!(
-            thorpe
-                .reactions
-                .map(|(light, heavy)| (light.front, heavy.front)),
+            fronts(&thorpe, [LIGHT_LEVEL, HEAVY_LEVEL]),
             Some((entry(27, 45, 0x47), entry(31, 45, 0x43)))
         );
         assert_eq!((thorpe.alert, thorpe.look_pose), (None, None));
@@ -1876,7 +1877,13 @@ mod tests {
         assert_eq!(thorpe.alert_tags, tags(&[0x08, 0x81, 0x0b]));
         assert_eq!(thorpe.phase_two_tags, Some(tags(&[0x08, 0x81, 0x13])));
         assert!(thorpe.alert_after_hurt);
-        assert_eq!(thorpe.reaction_ms, THORPE_REACTION_MS);
+        let lengths_ms = thorpe.reactions.map(|reels| {
+            [LIGHT_LEVEL, HEAVY_LEVEL].map(|level| reels.plain[level].map(|own| own.lengths_ms[0]))
+        });
+        assert_eq!(
+            lengths_ms,
+            Some([Some(THORPE_REACTION_MS.0), Some(THORPE_REACTION_MS.1)])
+        );
         assert_eq!(sailor.phase_two_tags, None, "no phase tags");
     }
 

@@ -3431,10 +3431,11 @@ impl SimWorld {
     /// the affixes of a hit of `row` by mob `mob`: the row's own, then those of the effects the
     /// mob holds when the row takes them ([`AttackRow::takes_held_affixes`])
     fn mob_affixes(&self, mob: u64, row: &AttackRow) -> [Option<AffixDamage>; MAX_HIT_AFFIXES] {
-        let held = row
-            .takes_held_affixes()
-            .then(|| self.held_affixes(mob))
-            .unwrap_or_default();
+        let held = if row.takes_held_affixes() {
+            self.held_affixes(mob)
+        } else {
+            Vec::new()
+        };
         hit_affixes(row.affix.into_iter().chain(held))
     }
 
@@ -7590,15 +7591,16 @@ pub(super) mod tests {
         }
     }
 
-    /// `AI_Damage_Buff` (build 25810808: equips `AI_Brutal`, `BaseDamage` 0.25): retail's
-    /// `Dynasty_Heavy_Named_08QP08a` hits 0.875 for a row of 0.7
-    #[test]
-    fn a_mob_with_the_damage_buff_hits_a_quarter_harder() {
-        const BUFF: &str = "AI_Damage_Buff";
+    /// `AI_Damage_Buff` (build 25810808: equips `AI_Brutal`, `BaseDamage` 0.25) and an ability
+    /// that adds the same share on a hit only
+    const DAMAGE_BUFF: &str = "AI_Damage_Buff";
+    const DAMAGE_BUFF_SHARE: f64 = 0.25;
+    const ON_HIT_BUFF: &str = "Mut_Ice_SlowDamage_1_Buff";
+
+    /// a fight whose content has [`DAMAGE_BUFF`] and [`ON_HIT_BUFF`]
+    fn fight_with_damage_buffs() -> SimWorld {
         const BRUTAL: &str = "AI_Brutal";
-        const ON_HIT_BUFF: &str = "Mut_Ice_SlowDamage_1_Buff";
         const ON_HIT_ABILITY: &str = "Mut_Ice_SlowDamage_1";
-        const SHARE: f64 = 0.25;
         fn table<T>(rows: Vec<T>) -> nw_content::table::Table<T> {
             nw_content::table::Table {
                 source_path: String::new(),
@@ -7609,15 +7611,15 @@ pub(super) mod tests {
         let tables = nw_content::Tables {
             status_effect_data: vec![table(
                 serde_json::from_value(serde_json::json!([
-                    { "status_id": BUFF, "equip_ability": BRUTAL },
+                    { "status_id": DAMAGE_BUFF, "equip_ability": BRUTAL },
                     { "status_id": ON_HIT_BUFF, "equip_ability": ON_HIT_ABILITY },
                 ]))
                 .expect("rows"),
             )],
             ability_data: vec![table(
                 serde_json::from_value(serde_json::json!([
-                    { "ability_id": BRUTAL, "base_damage": SHARE },
-                    { "ability_id": ON_HIT_ABILITY, "base_damage": SHARE, "on_hit": true },
+                    { "ability_id": BRUTAL, "base_damage": DAMAGE_BUFF_SHARE },
+                    { "ability_id": ON_HIT_ABILITY, "base_damage": DAMAGE_BUFF_SHARE, "on_hit": true },
                 ]))
                 .expect("rows"),
             )],
@@ -7628,21 +7630,55 @@ pub(super) mod tests {
             status_effects: nw_content::status_effects::StatusEffectRules::from_tables(&tables),
             ..crate::player_content::PlayerContent::default()
         });
+        world
+    }
+
+    /// the test mob holds status effect `effect`
+    fn mob_holds(world: &mut SimWorld, effect: &str) {
         let content = Arc::clone(&world.content);
-        let hold = |world: &mut SimWorld, effect: &str| {
-            world.mob_effects.entry(mob()).or_default().add_by_id(
-                &content.status_effects,
-                effect,
-                1.0,
-                mob(),
-                NOW,
-            )
-        };
-        assert!(hold(&mut world, ON_HIT_BUFF));
+        let held = world.mob_effects.entry(mob()).or_default().add_by_id(
+            &content.status_effects,
+            effect,
+            1.0,
+            mob(),
+            NOW,
+        );
+        assert!(held, "{effect}");
+    }
+
+    /// retail's `Dynasty_Heavy_Named_08QP08a` hits 0.875 for a row of 0.7
+    #[test]
+    fn a_mob_with_the_damage_buff_hits_a_quarter_harder() {
+        let mut world = fight_with_damage_buffs();
+        mob_holds(&mut world, ON_HIT_BUFF);
         assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0, "only on a hit");
-        assert!(hold(&mut world, BUFF));
-        assert_eq!(world.mob_equipped_damage(mob()), SHARE);
-        assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0 + SHARE);
+        mob_holds(&mut world, DAMAGE_BUFF);
+        assert_eq!(world.mob_equipped_damage(mob()), DAMAGE_BUFF_SHARE);
+        assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0 + DAMAGE_BUFF_SHARE);
+    }
+
+    /// retail 3601: 90 hits fit only the sum 1 + 0.25 - 0.2, 11 only the product
+    #[test]
+    fn the_damage_buff_and_the_players_reduction_are_one_sum() {
+        const REDUCTION: f64 = 0.2;
+        const PLAIN_AMOUNT: f64 = 100.0;
+        let reduction: nw_content::generated::AbilityData =
+            serde_json::from_value(serde_json::json!({
+                "ability_id": "Passive_Test_LessTaken",
+                "on_hit_taken": true,
+                "base_damage_reduction": REDUCTION
+            }))
+            .expect("row");
+        let mut world = fight_with_damage_buffs();
+        mob_holds(&mut world, DAMAGE_BUFF);
+        holding(&mut world, &[reduction]);
+        let amount = (PLAIN_AMOUNT * (1.0 + DAMAGE_BUFF_SHARE)).round() as u32;
+        let landed = match world.land_mob_hit(1, mob(), amount, MobHitStyle::PLAIN, NOW) {
+            Some(AttackOutcome::Hit { amount, .. }) => amount,
+            other => panic!("a hit: {other:?}"),
+        };
+        let sum = PLAIN_AMOUNT * (1.0 + DAMAGE_BUFF_SHARE - REDUCTION);
+        assert_eq!(landed, sum.round() as u32);
     }
 
     /// `PerkID_Gem_FireWard4` (build 25810808: `ABSFire` 0.04): retail's fire part of a hit has

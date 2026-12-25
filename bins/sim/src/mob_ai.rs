@@ -8350,13 +8350,12 @@ mod tests {
             })
             .expect("the hits stagger it");
         assert_eq!(mind.guard_stamina(), Some(0.0));
-        assert!(!mind.grit_on(&ai, staggered_ms, None));
-        assert!(
-            mind.holds_stagger(&ai, staggered_ms, None),
-            "no hit reels it"
-        );
         assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         mind.step(&ai, &mut at, &around(staggered_ms + 1));
+        assert!(
+            mind.holds_stagger(&ai, staggered_ms + 1, None),
+            "no hit reels it"
+        );
         assert_eq!(
             mind.grit_hit(&ai, (at, None), staggered_ms + 1, HEAVY_STAGGER, None),
             None,
