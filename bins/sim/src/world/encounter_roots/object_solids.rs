@@ -155,13 +155,16 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::layout::repo_layout;
     use nw_content::town_props::TownProps;
     use nw_messages::DYNAMIC_SLICE_SUB_ID;
     use nw_sim_core::Motion;
     use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
     use nw_world::dungeon_scripts::{
-        Encounter, LevelScript, ObjectiveSpec, Spawn, Stage, StageObjective, Target, TargetSlice,
+        DungeonScripts, Encounter, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, Spawn, Stage,
+        StageAction, StageObjective, Target, TargetSlice,
     };
+    use uuid::Uuid;
 
     use super::super::object_scripts::{
         DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR, KEG_EXPLODES_MS, KEG_GOES_MS, POWDER_KEG,
@@ -481,6 +484,215 @@ mod tests {
     fn vitals(world: &mut SimWorld) -> bevy_ecs::world::Mut<'_, Vitals> {
         let entity = world.player_by_number(PLAYER).expect("player");
         world.world.get_mut::<Vitals>(entity).expect("vitals")
+    }
+
+    /// How a stage takes the start object of an instance's encounter away.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Ends {
+        /// The fight ends; the clean-up stage kills the spawns at its end.
+        CleanUpEnd,
+        /// The fight ends; the clean-up stage kills the spawns at its start.
+        CleanUpStart,
+        /// The players use the object, which ends its stage; the clean-up stage follows.
+        Used,
+    }
+
+    /// One solid start object of an instance's encounter: its slice, its asset, its members and
+    /// the length and the action of its encounter's clean-up stage.
+    struct InstanceObject {
+        slice: &'static str,
+        asset: &'static str,
+        members: &'static str,
+        clean_up_s: u32,
+        ends: Ends,
+    }
+
+    /// The core of the expedition's gate monolith at one difficulty.
+    macro_rules! monolith_core {
+        ($tier:literal, $asset:literal, $variant:literal) => {
+            InstanceObject {
+                slice: concat!(
+                    "slices/darkness/events/general/core/darkness_core_major_monolith_dt",
+                    $tier,
+                    ".dynamicslice"
+                ),
+                asset: $asset,
+                members: concat!(
+                    r#"["010e0101"#,
+                    $variant,
+                    r#"", "020d010300000000000000000c3107", "030c010104",
+                    "0483310103000000", "06b22d010200000000"]"#
+                ),
+                clean_up_s: 3,
+                ends: Ends::Used,
+            }
+        };
+    }
+
+    /// The solid start objects that a stage of an instance's encounter spawns, build 25810808:
+    /// - `EncounterCh02Typhon`: the fight stage spawns nine pillars; `Wave 2 - Clean Up`.
+    /// - `DraculaEnc`: `Wave 0 - Setup` spawns the platform; `Wave 7 - CleanUp`.
+    /// - `EncounterGateMadness`: `Wave_04 - Objective: Destroy Core`;
+    ///   `Wave_05 - Cleanup: Monolith`.
+    const INSTANCE_OBJECTS: [InstanceObject; 8] = [
+        InstanceObject {
+            slice: "slices/dungeon/raids/typhon_pillar.dynamicslice",
+            asset: "5b98c7d8fe955376bf506ac3bce2238c",
+            members: r#"["020d010300000000000000000c3107", "0483310103000000",
+                "0583310103000000", "0683310103000000", "0783310103000000", "0883310103000000"]"#,
+            clean_up_s: 5,
+            ends: Ends::CleanUpEnd,
+        },
+        InstanceObject {
+            slice: "slices/characters/trials/dracula/trial_quest_dracula_lillith_platform.dynamicslice",
+            asset: "5034e758bffb5cffa88ce227eff948bc",
+            members: r#"["010d010300000000000000000c3107"]"#,
+            clean_up_s: 1,
+            ends: Ends::CleanUpStart,
+        },
+        monolith_core!("1", "92295379f6c1582f9e80c4a7716c795d", "00"),
+        monolith_core!("2", "c41ec9e7b7ca52198ef7dd151aec353c", "01"),
+        monolith_core!("3", "3f911738a72355049e269fa64a6f1d0d", "02"),
+        monolith_core!("4", "b82ba4e19c515071837c99b1a6f8eb3e", "03"),
+        monolith_core!("5", "d11b802e2ca0572cbc54f64c6832ec38", "04"),
+        monolith_core!("6", "84784d40d95e58a4b113628264e479d8", "05"),
+    ];
+
+    /// The time that stands for a boss fight.
+    const FIGHT_S: u32 = 20;
+    const FIGHT_MS: u64 = 20_000;
+
+    impl InstanceObject {
+        /// Its encounter at `at`: the stage that spawns it, then the clean-up.
+        fn encounter(&self, at: Position) -> Encounter {
+            let mut fight = timed_stage("Fight", FIGHT_S);
+            fight.spawns = spawn_at(at);
+            let mut clean_up = timed_stage("Clean Up", self.clean_up_s);
+            match self.ends {
+                Ends::CleanUpEnd => clean_up.end_actions.push(StageAction::KillSpawns),
+                Ends::CleanUpStart | Ends::Used => {
+                    clean_up.start_actions.push(StageAction::KillSpawns);
+                }
+            }
+            if self.ends == Ends::Used {
+                fight.objectives = vec![StageObjective {
+                    time_limit_s: 0,
+                    succeed_on_timeout: false,
+                    failure: false,
+                    kind: ObjectiveSpec::SliceDestroyed {
+                        target: Some(0),
+                        required: 1,
+                    },
+                }];
+            }
+            encounter_at(at, self.slice, vec![fight, clean_up])
+        }
+    }
+
+    /// No solid object of an instance locks its group in: its body goes with the reset after a
+    /// wipe, stands again on the next try, and goes for good with the step that ends its
+    /// encounter.
+    #[test]
+    fn an_instance_s_solid_objects_go_after_a_wipe_and_after_their_step() {
+        const EAST_M: f32 = 5.0;
+        for object in &INSTANCE_OBJECTS {
+            let slice = object.slice;
+            let table = TownProps::parse(&format!(
+                r#"{{"props": [{{"asset": "{}", "slice": "{slice}", "members": {}}}]}}"#,
+                object.asset, object.members
+            ))
+            .expect("table");
+            let mut world = world_of(object.asset, &table, false);
+            let mut at = player_at(&mut world);
+            at.x += EAST_M;
+            world.instance_sim = true;
+            world.dungeon_run = Some(DungeonRun::new(
+                Uuid::nil(),
+                script_of_one(object.encounter(at)),
+            ));
+            world.last_now_ms = NOW_MS;
+            play_to(&mut world, NOW_MS + STEP_MS);
+            let (first, body) = object_and_body(&world, at);
+            assert!(first.is_some() && body, "{slice} stands");
+
+            let alive = *vitals(&mut world);
+            vitals(&mut world).health.take(u32::MAX);
+            let wiped_ms = world.last_now_ms + STEP_MS;
+            play_to(&mut world, wiped_ms + GRACE_MS - STEP_MS);
+            assert_eq!(object_and_body(&world, at), (first, true), "{slice}: grace");
+            play_to(&mut world, wiped_ms + GRACE_MS);
+            assert_eq!(object_and_body(&world, at), (None, false), "{slice}: reset");
+
+            *vitals(&mut world) = alive;
+            play_to(&mut world, wiped_ms + GRACE_MS + STEP_MS);
+            let (second, body) = object_and_body(&world, at);
+            assert!(second.is_some() && body, "{slice} stands on the next try");
+            assert_ne!(second, first);
+
+            if object.ends == Ends::Used {
+                let now_ms = world.last_now_ms;
+                let core = second.expect("the core");
+                world.encounter_objects.gathered(core, now_ms);
+            }
+            let clean_up_ms = u64::from(object.clean_up_s) * 1_000;
+            let ended_ms = world.last_now_ms + FIGHT_MS + clean_up_ms + STEP_MS;
+            play_to(&mut world, ended_ms);
+            assert_eq!(object_and_body(&world, at), (None, false), "{slice}: ended");
+            play_to(&mut world, ended_ms + FIGHT_MS);
+            assert_eq!(object_and_body(&world, at), (None, false), "{slice}: stays");
+        }
+    }
+
+    /// In the game's own scripts each of [`INSTANCE_OBJECTS`] that a stage spawns meets a
+    /// `KillSpawns` of a later top stage, which takes every spawn of the encounter.
+    #[test]
+    #[ignore = "needs the build 25810808 content files in NW_CONTENT_DIR"]
+    fn each_solid_object_of_an_instance_has_a_later_clean_up_stage() {
+        fn holds(encounter: &Encounter, stage: usize, wanted: usize) -> bool {
+            stage == wanted
+                || encounter.stages[stage]
+                    .children
+                    .iter()
+                    .any(|child| holds(encounter, *child, wanted))
+        }
+        let scripts = DungeonScripts::load(&repo_layout()).expect("scripts");
+        let mut seen: Vec<&str> = Vec::new();
+        let instances = scripts
+            .game_modes
+            .iter()
+            .filter(|(mode, _)| *mode != OPEN_WORLD_LEVEL);
+        for encounter in instances.flat_map(|(_, script)| &script.encounters) {
+            for (stage, def) in encounter.stages.iter().enumerate() {
+                for path in def
+                    .spawns
+                    .iter()
+                    .flat_map(|spawn| &encounter.targets[spawn.target].slices)
+                    .map(|slice| slice.path.as_str())
+                {
+                    let Some(object) = INSTANCE_OBJECTS.iter().find(|object| object.slice == path)
+                    else {
+                        continue;
+                    };
+                    seen.push(object.slice);
+                    let ended = encounter
+                        .top_stages
+                        .iter()
+                        .skip_while(|top| !holds(encounter, **top, stage))
+                        .skip(1)
+                        .any(|top| {
+                            let top = &encounter.stages[*top];
+                            top.start_actions
+                                .iter()
+                                .chain(&top.end_actions)
+                                .any(|action| *action == StageAction::KillSpawns)
+                        });
+                    assert!(ended, "{path} of {}", encounter.name);
+                }
+            }
+        }
+        for object in &INSTANCE_OBJECTS {
+            assert!(seen.contains(&object.slice), "{} is spawned", object.slice);
+        }
     }
 
     /// The stage times of `WorldEvent_Holdout` and its respawn, build 25810808: no stage has a

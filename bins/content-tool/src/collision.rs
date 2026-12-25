@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nw_content::layout::{
     COLLISION, ContentLayout, ENCOUNTER_OBJECTS, OPEN_WORLD_LEVEL, TOWN_PROPS,
 };
-use nw_content::town_props::{TownProps, TownPropsError};
+use nw_content::town_props::{TownProp, TownProps, TownPropsError};
 use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
     ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, SLICE_SUB_ID,
@@ -91,6 +91,7 @@ use nw_world::collision::{
 };
 use nw_world::collision::{GapTeleport, SolidsTurn, StateTimeline, TimedSolids};
 use nw_world::collision_index::CollisionIndex;
+use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
 use nw_world::level_script::{
     ClipAction, DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError,
     TIMELINE_ASSET_NAME, TIMELINE_TYPE, TimelineLayer, asset, timeline_asset_layers,
@@ -392,6 +393,9 @@ pub enum CollisionError {
     /// The town stations table cannot be read.
     #[error(transparent)]
     TownStations(#[from] TownStationsError),
+    /// The dungeon scripts cannot be read.
+    #[error(transparent)]
+    DungeonScripts(#[from] DungeonScriptsError),
     /// The station buildings table cannot be read.
     #[error(transparent)]
     StationBuildings(#[from] StationBuildingsError),
@@ -2224,7 +2228,8 @@ fn level_collision(
 /// The slices the sim of `level` spawns itself by a card with a place state ([`card_slices`]),
 /// from the tables of `layout`: each is a deferred slice of the level's collision at the origin
 /// of its own frame, and the sim moves and turns its solids to the place its card sends, as the
-/// client places the slice it shows. Only the open world has settlements and world events.
+/// client places the slice it shows. Only the open world has settlements and world events;
+/// another level has the start objects of its own scripts ([`script_objects`]).
 ///
 /// # Errors
 ///
@@ -2234,27 +2239,64 @@ fn server_placed_slices(
     layout: &ContentLayout,
 ) -> Result<Vec<AssetKey>, CollisionError> {
     let props = TownProps::load(layout, TOWN_PROPS)?.of_level(level);
+    let objects = TownProps::load(layout, ENCOUNTER_OBJECTS)?;
     if level != OPEN_WORLD_LEVEL {
         return Ok(card_slices(
             &props,
             &TownStations::default(),
             &StationBuildings::default(),
-            &TownProps::default(),
+            script_objects(&objects, &DungeonScripts::load(layout)?, level),
         ));
     }
     Ok(card_slices(
         &props,
         &TownStations::load(layout)?,
         &StationBuildings::load(layout)?,
-        &TownProps::load(layout, ENCOUNTER_OBJECTS)?,
+        objects.iter(),
     ))
+}
+
+/// The start objects of `objects` that a stage of a script of `level` in `scripts` spawns. A
+/// target that is a mob has its body from the mob, and one that no stage spawns gets no card
+/// from the script.
+///
+/// Observed (retail captures): players stood against the pillars of the Cutlass Keys raid's
+/// second boss (0.30 m), the platform of the `QuestDracula` fight (0.39 m) and the monolith of
+/// the Shattered Mountain expedition (0.39 m), and never came into one that stood.
+fn script_objects<'a>(
+    objects: &'a TownProps,
+    scripts: &DungeonScripts,
+    level: &str,
+) -> impl Iterator<Item = &'a TownProp> {
+    let spawned: HashSet<String> = scripts
+        .game_modes
+        .values()
+        .filter(|script| script.level.eq_ignore_ascii_case(level))
+        .flat_map(|script| &script.encounters)
+        .flat_map(|encounter| {
+            encounter
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.spawns)
+                .filter_map(|spawn| encounter.targets.get(spawn.target))
+        })
+        .flat_map(|target| &target.slices)
+        .filter(|slice| slice.mob.is_none())
+        .map(|slice| slice.path.to_lowercase())
+        .collect();
+    objects.iter().filter(move |object| {
+        object
+            .slice
+            .as_ref()
+            .is_some_and(|slice| spawned.contains(&slice.to_lowercase()))
+    })
 }
 
 /// The slices of the cards whose solids the sim places at the card's place, once each, in
 /// order: every town prop of `props` (lights, fireplaces, armories, house plots), the trading
 /// post building ([`TRADING_POST_BUILDING`]) when `stations` has a trading post, every
 /// settlement station slice of `stations` (each tier), every building of `buildings` and every
-/// start object of a world event of `objects`.
+/// start object of `objects`.
 ///
 /// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
 /// trading post building's floors at the place and turn its card sent, not on the level's
@@ -2262,11 +2304,11 @@ fn server_placed_slices(
 /// to the client the same way, as a card of their slice with a place state; the level places
 /// neither slice at their places. So does a start object: the client stood against an explosive
 /// barrel of a pirate camp where the server had no solid (Observed, VM 2026-12-24 03:38:13).
-fn card_slices(
+fn card_slices<'a>(
     props: &TownProps,
     stations: &TownStations,
     buildings: &StationBuildings,
-    objects: &TownProps,
+    objects: impl Iterator<Item = &'a TownProp>,
 ) -> Vec<AssetKey> {
     let trading_post = stations
         .trading_posts()
@@ -2284,7 +2326,7 @@ fn card_slices(
                 .map(|slice| slice.asset),
         )
         .chain(buildings.buildings.iter().map(|building| building.asset))
-        .chain(objects.iter().map(|object| object.asset));
+        .chain(objects.map(|object| object.asset));
     let mut seen = HashSet::new();
     cards
         .filter(|asset| seen.insert(*asset))
@@ -3730,6 +3772,10 @@ const fn small_index(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use nw_world::dungeon_scripts::{
+        Encounter, LevelScript, Spawn, Stage, Target, TargetMob, TargetSlice,
+    };
+
     use super::*;
 
     fn element(name: &str, type_id: [u8; 16], value: Vec<u8>, children: Vec<Element>) -> Element {
@@ -3919,7 +3965,7 @@ mod tests {
             ..StationBuilding::default()
         }]);
         let objects = TownProps::parse(OBJECTS).expect("objects");
-        let slices = card_slices(&props, &stations, &buildings, &objects);
+        let slices = card_slices(&props, &stations, &buildings, objects.iter());
         let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
         assert_eq!(
             slices,
@@ -3945,12 +3991,80 @@ mod tests {
                 &props,
                 &none,
                 &StationBuildings::default(),
-                &TownProps::default()
+                TownProps::default().iter()
             )
             .len(),
             2,
             "a level without settlements: its props only"
         );
+    }
+
+    /// A level keeps the start objects a stage of its own scripts spawns: not another level's,
+    /// not a target no stage spawns (retail: the Cutlass Keys raid's thorn wall) and not a mob.
+    #[test]
+    fn a_level_keeps_the_start_objects_of_its_own_scripts() {
+        const RAID: &str = "nw_raid_cutlasskeys_00";
+        const PILLAR: &str = "slices/raid/typhon_pillar.dynamicslice";
+        const THORNS: &str = "slices/raid/thornwall.dynamicslice";
+        const MOB: &str = "slices/raid/core.dynamicslice";
+        const BARREL: &str = "slices/event/barrel.dynamicslice";
+        let objects = TownProps::parse(&format!(
+            r#"{{"props": [
+                {{"asset": "11111111111111111111111111111111", "slice": "{PILLAR}", "members": []}},
+                {{"asset": "22222222222222222222222222222222", "slice": "{THORNS}", "members": []}},
+                {{"asset": "33333333333333333333333333333333", "slice": "{MOB}", "members": []}},
+                {{"asset": "44444444444444444444444444444444", "slice": "{BARREL}", "members": []}}
+            ]}}"#
+        ))
+        .expect("objects");
+        let target = |path: &str, mob: Option<TargetMob>| Target {
+            slices: vec![TargetSlice {
+                path: path.to_owned(),
+                mob,
+                ..TargetSlice::default()
+            }],
+            ..Target::default()
+        };
+        let script = |level: &str, targets: Vec<Target>, spawned: &[usize]| LevelScript {
+            level: level.to_owned(),
+            encounters: vec![Encounter {
+                targets,
+                stages: vec![Stage {
+                    spawns: spawned
+                        .iter()
+                        .map(|target| Spawn {
+                            target: *target,
+                            ..Spawn::default()
+                        })
+                        .collect(),
+                    ..Stage::default()
+                }],
+                ..Encounter::default()
+            }],
+            ..LevelScript::default()
+        };
+        let raid = vec![
+            target(PILLAR, None),
+            target(THORNS, None),
+            target(MOB, Some(TargetMob::default())),
+        ];
+        let scripts = DungeonScripts {
+            game_modes: [
+                ("RaidCutlassKeys00".to_owned(), script(RAID, raid, &[0, 2])),
+                (
+                    "OpenWorld".to_owned(),
+                    script(OPEN_WORLD_LEVEL, vec![target(BARREL, None)], &[0]),
+                ),
+            ]
+            .into(),
+        };
+        let kept = |level| -> Vec<[u8; GUID_LEN]> {
+            script_objects(&objects, &scripts, level)
+                .map(|object| object.asset)
+                .collect()
+        };
+        assert_eq!(kept(RAID), [[0x11; GUID_LEN]]);
+        assert!(kept("nw_trial_season_04").is_empty());
     }
 
     #[test]
