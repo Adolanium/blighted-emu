@@ -16,7 +16,8 @@ use thiserror::Error;
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::{DamageData, SpellData, VitalsBaseData};
+use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::perk_effects::GearScoreScale;
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_items::{ComboRule, PlayerItems};
@@ -709,6 +710,72 @@ fn affix_damages(
         .collect()
 }
 
+/// what a perk takes off the hits on its wearer (`ABS*` of its affix: the ward gems)
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerkWard {
+    /// `PerkID`
+    pub perk: String,
+    /// `ScalingPerGearScore`
+    pub scale: GearScoreScale,
+    /// (damage type `IntID`, share taken off)
+    pub absorbed: Vec<(u8, f64)>,
+    /// `OnlyInOpenWorld`: it gives nothing in an instance
+    pub only_in_open_world: bool,
+}
+
+/// the perks of `tables` whose affix has `ABS*` cells
+fn perk_wards(tables: &Tables, damage_types: &HashMap<&str, u8>) -> Vec<PerkWard> {
+    let absorbed: HashMap<String, Vec<(u8, f64)>> = tables
+        .affix_stat_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| {
+            (
+                row.status_id.to_lowercase(),
+                absorbed_by_type(row, damage_types),
+            )
+        })
+        .filter(|(_, absorbed)| !absorbed.is_empty())
+        .collect();
+    tables
+        .perk_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let affix = row.affix.as_deref()?.trim().to_lowercase();
+            Some(PerkWard {
+                perk: row.perk_id.clone(),
+                scale: GearScoreScale::of_cell(row.scaling_per_gear_score.as_deref()),
+                absorbed: absorbed.get(&affix)?.clone(),
+                only_in_open_world: row.only_in_open_world.unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// the (damage type `IntID`, `ABS*`) of the filled cells of `row`
+fn absorbed_by_type(row: &AffixStatData, damage_types: &HashMap<&str, u8>) -> Vec<(u8, f64)> {
+    let cells = [
+        row.abs_acid,
+        row.abs_arcane,
+        row.abs_corruption,
+        row.abs_fire,
+        row.abs_ice,
+        row.abs_lightning,
+        row.abs_nature,
+        row.abs_siege,
+        row.abs_slash,
+        row.abs_standard,
+        row.abs_strike,
+        row.abs_thrust,
+    ];
+    DAMAGE_TYPE_COLUMNS
+        .iter()
+        .zip(cells)
+        .filter_map(|(name, cell)| Some((*damage_types.get(name)?, cell.filter(|it| *it != 0.0)?)))
+        .collect()
+}
+
 /// The first affix with damage that the list cell `cell` names.
 fn affix_of(affixes: &HashMap<String, AffixDamage>, cell: Option<&str>) -> Option<AffixDamage> {
     cell?
@@ -1201,6 +1268,8 @@ pub struct CombatSource {
     /// `StatusEffectData`: (`StatusID`, its `OnHitAffixes` damage) of the effects that add some
     /// to the hits of their holder.
     pub effect_affixes: Vec<(String, AffixDamage)>,
+    /// `PerkData`: the perks that take a share off the hits on their wearer
+    pub perk_wards: Vec<PerkWard>,
     /// `WeaponItemDefinitions`: (id, combo points) of the weapons that have some.
     pub combo_rules: Vec<(String, ComboRule)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
@@ -1416,6 +1485,7 @@ impl CombatSource {
                     Some((row.status_id.clone(), affix))
                 })
                 .collect(),
+            perk_wards: perk_wards(tables, &damage_types),
             combo_rules: tables
                 .weapon_item_definitions
                 .iter()
@@ -1677,6 +1747,8 @@ pub struct CombatData {
     /// The affix of each status effect that adds damage to its holder's hits, by the CRC-32 of
     /// its lower-case id.
     effect_affixes: Vec<(u32, AffixDamage)>,
+    /// the ward of each perk that has one, by lower-case perk id
+    perk_wards: HashMap<String, PerkWard>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1876,6 +1948,11 @@ impl CombatData {
             .iter()
             .map(|(id, affix)| (lowercase_crc32(id), *affix))
             .collect();
+        let perk_wards = source
+            .perk_wards
+            .into_iter()
+            .map(|ward| (ward.perk.to_lowercase(), ward))
+            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1968,6 +2045,7 @@ impl CombatData {
             item_ranged_profiles,
             ammo_damage,
             effect_affixes,
+            perk_wards,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -2066,6 +2144,30 @@ impl CombatData {
     /// 25810808): the hits of a musketeer with `AI_FireDamage_Buff` are half `Fire`.
     pub fn effect_affixes(&self) -> &[(u32, AffixDamage)] {
         &self.effect_affixes
+    }
+
+    /// the share that the worn `perks` (each with its item's gear score) take off a hit of
+    /// damage type `tag`: the sum of all copies. Observed (retail 3601, build 25810808): the
+    /// scales of two element parts of one hit are apart by the sum of the ward gems, 12 of 19
+    /// hits exactly, the other 7 nearer than without gems. outside the open world
+    /// (`in_open_world` false) the perks that work only there take nothing off
+    pub fn worn_ward(&self, perks: &[(&str, u32)], tag: u8, in_open_world: bool) -> f64 {
+        perks
+            .iter()
+            .filter_map(|(perk, gear_score)| {
+                let ward = self
+                    .perk_wards
+                    .get(&perk.to_lowercase())
+                    .filter(|ward| in_open_world || !ward.only_in_open_world)?;
+                let share: f64 = ward
+                    .absorbed
+                    .iter()
+                    .filter(|(damage_type, _)| *damage_type == tag)
+                    .map(|(_, share)| share)
+                    .sum();
+                Some(share * ward.scale.potency(*gear_score))
+            })
+            .sum()
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -3006,6 +3108,7 @@ mod tests {
             ammo_types: Vec::new(),
             ammo_damage: vec![(SHOT_AMMO.to_owned(), SHOT_AMMO_DAMAGE)],
             effect_affixes: Vec::new(),
+            perk_wards: Vec::new(),
             combo_rules: Vec::new(),
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
@@ -3540,6 +3643,58 @@ mod tests {
         )
         .expect("data");
         assert_eq!(data.effect_affixes(), [(lowercase_crc32(EFFECT), affix)]);
+    }
+
+    /// the shape of `PerkID_Gem_IceWard4` (build 25810808: `ABSIce` 0.04, no scale by gear
+    /// score); retail 3601: each worn copy adds
+    #[test]
+    fn worn_ward_gems_add_by_damage_type() {
+        use ColumnKind::{Number, String as Text};
+        const GEM: &str = "PerkID_Gem_Test";
+        const OPEN_WORLD_WARD: &str = "PerkID_Open_World_Ward";
+        const GEAR_SCORE: u32 = 800;
+        const SLASH: u8 = 4;
+        const THRUST: u8 = 5;
+        let affixes = sheet(
+            "AffixStatData",
+            &[("StatusID", Text), ("ABSSlash", Number)],
+            &[&["Test_Ward", "0.04"], &["No_Ward", ""]],
+        );
+        let perks = serde_json::json!([
+            { "perk_id": GEM, "affix": "test_ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": "PerkID_Other", "affix": "No_Ward", "channel": 0, "condition_event": "", "perk_type": "Gem" },
+            { "perk_id": OPEN_WORLD_WARD, "affix": "Test_Ward", "channel": 0, "condition_event": "", "perk_type": "Generated", "only_in_open_world": true },
+        ]);
+        let tables = Tables {
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            affix_stat_data: vec![Table::fill("affixes", &affixes).expect("affixes")],
+            perk_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: serde_json::from_value(perks).expect("rows"),
+            }],
+            ..Tables::default()
+        };
+        let perk_wards = CombatSource::from_tables(&tables).perk_wards;
+        assert_eq!(perk_wards.len(), 2);
+        let data = CombatData::build(
+            CombatSource {
+                perk_wards,
+                ..source()
+            },
+            &rows(),
+        )
+        .expect("data");
+        let worn = [(GEM, GEAR_SCORE), (GEM, GEAR_SCORE), ("PerkID_Other", 1)];
+        for in_open_world in [true, false] {
+            let ward = data.worn_ward(&worn, SLASH, in_open_world);
+            assert!((ward - 0.08).abs() < 1e-9, "a gem works in every place");
+        }
+        assert_eq!(data.worn_ward(&worn, THRUST, true), 0.0);
+        assert_eq!(data.worn_ward(&[], SLASH, true), 0.0);
+        let open_world_only = [(OPEN_WORLD_WARD, GEAR_SCORE)];
+        assert!((data.worn_ward(&open_world_only, SLASH, true) - 0.04).abs() < 1e-9);
+        assert_eq!(data.worn_ward(&open_world_only, SLASH, false), 0.0);
     }
 
     #[test]

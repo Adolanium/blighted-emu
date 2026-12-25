@@ -516,8 +516,8 @@ struct LandedPart {
     tag: u8,
     /// Its share of the hit that lands.
     share: f64,
-    /// The share of it that the worn armor and the held effects let through (Observed, retail
-    /// 3601: the scales of two parts of one category differ by them).
+    /// The share of it that the worn armor, the ward gems and the held effects let through
+    /// (Observed, retail 3601: the scales of two parts of one category differ by them).
     kept: f64,
 }
 
@@ -3367,7 +3367,7 @@ impl SimWorld {
     ) -> (f64, Vec<LandedPart>) {
         let worn = self.worn_armor_shares(target, attacker);
         let rent = self.rent_armor_shares(Some(entity), worn);
-        // each part, what lands of it after armor, and the share that effects let through
+        // each part, what lands of it after armor, and the share that effects and gems let through
         let weighed: Vec<(HitPart, f64, f64)> = style
             .parts()
             .into_iter()
@@ -3375,7 +3375,9 @@ impl SimWorld {
                 let dealt = part.share
                     * (1.0 - rent.against(part.category))
                     * self.mob_hit_scale(attacker, part.tag);
-                let let_through = self.player_taken_share(entity, part.tag);
+                let let_through = (self.player_taken_share(entity, part.tag)
+                    - self.worn_ward(entity, part.tag))
+                .max(0.0);
                 (part, dealt, let_through)
             })
             .collect();
@@ -3394,6 +3396,21 @@ impl SimWorld {
             })
             .collect();
         (share_of(through, dealt), parts)
+    }
+
+    /// the share that the ward gems player `entity` wears take off a hit of damage type `tag`
+    /// (elements on retail hits; slash, thrust and strike Inferred: same table and columns).
+    /// a perk with `OnlyInOpenWorld` takes nothing off in an instance
+    fn worn_ward(&self, entity: Entity, tag: u8) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .map_or(0.0, |gear| {
+                let in_open_world = self.instance_run.is_none();
+                self.combat
+                    .data
+                    .worn_ward(&gear.worn_perks(), tag, in_open_world)
+            })
     }
 
     /// The damage that the effects mob `mob` holds add to its hits (`OnHitAffixes`: the buff a
@@ -4155,6 +4172,7 @@ pub(super) mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
+    use nw_content::starter::EquipSlot;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
@@ -7625,6 +7643,73 @@ pub(super) mod tests {
         assert!(hold(&mut world, BUFF));
         assert_eq!(world.mob_equipped_damage(mob()), SHARE);
         assert_eq!(world.mob_hit_scale(mob(), SLASH), 1.0 + SHARE);
+    }
+
+    /// `PerkID_Gem_FireWard4` (build 25810808: `ABSFire` 0.04): retail's fire part of a hit has
+    /// 0.96 of the scale of the part beside it (3601, one outpost rush, two hits). The client's
+    /// sheet adds the same cells (Inferred), so one, two and five gems take their sum off one time
+    #[test]
+    fn worn_ward_gems_take_their_sum_off_their_own_type_one_time() {
+        const GEM: &str = "PerkID_Gem_FireWard4";
+        const WARD: f64 = 0.04;
+        const ARCANE: u8 = 8;
+        const PIECES: [(u32, EquipSlot); 5] = [
+            (slot::HEAD, EquipSlot::Head),
+            (slot::CHEST, EquipSlot::Chest),
+            (slot::HANDS, EquipSlot::Hands),
+            (slot::LEGS, EquipSlot::Legs),
+            (slot::FEET, EquipSlot::Feet),
+        ];
+        let mut source = crate::combat::test_support::test_source();
+        source.perk_wards = vec![nw_content::combat::PerkWard {
+            perk: GEM.to_owned(),
+            scale: nw_content::perk_effects::GearScoreScale::default(),
+            absorbed: vec![(FIRE, WARD)],
+            only_in_open_world: false,
+        }];
+        let mut world = fight();
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        );
+        let entity = world.by_connection[&connection(1)];
+        let style = MobHitStyle {
+            tag: ARCANE,
+            category: DamageCategory::Elemental,
+            affixes: hit_affixes([AffixDamage {
+                share: 0.5,
+                damage_type: FIRE,
+                category: DamageCategory::Elemental,
+                additive: false,
+            }]),
+            ..MobHitStyle::PLAIN
+        };
+        let mut hit_with = |gems: usize| {
+            let mut worn = gear::tests::starter_gear().expect("kit");
+            for (at, (slot_id, kind)) in PIECES.into_iter().enumerate() {
+                let mut piece = gear::tests::kits().item(CHEST).expect("chest").clone();
+                piece.slot = Some(kind);
+                piece.perk_ids = (at < gems).then(|| GEM.to_owned()).into_iter().collect();
+                worn.wear_new(&piece, slot_id).expect("worn");
+            }
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(worn);
+            world.landed_parts(entity, 1, mob(), &style)
+        };
+        let (bare_through, bare) = hit_with(0);
+        assert!((bare_through - 1.0).abs() < 1e-9, "{bare_through}");
+        for (gems, sheet) in [(1, WARD), (2, 2.0 * WARD), (5, 5.0 * WARD)] {
+            let (through, parts) = hit_with(gems);
+            assert!((through - (1.0 - sheet / 2.0)).abs() < 1e-9, "{through}");
+            let ([arcane, fire], [bare_arcane, bare_fire]) = (parts.as_slice(), bare.as_slice())
+            else {
+                panic!("two parts: {parts:?}");
+            };
+            assert!((fire.kept / bare_fire.kept - (1.0 - sheet)).abs() < 1e-9);
+            assert!((fire.share / arcane.share - (1.0 - sheet)).abs() < 1e-9);
+            assert!((arcane.kept - bare_arcane.kept).abs() < 1e-9, "same armor");
+        }
     }
 
     /// The hits of a mob with a damage buff carry the buff's part; without the buff none
