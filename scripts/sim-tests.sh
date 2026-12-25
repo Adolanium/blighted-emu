@@ -6,8 +6,9 @@
 # a hard memory cap with no swap, and with a time limit for the whole run.
 #   fast  every test but the slow group: the unit tests, the movement tests on the installed
 #         runner tables and on the real level's player ground, and the live replays.
-#   slow  the slow group (test group `sim-slow`): mob AI on the real ground, quest walks and the
-#         retail data scans; once with the mobs' walk map off and once with it on.
+#   slow  the slow group (test groups `sim-slow` and `sim-script-sweep`): mob AI on the real
+#         ground, quest walks, the retail data scans and the sweeps over the player's script;
+#         once with the mobs' walk map off and once with it on.
 # On 2026-12-15 one run of all sim tests took 518 to 4781 s, and one ran 5 h at 16 GB of memory
 # and 25 GB of swap: every test read the level files for itself, side by side.
 #
@@ -38,7 +39,7 @@ readonly TEST_THREADS=12
 readonly BUILD_JOBS=12
 readonly CARGO_PROFILE="sim-test"
 readonly NEXTEST_PROFILE="sim"
-readonly SLOW_GROUP="group(sim-slow)"
+readonly SLOW_GROUP="(group(sim-slow) | group(sim-script-sweep))"
 readonly WALK_MAP_VARIABLE="NW_TEST_WALK_MAP"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/build-lock.sh

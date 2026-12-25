@@ -96,11 +96,11 @@ expect "more than one filterset is a usage error" \
 
 output="$(NW_TEST_WALK_MAP=1 CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "fast runs every test but the slow group" \
-  "$([[ "$output" == *"--profile sim"*"-E (not group(sim-slow)) & (all())"* ]] && echo yes)"
+  "$([[ "$output" == *"--profile sim"*"-E (not (group(sim-slow) | group(sim-script-sweep))) & (all())"* ]] && echo yes)"
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 'test(/jump/)' 2>/dev/null)"
 expect "a filterset narrows the group" \
-  "$([[ "$output" == *"-E (not group(sim-slow)) & (test(/jump/))"* ]] && echo yes)"
+  "$([[ "$output" == *"-E (not (group(sim-slow) | group(sim-script-sweep))) & (test(/jump/))"* ]] && echo yes)"
 expect "fast runs with the walk map off" "$([[ "$output" == *"walk map: off"* ]] && echo yes)"
 expect "fast runs on the sim-test build" \
   "$([[ "$output" == *"nextest run"*"--cargo-profile sim-test"* ]] && echo yes)"
@@ -109,13 +109,13 @@ expect "the memory cap defaults to 8G with no swap" \
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run slow 2>/dev/null)"
 expect "slow runs the slow group" \
-  "$([[ "$output" == *"-E (group(sim-slow)) & (all())"* ]] && echo yes)"
+  "$([[ "$output" == *"-E ((group(sim-slow) | group(sim-script-sweep))) & (all())"* ]] && echo yes)"
 expect "slow runs with the walk map off, then on" \
   "$([[ "$output" == *"walk map: off"*"walk map: 1"* ]] && echo yes)"
 
 output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "the test build runs before the tests" \
-  "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not group(sim-slow))"* ]] && echo yes)"
+  "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not (group(sim-slow) | group(sim-script-sweep)))"* ]] && echo yes)"
 
 output="$(PATH="$fake_bin:$PATH" CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "the build and the fast run have their own limits" \
