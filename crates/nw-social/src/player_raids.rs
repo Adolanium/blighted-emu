@@ -79,6 +79,7 @@ use uuid::Uuid;
 use crate::effects::{Effect, StoreOp};
 use crate::groups::GROUP_MEMBER_LIMIT;
 use crate::raids::Raid;
+use crate::voice::new_group_channel;
 use crate::world::{GroupInvite, METRIC_CALLS, Person, REFUSED, RESULT_LABEL, SocialWorld};
 
 /// The groups state's `createSource` of a players' raid member (Observed in 8 of 8 ledgers,
@@ -95,7 +96,7 @@ pub(crate) const RAID_VOTE_COOLDOWN_MS: u64 = 60_000;
 pub(crate) const PLAYER_RAID_SIZE: usize = PLAYER_RAID_GROUPS * GROUP_MEMBER_LIMIT;
 /// The opposing raid of a players' raid: none.
 const NO_OPPOSING_RAID: u64 = 0;
-/// The raid group a converted group fills.
+/// The raid group a converted group fills, and the member of a raid of one.
 const CONVERTED_GROUP: u8 = 0;
 /// How long a players' raid leader may stand still before it loses the lead (Inferred, module
 /// doc): the `DisconnectSeconds` 300 of the `Expedition` AFK row (`javelindata_afkmodes`), the
@@ -347,6 +348,30 @@ impl SocialWorld {
                 person.group = None;
             }
         }
+        let spec = self.new_player_raid(leader, group, known.voice_channel);
+        for member in known.members {
+            self.join_raid(member, spec.clone(), CONVERTED_GROUP);
+        }
+    }
+
+    /// Makes a players' raid of `character` alone, led by it ([`nw_bus::SocialInput::SoloRaid`]);
+    /// a character in a group or a raid, or one the service does not know, is refused. The raid
+    /// goes on as every players' raid: its leader may invite others.
+    pub(crate) fn make_solo_raid(&mut self, character: Uuid) {
+        let free = self
+            .people
+            .get(&character)
+            .is_some_and(|person| person.group.is_none() && person.raid.is_none());
+        if !free {
+            refused();
+            return;
+        }
+        let spec = self.new_player_raid(character, Uuid::new_v4(), new_group_channel());
+        self.join_raid(character, spec, CONVERTED_GROUP);
+    }
+
+    /// A new players' raid without members, led by `leader`, whose raid group 0 is `group`.
+    fn new_player_raid(&mut self, leader: Uuid, group: Uuid, voice_channel: String) -> RaidSpec {
         let raid = self.next_player_raid;
         self.next_player_raid = self.next_player_raid.saturating_add(1);
         let entity = as_dynamic_raw_id(*Uuid::new_v4().as_bytes());
@@ -366,14 +391,12 @@ impl SocialWorld {
                 seats: Vec::new(),
                 leader: Some(leader),
                 assistants: Vec::new(),
-                voice_channel: known.voice_channel,
+                voice_channel,
                 shown_seats: Vec::new(),
                 leads: Vec::new(),
             },
         );
-        for member in known.members {
-            self.join_raid(member, spec.clone(), CONVERTED_GROUP);
-        }
+        spec
     }
 
     /// Invites `invitee` into the players' raid of `inviter`, to fill the raid group of id
@@ -680,7 +703,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::groups::tests::invite_args;
     use crate::raids::RAID_GROUP_LEAD_SHOWN_MS;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, text, world};
+    use crate::world::tests::{NOW_MS, call, character, join, pushes, sim, text, world};
 
     const ON: &str = "sim-a";
     /// Members of a raid of four full groups.
@@ -800,6 +823,31 @@ pub(crate) mod tests {
 
     fn seat_of(world: &SocialWorld, member: u128) -> u8 {
         world.raid_seat(character(member)).expect("a seat").1
+    }
+
+    #[test]
+    fn a_player_in_no_group_gets_a_raid_of_one_that_it_leads_and_leaves() {
+        let mut world = grouped(3, 2);
+        let solo = |world: &mut SocialWorld, number| {
+            let input = nw_bus::SocialInput::SoloRaid {
+                character: character(number),
+            };
+            world.input(&sim(ON), input, NOW_MS)
+        };
+        solo(&mut world, 1);
+        assert!(world.raids.is_empty(), "a group converts by its vote");
+        let effects = solo(&mut world, 3);
+        let state = groups_state(&effects, character(3)).expect("groups state");
+        assert_eq!(state.raid_type, Some(RAID_TYPE_PLAYER));
+        assert_eq!(state.raid_id, Some(PLAYER_RAID_ID_BASE));
+        let entity = world.player_raid_of(character(3)).expect("a players' raid");
+        assert_eq!(world.raids[&entity].leader, Some(character(3)));
+        let view = world.raid_view(character(3)).expect("raid entity");
+        assert_eq!(view.state.members, Some(1));
+        solo(&mut world, 3);
+        assert_eq!(world.player_raid_of(character(3)), Some(entity), "kept");
+        world.leave_raid(character(3), entity);
+        assert!(world.raids.is_empty());
     }
 
     #[test]

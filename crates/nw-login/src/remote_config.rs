@@ -45,8 +45,8 @@ pub const GAME_HOST_ENDPOINTS: [(&[&str], &str); 5] = [
 /// Between the parts of a key path in an error message.
 const KEY_PATH_SEPARATOR: &str = ".";
 /// The application of the layer that gets the keys the server fills from `config/edge.toml`
-/// (the experience multipliers of `[experience]` and the free fast travel switch of
-/// `[fast_travel]`): its lowest layer, `ProductId` (retail sets the multipliers there, and again
+/// (the experience multipliers of `[experience]`, the free fast travel switch of `[fast_travel]`
+/// and the solo dungeon switch of `[solo_dungeons]`): its lowest layer, `ProductId` (retail sets the multipliers there, and again
 /// in `CognitoId`).
 pub const SERVER_KEYS_APPLICATION: &str = "publicGameplay";
 /// The object that holds the keys the server fills.
@@ -55,6 +55,9 @@ const JAVELIN: &str = "javelin";
 const XP_MULTIPLIERS: &str = "xp-multipliers";
 /// Its key of the free fast travel switch, a bool (client cvar `FUN_140169720`).
 const FAST_TRAVEL_FREE: &str = "playtest-disable-fast-travel-costs";
+/// Its key of the solo dungeon switch, a bool (client cvar `FUN_1400c3ca0`): the dungeon, group
+/// finder and season trial screens then ask for no least group size.
+const SOLO_DUNGEONS_ALLOWED: &str = "enable-easy-dungeon-testing";
 /// Its key of the influence a held tower gives every 5 s, an unsigned number: the client's tower
 /// text "+{TowerInfluenceValue} Influence every 5 seconds" (client cvar
 /// `javelin.faction-influence-tower-influence-amount`, a UInt; no retail layer sets it), served
@@ -68,9 +71,10 @@ const TOWER_INFLUENCE_PERCENT_BONUS: &str = "faction-influence-tower-influence-p
 /// A whole in percent: the tower bonus share is the percent over this.
 const PERCENT_OF_WHOLE: f64 = 100.0;
 /// The keys of [`JAVELIN`] the server fills, which no file may set.
-const SERVER_KEYS: [&str; 4] = [
+const SERVER_KEYS: [&str; 5] = [
     XP_MULTIPLIERS,
     FAST_TRAVEL_FREE,
+    SOLO_DUNGEONS_ALLOWED,
     TOWER_INFLUENCE_AMOUNT,
     TOWER_INFLUENCE_PERCENT_BONUS,
 ];
@@ -198,7 +202,8 @@ pub enum RemoteConfigError {
         reason: String,
     },
     /// A file sets a key the server fills (`javelin.xp-multipliers` from `[experience]`,
-    /// `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]`, the two
+    /// `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]`,
+    /// `javelin.enable-easy-dungeon-testing` from `[solo_dungeons]`, the two
     /// `javelin.faction-influence-tower-influence-*` tower values), or the server keys layer's
     /// `javelin` is no object.
     #[error("remote config {key}: {reason}")]
@@ -222,8 +227,8 @@ impl RemoteConfigSets {
     /// object, and the folder may hold no other file. The [`GAME_HOST_ENDPOINTS`] of the
     /// [`ENDPOINTS_APPLICATION`] `RegionId` layer are set to `game.<domain>`, and the
     /// [`SERVER_KEYS_APPLICATION`] `ProductId` layer gets `javelin.xp-multipliers` from
-    /// `[experience]`, `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]` and the
-    /// tower values of the influence race ([`with_server_keys`]), which no file may set; other
+    /// `[experience]`, `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]`,
+    /// `javelin.enable-easy-dungeon-testing` from `[solo_dungeons]` and the tower values of the influence race ([`with_server_keys`]), which no file may set; other
     /// layers are served byte for byte.
     pub fn load(config: &EdgeConfig) -> Result<Self, RemoteConfigError> {
         let root = &config.remote_config.directory;
@@ -354,7 +359,8 @@ fn server_key_set(object: &Map<String, Value>) -> Option<&'static str> {
 
 /// `object` with the [`SERVER_KEYS`] from `config`, as JSON text: `javelin.xp-multipliers` from
 /// `[experience]` (the `character` number and one `<CategoricalProgressionId>:<multiplier>` entry
-/// for each progression), `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]` and
+/// for each progression), `javelin.playtest-disable-fast-travel-costs` from `[fast_travel]`,
+/// `javelin.enable-easy-dungeon-testing` from `[solo_dungeons]` and
 /// the two tower values of the influence race from the server's own rules (`nw_db`).
 fn with_server_keys(
     mut object: Map<String, Value>,
@@ -383,6 +389,10 @@ fn with_server_keys(
     javelin.insert(
         FAST_TRAVEL_FREE.to_owned(),
         Value::Bool(config.fast_travel.free),
+    );
+    javelin.insert(
+        SOLO_DUNGEONS_ALLOWED.to_owned(),
+        Value::Bool(config.solo_dungeons.allowed),
     );
     javelin.insert(
         TOWER_INFLUENCE_AMOUNT.to_owned(),
@@ -447,8 +457,9 @@ pub(crate) mod tests {
     /// asks for (`analytics/enable` and seven `javelin` keys of the publicGameplay `RegionId`
     /// layer; leaderboards note section 1), plus the shop service keys `omni/fcs/*` and the
     /// privacy settings keys `omni/privacy-settings/*` that retail leaves to the client's defaults
-    /// (shop note). The experience multipliers, the free fast travel switch and the tower values
-    /// are served once, in the `ProductId` layer, from `[experience]`, `[fast_travel]` and the
+    /// (shop note). The experience multipliers, the free fast travel switch, the solo dungeon switch
+    /// and the tower values are served once, in the `ProductId` layer, from `[experience]`,
+    /// `[fast_travel]`, `[solo_dungeons]` and the
     /// server's influence rules.
     const SERVED_KEY_PATHS: [(&str, Dimension, &[&str]); 8] = [
         (
@@ -484,6 +495,7 @@ pub(crate) mod tests {
             "publicGameplay",
             Dimension::ProductId,
             &[
+                "javelin/enable-easy-dungeon-testing",
                 "javelin/faction-influence-tower-influence-amount",
                 "javelin/faction-influence-tower-influence-percent-bonus",
                 "javelin/playtest-disable-fast-travel-costs",
@@ -891,6 +903,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dungeon_asks_for_a_group_by_default_and_not_when_solo_is_allowed() {
+        assert_eq!(
+            served_javelin(&sets())[SOLO_DUNGEONS_ALLOWED],
+            Value::Bool(false)
+        );
+        let (_dir, mut config) = copied_sets();
+        config.solo_dungeons.allowed = true;
+        let served = served_javelin(&RemoteConfigSets::load(&config).expect("sets"));
+        assert_eq!(served[SOLO_DUNGEONS_ALLOWED], Value::Bool(true));
+    }
+
+    #[test]
     fn a_file_must_not_set_a_server_key() {
         for (application, dimension, id) in [
             (SERVER_KEYS_APPLICATION, Dimension::ProductId, PRODUCT_ID),
@@ -901,6 +925,7 @@ pub(crate) mod tests {
                 serde_json::json!({"xp-multipliers": {"character": 2}}),
                 serde_json::json!({"xp-multipliers.progression": ["Riding:2"]}),
                 serde_json::json!({"playtest-disable-fast-travel-costs": true}),
+                serde_json::json!({"enable-easy-dungeon-testing": true}),
             ] {
                 let (dir, config) = copied_sets();
                 let path = dir.path().join(layer_file_name(application, dimension, id));

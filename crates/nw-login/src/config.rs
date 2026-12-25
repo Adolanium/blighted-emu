@@ -22,6 +22,7 @@ use crate::experience::ExperienceConfig;
 use crate::fast_travel::FastTravelConfig;
 use crate::game::API_REGION;
 use crate::secrets::SECRET_ENV_PREFIX;
+use crate::solo_dungeons::SoloDungeonsConfig;
 use crate::voice::VoiceConfig;
 
 /// Environment variable prefix for overrides of `config/edge.toml`.
@@ -112,6 +113,9 @@ pub struct EdgeConfig {
     /// Whether fast travel costs azoth; the retail cost when left out.
     #[serde(default)]
     pub fast_travel: FastTravelConfig,
+    /// Whether a player may enter a dungeon alone; the retail group size when left out.
+    #[serde(default)]
+    pub solo_dungeons: SoloDungeonsConfig,
     /// The store; an empty store when left out.
     #[serde(default)]
     pub shop: ShopConfig,
@@ -1149,6 +1153,14 @@ max_connections = 5
         let free = load(&VALID.replace("[cms]", "[fast_travel]\nfree = true\n\n[cms]"))
             .expect("free fast travel");
         assert!(free.fast_travel.free);
+    }
+
+    #[test]
+    fn solo_dungeons_are_allowed_only_when_set() {
+        assert!(!valid().solo_dungeons.allowed);
+        let solo = load(&VALID.replace("[cms]", "[solo_dungeons]\nallowed = true\n\n[cms]"))
+            .expect("solo dungeons");
+        assert!(solo.solo_dungeons.allowed);
     }
 
     #[test]

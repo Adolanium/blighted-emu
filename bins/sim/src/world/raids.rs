@@ -45,6 +45,13 @@
 //! [`RAID_ID_BASE`] (retail numbers 1658, 3354, 5178 are counters of its servers; one raid per
 //! instance, so the raid entity, named under the instance, tells two runs apart).
 //!
+//! **Solo raids** (`[solo_dungeons]` on; no retail rule). The client enters a raid only from a
+//! players' raid (`dungeonenterscreen.luac`: `IsInRaidGroup` must equal `isRaidTrial`), and a
+//! player alone cannot make one. A player in no group that opens the menu of a raid or season
+//! trial gets a players' raid of one ([`SocialInput::SoloRaid`]). It keeps the raid for the run
+//! and leaves it with the instance's exit. Without an entry it leaves it when it opens another
+//! menu or walks [`SOLO_RAID_REACH_M`] away, as an expedition refuses a player in such a raid.
+//!
 //! **Pre-raid status** (715, Observed in all 22 of 13 ledgers: a status `u32`, then the war id):
 //! the war roster's changes reach the player they are about, `army-management` 24.033 s to
 //! 68.215 s ([`PRE_RAID_SELECTED`] as the player came onto the roster, then
@@ -85,10 +92,14 @@ use uuid::Uuid;
 use nw_content::instances::InstanceKind;
 
 use super::arena_match::RAID_ID_BASE;
-use super::{Player, SimWorld};
+use super::{Body, Player, SimWorld};
 
 /// The opposing raid of a match team (Observed: none in the arena and Outpost Rush).
 const NO_OPPOSING_RAID: u64 = 0;
+
+/// How far a player may walk from the place where it opened a raid's menu before its unused raid
+/// of one ends (metres; the menu is closed well before).
+const SOLO_RAID_REACH_M: f32 = 10.0;
 
 /// The move into a war instance that a roster player's raid invite stands for.
 #[derive(Debug, Clone, PartialEq)]
@@ -374,6 +385,54 @@ impl SimWorld {
             .push(SocialInput::RaidLeave { character, raid });
     }
 
+    /// Player `entity` opened a dungeon menu, of a raid or season trial when `raid`: with
+    /// `[solo_dungeons]` on, a player in no group and no raid gets a raid of one for it (module
+    /// doc).
+    pub(super) fn offer_solo_raid(&mut self, entity: Entity, raid: bool) {
+        if !self.content.gameplay.solo_dungeons() {
+            return;
+        }
+        let Some(place) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        player.arena.solo_raid_at = raid.then_some(place);
+        if raid && player.social.group().is_none() && player.social.raid().is_none() {
+            let character = player.character;
+            self.social_inputs.push(SocialInput::SoloRaid { character });
+        }
+    }
+
+    /// The players of this open-world sim that no longer need their raid of one leave it (module
+    /// doc). A player that came back from a relog has no menu place, so it leaves too.
+    pub(super) fn leave_unused_solo_raids(&mut self) {
+        if self.instance_sim {
+            return;
+        }
+        let mut query = self.world.query::<(&Player, &Body)>();
+        for (player, body) in query.iter(&self.world) {
+            let Some(raid) = player.social.solo_raid() else {
+                continue;
+            };
+            let near = player.arena.solo_raid_at.is_some_and(|place| {
+                let here = body.motion.position();
+                (here.x - place.x).hypot(here.y - place.y) <= SOLO_RAID_REACH_M
+            });
+            if !near && !player.arena.enters_instance() {
+                self.social_inputs.push(SocialInput::RaidLeave {
+                    character: player.character,
+                    raid,
+                });
+            }
+        }
+    }
+
     /// Sends this sim's players the pre-raid statuses of the change of the wars from `before`
     /// to the wars read now (module doc); nothing for an empty `before` (no change or the first
     /// read).
@@ -495,8 +554,10 @@ pub(super) fn pre_raid_statuses(
 }
 
 #[cfg(test)]
-mod tests {
-    use nw_messages::social::raid_data::{EVENT_RAID_GROUPS, RAID_TYPE_WAR};
+pub(in crate::world) mod tests {
+    use nw_messages::social::raid_data::{
+        EVENT_RAID_GROUPS, PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER, RAID_TYPE_WAR, RaidDataState,
+    };
 
     use super::*;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
@@ -516,6 +577,76 @@ mod tests {
         world.wars.read(Ok(vec![entry]));
         let entity = world.player_by_number(PLAYER).expect("player");
         (world, entity, admit.character, war_id)
+    }
+
+    /// The raid entity of [`give_player_raid`].
+    const PLAYER_RAID: [u8; 16] = [0x24; 16];
+
+    /// The social service tells `world` that `character` is in players' raid `raid` with
+    /// `members` members.
+    pub(in crate::world) fn give_player_raid(
+        world: &mut SimWorld,
+        character: Uuid,
+        raid: u64,
+        members: u8,
+    ) {
+        let groups = vec![[1; 16]; PLAYER_RAID_GROUPS];
+        let state = RaidDataState::whole(raid, RAID_TYPE_PLAYER, members, groups);
+        let mut writer = nw_messages::wire::Writer::new();
+        state.write(&mut writer).expect("writes");
+        world.apply_social_states(&nw_bus::SocialDeliveries {
+            raid_entities: vec![nw_bus::RaidEntityDelivery {
+                character,
+                view: Some(nw_bus::RaidEntityView {
+                    entity: PLAYER_RAID,
+                    body: writer.finish(),
+                    groups: Vec::new(),
+                }),
+            }],
+            ..nw_bus::SocialDeliveries::default()
+        });
+    }
+
+    /// The raid of one ends when the player walks away from the raid's menu, opens another
+    /// dungeon's menu or logs in again; a raid of two is a normal raid and stays.
+    #[test]
+    fn an_unused_raid_of_one_ends_away_from_its_menu() {
+        const RAID: u64 = 0x1_0000;
+        let mut world = world_with_spawns(Vec::new());
+        let mut content = crate::player_content::PlayerContent::default();
+        content.gameplay.game_modes.easy_dungeon_testing = Some(true);
+        world.content = std::sync::Arc::new(content);
+        let admit = admit_at(PLAYER, 0.0, true);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let leaves = |world: &mut SimWorld| {
+            world.take_social_inputs();
+            world.leave_unused_solo_raids();
+            world.take_social_inputs()
+        };
+        let left = vec![SocialInput::RaidLeave {
+            character: admit.character,
+            raid: PLAYER_RAID,
+        }];
+        world.offer_solo_raid(entity, true);
+        assert_eq!(
+            world.take_social_inputs(),
+            vec![SocialInput::SoloRaid {
+                character: admit.character
+            }]
+        );
+        give_player_raid(&mut world, admit.character, RAID, 1);
+        assert!(leaves(&mut world).is_empty(), "at the menu");
+        world.offer_solo_raid(entity, true);
+        assert!(world.take_social_inputs().is_empty(), "one raid is enough");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let place = player.arena.solo_raid_at.as_mut().expect("a menu place");
+        place.x += SOLO_RAID_REACH_M + 1.0;
+        assert_eq!(leaves(&mut world), left, "walked away");
+        world.offer_solo_raid(entity, false);
+        assert_eq!(leaves(&mut world), left, "another menu, or a new login");
+        give_player_raid(&mut world, admit.character, RAID, 2);
+        assert!(leaves(&mut world).is_empty(), "a raid of two");
     }
 
     fn target() -> (Uuid, SimSlot, u64) {

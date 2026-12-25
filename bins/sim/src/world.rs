@@ -3796,6 +3796,7 @@ impl SimWorld {
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
         self.answer_slow_activations(now_ms);
+        self.leave_unused_solo_raids();
         self.end_lingering(None, now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();

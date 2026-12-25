@@ -172,6 +172,13 @@ pub enum SocialInput {
         /// can repeat across them, the entity id names one raid in the world.
         raid: [u8; 16],
     },
+    /// A player in no group opens the menu of a raid while the server lets one player enter it
+    /// alone: the service makes a players' raid with that player as its only member and leader
+    /// (the client enters a raid only from a players' raid).
+    SoloRaid {
+        /// The character.
+        character: Uuid,
+    },
     /// The sim of a war's roster player asks the service to invite it into group `group` (from
     /// 0) of raid `raid` for activity `activity` (the war id): an invite without an inviter.
     RaidInvite {
@@ -647,6 +654,7 @@ mod tests {
                     character,
                     raid: [7; 16],
                 },
+                SocialInput::SoloRaid { character },
                 SocialInput::RaidInvite {
                     character,
                     raid: RaidSpec {

@@ -231,6 +231,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_solo_dungeon_switch_of_the_edge_config_reaches_the_sim() {
+        let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let retail = load_gameplay(&committed_edge_config(&folder, &AS_COMMITTED), world())
+            .expect("gameplay");
+        assert!(!retail.solo_dungeons());
+        let edge = committed_edge_config(
+            &folder,
+            &[(
+                "[solo_dungeons]\nallowed = false\n",
+                "[solo_dungeons]\nallowed = true\n",
+            )],
+        );
+        let solo = load_gameplay(&edge, world()).expect("gameplay");
+        assert!(solo.solo_dungeons());
+        std::fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    #[test]
     fn the_two_applications_set_no_key_to_different_values() {
         let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).expect("folder");

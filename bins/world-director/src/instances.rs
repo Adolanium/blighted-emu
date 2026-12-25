@@ -1066,6 +1066,25 @@ mod tests {
         assert!(instances.is_empty());
     }
 
+    /// `[solo_dungeons]` on: the sim asks with no least group size, and one player gets in alone
+    /// or in its raid of one.
+    #[test]
+    fn a_request_without_a_least_group_size_opens_for_one_player() {
+        for alone in [GroupAnswer::Alone, group(&[1])] {
+            let solo = InstanceRequest {
+                min_group: 0,
+                ..request(1)
+            };
+            let ids = (Uuid::from_u128(7), PHASE);
+            let decision =
+                Instances::default().decide(&solo, &alone, &[slot("inst-1")], ids, NOW_MS);
+            let Decision::Open(open) = decision else {
+                panic!("opens: {decision:?}");
+            };
+            assert_eq!(open.members, [character(1)]);
+        }
+    }
+
     /// `09A_M11` then `09A_M12`: a player leaves one story trial and asks for the next. While
     /// the player is in the first, the second is refused; once the first is empty it closes and
     /// the second opens.

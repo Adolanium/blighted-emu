@@ -339,6 +339,15 @@ nighthaven = 1.0
 [fast_travel]
 free = false
 
+# Solo dungeons. true: one player alone may enter every expedition, raid and season trial. false:
+# the retail group size (3 players for an expedition, 5 for a raid or a season trial). Every other
+# rule stays (level, quest, key items, cooldowns). edge-http sends this value to the game (remote
+# config javelin.enable-easy-dungeon-testing), and the sims use the same value, so the Enter button
+# and the server agree. Left out, it is false. Restart edge-http and the sims after a change;
+# players start the game again.
+[solo_dungeons]
+allowed = false
+
 # The community's voice chat service (config/voice-server.toml). The social service's [voice]
 # api_url (https://game.<domain>/vivox/api2/) sends the game's voice code here first, and
 # edge-http answers with the hosts below. Left out, edge-http does not answer, and voice chat

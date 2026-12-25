@@ -592,25 +592,7 @@ mod tests {
             .and_then(|entity| world.world.get::<super::super::Player>(entity))
             .map(|player| player.character)
             .expect("player");
-        let state = nw_messages::social::raid_data::RaidDataState::whole(
-            RAID,
-            nw_messages::social::raid_data::RAID_TYPE_PLAYER,
-            1,
-            vec![[1; 16]; nw_messages::social::raid_data::PLAYER_RAID_GROUPS],
-        );
-        let mut writer = nw_messages::wire::Writer::new();
-        state.write(&mut writer).expect("writes");
-        world.apply_social_states(&nw_bus::SocialDeliveries {
-            raid_entities: vec![nw_bus::RaidEntityDelivery {
-                character,
-                view: Some(nw_bus::RaidEntityView {
-                    entity: [0x24; 16],
-                    body: writer.finish(),
-                    groups: Vec::new(),
-                }),
-            }],
-            ..nw_bus::SocialDeliveries::default()
-        });
+        crate::world::raids::tests::give_player_raid(&mut world, character, RAID, 1);
         let header = FacetHeader::of(PLAYER_ARENA_FACET, PLAYER);
         world.arena_call(
             &who,
