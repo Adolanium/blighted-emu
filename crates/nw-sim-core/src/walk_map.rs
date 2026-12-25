@@ -247,6 +247,26 @@ impl<G: Ground> WalkMapGround<G> {
         &self.ground
     }
 
+    /// The cell of `feet` for a body of radius `radius_m`.
+    fn cell_of(feet: Position, radius_m: f32) -> CellKey {
+        // Cells of a level of some kilometres; a radius of a few metres.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cells of a level of some kilometres; a radius of a few metres"
+        )]
+        (
+            (feet.x / CELL_M).floor() as i32,
+            (feet.y / CELL_M).floor() as i32,
+            (feet.z / LAYER_M).round() as i32,
+            (radius_m * MM_PER_M).round() as u32,
+        )
+    }
+
+    fn kept(&self, cell: CellKey) -> Option<CellAnswer> {
+        self.cells.read().ok()?.get(&cell).copied()
+    }
+
     /// Whether the map closes the cell of `feet` for a body of radius `radius_m` (`false` where
     /// it does not judge).
     fn closed_by_the_map(&self, feet: Position, radius_m: f32) -> bool {
@@ -254,24 +274,8 @@ impl<G: Ground> WalkMapGround<G> {
             radius_m,
             ..self.body
         };
-        // Cells of a level of some kilometres; a radius of a few metres.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "cells of a level of some kilometres; a radius of a few metres"
-        )]
-        let cell = (
-            (feet.x / CELL_M).floor() as i32,
-            (feet.y / CELL_M).floor() as i32,
-            (feet.z / LAYER_M).round() as i32,
-            (radius_m * MM_PER_M).round() as u32,
-        );
-        let kept = self
-            .cells
-            .read()
-            .ok()
-            .and_then(|cells| cells.get(&cell).copied());
-        let answer = kept.unwrap_or_else(|| {
+        let cell = Self::cell_of(feet, radius_m);
+        let answer = self.kept(cell).unwrap_or_else(|| {
             // The middle of a cell of a level of some kilometres.
             #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
             let middle = Position {
@@ -364,7 +368,11 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet, radius_m)
+        self.enabled
+            // Most cells are kept and open: the ground, the slow part, is not asked there.
+            && self.kept(Self::cell_of(feet, radius_m)) != Some(CellAnswer::Open)
+            && !self.ground.no_stand(feet)
+            && self.closed_by_the_map(feet, radius_m)
     }
 
     /// Forgets each kept cell that a body of the cell's radius anywhere in it reaches into the

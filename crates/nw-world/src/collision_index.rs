@@ -34,10 +34,24 @@ pub const FLOOR_SEARCH_ABOVE_M: f32 = 1.3;
 /// The steepest surface a player stands on, degrees: the player capsule's `m_maxSlope` 70
 /// (`slices/player.dynamicslice`, the shape component with filter `Player`).
 pub const MAX_WALKABLE_SLOPE_DEG: f32 = 70.0;
-/// The side of a grid cell, m (our choice: a few bodies per cell in the open world's towns).
+/// The side of a grid cell, m (our choice: half of the open world's cells hold two bodies at most).
 const CELL_M: f32 = 32.0;
+/// The small cells along one side of a crowded grid cell ([`SmallCells`]).
+const SMALL_SIDE: usize = 8;
+/// The side of a small cell, m.
+const SMALL_CELL_M: f32 = CELL_M / SMALL_SIDE as f32;
+/// A grid cell of more bodies than this has small cells (our choice: about one used cell in ten).
+const CROWDED_BODIES: usize = 32;
+/// The most small cells a search reads in place of their grid cell: the 2 by 2 of a step's length.
+const SEARCHED_SMALL_CELLS: usize = 4;
+/// How far past its own area a search looks for small cells, m: more than the rounding of a place
+/// in a level of some kilometres, so that a body at the edge of a small cell is not missed.
+const SMALL_CELL_SLACK_M: f32 = 0.01;
 /// Triangles in a tree leaf (our choice).
 const LEAF_TRIANGLES: usize = 4;
+/// The most nodes that wait in a walk down a mesh's tree: each level halves the triangles, which
+/// a `u32` counts, and leaves one node waiting.
+const WAITING_NODES: usize = 64;
 /// Corners of a box.
 const BOX_CORNERS: u32 = 8;
 /// Axes of space.
@@ -150,27 +164,44 @@ impl Bounds {
         out
     }
 
-    /// The part `[enter, leave]` of the line `origin + t * direction`, `t` in `[0, length]`,
-    /// inside the box, or `None`.
-    fn clip(&self, origin: Vec3, direction: Vec3, length: f32) -> Option<(f32, f32)> {
+    /// Whether a part of `line` up to the parameter `length` is inside the box.
+    fn is_met_by(&self, line: &Line, length: f32) -> bool {
         let (mut enter, mut leave) = (0.0_f32, length);
         for axis in 0..AXES {
-            if direction[axis] == 0.0 {
-                if origin[axis] < self.min[axis] || origin[axis] > self.max[axis] {
-                    return None;
+            if line.direction[axis] == 0.0 {
+                if line.origin[axis] < self.min[axis] || line.origin[axis] > self.max[axis] {
+                    return false;
                 }
                 continue;
             }
-            let inverse = direction[axis].recip();
-            let a = (self.min[axis] - origin[axis]) * inverse;
-            let b = (self.max[axis] - origin[axis]) * inverse;
+            let a = (self.min[axis] - line.origin[axis]) * line.inverse[axis];
+            let b = (self.max[axis] - line.origin[axis]) * line.inverse[axis];
             enter = enter.max(a.min(b));
             leave = leave.min(a.max(b));
             if enter > leave {
-                return None;
+                return false;
             }
         }
-        Some((enter, leave))
+        true
+    }
+}
+
+/// The line `origin + t * direction`, `t` from 0 on.
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    origin: Vec3,
+    direction: Vec3,
+    /// 1 through each part of the direction.
+    inverse: Vec3,
+}
+
+impl Line {
+    fn new(origin: Vec3, direction: Vec3) -> Self {
+        Self {
+            origin,
+            direction,
+            inverse: direction.map(f32::recip),
+        }
     }
 }
 
@@ -254,13 +285,13 @@ enum Faces {
 #[derive(Debug, Default)]
 pub struct EntityStates {
     /// Each entity part as its GDE id and its part number, sorted.
-    parts: Vec<(u64, u16)>,
+    parts: Arc<Vec<(u64, u16)>>,
     /// Whether each part is depleted, by its place in `parts`.
     depleted: Vec<AtomicBool>,
     /// The box of each part's bodies, by its place in `parts`.
-    areas: Vec<Bounds>,
+    areas: Arc<Vec<Bounds>>,
     /// [`LevelCollision::timelines`], sorted by entity.
-    timelines: Vec<StateTimeline>,
+    timelines: Arc<Vec<StateTimeline>>,
 }
 
 impl EntityStates {
@@ -293,9 +324,9 @@ impl EntityStates {
         }
         Self {
             depleted: parts.iter().map(|_| AtomicBool::new(false)).collect(),
-            parts,
-            areas,
-            timelines,
+            parts: Arc::new(parts),
+            areas: Arc::new(areas),
+            timelines: Arc::new(timelines),
         }
     }
 
@@ -316,14 +347,14 @@ impl EntityStates {
     /// The same entity parts, each depleted as `depleted` says of its flag here.
     fn with_depleted(&self, depleted: impl Fn(&AtomicBool) -> bool) -> Self {
         Self {
-            parts: self.parts.clone(),
+            parts: Arc::clone(&self.parts),
             depleted: self
                 .depleted
                 .iter()
                 .map(|part| AtomicBool::new(depleted(part)))
                 .collect(),
-            areas: self.areas.clone(),
-            timelines: self.timelines.clone(),
+            areas: Arc::clone(&self.areas),
+            timelines: Arc::clone(&self.timelines),
         }
     }
 
@@ -354,7 +385,7 @@ impl EntityStates {
     pub fn timed_areas(&self) -> impl Iterator<Item = &Bounds> {
         self.parts
             .iter()
-            .zip(&self.areas)
+            .zip(self.areas.iter())
             .filter(|((_, part), _)| *part != HARVEST_PART)
             .map(|(_, area)| area)
     }
@@ -588,12 +619,127 @@ impl BoxGrid {
         (column.0, row.0)
     }
 
+    /// The first and last small cell, along each axis, of the grid cell `cell` (column, row) that
+    /// `area` reaches.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "cells of a level of a few thousand metres"
+    )]
+    fn small_range(&self, cell: [usize; GROUND_AXES], [low, high]: Area) -> [CellRange; 2] {
+        [0, 1].map(|axis| {
+            let first = (cell[axis] * SMALL_SIDE) as f32;
+            let index = |value: f32| {
+                let small = ((value - self.origin[axis]) / SMALL_CELL_M).floor() - first;
+                small.clamp(0.0, (SMALL_SIDE - 1) as f32) as usize
+            };
+            (index(low[axis]), index(high[axis]))
+        })
+    }
+
     fn bodies_in(&self, column: usize, row: usize) -> &[u32] {
+        &self.items[self.places_in(column, row)]
+    }
+
+    /// Where the boxes of a cell are in `items`.
+    fn places_in(&self, column: usize, row: usize) -> std::ops::Range<usize> {
         let cell = row * self.columns + column;
-        let (start, end) = (self.starts[cell] as usize, self.starts[cell + 1] as usize);
-        &self.items[start..end]
+        self.starts[cell] as usize..self.starts[cell + 1] as usize
     }
 }
+
+/// An area of the ground plane: its lowest and its highest corner.
+type Area = [[f32; GROUND_AXES]; 2];
+
+/// The small cells of the crowded cells of a [`BoxGrid`]. A cell of the open world's towns holds up
+/// to 2,391 bodies, and the cell of a body holds 187 on the mean; a small one holds 23 (build
+/// 25810808). A search of a step's length reads the small cells that it reaches.
+#[derive(Debug, Clone, Default)]
+struct SmallCells {
+    /// For each grid cell, the number of its first small cell; `None` for a cell with few bodies.
+    first: Vec<Option<u32>>,
+    /// For each small cell, where its bodies start in `places` (one more entry than small cells).
+    starts: Vec<u32>,
+    /// The bodies of the small cells, each by its place in its grid cell, in that order.
+    places: Vec<u16>,
+}
+
+impl SmallCells {
+    /// The small cells of `grid`, whose bodies have the bounds `cell_bounds`, by their place in the
+    /// grid's list.
+    fn of(grid: &BoxGrid, cell_bounds: &[Bounds]) -> Self {
+        let mut small = Self {
+            first: Vec::with_capacity(grid.columns * grid.rows),
+            starts: vec![0],
+            places: Vec::new(),
+        };
+        let mut lists = vec![Vec::new(); SMALL_SIDE * SMALL_SIDE];
+        for row in 0..grid.rows {
+            for column in 0..grid.columns {
+                let bodies = &cell_bounds[grid.places_in(column, row)];
+                if bodies.len() <= CROWDED_BODIES || bodies.len() > usize::from(u16::MAX) {
+                    small.first.push(None);
+                    continue;
+                }
+                small.first.push(Some(small_index(small.starts.len() - 1)));
+                for (place, Bounds { min, max }) in (0_u16..).zip(bodies) {
+                    let area = [[min[0], min[1]], [max[0], max[1]]];
+                    let [columns, rows] = grid.small_range([column, row], area);
+                    for small_row in rows.0..=rows.1 {
+                        for small_column in columns.0..=columns.1 {
+                            lists[small_row * SMALL_SIDE + small_column].push(place);
+                        }
+                    }
+                }
+                for list in &mut lists {
+                    small.places.append(list);
+                    small.starts.push(small_index(small.places.len()));
+                }
+            }
+        }
+        small
+    }
+
+    /// The bodies of small cell `number`.
+    fn bodies_in(&self, number: usize) -> &[u16] {
+        &self.places[self.starts[number] as usize..self.starts[number + 1] as usize]
+    }
+}
+
+/// The places in the list of a [`BoxGrid`] that a search of one cell looks at, in ascending order.
+enum Near<'i> {
+    /// Every body of the cell.
+    Cell(std::ops::Range<usize>),
+    /// The bodies of one small cell of the grid cell whose bodies start at the number.
+    Small(usize, std::slice::Iter<'i, u16>),
+    /// The bodies of some small cells of the grid cell whose bodies start at the number.
+    Several(usize, [&'i [u16]; SEARCHED_SMALL_CELLS]),
+}
+
+impl Iterator for Near<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Cell(places) => places.next(),
+            Self::Small(start, places) => places.next().map(|place| *start + usize::from(*place)),
+            Self::Several(start, lists) => {
+                let place = *lists.iter().filter_map(|list| list.first()).min()?;
+                for list in lists {
+                    if list.first() == Some(&place) {
+                        *list = &list[1..];
+                    }
+                }
+                Some(*start + usize::from(place))
+            }
+        }
+    }
+}
+
+/// Corners and the triangles between them, by index.
+type Triangles = (Vec<Vec3>, Vec<[u32; 3]>);
 
 /// A level's shapes with their bounds and trees, shared by the indexes over its bodies.
 #[derive(Debug, Default)]
@@ -601,6 +747,8 @@ struct Shapes {
     geometries: Vec<Geometry>,
     local_bounds: Vec<Bounds>,
     trees: Vec<Option<MeshTree>>,
+    /// The faces of each box, cylinder and convex shape ([`flat_faces`]).
+    faces: Vec<Option<Triangles>>,
     /// Each mesh is closed (a solid); `false` for the other kinds.
     closed: Vec<bool>,
 }
@@ -622,6 +770,10 @@ pub struct CollisionIndex {
     shapes: Arc<Shapes>,
     bodies: Arc<Vec<PlacedBody>>,
     grid: Arc<BoxGrid>,
+    /// The bounds of each body of `grid`'s cells, by its place in the grid's list: a search
+    /// reads the boxes of a cell one after the other, and only the bodies that it meets.
+    cell_bounds: Arc<Vec<Bounds>>,
+    small_cells: Arc<SmallCells>,
     states: Arc<EntityStates>,
 }
 
@@ -655,6 +807,7 @@ impl CollisionIndex {
         let shapes = Shapes {
             local_bounds,
             trees: geometries.iter().map(mesh_tree).collect(),
+            faces: geometries.iter().map(flat_faces).collect(),
             closed: geometries.iter().map(is_closed_mesh).collect(),
             geometries,
         };
@@ -686,14 +839,11 @@ impl CollisionIndex {
         let Some((column, row)) = self.grid.cell_of(point[0], point[1]) else {
             return false;
         };
-        self.grid.bodies_in(column, row).iter().any(|&index| {
-            let Some(placed) = self.standing(index) else {
-                return false;
-            };
-            let bounds = &placed.bounds;
+        let ground = [point[0], point[1]];
+        self.standing_in(column, row, [ground, ground], |bounds| {
             (0..AXES).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
-                && self.body_contains(placed, point)
         })
+        .any(|(_, placed)| self.body_contains(placed, point))
     }
 
     /// Whether `point` is inside the solid of `placed`.
@@ -716,8 +866,7 @@ impl CollisionIndex {
                     tree,
                     points,
                     triangles,
-                    local,
-                    PARITY_DIRECTION,
+                    &Line::new(local, PARITY_DIRECTION),
                     &reach,
                     Faces::Both,
                     &mut |hit| {
@@ -765,8 +914,8 @@ impl CollisionIndex {
     ) -> Self {
         let bodies: Vec<PlacedBody> = (0u32..)
             .zip(bodies)
-            .filter(|(_, (body, ..))| invert(&body.place).is_some())
             .filter_map(|(source, (body, entity, stated))| {
+                invert(&body.place)?;
                 let bounds = shapes
                     .local_bounds
                     .get(body.geometry as usize)?
@@ -781,10 +930,18 @@ impl CollisionIndex {
             })
             .collect();
         let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
+        let cell_bounds: Vec<Bounds> = grid
+            .items
+            .iter()
+            .map(|&index| bodies[index as usize].bounds)
+            .collect();
+        let small_cells = SmallCells::of(&grid, &cell_bounds);
         Self {
             shapes,
             bodies: Arc::new(bodies),
             grid: Arc::new(grid),
+            cell_bounds: Arc::new(cell_bounds),
+            small_cells: Arc::new(small_cells),
             states,
         }
     }
@@ -807,6 +964,57 @@ impl CollisionIndex {
             .stated
             .is_none_or(|stated| self.states.stands(stated))
             .then_some(placed)
+    }
+
+    /// The bodies that stand now of the grid cell (`column`, `row`) whose bounds `meets` takes, in
+    /// the order of the index. `meets` takes only bounds that reach `area`.
+    fn standing_in(
+        &self,
+        column: usize,
+        row: usize,
+        area: Area,
+        meets: impl Fn(&Bounds) -> bool,
+    ) -> impl Iterator<Item = (u32, &PlacedBody)> {
+        self.near(column, row, area)
+            .filter(move |&place| meets(&self.cell_bounds[place]))
+            .filter_map(|place| {
+                let index = self.grid.items[place];
+                Some((index, self.standing(index)?))
+            })
+    }
+
+    /// The places in the grid's list of the bodies of the cell (`column`, `row`) that can reach
+    /// `area`: those of its small cells there, or all of them.
+    fn near(&self, column: usize, row: usize, [low, high]: Area) -> Near<'_> {
+        let places = self.grid.places_in(column, row);
+        let Some(first) = self.small_cells.first[row * self.grid.columns + column] else {
+            return Near::Cell(places);
+        };
+        let wide = [
+            low.map(|value| value - SMALL_CELL_SLACK_M),
+            high.map(|value| value + SMALL_CELL_SLACK_M),
+        ];
+        let [columns, rows] = self.grid.small_range([column, row], wide);
+        let [across, along] = [columns, rows].map(|(first, last)| last + 1 - first);
+        if across * along > SEARCHED_SMALL_CELLS {
+            return Near::Cell(places);
+        }
+        let bodies = |number: usize| {
+            let (small_row, small_column) = (rows.0 + number / across, columns.0 + number % across);
+            self.small_cells
+                .bodies_in(first as usize + small_row * SMALL_SIDE + small_column)
+        };
+        if across * along == 1 {
+            return Near::Small(places.start, bodies(0).iter());
+        }
+        let lists = std::array::from_fn(|number| {
+            if number < across * along {
+                bodies(number)
+            } else {
+                &[]
+            }
+        });
+        Near::Several(places.start, lists)
     }
 
     /// The number of placed bodies.
@@ -844,11 +1052,25 @@ impl CollisionIndex {
             .flatten()
             .map(|tree| size_of_val(tree.nodes.as_slice()) + size_of_val(tree.order.as_slice()))
             .sum();
+        let faces: usize = self
+            .shapes
+            .faces
+            .iter()
+            .flatten()
+            .map(|(points, triangles)| {
+                size_of_val(points.as_slice()) + size_of_val(triangles.as_slice())
+            })
+            .sum();
         geometry
             + trees
+            + faces
             + size_of_val(self.bodies.as_slice())
             + size_of_val(self.grid.starts.as_slice())
             + size_of_val(self.grid.items.as_slice())
+            + size_of_val(self.cell_bounds.as_slice())
+            + size_of_val(self.small_cells.first.as_slice())
+            + size_of_val(self.small_cells.starts.as_slice())
+            + size_of_val(self.small_cells.places.as_slice())
             + size_of_val(self.states.parts.as_slice())
             + size_of_val(self.states.depleted.as_slice())
             + size_of_val(self.states.areas.as_slice())
@@ -883,14 +1105,12 @@ impl CollisionIndex {
         let mut found: Vec<&PlacedBody> = Vec::new();
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for &index in self.grid.bodies_in(column, row) {
-                    let Some(placed) = self.standing(index) else {
-                        continue;
-                    };
-                    let meets = (0..2).all(|axis| {
-                        placed.bounds.min[axis] <= max[axis] && placed.bounds.max[axis] >= min[axis]
-                    });
-                    if meets && seen.insert(index) {
+                let meets = |bounds: &Bounds| {
+                    (0..2)
+                        .all(|axis| bounds.min[axis] <= max[axis] && bounds.max[axis] >= min[axis])
+                };
+                for (index, placed) in self.standing_in(column, row, [min, max], meets) {
+                    if seen.insert(index) {
                         found.push(placed);
                     }
                 }
@@ -972,21 +1192,21 @@ impl CollisionIndex {
         }
         let [west, east] = [x - SEAM_REACH_M, x + SEAM_REACH_M];
         let [south, north] = [y - SEAM_REACH_M, y + SEAM_REACH_M];
+        let area = [[west, south], [east, north]];
         let (first_column, last_column) = grid.cell_range(west, east, grid.origin[0], grid.columns);
         let (first_row, last_row) = grid.cell_range(south, north, grid.origin[1], grid.rows);
         (first_row..=last_row).any(|row| {
             (first_column..=last_column).any(|column| {
-                grid.bodies_in(column, row).iter().any(|&index| {
-                    self.standing(index).is_some_and(|placed| {
-                        let Bounds { min, max } = &placed.bounds;
-                        max[UP] >= lowest
-                            && min[UP] <= z + FLOOR_SEARCH_ABOVE_M
-                            && east >= min[0]
-                            && west <= max[0]
-                            && north >= min[1]
-                            && south <= max[1]
-                    })
+                self.standing_in(column, row, area, |Bounds { min, max }| {
+                    max[UP] >= lowest
+                        && min[UP] <= z + FLOOR_SEARCH_ABOVE_M
+                        && east >= min[0]
+                        && west <= max[0]
+                        && north >= min[1]
+                        && south <= max[1]
                 })
+                .next()
+                .is_some()
             })
         })
     }
@@ -997,19 +1217,17 @@ impl CollisionIndex {
         let top = z + FLOOR_SEARCH_ABOVE_M;
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
         let mut best: Option<(f32, u32)> = None;
-        for &index in self.grid.bodies_in(column, row) {
-            let Some(placed) = self.standing(index) else {
-                continue;
-            };
-            let bounds = &placed.bounds;
-            if x < bounds.min[0]
+        let near = self.standing_in(column, row, [[x, y], [x, y]], |bounds| {
+            !(x < bounds.min[0]
                 || x > bounds.max[0]
                 || y < bounds.min[1]
                 || y > bounds.max[1]
                 || bounds.min[UP] > top
-                || bounds.max[UP] < lowest
-                || best.is_some_and(|(floor, _)| bounds.max[UP] <= floor)
-            {
+                || bounds.max[UP] < lowest)
+        });
+        for (_, placed) in near {
+            let bounds = &placed.bounds;
+            if best.is_some_and(|(floor, _)| bounds.max[UP] <= floor) {
                 continue;
             }
             let length = top - bounds.min[UP].max(lowest);
@@ -1070,8 +1288,7 @@ impl CollisionIndex {
         if self.grid.columns == 0 || self.grid.rows == 0 {
             return None;
         }
-        let search_top = z + FLOOR_SEARCH_ABOVE_M;
-        let top = search_top;
+        let top = z + FLOOR_SEARCH_ABOVE_M;
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
         let (first_column, last_column) = self.grid.cell_range(
             x - radius,
@@ -1082,27 +1299,29 @@ impl CollisionIndex {
         let (first_row, last_row) =
             self.grid
                 .cell_range(y - radius, y + radius, self.grid.origin[1], self.grid.rows);
-        let mut candidates: Vec<u32> = (first_row..=last_row)
-            .flat_map(|row| {
-                (first_column..=last_column)
-                    .flat_map(move |column| self.grid.bodies_in(column, row).iter().copied())
-            })
-            .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
-        let mut best: Option<f32> = None;
-        for index in candidates {
-            let Some(placed) = self.standing(index) else {
-                continue;
-            };
-            let bounds = &placed.bounds;
-            if x + radius < bounds.min[0]
+        let area = [[x - radius, y - radius], [x + radius, y + radius]];
+        let is_out_of_reach = |bounds: &Bounds| {
+            x + radius < bounds.min[0]
                 || x - radius > bounds.max[0]
                 || y + radius < bounds.min[1]
                 || y - radius > bounds.max[1]
                 || bounds.min[UP] > top
-                || best.is_some_and(|floor| bounds.max[UP] <= floor)
-            {
+        };
+        let mut candidates: Vec<u32> = Vec::new();
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                candidates.extend(
+                    self.standing_in(column, row, area, |bounds| !is_out_of_reach(bounds))
+                        .map(|(index, _)| index),
+                );
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut best: Option<f32> = None;
+        for index in candidates {
+            let placed = &self.bodies[index as usize];
+            if best.is_some_and(|floor| placed.bounds.max[UP] <= floor) {
                 continue;
             }
             if let Some(feet) = self.round_rest_on_body(placed, [x, y], radius, (top, tops), min_up)
@@ -1125,7 +1344,8 @@ impl CollisionIndex {
         min_up: f32,
     ) -> Option<f32> {
         let inverse = invert(&placed.body.place)?;
-        let geometry = self.shapes.geometries.get(placed.body.geometry as usize)?;
+        let index = placed.body.geometry as usize;
+        let geometry = self.shapes.geometries.get(index)?;
         let mut best: Option<f32> = None;
         let mut touch = |corners: [Vec3; 3]| {
             let normal = world_normal(
@@ -1144,9 +1364,7 @@ impl CollisionIndex {
         };
         match geometry {
             Geometry::Mesh { points, triangles } => {
-                let Some(Some(tree)) = self.shapes.trees.get(placed.body.geometry as usize) else {
-                    return None;
-                };
+                let tree = self.shapes.trees.get(index)?.as_ref()?;
                 let column = Bounds {
                     min: [
                         centre[0] - radius,
@@ -1156,13 +1374,15 @@ impl CollisionIndex {
                     max: [centre[0] + radius, centre[1] + radius, top + radius],
                 };
                 let local = column.placed(&inverse);
-                for triangle in tree_triangles_in(tree, &local) {
-                    touch(triangles[triangle as usize].map(|corner| points[corner as usize]));
-                }
+                walk_tree(
+                    tree,
+                    |bounds| bounds.meets(&local),
+                    |triangle| touch(triangles[triangle].map(|corner| points[corner as usize])),
+                );
             }
             Geometry::Box { .. } | Geometry::Convex { .. } => {
-                let (points, triangles) = local_triangles(geometry);
-                for triangle in triangles {
+                let (points, triangles) = self.shapes.faces.get(index)?.as_ref()?;
+                for &triangle in triangles {
                     touch(triangle.map(|corner| points[corner as usize]));
                 }
             }
@@ -1218,6 +1438,10 @@ impl CollisionIndex {
             min: [0, 1, 2].map(|axis| from[axis].min(to[axis]) - near),
             max: [0, 1, 2].map(|axis| from[axis].max(to[axis]) + near),
         };
+        let area = [
+            [around.min[0], around.min[1]],
+            [around.max[0], around.max[1]],
+        ];
         let (first_column, last_column) = self.grid.cell_range(
             around.min[0],
             around.max[0],
@@ -1233,13 +1457,9 @@ impl CollisionIndex {
         let one_cell = first_column == last_column && first_row == last_row;
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for &index in self.grid.bodies_in(column, row) {
-                    let Some(placed) = self.standing(index) else {
-                        continue;
-                    };
-                    if !placed.bounds.meets(&around) {
-                        continue;
-                    }
+                for (_, placed) in
+                    self.standing_in(column, row, area, |bounds| bounds.meets(&around))
+                {
                     if !one_cell {
                         let (body_column, body_row) = self.grid.first_cell(&placed.bounds);
                         if column != body_column.max(first_column) || row != body_row.max(first_row)
@@ -1282,16 +1502,10 @@ impl CollisionIndex {
                     return;
                 };
                 let local = around.placed(&inverse);
-                contacts.extend(
-                    tree_triangles_in(tree, &local)
-                        .into_iter()
-                        .filter_map(|triangle| triangles.get(triangle as usize))
-                        .filter(|corners| {
-                            corners
-                                .iter()
-                                .all(|&corner| usize::from(corner) < points.len())
-                        })
-                        .filter_map(|corners| faces(points, corners.map(u32::from))),
+                walk_tree(
+                    tree,
+                    |bounds| bounds.meets(&local),
+                    |triangle| contacts.extend(faces(points, triangles[triangle].map(u32::from))),
                 );
             }
             Geometry::Sphere { radius: own } => {
@@ -1312,11 +1526,13 @@ impl CollisionIndex {
                 contacts.extend(round_contact(ends, own * place_scale(place), line, radius));
             }
             Geometry::Box { .. } | Geometry::Cylinder { .. } | Geometry::Convex { .. } => {
-                let (points, triangles) = local_triangles(geometry);
+                let Some(Some((points, triangles))) = self.shapes.faces.get(index) else {
+                    return;
+                };
                 contacts.extend(
                     triangles
-                        .into_iter()
-                        .filter_map(|triangle| faces(&points, triangle)),
+                        .iter()
+                        .filter_map(|&triangle| faces(points, triangle)),
                 );
             }
         }
@@ -1342,15 +1558,14 @@ impl CollisionIndex {
             self.grid
                 .cell_range(low[1], high[1], self.grid.origin[1], self.grid.rows);
         let one_cell = first_column == last_column && first_row == last_row;
+        let line = Line::new(from, unit);
         let mut best: Option<(f32, Vec3, Option<u64>)> = None;
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for &index in self.grid.bodies_in(column, row) {
-                    let Some(placed) = self.standing(index) else {
-                        continue;
-                    };
+                let on_line = |bounds: &Bounds| bounds.is_met_by(&line, length);
+                for (_, placed) in self.standing_in(column, row, [low, high], on_line) {
                     let reach = best.map_or(length, |(t, _, _)| t);
-                    if placed.bounds.clip(from, unit, reach).is_none() {
+                    if !placed.bounds.is_met_by(&line, reach) {
                         continue;
                     }
                     // A body of several cells is taken once, in the first of its cells that the
@@ -1422,8 +1637,7 @@ impl CollisionIndex {
                         tree,
                         points,
                         triangles,
-                        local_origin,
-                        local_direction,
+                        &Line::new(local_origin, local_direction),
                         &limit,
                         faces,
                         &mut take,
@@ -1539,65 +1753,53 @@ fn counts(faces: Faces, normal: Vec3, direction: Vec3) -> bool {
 }
 
 /// The triangles of a mesh on the line, out to `reach`; `take` may shorten it.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the line, the mesh and its tree, read in one walk"
-)]
 fn mesh_hits(
     tree: &MeshTree,
     points: &[Vec3],
     triangles: &[[u16; 3]],
-    origin: Vec3,
-    direction: Vec3,
+    line: &Line,
     reach: &Cell<f32>,
     faces: Faces,
     take: &mut impl FnMut(LocalHit),
 ) {
-    let mut stack = vec![0_usize];
-    while let Some(index) = stack.pop() {
-        let Some(node) = tree.nodes.get(index) else {
-            continue;
-        };
-        if node.bounds.clip(origin, direction, reach.get()).is_none() {
-            continue;
-        }
-        if node.count == 0 {
-            stack.push(node.first as usize);
-            stack.push(node.first as usize + 1);
-            continue;
-        }
-        let first = node.first as usize;
-        for &triangle in &tree.order[first..first + node.count as usize] {
-            let corners = triangles[triangle as usize].map(|corner| points[corner as usize]);
-            if let Some(hit) = triangle_hit(corners, origin, direction)
-                && counts(faces, hit.normal, direction)
+    walk_tree(
+        tree,
+        |bounds| bounds.is_met_by(line, reach.get()),
+        |triangle| {
+            let corners = triangles[triangle].map(|corner| points[corner as usize]);
+            if let Some(hit) = triangle_hit(corners, line.origin, line.direction)
+                && counts(faces, hit.normal, line.direction)
             {
                 take(hit);
             }
-        }
-    }
+        },
+    );
 }
 
-/// The triangles of a mesh's tree whose bounds meet `bounds` (the mesh's own space).
-fn tree_triangles_in(tree: &MeshTree, bounds: &Bounds) -> Vec<u32> {
-    let mut found = Vec::new();
-    let mut stack = vec![0_usize];
-    while let Some(index) = stack.pop() {
-        let Some(node) = tree.nodes.get(index) else {
+/// Walks down a mesh's tree through the nodes whose bounds `enters` takes, and gives `take` each
+/// triangle of the leaves it comes to.
+fn walk_tree(tree: &MeshTree, enters: impl Fn(&Bounds) -> bool, mut take: impl FnMut(usize)) {
+    let mut waiting = [0_usize; WAITING_NODES];
+    let mut count = 1;
+    while count > 0 {
+        count -= 1;
+        let Some(node) = tree.nodes.get(waiting[count]) else {
             continue;
         };
-        if !node.bounds.meets(bounds) {
-            continue;
-        }
-        if node.count == 0 {
-            stack.push(node.first as usize);
-            stack.push(node.first as usize + 1);
+        if !enters(&node.bounds) {
             continue;
         }
         let first = node.first as usize;
-        found.extend_from_slice(&tree.order[first..first + node.count as usize]);
+        if node.count == 0 {
+            waiting[count] = first;
+            waiting[count + 1] = first + 1;
+            count += 2;
+            continue;
+        }
+        for &triangle in &tree.order[first..first + node.count as usize] {
+            take(triangle as usize);
+        }
     }
-    found
 }
 
 /// The highest a round bottom's rest may be ([`CollisionIndex::round_floor_at`]), m.
@@ -2086,13 +2288,13 @@ fn convex_hits(
     }
 }
 
-/// The bounds of a geometry in its own space.
 /// The world box around `geometry` placed by `place`: a point outside it is outside the shape.
 #[must_use]
 pub fn shape_bounds(geometry: &Geometry, place: &Affine) -> Bounds {
     geometry_bounds(geometry).placed(place)
 }
 
+/// The bounds of a geometry in its own space.
 fn geometry_bounds(geometry: &Geometry) -> Bounds {
     let mut bounds = Bounds::EMPTY;
     let spread = |bounds: &mut Bounds, centre: Vec3, radius: f32| {
@@ -2119,7 +2321,7 @@ fn geometry_bounds(geometry: &Geometry) -> Bounds {
 /// A shape as triangles in its own space: a mesh as it is (leaving out a triangle with a corner
 /// out of range), a box as 12 triangles, a sphere as an octahedron, a capsule or a cylinder as a
 /// capped prism of [`ROUND_SIDES`] sides, and a convex solid as a fan over each face.
-fn local_triangles(geometry: &Geometry) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+fn local_triangles(geometry: &Geometry) -> Triangles {
     match geometry {
         Geometry::Mesh { points, triangles } => {
             let corners = points.len();
@@ -2139,7 +2341,18 @@ fn local_triangles(geometry: &Geometry) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     }
 }
 
-fn box_triangles(half: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+/// The [`local_triangles`] of a shape whose faces a round bottom or a capsule meets one by one: a
+/// box, a cylinder or a convex solid; `None` for the other kinds.
+fn flat_faces(geometry: &Geometry) -> Option<Triangles> {
+    match geometry {
+        Geometry::Box { .. } | Geometry::Cylinder { .. } | Geometry::Convex { .. } => {
+            Some(local_triangles(geometry))
+        }
+        Geometry::Mesh { .. } | Geometry::Sphere { .. } | Geometry::Capsule { .. } => None,
+    }
+}
+
+fn box_triangles(half: Vec3) -> Triangles {
     let points = (0..BOX_CORNERS)
         .map(|corner| {
             [0, 1, 2].map(|axis| {
@@ -2169,7 +2382,7 @@ fn box_triangles(half: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     (points, triangles)
 }
 
-fn sphere_triangles(radius: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+fn sphere_triangles(radius: f32) -> Triangles {
     let points = vec![
         [radius, 0.0, 0.0],
         [-radius, 0.0, 0.0],
@@ -2203,7 +2416,7 @@ fn across(axis: Vec3) -> (Vec3, Vec3) {
     (first, cross(axis, first))
 }
 
-fn prism_triangles(from: Vec3, to: Vec3, radius: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+fn prism_triangles(from: Vec3, to: Vec3, radius: f32) -> Triangles {
     let along = sub(to, from);
     let span = length(along);
     let axis = if span > 0.0 {
@@ -2241,7 +2454,7 @@ fn prism_triangles(from: Vec3, to: Vec3, radius: f32) -> (Vec<Vec3>, Vec<[u32; 3
     (points, triangles)
 }
 
-fn convex_triangles(points: &[Vec3], planes: &[[f32; 4]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+fn convex_triangles(points: &[Vec3], planes: &[[f32; 4]]) -> Triangles {
     let mut triangles = Vec::new();
     for plane in planes {
         let normal = [plane[0], plane[1], plane[2]];
@@ -2271,7 +2484,6 @@ fn convex_triangles(points: &[Vec3], planes: &[[f32; 4]]) -> (Vec<Vec3>, Vec<[u3
     (points.to_vec(), triangles)
 }
 
-/// The tree of a mesh geometry; `None` for the other kinds.
 /// Whether `local` is inside the round or convex `geometry` (a mesh: see
 /// [`CollisionIndex::contains`]).
 fn shape_contains(geometry: &Geometry, local: Vec3) -> bool {
@@ -2330,13 +2542,12 @@ fn is_closed_mesh(geometry: &Geometry) -> bool {
     // Per edge (low corner, high corner): the faces on it and their directions' balance.
     let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
     for triangle in triangles {
-        let Some(corners) = triangle
-            .iter()
-            .map(|&corner| corner_of.get(corner as usize).copied())
-            .collect::<Option<Vec<u32>>>()
+        let [Some(a), Some(b), Some(c)] =
+            triangle.map(|corner| corner_of.get(corner as usize).copied())
         else {
             return false;
         };
+        let corners = [a, b, c];
         if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2] {
             continue;
         }
@@ -2401,6 +2612,7 @@ impl NavMarkIndex {
     }
 }
 
+/// The tree of a mesh geometry; `None` for the other kinds.
 fn mesh_tree(geometry: &Geometry) -> Option<MeshTree> {
     let Geometry::Mesh { points, triangles } = geometry else {
         return None;
@@ -2540,6 +2752,72 @@ mod tests {
                 .at(0.0, 0.0)
                 .is_empty()
         );
+    }
+
+    /// A crowded cell gives each search the bodies of the whole cell that reach its area, in the
+    /// same order, from its small cells.
+    #[test]
+    fn the_small_cells_of_a_crowded_cell_give_what_the_whole_cell_gives() {
+        const SIDE: u32 = 24;
+        const SPACING_M: f32 = 3.0;
+        const SEARCH_SPACING_M: f32 = 1.3;
+        const SEARCHES: u32 = 60;
+        // Boxes of 1 m to 9 m across, on places where some end on the edge of a small cell.
+        let (geometries, bodies) = (0..SIDE * SIDE)
+            .map(|number| {
+                let half = 0.5 + (number % 5) as f32;
+                let mut place = IDENTITY_AFFINE;
+                place[0][3] = (number % SIDE) as f32 * SPACING_M;
+                place[1][3] = (number / SIDE) as f32 * SPACING_M;
+                (
+                    Geometry::Box {
+                        half_extents: [half, half, 1.0],
+                    },
+                    Body {
+                        geometry: number,
+                        place,
+                    },
+                )
+            })
+            .unzip();
+        let index = CollisionIndex::new(LevelCollision {
+            geometries,
+            bodies,
+            ..LevelCollision::default()
+        });
+        assert!(index.small_cells.first.iter().any(Option::is_some));
+        let mut from_small = 0;
+        for reach_m in [0.0, 0.5, SMALL_CELL_M, CELL_M] {
+            for number in 0..SEARCHES * SEARCHES {
+                let low = [number % SEARCHES, number / SEARCHES]
+                    .map(|place| place as f32 * SEARCH_SPACING_M - 4.5);
+                let area = [low, low.map(|value| value + reach_m)];
+                let reaches = |bounds: &Bounds| {
+                    (0..GROUND_AXES).all(|axis| {
+                        bounds.min[axis] <= area[1][axis] && bounds.max[axis] >= area[0][axis]
+                    })
+                };
+                for row in 0..index.grid.rows {
+                    for column in 0..index.grid.columns {
+                        from_small +=
+                            u32::from(!matches!(index.near(column, row, area), Near::Cell(_)));
+                        let found: Vec<u32> = index
+                            .standing_in(column, row, area, reaches)
+                            .map(|(body, _)| body)
+                            .collect();
+                        let whole: Vec<u32> = index
+                            .grid
+                            .bodies_in(column, row)
+                            .iter()
+                            .copied()
+                            .filter(|&body| reaches(&index.bodies[body as usize].bounds))
+                            .collect();
+                        assert_eq!(found, whole, "{area:?} in cell {column}, {row}");
+                    }
+                }
+            }
+        }
+        assert!(from_small > 0);
     }
 
     /// A deck of two triangles 10 m square at height 0 (facing up) and its underside 0.35 m
