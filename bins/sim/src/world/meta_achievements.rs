@@ -10,6 +10,8 @@
 //! gathers and deaths are counted here; the level, the categorical progression ranks, the
 //! achievements, the done quests, the titles and the completed meta achievements are read from
 //! the player. A measure of a system this server does not run never progresses.
+//!
+//! The same check finds the titles a player earned in play ([`TitleNews`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,12 +20,12 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::meta_achievements::{MetaKind, MetaRule};
 use nw_content::progression::WEAPON_MASTERY_RANK_TABLE;
-use nw_content::titles::TitleProgress;
 use nw_messages::{
     FacetHeader, MetaAchievementProgressMsg, MetaAchievementRequest, MetaAchievementSummaryMsg,
     MetaProgress, MetaProgressChangedMsg, PendingMetaAchievementsMsg, ServerMessage,
 };
 
+use super::social::{EarnedTitles, TitleNews};
 use super::{Player, SimWorld, send_now};
 use crate::player_content::PlayerContent;
 
@@ -72,6 +74,9 @@ pub(super) struct MetaState {
     /// The state the meta achievements were last checked against; `None` checks at the next
     /// tick.
     checked: Option<Fingerprint>,
+    /// The titles earned up to the last check; `None` before the first check of this session,
+    /// which announces none (`javelin.suppress-player-title-notification-during-initialization`).
+    titles: Option<Vec<u32>>,
 }
 
 impl MetaState {
@@ -146,7 +151,7 @@ impl SimWorld {
 
     /// Checks the meta achievements of every player in the world whose state changed since
     /// the last check: a completion is kept and noticed (331), and so is the 75 % of one that
-    /// asks for it.
+    /// asks for it. Then the titles that change earned wait for [`Self::take_title_news`].
     pub(super) fn tick_meta_achievements(&mut self) {
         let content = Arc::clone(&self.content);
         let rules = content.meta_achievements.rules();
@@ -170,6 +175,20 @@ impl SimWorld {
                 ));
             }
             player.meta.checked = Some(fingerprint);
+            let earned = EarnedTitles::of(&content, &self.achievement_rules, &player);
+            let Some(known) = &mut player.meta.titles else {
+                player.meta.titles = Some(earned.all().collect());
+                continue;
+            };
+            let earned = earned.without(known);
+            if earned.count() > 0 {
+                known.extend(earned.all());
+                self.title_news.push(TitleNews {
+                    connection: player.connection.clone(),
+                    player: player.number,
+                    earned,
+                });
+            }
         }
         for (connection, notice) in notices {
             send_now(&mut self.combat_messages, &connection, &[notice]);
@@ -342,7 +361,7 @@ fn progress_of(
             }))
         }
         MetaKind::MetaAchievementCount => count(player.meta.completed.len()),
-        MetaKind::TitleCount => title_count(content, achievements, player),
+        MetaKind::TitleCount => count(EarnedTitles::of(content, achievements, player).count()),
         MetaKind::Achievements(ids) => u64::from(!ids.is_empty() && ids.iter().all(|id| has(id))),
         MetaKind::AchievementCategory(category) => count(
             content
@@ -367,26 +386,6 @@ fn progress_of(
         }
         MetaKind::RankTableAny(_) | MetaKind::Untracked(_) => 0,
     }
-}
-
-/// The titles `player` earned: by its level, ranks and achievements, and by its completed meta
-/// achievements.
-fn title_count(
-    content: &PlayerContent,
-    achievements: &super::level_flow::AchievementRules,
-    player: &Player,
-) -> u64 {
-    let progression = &content.progression;
-    let rank = |id: &str| u32::from(player.masteries.rank(progression, id));
-    let achievement = |id: &str| player.flow.has_achievement(achievements, id);
-    let completed = |id: &str| player.meta.is_completed(id);
-    let progress = TitleProgress {
-        level: progression.level_of(player.experience),
-        rank: &rank,
-        achievement: &achievement,
-        meta_achievement: &completed,
-    };
-    count(content.titles.earned(&progress).count())
 }
 
 /// The summary (1679) of `player` on `header`.
@@ -541,6 +540,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_title_earned_in_play_is_news_once_and_not_again_after_a_relog() {
+        let title = lowercase_crc32("PlayerTitle_Killer");
+        let mut world = world();
+        world.tick_meta_achievements();
+        kill(&mut world);
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "1 of 2 kills");
+        kill(&mut world);
+        world.tick_meta_achievements();
+        let news = world.take_title_news();
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].player, PLAYER);
+        assert_eq!(news[0].earned.account, [title]);
+        kill(&mut world);
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "announced once");
+        // A login brings the saved completions and no titles from before.
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.meta = MetaState::of(
+            &player.meta.carried_counters(),
+            &player.meta.carried_completed(),
+        );
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "a relog has no news");
     }
 
     #[test]

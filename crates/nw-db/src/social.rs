@@ -29,6 +29,15 @@ pub struct StoredPlayer {
     pub experience: u32,
 }
 
+/// The titles of an account after an earn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountTitles {
+    /// The titles this earn added: the account did not have them.
+    pub added: Vec<u32>,
+    /// Every title of the account, the newest first (of one moment, by id).
+    pub all: Vec<AccountTitle>,
+}
+
 type TitleRow = (i64, bool);
 type PlayerRow = (Uuid, String, serde_json::Value, i64);
 
@@ -38,7 +47,7 @@ const TITLE_FIELD: &str = "title_id";
 const EXPERIENCE_FIELD: &str = "experience";
 
 /// Stores `earned` as titles of the account of `character` (new when the account did not have
-/// them), then returns every title of that account, ascending by id.
+/// them), then returns what it added and every title of that account.
 ///
 /// # Errors
 ///
@@ -48,7 +57,7 @@ pub async fn earn_account_titles(
     world: &PgPool,
     character: Uuid,
     earned: &[u32],
-) -> Result<Vec<AccountTitle>, DbError> {
+) -> Result<AccountTitles, DbError> {
     let mut transaction = world.begin().await?;
     let account: Uuid =
         sqlx::query_scalar("SELECT account_id FROM player_character WHERE character_id = $1")
@@ -57,30 +66,39 @@ pub async fn earn_account_titles(
             .await?
             .ok_or(DbError::NoSuchCharacter)?;
     let ids: Vec<i64> = earned.iter().map(|title| i64::from(*title)).collect();
-    sqlx::query(
+    let added: Vec<i64> = sqlx::query_scalar(
         "INSERT INTO account_title (account_id, title_id) SELECT $1, UNNEST($2::BIGINT[]) \
-         ON CONFLICT (account_id, title_id) DO NOTHING",
+         ON CONFLICT (account_id, title_id) DO NOTHING RETURNING title_id",
     )
     .bind(account)
     .bind(&ids)
-    .execute(&mut *transaction)
+    .fetch_all(&mut *transaction)
     .await?;
     let rows: Vec<TitleRow> = sqlx::query_as(
-        "SELECT title_id, is_new FROM account_title WHERE account_id = $1 ORDER BY title_id",
+        "SELECT title_id, is_new FROM account_title WHERE account_id = $1 \
+         ORDER BY earned_at DESC, title_id",
     )
     .bind(account)
     .fetch_all(&mut *transaction)
     .await?;
     transaction.commit().await?;
-    rows.into_iter()
-        .map(|(title, is_new)| {
-            Ok(AccountTitle {
-                title: u32::try_from(title)
-                    .map_err(|_| DbError::OutOfRange { field: TITLE_FIELD })?,
-                is_new,
+    Ok(AccountTitles {
+        added: added.into_iter().map(title_id).collect::<Result<_, _>>()?,
+        all: rows
+            .into_iter()
+            .map(|(title, is_new)| {
+                Ok(AccountTitle {
+                    title: title_id(title)?,
+                    is_new,
+                })
             })
-        })
-        .collect()
+            .collect::<Result<_, DbError>>()?,
+    })
+}
+
+/// A stored title id as the client's id.
+fn title_id(stored: i64) -> Result<u32, DbError> {
+    u32::try_from(stored).map_err(|_| DbError::OutOfRange { field: TITLE_FIELD })
 }
 
 /// Clears the new marks of every title of the account of `character`.
@@ -180,13 +198,19 @@ mod infra_tests {
             title,
             is_new: false,
         };
-        assert_eq!(first, [new(STOIC)]);
+        assert_eq!((first.added, first.all), (vec![STOIC], vec![new(STOIC)]));
         assert_eq!(
-            other,
-            [new(STOIC), new(FRESH_START)],
-            "the account's, by id"
+            other.added,
+            [FRESH_START],
+            "the account had the other from its first character"
         );
-        assert_eq!(cleared, [seen(STOIC), seen(FRESH_START)]);
+        assert_eq!(
+            other.all,
+            [new(FRESH_START), new(STOIC)],
+            "the account's, the newest first"
+        );
+        assert_eq!(cleared.added, [0_u32; 0]);
+        assert_eq!(cleared.all, [seen(FRESH_START), seen(STOIC)]);
         assert!(matches!(missing, Err(DbError::NoSuchCharacter)));
     }
 

@@ -1787,6 +1787,8 @@ pub struct SimWorld {
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
     combat_messages: Vec<Outgoing>,
+    /// The titles players earned in play, until the loop stores and announces them.
+    title_news: Vec<social::TitleNews>,
     /// The players the AFK rule removes, until the server loop takes them ([`afk`]).
     afk_removals: Vec<u64>,
     /// Messages that go out after the bundles of this tick: an answer that must reach the client
@@ -2074,6 +2076,7 @@ impl SimWorld {
             tick_replicas: HashMap::new(),
             mob_trails: mob_trail::MobTrails::default(),
             combat_messages: Vec::new(),
+            title_news: Vec::new(),
             afk_removals: Vec::new(),
             after_bundles: Vec::new(),
             swings: Vec::new(),
