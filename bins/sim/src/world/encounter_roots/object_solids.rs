@@ -11,7 +11,8 @@
 //! ([`super::super::town_stations::card_solids`]), by the object's gatherable state. A slice
 //! whose card has a timeline moves its body with it, and the collision does not say where to:
 //! such an object has a solid here only while its script proves that it still stands closed (the
-//! holdout's door, [`super::object_scripts`]).
+//! holdout's door, [`super::object_scripts`]). A script also takes the solids of an object with no
+//! timeline (the powder keg when it explodes).
 //!
 //! The mobs' ground does not have them: no mob stops at one (Unknown for retail).
 
@@ -162,7 +163,9 @@ mod tests {
         Encounter, LevelScript, ObjectiveSpec, Spawn, Stage, StageObjective, Target, TargetSlice,
     };
 
-    use super::super::object_scripts::{DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR};
+    use super::super::object_scripts::{
+        DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR, KEG_EXPLODES_MS, KEG_GOES_MS, POWDER_KEG,
+    };
     use super::super::tests::{BARREL_ASSET, BARREL_SLICE, barrel_table};
     use super::*;
     use crate::player_content::PlayerContent;
@@ -183,6 +186,10 @@ mod tests {
     const DOOR_ASSET: &str = "6ab34715226a58ceb7e3f58ceb6c4871";
     const DOOR_MEMBERS: &str = r#"["010d010300000000000000000c3107",
         "02af19010300010201000001020100000000", "03af19010300010301010001030100000000"]"#;
+    /// The powder keg's.
+    const KEG_ASSET: &str = "3d04719e24f552f89af00ddf677d7631";
+    const KEG_MEMBERS: &str = r#"["010d010300000000000000000c3107", "0283310103480000",
+        "0383310103000000", "0483310103000000", "0583310103000000"]"#;
 
     /// A world with the barrel kind and its solid, and a player at x 0.
     fn world() -> SimWorld {
@@ -309,6 +316,41 @@ mod tests {
         assert!(solid_at(DOOR_SOLIDS_GO_MS - TICK_MS));
         assert!(!solid_at(DOOR_SOLIDS_GO_MS));
         assert!(!solid_at(2 * DOOR_SOLIDS_GO_MS));
+    }
+
+    /// The keg slice's own events: the body goes at the explosion, the keg 5 s later, which ends
+    /// the stage `Wave_01a: Detonate Powderkeg` of its event.
+    #[test]
+    fn the_powder_keg_loses_its_body_when_it_explodes_and_then_goes() {
+        const EAST_M: f32 = 5.0;
+        const TICK_MS: u64 = 50;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{KEG_ASSET}", "slice": "{POWDER_KEG}",
+            "members": {KEG_MEMBERS}}}]}}"#
+        ))
+        .expect("table");
+        let mut world = world_of(KEG_ASSET, &table, false);
+        let mut at = player_at(&mut world);
+        at.x += EAST_M;
+        world.encounter_objects.tick(NOW_MS, 0);
+        let keg = world
+            .encounter_objects
+            .spawn(POWDER_KEG, [at.x, at.y, at.z], 0.0)
+            .expect("spawned");
+        let mut solid_and_stands = |after_ms: u64| {
+            let now_ms = NOW_MS + after_ms;
+            world.encounter_objects.tick(now_ms, 0);
+            world.tick_object_solids(now_ms);
+            (
+                floor_over(&mut world, at).is_some(),
+                world.encounter_objects.stands(keg),
+            )
+        };
+        assert_eq!(solid_and_stands(0), (true, true));
+        assert_eq!(solid_and_stands(KEG_EXPLODES_MS - TICK_MS), (true, true));
+        assert_eq!(solid_and_stands(KEG_EXPLODES_MS), (false, true));
+        assert_eq!(solid_and_stands(KEG_GOES_MS), (false, true));
+        assert_eq!(solid_and_stands(KEG_GOES_MS + TICK_MS), (false, false));
     }
 
     #[test]

@@ -24,6 +24,19 @@
 //! timeline 3 turns timeline 2 on at 60.95 s, and a clip of timeline 2 turns the entity
 //! `Collision` off at 10.308 s, which is 71.3 s after the card. No player was inside the door
 //! before that; the first came through it 71.4 s after the card in two of the plays.
+//!
+//! The powder keg of the two Reekwater events ([`POWDER_KEG`]) burns down by itself. Observed in
+//! its slice (build 25810808): `Fuse` starts with the slice and triggers `MicroDelay` after 8 s;
+//! that triggers `Spawner` after 0.15 s, whose rerouter turns the entity `Mesh` with its body off
+//! and triggers `VFXDelay` (1 s) and `DestroyDelay`, which destroys the slice after 5 s. No
+//! capture shows a keg.
+//!
+//! Unknown, so not done: whom the slice that `Spawner` brings (`trapeffect_explosion_large`)
+//! hurts. Observed in it: 0.2 s after its card one hit of row `PowderKeg_T1` of
+//! `DamageTable_Structures` (coefficient 1) with 80,000 base damage in a sphere of 5 m, not
+//! through walls. Its filter `ExplosionCast` takes every character, players and mobs, as that
+//! of the explosive barrel does, whose blast hurt no player in retail; but a player owns the
+//! barrel's blast and nobody owns the keg's.
 
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::{BundleMember, DelayedEventState, MemberState};
@@ -88,6 +101,23 @@ const DOOR_TIMER_VERSION: u64 = 3;
 const DOOR_MOVE_VERSION: u64 = 4;
 const DOOR_TIMER_END_VERSION: u64 = 5;
 const DOOR_MOVE_END_VERSION: u64 = 6;
+
+/// The powder keg of `WorldEvent_SpawnGroup_Enc_PowderkegA_00` and `PowderkegB_00`.
+pub(super) const POWDER_KEG: &str = "slices/worldevents/reekwater/interact/powderkega/worldevent_object_0511_powderkeg_00.dynamicslice";
+/// Its delayed events: the fuse runs from its card on, the others start by a trigger.
+const KEG_FUSE: u64 = 2;
+const KEG_VFX_DELAY: u64 = 3;
+const KEG_MICRO_DELAY: u64 = 4;
+const KEG_DESTROY_DELAY: u64 = 5;
+const KEG_FUSE_MS: u64 = 8_000;
+const KEG_MICRO_DELAY_S: f32 = 0.15;
+const KEG_VFX_DELAY_S: f32 = 1.0;
+const KEG_DESTROY_DELAY_S: f32 = 5.0;
+/// When it explodes, ms after its card: its body goes.
+pub(super) const KEG_EXPLODES_MS: u64 = KEG_FUSE_MS + 150;
+const KEG_VFX_MS: u64 = KEG_EXPLODES_MS + 1_000;
+/// When it goes, ms after its card.
+pub(super) const KEG_GOES_MS: u64 = KEG_EXPLODES_MS + 5_000;
 
 /// One change of a scripted object's state.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,7 +206,7 @@ impl ObjectScript {
 }
 
 /// The scripted start objects.
-const OBJECT_SCRIPTS: [ObjectScript; 2] = [
+const OBJECT_SCRIPTS: [ObjectScript; 3] = [
     ObjectScript {
         slice: CHAPLAIN_PORTAL,
         goes_at_end: true,
@@ -281,6 +311,53 @@ const OBJECT_SCRIPTS: [ObjectScript; 2] = [
                     component: DOOR_MOVE_TIMELINE,
                     version: DOOR_MOVE_END_VERSION,
                     length_s: DOOR_MOVE_S,
+                }],
+            },
+        ],
+    },
+    ObjectScript {
+        slice: POWDER_KEG,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: KEG_FUSE_MS,
+                changes: &[
+                    ScriptChange::EventDone {
+                        component: KEG_FUSE,
+                    },
+                    ScriptChange::EventStarts {
+                        component: KEG_MICRO_DELAY,
+                        delay_s: KEG_MICRO_DELAY_S,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: KEG_EXPLODES_MS,
+                changes: &[
+                    ScriptChange::EventStarts {
+                        component: KEG_VFX_DELAY,
+                        delay_s: KEG_VFX_DELAY_S,
+                    },
+                    ScriptChange::EventDone {
+                        component: KEG_MICRO_DELAY,
+                    },
+                    ScriptChange::EventStarts {
+                        component: KEG_DESTROY_DELAY,
+                        delay_s: KEG_DESTROY_DELAY_S,
+                    },
+                    ScriptChange::SolidsGo,
+                ],
+            },
+            ScriptStep {
+                at_ms: KEG_VFX_MS,
+                changes: &[ScriptChange::EventDone {
+                    component: KEG_VFX_DELAY,
+                }],
+            },
+            ScriptStep {
+                at_ms: KEG_GOES_MS,
+                changes: &[ScriptChange::EventDone {
+                    component: KEG_DESTROY_DELAY,
                 }],
             },
         ],
@@ -482,6 +559,36 @@ mod tests {
             (FIRST_PLAYER_THROUGH_MS - 2 * TICKS_MS..=FIRST_PLAYER_THROUGH_MS).contains(&went),
             "{went}"
         );
+    }
+
+    /// The chain of the keg slice's delayed events (build 25810808; no capture shows a keg).
+    #[test]
+    fn the_powder_keg_burns_down_as_its_slice_says() {
+        const BURNT_MS: u64 = 8_000;
+        const EXPLODED_MS: u64 = 8_150;
+        const VFX_MS: u64 = 9_150;
+        const GONE_MS: u64 = 13_150;
+        let starts = |delay_s| {
+            MemberState::DelayedEvent(DelayedEventState {
+                total_delay_s: Some(delay_s),
+                completed: None,
+            })
+        };
+        let done = || MemberState::DelayedEvent(DELAY_DONE);
+        let (sent, solids_went) = played(POWDER_KEG);
+        assert_eq!(
+            sent,
+            [
+                (BURNT_MS, 2, done()),
+                (BURNT_MS, 4, starts(0.15)),
+                (EXPLODED_MS, 3, starts(1.0)),
+                (EXPLODED_MS, 4, done()),
+                (EXPLODED_MS, 5, starts(5.0)),
+                (VFX_MS, 3, done()),
+                (GONE_MS, 5, done()),
+            ]
+        );
+        assert_eq!(solids_went, Some(EXPLODED_MS));
     }
 
     #[test]
