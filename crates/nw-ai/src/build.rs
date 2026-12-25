@@ -227,6 +227,7 @@ impl Build {
         let motion = Motion {
             nav_config,
             max_speed: Param::UNSET,
+            sets_max_speed: false,
             min_speed: Param::UNSET,
             linear_acceleration: Param::UNSET,
             linear_deceleration: Param::UNSET,

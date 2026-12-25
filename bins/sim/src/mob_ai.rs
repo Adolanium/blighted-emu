@@ -4557,6 +4557,11 @@ impl TreeMind {
     /// moved, and its reset started again for good (live 2026-12-10, 18 resets at one spot); the
     /// node's 0.2 m walks it in. Its speeds go by the held effects' `MoveSpeedMod`s
     /// ([`HeldEffects::speed_scale`]).
+    ///
+    /// A navigation node that sets its `MaxSpeed` runs at it, also under a config (Observed: of
+    /// the retail walks where the two differ, 460 go at the node's speed and 2 at the config's).
+    /// The blight fiend runs at its node's 4.5 m/s times its scale; the swamp fiend has the same
+    /// tree with the default on its run nodes and runs at its config's 5.5 m/s.
     fn steering(
         &self,
         ai: &MobAi,
@@ -4585,12 +4590,19 @@ impl TreeMind {
         let own_arrival_m = own.and_then(|(motion, _)| resolved(&motion.arrival_threshold));
         if let Some(config) = config {
             let run = Some(config.kind) == ai.names.run_config;
+            let max_speed_mps = match &ai.data().node(node).kind {
+                NodeKind::Navigation(nav) if nav.motion.sets_max_speed => {
+                    resolved(&nav.motion.max_speed)
+                }
+                _ => None,
+            }
+            .unwrap_or(config.max_speed);
             return Steering {
                 max_speed_mps: self
                     .state
                     .run_speed_mps
                     .filter(|_| run)
-                    .map_or(config.max_speed * speed_scale, |run_mps| {
+                    .map_or(max_speed_mps * speed_scale, |run_mps| {
                         run_mps * HeldEffects::speed_scale(view.held)
                     }),
                 min_speed_mps: config.min_speed * speed_scale,
@@ -9104,6 +9116,72 @@ mod tests {
             goal.horizontal_distance(moved) < NODE_ARRIVAL_M,
             "the point goes with the target: {goal:?}"
         );
+    }
+
+    /// The speed at which a mob runs to its target under the config of
+    /// [`nw_ai::build::run_config`] (7 m/s), with `MaxSpeed` `node_mps` on its run node.
+    fn chase_speed_mps(node_mps: f32, sets_max_speed: bool) -> f32 {
+        const RUN_TASK: &str = "Move_Combat_CAGE_Task";
+        const STEP_MS: u64 = 33;
+        const FULL_SPEED_MS: u64 = 990;
+        const UNTIL_MS: u64 = 1_980;
+        const PLAYER_M: f32 = 40.0;
+        const SIGHT_M: f32 = 60.0;
+        let mut build = nw_ai::build::Build::default();
+        let run = build.navigation(RUN_TASK, Some(RUN_CONFIG));
+        let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, run);
+        let stand = build.idle("Idle_Task");
+        let root = build.selector(&[fight, stand]);
+        let mut data = build.finish(root);
+        if let NodeKind::Navigation(nav) = &mut data.nodes[run as usize].kind {
+            nav.motion.max_speed = Param::literal(Value::Float(node_mps));
+            nav.motion.sets_max_speed = sets_max_speed;
+        }
+        let kind = data.name_id(RUN_CONFIG).expect("the config kind");
+        let arch = &mut data.archetypes[0];
+        arch.nav_configs.push(nw_ai::build::run_config(kind));
+        arch.ambient_vision = Some(nw_ai::data::Vision {
+            angle_deg: 360.0,
+            distance_m: SIGHT_M,
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let seen = [Seen {
+            entity: 7,
+            position: east(PLAYER_M),
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let mut at_full_speed = START;
+        for now_ms in (0..=UNTIL_MS).step_by(STEP_MS as usize) {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground));
+            if now_ms == FULL_SPEED_MS {
+                at_full_speed = at;
+            }
+        }
+        at.horizontal_distance(at_full_speed) / ((UNTIL_MS - FULL_SPEED_MS) as f32 / MS_PER_S)
+    }
+
+    /// Retail: the blight fiend's run node sets 4.5 m/s and the fiend runs at it (19 captures);
+    /// the swamp fiend's run nodes hold the default 5.0 and it runs at its config's speed. The
+    /// heavy sand elemental's node sets 5.0, the number of the default (11 captures).
+    #[test]
+    fn a_node_that_sets_its_speed_runs_at_it_and_not_at_the_configs() {
+        const CONFIG_MPS: f32 = 7.0;
+        const DEFAULT_MPS: f32 = 5.0;
+        const FIEND_MPS: f32 = 4.5;
+        const CLOSE_MPS: f32 = 0.05;
+        for (node_mps, sets_max_speed, expected) in [
+            (FIEND_MPS, true, FIEND_MPS),
+            (DEFAULT_MPS, true, DEFAULT_MPS),
+            (DEFAULT_MPS, false, CONFIG_MPS),
+        ] {
+            let speed_mps = chase_speed_mps(node_mps, sets_max_speed);
+            assert!(
+                (speed_mps - expected).abs() < CLOSE_MPS,
+                "{node_mps} set {sets_max_speed}: {speed_mps}"
+            );
+        }
     }
 
     /// The task of the test flight.
