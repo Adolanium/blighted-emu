@@ -105,7 +105,11 @@ const LOOK_AHEAD_M: f32 = 4.0;
 /// only the ground of the way itself was looked at (live 2026-12-24: 0.7 m off its way a bot ran
 /// against a rock of the tutorial's ruins).
 const CORNER_M: f32 = 0.5;
-/// The same in a narrow opening, m (Inferred: a door is some decimetres wider than the body).
+/// How far beside its way the bot may be before it goes back to the last point of it, m: a little
+/// over [`CORNER_M`], so a cut corner never turns it back (live 2026-12-25: 0.8 m beside its way
+/// a bot turned before the corner and ran against a rock).
+const BESIDE_M: f32 = 0.6;
+/// The same as [`CORNER_M`] in a narrow opening, m (Inferred: a door is some decimetres wider than the body).
 const NARROW_CORNER_M: f32 = 0.2;
 /// How many points of its way after the last one the bot looks for its own place among.
 const POINTS_AHEAD: usize = 12;
@@ -862,43 +866,49 @@ impl Way {
             .iter()
             .map(|point| point.place)
             .find(|place| distance(here, *place) >= LOOK_AHEAD_M);
-        if let Some(corner) = corner_before(here, &self.points[index..=index + to_act]) {
-            return Heading::Toward(corner);
-        }
+        let corner = corner_before(here, &self.points[index..=index + to_act]);
         // The door or the climb the bot is at.
-        let act = ahead.get(to_act).copied().filter(|_| next.is_none());
+        let act = ahead
+            .get(to_act)
+            .copied()
+            .filter(|_| next.is_none() && corner.is_none());
         let foot = self.points[index + to_act.min(ahead.len() - 1)].place;
         if index > last {
             self.at = (index, now_ms);
             self.used_ms = None;
         } else if now_ms.saturating_sub(since_ms) > STUCK_ON_WAY_MS
-            && let Some(point) = act.or(ahead.first().copied())
+            && let Some(blocked) = act
+                .map(|point| point.place)
+                .or(corner)
+                .or(ahead.first().map(|point| point.place))
         {
             let at = whole_metres(feet);
-            self.leads.insert(match act.map(|point| point.by) {
-                Some(By::Door(door)) => format!(
-                    "a door did not let the bot pass: {} {:016x} at {at}",
-                    self.ground.level, door.id
-                ),
-                Some(By::Climb) => format!(
-                    "a climb to {:.1} m did not bring the bot up: {} {at}",
-                    point.height_m, self.ground.level
-                ),
-                Some(By::Leap { landing_m, .. }) => format!(
-                    "a jump did not bring the bot to its landing at {landing_m:.1} m: {} {at}",
-                    self.ground.level
-                ),
-                Some(By::Walk | By::Narrow) | None => format!(
-                    "stopped on a way that the way map calls open: {} {at}",
-                    self.ground.level
-                ),
-            });
+            self.leads
+                .insert(match act.map(|point| (point.by, point.height_m)) {
+                    Some((By::Door(door), _)) => format!(
+                        "a door did not let the bot pass: {} {:016x} at {at}",
+                        self.ground.level, door.id
+                    ),
+                    Some((By::Climb, height_m)) => format!(
+                        "a climb to {height_m:.1} m did not bring the bot up: {} {at}",
+                        self.ground.level
+                    ),
+                    Some((By::Leap { landing_m, .. }, _)) => format!(
+                        "a jump did not bring the bot to its landing at {landing_m:.1} m: {} {at}",
+                        self.ground.level
+                    ),
+                    Some((By::Walk | By::Narrow, _)) | None => format!(
+                        "stopped on a way that the way map calls open: {} {at}",
+                        self.ground.level
+                    ),
+                });
             self.at = (index, now_ms);
-            self.closed.push(point.place);
+            self.closed.push(blocked);
             self.ask(feet, goal);
             return Heading::Wait;
         }
         if act.is_none()
+            && corner.is_none()
             && now_ms.saturating_sub(self.at.1) > HELD_MS
             && self
                 .stepped_ms
@@ -911,7 +921,7 @@ impl Way {
             self.stepped_ms = Some(now_ms);
             return Heading::Climb(top_of(edge));
         }
-        if let Some(place) = next {
+        if let Some(place) = corner.or(next) {
             return Heading::Toward(place);
         }
         let Some(point) = act else {
@@ -972,10 +982,20 @@ fn corner_before(here: [f32; 2], ahead: &[WayPoint]) -> Option<[f32; 2]> {
     {
         return Some(first.place);
     }
+    // Near its end or a door the bot leaves the way on purpose.
+    let far = |point: &WayPoint| distance(here, point.place) >= LOOK_AHEAD_M;
+    if let [first, next, ..] = ahead
+        && ahead.iter().any(far)
+        && next.by == By::Walk
+        && !is_before(here, first.place, next.place)
+        && off_line(here, first.place, next.place) > BESIDE_M
+    {
+        return Some(first.place);
+    }
     let ahead = ahead.get(1..)?;
     let last = ahead
         .iter()
-        .position(|point| distance(here, point.place) >= LOOK_AHEAD_M)
+        .position(far)
         .unwrap_or(ahead.len().checked_sub(1)?);
     let corner = (1..=last).find(|to| {
         let cut =
@@ -1335,6 +1355,22 @@ mod tests {
         for here in [[660.9, 406.5], [661.7, 404.9]] {
             assert_eq!(corner_before(here, &round), Some([661.5, 408.5]));
         }
+        // A rock of the open world, live: the nearest point lies beside the bot, not behind it.
+        let past_rock = way(&[
+            [7145.0, 3265.0],
+            [7143.0, 3265.0],
+            [7141.0, 3267.0],
+            [7139.0, 3267.0],
+        ]);
+        assert_eq!(
+            corner_before([7144.27, 3264.18], &past_rock),
+            Some([7145.0, 3265.0])
+        );
+        assert_eq!(
+            corner_before([7144.4, 3264.8], &past_rock),
+            Some([7143.0, 3265.0]),
+            "it is on its way again"
+        );
         let straight = way(&[[0.5, 0.5], [1.5, 0.5], [2.5, 1.5], [3.5, 1.5], [4.5, 2.5]]);
         assert_eq!(corner_before([0.4, 0.4], &straight), None);
         assert_eq!(corner_before([0.4, 0.4], &straight[..1]), None);
