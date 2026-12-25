@@ -260,6 +260,12 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Whether it is a foundation or a ruin, which takes resources.
+    fn takes_resources(&self) -> bool {
+        self.build_state
+            .is_some_and(|state| [FOUNDATION_STATE, RUIN_STATE].contains(&state))
+    }
+
     /// Its visible gear, by paperdoll slot.
     pub fn visible_gear(&self) -> BTreeMap<u32, u32> {
         let items = self.visuals.iter().map(|visual| visual.item_index);
@@ -1271,6 +1277,39 @@ impl World {
         }
     }
 
+    /// A world whose character has the rank `rank` of the skill `skill`, stands at the origin and
+    /// holds `bag` (item index, count); `camped`: its camp takes resources at the origin.
+    #[cfg(test)]
+    pub(crate) fn of_camper(skill: &str, rank: u16, bag: &[(u32, u32)], camped: bool) -> Self {
+        use nw_messages::categorical::{CategoricalProgressionState, MasteryEntry};
+        use nw_messages::travel_states::{CampRef, CampingState};
+
+        let mut world = Self::with_foundation(0, [0.0; 2], bag);
+        world.own_state = Some(KeptState {
+            place: InputPosition::from_metres(0.0, 0.0, 0.0),
+            ..KeptState::default()
+        });
+        world.holdings.enter([2; RAW_ID_LEN]);
+        let entry = MasteryEntry {
+            progression_id: lowercase_crc32(skill),
+            rank,
+            points: 0,
+        };
+        let ranks = CategoricalProgressionState::full(1, &[entry]);
+        let ranks = MemberState::CategoricalProgression(ranks);
+        world.growth.read(&tests::own_update(vec![ranks]));
+        if camped {
+            world.holdings.read(&MemberState::Camping(CampingState {
+                current_camp: Some(CampRef {
+                    id: [1; RAW_ID_LEN],
+                    facet: 1,
+                }),
+                ..CampingState::default()
+            }));
+        }
+        world
+    }
+
     /// A world with a gatherable of each state of `objects` at its place.
     #[cfg(test)]
     pub(crate) fn with_gatherables(objects: &[([f32; 3], u8)]) -> Self {
@@ -2096,11 +2135,14 @@ impl World {
     /// foundation or a ruin.
     pub fn unbuilt_structure(&self, own_raid: u64, here: [f32; 2]) -> Option<GuideObject> {
         self.nearest_where(here, |seen| {
-            seen.owner_raid == Some(own_raid)
-                && seen
-                    .build_state
-                    .is_some_and(|state| [FOUNDATION_STATE, RUIN_STATE].contains(&state))
+            seen.owner_raid == Some(own_raid) && seen.takes_resources()
         })
+    }
+
+    /// The own camp in view, while it takes resources.
+    pub fn unbuilt_camp(&self, here: [f32; 2]) -> Option<GuideObject> {
+        let camp = self.holdings.camp()?;
+        self.nearest_where(here, |seen| seen.id == Some(camp) && seen.takes_resources())
     }
 
     /// The damaged structure of the raid `own_raid` in view nearest to `here`.

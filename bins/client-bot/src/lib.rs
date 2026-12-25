@@ -22,6 +22,7 @@ pub mod bot;
 pub mod brain;
 pub mod build;
 pub mod camera;
+pub mod camp;
 pub mod catacombs;
 pub mod chests;
 pub mod claims;

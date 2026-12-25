@@ -7,13 +7,14 @@
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::quest_guide::{GuideObject, QuestGuide};
 use nw_messages::RAW_ID_LEN;
-use nw_messages::client_input::{APPLY_ALL_RESOURCES_KIND, PICKUP_BUILDABLE_KIND};
+use nw_messages::client_input::PICKUP_BUILDABLE_KIND;
 use nw_messages::facet::EQUIP_ITEM_TYPE_INDEX;
 use nw_messages::paperdoll::slot;
 use nw_messages::travel::PLACE_STRUCTURE_TYPE_INDEX;
 
 use crate::armory;
 use crate::brain::{EQUIP_ITEM, distance};
+use crate::camp::GIVE_RESOURCES;
 use crate::dress::bag_place;
 use crate::errand::{Errands, ObjectUse, Scene};
 use crate::matches::play;
@@ -21,12 +22,6 @@ use crate::quest::{FIRST_DEPTH, QuestNext, flat};
 use crate::sends::Fill;
 use crate::tour::{STRUCTURE_NORTH_M, STRUCTURE_ROTATION, own_id, own_place};
 
-/// The recipe that puts every resource of the bag into a structure.
-const BUILD_RECIPE: &str = "give_resources";
-/// How long its key is held, ms: the server takes a part of the resources 1.35 s after the press
-/// and then one each 0.75 s, and the longest retail build took this long (`opr_match_4`
-/// 642.053 s, 60 hides).
-const BUILD_HOLD_MS: u64 = 5_300;
 /// The slice assets of the armory a team builds, one for each tier (`or_armory_t1` to `t3`).
 const ARMORY_ASSETS: [[u8; RAW_ID_LEN]; 3] = [
     [
@@ -249,14 +244,9 @@ pub fn work(
         let structure = own_raid
             .and_then(|raid| scene.world.unbuilt_structure(raid, scene.here))
             .filter(|structure| errands.may_use(scene, structure))?;
-        let how = ObjectUse {
-            recipe: BUILD_RECIPE,
-            kind: APPLY_ALL_RESOURCES_KIND,
-            name: "",
-            gatherable: None,
-            hold_ms: BUILD_HOLD_MS,
-        };
-        return errands.use_object(scene, &structure, how, Vec::new()).ok();
+        return errands
+            .use_object(scene, &structure, GIVE_RESOURCES, Vec::new())
+            .ok();
     }
     RESOURCES
         .iter()
@@ -430,10 +420,7 @@ mod tests {
         assert_eq!(work_of(&guide, &mut errands, &scene, Some(RAID + 1)), None);
         assert!(matches!(
             work_of(&guide, &mut errands, &scene, Some(RAID)),
-            Some(QuestNext::Play {
-                recipe: BUILD_RECIPE,
-                ..
-            })
+            Some(QuestNext::Play { recipe, .. }) if recipe == GIVE_RESOURCES.recipe
         ));
         assert_eq!(
             work_of(&guide, &mut errands, &scene, Some(RAID)),

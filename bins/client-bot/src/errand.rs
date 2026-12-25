@@ -21,7 +21,7 @@ use nw_formats::quest_guide::{
     QuestGuide, ServiceKind, station_type,
 };
 use nw_messages::client_input::{
-    Bit8, CRAFTING_STATION_KIND, GATHER_KIND, InteractionRequest, LOOT_KIND,
+    ADD_TO_JOURNAL_KIND, Bit8, CRAFTING_STATION_KIND, GATHER_KIND, InteractionRequest, LOOT_KIND,
     OPEN_DUNGEON_MENU_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
 };
 use nw_messages::contracts::SEARCH_CONTRACTS_TYPE_INDEX;
@@ -38,6 +38,7 @@ use nw_messages::shop::PURCHASE_ITEM_TYPE_INDEX;
 use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
+use crate::camp;
 use crate::dungeon::WayIn;
 use crate::growth::Progress;
 use crate::pairs::ALONE;
@@ -94,6 +95,9 @@ const STORAGE_CLOSE_RECIPE: &str = "storage_close";
 const BOARD_ANSWER_MS: u64 = 2_000;
 /// The recipe of a purchase from an NPC's shop.
 pub const SHOP_RECIPE: &str = "shop_buy";
+/// The recipe that puts a lore note into the journal (Observed: 10 of 10 quest notes of
+/// `99c_msq_01_periville`, `99d_msq_03_thorpebackstory` and `1126_0103_amateuradventurer`).
+const LORE_RECIPE: &str = "add_to_journal";
 /// The satchel on the beach of the tutorial: the level id at the start of its card id, the name
 /// its interaction carries, and what its container's facet target adds to its entity (retail
 /// `newchar-retail-2026-09-18` 1792695863085; the same in 23 takes of 11 characters).
@@ -407,6 +411,8 @@ pub struct Errands {
     /// The quest from a recipe the bot asked for (its objective), and when, ms.
     recipe_quest: Option<(u32, u64)>,
     refined: BTreeSet<String>,
+    /// When the bot last did a part of the work at its camp ([`camp::build`]), ms.
+    camp_ms: Option<u64>,
     /// The nodes and recipes the bot turned down, each with why.
     turned_down: BTreeMap<String, String>,
 }
@@ -429,6 +435,7 @@ impl Errands {
             refining: None,
             recipe_quest: None,
             refined: BTreeSet::new(),
+            camp_ms: None,
             turned_down: BTreeMap::new(),
         }
     }
@@ -482,6 +489,7 @@ impl Errands {
         self.tool_waits.clear();
         self.refining = None;
         self.recipe_quest = None;
+        self.camp_ms = None;
     }
 
     /// The guide of the level the bot is in.
@@ -1210,6 +1218,30 @@ impl Errands {
             ),
             GuideSource::Chest => self.open_chest(scene),
             GuideSource::Play { mode } => self.enter(scene, mode),
+            GuideSource::Lore { name, object } => {
+                if !self.may_use(scene, object) {
+                    return Ok(QuestNext::Stand);
+                }
+                self.use_object(
+                    scene,
+                    object,
+                    ObjectUse {
+                        recipe: LORE_RECIPE,
+                        kind: ADD_TO_JOURNAL_KIND,
+                        name,
+                        gatherable: None,
+                        hold_ms: 0,
+                    },
+                    Vec::new(),
+                )
+            }
+            GuideSource::Camp => {
+                let guide = Arc::clone(&self.guide);
+                let mut acted_ms = self.camp_ms;
+                let next = camp::build(&guide, self, scene, &mut acted_ms);
+                self.camp_ms = acted_ms;
+                next
+            }
         }
     }
 
@@ -1878,6 +1910,34 @@ mod tests {
         for message in CINEMATIC_MESSAGES {
             assert_eq!(choices.fill(message), Some(&Fill::Scene(TEMPEST_RECKONING)));
         }
+    }
+
+    #[test]
+    fn a_lore_note_goes_into_the_journal_by_its_title() {
+        const TITLE: &str = "@13_WeaversFen_Title_11_01";
+        let source = GuideSource::Lore {
+            name: TITLE.to_owned(),
+            object: GuideObject {
+                place: VEIN_PLACE,
+                id: Some(VEIN_ID),
+                ..GuideObject::default()
+            },
+        };
+        let mut errands = Errands::new(guide(), 1);
+        let world = world(0);
+        let mut work = |place, now_ms| {
+            let scene = scene(&world, place, now_ms);
+            errands.work(&scene, &source, 1, FIRST_DEPTH)
+        };
+        assert!(matches!(
+            work(DOOR_PLACE, 0),
+            Ok(QuestNext::Walk { to, .. }) if to == flat(VEIN_PLACE)
+        ));
+        assert!(matches!(
+            work(VEIN_PLACE, 1),
+            Ok(QuestNext::Play { recipe: LORE_RECIPE, choices, .. }) if choices.interaction.is_some()
+        ));
+        assert_eq!(work(VEIN_PLACE, 2), Ok(QuestNext::Stand), "read");
     }
 
     #[test]

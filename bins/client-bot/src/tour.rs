@@ -75,9 +75,9 @@ use nw_messages::transmog::{
 };
 use nw_messages::travel::{
     ENTER_PLOT_TYPE_INDEX, EXIT_PLOT_TYPE_INDEX, FAST_TRAVEL_HOME_TYPE_INDEX, ItemPlacement,
-    MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, PLACE_STRUCTURE_TYPE_INDEX,
-    REMOVE_ITEM_TYPE_INDEX, RESET_COOLDOWN_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX,
-    SET_WAYPOINT_TYPE_INDEX, TAXES_DUE_REQUEST_TYPE_INDEX,
+    MOVE_ITEM_TYPE_INDEX, PAY_TAXES_TYPE_INDEX, PLACE_ITEM_TYPE_INDEX, REMOVE_ITEM_TYPE_INDEX,
+    RESET_COOLDOWN_TYPE_INDEX, SET_CAMP_SKIN_TYPE_INDEX, SET_WAYPOINT_TYPE_INDEX,
+    TAXES_DUE_REQUEST_TYPE_INDEX,
 };
 use nw_messages::travel_states::OwnedHouse;
 use nw_messages::war_signup::{
@@ -87,6 +87,7 @@ use nw_messages::{Bit8, ItemRecord, RAW_ID_LEN, facet_of_raw_id};
 
 use crate::army;
 use crate::brain::{SUMMON, distance};
+use crate::camp;
 use crate::duet::DuetNotes;
 use crate::errand::{
     self, Counter, Errands, ObjectUse, Scene, UNEQUIP_RECIPE, USE_REACH_M, object_raw_id,
@@ -266,8 +267,6 @@ const MOST_READ: usize = 10;
 const TERRITORIES: std::ops::RangeInclusive<u32> = 2..=20;
 /// The standing bonus the bot takes (Observed: 20 of 177 retail picks).
 const STANDING_BONUS: &str = "TB_GainXP";
-/// The camp of a new player (Observed: a retail placement names it as its skin).
-const FIRST_CAMP: &str = "CampT1";
 /// How far north of the bot its camp goes, m.
 pub(crate) const STRUCTURE_NORTH_M: f32 = 2.0;
 /// The rotation of the camp: none.
@@ -623,7 +622,7 @@ const STOPS: &[Stop] = &[
     Stop {
         name: "camp",
         at: At::Anywhere,
-        acts: &[camp, camp_edit, camp_skin, camp_cancel],
+        acts: &[place_camp, camp_edit, camp_skin, camp_cancel],
     },
     Stop {
         name: "company",
@@ -1962,22 +1961,9 @@ fn faction_member(scene: &Scene<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The camp skin in use, or the first camp.
-fn own_camp_skin(scene: &Scene<'_>) -> u32 {
-    let skin = scene.world.holdings().camp_skin();
-    skin.unwrap_or_else(|| lowercase_crc32(FIRST_CAMP))
-}
-
-fn camp(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
-    let [x, y, z] = own_place(scene)?;
-    let camp = Fill::Structure {
-        place: [x, y + STRUCTURE_NORTH_M, z],
-        rotation: STRUCTURE_ROTATION,
-        what: own_camp_skin(scene),
-        slot: None,
-        own_id: own_id(scene)?,
-    };
-    Ok(play("camp", vec![(PLACE_STRUCTURE_TYPE_INDEX, camp)]))
+fn place_camp(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
+    let placement = camp::placement(&guide_of(notes)?, scene)?;
+    Ok(play(camp::CAMP_RECIPE, vec![placement]))
 }
 
 /// Opens the skin screen of the own camp.
@@ -1998,11 +1984,11 @@ fn camp_edit(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
     }))
 }
 
-fn camp_skin(scene: &Scene<'_>, _: &mut Notes) -> Result<Doing, String> {
+fn camp_skin(scene: &Scene<'_>, notes: &mut Notes) -> Result<Doing, String> {
     if !scene.world.holdings().camped() {
         return Err("the bot has no camp".to_owned());
     }
-    let skin = Fill::CampSkin(own_camp_skin(scene));
+    let skin = Fill::CampSkin(camp::skin(&guide_of(notes)?, scene.world)?);
     Ok(play("camp_skin", vec![(SET_CAMP_SKIN_TYPE_INDEX, skin)]))
 }
 
