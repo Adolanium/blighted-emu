@@ -218,9 +218,11 @@ impl SimWorld {
         };
         // The body lands on the nearest dry floor with room for it; a place with none in
         // reach keeps the drop.
-        let position =
-            nw_sim_core::landing_place(&*self.ground, drop_start, self.settings.ocean_level_m)
-                .unwrap_or(drop_start);
+        let position = self
+            .over_town_ground(|ground| {
+                nw_sim_core::landing_place(ground, drop_start, self.settings.ocean_level_m)
+            })
+            .unwrap_or(drop_start);
         self.place_player(target, position, None, Placement::Drop, now_ms);
         AdminReply::Done
     }
@@ -236,28 +238,30 @@ impl SimWorld {
     /// 2026-12-08: the Prydwen settlement landmark of the admin place list is at z 104.16, the
     /// terrain there at 111.41): its client stood under the map, and each refused move put it
     /// back there.
-    fn teleport_drop_start(&self, to: Point) -> f32 {
-        self.ground
-            .floor_at(to.x, to.y, to.z + TELEPORT_FLOOR_ABOVE_M)
-            .filter(|floor| *floor > to.z && *floor <= to.z + TELEPORT_FLOOR_ABOVE_M)
-            .or_else(|| {
-                self.ground
-                    .floor_at(to.x, to.y, to.z)
-                    .filter(|floor| *floor <= to.z && to.z - *floor <= TELEPORT_FLOOR_BELOW_M)
-            })
-            .or_else(|| {
-                let asked = nw_sim_core::Position::from(to);
-                self.ground
-                    .height_at(to.x, to.y)
-                    .filter(|terrain| *terrain > to.z)
-                    .map(|_| {
-                        self.settings
-                            .limits
-                            .onto_ground(&*self.ground, asked, self.settings.ocean_level_m)
-                            .z
-                    })
-            })
-            .unwrap_or(to.z)
+    pub(super) fn teleport_drop_start(&self, to: Point) -> f32 {
+        self.over_town_ground(|ground| {
+            ground
+                .floor_at(to.x, to.y, to.z + TELEPORT_FLOOR_ABOVE_M)
+                .filter(|floor| *floor > to.z && *floor <= to.z + TELEPORT_FLOOR_ABOVE_M)
+                .or_else(|| {
+                    ground
+                        .floor_at(to.x, to.y, to.z)
+                        .filter(|floor| *floor <= to.z && to.z - *floor <= TELEPORT_FLOOR_BELOW_M)
+                })
+                .or_else(|| {
+                    let asked = nw_sim_core::Position::from(to);
+                    ground
+                        .height_at(to.x, to.y)
+                        .filter(|terrain| *terrain > to.z)
+                        .map(|_| {
+                            self.settings
+                                .limits
+                                .onto_ground(ground, asked, self.settings.ocean_level_m)
+                                .z
+                        })
+                })
+                .unwrap_or(to.z)
+        })
     }
 
     /// Changes the vitals of the player `entity`; the next own state sends the health.

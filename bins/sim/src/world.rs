@@ -2257,11 +2257,7 @@ impl SimWorld {
             number: admit.entity,
             // A saved spot can be in the air or under the ground (a save during a jump, or a
             // height from another world file); the player arrives on the ground.
-            position: self.settings.limits.onto_ground(
-                &*self.ground,
-                Position::from(admit.position),
-                self.settings.ocean_level_m,
-            ),
+            position: self.arrival_place(Position::from(admit.position)),
             facing: admit.facing.filter(|yaw| yaw.is_finite()),
             // A saved player comes back with the health it had, dead too (retail: a run that
             // ended at health 0 started its next part at 0 and respawned); a new one is full.
@@ -2377,6 +2373,16 @@ impl SimWorld {
         Ok(login)
     }
 
+    /// Where a player that arrives at `position` stands: on the floor there, the settlements'
+    /// buildings included ([`Self::over_town_ground`]).
+    fn arrival_place(&self, position: Position) -> Position {
+        self.over_town_ground(|ground| {
+            self.settings
+                .limits
+                .onto_ground(ground, position, self.settings.ocean_level_m)
+        })
+    }
+
     /// Takes the player of `offer` from another sim, with the same entity number, bundle
     /// sequence and movement budget. A player that enters this level anew (the end of the
     /// tutorial, an instance, another layer) gets the level change messages, which this returns, the next
@@ -2435,11 +2441,7 @@ impl SimWorld {
             backstory: offer.backstory.clone(),
             number: offer.entity,
             position: if enters {
-                self.settings.limits.onto_ground(
-                    &*self.ground,
-                    position,
-                    self.settings.ocean_level_m,
-                )
+                self.arrival_place(position)
             } else {
                 position
             },
